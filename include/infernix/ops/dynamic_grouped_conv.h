@@ -13,9 +13,10 @@ namespace infernix::ops {
 
 /**
  * Returns the transient capacity required by rmsnorm_dynamic_grouped_conv_prepare at hidden width
- * H (5120, 2560, 3072 or 2304) for every width/batch pair in the inclusive intervals. Width endpoints lie
+ * H (5120, 2560, 3072, 2304 or 2048) for every width/batch pair in the inclusive intervals. Width endpoints lie
  * in [2,16], batch endpoints in [1,8]. Capacity covers every shape-selected route in the requested
- * domain. It is zero where every such route needs none (H 2560 with W x B <= 16: one kernel).
+ * domain on any device: the plan takes the one-kernel route, which needs none, at H 2304 always and at the other
+ * widths while its grid fits one wave of the device's SMs, so the capacity is zero at H 2304 only.
  */
 [[nodiscard]] std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t min_width, std::int32_t max_width,
@@ -25,8 +26,8 @@ namespace infernix::ops {
  * Op: rmsnorm_dynamic_grouped_conv_prepare
  *
  * Math / indexing:
- *   H=5120 (Qwen3.8-27B's DFlash2), H=2560 (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's) or
- *   H=2304 (Inkling 2 Mini's), W=2..16, group width 16,
+ *   H=5120 (Qwen3.8-27B's DFlash2), H=2560 (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's),
+ *   H=2304 (Inkling 2 Mini's) or H=2048 (Qwen4-35B-A3B's), W=2..16, group width 16,
  *   G=H/16, sides=2, taps=2. For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)

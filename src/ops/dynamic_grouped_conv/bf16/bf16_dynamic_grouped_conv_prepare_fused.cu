@@ -9,10 +9,10 @@
 #include <algorithm>
 #include <stdexcept>
 
-// The prepare in one kernel for Qwen3.8-Flash-Next's and Qwen4-35B-A3B's drafters (H = 2560 or 2048, at most 16
-// columns) and Inkling 2's
-// (H = 2304, any call: its columns in chunks of whole rows, at most 16 columns each, one chunk per grid row): the
-// RMS scale factors out of the projection, d = inv * sum_h W[row, h] * (r[h] * w[h]), so every CTA projects
+// The prepare in one kernel for every drafter geometry (H = 5120, 3072, 2560, 2304 or 2048), any call: its columns
+// in chunks of whole rows, at most 16 columns each, one chunk per grid row (a column's results are the same in any
+// chunk: its projection and sum of squares follow H in a fixed order). The plan chooses it or the split route per
+// shape (bf16_dynamic_grouped_conv_prepare_plan.cpp). The RMS scale factors out of the projection, d = inv * sum_h W[row, h] * (r[h] * w[h]), so every CTA projects
 // the raw residual times the norm weight and accumulates each column's sum of squares on the way,
 // instead of an RMSNorm kernel, a split-K projection and a reduction. A CTA owns four groups: their
 // sixteen coefficient rows (two sides x two taps) over all of H, so it also writes those groups'
@@ -20,8 +20,8 @@
 namespace infernix::ops::detail {
 namespace {
 constexpr int kBlockK = 64;
-// A CTA's warps split its 64-channel tiles evenly: H 2560's 40 over eight, H 2048's 32 over eight, H 2304's 36 over
-// six.
+// A CTA's warps split its 64-channel tiles evenly: H 5120's 80, H 3072's 48, H 2560's 40 and H 2048's 32 over eight,
+// H 2304's 36 over six.
 template <int Hidden>
 constexpr int kWarpsFor = Hidden == 2304 ? 6 : 8;
 // Pipeline depth per warp: three stages fit sm_120a's 99 KB of shared memory at 8 columns, two at 16.
@@ -278,52 +278,61 @@ void launch(const Tensor& residual, const Tensor& norm, float eps, const Tensor&
                                     static_cast<int>(residual.ne[1]), chunk));
     CUDA_CHECK(cudaGetLastError());
 }
+
+int multiprocessors() {
+    static const int sms = [] {
+        int device = 0, count = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+        return count;
+    }();
+    return sms;
+}
+
+template <int Hidden>
+void launch_chunks(const Tensor& residual, const Tensor& norm, float eps, const Tensor& base, const Weight& weight,
+                   Tensor& prepared, Tensor& finish, cudaStream_t stream) {
+    const int chunk = bf16_dynamic_grouped_conv_prepare_fused_grid(Hidden, residual.ne[1], residual.ne[2]).chunk;
+    if (chunk <= 8) {
+        launch<Hidden, 8>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
+    } else {
+        launch<Hidden, 16>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
+    }
+}
 } // namespace
 
-bool bf16_dynamic_grouped_conv_prepare_fused_supported(int hidden, int tokens) {
-    return ((hidden == 2560 || hidden == 2048) && tokens <= 16) || hidden == 2304;
+bool bf16_dynamic_grouped_conv_prepare_fused_hidden(int hidden) {
+    return hidden == 5120 || hidden == 3072 || hidden == 2560 || hidden == 2304 || hidden == 2048;
+}
+
+// A call's chunks: H 2560 and 2048 calls of at most 16 columns are one chunk (one row of up to 16, or rows of up to
+// 8: the shapes their kernel was tuned at); otherwise a chunk of whole rows holds as many as 8 columns hold (one
+// 8-column MMA block, the most CTAs), unless those chunks' CTAs (one an SM: ~62-80 KB of shared memory) would take a
+// second wave, then as many as 16 columns hold (H 2304 at W 8 and five rows: 10.9 us in two waves against 6.8 us for
+// up to four, 2026-11-27).
+DynamicConvPrepareFusedGrid bf16_dynamic_grouped_conv_prepare_fused_grid(int hidden, int width, int batch) {
+    const int tokens = width * batch, tiles = hidden / 64, sms = multiprocessors();
+    int chunk = tokens;
+    if (!((hidden == 2560 || hidden == 2048) && tokens <= 16)) {
+        int rows = std::max(1, 8 / width);
+        if (width <= 8 && (batch + rows - 1) / rows * tiles > sms) { rows = 16 / width; }
+        chunk = rows * width;
+    }
+    const int chunks = (tokens + chunk - 1) / chunk;
+    return {chunk, chunks * tiles, chunks * tiles <= sms};
 }
 
 void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, const Tensor& norm, float eps,
                                                     const Tensor& base, const Weight& weight, Tensor& prepared,
                                                     Tensor& finish, cudaStream_t stream) {
-    const int width = residual.ne[1], tokens = width * residual.ne[2];
-    if (residual.ne[0] == 2304) {
-        // A chunk of whole rows: as many as 8 columns hold (one 8-column MMA block, the most CTAs), unless those
-        // chunks' CTAs (one an SM: ~62 KB of shared memory) would take a second wave, then as many as 16 columns
-        // hold (at W 8 and five rows: 10.9 us in two waves against 6.8 us for up to four, 2026-11-27).
-        static const int sms = [] {
-            int device = 0, count = 0;
-            CUDA_CHECK(cudaGetDevice(&device));
-            CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
-            return count;
-        }();
-        int rows = std::max(1, 8 / width);
-        if (width <= 8 && (residual.ne[2] + rows - 1) / rows * (2304 / 64) > sms) { rows = 16 / width; }
-        const int chunk = rows * width;
-        if (chunk <= 8) {
-            launch<2304, 8>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
-        } else {
-            launch<2304, 16>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
-        }
-        return;
-    }
-    if ((residual.ne[0] != 2560 && residual.ne[0] != 2048) || tokens > 16) {
-        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 2560 or 2048 and at most 16 "
-                               "columns, or H 2304");
-    }
-    if (residual.ne[0] == 2048) {
-        if (tokens <= 8) {
-            launch<2048, 8>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);
-        } else {
-            launch<2048, 16>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);
-        }
-        return;
-    }
-    if (tokens <= 8) {
-        launch<2560, 8>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);
-    } else {
-        launch<2560, 16>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);
+    switch (residual.ne[0]) {
+    case 5120: return launch_chunks<5120>(residual, norm, eps, base, weight, prepared, finish, stream);
+    case 3072: return launch_chunks<3072>(residual, norm, eps, base, weight, prepared, finish, stream);
+    case 2560: return launch_chunks<2560>(residual, norm, eps, base, weight, prepared, finish, stream);
+    case 2304: return launch_chunks<2304>(residual, norm, eps, base, weight, prepared, finish, stream);
+    case 2048: return launch_chunks<2048>(residual, norm, eps, base, weight, prepared, finish, stream);
+    default:
+        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 5120, 3072, 2560, 2304 or 2048");
     }
 }
 } // namespace infernix::ops::detail

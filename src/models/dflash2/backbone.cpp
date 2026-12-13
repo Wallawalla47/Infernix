@@ -23,8 +23,8 @@ constexpr auto kQ8           = QType::Q8_G32_FP16;
 constexpr auto kA16          = ops::LinearPolicy::A16Only;
 
 // The norm and dynamic-conv prepare in an arena of its own carved from `work` and released on return, so the branch's
-// later buffers reuse it (block_terms counts the larger of it and the next scratch); a call that needs no scratch (the
-// fused route: H 2560, at most 16 columns) runs in `work` itself, as an arena cannot be empty.
+// later buffers reuse it (block_terms counts the larger of it and the next scratch); a call that needs no scratch (H
+// 2304, always the fused route) runs in `work` itself, as an arena cannot be empty.
 void prepare(const Tensor& residual, const Tensor& norm, float eps, const Tensor& base, const Weight& projection,
              Tensor& prepared, Tensor& delta, WorkspaceArena& work, cudaStream_t s) {
     const std::size_t bytes = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(

@@ -127,7 +127,7 @@ std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t min_width, std::int32_t max_width,
     std::int32_t min_batch_size, std::int32_t max_batch_size) {
     return detail::bf16_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-        hidden, min_width, max_width, min_batch_size, max_batch_size);
+        detail::DynamicConvPrepareChoice::Plan, hidden, min_width, max_width, min_batch_size, max_batch_size);
 }
 
 void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& norm_weight,
@@ -139,7 +139,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     const std::int32_t batch_size = residual.ne[2];
     const std::int32_t width      = residual.ne[1];
     if (!registered_hidden(hidden)) {
-        throw std::invalid_argument("dynamic grouped conv prepare: H must be 5120, 2560, 3072 or 2304");
+        throw std::invalid_argument("dynamic grouped conv prepare: H must be 5120, 2560, 3072, 2304 or 2048");
     }
     if (width < 2 || width > 16) {
         throw std::invalid_argument("dynamic grouped conv prepare: W must be in [2,16]");
@@ -162,7 +162,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
                                      static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
     // A shape whose route takes no scratch has no live workspace, so the caller's arena may hold its tensors.
     const bool scratch = detail::bf16_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                             hidden, width, width, batch_size, batch_size) != 0;
+                             detail::DynamicConvPrepareChoice::Plan, hidden, width, width, batch_size, batch_size) != 0;
     require_disjoint(std::array<Range, 7>{{
                          {residual.data, residual.bytes(), "residual"},
                          {norm_weight.data, norm_weight.bytes(), "norm_weight"},
@@ -174,7 +174,8 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
                      }},
                      kPrepareOp);
 
-    detail::bf16_dynamic_grouped_conv_prepare_dispatch(residual, norm_weight, eps, base_kernel,
+    detail::bf16_dynamic_grouped_conv_prepare_dispatch(detail::DynamicConvPrepareChoice::Plan, residual, norm_weight,
+                                                       eps, base_kernel,
                                                        kernel_projection_weight, prepared,
                                                        finish_delta, workspace, stream);
 }

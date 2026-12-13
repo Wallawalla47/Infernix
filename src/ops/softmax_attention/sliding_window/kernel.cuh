@@ -128,15 +128,23 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attentio
     const float global_l = warp_sum<32>(local_l, Mask);
     __syncwarp(Mask);
 
+    // Splits outside, a lane's four channels inside: each channel still sums its splits in order (the same bits), with
+    // four independent loads a split and four splits unrolled in flight instead of one dependent chain a channel.
+    float numerator[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+    for (int split = 0; split < active_splits; ++split) {
+        const float weight = weights[warp][split];
+#pragma unroll
+        for (int item = 0; item < 4; ++item) {
+            numerator[item] +=
+                partial_acc[context_query_partial_index<Tokens, Heads>(q_head, lane + item * 32, token, split)] *
+                weight;
+        }
+    }
 #pragma unroll
     for (int item = 0; item < 4; ++item) {
-        const int d     = lane + item * 32;
-        float numerator = 0.0f;
-        for (int split = 0; split < active_splits; ++split) {
-            numerator += partial_acc[context_query_partial_index<Tokens, Heads>(q_head, d, token, split)] *
-                         weights[warp][split];
-        }
-        const float value = global_l > 0.0f ? numerator / global_l : 0.0f;
+        const int d       = lane + item * 32;
+        const float value = global_l > 0.0f ? numerator[item] / global_l : 0.0f;
         out[context_query_q_index<Heads>(q_head, d, token)] = __float2bfloat16(value);
     }
 }
