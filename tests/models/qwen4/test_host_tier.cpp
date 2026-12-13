@@ -5,6 +5,9 @@
 #include "runtime/expert_offload/host_tier.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <new>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -1092,6 +1095,122 @@ void test_random_classes() {
           "the random run exercised the classes");
 }
 
+// ---- QW-04: a failed allocation never leaves the tier half-moved. The k-th allocation after the tier's construction
+// throws std::bad_alloc (this binary's operator new), for every k the workload reaches; the audit must pass after
+// the throw, whichever operation it hit (an admission's copies, an eviction, a loan, a retirement or a restore).
+std::atomic<long> g_allocations_left{-1}; // > 0: allocations before one throws; -1: never
+
+} // namespace
+
+void* operator new(std::size_t bytes) {
+    if (g_allocations_left.load(std::memory_order_relaxed) > 0 &&
+        g_allocations_left.fetch_sub(1, std::memory_order_relaxed) == 1) {
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(bytes != 0 ? bytes : 1)) { return p; }
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
+
+// The classes' workload of test_random_classes without its expectations (a run stops at the injected throw).
+void allocation_workload(HostTier& tier, const HostTier::Config& c, int rounds) {
+    std::mt19937_64 rng(5);
+    std::vector<std::uint8_t> in_vram(c.num_keys, 0), h2d(c.num_keys, 0);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> demotions;
+    std::size_t retirements = 0;
+    for (int round = 0; round < rounds; ++round) {
+        tier.begin_round(round % 10 == 0 ? kUnlimited : 4);
+        for (const auto& [key, slot] : demotions) { tier.demotion_completed(key, slot, in_vram[key] != 0); }
+        demotions.clear();
+        for (std::uint32_t k = 0; k < c.num_keys; ++k) {
+            if (h2d[k]) {
+                h2d[k] = 0;
+                tier.promotion_completed(k, in_vram[k] != 0);
+            }
+        }
+        std::vector<std::uint32_t> used;
+        for (int u = 0; u < 12; ++u) { used.push_back(static_cast<std::uint32_t>(rng() % c.num_keys)); }
+        tier.record_uses(1, used, 1.0);
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            const std::uint32_t key = used[rng() % used.size()];
+            if (tier.host_copy(key)) { continue; }
+            const std::uint32_t slot = tier.ring()[i];
+            const Landing l{slot, tier.serial(slot), key};
+            if (tier.admit({&l, 1}, false) == 1) { tier.finish_copies(); }
+        }
+        for (int p = 0; p < 2; ++p) {
+            const std::uint32_t key = used[rng() % used.size()];
+            if (tier.host_copy(key) && !in_vram[key] && !h2d[key]) {
+                tier.queued(key);
+                tier.promotion_issued(key);
+                h2d[key] = in_vram[key] = 1;
+            }
+        }
+        for (int e = 0; e < 2; ++e) {
+            const auto key = static_cast<std::uint32_t>(rng() % c.num_keys);
+            if (!in_vram[key] || !tier.allow_evict(key)) { continue; }
+            std::uint32_t slot = 0;
+            in_vram[key] = 0;
+            if (tier.vram_evicted(key, !h2d[key], slot) == VramEviction::kDemote) { demotions.emplace_back(key, slot); }
+        }
+        if (round % 25 == 0) {
+            const std::uint32_t loan[] = {3, 3, 3};
+            (void)tier.lend(loan);
+            tier.give_back();
+        }
+        tier.replenish_demotion_list();
+        resize_randomly(tier, rng, round, retirements);
+    }
+}
+
+void test_allocation_failures() {
+    HostTier::Config c;
+    c.num_keys  = 300;
+    c.ring      = 6;
+    c.prefetch  = 1;
+    c.half_life = 32;
+    c.key_class.resize(300);
+    for (std::uint32_t k = 0; k < 300; ++k) { c.key_class[k] = static_cast<std::uint8_t>(k / 100); }
+    c.classes = {{.slots = 30, .demotion = 2, .transit_pitch = false},
+                 {.slots = 24, .demotion = 2, .transit_pitch = true},
+                 {.slots = 27, .demotion = 3, .transit_pitch = false}};
+    c.slots   = 6 + 1 + 30 + 24 + 27;
+    constexpr int kRounds = 220; // two retirements and two restores (resize_randomly), nine loans
+    // The workload's allocations, counted on a run that fails none.
+    long total = 0;
+    {
+        HostTier tier(c);
+        g_allocations_left = std::numeric_limits<long>::max();
+        allocation_workload(tier, c, kRounds);
+        total = std::numeric_limits<long>::max() - g_allocations_left.exchange(-1);
+        tier.check();
+    }
+    long injected = 0;
+    for (long k = 1; k <= total; ++k) {
+        HostTier tier(c);
+        g_allocations_left = k;
+        try {
+            allocation_workload(tier, c, kRounds);
+        } catch (const std::bad_alloc&) {
+            ++injected;
+        }
+        g_allocations_left = -1;
+        try {
+            tier.check();
+        } catch (const std::exception& e) {
+            check(false, "after allocation " + std::to_string(k) + " of " + std::to_string(total) +
+                             " failed, the audit: " + e.what());
+            return;
+        }
+    }
+    std::cout << "allocation failures: " << injected << " of " << total << " allocations failed in turn, the audit "
+              << "passed after each\n";
+    check(injected == total && total > 100, "every allocation of the workload was failed once");
+}
+
 } // namespace
 
 int main() {
@@ -1110,6 +1229,7 @@ int main() {
         test_classes();
         test_retire_classes();
         test_random_classes();
+        test_allocation_failures();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;

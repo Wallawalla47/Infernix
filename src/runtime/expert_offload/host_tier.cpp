@@ -132,6 +132,17 @@ HostTier::HostTier(const Config& config)
         }
         s = end;
     }
+    // Every list a slot can enter holds every slot it could (QW-04): evict, retire, restore and the admission copies
+    // move slots between lists after changing others, and a push that reallocated could throw halfway and leave the
+    // tier inconsistent (maintain() only reports a throw). With this, moving a slot never allocates.
+    const std::size_t all = slots_.size();
+    for (ClassState& cs : classes_) {
+        cs.free.reserve(all); // transit slots move between classes: any class may come to hold any slot
+        cs.demotion.reserve(all);
+        for (auto& heap : cs.heap) { heap.reserve(all); }
+    }
+    for (auto* list : {&retired_, &lent_, &used_, &streamed_}) { list->reserve(all); }
+    copies_.reserve(all);
 }
 
 std::size_t HostTier::demotion_slots() const {
@@ -324,6 +335,8 @@ std::vector<std::uint32_t> HostTier::prefill_kept(std::span<const std::pair<std:
         placed.emplace_back(key, slot);
     }
     if (placed.empty()) { return {}; }
+    std::vector<std::uint32_t> keys; // allocated before the lists change (QW-04)
+    keys.reserve(placed.size());
     // A free resident slot is in its class's free list; the placed ones leave it (each list once, in its order).
     std::size_t found = 0;
     for (ClassState& c : classes_) {
@@ -332,8 +345,6 @@ std::vector<std::uint32_t> HostTier::prefill_kept(std::span<const std::pair<std:
         found += before - c.free.size();
     }
     if (found != placed.size()) { throw std::logic_error("HostTier: a kept slot is not in its class's free list"); }
-    std::vector<std::uint32_t> keys;
-    keys.reserve(placed.size());
     for (const auto& [key, slot] : placed) {
         set_resident(slot, key, shadow ? SlotState::kShadow : SlotState::kResident);
         keys.push_back(key);
@@ -448,7 +459,10 @@ bool HostTier::release_shadow(std::uint32_t key) {
 
 std::vector<std::uint32_t> HostTier::lend(std::span<const std::uint32_t> per_class) {
     if (per_class.size() != classes_.size()) { throw std::invalid_argument("HostTier: a loan names every class"); }
-    std::vector<std::uint32_t> out;
+    std::vector<std::uint32_t> out; // allocated before any slot is lent (QW-04)
+    std::size_t asked = 0;
+    for (const std::uint32_t n : per_class) { asked += n; }
+    out.reserve(std::min(asked, slots_.size()));
     for (std::size_t c = 0; c < classes_.size(); ++c) {
         const auto cls     = static_cast<std::uint8_t>(c);
         const bool floored = classes_[c].shadow_floor > 0;
