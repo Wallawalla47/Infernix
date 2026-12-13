@@ -427,6 +427,15 @@ request and a prefix-cached extension of the failed one return their cold tokens
 completes; and eight failures in a row stop the Engine. After each swept failure no cached block stays
 pinned and no Device state slot is left reserved. `INFERNIX_TEST_OOM_SWEEP_STRIDE=S` adds every S-th count
 up to 4181 to the sweep (28: 166 counts, about 5 minutes on the NVFP4 27B and 15 on FP4-Local).
+`infernix_qwen4_workspace_overflow_real_test` and `infernix_qwen3_5_workspace_overflow_real_test` run the same
+case with the argument `workspace`: the N-th workspace arena allocation of the Engine's work overflows
+(`ArenaExhausted`, as a plan that missed an allocation does, GitHub #115), and the request in flight fails with
+the internal `workspace arena exhausted` error instead, and nine such failures in a row leave the Engine serving
+(an overflow that fails a request does not count toward the eight); the other steps are the same, except the
+finish and abort faults, which only the device shortage injects. `infernix_inkling2_workspace_overflow_real_test`
+(`INFERNIX_INKLING2_ARTIFACT`) runs it on Inkling 2, where a request makes one workspace allocation and its decode
+rounds none. On Qwen4 the finish faults are reported, not required: its finish issues device work only when the
+request's rounds met the n-gram gate, which a table held in RAM never closes.
 `infernix_qwen4_wide_plan_real_test` (scenarios: the expert banks, the SSD tier, MTP, two lanes, causal
 scoring, `--a8-activations`, the packed BF16 KV cache, a chat prompt's pair call, `--reproducible`, every other KV
 storage, a 48K prompt's 32,768-column MoE group, and a walk whose chunks a structural tap cuts below the prefill

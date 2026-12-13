@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
 #include <limits>
 #include <new>
@@ -46,16 +47,56 @@ void free_pinned(void*& ptr) noexcept {
     }
 }
 
+// testing::arm_arena_exhausted_here: this thread's countdown (0: disarmed), valid while the generation it was armed in
+// is current (testing::disarm_arena_exhausted_everywhere starts a new one). Read only while armed: production threads,
+// never armed, pay the one countdown test.
+thread_local std::uint64_t t_arena_fault_countdown  = 0;
+thread_local std::uint64_t t_arena_fault_generation = 0;
+std::atomic<std::uint64_t> g_arena_fault_generation{0};
+std::atomic<std::uint64_t> g_arena_fault_injections{0};
+
+// True when this allocation is the one an armed countdown injects a failure at.
+bool arena_fault_injected() noexcept {
+    if (t_arena_fault_countdown == 0) [[likely]] { return false; }
+    if (t_arena_fault_generation != g_arena_fault_generation.load(std::memory_order_acquire)) {
+        t_arena_fault_countdown = 0; // disarmed from another thread
+        return false;
+    }
+    if (--t_arena_fault_countdown != 0) { return false; }
+    g_arena_fault_injections.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 } // namespace
 
-ArenaExhausted::ArenaExhausted(std::size_t requested, std::size_t offset, std::size_t capacity) noexcept
+ArenaExhausted::ArenaExhausted(std::size_t requested, std::size_t offset, std::size_t capacity, bool injected) noexcept
     : requested_(requested), offset_(offset), capacity_(capacity) {
     // alloc_bytes has checked that offset + requested does not overflow.
     const std::size_t short_by = offset + requested > capacity ? offset + requested - capacity : 0;
-    std::snprintf(message_, sizeof(message_),
-                  "workspace arena exhausted: %zu bytes asked at offset %zu of a %zu-byte arena (%.1f MiB short)",
-                  requested, offset, capacity, static_cast<double>(short_by) / (1024.0 * 1024.0));
+    if (injected) {
+        std::snprintf(message_, sizeof(message_),
+                      "workspace arena exhausted: %zu bytes asked at offset %zu of a %zu-byte arena (injected by a test)",
+                      requested, offset, capacity);
+    } else {
+        std::snprintf(message_, sizeof(message_),
+                      "workspace arena exhausted: %zu bytes asked at offset %zu of a %zu-byte arena (%.1f MiB short)",
+                      requested, offset, capacity, static_cast<double>(short_by) / (1024.0 * 1024.0));
+    }
 }
+
+ArenaExhausted::ArenaExhausted(const ArenaExhausted& from, const char* context) noexcept
+    : requested_(from.requested_), offset_(from.offset_), capacity_(from.capacity_) {
+    std::snprintf(message_, sizeof(message_), "%s%s", context != nullptr ? context : "", from.message_);
+}
+
+namespace testing {
+void arm_arena_exhausted_here(std::uint64_t after) noexcept {
+    t_arena_fault_generation = g_arena_fault_generation.load(std::memory_order_acquire);
+    t_arena_fault_countdown  = after;
+}
+void disarm_arena_exhausted_everywhere() noexcept { g_arena_fault_generation.fetch_add(1, std::memory_order_acq_rel); }
+std::uint64_t arena_exhausted_injections() noexcept { return g_arena_fault_injections.load(std::memory_order_relaxed); }
+} // namespace testing
 
 DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     if (bytes == 0) { return; }
@@ -247,6 +288,7 @@ DeviceSpan DeviceArena::alloc_bytes(std::size_t bytes, std::size_t align) {
     }
     const std::size_t end = aligned_offset + bytes;
     if (end > cap_) { throw ArenaExhausted(bytes, aligned_offset, cap_); }
+    if (arena_fault_injected()) [[unlikely]] { throw ArenaExhausted(bytes, aligned_offset, cap_, true); }
 
     auto* ptr = static_cast<unsigned char*>(base_) + aligned_offset;
     off_      = end;

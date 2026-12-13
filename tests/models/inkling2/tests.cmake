@@ -106,6 +106,16 @@ infernix_add_test(infernix_inkling2_preemption_real_test GPU
 set_tests_properties(infernix_inkling2_preemption_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
   LABELS "gpu;real" TIMEOUT 3600)
 
+# Recovery from a unit whose workspace overflowed (GitHub #115; tests/memory_exhausted_recovery.h): an injected
+# ArenaExhausted (a request makes one workspace allocation here) fails the request in flight with the internal error,
+# the Engine keeps serving with an intact prefix cache, a queued request completes, and nine failures in a row leave
+# it serving; skips without INFERNIX_INKLING2_ARTIFACT.
+infernix_add_test(infernix_inkling2_workspace_overflow_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_workspace_overflow_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_inkling2_workspace_overflow_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+  LABELS "gpu;real" TIMEOUT 1800)
+
 # Withdrawal after non-finite logits on a real artifact (hybrid-prefix-cache-spec §7.8): alone, beside a lane that
 # prefills the same prompt (it publishes at its prefill's end, so nothing is pinned), and with --prefix-cache-file; skips without INFERNIX_INKLING2_ARTIFACT.
 infernix_add_test(infernix_inkling2_withdraw_real_test GPU
