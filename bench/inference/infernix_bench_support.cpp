@@ -1014,6 +1014,20 @@ std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::
     return distinct && rows > 1 ? static_cast<std::size_t>(row) * (corpus_tokens / rows) : 0;
 }
 
+RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows) {
+    RowDiversity out;
+    for (std::size_t a = 0; a < rows.size(); ++a) {
+        bool repeated = false;
+        for (std::size_t b = 0; b < a; ++b) {
+            const auto [x, y] = std::mismatch(rows[a].begin(), rows[a].end(), rows[b].begin(), rows[b].end());
+            out.shared_prefix = std::max(out.shared_prefix, static_cast<std::size_t>(x - rows[a].begin()));
+            repeated          = repeated || (x == rows[a].end() && y == rows[b].end());
+        }
+        out.distinct += repeated ? 0 : 1;
+    }
+    return out;
+}
+
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative) {
     const std::string execution = use_cuda_graph ? "cuda_graph" : "eager";
     return speculative.backend == SpeculativeBackend::None

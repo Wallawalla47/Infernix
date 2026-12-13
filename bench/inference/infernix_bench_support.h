@@ -270,6 +270,13 @@ std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prom
 // Where row `row` of `rows` concurrent requests starts in the corpus: its own equal share when distinct
 // (BenchOptions::distinct_rows), else the corpus's start.
 std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::uint32_t rows, bool distinct);
+// The concurrent rows' prompts as built (RX-41): how many differ, and the longest prefix two of them share. Equal
+// starts do not make distinct prompts: the corpus repeats, so --rows distinct checks the rows themselves.
+struct RowDiversity {
+    std::size_t distinct      = 0;
+    std::size_t shared_prefix = 0;
+};
+RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative);

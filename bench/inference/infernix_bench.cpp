@@ -138,10 +138,27 @@ void run_repetition(infernix::Engine& engine, const infernix::bench::BenchEnviro
     prompts.reserve(env.concurrency);
     handles.reserve(env.concurrency);
     generated.reserve(env.concurrency);
+    std::vector<std::vector<infernix::TokenId>> rows;
+    rows.reserve(env.concurrency);
     for (std::uint32_t row = 0; row < env.concurrency; ++row) {
         const std::size_t start = infernix::bench::row_prompt_start(corpus.size(), row, env.concurrency, env.distinct_rows);
-        prompts.push_back(engine.prepare_tokens(infernix::bench::prompt_slice(corpus, prompt_tokens, start), false));
+        rows.push_back(infernix::bench::prompt_slice(corpus, prompt_tokens, start));
     }
+    // RX-41: distinct starts in a repeating corpus can still build identical prompts, which would credit a batch with
+    // the expert diversity it lacks; such a run is refused, and every distinct run says what its rows share.
+    if (env.distinct_rows && env.concurrency > 1) {
+        const infernix::bench::RowDiversity diversity = infernix::bench::row_diversity(rows);
+        if (measured == nullptr) {
+            std::fprintf(stderr, "rows: %zu distinct prompts of %u, longest shared prefix %zu tokens\n",
+                         diversity.distinct, env.concurrency, diversity.shared_prefix);
+        }
+        if (diversity.distinct < rows.size()) {
+            throw std::runtime_error("--rows distinct built " + std::to_string(rows.size() - diversity.distinct) +
+                                     " prompt(s) identical to another row's (the corpus repeats): use another corpus or "
+                                     "--rows same");
+        }
+    }
+    for (auto& row : rows) { prompts.push_back(engine.prepare_tokens(std::move(row), false)); }
     const auto started = std::chrono::steady_clock::now();
     for (std::uint32_t row = 0; row < env.concurrency; ++row) {
         const bool constrained =

@@ -843,6 +843,17 @@ int test_row_prompts() {
                        "each distinct row starts its own share of the corpus");
     failures += expect(qb::prompt_slice(corpus, 4, 8) == std::vector<infernix::TokenId>{18, 19, 10, 11},
                        "a row's prompt wraps round the corpus's end");
+    // RX-41: a corpus that repeats with the rows' stride gives distinct starts identical prompts.
+    const std::vector<infernix::TokenId> periodic{1, 2, 3, 4, 1, 2, 3, 4};
+    std::vector<std::vector<infernix::TokenId>> rows;
+    for (std::uint32_t row = 0; row < 2; ++row) {
+        rows.push_back(qb::prompt_slice(periodic, 4, qb::row_prompt_start(periodic.size(), row, 2, true)));
+    }
+    const qb::RowDiversity same = qb::row_diversity(rows);
+    rows[1][3] = 9;
+    const qb::RowDiversity shared = qb::row_diversity(rows);
+    failures += expect(same.distinct == 1 && same.shared_prefix == 4 && shared.distinct == 2 && shared.shared_prefix == 3,
+                       "row diversity did not count identical rows or the longest shared prefix");
     return failures;
 }
 
