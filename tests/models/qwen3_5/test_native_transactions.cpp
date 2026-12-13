@@ -52,6 +52,8 @@ EngineOptions program_options(SpeculativeBackend backend) {
     options.kv_cache                                   = KvCacheStorage::Fp8E4M3Row256;
     options.use_cuda_graph                             = false;
     options.speculative.backend                        = backend;
+    // load_model takes a resolved head (the Engine resolves ProposalHead::Auto at startup): the full head.
+    options.speculative.proposal_head                  = ProposalHead::Full;
     options.speculative.draft_tokens                   = backend == SpeculativeBackend::None ? 0U : 3U;
     options.context_cache.enabled                      = false;
     options.context_cache.hybrid.device_snapshot_slots = 0;
