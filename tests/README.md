@@ -613,13 +613,20 @@ compared request's committed token ids from the request log. Each process starts
 `--expert-state` (or `off`; `--b-cold`: B without it), and the ports default to 18431-18432. It exits 1 when a
 digest differs. The route resumes from the prefix cache only on the prefill chunk grid, so a request meant to resume
 in B needs a shared prefix longer than the chunk, and both processes the same `--prefill-chunk` (a narrower
-launch-fitted chunk is the route's documented launch-dependent case). `tests/test_reproducible_digest.py` covers its
-log reading.
+launch-fitted chunk is the route's documented launch-dependent case). With `--b-serve` process B runs another build
+(an engine-wide refactor, a build flag or a toolchain change against the build before it), and `--route lossless`
+runs both on `--lossless`, whose bits no build may change; on the default `--reproducible` route a difference
+between builds is a finding to explain (its bits may change between engine versions); `--route both` runs each.
+`--models FILE` compares several artifacts in one run (a JSON list of `label`, `model` and optional `args` for both
+processes, such as an n-gram volume), each in `<out>/<label>/<route>`. `tests/test_reproducible_digest.py` covers
+its log reading, command lines and multi-run report.
 
 ```bash
 python3.11 -I tools/reproducible_digest.py --serve build/apps/infernix-serve --model out/model.infernix \
   --requests requests.json --b-warmup warmup.json --b "--vram-headroom-mib 3072 --max-concurrency 2" \
   --b-concurrent --out /tmp/digest
+python3.11 -I tools/reproducible_digest.py --serve old/apps/infernix-serve --b-serve build/apps/infernix-serve \
+  --models models.json --requests requests.json --route both --out /tmp/digest-builds
 ```
 
 `infernix_qwen3_5_calibrated_order_test` (host only) checks the Qwen3.5-122B-A10B's calibrated expert order: the

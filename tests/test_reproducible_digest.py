@@ -5,6 +5,8 @@ import json
 import pytest
 
 from tools import reproducible_digest as rd
+from tools.artifact.schema import ResourceSpec
+from tools.artifact.writer import ArtifactWriter
 
 
 def write_log(path, records):
@@ -54,3 +56,85 @@ def test_request_files_need_unique_labels_and_bodies(tmp_path):
         path.write_text(json.dumps(bad), encoding="utf-8")
         with pytest.raises(ValueError):
             rd.read_requests(path)
+
+
+def test_each_process_runs_its_own_build_on_the_chosen_route(tmp_path):
+    log = tmp_path / "b.jsonl"
+    argv = rd.serve_argv("new/infernix-serve", "m.infernix", "lossless", 18432, log, "off", "--kv-dtype bf16")
+    assert argv[:3] == ["new/infernix-serve", "m.infernix", "--lossless"]
+    assert "--reproducible" not in argv
+    assert argv[-2:] == ["--kv-dtype", "bf16"]
+    assert argv[argv.index("--request-log-jsonl") + 1] == str(log)
+
+
+def tiny_artifact(path, architecture):
+    with ArtifactWriter(path, [ResourceSpec("data", 16)],
+                        components={"text": {"config": {"architectures": [architecture]}, "resources": {"data": "data"}}},
+                        bindings={}) as writer:
+        writer.write_object("data", bytes(16))
+    return str(path)
+
+
+def test_an_artifact_whose_experts_stay_in_vram_gets_no_expert_state(tmp_path):
+    # infernix-serve refuses --expert-state for Inkling 2 (its experts stay in VRAM); the others take `off` or a file.
+    inkling = tiny_artifact(tmp_path / "inkling.infernix", "Inkling2LoopForCausalLM")
+    flash_next = tiny_artifact(tmp_path / "fn.infernix", "Qwen4ExpForCausalLM")
+    assert not rd.takes_expert_state(inkling)
+    assert rd.takes_expert_state(flash_next)
+    log = tmp_path / "a.jsonl"
+    assert "--expert-state" not in rd.serve_argv("serve", inkling, "reproducible", 18431, log, None, "")
+    argv = rd.serve_argv("serve", flash_next, "reproducible", 18431, log, "off", "")
+    assert argv[argv.index("--expert-state") + 1] == "off"
+
+
+def test_model_files_need_unique_labels_and_paths(tmp_path):
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps([{"label": "27b", "model": "a.infernix"},
+                                {"label": "fn", "model": "b.infernix", "args": "--ngram-volume b.ngram"}]),
+                    encoding="utf-8")
+    assert [m["label"] for m in rd.read_models(path)] == ["27b", "fn"]
+    for bad in ([], [{"label": "x"}], [{"label": "", "model": "m"}], [{"label": "x", "model": "m", "args": 3}],
+                [{"label": "x", "model": "m"}, {"label": "x", "model": "n"}]):
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            rd.read_models(path)
+
+
+def test_several_artifacts_and_routes_report_each_run(tmp_path, monkeypatch, capsys):
+    """Each artifact runs on each route with its own arguments in its own directory; a difference in any run exits 1,
+    a failure alone 2."""
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"label": "greedy", "body": {"messages": []}}]), encoding="utf-8")
+    models = tmp_path / "models.json"
+    models.write_text(json.dumps([{"label": "27b", "model": "a.infernix"},
+                                  {"label": "fn", "model": "b.infernix", "args": "--ngram-volume b.ngram"}]),
+                      encoding="utf-8")
+    calls = []
+
+    def fake(tag, args, out, model, route, serve, extra, port, warmup, reqs, at_once, cold):
+        calls.append((tag, out.relative_to(tmp_path).as_posix(), model, route, serve, extra.split()))
+        if model == "b.infernix" and route == "lossless" and fail:
+            raise RuntimeError("infernix-serve exited")
+        ids = [1, 2, 3] if not (tag == "b" and model == "b.infernix" and route == "reproducible") else [1, 2, 4]
+        log = out / f"{tag}.jsonl"
+        write_log(log, [done("greedy", ids)])
+        return log
+
+    monkeypatch.setattr(rd, "run_process", fake)
+    argv = ["reproducible_digest.py", "--serve", "old", "--b-serve", "new", "--models", str(models), "--requests",
+            str(requests), "--out", str(tmp_path / "out"), "--route", "both"]
+    fail = False
+    monkeypatch.setattr("sys.argv", argv)
+    assert rd.main() == 1
+    assert len(calls) == 8
+    assert ("b", "out/fn/lossless", "b.infernix", "lossless", "new", ["--ngram-volume", "b.ngram"]) in calls
+    assert ("a", "out/27b/reproducible", "a.infernix", "reproducible", "old", []) in calls
+    report = capsys.readouterr().out
+    assert "fn reproducible  greedy" in report and "DIFFERENT" in report
+    assert "3 of 4 runs the same; different: fn reproducible; failed: -" in report
+    fail = True
+    calls.clear()
+    assert rd.main() == 1  # the difference outranks the failure
+    models.write_text(json.dumps([{"label": "fn", "model": "b.infernix"}]), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", argv[:-2] + ["--route", "lossless"])
+    assert rd.main() == 2

@@ -8,15 +8,24 @@ committed output token ids (request_done.result.generated_token_ids of --request
 other requests (--b-warmup), so its prefix cache, captured graphs, expert placement and learned draft policies
 differ, and B may also run with fewer expert frames (--vram-headroom-mib), another RAM tier, another expert state
 and its requests at once (--b-concurrent, which needs --max-concurrency in B's arguments). Each process gets its
-own copy of --expert-state (or `off`; --b-cold: B always `off`), so no sidecar of the artifact is written.
+own copy of --expert-state (or `off`; --b-cold: B always `off`), so no sidecar of the artifact is written; an Inkling 2
+artifact, whose experts stay in VRAM, gets none (infernix-serve refuses the option there).
+
+Two builds: --b-serve gives process B another infernix-serve (an engine-wide refactor, build flag or toolchain change
+against the build before it), with the same --a/--b arguments or none. --route lossless runs both processes on the
+lossless route instead (--lossless; its bits never change between builds), reproducible (default) on --reproducible
+(its bits may change between engine versions, so a difference there is a finding to explain, not by itself a defect),
+both on each in turn. --models FILE compares several artifacts in one run, each in <out>/<label>/<route>: a JSON list
+of {"label": str, "model": str, "args": str}, args (optional) both processes' arguments for that artifact.
 
 Requests file: a JSON list of {"label": str, "body": {...}}, each body an OpenAI Chat Completions request (give
-sampled requests a "seed"); "stream" is forced off and "model" set to the server's own id (GET /v1/models). Exit status: 0 when every digest matches, 1 on a difference,
-2 on a failure to run.
+sampled requests a "seed"); "stream" is forced off and "model" set to the server's own id (GET /v1/models). Exit
+status: 0 when every digest matches, 1 on a difference (in any run), else 2 on a failure to run.
 
-py -3.11 -I tools/reproducible_digest.py --serve <infernix-serve> --model <artifact> --requests <file.json>
-    --out <dir> [--a "ARGS"] [--b "ARGS"] [--b-warmup <file.json>] [--b-concurrent] [--expert-state FILE]
-    [--b-cold] [--port 18431] [--timeout 1800]
+py -3.11 -I tools/reproducible_digest.py --serve <infernix-serve> (--model <artifact> | --models <file.json>)
+    --requests <file.json> --out <dir> [--a "ARGS"] [--b "ARGS"] [--b-serve <infernix-serve>]
+    [--route reproducible|lossless|both] [--b-warmup <file.json>] [--b-concurrent] [--expert-state FILE] [--b-cold]
+    [--port 18431] [--timeout 1800]
 """
 
 from __future__ import annotations
@@ -33,6 +42,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))  # the repository root (a -I run adds no script directory)
+from tools.artifact.reader import Artifact  # noqa: E402
 
 
 def read_requests(path: Path) -> list[dict]:
@@ -126,17 +138,47 @@ def wait_ready(port: int, process: subprocess.Popen, timeout: float) -> None:
     raise RuntimeError("infernix-serve was not ready in time")
 
 
-def run_process(tag: str, args: argparse.Namespace, extra: str, port: int, warmup: list[dict],
-                requests: list[dict], at_once: bool, cold: bool) -> Path:
-    out = Path(args.out)
+def takes_expert_state(model: str) -> bool:
+    """Whether infernix-serve takes --expert-state for the artifact: Inkling 2 keeps its experts in VRAM and refuses
+    it (read from the entry's directory, not its payload)."""
+    with Artifact(model) as artifact:
+        config = artifact.directory.components.get("text", {}).get("config", {})
+    return config.get("architectures") != ["Inkling2LoopForCausalLM"]
+
+
+def serve_argv(serve: str, model: str, route: str, port: int, log: Path, state: str | None, extra: str) -> list[str]:
+    """One process's command line: the route's flag, the request log, the expert state (None: none), then its own
+    arguments."""
+    return [serve, model, f"--{route}", "--port", str(port), "--request-log-jsonl", str(log),
+            *(["--expert-state", state] if state is not None else []), *extra.split()]
+
+
+def read_models(path: Path) -> list[dict]:
+    """--models: a JSON list of {"label": str, "model": str, "args": str}, args (optional) both processes' further
+    infernix-serve arguments for that artifact (an n-gram volume, a drafter)."""
+    models = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(models, list) or not models:
+        raise ValueError(f"{path}: expected a non-empty JSON list")
+    labels = set()
+    for item in models:
+        if (not isinstance(item, dict) or not isinstance(item.get("label"), str) or not item["label"]
+                or not isinstance(item.get("model"), str) or not isinstance(item.get("args", ""), str)):
+            raise ValueError(f"{path}: every model needs a label and a model path (args, if given, a string)")
+        if item["label"] in labels:
+            raise ValueError(f"{path}: label {item['label']!r} repeats")
+        labels.add(item["label"])
+    return models
+
+
+def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route: str, serve: str, extra: str,
+                port: int, warmup: list[dict], requests: list[dict], at_once: bool, cold: bool) -> Path:
     log = out / f"{tag}.jsonl"
     log.unlink(missing_ok=True)
-    state = "off"
-    if args.expert_state and not cold:
+    state = "off" if takes_expert_state(model) else None
+    if args.expert_state and not cold and state is not None:
         state = str(out / f"{tag}.expert-state")
         shutil.copyfile(args.expert_state, state)
-    argv = [args.serve, args.model, "--reproducible", "--port", str(port), "--request-log-jsonl", str(log),
-            "--expert-state", state, *extra.split()]
+    argv = serve_argv(serve, model, route, port, log, state, extra)
     require_free(port)
     with open(out / f"{tag}.serve.log", "w", encoding="utf-8") as stream:
         process = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT)
@@ -165,11 +207,16 @@ def run_process(tag: str, args: argparse.Namespace, extra: str, port: int, warmu
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--serve", required=True, help="the infernix-serve executable")
-    ap.add_argument("--model", required=True, help="the artifact (its first part)")
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument("--model", help="the artifact (its first part)")
+    which.add_argument("--models", type=Path, help="artifacts compared in turn (JSON list of label, model, args)")
     ap.add_argument("--requests", required=True, type=Path, help="the compared requests (JSON list)")
     ap.add_argument("--out", required=True, help="an existing directory for the logs")
     ap.add_argument("--a", default="", help="process A's further infernix-serve arguments (split at whitespace)")
     ap.add_argument("--b", default="", help="process B's further infernix-serve arguments (split at whitespace)")
+    ap.add_argument("--b-serve", help="process B's infernix-serve (another build); default --serve")
+    ap.add_argument("--route", choices=("reproducible", "lossless", "both"), default="reproducible",
+                    help="the route both processes run on (both: each artifact on each route)")
     ap.add_argument("--b-warmup", type=Path, help="requests process B serves first (JSON list)")
     ap.add_argument("--b-concurrent", action="store_true", help="B sends the compared requests at once")
     ap.add_argument("--expert-state", help="a state file each process starts from (a copy); default off")
@@ -186,19 +233,44 @@ def main() -> int:
         labels = [item["label"] for item in requests]
         if set(labels) & {item["label"] for item in warmup}:
             raise ValueError("a warm-up label repeats a compared label")
-        log_a = run_process("a", args, args.a, args.port, [], requests, False, False)
-        log_b = run_process("b", args, args.b, args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
-        a = digests_from_log(log_a, labels)
-        b = digests_from_log(log_b, labels)
-    except (OSError, ValueError, RuntimeError) as error:
+        models = read_models(args.models) if args.models else [{"label": "", "model": args.model}]
+    except (OSError, ValueError) as error:
         print(f"reproducible_digest: {error}", file=sys.stderr)
         return 2
-    differ = compare(a, b, labels)
-    for label in labels:
-        mark = "DIFFERENT" if label in differ else "same"
-        print(f"{label:24s} {a[label][1]:5d} / {b[label][1]:5d} tokens  {a[label][0][:16]}  {b[label][0][:16]}  {mark}")
-    print(f"{len(labels) - len(differ)} of {len(labels)} requests give the same digest in both processes")
-    return 1 if differ else 0
+    routes = ("reproducible", "lossless") if args.route == "both" else (args.route,)
+    differed, failed = [], []
+    for entry in models:
+        for route in routes:
+            title = " ".join(part for part in (entry["label"], route) if part)
+            # One run alone writes into --out; several each into <out>/<label>/<route>.
+            out = Path(args.out) if len(models) * len(routes) == 1 else Path(args.out, entry["label"] or "model", route)
+            both = entry.get("args", "")
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+                log_a = run_process("a", args, out, entry["model"], route, args.serve, f"{both} {args.a}", args.port,
+                                    [], requests, False, False)
+                log_b = run_process("b", args, out, entry["model"], route, args.b_serve or args.serve,
+                                    f"{both} {args.b}", args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
+                a = digests_from_log(log_a, labels)
+                b = digests_from_log(log_b, labels)
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"reproducible_digest: {title or 'run'}: {error}", file=sys.stderr)
+                failed.append(title)
+                continue
+            differ = compare(a, b, labels)
+            if differ:
+                differed.append(title)
+            for label in labels:
+                mark = "DIFFERENT" if label in differ else "same"
+                print(f"{title + '  ' if title else ''}{label:24s} {a[label][1]:5d} / {b[label][1]:5d} tokens  "
+                      f"{a[label][0][:16]}  {b[label][0][:16]}  {mark}")
+            print(f"{title + ': ' if title else ''}{len(labels) - len(differ)} of {len(labels)} requests give the same "
+                  "digest in both processes")
+    runs = len(models) * len(routes)
+    if runs > 1:
+        print(f"{runs - len(differed) - len(failed)} of {runs} runs the same; different: {', '.join(differed) or '-'}; "
+              f"failed: {', '.join(failed) or '-'}")
+    return 1 if differed else 2 if failed else 0
 
 
 if __name__ == "__main__":
