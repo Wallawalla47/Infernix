@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 using namespace infernix;
@@ -88,6 +89,21 @@ int run_cancellation_case() {
     return failures;
 }
 
+// A zero dimension before a negative one is still refused (the element count used to stop at the zero, CU-23).
+// Tensor's constructor refuses both, so the dimensions are written after it, as a view's arithmetic could.
+int run_negative_after_zero_case() {
+    try {
+        Tensor y(nullptr, DType::BF16, {1, 1}), x(nullptr, DType::BF16, {1, 1});
+        y.ne[0] = x.ne[0] = 0;
+        y.ne[1] = x.ne[1] = -1;
+        ops::residual_add(y, x, nullptr);
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
+    std::cout << "residual_add accepted a negative dimension after a zero one\n";
+    return 1;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(residual_add) {
@@ -103,6 +119,7 @@ INFERNIX_OP_TEST(residual_add) {
     failures += run_case("residual_add [2048,48]", 2048, 48, 202u);
     failures += run_case("residual_add [1152,128]", 1152, 128, 301u);
     failures += run_cancellation_case();
+    failures += run_negative_after_zero_case();
     std::cout << (failures ? "FAIL" : "OK") << " residual_add\n";
     return failures ? 1 : 0;
 }

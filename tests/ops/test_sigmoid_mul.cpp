@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 using namespace infernix;
@@ -113,6 +114,21 @@ int run_edge_case() {
     return failures;
 }
 
+// A zero dimension before a negative one is still refused (the element count used to stop at the zero, CU-23).
+// Tensor's constructor refuses both, so the dimensions are written after it, as a view's arithmetic could.
+int run_negative_after_zero_case() {
+    try {
+        Tensor gate(nullptr, DType::BF16, {1, 1}), x(nullptr, DType::BF16, {1, 1});
+        gate.ne[0] = x.ne[0] = 0;
+        gate.ne[1] = x.ne[1] = -1;
+        ops::sigmoid_mul(gate, x, nullptr);
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
+    std::cout << "sigmoid_mul accepted a negative dimension after a zero one\n";
+    return 1;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(sigmoid_mul) {
@@ -128,6 +144,7 @@ INFERNIX_OP_TEST(sigmoid_mul) {
     failures += run_case("sigmoid_mul [4096,17]", 4096, 17, 201u);
     failures += run_case("sigmoid_mul [4096,128]", 4096, 128, 301u);
     failures += run_edge_case();
+    failures += run_negative_after_zero_case();
     std::cout << (failures ? "FAIL" : "OK") << " sigmoid_mul\n";
     return failures ? 1 : 0;
 }

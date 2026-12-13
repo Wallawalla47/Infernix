@@ -12,19 +12,24 @@
 namespace infernix::ops {
 namespace {
 
+// Every dimension is checked before a zero one makes the count 0: a negative dimension after a zero one is refused.
 std::int64_t numel_allow_zero(const Tensor& t) {
-    std::int64_t total = 1;
+    bool zero      = false;
+    std::int64_t n = 1;
     for (int d = 0; d < 4; ++d) {
         if (t.ne[d] < 0) {
             throw std::invalid_argument("residual_add: y/x dimensions must be nonnegative");
         }
-        if (t.ne[d] == 0) { return 0; }
-        if (total > std::numeric_limits<std::int64_t>::max() / t.ne[d]) {
+        if (t.ne[d] == 0) {
+            zero = true;
+            continue;
+        }
+        if (n > std::numeric_limits<std::int64_t>::max() / t.ne[d]) {
             throw std::overflow_error("residual_add: tensor size overflows int64");
         }
-        total *= t.ne[d];
+        n *= t.ne[d];
     }
-    return total;
+    return zero ? 0 : n;
 }
 
 } // namespace

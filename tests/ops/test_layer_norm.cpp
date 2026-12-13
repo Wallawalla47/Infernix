@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,23 @@ int run_case(const char* label, std::int32_t rows, std::uint32_t seed, bool near
     return failures;
 }
 
+// A zero dimension before a negative one is still refused (the element count used to stop at the zero, CU-23).
+// Tensor's constructor refuses both, so the dimensions are written after it, as a view's arithmetic could.
+int run_negative_after_zero_case() {
+    try {
+        Tensor weight(nullptr, DType::BF16, {1}), bias(nullptr, DType::BF16, {1});
+        Tensor x(nullptr, DType::BF16, {1, 1}), out(nullptr, DType::BF16, {1, 1});
+        for (Tensor* t : {&weight, &bias, &x, &out}) { t->ne[0] = 0; }
+        x.ne[1]   = -1;
+        out.ne[1] = -1;
+        ops::layer_norm(x, weight, bias, 1e-5F, out, nullptr);
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
+    std::cout << "layer_norm accepted a negative dimension after a zero one\n";
+    return 1;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(layer_norm) {
@@ -113,6 +131,7 @@ INFERNIX_OP_TEST(layer_norm) {
     // registered width rather than adding a fictitious model shape.
     failures += run_case("layer_norm unaligned [1152,7]", 7, 3202U, false, true);
 
+    failures += run_negative_after_zero_case();
     std::cout << (failures ? "FAIL" : "OK") << " layer_norm correctness\n";
     return failures ? 1 : 0;
 }

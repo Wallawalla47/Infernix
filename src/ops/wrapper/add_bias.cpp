@@ -9,17 +9,22 @@
 namespace infernix::ops {
 namespace {
 
+// Every dimension is checked before a zero one makes the count 0: a negative dimension after a zero one is refused.
 std::int64_t checked_numel(const Tensor& t) {
+    bool zero      = false;
     std::int64_t n = 1;
     for (int i = 0; i < 4; ++i) {
         if (t.ne[i] < 0) { throw std::invalid_argument("add_bias: negative dimension"); }
-        if (t.ne[i] == 0) { return 0; }
+        if (t.ne[i] == 0) {
+            zero = true;
+            continue;
+        }
         if (n > std::numeric_limits<std::int64_t>::max() / t.ne[i]) {
             throw std::overflow_error("add_bias: tensor size overflows int64");
         }
         n *= t.ne[i];
     }
-    return n;
+    return zero ? 0 : n;
 }
 
 } // namespace

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 using namespace infernix;
@@ -64,6 +65,23 @@ int run_case(const char* label, std::int32_t rows, std::int32_t columns, std::ui
     return failures;
 }
 
+// A zero dimension before a negative one is still refused (the element count used to stop at the zero, CU-23).
+// Tensor's constructor refuses both, so the dimensions are written after it, as a view's arithmetic could.
+int run_negative_after_zero_case() {
+    try {
+        Tensor bias(nullptr, DType::BF16, {1});
+        Tensor x(nullptr, DType::BF16, {1, 1});
+        bias.ne[0] = 0;
+        x.ne[0]    = 0;
+        x.ne[1]    = -1;
+        ops::add_bias(bias, x, nullptr);
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
+    std::cout << "add_bias accepted a negative dimension after a zero one\n";
+    return 1;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(add_bias) {
@@ -79,6 +97,7 @@ INFERNIX_OP_TEST(add_bias) {
     // The BF16x2 route (an even width that is not a multiple of 8) and the scalar route (odd).
     failures += run_case("add_bias [1154,33]", 1154, 33, 401u);
     failures += run_case("add_bias [1151,7]", 1151, 7, 501u);
+    failures += run_negative_after_zero_case();
     std::cout << (failures ? "FAIL" : "OK") << " add_bias\n";
     return failures ? 1 : 0;
 }
