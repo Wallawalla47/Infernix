@@ -25,8 +25,9 @@ __device__ __forceinline__ bool sparse_moe_ranked_better(const SparseMoeRankedVa
 // Merges the descending run of each lane with the run of its xor partner and keeps the better
 // half. The eight exchanges of a step do not depend on each other, so the warp reaches the
 // warp-wide top-8 in five merge steps instead of eight dependent reduction rounds. Ranking is a
-// total order over distinct expert ids, so the selected set and its order are the same as the
-// ones any other correct selection produces.
+// total order over distinct expert ids (no value is NaN: sparse_moe_select_top8_warp ranks a NaN logit
+// as -inf), so the selected set and its order are the same as the ones any other correct selection
+// produces.
 __device__ __forceinline__ void
 sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
 #pragma unroll
@@ -75,6 +76,17 @@ __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores,
     for (int item = 0; item < kSparseMoeTopK; ++item) {
         const int id = lane + item * 32;
         local[item]  = {sparse_moe_bf16_logit(scores[id]), id};
+    }
+    // A NaN logit (a NaN hidden state or weight) ranks as -inf, tied with -inf by the lower id: the offloaded
+    // router's rule (offloaded_sparse_moe/cuda/moe_layer.cu, route_column), which keeps the ranking a total order.
+    // NaN compared as never better, so the insertion sort and the merges could drop a finite expert of the top
+    // eight (30 of 256 one-NaN columns, candidates CU-09, 2026-12-13). One select each once every logit is loaded
+    // (route_column's measured placement: selects beside the loads serialized them); finite logits select as before.
+    // Fewer than eight finite logits: the rest of the eight are the lowest -inf ids, at weight 0; none finite (every
+    // logit NaN): ids 0-7 at NaN weights, as the offloaded router gives.
+#pragma unroll
+    for (int item = 0; item < kSparseMoeTopK; ++item) {
+        if (isnan(local[item].value)) { local[item].value = -INFINITY; }
     }
 #pragma unroll
     for (int i = 1; i < kSparseMoeTopK; ++i) {

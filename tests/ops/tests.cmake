@@ -348,6 +348,11 @@ infernix_add_family_op_test(infernix_prepare_masked_block_test FAMILY elementwis
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES infernix_ops)
 
+# The resident sparse-MoE router's top-8 selection against an exact oracle (BF16 logits, a NaN ranked as -inf, ties to
+# the lower id): finite, tied and NaN columns (candidates CU-09).
+infernix_add_family_op_test(infernix_sparse_moe_route_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe_route.cu")
+
 infernix_add_family_op_test(infernix_sparse_moe_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe.cpp"
   LIBRARIES infernix_ops)
