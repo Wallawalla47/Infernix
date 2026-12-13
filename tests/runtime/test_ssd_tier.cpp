@@ -528,13 +528,13 @@ void test_write_budget(const std::filesystem::path& directory) {
     using Clock      = SsdWriteBudget::Clock;
     const auto start = Clock::time_point{std::chrono::hours(1000)};
     SsdWriteBudget selective(1000, directory / "selective.txt", start);
-    require(selective.available_bytes() == 1000, "a budget without a saved level starts full");
+    require(selective.available_bytes(start) == 1000, "a budget without a saved level starts full");
     // Ten candidates of 50 bytes worth 1..10, all written while the bucket is at least half full.
     for (int value = 1; value <= 10; ++value) {
         require(selective.admit(value, 50, true, start), "at least half full: every candidate is written");
         selective.charge(50);
     }
-    require(selective.available_bytes() == 500, "charged");
+    require(selective.available_bytes(start) == 500, "charged");
     selective.charge(100); // 400 left: fill 0.4, the best 80 % by bytes of the recent candidates
     require(!selective.admit(2.0, 50, false, start), "a candidate below the best 80 % is passed over");
     require(selective.admit(3.0, 50, false, start), "one inside it is written");
@@ -546,7 +546,7 @@ void test_write_budget(const std::filesystem::path& directory) {
     SsdWriteBudget oversized(1000, directory / "oversized.txt", start);
     require(oversized.admit(1.0, 1500, true, start), "an oversized candidate is written from a full bucket");
     oversized.charge(1500);
-    require(oversized.available_bytes() == 0, "it takes the whole bucket");
+    require(oversized.available_bytes(start) == 0, "it takes the whole bucket");
     require(!oversized.admit(1.0, 1500, false, start + std::chrono::minutes(59)),
             "an oversized candidate waits for a full bucket");
     require(oversized.admit(1.0, 1500, false, start + std::chrono::minutes(61)), "and is written once it is full again");
@@ -555,21 +555,21 @@ void test_write_budget(const std::filesystem::path& directory) {
     SsdWriteBudget budget(1000, state, start);
     budget.charge(900);
     const auto later = start + std::chrono::minutes(30);
-    require(budget.admit(1.0, 50, false, later) && budget.available_bytes() == 600, "half an hour refills half the budget");
+    require(budget.admit(1.0, 50, false, later) && budget.available_bytes(later) == 600, "half an hour refills half the budget");
     budget.save(later);
     SsdWriteBudget restarted(1000, state, later + std::chrono::minutes(15));
-    require(restarted.available_bytes() == 850, "a restart keeps the level and refills from when it was saved");
+    require(restarted.available_bytes(later + std::chrono::minutes(15)) == 850, "a restart keeps the level and refills from when it was saved");
     SsdWriteBudget capped(1000, state, later + std::chrono::hours(2));
-    require(capped.available_bytes() == 1000, "the bucket holds at most an hour");
+    require(capped.available_bytes(later + std::chrono::hours(2)) == 1000, "the bucket holds at most an hour");
     // A clock that was ahead when the level was saved, then set back: refill runs from the new time.
     SsdWriteBudget ahead(1000, state, later - std::chrono::hours(5));
-    require(ahead.available_bytes() == 600, "a level saved in the future is kept as it was");
+    require(ahead.available_bytes(later - std::chrono::hours(5)) == 600, "a level saved in the future is kept as it was");
     ahead.charge(600);
     require(ahead.admit(1.0, 100, false, later - std::chrono::hours(5) + std::chrono::minutes(6)),
             "a level saved in the future refills from now, not from its saved time");
     ahead.save(later - std::chrono::hours(5) + std::chrono::minutes(6));
     SsdWriteBudget back(1000, state, later - std::chrono::hours(5) + std::chrono::minutes(12));
-    require(back.available_bytes() == 200, "the save after a clock set back records the new time");
+    require(back.available_bytes(later - std::chrono::hours(5) + std::chrono::minutes(12)) == 200, "the save after a clock set back records the new time");
     bool refused = false;
     try {
         SsdWriteBudget empty(0, state, start);
@@ -577,6 +577,73 @@ void test_write_budget(const std::filesystem::path& directory) {
         refused = true;
     }
     require(refused, "a budget needs a positive hourly size");
+    // The level as of a time refills without an offer (RX-17: a tier blocked by its budget offers nothing).
+    SsdWriteBudget idle(3600, directory / "idle.txt", start);
+    idle.charge(3600);
+    require(idle.available_bytes(start + std::chrono::seconds(10)) == 10, "the level refills with time alone");
+    require(idle.available_bytes(start + std::chrono::hours(3)) == 3600, "up to a full bucket");
+    // A charge takes at most the level and returns what it took; a refund gives back at most a full bucket.
+    SsdWriteBudget reserve(1000, directory / "reserve.txt", start);
+    require(reserve.charge(1500) == 1000 && reserve.available_bytes(start) == 0, "a charge takes at most the level");
+    reserve.refund(5000);
+    require(reserve.available_bytes(start) == 1000, "a refund fills at most the bucket");
+    require(reserve.charge(700) == 700 && reserve.available_bytes(start) == 300, "a charge within the level");
+}
+
+// A tier blocked by its write budget writes again once the budget has refilled, with no snapshot published in
+// between (RX-17: it compared the level as stored at the block, which nothing refilled, so a quiet tier with
+// unwritten content never wrote). The budget's saved state starts it empty (stamped an hour ahead: a level saved in
+// the future refills from the budget's construction, so the test's own setup time does not count); the rate refills
+// a 128 KiB image in 0.45 s and the retry's bytes well inside the sleep. Then an image larger than the whole bucket,
+// blocked just below full: written once the bucket is full (the retry threshold stops at a full bucket; the stored
+// level plus the image never reached it).
+void test_budget_refill_retry(const std::filesystem::path& directory) {
+    const auto save_level = [](const std::filesystem::path& dir, std::uint64_t level) {
+        std::filesystem::create_directories(dir);
+        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                (SsdWriteBudget::Clock::now() + std::chrono::hours(1)).time_since_epoch())
+                                .count();
+        std::ofstream(dir / "infernix-ssd-write-budget.txt") << "infernix-ssd-write-budget " << level << ' ' << millis
+                                                              << '\n';
+    };
+    {
+        const auto dir = directory / "refill";
+        save_level(dir, 0);
+        Backend backend;
+        PrefixCacheIndex index(config(), backend);
+        const std::uint64_t per_hour = std::uint64_t{1} << 30; // about 0.29 MiB a second
+        SsdTier tier(dir, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, per_hour);
+        (void)publish(index, backend, 81, 2);
+        (void)publish(index, backend, 82, 3);
+        (void)tier.poll(index);
+        require(!tier.busy() && tier.counters().image_writes == 0, "an empty budget writes nothing");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        (void)tier.poll(index);
+        require(tier.busy() || tier.counters().image_writes >= 1, "the refilled budget writes at the same epoch");
+        settle(tier, index);
+        require(tier.counters().image_writes >= 1, "and the write lands");
+        tier.drain(index);
+        index.check_invariants();
+    }
+    {
+        const auto dir = directory / "oversized";
+        const std::uint64_t per_hour = 3600U * 30U; // 30 bytes a second; an image (128 KiB or more) exceeds it
+        save_level(dir, per_hour - 15U); // half a second short of full
+        Backend backend;
+        PrefixCacheIndex index(config(), backend);
+        SsdTier tier(dir, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, per_hour);
+        (void)publish(index, backend, 83, 2);
+        (void)publish(index, backend, 84, 3);
+        (void)tier.poll(index);
+        if (tier.counters().image_writes == 0 && !tier.busy()) { // just below full when it was offered
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            (void)tier.poll(index);
+        }
+        require(tier.busy() || tier.counters().image_writes >= 1, "an image larger than the bucket is written from full");
+        settle(tier, index);
+        tier.drain(index);
+        index.check_invariants();
+    }
 }
 
 // A refused write-back is tried again without anything else waking the caller (§5.7): the candidates are
@@ -992,6 +1059,7 @@ int main() {
     int status = 0;
     try {
         test_write_budget(directory);
+        test_budget_refill_retry(directory / "budget-refill");
         test_codec();
         if (const char* dump = std::getenv("INFERNIX_TEST_CODEC_DUMP"); dump != nullptr && *dump != '\0') { bench_codec(dump); }
         test_packed_tier(directory / "packed");

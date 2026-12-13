@@ -165,6 +165,9 @@ private:
         Phase phase              = Phase::Io;
         Staging staging;              // the codec stream (packed images)
         std::size_t stream_bytes = 0; // its encoded length
+        // A write-back's bytes taken from the write budget at admission and not yet settled (issue_write settles
+        // them to the bytes it writes; a job that ends unwritten gives them back).
+        std::uint64_t budget_taken = 0;
         // Codec-thread tasks of a promotion still running: its decode parts and the zero fill of the image
         // slabs its SSD copy leaves out. It lands once its reads are done (`read_done`) and none is left.
         std::atomic<std::uint32_t> parts{0};
@@ -189,6 +192,8 @@ private:
     // A promotion's reads have finished (`ok`): it lands now, or once its codec-thread tasks have.
     void reads_finished(PrefixCacheIndex& index, std::uint64_t tag, Job& job, bool ok);
     [[nodiscard]] bool budget_still_blocked(const PrefixCacheIndex& index) const noexcept;
+    // Gives back a job's unsettled budget bytes (a write that ends unwritten).
+    void release_budget(Job& job) noexcept;
     [[nodiscard]] DirectScratchFile::Batch batch(std::uint64_t tag, DirectScratchFile::Op op, Job& job) const;
     // A promotion's reads against the hashes the previous run saved; false when a slab differs.
     [[nodiscard]] bool verify_kept(const Job& job);

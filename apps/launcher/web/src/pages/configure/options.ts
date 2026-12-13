@@ -230,7 +230,7 @@ const PREFIX_CACHE: FormSection = {
       kind: "text",
       flag: "--ssd-context-gib-per-hour",
       label: "SSD prefix cache writes (GiB an hour)",
-      help: "Write budget for the SSD tier: at most this many GiB written in any hour (default 8; kept across restarts). \"unlimited\" writes everything.",
+      help: "Write budget for the SSD tier: this many GiB written an hour on average (default 8; kept across restarts). A full bucket of an hour's bytes can let up to twice that through in one hour. \"unlimited\" writes everything.",
       usage: "Lower it to spare the SSD at the cost of cache hits: once half an hour's budget is spent, only the snapshots most likely to save the most prefill are written.",
       placeholder: "8 (default)",
     },

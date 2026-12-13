@@ -36,11 +36,14 @@ SsdWriteBudget::SsdWriteBudget(std::uint64_t bytes_per_hour, std::filesystem::pa
     }
 }
 
-void SsdWriteBudget::refill(Clock::time_point now) noexcept {
+double SsdWriteBudget::level_at(Clock::time_point now) const noexcept {
     const double seconds = seconds_between(last_, now);
-    if (seconds > 0.0) {
-        level_ = std::min(static_cast<double>(bytes_per_hour_), level_ + seconds * static_cast<double>(bytes_per_hour_) / kHourSeconds);
-    }
+    if (seconds <= 0.0) { return level_; }
+    return std::min(static_cast<double>(bytes_per_hour_), level_ + seconds * static_cast<double>(bytes_per_hour_) / kHourSeconds);
+}
+
+void SsdWriteBudget::refill(Clock::time_point now) noexcept {
+    level_ = level_at(now);
     // A clock set back refills from its new time rather than waiting for it to pass the old one.
     last_ = now;
 }
@@ -75,18 +78,24 @@ bool SsdWriteBudget::admit(double value, std::uint64_t bytes, bool first, Clock:
     return value >= threshold(2.0 * fill);
 }
 
-void SsdWriteBudget::charge(std::uint64_t bytes) noexcept { level_ = std::max(0.0, level_ - static_cast<double>(bytes)); }
+std::uint64_t SsdWriteBudget::charge(std::uint64_t bytes) noexcept {
+    const double taken = std::min(level_, static_cast<double>(bytes));
+    level_ -= taken;
+    return static_cast<std::uint64_t>(taken);
+}
 
-std::uint64_t SsdWriteBudget::available_bytes() const noexcept { return static_cast<std::uint64_t>(level_); }
+void SsdWriteBudget::refund(std::uint64_t bytes) noexcept {
+    level_ = std::min(static_cast<double>(bytes_per_hour_), level_ + static_cast<double>(bytes));
+}
+
+std::uint64_t SsdWriteBudget::available_bytes(Clock::time_point now) const noexcept {
+    return static_cast<std::uint64_t>(level_at(now));
+}
 
 void SsdWriteBudget::save(Clock::time_point now) const noexcept {
     try {
         // The level as of `now` (refill is a pure function of time, so saving it is the same as refilling).
-        double level         = level_;
-        const double seconds = seconds_between(last_, now);
-        if (seconds > 0.0) {
-            level = std::min(static_cast<double>(bytes_per_hour_), level + seconds * static_cast<double>(bytes_per_hour_) / kHourSeconds);
-        }
+        const double level = level_at(now);
         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
         std::filesystem::path temporary = state_file_;
         temporary += ".tmp";

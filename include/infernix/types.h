@@ -727,8 +727,10 @@ struct ContextCacheOptions {
     // needs the cache and a Host tier. Every model's prefix cache supports it.
     std::uint64_t ssd_capacity_bytes = 0;
     std::filesystem::path ssd_directory;
-    // The SSD tier's write budget: at most this many bytes written in any hour, as a bucket of one hour's
-    // bytes that refills continuously and keeps its level across restarts in ssd_directory. While it is
+    // The SSD tier's write budget: this many bytes written an hour on average, as a bucket of one hour's bytes
+    // that refills continuously at that rate (so a full bucket can pass up to twice it within one hour, and a
+    // snapshot larger than the bucket is written only from full) and keeps its level across restarts in
+    // ssd_directory (saved every minute and at exit). While it is
     // more than half full every snapshot the Host tier gives up is written; below that only those
     // expected to save the most prefill. 0 (the default) resolves to kDefaultSsdWriteBytesPerHour;
     // kSsdWritesUnlimited writes everything.

@@ -38,12 +38,17 @@ public:
     // per byte, any positive scale); `first` records it among the recent candidates (once per offer).
     [[nodiscard]] bool admit(double value, std::uint64_t bytes, bool first, Clock::time_point now);
     // A write of `bytes` was submitted.
-    void charge(std::uint64_t bytes) noexcept;
+    // Takes `bytes` (at most the level: the bucket holds no debt) and returns what it took.
+    std::uint64_t charge(std::uint64_t bytes) noexcept;
+    // Gives back bytes taken by charge() and not written (at most a full bucket).
+    void refund(std::uint64_t bytes) noexcept;
     // Writes the level and time to the state file (best effort: a failure keeps serving).
     void save(Clock::time_point now) const noexcept;
 
     [[nodiscard]] std::uint64_t bytes_per_hour() const noexcept { return bytes_per_hour_; }
-    [[nodiscard]] std::uint64_t available_bytes() const noexcept;
+    // The bytes that may be written as of `now`: the stored level refilled to that time (the level itself refills
+    // only when admit() runs, which a tier blocked by its budget does not call).
+    [[nodiscard]] std::uint64_t available_bytes(Clock::time_point now) const noexcept;
 
 private:
     struct Offer {
@@ -53,6 +58,7 @@ private:
     static constexpr std::size_t kRecent = 256;
 
     void refill(Clock::time_point now) noexcept;
+    [[nodiscard]] double level_at(Clock::time_point now) const noexcept;
     [[nodiscard]] double threshold(double share) const;
 
     std::uint64_t bytes_per_hour_ = 0;

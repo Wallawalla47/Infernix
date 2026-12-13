@@ -678,7 +678,8 @@ Write policy (2026-11-06/07, the owner's request to cut SSD writes; measurements
   about 7.65 bits a byte).
 - The write budget (`--ssd-context-gib-per-hour N|unlimited`,
   `ContextCacheOptions::ssd_write_bytes_per_hour`, default 8 GiB an hour, `SsdWriteBudget`): a bucket
-  of one hour's bytes that refills continuously, whose level is kept across restarts in
+  of one hour's bytes that refills continuously at that rate (so it bounds the long-run rate, not each hour:
+  from full up to twice the hour's bytes can pass within one hour), whose level is kept across restarts in
   `--ssd-context-dir` (`infernix-ssd-write-budget.txt`, saved every minute and at exit), so model
   switches do not refill it. While the bucket is at least half full every candidate is written; below
   that, a candidate is written when its expected value is within the best (2 x fill) share, by bytes,
@@ -687,9 +688,15 @@ Write policy (2026-11-06/07, the owner's request to cut SSD writes; measurements
   GDSF value density (`(1 + hits) x seconds saved per byte`) times the share of its kind's written
   images read back so far (one in two before any). A rule that spent at the budget's sustained rate on
   the most valuable candidates from the start wrote less but kept fewer cache hits (the value density
-  favours early taps, which are rarely read back; §16.9). A scan the budget declined entirely is not
-  repeated until a snapshot is
-  published or the budget allows another image, and the idle Engine is not woken for it. The
+  favours early taps, which are rarely read back; §16.9). A write-back takes its raw bytes from the
+  budget when it is admitted and settles to the bytes it writes when it is submitted (a packed image gives
+  back what it saved; one that ends unwritten gives back all): a packed image is charged only after its
+  encode otherwise, and a write admitted meanwhile spent the same bytes (RX-19, 2026-12-13). A scan the
+  budget declined entirely is not repeated until a snapshot is published or the budget, refilled to the
+  time of the poll, has gained the largest image's bytes since it blocked, or is full (an image larger than
+  the bucket is written only from full); the idle Engine is not woken for it (until 2026-12-13 the check read
+  the level as of the last offer, which nothing refilled while blocked: a quiet tier never wrote again
+  until a snapshot was published; RX-17). The
   `throughput` record reports the budget's size and level, the snapshots passed over and the write
   policy's own time.
 
