@@ -1759,6 +1759,7 @@ struct MediaCacheSummary {
     std::uint64_t misses             = 0;
     std::uint64_t singleflight_waits = 0;
     std::uint64_t evictions          = 0;
+    // Built media not retained: larger than the cache, or (rarely) its retention failed to allocate.
     std::uint64_t oversize_bypasses  = 0;
 };
 

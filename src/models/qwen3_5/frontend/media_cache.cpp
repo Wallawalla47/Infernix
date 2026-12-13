@@ -169,6 +169,28 @@ struct MediaPreprocessCache::Impl {
             : capacity_bytes(retained_capacity),
               account(std::make_shared<MemoryAccount>(live_capacity)) {}
 
+        // Retains `media` (bytes <= capacity_bytes) at the hot end, then evicts from the cold end until the retained
+        // bytes fit; the new entry is never evicted (it alone fits). The map's node and the list's are both allocated
+        // before the entry is charged, and a failure in either takes the other back, so the two structures always
+        // hold the same keys (RX-27: a list node without its map entry ended the process at its eviction). False,
+        // and nothing changed, when `key` is already retained.
+        bool retain_locked(const MediaCacheKey& key, const PreparedMedia& media, std::size_t bytes) {
+            auto [slot, inserted] = ready.try_emplace(key);
+            if (!inserted) { return false; }
+            try {
+                slot->second.media = media;
+                lru.push_front(key);
+            } catch (...) {
+                ready.erase(slot);
+                throw;
+            }
+            slot->second.bytes = bytes;
+            slot->second.lru   = lru.begin();
+            retained_bytes += bytes;
+            while (retained_bytes > capacity_bytes && evict_one_locked()) {}
+            return true;
+        }
+
         bool evict_one_locked() {
             if (lru.empty()) { return false; }
             const MediaCacheKey key = lru.back();
@@ -192,6 +214,7 @@ struct MediaPreprocessCache::Impl {
         std::uint64_t misses             = 0;
         std::uint64_t singleflight_waits = 0;
         std::uint64_t evictions          = 0;
+        // Built media not retained: larger than the cache, or (rarely) its retention failed to allocate.
         std::uint64_t oversize_bypasses  = 0;
     };
 
@@ -322,9 +345,10 @@ PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& key,
         pending.disposition = MediaCacheDisposition::Producer;
     }
 
-    const auto checkpoint = [control] { check_preparation_control(control); };
     try {
-        auto state  = impl_->state;
+        // Inside the rollback: a copy of `control` that throws must not leave the flight published with no build.
+        const auto checkpoint = [control] { check_preparation_control(control); };
+        auto state            = impl_->state;
         auto flight = pending.flight;
         (void)impl_->workers->submit(
             [state = std::move(state), key, control, builder = std::move(builder),
@@ -338,23 +362,18 @@ PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& key,
                     // reaches the producer through its own await, not every waiter's.
                     built = builder();
                     const std::size_t bytes = payload_bytes(built);
-                    {
+                    // Retaining it is the cache's own bookkeeping, not the media: a failure there (an allocation)
+                    // leaves the cache as it was, and the built media still answers this flight.
+                    try {
                         std::lock_guard lock(state->mutex);
                         if (bytes <= state->capacity_bytes) {
-                            while (state->retained_bytes > state->capacity_bytes - bytes) {
-                                if (!state->evict_one_locked()) { break; }
-                            }
-                            if (state->retained_bytes <= state->capacity_bytes - bytes) {
-                                state->lru.push_front(key);
-                                state->ready.emplace(key,
-                                                     Impl::Ready{built, bytes, state->lru.begin()});
-                                state->retained_bytes += bytes;
-                            } else {
-                                ++state->oversize_bypasses;
-                            }
+                            (void)state->retain_locked(key, built, bytes);
                         } else {
                             ++state->oversize_bypasses;
                         }
+                    } catch (...) {
+                        std::lock_guard lock(state->mutex);
+                        ++state->oversize_bypasses;
                     }
                     flight->bytes = bytes;
                 } catch (...) {

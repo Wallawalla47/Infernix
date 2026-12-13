@@ -86,6 +86,12 @@ infernix_add_test(infernix_qwen3_5_frontend_test CPU
   NEEDS_SOURCE_DIR
   LIBRARIES infernix_engine infernix_core infernix::json)
 
+# RX-27: the media cache's retention under a failed allocation at every point it reaches (this binary replaces
+# operator new; host only).
+infernix_add_test(infernix_qwen3_5_media_cache_faults_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_media_cache_faults.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
 # The reasoning-loop guard's repeated-passage measure (CPU only).
 infernix_add_test(infernix_qwen3_5_reasoning_loop_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"
