@@ -888,6 +888,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         experts.split_stream = overlap_.split_stream;
         experts.split_events = overlap_.split_events;
     }
+    // The branch a graphed DFlash2 commit runs its fold, tails and PLE commit on, beside the drafter's context
+    // (commit_body; resident experts only).
+    if (options_.resident_experts) {
+        CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.commit_stream, cudaStreamNonBlocking, side_priority));
+        for (auto& event : overlap_.commit_events) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+    }
     // The prefill chunk the expert cache can lend a wide workspace for, from the frames the
     // cache would start with now (sized below with the same demand, after the allocations
     // between); before the SSD tier, whose tickets are sized by the chunk.

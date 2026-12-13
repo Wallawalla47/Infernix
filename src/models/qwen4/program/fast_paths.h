@@ -131,6 +131,11 @@ struct A8Routes {
     // normalized values on int8 tensor cores (ops::hyper_connection_mix under ops::LinearRoutes::Q8Int8), ahead of the
     // default route's BF16 operand.
     bool hc_prefill = false;
+    // Decode and verification calls: Qwen4-35B-A3B Dense8's BF16 QSA parents [9,856, 2,048] read through their Q8
+    // copies (execution::Parameters' parent_q8 copies, which its prompt calls read too), on 16-bit activations: an
+    // 8-bit weight route, not an 8-bit activation route, so neither any() nor decode_routes() counts it (the
+    // shared expert keeps its early fork).
+    bool qsa_parent_q8 = false;
     // NVIDIA's W4A4 banks (MoeConfig::a4_native) run as 16-bit banks under the option: nvfp4_experts and
     // experts_prefill in prompt calls alone, their decode and verification calls on the exact 16-bit route (owner,
     // 2026-12-05; ForwardFastPaths::a8_experts_prompts_only).

@@ -43,7 +43,7 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
     StreamSpan span(*this, streamed, streamed && split_policy_ && batch * width <= split_columns());
     // Its fallback allocation can fail the call (RecoverableExecutionError). The plan reads the split flag.
     wide.emplace(*this, batch * width, testing::WideSite::Call,
-                 batch * width > plan_.static_columns ? planned_call(batch * width, chunk) : 0);
+                 batch * width > plan_.static_columns ? planned_call(batch, width, logit_columns, chunk) : 0);
     forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed);
     if (dflash2_) { dflash2_call_context(batch, width); }
     span.end();

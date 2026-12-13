@@ -952,7 +952,8 @@ struct EngineOptions {
     // the 8-bit route in place of their 4-bit one (the engine warns at launch, as for expert_a16_activations).
     // Qwen4-35B-A3B (prompt calls alone): the NVFP4 experts on two A4 terms, Dense8's wide Q8 dense projections and
     // hyper-connection mixers on one int8 code per value (int8 tensor cores), and FP8 experts' wide jobs on one MXFP8
-    // term. Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
+    // term; Dense8's BF16 attention parents through 8-bit copies made at load, which its decode and verification calls
+    // read too (on 16-bit activations). Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
     // Qwen3.8-Flash-Next FP8 import), the reproducible route and the lossless route refuse it.
     bool a8_activations                = false;
     // 8-bit weights (--q8-weights; approximate, opt-in, never a default): BF16 projections converted at load to Q8
@@ -2614,6 +2615,9 @@ struct RuntimeStats {
     // Units that ran out of device memory, recovered by failing the running and paused requests while the
     // Engine kept serving (cumulative).
     std::uint64_t device_memory_recoveries = 0;
+    // Units whose workspace arena was too small for them (a plan that missed an allocation, ArenaExhausted),
+    // recovered the same way (cumulative). Any is a defect to report.
+    std::uint64_t workspace_overflow_recoveries = 0;
     std::uint64_t preemptions               = 0;
     std::uint64_t snapshot_restores         = 0;
     std::uint64_t replay_restores           = 0;

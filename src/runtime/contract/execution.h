@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "runtime/contract/request.h"
 #include "runtime/contract/timing.h"
@@ -29,13 +30,15 @@ public:
 };
 
 // Inside a catch: rethrows the exception in flight with `context` before its message. The kinds the Engine
-// recovers from (DeviceMemoryExhausted, RecoverableExecutionError) keep their kind, so a layer's context never
-// turns a recoverable failure into a fatal one; any other std::exception becomes a std::runtime_error.
+// recovers from (DeviceMemoryExhausted, ArenaExhausted, RecoverableExecutionError) keep their kind, so a layer's
+// context never turns a recoverable failure into a fatal one; any other std::exception becomes a std::runtime_error.
 [[noreturn]] inline void rethrow_with_context(const std::string& context) {
     try {
         throw;
     } catch (const DeviceMemoryExhausted& error) {
         throw DeviceMemoryExhausted(context + error.what());
+    } catch (const ArenaExhausted& error) {
+        throw ArenaExhausted(error, context.c_str());
     } catch (const RecoverableExecutionError& error) {
         throw RecoverableExecutionError(context + error.what());
     } catch (const std::exception& error) {
@@ -122,6 +125,17 @@ inline void request_memory_fault(std::uint64_t after) noexcept {
     // already running when the swept request returned could admit the next request and fail it with what is left.
     if (after == 0) { ::infernix::testing::disarm_memory_exhausted_everywhere(); }
     memory_fault_request().store(after == 0 ? kMemoryFaultDisarm : after);
+}
+// Workspace overflow injection, as request_memory_fault: the worker arms its own thread at the same point
+// (infernix::testing::arm_arena_exhausted_here), so the `after`-th later DeviceArena allocation of the work it runs
+// throws ArenaExhausted. 0 disarms at once. Process-wide.
+inline std::atomic<std::uint64_t>& arena_fault_request() noexcept {
+    static std::atomic<std::uint64_t> request{0};
+    return request;
+}
+inline void request_arena_fault(std::uint64_t after) noexcept {
+    if (after == 0) { ::infernix::testing::disarm_arena_exhausted_everywhere(); }
+    arena_fault_request().store(after == 0 ? kMemoryFaultDisarm : after);
 }
 // A device failure inside the Program's finish or abort call (a request's release): the Engine arms its thread just
 // before the next such call, so the `after`-th CUDA_CHECK of that call throws DeviceMemoryExhausted, and disarms after

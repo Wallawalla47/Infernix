@@ -513,7 +513,7 @@ ends pending context and model transactions, then releases resident/paused resou
 and finally completes every response. Internal state corruption must not be interpreted as a cache
 miss.
 
-Two classes of execution failure are recoverable. `runtime::RecoverableExecutionError`, which a
+Three classes of execution failure are recoverable. `runtime::RecoverableExecutionError`, which a
 Program raises after a stable boundary when a unit's inputs were unavailable rather than its state
 corrupted (Qwen3.8-Flash-Next: an expert record that could not be read, or a host expert service that
 missed its heartbeat); the Engine raises it itself for the capacity contract error
@@ -523,7 +523,13 @@ memory (`cudaErrorMemoryAllocation`: an allocation, a kernel's first launch, whi
 lazily, or a synchronization the driver could not page the work in for), which `CUDA_CHECK` throws
 wherever the call is, so in the middle of a unit. That error is not sticky: the Engine first waits
 for the device's enqueued work (`settle_after_memory_exhausted`) and aborts if the device then reports
-any other error. For both, the Engine fails the requests holding lanes, the paused requests and a
+any other error. And `ArenaExhausted` (`core/arena.h`): a workspace arena too small for an allocation,
+which is a planning defect (GitHub #115: a plan that missed a trimmed layer's allocations) and is raised
+wherever the allocation is, also in the middle of a unit. The arena refuses before anything is written past
+it, so only the unit's own lanes hold its partial work; `rethrow_with_context` keeps its kind, and the
+Engine settles the device as for an out-of-memory error, then recovers. Its requests fail with an internal
+error, not a retryable shortage: the same call shape overflows again until the plan is fixed. For all three,
+the Engine fails the requests holding lanes, the paused requests and a
 binding, restore or pause in flight (a paused request's suspended state is released first, as for a
 cancellation), the Program releases the lanes and aborts its context transaction, and queued requests
 keep waiting; an out-of-memory failure reaches its requests as `RequestErrorKind::Unavailable`.
@@ -532,6 +538,10 @@ fault may have published into. Qwen3.5's execution paths clear a failed unit's l
 (`clear_execution_failure_lanes`: pending taps dropped, no endpoint), and its recovery releases the
 others as `abort` does and keeps its cache; it refuses while a pending batch exists. The eighth such
 recovery with no successful unit since the first, or a Program that refuses, fails everything instead.
+An `ArenaExhausted` recovery counts toward the eight only when it failed no request: it belongs to the call
+shape of the request that met it, so a client's retries of that request fail as often as they come with no
+other unit succeeding between them, while each consumes a request and cannot repeat on its own; one that
+consumes none (work no request owns) can, and still counts.
 The no-progress watch's heal (YJ-02) uses the same recovery without a binding in flight, which it
 leaves as it is and tries again after another interval (it was tried once and never again). A service or read thread that has itself stopped makes every later unit fail, so the
 Program reports that as an ordinary (fatal) error with its cause. Every other CUDA error is never

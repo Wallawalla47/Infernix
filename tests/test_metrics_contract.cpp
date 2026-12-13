@@ -108,13 +108,15 @@ int main() {
         stalled.stats.no_progress_seconds       = 42.5;
         stalled.stats.no_progress_recoveries    = 2;
         stalled.stats.device_memory_recoveries  = 3;
+        stalled.stats.workspace_overflow_recoveries = 4;
         const Json stalled_root                 = Json::parse(render_metrics_json(stalled));
         failures += check(stalled_root["live"]["progress_owner"] == 17 &&
                               stalled_root["live"]["no_progress_s"] == 42.5 &&
                               stalled_root["live"]["no_progress_recoveries"] == 2 &&
-                              stalled_root["live"]["device_memory_recoveries"] == 3,
-                          "the service turn's owner, the stall's length, the stalls healed and the out-of-memory "
-                          "recoveries");
+                              stalled_root["live"]["device_memory_recoveries"] == 3 &&
+                              stalled_root["live"]["workspace_overflow_recoveries"] == 4,
+                          "the service turn's owner, the stall's length, the stalls healed, the out-of-memory and "
+                          "the workspace overflow recoveries");
     }
 
     const Json row = root["requests"][0];

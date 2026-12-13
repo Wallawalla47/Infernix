@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <new>
 
 namespace infernix {
 
@@ -13,6 +14,39 @@ struct DeviceSpan {
     void* data        = nullptr;
     std::size_t bytes = 0;
 };
+
+// A DeviceArena allocation past the arena's capacity: a workspace plan that missed an allocation (GitHub #115). A
+// std::bad_alloc, so callers that catch one still do, whose what() names the request, the offset it would start at
+// and the capacity. The arena refuses before anything is written past it, so the failure touches no state outside
+// the work that asked: inside an Engine unit it fails the running requests and the Engine serves on
+// (docs/maintainer/engine-architecture.md, failure handling).
+class ArenaExhausted : public std::bad_alloc {
+public:
+    ArenaExhausted(std::size_t requested, std::size_t offset, std::size_t capacity, bool injected = false) noexcept;
+    // `from` with `context` before its message (runtime::rethrow_with_context).
+    ArenaExhausted(const ArenaExhausted& from, const char* context) noexcept;
+    [[nodiscard]] const char* what() const noexcept override { return message_; }
+    [[nodiscard]] std::size_t requested() const noexcept { return requested_; }
+    [[nodiscard]] std::size_t offset() const noexcept { return offset_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+private:
+    std::size_t requested_ = 0;
+    std::size_t offset_    = 0;
+    std::size_t capacity_  = 0;
+    char message_[384]{};
+};
+
+namespace testing {
+// Workspace overflow injection, as testing::arm_memory_exhausted_here injects a device shortage: the `after`-th
+// DeviceArena allocation this thread makes from now on throws ArenaExhausted ("..., injected by a test") as if the
+// arena were full. 0 disarms this thread. The Engine's worker arms itself (runtime::testing::request_arena_fault).
+void arm_arena_exhausted_here(std::uint64_t after) noexcept;
+// Disarms every thread's countdown at once, from any thread (each armed thread's next allocation sees it).
+void disarm_arena_exhausted_everywhere() noexcept;
+// ArenaExhausted thrown by that injection so far (all threads).
+[[nodiscard]] std::uint64_t arena_exhausted_injections() noexcept;
+} // namespace testing
 
 // Device allocation for long-lived buffers. DeviceArena remains the suballocation primitive for
 // workspaces; this type owns exactly one cudaMalloc, or none when borrowed.

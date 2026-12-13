@@ -1276,6 +1276,19 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // 27,068 (+1.9 %); the mix alone (op bench, 4,096 / 16,384 columns) 263.3 / 1,098.0 us against the 16-bit
     // route's 278.6 / 1,195.2.
     out.hc_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
+    // Decode and verification: Dense8's BF16 QSA parents [9,856, 2,048] through their Q8 copies (16-bit activations).
+    // Op bench (RTX 5090, 2026-12-12): 1 / 4 / 8 / 12 / 16 columns 23.7 / 23.7 / 24.3 / 26.6 / 26.7 -> 13.0 / 12.9 /
+    // 13.2 / 14.7 / 15.6 us; 64 columns level (26.9 / 26.9). Against the BF16 parents, Dense8 default route, INT8 KV,
+    // one server start an arm in alternating order: plain decode +4.2 to +4.4 % on code / edit / math / prose prompts,
+    // DFlash2 decode at one lane +1.4 / +2.1 / -2.9 / +6.8 % (code, math and prose took other tokens and acceptance;
+    // a verified column cost 2.0 / 2.3 / 2.7 % less on code / edit / math, 0.4 % more on prose; edit, at equal
+    // acceptance, is the clean effect), four lanes level (+1.4 %, inside the 1.8 % between identical runs) at equal
+    // accepted tokens; WikiText-2 64 x (512 + 256) at one
+    // lane, DFlash2 auto, three processes an arm alternating: decode 31.69-31.76 -> 31.37-31.44 s (+1.0 %; 2.8 % less
+    // a round, 1.7 % fewer accepted drafts). Perplexity sets' KL from the FP8 reference 0.066930 / 0.050128 ->
+    // 0.066850 / 0.049648 (512 / 4,096 tokens), SGLang's 0.070627 / 0.053554. Adopted by the owner with the math
+    // prompt's loss (2026-12-12).
+    out.qsa_parent_q8 = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     // NVIDIA's W4A4 banks: the 8-bit expert routes in prompt calls alone, decode and verification on 16-bit
     // activations as under MoeConfig::a16_decode (owner, 2026-12-05). TEMPORARY: with INFERNIX_TMP_A16_DECODE only
     // (candidates DP-02): until 16-bit decode is measured at least as fast, --a8-activations keeps its 8-bit decode.
@@ -1306,7 +1319,8 @@ bool a8_activations_by_default(const Config& config) noexcept {
     // level once the shared expert keeps its early fork (the routes are prompt routes); DFlash2 decode within ~1 % on
     // code, edit and math prompts but -7.6 % on a prose prompt (its 8-bit prompt state lowered acceptance); perplexity
     // sets' KL from the FP8 reference 0.068791 / 0.052546 against 0.066477 / 0.049695, SGLang's 0.070627 / 0.053554.
-    // The VRAM cost: the 10 BF16 attention parents' 8-bit prompt copies (205 MiB).
+    // The VRAM cost: the 10 BF16 attention parents' 8-bit copies (205 MiB), which decode and verification read too
+    // (qsa_parent_q8).
     return config.text.hidden_size == kQwen4MoeHidden && dense_kernels(config.text.dense_format) == DenseKernels::Q8 &&
            config.text.expert_format == QType::NVFP4_MUL && !config.text.moe.a4_native && config.text.ggml_projections == 0;
 }
@@ -1343,6 +1357,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     }
     fast.fp8_a8_experts_wide = fp8_experts_wide;
     fast.a8_hc_prefill       = hc_prefill;
+    fast.qsa_parent_q8       = qsa_parent_q8;
 }
 
 std::string A8Routes::describe() const {
@@ -1356,6 +1371,7 @@ std::string A8Routes::describe() const {
     if (ggml_experts || (nvfp4_experts && !nvfp4_prompts_only)) {
         add(decode, "the routed experts (calls of up to 128 columns) with their CPU-served misses");
     }
+    if (qsa_parent_q8) { add(decode, "the attention parents' 8-bit weight copies (16-bit activations)"); }
     if (nvfp4_experts && nvfp4_prompts_only) {
         add(prefill, "the routed experts (prompt calls of up to 128 columns) with their CPU-served misses");
     }

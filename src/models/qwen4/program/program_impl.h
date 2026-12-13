@@ -1843,9 +1843,13 @@ private:
         if (!planner_) { return workspace_bytes(c_, options_, plan_, plan_.lanes, width); }
         const std::int32_t cells = mtp_ ? width + 1 : 0;
         const bool gate          = width <= std::max(ops::offloaded_moe::kMaxCpuCallColumns, split_columns());
-        return std::max({planner_->plan_run({.columns = width, .mtp_cells = cells, .logits = true, .may_gate = gate}),
-                         planner_->plan_walk_mixer(width), planner_->plan_walk_finish(width, cells, true),
-                         planner_->plan_walk_moe(width), drafter_bytes()}) +
+        // A chunk-major call of the width, with its last layer whole and, where calls trim it, trimmed.
+        const execution::Forward::PrefillPlan call{.columns = width, .mtp_cells = cells, .logits = true, .may_gate = gate};
+        execution::Forward::PrefillPlan trimmed = call;
+        trimmed.trim_last_layer                 = trims_last_layer() && cells == 0;
+        return std::max({planner_->plan_run(call), planner_->plan_run(trimmed), planner_->plan_walk_mixer(width),
+                         planner_->plan_walk_finish(width, cells, true), planner_->plan_walk_moe(width),
+                         drafter_bytes()}) +
                kWideSlack;
     }
     // The wide arena the prefilling lanes' calls need from this call (`width` columns) on: the most of it and every
@@ -2031,13 +2035,22 @@ private:
                                                               plan_.neural_tree_paths != 0)
                         : 0;
     }
-    // A chunk-major call (run()): its MTP chunk's cells, the logits of its last column, and the copy-ahead's guess
-    // where the call is gated (split_call_).
-    [[nodiscard]] std::size_t planned_call(std::int32_t columns, const execution::MtpChunk* chunk) const {
+    // A chunk-major call (run()) of `batch` rows of `width` columns: its MTP chunk's cells, the logits of its last
+    // column and the copy-ahead's guess where the call is gated (split_call_). A call that trims its last layer
+    // (prompt_call_trims) takes the larger of its trimmed and whole plans: the trimmed layer can need more (it carries
+    // none of the call's buffers; GitHub #115) or less (fewer routed columns), and the wide plan real cases check the
+    // trimmed plan where it is the larger.
+    [[nodiscard]] std::size_t planned_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
+                                           const execution::MtpChunk* chunk) const {
         if (!planner_) { return 0; }
         const std::int32_t cells = chunk != nullptr ? (chunk->prepend ? 1 : 0) + chunk->columns : 0;
-        return std::max(planner_->plan_run({.columns = columns, .mtp_cells = cells, .logits = true, .may_gate = split_call_}),
-                        drafter_bytes());
+        const execution::Forward::PrefillPlan whole{
+            .columns = batch * width, .mtp_cells = cells, .logits = true, .may_gate = split_call_};
+        execution::Forward::PrefillPlan trimmed = whole;
+        trimmed.trim_last_layer                 = true;
+        return std::max({planner_->plan_run(whole),
+                         prompt_call_trims(batch, logit_columns, chunk) ? planner_->plan_run(trimmed) : 0,
+                         drafter_bytes()});
     }
     // The pair call (pair_step): run_split's head and tail, and the drafter's context calls inside its scope.
     [[nodiscard]] std::size_t planned_pair(std::int32_t head, std::int32_t tail) const {
@@ -2242,6 +2255,13 @@ private:
     // YC-01's trim of the last layer (ForwardBatch::trim_last_layer) where a call's final residuals are read only for
     // its logits: not with MTP (its cells read every column) or a scored prompt (it exports them).
     [[nodiscard]] bool trims_last_layer() const noexcept { return !mtp_ && !scoring_; }
+    // Whether a prefill call or forced tokens' call (run(): neither a decode nor a verification round) of `batch` rows
+    // trims it: one row whose logits are its last column's alone, with no MTP chunk. io_batch sets the flag by it and
+    // planned_call plans the call by it.
+    [[nodiscard]] bool prompt_call_trims(std::int32_t batch, std::int32_t logit_columns,
+                                         const execution::MtpChunk* chunk) const noexcept {
+        return trims_last_layer() && batch == 1 && logit_columns == 1 && chunk == nullptr;
+    }
 
     // The head's logits of `columns` columns as the Forward writes them: FP32 (logits32_), or with BF16 logits on
     // the lossless route BF16 (logits16_, each exact sum correctly rounded).
@@ -3572,10 +3592,14 @@ private:
             for (auto event : split_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : commit_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
             if (embed_stream != nullptr) { cudaStreamDestroy(embed_stream); }
+            if (commit_stream != nullptr) { cudaStreamDestroy(commit_stream); }
         }
         cudaStream_t embed_stream = nullptr; // prompt calls' embeddings gathered beside the call before (gather_beside)
         cudaStream_t stream = nullptr;
@@ -3584,6 +3608,8 @@ private:
         std::array<cudaEvent_t, 6> shared_events{};
         cudaStream_t split_stream = nullptr;         // forked calls' staged misses
         std::array<cudaEvent_t, 2> split_events{};
+        cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
+        std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;

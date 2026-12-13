@@ -86,8 +86,8 @@ struct LoadOptions {
     // (execution::Parameters' hc_q8), so its mixers stay BF16 for that repack; every other artifact's mixers pack.
     bool hc_q8_repack = false;
     // Qwen4 --a8-activations or --expert-a4-activations with fast paths: the attention blocks' BF16 parents of an
-    // artifact with Q8 dense projections get a Q8 copy for the 8-bit dense prompt route (execution::Parameters' prompt_q8).
-    bool prompt_q8 = false;
+    // artifact with Q8 dense projections get a Q8 copy (execution::Parameters' parent_q8).
+    bool parent_q8 = false;
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
     // Q8 at load (models/q8_weights.h), and the head is not packed.
     bool q8_weights = false;
@@ -199,7 +199,7 @@ struct LoadOptions {
                          !options.lossless,
             .hc_q8_repack    = architecture == Architecture::Qwen4 && options.a8_activations && !options.lossless &&
                             options.fast_paths,
-            .prompt_q8       = architecture == Architecture::Qwen4 &&
+            .parent_q8       = architecture == Architecture::Qwen4 &&
                          (options.a8_activations || options.expert_a4_activations) && !options.lossless &&
                          options.fast_paths,
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&

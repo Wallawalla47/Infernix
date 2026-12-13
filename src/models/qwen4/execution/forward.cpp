@@ -429,9 +429,12 @@ std::size_t Forward::memoized(int kind, std::int32_t a, std::int32_t b, std::int
 }
 
 std::size_t Forward::plan_run(const PrefillPlan& call) {
-    return memoized(0, call.columns, call.mtp_cells, (call.logits ? 1 : 0) | (call.may_gate ? 2 : 0),
+    return memoized(0, call.columns, call.mtp_cells,
+                    (call.logits ? 1 : 0) | (call.may_gate ? 2 : 0) | (call.trim_last_layer ? 4 : 0),
                     [&](WorkspaceLayoutBuilder& a) {
-                        const CallShape shape{.width = call.columns, .may_gate = call.may_gate};
+                        const CallShape shape{.width           = call.columns,
+                                              .trim_last_layer = call.trim_last_layer,
+                                              .may_gate        = call.may_gate};
                         const FinishShape finish{.mtp_cells = call.mtp_cells, .logit_columns = call.logits ? 1 : 0};
                         Tensor logits(nullptr, DType::FP32, {dim(config_.vocab_size), 1});
                         run_impl(a, nullptr, shape, finish, call.logits ? &logits : nullptr, nullptr);
@@ -2359,10 +2362,12 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
-    // A prompt call on the 8-bit dense route reads the BF16 parent's Q8 copy (Parameters' prompt_q8).
-    const LinearParameters& parent = p.prompt_projection && ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8)
-                                         ? *p.prompt_projection
-                                         : p.projection;
+    // The BF16 parent's Q8 copy (Parameters' parent_q8): prompt calls on the 8-bit dense route read it, and under
+    // --a8-activations' qsa_parent_q8 decode and verification calls too (on 16-bit activations).
+    const LinearParameters& parent =
+        p.q8_projection && (ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8) || fast_.qsa_parent_q8)
+            ? *p.q8_projection
+            : p.projection;
     Tensor qf = q.view({QW, T}), kf = k.view({KW, T}), vf = v.view({KW, T}), iqf = iq.view({IH * ID, T});
     // linear_qsa_group_supported reads its parts' data, which a plan's tensors do not have (with_data).
     const std::array<Tensor, 6> group_parts{with_data(qf),  with_data(gate), with_data(kf),

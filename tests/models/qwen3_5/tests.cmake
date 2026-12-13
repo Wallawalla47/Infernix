@@ -172,6 +172,10 @@ infernix_add_real_case(infernix_qwen3_5_memory_exhausted_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_memory_exhausted_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_qwen3_5_memory_exhausted_real_test PROPERTIES TIMEOUT 1800)
+# The same steps for a workspace overflow (GitHub #115): an injected ArenaExhausted at a sweep of DeviceArena
+# allocation counts fails the requests in flight with the internal error and the Engine keeps serving.
+infernix_add_real_case(infernix_qwen3_5_workspace_overflow_real_test FAMILY qwen3_5 MEMBER memory_exhausted ARGS workspace SOLO)
+set_tests_properties(infernix_qwen3_5_workspace_overflow_real_test PROPERTIES TIMEOUT 1800)
 
 # --ablate on each Qwen3.5-family artifact (docs/ablate.md): the dense 27B, the 35B-A3B and the 122B-A10B with the
 # drafters each holds; INFERNIX_TEST_LORA adds the dense entry's --lora check.

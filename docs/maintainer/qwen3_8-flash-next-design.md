@@ -9323,6 +9323,13 @@ a 7,792 MiB arena). It is now the forward's own plan:
   the cut chunks and 1.79x on the 48,000-token prompt; they borrow within the lease the heaviest scope sizes. Dense8's mixer planned
   319 MiB above its peak until the hyper-connection mix's workspace query left out the `u` that its up + collapse
   route keeps on chip.
+- A chunk-major call that trims its last layer (YC-01; `ProgramImpl::prompt_call_trims`, which also sets
+  `ForwardBatch::trim_last_layer`) is given the larger of its trimmed and whole plans, as `wide_need` is
+  (2026-12-13, GitHub #115). The trimmed layer's MoE takes none of the call's carried
+  buffers, so it holds its own shared expert output and the whole call's routing; on Qwen4-35B-A3B's FP8 experts,
+  whose routed experts' workspace is small, a 551-column call's trimmed layer outgrew the whole plan by 1.1 MiB, past
+  `kWideSlack`, and failed the Engine. Pair calls and walk MoE groups need no trimmed plan: their whole last MoE
+  carries nothing and holds more than the trimmed one.
 
 | RTX 5090, INT8 KV, chunk 16384, plain decode | Arena or lease (MiB) | pp32768 (tok/s) | tg256 after it | pp4096 | tg256 after it |
 |---|---:|---:|---:|---:|---:|

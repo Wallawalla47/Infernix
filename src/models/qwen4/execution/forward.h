@@ -528,6 +528,11 @@ public:
         std::int32_t mtp_cells = 0;     // the MTP cells its finish writes (0: none)
         bool logits            = true;  // its finish writes the logits of its last column
         bool may_gate          = false; // a gated streamed call: its MoE also routes the copy-ahead's guess
+        // The call trims its last layer (ForwardBatch::trim_last_layer). That layer's MoE takes none of the call's
+        // carried buffers (MoeCarry), so on a bank whose routed experts' workspace is small it needs more than the
+        // untrimmed layer: a 551-column call on Qwen4-35B-A3B's FP8 experts outgrew its untrimmed plan by 1.1 MiB
+        // (GitHub #115).
+        bool trim_last_layer   = false;
     };
     // run(): a chunk-major call.
     [[nodiscard]] std::size_t plan_run(const PrefillPlan& call);

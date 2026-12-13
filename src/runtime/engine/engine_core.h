@@ -2909,7 +2909,9 @@ private:
     // recovery aborts its context transaction); without it that state is not one it handles. False
     // then, or when the Program's cleanup failed; the caller then fails everything, as for any
     // other worker error.
-    bool recover_locked(const std::exception_ptr& error, bool with_binding = false) noexcept {
+    // `failed_requests`, when given: the requests it failed.
+    bool recover_locked(const std::exception_ptr& error, bool with_binding = false,
+                        std::uint32_t* failed_requests = nullptr) noexcept {
         device_error_after_release_ = nullptr; // this recovery covers a failure a release reported too
         try {
             if ((materializing_ || context_owner_) && !with_binding) { return false; }
@@ -2950,6 +2952,7 @@ private:
             publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                "%s: failed %u running request(s); the Engine keeps serving",
                                what.c_str(), failed);
+            if (failed_requests != nullptr) { *failed_requests = failed; }
             request_admission_check();
             publish_runtime_stats();
             return true;
@@ -2962,8 +2965,19 @@ private:
     // unless this is the kMaximumUnitRecoveries-th such recovery with no successful unit since the first
     // (docs/serving.md, "How failures end"), or recovery fails; every request then fails and the Engine
     // stops. False when it stopped.
-    bool recover_unit_failure_locked(const std::exception_ptr& error) noexcept {
-        if (++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries || !recover_locked(error, true)) {
+    //
+    // `per_request` (a workspace overflow): the recovery counts toward that bound only when it failed no request.
+    // Such a failure belongs to the call shape of the request that met it, which fails as often as a client retries
+    // it, with no other unit succeeding meanwhile; each one consumes a request, so they cannot repeat on their own,
+    // while one that consumes none (work no request owns) still can, and the bound stops that.
+    bool recover_unit_failure_locked(const std::exception_ptr& error, bool per_request = false) noexcept {
+        if (!per_request && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries) {
+            fail_all_locked(error);
+            return false;
+        }
+        std::uint32_t failed = 0;
+        if (!recover_locked(error, true, &failed) ||
+            (per_request && failed == 0 && ++unit_recoveries_in_a_row_ >= kMaximumUnitRecoveries)) {
             fail_all_locked(error);
             return false;
         }
@@ -3306,21 +3320,24 @@ private:
             }
             bool executed   = false;
             worker_busy_at_ = Clock::now();
-            if (const std::uint64_t fault = testing::memory_fault_request().load(std::memory_order_relaxed);
-                fault != 0) [[unlikely]] {
-                // A test's out-of-memory injection (testing::request_memory_fault): armed on this thread once the request
-                // it is for has arrived (queued or resident), so the idle cycles before it (1 ms apart since the timer
-                // resolution is held) do not count down its checks.
+            // A test's out-of-memory or workspace overflow injection (testing::request_memory_fault,
+            // request_arena_fault): armed on this thread once the request it is for has arrived (queued or resident),
+            // so the idle cycles before it (1 ms apart since the timer resolution is held) do not count it down.
+            const auto arm_fault = [&](std::atomic<std::uint64_t>& request, void (*arm)(std::uint64_t) noexcept) {
+                const std::uint64_t fault = request.load(std::memory_order_relaxed);
+                if (fault == 0) [[likely]] { return; }
                 bool work = fault == testing::kMemoryFaultDisarm || !resident_empty();
                 if (!work) {
                     std::lock_guard lock(queue_mutex_);
                     work = !pending_.empty();
                 }
                 if (work) {
-                    testing::memory_fault_request().store(0, std::memory_order_relaxed);
-                    ::infernix::testing::arm_memory_exhausted_here(fault == testing::kMemoryFaultDisarm ? 0 : fault);
+                    request.store(0, std::memory_order_relaxed);
+                    arm(fault == testing::kMemoryFaultDisarm ? 0 : fault);
                 }
-            }
+            };
+            arm_fault(testing::memory_fault_request(), &::infernix::testing::arm_memory_exhausted_here);
+            arm_fault(testing::arena_fault_request(), &::infernix::testing::arm_arena_exhausted_here);
             try {
                 save_prefix_cache_if_due();
                 set_host_work_class(HostWorkClass::Control);
@@ -3607,6 +3624,19 @@ private:
                     return;
                 }
                 executed = true;
+            } catch (const ArenaExhausted& overflow) {
+                // A workspace too small for the unit (a plan that missed an allocation, GitHub #115). The arena
+                // refused before writing past it, so only the unit's own lanes hold its partial work: once the work
+                // it enqueued has drained, the running requests fail as for a RecoverableExecutionError (an internal
+                // error, not a retryable shortage: the same call shape overflows again) and the Engine serves on,
+                // however often a client retries the request (recover_unit_failure_locked's per_request).
+                if (!settle_after_memory_exhausted()) { std::abort(); }
+                ++arena_exhausted_recoveries_;
+                if (!recover_unit_failure_locked(std::make_exception_ptr(RecoverableExecutionError(overflow.what())),
+                                                 true)) {
+                    return;
+                }
+                executed = true;
             } catch (...) {
                 auto error = std::current_exception();
                 fail_all_locked(error);
@@ -3723,14 +3753,16 @@ private:
     bool no_progress_reported_      = false;
     bool no_progress_recovered_     = false;
     std::uint64_t no_progress_recoveries_ = 0;
-    // worker: units recovered (RecoverableExecutionError, out of device memory) since the last unit that
-    // succeeded; the kMaximumUnitRecoveries-th in a row stops the Engine. And the out-of-memory recoveries
-    // (cumulative, RuntimeStats::device_memory_recoveries).
+    // worker: units recovered (RecoverableExecutionError, out of device memory, a workspace overflow) since the last
+    // unit that succeeded; the kMaximumUnitRecoveries-th in a row stops the Engine. And the out-of-memory and
+    // workspace overflow recoveries (cumulative, RuntimeStats::device_memory_recoveries and
+    // workspace_overflow_recoveries).
     static constexpr std::uint32_t kMaximumUnitRecoveries = 8;
     std::uint32_t unit_recoveries_in_a_row_     = 0;
     // A device failure a Program reported after releasing a lane in place (note_device_error_after_release).
     std::exception_ptr device_error_after_release_;
     std::uint64_t memory_exhausted_recoveries_ = 0;
+    std::uint64_t arena_exhausted_recoveries_  = 0;
     std::shared_ptr<Request> next_turn_request_;           // worker: the pass queued, binding or resident
     NextTurnCounters next_turn_counters_;                  // worker
     std::atomic<std::uint64_t> next_turn_dropped_{0};

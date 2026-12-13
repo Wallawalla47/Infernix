@@ -33,7 +33,7 @@ feature's status (§16).
 
 - **GPU.** Built and tuned on an RTX 5090 (`sm_120a`, 32 GB).
 - **VRAM.** The Dense8 artifact's weights take 19.7 GiB with every routed expert resident, of which 205 MiB are its
-  default route's 8-bit prompt copies (19.5 GiB under `--a16-activations`). They take 20.3 GiB with the bundled drafters
+  default route's 8-bit attention parent copies (19.5 GiB under `--a16-activations`). They take 20.3 GiB with the bundled drafters
   and the proposal head that `--spec auto --lm-head-draft` loads. What is left holds the KV cache. With INT8 KV,
   `--max-context auto` took (2026-12-06, an RTX 5090 without a display, two lanes, the default 4,096-token prefill
   chunk):
@@ -615,6 +615,15 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
     windows, between which the same build varied by about 1 %.
   - 205 MiB of VRAM for the attention parents' 8-bit copies (below): about 15,000 fewer tokens of INT8 context under
     `--max-context auto` ([Requirements](#requirements)).
+  - Since a later change the same day, decode and verification read the attention parents through those 8-bit copies
+    too, on 16-bit activations (the projection 23.7-26.7 → 12.9-15.6 µs at 1-16 columns). Against the BF16 parents
+    (one server start an arm, alternating): plain decode +4.2 to +4.4 % on code, edit, math and prose prompts; DFlash2
+    decode at one lane +1.4 / +2.1 / +6.8 % on code, edit and prose but 2.9 % slower on math, whose generated text and
+    drafts' acceptance changed (a verified column cost 2.7 % less there, but its rounds came out wider); four lanes
+    level (+1.4 %, inside the 1.8 % between identical runs) at equal accepted tokens; over
+    64 WikiText-2 segments (512 + 256 tokens, one lane) +1.0 % (decode 31.37-31.44 against 31.69-31.76 s, three
+    processes an arm: 2.8 % less a round, 1.7 % fewer accepted drafts). KL from Qwen's FP8 model 0.066850 against
+    0.066930 (512 tokens) and 0.049648 against 0.050128 (4,096).
 
   On the FP8 artifact: the experts of `expert-fp8-pair` (above) on one MXFP8 term per activation instead of two, the experts with
   at most 8 of a call's columns and the CPU-served ones still exact. Its prompts read pp4096 4,932 tok/s and pp16384
@@ -629,7 +638,7 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
   level), among them the shared expert's gate/up and down projections and, through an 8-bit copy made at load (205 MiB
   of VRAM, which `--max-context auto` and `infernix-serve --plan` count beside the weights, so the context is ~15,000
-  tokens smaller; Dense8 stores the parent in BF16, which decode and verification keep reading), the attention
+  tokens smaller; Dense8 stores the parent in BF16, and decode and verification read the copy too, above), the attention
   blocks' parent projection; and its hyper-connection mixers' prompt calls with one int8 code per 32 values on int8 tensor cores (RMS
   error 2.3x the 16-bit mixers' at the op level; with the mixers' prefill structure above, pp4096 28,067-28,125 →
   28,669-28,678 tok/s and pp16384 26,562-26,564 → 27,065-27,068, +2.0 % and +1.9 %, 2026-12-05). On Dense8 its prompts
@@ -637,7 +646,7 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   (+26.7 %, +24.6 %; the same arms, before the mixers' 8-bit route). The bit-exact artifact's BF16 dense projections
   and mixers keep their routes. On both NVFP4 artifacts, an expert-a4-residual
   path requested with `--fast-path` keeps its terms (Dense8's registered three give way to two); the experts' int8 W4A8 kernels are not faster at this geometry, and decode and
-  verification keep their arithmetic.
+  verification keep their 16-bit activations (Dense8's attention parents on their 8-bit copies, above).
 
 ## Images and video
 

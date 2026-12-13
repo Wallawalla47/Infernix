@@ -1,13 +1,14 @@
-// Recovery from a unit out of device memory on a Qwen3.8-Flash-Next artifact (fix sweep FS-01): see
-// tests/memory_exhausted_recovery.h for the steps. Exact route, one lane. Skips (77) unless
-// INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact (INFERNIX_QWEN4_NGRAM: its volume).
+// Recovery from a unit out of device memory on a Qwen4 artifact (fix sweep FS-01), or with the argument
+// `workspace` from a unit whose workspace overflowed (GitHub #115): see tests/memory_exhausted_recovery.h for the
+// steps. Exact route, one lane. Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact
+// (INFERNIX_QWEN4_NGRAM: its volume).
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_memory_exhausted_real_test
+//   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_workspace_overflow_real_test
 
 #include "real_family.h"
 #include "models/engine_host.h"
 #include "memory_exhausted_recovery.h"
-#include "resident_experts.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@ INFERNIX_REAL_TEST(memory_exhausted) {
         return 77;
     }
     const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const auto fault  = infernix::test::memory_exhausted::Fault::from_argument(argc > 1 ? argv[1] : "");
     int failures = 0;
     try {
         infernix::EngineOptions options;
@@ -32,12 +34,13 @@ INFERNIX_REAL_TEST(memory_exhausted) {
         options.max_concurrency      = 1;
         options.max_pending_requests = 2;
         options.fast_paths           = false;
-        // Resident experts (Qwen4-35B-A3B): the finish issues no device work for these prompts (run_all).
-        const bool resident = infernix::test::resident_experts(options);
+        // The finish issues device work only when the request's rounds met the n-gram gate (run_all): its faults are
+        // reported, not required. A table held in RAM gates no round (the FP8 Qwen4-35B-A3B's, 2026-12-13: none
+        // fired), and a volume-read one only rounds whose rows its row cache misses.
         infernix::Engine engine(options, infernix::test::engine_host());
-        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, false, !resident);
+        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, false, false, fault);
     } catch (const std::exception& error) {
-        infernix::runtime::testing::request_memory_fault(0);
+        fault.request(0);
         std::printf("  FAIL exception: %s\n", error.what());
         return 1;
     }

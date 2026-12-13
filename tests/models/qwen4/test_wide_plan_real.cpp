@@ -193,8 +193,10 @@ int run_scenario(const std::string& scenario, const char* artifact) {
         return 77;
     }
     try {
-        // Prompt lengths: one call under the chunk, one near it, one past it (a full chunk, then the rest).
-        const std::vector<std::size_t> lengths = {3000, 9000, 20000};
+        // Prompt lengths: one call just past the static arena's 512 columns (its last layer trimmed: on Qwen4-35B-A3B's
+        // FP8 experts its untrimmed plan was 1.1 MiB short, GitHub #115), one call under the chunk, one near it, one past
+        // it (a full chunk, then the rest).
+        const std::vector<std::size_t> lengths = {550, 3000, 9000, 20000};
         infernix::EngineOptions options;
         options.artifact_path = artifact;
         if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM")) { options.ngram_volume_path = ngram; }
