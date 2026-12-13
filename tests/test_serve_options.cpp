@@ -783,6 +783,11 @@ int main() {
                                   "mtp", "--draft-tokens", "3"})
                                .speculative.backend_auto,
                           "a later --spec mtp kept --spec auto");
+        failures += check(parse({"infernix-serve", "model.ninfer"}).speculative.proposal_head ==
+                                  infernix::ProposalHead::Auto &&
+                              parse({"infernix-serve", "model.ninfer", "--no-lm-head-draft"}).speculative.proposal_head ==
+                                  infernix::ProposalHead::Full,
+                          "the server's drafting head is not automatic by default, or --no-lm-head-draft was ignored");
         // The default: a --draft-model alone makes auto take it; --spec off decodes plain; one drafter's fixed
         // length still needs its --spec.
         const ServeOptions companion = parse({"infernix-serve", "model.ninfer", "--draft-model", "drafter.infernix"});

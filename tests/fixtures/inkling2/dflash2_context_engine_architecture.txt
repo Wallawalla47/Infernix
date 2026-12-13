@@ -1,0 +1,135 @@
+# Infernix Engine Architecture
+
+This document defines model instances, execution ownership, the request lifecycle and the commit
+relationships across modules.
+[Resource scheduling and context cache](resource-scheduling-and-context-cache.md) defines admission,
+permits and preemption; the [hybrid prefix cache](hybrid-prefix-cache-spec.md) defines prefix reuse;
+[Paged KV Context Store](paged-kv-cache.md) defines physical pages, the address space and the consumer
+contract.
+
+## 1. Product execution model
+
+The Generation Engine uses one GPU, one resident model and a `max_concurrency=1..8` fixed at startup.
+A bounded wait queue is ordered by submission; resident requests acquire resources incrementally per
+finite execution unit and can be paused and resumed under resource pressure.
+Each round, the decode-ready requests holding an execution permit form one compact batch, and prefill
+and Replay chunks are interleaved.
+
+Text, Vision, prefix reuse, MTP, DFlash/DFlash2, the CLI and HTTP serving all go through the public
+`infernix::Engine`. A speculative backend is an execution path internal to the Program and shares request
+scheduling, commit and result publication with ordinary decode.
+The artifact must provide Text; startup independently selects Vision and either none or one spec
+backend, and binds and prepares only the selected features and their shared dependencies.
+
+An Engine's purpose is fixed at startup. CausalScoring is used for offline text scoring;
+`CausalScoreCore` calls the Program serially, each window uses temporary State and Main KV, and it does
+not enter the Generation Scheduler or the context cache.
+Scoring-only staging is allocated only when CausalScoring starts.
+
+### 1.1 Architecture, instance and weights
+
+Model code owns the mathematical formulas, call order, component handoffs and state transitions. The
+config provides instance parameters such as layer count, dimensions, the Attention/GDN distribution and
+expert geometry. The architecture entry points are `Qwen3_5ForCausalLM` and
+`Qwen3_5MoeForCausalLM`; training instances and physical weight assignments enter the corresponding
+implementation as data.
+
+A v3 artifact stores the config, physical objects, logical parameter Bindings, per-use-site Uses and
+Frontend resources. The Converter handles source mapping, quantized or value-preserving import, fused
+storage, packing and layout conversion; the loader validates, reads and uploads the raw bytes according
+to the actual bindings. Swapping trained weights or combining existing representations with the same
+architecture and a supported config reuses the same model code.
+
+```mermaid
+flowchart LR
+    S["Sources and recipe"] --> C["Converter / Writer"]
+    C --> A["v3 artifact"]
+    A --> L["Reader / semantic binding / Materialization"]
+    L --> M["Read-only Model / Parameters / Frontend"]
+    M --> P["Capacity planning / Program"]
+    P --> E["Engine"]
+    O["Startup features and device budget"] --> L
+    O --> P
+```
+
+`metadata.name` provides the public instance name and defaults to the architecture name; serving can
+override the public alias with `--model-id`. Execution is selected from the architecture, the config
+and the actual bindings. The file contract is in the [container specification](artifact-container.md);
+the numerical interpretation and planes of weights are in [numeric formats](tensor-formats.md) and
+[storage layouts](storage-layouts.md).
+
+## 2. Ownership and call boundaries
+
+```mermaid
+flowchart TD
+    G["Gateway: protocol, connections, input acquisition"] --> F["Frontend: PreparedPrompt / OutputSession"]
+    F --> E["EngineCore: requests, lifecycle, commit and publication"]
+    E --> S["Scheduler: execution membership, order, fairness"]
+    E --> R["HybridResourceManager: cache candidates and reclaim"]
+    E --> P["Program: physical resources, state, execution"]
+    R --> P
+    P --> O["Ops / Core: compute, storage and transfer primitives"]
+```
+
+### 2.1 Gateway and Frontend
+
+The Gateway owns protocol parsing, transport, media acquisition, the response schema and the connection
+lifecycle. It converts product/protocol input into public owning input, calls the Engine, and reads
+outputs and statistics.
+
+The Frontend owns the tokenizer, chat template, Vision preprocessing, MRoPE prompt construction and the
+owning `PreparedPrompt`; each request exclusively owns one `OutputSession`, which interprets stop,
+the thinking/content channels, detokenization and model-private structured output. It also provides
+output boundary semantics that can be reconstructed exactly from the template history.
+
+The Frontend can preview the semantic effect of one model output; it is published only after the
+Engine commits. Wait order and the physical cache are both owned by lower layers.
+
+Compiled grammars for GBNF, JSON, JSON Schema, choice, regex and tool constraints are shared per
+vocabulary in the Frontend; each request's OutputSession holds its matcher. The Engine compiles on
+the submitting thread before queueing; the Program borrows the round's mask provider and passes the
+masks to GPU sampling and speculative acceptance. The matcher previews and commits with the output,
+and preemption and Replay keep its committed state. Timing and semantics are in the
+[constrained decoding design](constrained-decoding.md).
+
+### 2.2 EngineCore and Scheduler
+
+EngineCore owns the request record, wait queue, resident slots, paused queue, cancellation, deadline,
+response events and Engine availability. It orchestrates admission, resource transactions, finite
+execution units and terminal settlement, and guarantees the ordering of model commits, output commits
+and user-visible events.
+
+The Scheduler owns execution membership and fairness rules: bounded bypass for fresh admission,
+prefill order, compact decode/control batches, preemption victims and resume opportunities. It
+decides using request state and submission order; paused requests wait locally for capacity events.
+
+A lane is a resident request position; the StateImage slot, KV execution row and compact batch row
+are independent identities. After a pause releases its lane, the request is still owned by EngineCore;
+resuming can acquire a different lane.
+
+EngineCore requires one contract of every family's Program beyond its rounds and transactions,
+`runtime::EngineProgramContract` (`src/runtime/contract/program.h`), and `static_assert`s it: maintenance
+outside rounds and its waker, the round thread's CPU placement, the prefix cache's SSD polling, idle
+write-back and resume grid, the periodic save, the expert cache's totals, and what a finished or refused
+request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
+thread, which then runs on a hybrid CPU's fast cores like every round thread its Program does not place;
+Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
+to compile instead of silently losing SSD polling, resizes or a periodic save.
+
+### 2.3 HybridResourceManager
+
+The `HybridResourceManager` connects the Engine to the Program's prefix index: it asks for an admitted
+request's candidate sources, reclaims by evicting cached Device blocks, prefetches the queued requests'
+Host-only paths (the FIFO head's and the request's behind it), passes the queue for queue holds and publishes the cache statistics. Retention
+policy (the block tree, snapshots, taps and eviction) lives in the Program's index
+([hybrid prefix cache](hybrid-prefix-cache-spec.md)).
+
+The actual occupancy of State slots, Device pages, Host slabs, shared references and pins exists only
+in the Program stores and its index.
+
+### 2.4 Model and Program
+
+The Model owns the config, bindings, Uses, weight backing and read-only resources. A ModelInstance's
+const Parameters borrow these resources, and planning and execution consume the same parameters.
+
+A runtime LoRA adapter (`--lora`, [user guide](../lora.md)) follows the same split. The artifact layer reads its

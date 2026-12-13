@@ -149,7 +149,12 @@ const char* kv_capacity_mode_name(infernix::KvCapacityMode mode) {
 }
 
 const char* proposal_head_name(infernix::ProposalHead proposal) {
-    return proposal == infernix::ProposalHead::Optimized ? "optimized" : "full";
+    switch (proposal) {
+    case infernix::ProposalHead::Full: return "full";
+    case infernix::ProposalHead::Optimized: return "optimized";
+    case infernix::ProposalHead::Auto: return "auto";
+    }
+    return "unknown";
 }
 
 const char* prefix_reuse_path_name(infernix::PrefixReusePath path) {

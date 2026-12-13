@@ -242,7 +242,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         }
         // The drafter ranks the full head's candidates (its proposal shortlist cost acceptance) and drafts
         // chains: the serial refinement draws each draft from the one before it.
-        if (options.proposal_head != ProposalHead::Full) {
+        if (options.proposal_head == ProposalHead::Optimized) {
             throw std::invalid_argument("--spec dspine drafts from the full head: it takes no --lm-head-draft");
         }
         if (draft_tree_enabled(options)) {
@@ -263,7 +263,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     if (options.backend_auto) { return; }
     switch (options.backend) {
     case SpeculativeBackend::None:
-        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {
+        if (options.draft_tokens != 0 || options.proposal_head == ProposalHead::Optimized) {
             throw std::invalid_argument("--draft-tokens and --lm-head-draft need a drafter: --spec off takes neither");
         }
         return;

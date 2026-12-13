@@ -20,6 +20,7 @@
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
 #include "infernix/ops/kernel_images.h"
+#include "infernix/ops/screened_head.h"
 #include "runtime/expert_offload/drafter_pool.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/memory_plan.h"
@@ -546,6 +547,27 @@ bool artifact_offloads_experts(const artifact::Reader& reader) {
     return reader.directory().bindings.contains("text/layers/0/moe/experts");
 }
 
+ArtifactHeads artifact_heads(const artifact::Reader& reader) {
+    const artifact::Directory& directory = reader.directory();
+    ArtifactHeads heads;
+    const auto text = directory.components.find("text");
+    if (text == directory.components.end()) { return heads; }
+    heads.proposal         = text->second.proposal.has_value() && text->second.proposal->rows > 0;
+    heads.proposal_indexed = heads.proposal && text->second.proposal->indexed;
+    const auto head        = directory.bindings.find("text/output_head");
+    if (head != directory.bindings.end() && head->second.parts.size() == 1 &&
+        text->second.config.value("hidden_size", std::uint64_t{0}) == static_cast<std::uint64_t>(ops::kScreenedTopkHidden)) {
+        const auto* tensor =
+            std::get_if<artifact::TensorObject>(&directory.objects.at(head->second.parts.front().object.index));
+        // The formats execution::Parameters screens (an nvfp4_mul matrix binds as NVFP4 with its multiplier).
+        heads.screened_target =
+            tensor != nullptr && (tensor->format == "fp8_e4m3fn_row_bf16" || tensor->format == "fp8_e4m3fn_row_f32" ||
+                                  ((tensor->format == "nvfp4" || tensor->format == "nvfp4_mul") &&
+                                   tensor->layout == "block_scale_k16_m128x4_v1"));
+    }
+    return heads;
+}
+
 models::qwen3_5::BundledDrafters artifact_drafters(const artifact::Reader& reader) {
     const auto& components = reader.directory().components;
     return {.mtp     = components.contains("mtp"),
@@ -640,7 +662,7 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
 }
 
 EngineOptions normalize_engine_options(EngineOptions options, models::Architecture architecture,
-                                       bool offloaded_experts) {
+                                       bool offloaded_experts, const ArtifactHeads& heads) {
     switch (options.purpose) {
     case EnginePurpose::Generation:
         break;
@@ -727,6 +749,27 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         options.speculative.draft_tokens      = 0;
         options.speculative.draft_tokens_auto = false;
         options.speculative.proposal_head     = ProposalHead::Full;
+    }
+    // ProposalHead::Auto: the head measured fastest for the drafter this start runs. The proposal head where the
+    // artifact carries one (Qwen4 needs its indexed form), except under DSpine, which drafts from the full head; under
+    // DFlash2 on a 5,120-wide FP8 or NVFP4 head, whose screen decoded 1.7-1.8 % faster than the proposal head over code
+    // and sampled docs at one to eight requests (Qwen3.8-27B NVFP4 and NVFP4-QAD, docs/maintainer/dflash.md); and on
+    // the offloaded-expert Qwen3.5 artifacts, whose MTP rounds (Qwen3.5-122B-A10B) gained nothing from it.
+    SpeculativeOptions& speculative = options.speculative;
+    if (speculative.proposal_head == ProposalHead::Auto) {
+        const SpeculativeBackend backend = speculative.backend;
+        const bool proposal              = qwen4 ? heads.proposal_indexed : heads.proposal;
+        const bool optimized = options.purpose == EnginePurpose::Generation && backend != SpeculativeBackend::None &&
+                               proposal && backend != SpeculativeBackend::DSpine && (qwen4 || !offloaded_experts) &&
+                               !(heads.screened_target && backend == SpeculativeBackend::DFlash2);
+        speculative.proposal_head = optimized ? ProposalHead::Optimized : ProposalHead::Full;
+        if (options.purpose == EnginePurpose::Generation && backend != SpeculativeBackend::None) {
+            const bool screened = !optimized && heads.screened_target && backend == SpeculativeBackend::DFlash2;
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "drafting head: %s",
+                               optimized  ? "the proposal head (--lm-head-draft), measured fastest for this drafter"
+                               : screened ? "the screened full head, measured fastest for this drafter"
+                                          : "the full head");
+        }
     }
     // The automatic copy window is measured on the Qwen3.5 family's drafters only.
     if (options.speculative.ngram_draft_tokens_auto && qwen4) {

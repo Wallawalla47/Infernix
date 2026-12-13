@@ -83,14 +83,16 @@ DeviceContext initialize_device(const EngineOptions& options) {
 EngineOptions normalize_options(EngineOptions engine_options, models::Architecture& architecture) {
     bool offloaded_experts = false;
     std::optional<models::qwen3_5::BundledDrafters> drafters;
+    runtime::ArtifactHeads heads;
     std::vector<std::filesystem::path> dflash2_companions;
     std::exception_ptr unreadable;
-    bool inkling2 = false, inkling2_drafter = false;
+    bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false;
     std::vector<std::filesystem::path> inkling2_companions;
     try {
         const artifact::Reader reader(engine_options.artifact_path);
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
+        inkling2_ranking = inkling2 && reader.directory().bindings.contains("proposal/token_rank");
         const SpeculativeOptions& speculative = engine_options.speculative;
         if (inkling2 && speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
             engine_options.purpose == EnginePurpose::Generation) {
@@ -99,7 +101,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     } catch (const std::exception&) {}
     if (inkling2) { // its own options (runtime/engine/inkling2_instance.h); none of the Qwen families' defaults apply
         architecture = models::Architecture::Inkling2Loop;
-        return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions);
+        return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions,
+                                                   inkling2_ranking);
     }
     try {
         const artifact::Reader reader(engine_options.artifact_path);
@@ -115,6 +118,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             offloaded_experts = runtime::artifact_offloads_experts(reader);
         }
         drafters = runtime::artifact_drafters(reader);
+        heads    = runtime::artifact_heads(reader);
     } catch (const std::exception&) {
         unreadable = std::current_exception();
     }
@@ -126,7 +130,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
                engine_options.purpose == EnginePurpose::Generation && unreadable) {
         std::rethrow_exception(unreadable);
     }
-    return runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts);
+    return runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts, heads);
 }
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,

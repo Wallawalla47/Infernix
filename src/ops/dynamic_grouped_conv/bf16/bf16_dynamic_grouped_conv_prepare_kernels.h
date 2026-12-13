@@ -21,9 +21,17 @@ void bf16_dynamic_grouped_conv_prepare_reduce_launch(DynamicConvPrepareRoute rou
                                                      const Tensor& base, const float* partial,
                                                      Tensor& prepared, Tensor& finish,
                                                      cudaStream_t stream);
-// The whole prepare in one kernel (bf16_dynamic_grouped_conv_prepare_fused.cu): H 2560 at most 16 columns,
-// H 2304 any call (chunks of whole rows on the grid's second dimension).
-bool bf16_dynamic_grouped_conv_prepare_fused_supported(int hidden, int tokens);
+// The whole prepare in one kernel (bf16_dynamic_grouped_conv_prepare_fused.cu): any call at the hidden widths it
+// instantiates (chunks of whole rows on the grid's second dimension).
+bool bf16_dynamic_grouped_conv_prepare_fused_hidden(int hidden);
+// The fused kernel's grid for a W x B call: the columns a grid row takes, its CTAs (chunks x H / 64, one an SM) and
+// whether they fit one wave of the device's SMs.
+struct DynamicConvPrepareFusedGrid {
+    int chunk;
+    int ctas;
+    bool one_wave;
+};
+DynamicConvPrepareFusedGrid bf16_dynamic_grouped_conv_prepare_fused_grid(int hidden, int width, int batch);
 void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, const Tensor& norm, float eps,
                                                     const Tensor& base, const Weight& weight, Tensor& prepared,
                                                     Tensor& finish, cudaStream_t stream);

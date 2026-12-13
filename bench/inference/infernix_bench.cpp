@@ -386,6 +386,7 @@ int main(int argc, char** argv) {
         env.speculative.backend_auto      = engine.options().speculative.backend_auto;
         env.speculative.draft_tokens      = engine.options().speculative.draft_tokens;
         env.speculative.draft_tokens_auto = engine.options().speculative.draft_tokens_auto;
+        env.speculative.proposal_head     = engine.options().speculative.proposal_head;
         fill_cuda_environment(env, options.device);
         env.load   = engine.load_summary();
         env.memory = engine.memory_summary();

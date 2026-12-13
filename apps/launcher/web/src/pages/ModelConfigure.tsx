@@ -413,7 +413,7 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
   const value = current === "off" ? UNSET : current.length > 0 ? current : offIsExplicit ? "auto" : UNSET;
   const choose = (next: string) => {
     let args = setFlag(form.args, "--spec", next === UNSET ? (offIsExplicit ? "off" : null) : next, form.takesValue);
-    if (next === "dspine" || current === "dspine") args = withDSpine(args, next === "dspine", model, form);
+    if (next === "dspine" || current === "dspine") args = withDSpine(args, next === "dspine", form);
     form.setArgs(args);
   };
   return (
@@ -455,14 +455,11 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
 }
 
 /** The Qwen3.8-27B's drafter artifact is a DSpine drafter (option_support's drafter_fits): its rounds draft from the
- * full head, so the server refuses --lm-head-draft beside --spec dspine. Turning DSpine on drops the proposal head;
- * turning it off drops the DSpine drafter and restores the proposal head where the launcher's defaults name it. */
-function withDSpine(args: string[], on: boolean, model: ModelArtifact, form: FormContext): string[] {
+ * full head, so the server refuses --lm-head-draft beside --spec dspine. Turning DSpine on drops a forced proposal
+ * head; turning it off drops the DSpine drafter (the server then picks the head measured fastest). */
+function withDSpine(args: string[], on: boolean, form: FormContext): string[] {
   if (on) return setFlag(args, "--lm-head-draft", null, form.takesValue);
-  let next = setFlag(args, "--draft-model", null, form.takesValue);
-  const spec = getFlagString(next, "--spec", form.takesValue);
-  if (model.proposal_head_default && spec !== "off" && spec !== "") next = setFlag(next, "--lm-head-draft", true, form.takesValue);
-  return next;
+  return setFlag(args, "--draft-model", null, form.takesValue);
 }
 
 function DrafterField({ model, form, library }: { model: ModelArtifact; form: FormContext; library: Library }) {
@@ -477,7 +474,7 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
     let args = setFlag(form.args, "--draft-model", next === UNSET ? null : next, form.takesValue);
     if (dspine) {
       args = setFlag(args, "--spec", next === UNSET ? "auto" : "dspine", form.takesValue);
-      args = withDSpine(args, next !== UNSET, model, form);
+      args = withDSpine(args, next !== UNSET, form);
     }
     form.setArgs(args);
   };

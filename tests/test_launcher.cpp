@@ -483,7 +483,8 @@ void test_library() {
     const Args args = default_args(scan, model);
     check(contains(args, {"--max-context", "262144"}), "Flash-Next default context");
     check(contains(args, {"--spec", "auto"}) && contains(args, {"--draft-tokens", "auto"}), "drafter chosen by the Engine");
-    check(has_flag(args, "--lm-head-draft"), "proposal head used");
+    check(!has_flag(args, "--lm-head-draft") && !has_flag(args, "--no-lm-head-draft"),
+          "the server picks the drafting head (ProposalHead::Auto)");
     check(contains(args, {"--draft-model", path_utf8(dflash2.path)}), "the DFlash2 drafter is added");
     check(contains(args, {"--ngram-volume", "Z:/volumes/iq4.ngram"}), "the best n-gram volume is added");
     check(!has_flag(args, "--host-context-mib"), "Flash-Next sizes its own Host tier");
@@ -617,13 +618,9 @@ void test_library() {
     dense.bytes        = 23719715844; // neroued/Qwen3.8-27B-nvfp4-NInfer
     const Args dense_args = default_args(scan, dense);
     check(contains(dense_args, {"--ngram-draft-tokens", "auto"}), "Qwen3.8-27B defaults follow the recommended settings in docs/cli.md");
-    // The NVFP4 27B's DFlash2 drafts from its screened full head; a 27B of other weights keeps the proposal head.
-    check(!has_flag(dense_args, "--lm-head-draft") && !defaults_use_proposal_head(dense),
-          "the NVFP4 27B leaves --lm-head-draft off");
-    ScannedModel groupwise = dense;
-    groupwise.quantization = "Q4_G64";
-    check(has_flag(default_args(scan, groupwise), "--lm-head-draft") && defaults_use_proposal_head(groupwise),
-          "a groupwise 27B keeps its proposal head");
+    // The server picks the 27B's drafting head (the screened full head under DFlash2 on its FP8 and NVFP4 heads).
+    check(!has_flag(dense_args, "--lm-head-draft") && !has_flag(dense_args, "--no-lm-head-draft"),
+          "the 27B's defaults leave the drafting head to the server");
     // The default chunk: 4096 slowed decoding beside a long prompt about 3x and continuing turns' TTFT 1.8x (VK-01).
     check(!has_flag(dense_args, "--prefill-chunk"), "the 27B prefills at the server's default chunk");
     check(!has_flag(dense_args, "--host-context-mib"), "the Engine sizes every model's Host tier (auto)");
@@ -670,7 +667,7 @@ void test_library() {
         const Args q27_args = default_args(q27_scan, q27);
         check(!has_flag(q27_args, "--draft-model") && contains(q27_args, {"--spec", "auto"}) &&
                   !has_flag(q27_args, "--lm-head-draft"),
-              "DSpine is opt-in: the NVFP4 27B's defaults keep DFlash2 on its screened full head");
+              "DSpine is opt-in: the NVFP4 27B's defaults keep DFlash2");
     }
     const std::vector<std::string> q27_specs = spec_values(q27);
     check(std::find(q27_specs.begin(), q27_specs.end(), "dspine") != q27_specs.end() &&
@@ -809,13 +806,13 @@ void test_option_support() {
     Args defaults = default_args(scan, inkling);
     check(contains(defaults, {"--max-context", "auto"}), "Inkling's context is the server's to size");
     check(contains(defaults, {"--spec", "auto"}) && contains(defaults, {"--draft-tokens", "auto"}), "Inkling drafts with DSpark");
-    check(!has_flag(defaults, "--lm-head-draft"), "no proposal head without the artifact's ranking");
+    check(!has_flag(defaults, "--lm-head-draft"), "the server picks the drafting head");
     check(strip_unsupported_options(defaults, inkling).empty(), "Inkling's defaults hold only what it takes");
     ScannedModel ranked_inkling = inkling;
     ranked_inkling.has_proposal = true;
     ranked_inkling.has_dspark   = true;
-    check(has_flag(default_args(scan, ranked_inkling), "--lm-head-draft"),
-          "an Inkling artifact with its ranking and DSpark drafter defaults to the proposal head");
+    check(!has_flag(default_args(scan, ranked_inkling), "--lm-head-draft"),
+          "an Inkling artifact with its ranking leaves the shortlist to the server (ProposalHead::Auto)");
     {
         // A DFlash2 companion of this model in the library: it is named (--spec auto then drafts with it), and the
         // shortlist serves its drafts even without DSpark.
@@ -830,16 +827,15 @@ void test_option_support() {
         bare.has_draft_companion    = true;
         const Args with             = default_args(with_companion, bare);
         check(contains(with, {"--draft-model", "models/Inkling-2-Mini-DFlash2-Infernix.infernix"}) &&
-                  contains(with, {"--spec", "auto"}) && has_flag(with, "--lm-head-draft"),
-              "an Inkling artifact without DSpark and with a DFlash2 companion in the library defaults to it, with the "
-              "proposal head");
+                  contains(with, {"--spec", "auto"}),
+              "an Inkling artifact without DSpark and with a DFlash2 companion in the library defaults to it");
         // With its bundled DSpark drafter the companion is not named: --spec auto drafts with DSpark, which won the
         // agentic replay.
         ScannedModel bundled        = ranked_inkling;
         bundled.has_dspark          = true;
         bundled.has_draft_companion = true;
         const Args kept             = default_args(with_companion, bundled);
-        check(!has_flag(kept, "--draft-model") && contains(kept, {"--spec", "auto"}) && has_flag(kept, "--lm-head-draft"),
+        check(!has_flag(kept, "--draft-model") && contains(kept, {"--spec", "auto"}),
               "an Inkling artifact with DSpark keeps it beside a DFlash2 companion in the library");
     }
     ranked_inkling.has_dspark = false;

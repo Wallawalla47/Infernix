@@ -2,6 +2,7 @@
 #include "core/weight.h"
 #include "infernix/ops/dynamic_grouped_conv.h"
 #include "core/decode_graph.h"
+#include "ops/dynamic_grouped_conv/bf16/bf16_dynamic_grouped_conv_prepare_plan.h"
 
 #include "ops/direct_bf16_weight.h"
 #include "ops/op_tester.h"
@@ -241,9 +242,21 @@ int run_geometry(std::int32_t hidden) {
         compute_reference(residual_host, norm_host, base_host, projection_weight.host);
     DeviceBuffer residual_device = to_device(residual_host), norm_device = to_device(norm_host),
                  base_device = to_device(base_host);
-    const auto capacity =
-        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(g_hidden, 2, 16, 1, 8);
-    // H 2304's fused route takes no workspace at any shape (capacity 0): the arena still needs a buffer.
+    using ops::detail::DynamicConvPrepareChoice;
+    // The Op on its plan's route, then the fused and split routes forced at the same shape: either may serve any call.
+    constexpr std::array<DynamicConvPrepareChoice, 3> kChoices{
+        DynamicConvPrepareChoice::Plan, DynamicConvPrepareChoice::Fused, DynamicConvPrepareChoice::Split};
+    const auto capacity_of = [&](DynamicConvPrepareChoice choice, int min_width, int max_width, int min_batch,
+                                 int max_batch) {
+        return choice == DynamicConvPrepareChoice::Plan
+                   ? ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(g_hidden, min_width, max_width,
+                                                                                         min_batch, max_batch)
+                   : ops::detail::bf16_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+                         choice, g_hidden, min_width, max_width, min_batch, max_batch);
+    };
+    std::size_t capacity = 0;
+    for (const auto choice : kChoices) { capacity = std::max(capacity, capacity_of(choice, 2, 16, 1, 8)); }
+    // A fused route takes no workspace at any shape (capacity 0): the arena still needs a buffer.
     WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
@@ -262,6 +275,7 @@ int run_geometry(std::int32_t hidden) {
             Tensor finish(fd.data(), DType::BF16, {g_groups, kTaps, width, batch});
             const bool graph_case = (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
                                     (width == 14 && batch == 7) || (width == 16 && batch == 8);
+            for (const auto choice : kChoices)
             for (int replay = 0; replay < (graph_case ? 2 : 1); ++replay) {
                 pd.fill(0xff);
                 fd.fill(0xff);
@@ -270,8 +284,13 @@ int run_geometry(std::int32_t hidden) {
                 cuda_check(cudaStreamSynchronize(nullptr), "fixture fill synchronize");
                 workspace.reset_peak();
                 const auto launch = [&] {
-                    ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, kEps, base, weight,
-                                                              prepared, finish, workspace, stream);
+                    if (choice == DynamicConvPrepareChoice::Plan) {
+                        ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, kEps, base, weight,
+                                                                  prepared, finish, workspace, stream);
+                    } else {
+                        ops::detail::bf16_dynamic_grouped_conv_prepare_dispatch(choice, residual, norm, kEps, base, weight,
+                                                                           prepared, finish, workspace, stream);
+                    }
                 };
                 if (replay) {
                     DecodeGraphDefinition definition;
@@ -287,6 +306,9 @@ int run_geometry(std::int32_t hidden) {
                 const std::string label = "dynamic conv prepare H=" + std::to_string(g_hidden) +
                                           " W=" + std::to_string(width) +
                                           " B=" + std::to_string(batch) +
+                                          " route=" + (choice == DynamicConvPrepareChoice::Plan    ? "plan"
+                                                       : choice == DynamicConvPrepareChoice::Fused ? "fused"
+                                                                                                   : "split") +
                                           " graph=" + std::to_string(replay);
                 failures += verify_reduction(label + " prepared", from_device_bf16(pd.data(), pe),
                                              std::span<const double>(reference.prepared.data(), pe),
@@ -297,10 +319,11 @@ int run_geometry(std::int32_t hidden) {
                                      kFinishDeltaCriterion);
                 failures += pd.verify_guards(label);
                 failures += fd.verify_guards(label);
-                const auto exact =
-                    ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                        g_hidden, width, width, batch, batch);
-                if (workspace.used() != 0 || workspace.peak_used() != exact) {
+                const auto exact = capacity_of(choice, width, width, batch, batch);
+                // A forced route uses exactly its capacity; the plan's covers the split route wherever another device's
+                // SM count may pick it, so its fused calls use less.
+                const bool plan = choice == DynamicConvPrepareChoice::Plan;
+                if (workspace.used() != 0 || (plan ? workspace.peak_used() > exact : workspace.peak_used() != exact)) {
                     std::cerr << label << ": workspace mismatch\n";
                     ++failures;
                 }

@@ -171,6 +171,8 @@ int test_cli_contract() {
     failures += expect(parsed.speculative.draft_tokens == 5, "MTP window");
     failures += expect(parsed.speculative.proposal_head == infernix::ProposalHead::Optimized,
                        "optimized proposal head");
+    failures += expect(infernix::bench::BenchOptions{}.speculative.proposal_head == infernix::ProposalHead::Auto,
+                       "the bench's drafting head is not automatic by default");
     failures += expect(parsed.device == 1 && !parsed.use_cuda_graph, "device and graph settings");
     failures += expect(parsed.profile_measured, "profile-measured flag");
     failures +=

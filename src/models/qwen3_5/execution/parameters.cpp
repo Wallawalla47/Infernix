@@ -393,6 +393,33 @@ DeviceBuffer offloaded_expert_scales(const Model& model) {
     return out;
 }
 
+// A DFlash2 drafter's parameters as the shared backbone's operands: the same weights and policies.
+models::dflash2::Operands dflash2_operands(const DraftParameters& draft) {
+    if (!draft.selector) { throw std::invalid_argument("DFlash2: the drafter has no selector"); }
+    models::dflash2::Operands out;
+    out.rope               = draft.rope;
+    out.feature_projection = draft.feature_projection.weight;
+    out.feature_policy     = draft.feature_projection.policy;
+    out.context_norm       = draft.context_norm;
+    out.final_norm         = draft.final_norm;
+    out.layers.reserve(draft.layers.size());
+    for (const DraftBlockParameters& layer : draft.layers) {
+        if (!layer.attention_conv || !layer.mlp_conv) {
+            throw std::invalid_argument("DFlash2: a drafter layer lacks its dynamic convolutions");
+        }
+        out.layers.push_back({layer.input_norm, layer.post_attention_norm, layer.query_key_value.weight,
+                              layer.context_key.weight, layer.context_value.weight, layer.query_norm, layer.key_norm,
+                              layer.output.weight, layer.mlp.gate_up.weight, layer.mlp.gate_up.policy,
+                              layer.mlp.down.weight, layer.attention_conv->base_kernel, layer.mlp_conv->base_kernel,
+                              layer.attention_conv->kernel_projection.weight, layer.mlp_conv->kernel_projection.weight});
+    }
+    out.selector_hidden      = draft.selector->hidden_projection.weight;
+    out.selector_policy      = draft.selector->hidden_projection.policy;
+    out.predecessor_codebook = draft.selector->predecessor_codebook;
+    out.successor_codebook   = draft.selector->successor_codebook;
+    return out;
+}
+
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source), expert_scales(offloaded_expert_scales(source)) {
@@ -423,6 +450,10 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
     if (w.draft) {
         draft = with_context(std::string(model.options().speculative_component()),
                              [&] { return prepare.draft(*w.draft); });
+        if (model.config().draft && model.config().draft->dflash2) {
+            dflash2 = with_context(std::string(model.options().speculative_component()),
+                                   [&] { return dflash2_operands(*draft); });
+        }
         // RV-41: the full proposal head's screen, fitted once here (357.6 MB for 248,320 rows, ~11 ms). Qwen3.8-27B
         // DFlash2 decode at one request with it, against linear_topk over the full head (same text, the reproducible
         // route, 2026-11-09): official NVFP4 +2.9 %, NVIDIA NVFP4 +2.8 %, groupwise +3.7 % (docs/maintainer/dflash.md).
@@ -692,6 +723,22 @@ MtpParameters column_invariant_mtp(const MtpParameters& mtp) {
     make_invariant(out.ffn);
     make_invariant(out.output_head);
     return out;
+}
+
+models::dflash2::Geometry dflash2_geometry(const TextConfig& target, const DraftConfig& draft) {
+    if (!draft.dflash2) { throw std::invalid_argument("DFlash2 geometry: the drafter is not a DFlash2 drafter"); }
+    return {.hidden        = dimension(target.hidden_size),
+            .heads         = dimension(draft.attention.num_attention_heads),
+            .kv_heads      = dimension(draft.attention.num_key_value_heads),
+            .head_dim      = dimension(draft.attention.head_dim),
+            .intermediate  = dimension(draft.intermediate_size),
+            .conv_group    = dimension(draft.dflash2->conv_group_size),
+            .window        = draft.sliding_window.value_or(0),
+            .rms_norm_eps  = draft.rms_norm_eps,
+            .rope_theta    = draft.rope_theta,
+            .mask_token_id = dimension(draft.mask_token_id),
+            .mask          = ops::SlidingWindowMask::Symmetric,
+            .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::FusedSwiGlu};
 }
 
 TextParameters precision_decode_text(const TextParameters& text, DecodePrecision precision) {

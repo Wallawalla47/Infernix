@@ -437,9 +437,18 @@ struct KvCapacityPolicy {
     }
 };
 
+// The head a drafter ranks its candidates with: the model's full head (Full), screened where a screen applies, or
+// the artifact's proposal head (Optimized, --lm-head-draft: tools.convert --proposal's most frequent tokens, or
+// Inkling 2's shortlist from its stored ranking). Drafts only: verification keeps the output.
 enum class ProposalHead : std::uint8_t {
     Full,
     Optimized,
+    // Startup resolves it, per artifact, to the head measured fastest (Engine::options() then reports Full or
+    // Optimized): Optimized where the artifact carries a proposal head and a drafter that takes it runs, except the
+    // Qwen3.8-27B FP8 and NVFP4 heads under DFlash2 and DSpine, whose screened full head decoded 1.7-1.8 % faster
+    // (docs/maintainer/dflash.md), and the offloaded-expert Qwen3.5 artifacts (the 122B's MTP rounds gained nothing);
+    // Full everywhere else.
+    Auto,
 };
 
 // Where the Vision tower's weights live between encodes (--vision-offload).
@@ -488,7 +497,7 @@ struct SpeculativeOptions {
     // then reports false and that length). False: every round drafts and verifies draft_tokens
     // (fewer only near the output limit; draft_min_p defaults to 0).
     bool draft_tokens_auto = false;
-    ProposalHead proposal_head = ProposalHead::Full;
+    ProposalHead proposal_head = ProposalHead::Auto;
     // Qwen3.8-Flash-Next and Inkling 2 DFlash2 (--draft-model): the companion artifact holding the
     // drafter (tools.convert --components dflash2), loaded beside the main artifact (Inkling 2 then
     // loads no DSpark). Qwen3.5/3.6 artifacts bundle their DFlash and DFlash2 drafters and refuse it

@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "models/ablate/parameters.h"
+#include "models/dflash2/backbone.h"
 #include "models/qwen3_5/model.h"
 #include "infernix/ops/lora.h"
 #include "infernix/ops/loop.h"
@@ -324,6 +325,9 @@ column_by_column_projections(const TextParameters& invariant_text,
 // `mtp` likewise: the drafter of batched decode and verification rounds, whose draft tokens decide
 // which sampled tokens a round accepts.
 [[nodiscard]] MtpParameters column_invariant_mtp(const MtpParameters& mtp);
+// A DFlash2 drafter's geometry for the shared backbone (models/dflash2): its block's rows see one another, and an
+// NVFP4 MLP runs the fused SwiGLU.
+[[nodiscard]] models::dflash2::Geometry dflash2_geometry(const TextConfig& target, const DraftConfig& draft);
 // The activation precision each projection class may take in batched decode and verification.
 // The one-term permission takes precedence over its residual profile; `a8_subset` grants the
 // one-term 8-bit permission to the attention and GDN input projections and the dense MLP gate/up only.
@@ -390,6 +394,9 @@ public:
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
     std::optional<DraftParameters> draft;
+    // A DFlash2 drafter's layers, norms and selector as the shared backbone's operands (models/dflash2), the same
+    // weights as `draft`'s: its proposals run the backbone's layer stack.
+    std::optional<models::dflash2::Operands> dflash2;
     // The DFlash2 drafter's full proposal head screened (candidates RV-41): its 2-bit copy, fitted at load
     // (ops::screened_head_fit) where the drafter's top sixteen run over the full head (not on the lossless route) and
     // the head is a 5,120-wide FP8 row, q8 or NVFP4 head: ops::screened_head_topk serves every round of the DFlash2

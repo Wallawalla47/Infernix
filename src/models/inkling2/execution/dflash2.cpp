@@ -2,21 +2,13 @@
 
 #include "core/device.h"
 #include "core/layout.h"
-#include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/candidate_selector.h"
-#include "infernix/ops/context_kv_materialize.h"
-#include "infernix/ops/dynamic_grouped_conv.h"
 #include "infernix/ops/inkling2_projections.h"
+#include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/inkling2_visit.h"
 #include "infernix/ops/linear.h"
-#include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/linear_topk.h"
-#include "infernix/ops/silu_mul.h"
 #include "infernix/ops/prepare_masked_block.h"
-#include "infernix/ops/rmsnorm.h"
-#include "infernix/ops/rmsnorm_pack_tail.h"
-#include "infernix/ops/rmsnorm_rope.h"
-#include "infernix/ops/sliding_window_attention.h"
 #include "infernix/ops/speculative_round.h"
 #include "models/inkling2/program/test_taps.h"
 
@@ -110,59 +102,53 @@ struct IoLayout {
     [[nodiscard]] std::size_t bytes() const { return words * 4; }
 };
 
+// The backbone's geometry of Inkling 2's drafter: its block's rows see one another, and an NVFP4 MLP's gate/up runs the
+// A16 linear into [2I] then silu_mul (recipe inkling2_mini_dflash2_nvfp4_mlp).
+models::dflash2::Geometry geometry_of(const TextConfig& text, const DFlash2Config& d) {
+    return {.hidden        = dim(text.hidden_size),
+            .heads         = dim(d.heads),
+            .kv_heads      = dim(d.kv_heads),
+            .head_dim      = dim(d.head_dim),
+            .intermediate  = dim(d.intermediate),
+            .conv_group    = dim(d.conv_group),
+            .window        = d.window,
+            .rms_norm_eps  = d.rms_norm_eps,
+            .rope_theta    = d.rope_theta,
+            .mask_token_id = dim(d.mask_token_id),
+            .mask          = ops::SlidingWindowMask::Symmetric,
+            .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::LinearThenSwiGlu};
+}
+
 // The workspace of a context call over `cells` = width x rows columns and of a draft of `lanes` rows, from the
 // configuration alone (the projections are the companion recipe's Q8, which the binder checks; the selector's and
 // the convolutions' kernel projections BF16).
 std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& d, std::int32_t lanes, std::uint32_t max_context,
                             std::int32_t head_rows, std::int32_t tree_nodes) {
-    constexpr auto kQ8 = QType::Q8_G32_FP16;
-    constexpr auto kA16 = ops::LinearPolicy::A16Only;
-    const std::size_t H = text.hidden_size, I = d.intermediate, D = d.head_dim, F = d.feature_width(text.hidden_size);
-    const std::size_t q = d.query_width(), kv = d.key_width(), G = H / d.conv_group;
+    const models::dflash2::Geometry g = geometry_of(text, d);
+    const std::size_t H = text.hidden_size;
     const auto W = static_cast<std::size_t>(DFlash2Drafter::kWidth), K = static_cast<std::size_t>(DFlash2Drafter::kDrafts);
     // Context: one lane's widest call (the window), a verify call of every lane (8 columns each) and a plain round.
     std::size_t context = 0;
     const std::array<std::pair<std::int32_t, std::int32_t>, 3> calls{
         {{dim(d.window), 1}, {DFlash2Drafter::kWidth, lanes}, {1, lanes}}};
     for (const auto& [columns, rows] : calls) {
-        const std::size_t cells = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
-        context = std::max(context, 2 * (H * cells * 2 + kSlack) +
-                                        ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)) +
-                                        ops::context_kv_materialize_workspace_capacity_bytes(
-                                            static_cast<std::int32_t>(d.layers), dim(d.kv_heads), rows, 1, columns));
+        context = std::max(context, models::dflash2::materialize_bytes(g, static_cast<std::int32_t>(d.layers),
+                                                                       dim(d.feature_width(text.hidden_size)), columns,
+                                                                       rows));
     }
     // The draft at every row count: the residual, one branch's buffers and scratch, then the tail.
     std::size_t propose = 0;
     for (std::int32_t b = 1; b <= lanes; ++b) {
         const std::size_t B = static_cast<std::size_t>(b), cells = W * B, masks = K * B;
-        const std::int32_t w = DFlash2Drafter::kWidth;
-        const std::size_t branch  = (H * cells * 2 + kSlack) + (G * 2 * cells * 2 + kSlack);
-        const std::size_t prepare = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(dim(H), w, w, b, b);
-        const std::size_t window  = ops::sliding_window_attention_workspace_capacity_bytes(
-            {dim(D), dim(d.heads), dim(d.kv_heads)}, d.window, {0, max_context}, w, w, b);
-        const std::size_t add_attention =
-            ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(q), w, w, b, b);
-        // The MLP down Q8 or NVFP4 (the plan sees only the configuration): the larger.
-        const std::size_t add_mlp =
-            std::max(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), w, w, b, b),
-                     ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), w, w, b, b,
-                                                                                   QType::NVFP4));
-        // The MLP's gate/up: Q8's fused SwiGLU, or an NVFP4 parent's linear into a [2I] matrix then SwiGLU (recipe
-        // inkling2_mini_dflash2_nvfp4_mlp): sized for the larger, as the plan sees only the configuration.
-        const std::size_t swiglu = std::max(
-            ops::linear_swiglu_workspace_capacity_bytes(kQ8, dim(2 * I), dim(H), kA16, 1, dim(cells)),
-            (2 * I * cells * 2 + kSlack) +
-                ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(2 * I), dim(H), kA16, 1, dim(cells)));
-        const std::size_t attention = branch + (q + 2 * kv) * cells * 2 + 3 * kSlack + (q * cells * 2 + kSlack) +
-                                      std::max(prepare, window) + add_attention + 2 * kSlack;
-        const std::size_t mlp = branch + (I * cells * 2 + kSlack) + std::max(prepare, swiglu) + add_mlp + 2 * kSlack;
+        const std::size_t branches = models::dflash2::branch_bytes(
+            g, models::dflash2::block_terms(g, DFlash2Drafter::kWidth, b, max_context), cells);
         const std::size_t head =
             static_cast<std::size_t>(head_rows) * masks * 4 + kSlack +
             ops::logits_topk_workspace_capacity_bytes(head_rows, 1, dim(masks)) + kSlack;
         const std::size_t selector = ops::candidate_selector_path_workspace_capacity_bytes(1, dim(K), 1, b);
         const std::size_t tail = (H * masks * 2 + kSlack) + (kCandidates * masks * 4 + kSlack) +
                                  (d.selector_rank * masks * 2 + kSlack) + std::max(head, selector);
-        propose = std::max(propose, (H * cells * 2 + kSlack) + std::max({attention, mlp, tail}));
+        propose = std::max(propose, (H * cells * 2 + kSlack) + std::max(branches, tail));
     }
     // A tree's build (build_tree, after the draft): the lattice and the per-row build over the kept lattice.
     const std::size_t tree =
@@ -194,19 +180,6 @@ std::int32_t shortlist_rows(const Model& model) {
     return head ? head->rows : static_cast<std::int32_t>(model.config().text.vocab_size);
 }
 
-// The norm and dynamic-conv prepare in an arena of its own carved from `work` (none when no route needs one).
-void prepare(const Tensor& residual, const Tensor& norm, float eps, const Tensor& base, const Weight& projection,
-             Tensor& prepared, Tensor& delta, WorkspaceArena& work, cudaStream_t s) {
-    const std::size_t bytes = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-        residual.ne[0], residual.ne[1], residual.ne[1], residual.ne[2], residual.ne[2]);
-    if (bytes == 0) {
-        ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, eps, base, projection, prepared, delta, work, s);
-        return;
-    }
-    WorkspaceArena scratch(work.alloc_bytes(bytes));
-    ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, eps, base, projection, prepared, delta, scratch, s);
-}
-
 // The fused Ops take Q8_G32_FP16 RowSplit projections (recipe inkling2_mini_dflash2's).
 void require_q8(const Weight& weight, const char* name) {
     if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit) {
@@ -236,7 +209,8 @@ std::size_t DFlash2Drafter::device_bytes(const Config& config, std::int32_t lane
 
 DFlash2Drafter::DFlash2Drafter(const Parameters& parameters, const Forward& forward, std::int32_t lanes,
                                std::uint32_t max_context, std::int32_t tree_nodes)
-    : p_(parameters), d_(parameters.dflash2.value()), config_(*parameters.model.config().dflash2), forward_(forward),
+    : p_(parameters), d_(parameters.dflash2.value()), config_(*parameters.model.config().dflash2),
+      geometry_(geometry_of(parameters.model.config().text, config_)), forward_(forward),
       lanes_(lanes), max_context_(max_context), head_rows_(shortlist_rows(parameters.model)),
       pinned_(4 * (IoLayout(lanes, 0).round + 3 * IoLayout(lanes, 0).P + 2 * kDrafts * static_cast<std::size_t>(lanes))),
       tree_nodes_(tree_nodes) {
@@ -251,7 +225,7 @@ DFlash2Drafter::DFlash2Drafter(const Parameters& parameters, const Forward& forw
         throw std::invalid_argument("inkling2 dflash2: the drafter's layers and the forward's taps");
     }
     require_q8(d_.feature_projection, "the feature projection");
-    for (const DFlash2LayerOperands& l : d_.layers) {
+    for (const models::dflash2::LayerOperands& l : d_.layers) {
         require_q8(l.query_key_value, "the query/key/value projections");
         require_q8(l.context_key, "the context key projection");
         require_q8(l.context_value, "the context value projection");
@@ -347,21 +321,11 @@ void DFlash2Drafter::materialize(const std::uint16_t* source, std::int32_t width
     if (width < 1 || rows < 1 || rows > lanes_) { throw std::invalid_argument("inkling2 dflash2: a context call's shape"); }
     work_->reset();
     const Tensor features(const_cast<std::uint16_t*>(source), DType::BF16, {F, cells});
-    Tensor projected = work_->alloc(DType::BF16, {H, cells});
-    ops::linear(features, d_.feature_projection, projected, ops::LinearPolicy::A16Only, *work_, s);
-    Tensor context = work_->alloc(DType::BF16, {H, width, rows});
-    Tensor flat    = context.view({H, cells});
-    ops::rmsnorm(projected, d_.context_norm, config_.rms_norm_eps, false, flat, s);
-    std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeMaxLayers> layers;
-    for (std::size_t l = 0; l < config_.layers; ++l) {
-        const DFlash2LayerOperands& layer = d_.layers[l];
-        layers[l] = {layer.context_key, layer.context_value, layer.key_norm, layers_[l]};
-    }
-    ops::context_kv_materialize(context, Tensor(const_cast<std::int32_t*>(positions), DType::I32, {width, rows}),
-                                Tensor(const_cast<std::int32_t*>(counts), DType::I32, {rows}),
-                                Tensor(const_cast<std::int32_t*>(slots), DType::I32, {rows}),
-                                std::span(layers.data(), config_.layers), config_.rope_theta, {min_count, max_count},
-                                *work_, s);
+    models::dflash2::materialize(d_, geometry_, features, width, rows,
+                                 Tensor(const_cast<std::int32_t*>(positions), DType::I32, {width, rows}),
+                                 Tensor(const_cast<std::int32_t*>(counts), DType::I32, {rows}),
+                                 Tensor(const_cast<std::int32_t*>(slots), DType::I32, {rows}), layers_, min_count,
+                                 max_count, *work_, s);
 }
 
 void DFlash2Drafter::context(std::int32_t first, std::int32_t count, cudaStream_t s) {
@@ -471,8 +435,6 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
     if (rows < 1 || rows > lanes_) { throw std::invalid_argument("inkling2 dflash2: a round drafts 1 .. lanes rows"); }
     const TextConfig& text = p_.model.config().text;
     const std::int32_t H = dim(text.hidden_size), W = kWidth, B = rows, K = kDrafts, columns = W * B;
-    const std::int32_t D = dim(config_.head_dim), Hq = dim(config_.heads), Hk = dim(config_.kv_heads);
-    const std::int32_t I = dim(config_.intermediate), G = H / dim(config_.conv_group);
     // The round words (anchors, frontiers, valid columns and slots of every lane) and the selector configs from pinned
     // memory.
     CUDA_CHECK(cudaMemcpyAsync(anchors_, host_words_, 4 * IoLayout(lanes_, 0).round, cudaMemcpyHostToDevice, s));
@@ -484,67 +446,9 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
     // The block's input: the target's normed embeddings of the anchor and the mask token.
     Tensor residual = work_->alloc(DType::BF16, {H, W, B});
     ik::embed(ids_, columns, p_.embedding, p_.embedding_norm, static_cast<std::uint16_t*>(residual.data), s);
-    const ops::SlidingWindowAttentionExecutionEnvelope envelope{0, max_context_};
-    const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
-    for (std::size_t l = 0; l < d_.layers.size(); ++l) {
-        const DFlash2LayerOperands& layer = d_.layers[l];
-        {
-            // Attention: prepare (norm, dynamic conv), Q/K/V, Q/K norm and RoPE, attention over the ring and the
-            // block, then the output projection, conv finish and residual add.
-            auto scope      = work_->scope();
-            Tensor prepared = work_->alloc(DType::BF16, {H, W, B});
-            Tensor delta    = work_->alloc(DType::BF16, {G, 2, W, B});
-            prepare(residual, layer.input_norm, config_.rms_norm_eps, layer.attention_base, layer.attention_projection,
-                    prepared, delta, *work_, s);
-            Tensor q = work_->alloc(DType::BF16, {D, Hq, W, B});
-            Tensor k = work_->alloc(DType::BF16, {D, Hk, W, B});
-            Tensor v = work_->alloc(DType::BF16, {D, Hk, W, B});
-            {
-                Tensor qf = q.view({D * Hq, columns}), kf = k.view({D * Hk, columns}), vf = v.view({D * Hk, columns});
-                ops::attn_input_proj(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, s);
-            }
-            ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, d_.rope, q, k, s);
-            Tensor attention = work_->alloc(DType::BF16, {D, Hq, W, B});
-            ops::sliding_window_attention(q, k, v, positions, valid, slots, {D, Hq, Hk}, config_.window,
-                                          ops::SlidingWindowMask::Symmetric, scale, layers_[l], envelope, *work_,
-                                          attention, s);
-            WorkspaceArena scratch(work_->alloc_bytes(
-                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B)));
-            ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), layer.output, layer.attention_base,
-                                                 delta, residual, scratch, s);
-        }
-        {
-            // MLP: prepare, SwiGLU(gate, up), then down, conv finish and residual add.
-            auto scope      = work_->scope();
-            Tensor prepared = work_->alloc(DType::BF16, {H, W, B});
-            Tensor delta    = work_->alloc(DType::BF16, {G, 2, W, B});
-            prepare(residual, layer.post_attention_norm, config_.rms_norm_eps, layer.mlp_base, layer.mlp_projection,
-                    prepared, delta, *work_, s);
-            Tensor product = work_->alloc(DType::BF16, {I, W, B});
-            {
-                Tensor flat = product.view({I, columns});
-                if (layer.gate_up.qtype == QType::NVFP4) {
-                    // The NVFP4 linear's A16 route over the stacked parent, then SwiGLU of its gate rows [0, I) and up
-                    // rows [I, 2I).
-                    auto inner     = work_->scope();
-                    Tensor gate_up = work_->alloc(DType::BF16, {2 * I, columns});
-                    ops::linear(prepared.view({H, columns}), layer.gate_up, gate_up, ops::LinearPolicy::A16Only, *work_,
-                                s);
-                    ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), flat, s);
-                } else {
-                    ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up, flat, ops::LinearPolicy::A16Only,
-                                       *work_, s);
-                }
-            }
-            WorkspaceArena scratch(
-                work_->alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B,
-                                                                                                  layer.down.qtype)));
-            ops::linear_dynamic_grouped_conv_add(product, layer.down, layer.mlp_base, delta, residual, scratch, s);
-        }
-    }
-    // The mask columns' final hidden, their head candidates and the selector's conditional path.
-    Tensor hidden = work_->alloc(DType::BF16, {H, K * B});
-    ops::rmsnorm_pack_tail(residual, d_.final_norm, hidden, s);
+    // The layers, then the mask columns' final hidden, their head candidates and the selector's conditional path.
+    const Tensor hidden = models::dflash2::block(d_, geometry_, residual, positions, valid, slots, layers_,
+                                                 {0, max_context_}, *work_, s);
     Tensor candidates(candidates_, DType::I32, {kCandidates, K * B});
     // With trees a one-row draft keeps its lattice for build_tree (its graph writes the kept buffers instead of the
     // workspace's; every other draft is unchanged).

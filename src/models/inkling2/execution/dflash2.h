@@ -1,7 +1,8 @@
 #pragma once
 
 // Inkling 2's DFlash2 drafter (--spec dflash2 --draft-model; docs/maintainer/dflash.md, design §13.8): a companion
-// artifact's DFlash2 backbone (five sliding-window layers with dynamic convolutions) conditioned on a per-lane context
+// artifact's DFlash2 backbone (models/dflash2/backbone.h: five sliding-window layers with dynamic convolutions)
+// conditioned on a per-lane context
 // ring of K/V projected from the target's DSpark features (the inputs of visits 5, 23 and 41 and the final-normed
 // state), drafting from the target's head (or the --lm-head-draft shortlist) with the conditional candidate selector.
 // The fused DFlash2 Ops (the Flash-Next drafter's, registered at Inkling 2 Mini's widths) run every step; the block's
@@ -24,6 +25,7 @@
 #include "infernix/ops/inkling2_dspark.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
+#include "models/dflash2/backbone.h"
 #include "models/inkling2/execution/dspark.h"
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/parameters.h"
@@ -132,8 +134,9 @@ private:
     void head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores, cudaStream_t stream);
 
     const Parameters& p_;
-    const DFlash2Operands& d_;
+    const models::dflash2::Operands& d_;
     const DFlash2Config& config_;
+    models::dflash2::Geometry geometry_;
     const Forward& forward_;
     std::int32_t lanes_ = 0;
     std::uint32_t max_context_ = 0;

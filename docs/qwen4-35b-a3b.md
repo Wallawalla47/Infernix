@@ -154,7 +154,7 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Q
   tapped layers' input as the next layer's attention sees it (the hyper-connection mix); the artifact records that
   (`feature_tap: mixer_input`). `--draft-tokens auto` verifies as many of its 7 drafts as their calibrated
   probabilities make worthwhile; `--lm-head-draft` drafts from the artifact's proposal head (the 131,072 most frequent
-  tokens).
+  tokens), which a start that drafts also takes without it (`--no-lm-head-draft`: the full head).
 - Add `--vision` for images and video.
 
 ## Experts in RAM

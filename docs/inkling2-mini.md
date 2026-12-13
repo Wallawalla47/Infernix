@@ -73,7 +73,8 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
   incoai's [DFlash2 drafter](#dflash2-drafting) downloaded or converted beside it: DFlash2 took 2.4 % more wall time
   over the agentic replay. Name the DFlash2 companion with `--draft-model` for short prompts (measured up to about 600
   tokens of context), where it is faster, and for 10 % more KV capacity.
-- `--lm-head-draft` is optional: it changes the speed of drafting, never the output.
+- `--lm-head-draft` is optional: without it the drafter uses the shortlist anyway wherever the artifact holds its
+  ranking (`--no-lm-head-draft` drafts from the whole vocabulary). It changes the speed of drafting, never the output.
 - Add `--vision` for images. Its tower and image buffers stay in VRAM and reduce the context.
 - Add `--max-concurrency N` (1 to 8) for several lanes. The lanes share one KV pool, and each
   request takes pages as it grows, so any one of them can reach the full context. When the
@@ -166,7 +167,8 @@ Infernix builds the shortlist at load from the ranking stored in the artifact
 (`proposal/token_rank`). A token outside the list is never drafted; verification still produces it,
 so **the output does not change**. An artifact without a ranking refuses the option, and it needs a
 drafter: a start that runs none (`--spec off`, an artifact without DSpark and no DFlash2 companion,
-`--lossless`) refuses it.
+`--lossless`) refuses it. Without the option (or `--no-lm-head-draft`) a start that drafts uses the shortlist whenever
+the artifact holds its ranking: it decoded 2.4-5.8 % faster with DSpark and took DFlash2's draft from 2.40 to 0.93 ms.
 
 On nine English, code, Chinese and other-language prompts (RTX 5090, DSpark `auto`, two runs each) it decoded 2.4 to 5.8 %
 faster than DSpark on the full head on the default route, 2.9 to 4.9 % faster with `--q8-weights` and 2.5 to 4.0 % faster

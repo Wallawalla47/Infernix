@@ -218,15 +218,16 @@ Tensor tensor(const Model& model, WeightId id) {
     }
 }
 
-DFlash2Operands dflash2_operands(const Model& model, const DFlash2Weights& w, const DFlash2Config& c) {
-    DFlash2Operands out;
+// Every projection on 16-bit activations (the operands' default policies; the selector's runs the BF16 DMMA).
+models::dflash2::Operands dflash2_operands(const Model& model, const DFlash2Weights& w, const DFlash2Config& c) {
+    models::dflash2::Operands out;
     // Full-head 1-D RoPE at absolute positions (the drafter's own theta, unscaled).
     out.rope               = ops::prepare_rope(static_cast<int>(c.head_dim), c.rope_theta);
     out.feature_projection = linear(model, w.feature_projection);
     out.context_norm       = tensor(model, w.context_norm);
     out.final_norm         = tensor(model, w.final_norm);
     for (const DFlash2LayerWeights& l : w.layers) {
-        DFlash2LayerOperands o;
+        models::dflash2::LayerOperands o;
         o.input_norm          = tensor(model, l.input_norm);
         o.post_attention_norm = tensor(model, l.post_attention_norm);
         const auto input      = [&](WeightId id) {

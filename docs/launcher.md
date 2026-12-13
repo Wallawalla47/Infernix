@@ -230,14 +230,12 @@ Inkling 2) accepts, from what the engine accepts and reads for it, and which `--
 `--max-context auto` apply. The same table builds the default arguments and filters every launch, preview and
 **Will it fit?** plan: a saved value for an option the model does not take is left out of the command line, and the
 preview names it. A model type the launcher does not know is not restricted. Inkling 2's defaults are
-`--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it), with `--lm-head-draft`
-when the artifact holds its `proposal/token_rank` parameter and DSpark drafter. The form offers **Sliding-window KV format**
+`--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it). The form offers **Sliding-window KV format**
 (`--kv-window-dtype`) beside **KV cache format** for Inkling 2 only. The **DFlash2 drafter** and **N-gram volume**
 pickers (Qwen3.8-Flash-Next) list the compatible
 files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B the drafter picker is the **DSpine
 drafter**, an opt-in for long agent and coding sessions (never a default): naming one writes `--spec dspine` and
-drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`, with the proposal head where
-the defaults name it (not on the NVFP4 27Bs, whose DFlash2 drafts from the screened full head); the
+drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`; the
 **Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
 27Bs, Qwen4-35B-A3B and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
@@ -335,13 +333,13 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 
 | Family | Default launch parameters |
 |---|---|
-| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
-| Qwen3.8-Flash-Next | `--max-context 262144 --lm-head-draft`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
-| Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below); `--lm-head-draft` except on the NVFP4 conversions, whose DFlash2 drafts from the screened full head |
-| Qwen3.6-27B, Qwen3.6-35B-A3B | `--lm-head-draft` where the artifact has a proposal head; the 27B's context as for Qwen3.8-27B |
-| Qwen4-35B-A3B | `--lm-head-draft` and the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` (a default: **Context length** takes any number up to the model's 1,048,576) |
+| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available (the server then drafts from the head measured fastest for the artifact: `--lm-head-draft` or `--no-lm-head-draft` names one) |
+| Qwen3.8-Flash-Next | `--max-context 262144`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
+| Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below) |
+| Qwen3.6-27B, Qwen3.6-35B-A3B | the 27B's context as for Qwen3.8-27B |
+| Qwen4-35B-A3B | the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` (a default: **Context length** takes any number up to the model's 1,048,576) |
 | Qwen3.5-122B-A10B | `--max-context 262144` |
-| Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay); and, with the artifact's token ranking and a drafter (DSpark or the companion), `--lm-head-draft` |
+| Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay) |
 
 No family sets `--host-context-mib`: `infernix-serve`'s default (`auto`) gives the Host prefix cache all the RAM
 the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)).

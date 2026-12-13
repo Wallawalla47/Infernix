@@ -1,11 +1,11 @@
 #pragma once
 
-// The DFlash2 drafter of Qwen3.8-Flash-Next (docs/maintainer/dflash.md): one masked block of K + 1
-// columns (the anchor and K masks) through the drafter's sliding-window layers with dynamic
-// convolutions, conditioned on a per-lane context ring of K/V projected from the target's features
-// (the mean of the four hyper-connection streams of completed layers), then the target's head (or
-// the proposal head) and the conditional candidate selector. The Program owns the ring, the
-// features and every io word; this class owns no state.
+// The DFlash2 drafter of Qwen3.8-Flash-Next and Qwen4-35B-A3B (docs/maintainer/dflash.md): one masked block of
+// K + 1 columns (the anchor and K masks) through the drafter's backbone (models/dflash2/backbone.h), conditioned on a
+// per-lane context ring of K/V projected from the target's features (DFlash2Tap: the mean of the four hyper-connection
+// streams of each tapped layer, or the next layer's attention mixer input), then the target's head (or the
+// proposal head) and the conditional candidate selector. The Program owns the ring, the features and every io word;
+// this class owns no state.
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
@@ -14,6 +14,7 @@
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
 #include "infernix/types.h"
+#include "models/dflash2/backbone.h"
 #include "models/qwen4/config.h"
 #include "models/qwen4/execution/parameters.h"
 
@@ -107,9 +108,10 @@ private:
     void head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores);
 
     const Parameters& parameters_;
-    const DFlash2Parameters& p_;
+    const models::dflash2::Operands& p_;
     const DFlash2Config& config_;
     const TextConfig& text_;
+    models::dflash2::Geometry geometry_;
     ProposalHead head_;
     DeviceContext& device_;
     WorkspaceArena& work_;
