@@ -8,7 +8,6 @@
 #include "core/evictable_weight_pool.h"
 #include "core/host_memory.h"
 #include "core/startup.h"
-#include "core/temporary_switches.h"
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
 #include "models/qwen3_5/load.h"
@@ -1649,17 +1648,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             // whole, an automatic one down to every lane's full context. None fitting keeps chunk-wide steps.
             {
                 const std::uint64_t page_tokens = planner.capacity_curve().main_page_tokens;
-                std::uint64_t lane_page_groups =
+                const std::uint64_t lane_page_groups =
                     static_cast<std::uint64_t>(trial.max_concurrency) *
                     ((static_cast<std::uint64_t>(trial.max_context) + page_tokens - 1U) / page_tokens);
-                // INFERNIX_TMP_IDLE_WIDE_KV_PERCENT: the idle width may also cost that share of the pages.
-                if (const std::int64_t percent =
-                        temporary_switches::integer("INFERNIX_TMP_IDLE_WIDE_KV_PERCENT", 0, 0, 20);
-                    percent != 0) {
-                    lane_page_groups = std::min<std::uint64_t>(
-                        lane_page_groups,
-                        resolution.main_page_groups * static_cast<std::uint64_t>(100 - percent) / 100U);
-                }
                 for (const std::uint32_t width : models::qwen3_5::idle_prefill_widths(instance->parameters, trial)) {
                     auto wide = models::qwen3_5::make_sequence_planner(instance->parameters, device, trial, width, offload);
                     if (const auto fitted = resolve_kv_capacity_beside(kv_policy, wide.capacity_curve(), free_bytes,

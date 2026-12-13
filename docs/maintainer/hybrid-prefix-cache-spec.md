@@ -2886,7 +2886,7 @@ a Device slot would have served it, which these runs do not show as a loss. `--e
 is the recommended setting for long conversations on a resident Qwen3.5 model; no launch should raise
 `--prefill-chunk` for a workload with more than one conversation. Letting idle-wide prefill take 5 % of an automatic pool
 (`INFERNIX_TMP_IDLE_WIDE_KV_PERCENT`) cost 7,616 tokens and gave cold prefills of 47.1 and 55.3 s against 48.3 s: not
-adopted, the switch stays unset.
+adopted, and the switch was removed (2026-12-13, candidates QN-30).
 
 **Kernel images.** `-lineinfo` is off by default (`INFERNIX_CUDA_LINEINFO`): the Ops kernel image carried 1.5 GiB of
 PTX text and line tables beside 0.6 GiB of code; without them the driver reads 1,467 MiB of RAM instead of 4,596 MiB

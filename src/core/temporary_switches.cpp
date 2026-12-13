@@ -77,12 +77,6 @@ constexpr Registration kSwitches[] = {
     // verification on 16-bit activations, prompts on 4-bit (models/qwen4/config.cpp, MoeConfig::a16_decode); the
     // A/B arm until 16-bit decode is measured at least as fast. Changes the output.
     {"INFERNIX_TMP_A16_DECODE", Scope::Qwen4, Kind::Flag, "2026-12-09"},
-    // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
-    // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
-    // Unset: it takes pages only while every lane's full context still fits, so a pool below
-    // max-concurrency x max-context prefills chunk-wide (review 2026-11-14, M4). Same bits on every route that
-    // does not select idle-wide-prefill.
-    {"INFERNIX_TMP_IDLE_WIDE_KV_PERCENT", Scope::Qwen3_5, Kind::Value, "2026-11-15"},
     // Offloaded-expert caches: =<fraction> (0, 1]; a prompt whose reused prefix covers at least that much
     // of it neither scores its prefill routes nor seeds its experts (Flash-Next: models/qwen4/program/
     // rounds.cpp apply_prompt_routes; the 122B: models/qwen3_5/program/offload.cpp end_pass; candidates
