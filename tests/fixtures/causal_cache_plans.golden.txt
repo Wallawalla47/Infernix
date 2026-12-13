@@ -1,0 +1,28 @@
+fp8 heads=16 sms=170 plans=208640:ad26246c31280123 workspaces=6912:f9801ba998d29ed3
+fp8 heads=16 sms=84 plans=208640:7af240c94246a703 workspaces=6912:48fa8ec2cb571303
+fp8 heads=24 sms=170 plans=208640:092affc0773a53f3 workspaces=6912:3b77b1da55ce9973
+fp8 heads=24 sms=84 plans=208640:7db99cf7e3203133 workspaces=6912:c8ea2fcc48b18fa3
+fp8 heads=32 sms=170 plans=208640:ea1b3abfc9e0de63 workspaces=6912:0b3b0addad04fbd3
+fp8 heads=32 sms=84 plans=208640:8d4271ce7cfd7a03 workspaces=6912:aad9a2bcbe270443
+fp8 refuses: FP8 attention: invalid plan inputs | FP8 attention: invalid plan inputs | FP8 attention: invalid plan inputs | FP8 attention: invalid plan inputs | FP8 attention: invalid plan inputs | FP8 attention: invalid plan inputs | FP8 attention: invalid plan inputs
+int8 heads=16 sms=170 plans=208640:eb0bb935a01232f3 workspaces=6912:dad090116fa58fbb
+int8 heads=16 sms=84 plans=208640:1647c17a8e78dd03 workspaces=6912:b4019f658fdcbaa3
+int8 heads=24 sms=170 plans=208640:9a8c9db8e24beefb workspaces=6912:4406777b6ca06e4f
+int8 heads=24 sms=84 plans=208640:dd2428fae958c9d3 workspaces=6912:d32c27ce9f3ddb03
+int8 heads=32 sms=170 plans=208640:102242d3259a4cf3 workspaces=6912:8ecdfd2ddff29733
+int8 heads=32 sms=84 plans=208640:d6f8d34f7b3b5b23 workspaces=6912:30f8888b49264393
+int8 refuses: INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs
+k8v4 heads=16 sms=170 plans=208640:5acdbb1b4fa34363 workspaces=6912:f9801ba998d29ed3
+k8v4 heads=16 sms=84 plans=208640:49a6766fd116f503 workspaces=6912:48fa8ec2cb571303
+k8v4 heads=24 sms=170 plans=208640:dac2de03a1259eb3 workspaces=6912:3b77b1da55ce9973
+k8v4 heads=24 sms=84 plans=208640:7649273858daf5d3 workspaces=6912:c8ea2fcc48b18fa3
+k8v4 heads=32 sms=170 plans=208640:e2759789f6ef4863 workspaces=6912:0b3b0addad04fbd3
+k8v4 heads=32 sms=84 plans=208640:06c66176fcc2dbe3 workspaces=6912:aad9a2bcbe270443
+k8v4 refuses: K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs
+nvfp4 heads=16 sms=170 plans=208640:815812963ff008a3 workspaces=6912:f836321c81570723
+nvfp4 heads=16 sms=84 plans=208640:d4d74feecc09d803 workspaces=6912:7e8ead4a8955a7cb
+nvfp4 heads=24 sms=170 plans=208640:e60bfbec2f0627c3 workspaces=6912:614087410f2d6683
+nvfp4 heads=24 sms=84 plans=208640:96bc6831918e7d03 workspaces=6912:d664750ede768d4b
+nvfp4 heads=32 sms=170 plans=208640:41104e81ab47c643 workspaces=6912:5fdaf29a89cb6043
+nvfp4 heads=32 sms=84 plans=208640:12827f3811684923 workspaces=6912:eb83f5d15801abfb
+nvfp4 refuses: NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs
