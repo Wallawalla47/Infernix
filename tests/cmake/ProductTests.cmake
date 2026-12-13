@@ -93,6 +93,12 @@ infernix_add_test(infernix_inkling2_options_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"
   LIBRARIES infernix_serve infernix_engine infernix_core)
 
+# Every launch option's accept / refuse outcome on every model kind, against its golden (CU-04).
+infernix_add_test(infernix_option_matrix_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_option_matrix.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES infernix_serve infernix_engine infernix_core)
+
 infernix_add_test(infernix_request_log_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
