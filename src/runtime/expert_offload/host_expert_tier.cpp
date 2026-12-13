@@ -1,4 +1,5 @@
 #include "runtime/expert_offload/host_expert_tier.h"
+#include "core/page_lock_limit.h"
 
 #include "core/cpu_topology.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
@@ -84,6 +85,12 @@ void relax() {
 // Null when the OS refuses: on Windows page-locking stops at the adapter's shared system memory.
 void* pinned_allocate(std::size_t bytes) {
     void* p = nullptr;
+    PageLockHold hold;
+    try {
+        hold = reserve_page_lock(bytes, "page-locking expert records");
+    } catch (const PageLockRefused&) {
+        return nullptr; // the limit refuses as the OS would, and the context stays usable
+    }
     if (cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
         (void)cudaGetLastError();
         return nullptr;

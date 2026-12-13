@@ -45,7 +45,7 @@ struct VramSnapshot {
     // device (cudaHostAlloc, cudaHostRegister) counts in the usage, and page-locking fails just
     // below the shared size (RTX 5090, 95.8 GiB of RAM: shared 76.61 GiB, locking failed at 76.07
     // GiB in 64 MiB steps, the same for mapped, unmapped and registered memory; on 2026-12-11 at
-    // 76.00 GiB, the driver's own allocations failing from 75.94; expert_offload::kPinRoomMarginBytes).
+    // 76.00 GiB, the driver's own allocations failing from 75.94; kPageLockMarginBytes, core/page_lock_limit.h).
     // The limit is the process's own: another process's page-locked memory does not lower it. Windows
     // sets the size, often half of RAM (80 % on that machine); the NON_LOCAL budget is not the limit.
     std::uint64_t shared_system  = 0;

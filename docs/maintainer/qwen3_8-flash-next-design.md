@@ -7904,7 +7904,7 @@ measured results are under "Status" at the end of this section.
   at 75.15 GiB in 1.32 GiB chunks, identical for `cudaHostAlloc` mapped and unmapped and for
   `VirtualAlloc` + `cudaHostRegister`, with 5-6 GiB of RAM still free. Many machines report half of
   RAM, which would break full mode on a 96 GB machine as well. `pin room = shared − NON_LOCAL usage −
-  1 GiB` (`kPinRoomMarginBytes`). WSL2 runs on the Windows driver and inherits the limit (FreeToken
+  1 GiB` (`kPageLockMarginBytes`). WSL2 runs on the Windows driver and inherits the limit (FreeToken
   review FT-02, 2026-10-24): when `/dev/dxg` exists `core/dxcore_adapter` reads the same two facts
   through DXCore (`libdxcore.so`: `SharedSystemMemory`, the NON_LOCAL `AdapterMemoryBudget` usage)
   for the CUDA adapter's LUID, else the only hardware NVIDIA adapter. Native Linux has no limit

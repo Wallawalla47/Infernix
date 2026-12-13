@@ -9,6 +9,7 @@
 // Infernix's own later allocations and a headroom for the display and other programs are left.
 
 #include "core/host_memory.h"
+#include "core/page_lock_limit.h"
 #include "core/vram_budget.h"
 #include "infernix/types.h"
 
@@ -57,11 +58,9 @@ struct HostMemoryDemand {
     std::optional<std::uint64_t> expert_pin_cap;
 };
 
-// Page-locking fails just below the adapter's shared system memory (VramSnapshot::shared_system), and the driver's
-// own allocations fail a little before that (RTX 5090, shared 76.61 GiB, 2026-12-11: with 75.88 GiB page-locked
-// every call worked; at 75.94 GiB creating a stream failed, at 76.00 GiB page-locking was refused, and a refusal
-// left the CUDA context unusable). The ledger keeps this much below the shared size.
-inline constexpr std::uint64_t kPinRoomMarginBytes = 1ULL << 30;
+// Page-locking fails just below the adapter's shared system memory (VramSnapshot::shared_system), and a refusal
+// leaves the CUDA context unusable: the plan keeps kPageLockMarginBytes below the shared size, as every page-locking
+// call's reservation does (core/page_lock_limit.h).
 // What this process may still page-lock: the adapter's shared system memory less what is in use and
 // the margin (Windows WDDM, and WSL2 through DXCore); empty where the snapshot does not know the
 // shared size (native Linux).

@@ -98,7 +98,7 @@ ExclusiveTier plan_exclusive_tier(std::uint64_t keys, std::uint64_t frames, std:
 
 std::optional<std::uint64_t> pin_room(const VramSnapshot& snapshot) {
     if (snapshot.shared_system == 0) { return std::nullopt; }
-    return saturating_sub(snapshot.shared_system, snapshot.nonlocal_usage + kPinRoomMarginBytes);
+    return saturating_sub(snapshot.shared_system, snapshot.nonlocal_usage + kPageLockMarginBytes);
 }
 
 std::string HostMemoryLedger::describe() const {

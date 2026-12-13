@@ -274,7 +274,7 @@ void test_pin_room() {
     require(!pin_room(vram).has_value(), "no shared size: no pin limit");
     vram.shared_system  = 48 * kGiB;
     vram.nonlocal_usage = 3 * kGiB;
-    require(pin_room(vram) == 48 * kGiB - 3 * kGiB - kPinRoomMarginBytes, "pin room = shared - usage - margin");
+    require(pin_room(vram) == 48 * kGiB - 3 * kGiB - kPageLockMarginBytes, "pin room = shared - usage - margin");
 }
 
 // ---------------------------------------------------------------- RT7

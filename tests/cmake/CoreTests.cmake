@@ -34,6 +34,9 @@ endif()
 infernix_add_test(infernix_host_memory_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_memory.cpp"
   LIBRARIES infernix_core)
 set_tests_properties(infernix_host_memory_test PROPERTIES SKIP_RETURN_CODE 77)
+# The process page-locking limit (core/page_lock_limit.h): reservations, holds, a Host buffer refused before CUDA.
+infernix_add_test(infernix_page_lock_limit_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_page_lock_limit.cpp"
+  LIBRARIES infernix_core)
 
 set_tests_properties(infernix_device_test PROPERTIES
   ENVIRONMENT_MODIFICATION "INFERNIX_CUDA_SYNC=unset:")

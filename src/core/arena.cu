@@ -1,4 +1,5 @@
 #include "core/arena.h"
+#include "core/page_lock_limit.h"
 
 #include "core/device.h"
 
@@ -328,6 +329,7 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, std::size_t alignment
 
     void* ptr             = nullptr;
     const std::size_t pad = alignment > 1 ? alignment : 0;
+    const PageLockHold hold = reserve_page_lock(size_bytes + pad, "a page-locked host buffer");
     const cudaError_t err = cudaMallocHost(&ptr, size_bytes + pad);
     if (err != cudaSuccess) {
         (void)cudaGetLastError(); // reported by this exception only (see DeviceBuffer)

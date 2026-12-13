@@ -171,7 +171,7 @@ ExpertRamPlan plan_expert_ram(const EngineOptions& options, const expert_offload
         out.expert_ram_bytes =
             static_cast<std::uint64_t>(static_cast<double>(out.ledger.expert_pinned) / (1.0 + demand.lock_overhead));
         out.expert_unpinned_bytes = out.ledger.expert_pageable;
-        out.later_pinned_bytes    = demand.prefix_cache + demand.later_pinned + expert_offload::kPinRoomMarginBytes;
+        out.later_pinned_bytes    = demand.prefix_cache + demand.later_pinned + kPageLockMarginBytes;
     }
     return out;
 }

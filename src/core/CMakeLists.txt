@@ -20,6 +20,7 @@ add_library(infernix_core STATIC
   gpu_telemetry.cpp
   host_load.cpp
   host_memory.cpp
+  page_lock_limit.cpp
   timer_resolution.cpp
   host_memory_worker.cpp
   host_worker_pool.cpp

@@ -1,8 +1,11 @@
 // RegisteredHostBuffer's sliced pinning (candidates SS-02): when the driver refuses one registration of
 // the whole block, the block is registered in slices that end at object boundaries, and every object
-// reads through the device mapping of its own slice. Needs a CUDA device (77: skipped without one).
+// reads through the device mapping of its own slice. And the page-locking limit's premise (core/page_lock_limit.h,
+// MR-08): a finished pin counts in the adapter's NON_LOCAL usage, which the next reservation reads once the pin's
+// hold has gone. Needs a CUDA device (77: skipped without one).
 
 #include "core/host_memory.h"
+#include "core/vram_budget.h"
 
 #include <cuda_runtime.h>
 
@@ -79,6 +82,23 @@ void test_refused_slice() {
 
 } // namespace
 
+// The adapter's NON_LOCAL usage grows by a pinned block's size (Windows WDDM and WSL2; native Linux reports no shared
+// size and skips this).
+void test_usage_counts_pins() {
+    const auto source = infernix::open_vram_budget_source(0, false);
+    const infernix::VramSnapshot before = source->query();
+    if (before.shared_system == 0) {
+        std::cout << "no shared system memory reported: the usage check is skipped\n";
+        return;
+    }
+    infernix::RegisteredHostBuffer block(256 * kMiB);
+    block.pin();
+    const infernix::VramSnapshot after = source->query();
+    require(after.nonlocal_usage >= before.nonlocal_usage + 240 * kMiB,
+            "a 256 MiB pin did not show in the adapter's NON_LOCAL usage (" + std::to_string(before.nonlocal_usage >> 20) +
+                " -> " + std::to_string(after.nonlocal_usage >> 20) + " MiB)");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -89,6 +109,7 @@ int main() {
         test_whole_block();
         test_slices();
         test_refused_slice();
+        test_usage_counts_pins();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

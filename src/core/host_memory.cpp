@@ -1,5 +1,7 @@
 #include "core/host_memory.h"
 
+#include "core/page_lock_limit.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -283,6 +285,9 @@ void RegisteredHostBuffer::unregister() noexcept {
 
 void RegisteredHostBuffer::pin(std::span<const std::size_t> boundaries, std::size_t slice_bytes) {
     if (!slices_.empty()) { throw std::logic_error("RegisteredHostBuffer is already pinned"); }
+    // Past the process's page-locking limit the driver's refusal loses the CUDA context: the whole buffer is reserved
+    // once, before either attempt (core/page_lock_limit.h), so a refusal page-locks nothing (throws PageLockRefused).
+    const PageLockHold hold = reserve_page_lock(size_, "page-locking a Host buffer");
     std::string whole;
     if (register_slice(0, size_, whole)) { return; }
     // Slices that end at object boundaries, each as long as slice_bytes allows (an object larger

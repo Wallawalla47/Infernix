@@ -1,4 +1,5 @@
 #include "runtime/expert_offload/expert_offload.h"
+#include "core/page_lock_limit.h"
 
 #include "core/cpu_topology.h"
 #include "core/host_load.h"
@@ -717,6 +718,13 @@ void ExpertOffload::cpu_probe_detail() {
     RegisteredHostBuffer registered(total);
     registered.pin();
     void* allocated = nullptr;
+    PageLockHold hold;
+    try {
+        hold = reserve_page_lock(total, "page-locking the CPU probe's copies");
+    } catch (const PageLockRefused&) {
+        diagnostic("CPU probe detail: no room to page-lock the copies", DiagnosticLevel::Info);
+        return;
+    }
     if (cudaHostAlloc(&allocated, total, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
         (void)cudaGetLastError();
         diagnostic("CPU probe detail: cudaHostAlloc of the copies failed", DiagnosticLevel::Info);
