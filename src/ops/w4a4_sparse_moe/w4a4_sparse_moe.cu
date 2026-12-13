@@ -340,7 +340,8 @@ constexpr int kRouteChunks      = Inkling::kHidden / 256; // 16-byte chunks of a
 
 // per_cta: the columns a CTA's warps take (route_columns: 1 or kRouteColumns by the call's width; the same logit chains
 // whatever the count, so the same bits).
-__global__ void __launch_bounds__(kRouteThreads) route_kernel(const std::uint16_t* __restrict__ x, int columns,
+// 1 block an SM: see offloaded_sparse_moe/cuda/ggml_expert.cuh (96 against 120 registers, 4 % slower).
+__global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const std::uint16_t* __restrict__ x, int columns,
                                                               const std::uint16_t* __restrict__ router,
                                                               const float* __restrict__ bias, int experts,
                                                               float route_scale, Workspace ws, std::int32_t* record,

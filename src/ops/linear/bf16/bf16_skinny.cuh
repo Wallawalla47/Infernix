@@ -53,7 +53,10 @@ __device__ __forceinline__ void skinny_accumulate(const __nv_bfloat16* __restric
 // kSkinnySmallNRows rows, such as the Qwen4 GDN control [96, 2560]: its grid spreads over N / 2
 // CTAs instead of N / 16, and each lane issues all of its chunk loads before the first FMA.
 template <int Tokens, int Warps, int RowsPerWarp, int Preload, class Out>
-__global__ void __launch_bounds__(Warps * 32)
+// One block an SM for the 8-warp instances only (whole-program ptxas otherwise gave them 39 against 48 registers at
+// one token, 74-80 against 94-116 wider: offloaded_sparse_moe/cuda/ggml_expert.cuh). The 2-warp instances keep the
+// plain bound (a 0 emits no .minnctapersm): with the hint <1,2,1,16> ran 3.1 % slower on Qwen4-35B-A3B Dense8.
+__global__ void __launch_bounds__(Warps * 32, Warps == 8 ? 1 : 0)
     bf16_skinny_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
                             Out* __restrict__ out, std::int32_t N, std::int32_t K) {
     const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x % 32);
