@@ -6,9 +6,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -80,14 +82,15 @@ public:
         return {static_cast<infernix::TokenId>(std::hash<std::string_view>{}(text) % 100000)};
     }
 
+    // The service's own selection (read_media_sources_once) over a read that refuses an empty source as
+    // media_acquire::acquire_bytes does.
     void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()>) const override {
         ++resolutions;
-        for (ContentPart& part : parts) {
-            if (part.source.kind != infernix::product::media_acquire::SourceKind::Url) { continue; }
+        read_media_sources_once(parts, [this](const infernix::product::media_acquire::Source& source) {
+            if (source.value.empty()) { throw std::invalid_argument("media source is empty"); }
             const std::string body = "image read " + std::to_string(resolutions);
-            part.source.bytes.assign(body.begin(), body.end());
-            part.source.kind = infernix::product::media_acquire::SourceKind::Bytes;
-        }
+            return std::vector<std::uint8_t>(body.begin(), body.end());
+        });
     }
 
     PreparedRequest prepare(const GenerationRequest& request, GenerationConsumerMode mode,
@@ -191,6 +194,50 @@ void test_decide_reads_evidence_once() {
     check(same, "the questions did not all carry the one read of the image URL");
 }
 
+// RX-57's selection: the media parts whose sources name something are read, once each; a text part (whose source is
+// the default, an empty path) and a document with no source are not. The first version took every part whose source
+// was a URL or a path, so a decision over an image and text failed with "media source is empty" once the image read.
+void test_media_sources_read_once() {
+    using infernix::product::media_acquire::SourceKind;
+    const auto media = [](ContentKind kind, SourceKind source_kind, std::string value) {
+        ContentPart part;
+        part.kind         = kind;
+        part.source.kind  = source_kind;
+        part.source.value = std::move(value);
+        return part;
+    };
+    ContentPart text;
+    text.kind = ContentKind::Text;
+    text.text = "the evidence";
+    std::vector<ContentPart> parts = {media(ContentKind::Image, SourceKind::Url, "https://example.com/a.png"), text,
+                                      media(ContentKind::Image, SourceKind::Path, "evidence/b.png"),
+                                      media(ContentKind::Document, SourceKind::Path, ""),
+                                      media(ContentKind::Video, SourceKind::Url, "https://example.com/c.mp4")};
+    std::vector<std::string> read;
+    try {
+        read_media_sources_once(parts, [&read](const infernix::product::media_acquire::Source& source) {
+            if (source.value.empty()) { throw std::invalid_argument("media source is empty"); }
+            read.push_back(source.value);
+            return std::vector<std::uint8_t>{1, 2, 3};
+        });
+    } catch (const std::exception& exception) {
+        check(false, (std::string("reading a decision's media failed: ") + exception.what()).c_str());
+        return;
+    }
+    check(read == std::vector<std::string>{"https://example.com/a.png", "evidence/b.png", "https://example.com/c.mp4"},
+          "the media sources read were not exactly the three that name something, in order");
+    const auto bytes_of = [](const ContentPart& part) {
+        return part.source.kind == SourceKind::Bytes && part.source.bytes == std::vector<std::uint8_t>{1, 2, 3};
+    };
+    check(bytes_of(parts[0]) && bytes_of(parts[2]) && bytes_of(parts[4]) &&
+              parts[0].source.value == "https://example.com/a.png",
+          "a read part does not carry its bytes and keep its URL or path");
+    check(parts[1].source.kind == SourceKind::Path && parts[1].source.bytes.empty() && parts[1].text == "the evidence",
+          "the text part was changed");
+    check(parts[3].source.kind == SourceKind::Path && parts[3].source.bytes.empty(),
+          "the document with no source was changed");
+}
+
 void test_generation_server() {
     GeneratingBackend backend;
     const LoopbackServer server(backend);
@@ -209,6 +256,7 @@ int main() {
         test_scoring_server();
         test_generation_server();
         test_decide_reads_evidence_once();
+        test_media_sources_read_once();
     } catch (const std::exception& exception) {
         std::cerr << "FAIL: " << exception.what() << '\n';
         return 1;

@@ -194,6 +194,14 @@ struct PreparedRequest {
                                                           StartupObserver startup_observer      = {},
                                                           DiagnosticObserver diagnostic_observer = {});
 
+// The media of `parts` read once, in place (GenerationBackend::resolve_media_sources): each image, video or document
+// part whose source names a URL or a path is read by `read` and carries those bytes from then on (kind Bytes, its URL
+// or path kept as the name). Text parts, and media whose source names nothing, are left as they are, for each
+// question's own preparation to read or refuse as before.
+void read_media_sources_once(
+    std::vector<ContentPart>& parts,
+    const std::function<std::vector<std::uint8_t>(const infernix::product::media_acquire::Source&)>& read);
+
 // What the HTTP routes ask of generation. GenerationService answers it over the Engine; a test of
 // the routes answers it with its own.
 class GenerationBackend {

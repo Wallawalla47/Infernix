@@ -579,12 +579,22 @@ void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts,
     if (!options_.enable_vision) { return; }
     const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
+    read_media_sources_once(parts, [&](const infernix::product::media_acquire::Source& source) {
+        return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
+                                    queue_retry_after_seconds());
+    });
+}
+
+void read_media_sources_once(
+    std::vector<ContentPart>& parts,
+    const std::function<std::vector<std::uint8_t>(const infernix::product::media_acquire::Source&)>& read) {
+    using infernix::product::media_acquire::SourceKind;
     for (ContentPart& part : parts) {
+        // A text part's source is the default (an empty path): it names nothing to read.
+        if (part.kind == ContentKind::Text) { continue; }
         auto& source = part.source;
-        using infernix::product::media_acquire::SourceKind;
-        if (source.kind != SourceKind::Url && source.kind != SourceKind::Path) { continue; }
-        source.bytes = acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
-                                            queue_retry_after_seconds());
+        if ((source.kind != SourceKind::Url && source.kind != SourceKind::Path) || source.value.empty()) { continue; }
+        source.bytes = read(source);
         source.kind  = SourceKind::Bytes;
     }
 }
