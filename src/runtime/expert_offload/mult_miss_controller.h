@@ -40,10 +40,12 @@ public:
     LayerSkewController(ops::offloaded_moe::MissCostParams initial, bool reproducible)
         : base_(initial), live_(initial), reproducible_(reproducible) {}
 
-    // Zero-overhead feedback from CpuMissService::speed_ratio() (observed / reference CPU speed):
-    // when the CPU runs slower than calibrated (< 1.0), lowers pcie_expert_us so GPU staging
-    // absorbs more pinned misses; when faster (> 1.0), raises pcie_expert_us.
-    void update_from_cpu_speed_ratio(double speed_ratio, ops::offloaded_moe::MissCostParams* h_mapped_params);
+    // Zero-overhead feedback from CpuMissService::time_ratio() (CpuSpeed: the team's observed time over the time its
+    // reference rates predict). A team slower than calibrated (time ratio above 1) lowers pcie_expert_us by that
+    // factor, so GPU staging absorbs more pinned misses; a faster one (below 1, or a startup reading that came out low)
+    // raises it. The link price follows the team's speed, the inverse of the time ratio, within [0.55, 1.80] of its
+    // startup value.
+    void update_from_cpu_time_ratio(double time_ratio, ops::offloaded_moe::MissCostParams* h_mapped_params);
 
 private:
     ops::offloaded_moe::MissCostParams base_;

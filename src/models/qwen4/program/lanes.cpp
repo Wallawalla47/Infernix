@@ -52,7 +52,7 @@ void ProgramImpl::report_cache(const Lane& lane) noexcept {
                       residency_->frames(), routed ? 100.0 * static_cast<double>(hits) / static_cast<double>(routed) : 0.0,
                       static_cast<unsigned long long>(routed), static_cast<unsigned long long>(promoted),
                       static_cast<unsigned long long>(landed),
-                      static_cast<unsigned long long>(cpu), cpu_service_ ? cpu_service_->speed_ratio() : 1.0,
+                      static_cast<unsigned long long>(cpu), cpu_service_ ? cpu_service_->time_ratio() : 1.0,
                       s.routed ? 100.0 * static_cast<double>(s.hits) / static_cast<double>(s.routed) : 0.0,
                       free_vram >> 20, static_cast<double>(ram.process_private) / kGiB,
                       static_cast<double>(ram.process_resident) / kGiB, static_cast<double>(ram.available_physical) / kGiB,

@@ -276,7 +276,7 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
                       c_.moe.a16_decode ? "W4A16" : "16-bit", cpu_decode_expert_rate(), cpu_decode_column_rate());
         decode_how = line;
     }
-    // The team's run-time speed is read against the rates the decode split takes (CpuMissService::speed_ratio).
+    // The team's run-time speed is read against the rates the decode split takes (CpuMissService::time_ratio).
     if (cpu_service_) { cpu_service_->set_reference_rates(cpu_decode_expert_rate(), cpu_decode_column_rate()); }
     const std::string how =
         (measured ? rates.note + rates.readings_text() : std::string("reference: no expert records in RAM yet")) + decode_how;

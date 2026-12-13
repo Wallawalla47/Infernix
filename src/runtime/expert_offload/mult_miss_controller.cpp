@@ -50,11 +50,11 @@ ops::offloaded_moe::MissCostParams calibrate_mult_cost_params(std::uint64_t reco
     return p;
 }
 
-void LayerSkewController::update_from_cpu_speed_ratio(double speed_ratio,
-                                                      ops::offloaded_moe::MissCostParams* h_mapped_params) {
-    if (reproducible_ || !std::isfinite(speed_ratio) || speed_ratio <= 0.0) { return; }
+void LayerSkewController::update_from_cpu_time_ratio(double time_ratio,
+                                                     ops::offloaded_moe::MissCostParams* h_mapped_params) {
+    if (reproducible_ || !std::isfinite(time_ratio) || time_ratio <= 0.0) { return; }
 
-    const float target = std::clamp(static_cast<float>(speed_ratio), 0.55f, 1.80f);
+    const float target = std::clamp(static_cast<float>(1.0 / time_ratio), 0.55f, 1.80f); // the team's speed
     scale_             = std::clamp(0.90f * scale_ + 0.10f * target, 0.55f, 1.80f);
 
     live_.pcie_expert_us = base_.pcie_expert_us * scale_;

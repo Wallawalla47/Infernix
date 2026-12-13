@@ -114,7 +114,8 @@ public:
     // The team's speed against the caller's reference rates (CpuSpeed): each request's experts with their records in
     // memory are timed as the team computes them (tier reads excluded). Before set_reference_rates, 1.
     void set_reference_rates(double expert_rate, double column_rate) noexcept { speed_.set_reference(expert_rate, column_rate); }
-    [[nodiscard]] double speed_ratio() const noexcept { return speed_.ratio(); }
+    // Observed over predicted time: above 1 the team is slower than its reference rates.
+    [[nodiscard]] double time_ratio() const noexcept { return speed_.ratio(); }
 
 private:
     // The idle waits (idle_wait): the latency a request pays when it arrives at a waiting service without a

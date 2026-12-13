@@ -2,7 +2,7 @@
 
 // Lightweight Program-owned cost parameters for the fused multiplicity miss planner
 // (ops/expert_miss_plan.h; ProgramImpl::mult_miss_plan). Holds one 64-byte pinned mapped
-// MissCostParams line (so between-round updates from CpuMissService::speed_ratio() require no
+// MissCostParams line (so between-round updates from CpuMissService::time_ratio() require no
 // CUDA graph re-capture), with zero VRAM allocation and zero background host threads.
 
 #include "infernix/ops/expert_miss_plan.h"
@@ -21,8 +21,8 @@ public:
     // Pinned mapped 64-byte MissCostParams read by cpu_plan_body inside the captured graph.
     [[nodiscard]] ops::offloaded_moe::MissCostParams* cost_params() noexcept { return params_; }
 
-    // Adjusts pcie_expert_us between rounds from CpuMissService::speed_ratio() (no-op under --reproducible).
-    void update_from_cpu_speed(double speed_ratio) { skew_.update_from_cpu_speed_ratio(speed_ratio, params_); }
+    // Adjusts pcie_expert_us between rounds from CpuMissService::time_ratio() (no-op under --reproducible).
+    void update_from_cpu_time(double time_ratio) { skew_.update_from_cpu_time_ratio(time_ratio, params_); }
 
 private:
     ops::offloaded_moe::MissCostParams* params_ = nullptr;

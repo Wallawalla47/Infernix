@@ -2118,8 +2118,8 @@ private:
     // round kind's graph for this batch (graphs_, or screened_graphs_ for a screened round).
     void update_mult_plan_skew() {
         if (mult_plans_ == nullptr || cpu_service_ == nullptr) { return; }
-        // Zero-overhead closed-loop balance from CpuMissService::speed_ratio() (no-op under --reproducible).
-        mult_plans_->update_from_cpu_speed(cpu_service_->speed_ratio());
+        // Zero-overhead closed-loop balance from CpuMissService::time_ratio() (no-op under --reproducible).
+        mult_plans_->update_from_cpu_time(cpu_service_->time_ratio());
     }
 
     struct DecodeGraph; // below, with the graphs

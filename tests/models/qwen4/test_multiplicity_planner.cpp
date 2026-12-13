@@ -1,6 +1,6 @@
 // Fused multiplicity miss planner tests:
 //   - Startup hardware calibration (calibrate_mult_cost_params)
-//   - Skew controller (update_from_cpu_speed_ratio, --reproducible freeze)
+//   - Skew controller (update_from_cpu_time_ratio fed by CpuSpeed, --reproducible freeze)
 //   - Production fused ops::moe_route_dispatch_plan on GPU with VRAM, pinned and non-pinned (unpinned or
 //     SSD-only) misses: multiplicities 1..10, CPU caps, the non-pinned misses' CPU-first cap with the fetch
 //     channel taking the rest, masked columns and tail_skip_rank
@@ -10,6 +10,7 @@
 #include "infernix/ops/expert_miss_plan.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "models/qwen4/program/mult_miss_plan.h"
+#include "ops/offloaded_sparse_moe/cpu/cpu_speed.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "ops/offloaded_sparse_moe/cpu/record_provider.h"
 #include "runtime/expert_offload/mult_miss_controller.h"
@@ -121,22 +122,41 @@ void test_skew_controller() {
 
     MissCostParams frozen = base;
     LayerSkewController repro(base, true);
-    for (int i = 0; i < 10; ++i) { repro.update_from_cpu_speed_ratio(0.5, &frozen); }
+    for (int i = 0; i < 10; ++i) { repro.update_from_cpu_time_ratio(2.0, &frozen); }
     check(std::memcmp(&frozen, &base, sizeof(MissCostParams)) == 0, "the reproducible route keeps startup rates frozen");
 
     MissCostParams live = base;
     LayerSkewController speed_slow(base, false);
-    for (int i = 0; i < 200; ++i) { speed_slow.update_from_cpu_speed_ratio(0.60, &live); }
+    for (int i = 0; i < 200; ++i) { speed_slow.update_from_cpu_time_ratio(1.0 / 0.60, &live); }
     check(std::abs(live.pcie_expert_us - 0.60f * base.pcie_expert_us) < 1e-2f,
-          "slow CPU speed_ratio lowers pcie_expert_us proportionally");
+          "a slow CPU (time ratio 1/0.6) lowers pcie_expert_us to 0.6 of its startup value");
     check(live.max_cpu_jobs == 16 && live.max_cpu_job_columns == 8,
           "atomic pcie_expert_us update leaves cap fields untouched");
 
     live = base;
     LayerSkewController speed_fast(base, false);
-    for (int i = 0; i < 200; ++i) { speed_fast.update_from_cpu_speed_ratio(1.50, &live); }
+    for (int i = 0; i < 200; ++i) { speed_fast.update_from_cpu_time_ratio(1.0 / 1.50, &live); }
     check(std::abs(live.pcie_expert_us - 1.50f * base.pcie_expert_us) < 1e-2f,
-          "fast CPU speed_ratio raises pcie_expert_us proportionally");
+          "a fast CPU (time ratio 1/1.5) raises pcie_expert_us to 1.5 of its startup value");
+
+    // The controller fed by the CPU team's own estimate (CpuSpeed, what CpuMissService::time_ratio returns): a team
+    // taking twice its predicted time is slow, so the link takes more misses (a lower link price), and a team taking
+    // 0.6 of it is fast, so the CPU does (a higher one). The two once disagreed about the ratio's direction.
+    for (const double taken : {2.0, 0.6}) {
+        infernix::ops::offloaded_moe::CpuSpeed speed;
+        speed.set_reference(10000.0, 40000.0); // 100 us an expert, 25 us a column
+        const int columns[] = {1, 1, 2, 4};
+        const double predicted = speed.predicted(columns);
+        for (int i = 0; i < 2000; ++i) { speed.add(columns, taken * predicted); }
+        check(std::abs(speed.ratio() - taken) < 1e-6, "CpuSpeed reads observed over predicted time");
+        live = base;
+        LayerSkewController fed(base, false);
+        for (int i = 0; i < 200; ++i) { fed.update_from_cpu_time_ratio(speed.ratio(), &live); }
+        const float expected = std::clamp(static_cast<float>(1.0 / taken), 0.55f, 1.80f) * base.pcie_expert_us;
+        check(std::abs(live.pcie_expert_us - expected) < 1e-2f &&
+                  (taken > 1.0 ? live.pcie_expert_us < base.pcie_expert_us : live.pcie_expert_us > base.pcie_expert_us),
+              "a slow team prices the link lower and a fast one higher (time ratio " + std::to_string(taken) + ")");
+    }
 }
 
 // ---- fused GPU multiplicity planner inside ops::moe_route_dispatch_plan
