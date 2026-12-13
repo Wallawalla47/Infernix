@@ -2517,11 +2517,15 @@ stderr contains no terminal control sequences.
 Three records help with the prefix cache under pressure. A `throughput` record whose interval paused
 or resumed requests adds `pauses N, resumes S from snapshot, R by replay (T tok replayed, P of
 prefill)`: P is Replay's share of the interval's prefill work, the prompt tokens computed plus those
-replayed. A `req#N done` record whose prompt recomputed at least 4,096 tokens that one of the last 16
-requests' contexts held adds `miss diverged at K, L tok recomputed` (the client sent a history that
-departs from that context at token K, for example with its reasoning stripped) or `miss evicted,
-shared K, L tok recomputed` (the history matched but the cache had lost it); the request JSONL's
-`prefix_miss` has the detail. At `debug`, `engine | admission req N fresh|resume, prompt P: sources
+replayed. A `req#N done` record of a request that computed at least 4,096 prompt tokens, compared
+with the last 16 requests' contexts (with or without the request log), adds `miss diverged at K,
+C tok computed, L lost reuse` when the history departs from the closest context at token K and
+they share at least half the prompt (the client changed it, for example by stripping its
+reasoning), or `miss evicted, shared K, C tok computed, L lost reuse` when the history matched but
+at least 4,096 of the shared tokens were recomputed (the cache had lost them). C counts the prompt
+tokens the request computed; L those of the shared prefix the cache could have supplied and did
+not, so a divergence whose shared prefix was reused shows L = 0. The request JSONL's `prefix_miss`
+has the detail, the divergence windows included. At `debug`, `engine | admission req N fresh|resume, prompt P: sources
 ...; outcome` traces each admission: the sources the cache offered (reused tokens and kind, the one
 tried marked `*`, and the prompt's cached blocks) and what became of it (`bound`, `waits for a lane`,
 the shortage and whether the cache, a pause or the residents' release covers it, or `next source`). A

@@ -62,6 +62,7 @@ public:
     // Joins the ids of a window into the text to record. It returns the artifact's bytes for them,
     // incomplete characters included (Engine::detokenize_bytes): a window starts and ends on a
     // token, not on a codepoint. A decoder that validates anyway only costs that window's text.
+    // Empty: a diverged miss carries no windows (nothing reads them without the request log).
     using Detokenize = std::function<std::string(std::span<const infernix::TokenId>)>;
 
     // `contexts` recent contexts are kept; a request computing at least `min_tokens` prompt tokens

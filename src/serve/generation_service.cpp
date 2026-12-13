@@ -498,11 +498,17 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
     resolve_model_defaults(options_, engine_->load_summary().architecture);
-    // The bytes, not the validated text: a window starts and ends on a token, so its first and last
-    // character are usually cut, and the tracker replaces those bytes itself. Always kept: the
-    // `req#N done` line names a miss's kind, the request JSONL carries the whole record.
-    prefix_misses_ = std::make_unique<PrefixMissTracker>(
-        [engine = engine_.get()](std::span<const infernix::TokenId> ids) { return engine->detokenize_bytes(ids); });
+    // Always kept: the `req#N done` line names a miss's kind and counts, the request JSONL carries the whole
+    // record. The divergence windows are the JSONL's alone, so without it none is decoded (RX-29). The bytes, not
+    // the validated text: a window starts and ends on a token, so its first and last character are usually cut, and
+    // the tracker replaces those bytes itself.
+    PrefixMissTracker::Detokenize windows;
+    if (!options_.request_log_jsonl.empty()) {
+        windows = [engine = engine_.get()](std::span<const infernix::TokenId> ids) {
+            return engine->detokenize_bytes(ids);
+        };
+    }
+    prefix_misses_ = std::make_unique<PrefixMissTracker>(std::move(windows));
     request_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.decision_lanes +
         options_.max_pending_requests);
@@ -669,11 +675,13 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         prepared.thinking_budget            = thinking.controls.budget;
         prepared.reasoning_effort           = thinking.effort;
         prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
-        // The request log's output-overlap figure (candidates CF-07): the prompt's 4-grams before the
-        // Engine takes the prompt; and its ids for the prefix-miss record (CF-08).
-        if (const auto ids = prompt.token_ids(); !options_.request_log_jsonl.empty()) {
-            prepared.prompt_ids.assign(ids.begin(), ids.end());
-            prepared.prompt_media = prompt.media_items();
+        // The prompt's ids for the prefix-miss diagnosis (CF-08), which the console line reports with or
+        // without the request log (RX-29); and the request log's output-overlap figure (CF-07): the prompt's
+        // 4-grams before the Engine takes the prompt.
+        const auto ids = prompt.token_ids();
+        prepared.prompt_ids.assign(ids.begin(), ids.end());
+        prepared.prompt_media = prompt.media_items();
+        if (!options_.request_log_jsonl.empty()) {
             if (ids.size() >= 4) {
                 prepared.prompt_4grams.reserve(ids.size() - 3);
                 for (std::size_t i = 0; i + 4 <= ids.size(); ++i) {

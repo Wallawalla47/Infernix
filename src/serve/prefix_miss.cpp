@@ -99,7 +99,7 @@ std::optional<PrefixMiss> PrefixMissTracker::diagnose(std::span<const infernix::
                 miss->reused_tokens             = reused_tokens;
                 miss->computed_prefill_tokens   = computed_prefill_tokens;
                 miss->lost_reuse_tokens         = static_cast<std::uint32_t>(lost);
-                if (diverged) {
+                if (diverged && detokenize_) {
                     miss->earlier = window(best->tokens, shared, failed);
                     miss->current = window(prompt, shared, failed);
                 }

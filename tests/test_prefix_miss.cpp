@@ -147,6 +147,18 @@ int main() {
     // Below min_tokens computed, nothing is compared.
     check(!tracker.settle(5, rewritten, {}, 300, 99).miss.has_value(), "a small recompute was explained");
 
+    // Without a decoder (the console line alone reads the diagnosis, RX-29) the same rewrite is the same divergence,
+    // its counts intact, and decodes no window.
+    {
+        PrefixMissTracker console(PrefixMissTracker::Detokenize{}, 3, 100, 4);
+        (void)console.settle(1, join(system, turn1), answer, 0, 350);
+        const auto plain = console.settle(2, rewritten, {}, 344, 126);
+        check(plain.miss && plain.miss->kind == PrefixMiss::Kind::Diverged && plain.miss->common_prefix_tokens == 350 &&
+                  plain.miss->computed_prefill_tokens == 126 && plain.miss->lost_reuse_tokens == 6 &&
+                  !plain.miss->earlier && !plain.miss->current && !plain.diagnostic_failed,
+              "a tracker without a decoder did not diagnose the divergence, or decoded its windows");
+    }
+
     // Sharing less than half the prompt with every earlier context explains nothing.
     const std::vector<TokenId> other = join(run(1000, 100), run(20000, 400));
     check(!tracker.settle(6, other, {}, 0, 500).miss.has_value(), "an unrelated prompt was explained");

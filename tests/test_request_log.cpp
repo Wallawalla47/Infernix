@@ -684,22 +684,24 @@ int main() {
                       "a resumed request was reported as missing a resumable state");
     // A large re-prefill's cause shows in the line: the client changed the history, or the cache lost it.
     GenerationOutcome diverged = stateless;
-    diverged.prefix_miss       = PrefixMiss{.kind                 = PrefixMiss::Kind::Diverged,
-                                            .common_prefix_tokens = 12345,
-                                            .lost_reuse_tokens    = 9000};
-    failures += check(render_request_done(context, diverged)
-                              .message.find("tok recomputed) | miss diverged at 12,345, 9,000 tok recomputed | TTFT") ==
-                          std::string::npos &&
-                          render_request_done(context, diverged).message.find(
-                              "no state to resume) | miss diverged at 12,345, 9,000 tok recomputed | TTFT") !=
-                              std::string::npos,
-                      "the log line does not name a diverged history");
+    // RX-29: the two counts by name. A divergence whose shared prefix was reused lost no reuse, yet computed the rest.
+    diverged.prefix_miss       = PrefixMiss{.kind                    = PrefixMiss::Kind::Diverged,
+                                            .common_prefix_tokens    = 12345,
+                                            .computed_prefill_tokens = 9000,
+                                            .lost_reuse_tokens       = 0};
+    failures += check(render_request_done(context, diverged).message.find(
+                          "no state to resume) | miss diverged at 12,345, 9,000 tok computed, 0 lost reuse | TTFT") !=
+                          std::string::npos,
+                      "the log line does not name a diverged history and its two counts");
     GenerationOutcome evicted = stateless;
-    evicted.prefix_miss       = PrefixMiss{
-              .kind = PrefixMiss::Kind::Evicted, .common_prefix_tokens = 71000, .lost_reuse_tokens = 60000};
+    evicted.prefix_miss       = PrefixMiss{.kind                    = PrefixMiss::Kind::Evicted,
+                                           .common_prefix_tokens    = 71000,
+                                           .computed_prefill_tokens = 71000,
+                                           .lost_reuse_tokens       = 60000};
     failures += check(render_request_done(context, evicted).message.find(
-                          " | miss evicted, shared 71,000, 60,000 tok recomputed | ") != std::string::npos,
-                      "the log line does not name an evicted history");
+                          " | miss evicted, shared 71,000, 71,000 tok computed, 60,000 lost reuse | ") !=
+                          std::string::npos,
+                      "the log line does not name an evicted history and its two counts");
     failures += check(render_request_done(context, outcome).message.find(" | miss ") == std::string::npos,
                       "a request without a miss record names one");
     failures += check(done.at("result").at("thinking_budget") == 256 &&

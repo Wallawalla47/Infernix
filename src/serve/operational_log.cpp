@@ -277,13 +277,16 @@ OperationalRecord render_request_done(const RequestLogContext& context,
                       outcome.ablation_gate->threshold);
         out << gate;
     }
-    // A large re-prefill's cause (prefix_miss.h): the client changed the history, or the cache lost it.
+    // A large re-prefill's cause (prefix_miss.h): the client changed the history, or the cache lost it. The prompt
+    // tokens the request computed and the shared prefix's tokens the cache could have supplied are different counts
+    // (a divergence whose shared prefix was reused lost none), so both are named.
     if (outcome.prefix_miss) {
         const PrefixMiss& miss = *outcome.prefix_miss;
         out << " | miss " << prefix_miss_kind_name(miss.kind)
             << (miss.kind == PrefixMiss::Kind::Diverged ? " at " : ", shared ")
             << product::format_pretty_count(miss.common_prefix_tokens) << ", "
-            << product::format_pretty_count(miss.lost_reuse_tokens) << " tok recomputed";
+            << product::format_pretty_count(miss.computed_prefill_tokens) << " tok computed, "
+            << product::format_pretty_count(miss.lost_reuse_tokens) << " lost reuse";
     }
     out << " | TTFT " << product::format_pretty_duration(outcome.timings.first_token_seconds)
         << " | total " << product::format_pretty_duration(outcome.timings.total_seconds);
