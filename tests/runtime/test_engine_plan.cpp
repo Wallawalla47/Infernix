@@ -87,6 +87,9 @@ int main() {
         failures += check(plan.vram.kv_tokens == 0 && plan.vram.left_bytes == 0 &&
                               plan.vram.planned_bytes == 20000 + curve.minimum_device_reservation_bytes,
                           "a refused capacity plans the smallest reservation and leaves nothing");
+        failures += check(plan.vram.shortfall && plan.vram.shortfall->required_bytes == curve.minimum_device_reservation_bytes &&
+                              plan.vram.shortfall->headroom_bytes == 1000 && plan.vram.shortfall->available_bytes == 40000,
+                          "a refused capacity reports its shortfall's figures");
     }
 
     // ---- the draft screen and a LoRA adapter beside the weights: in planned_bytes, both ways ----

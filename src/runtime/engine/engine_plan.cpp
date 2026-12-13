@@ -93,6 +93,7 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
         vram.left_bytes = free_after_weights > used ? free_after_weights - used : 0;
         return resolution;
     } catch (const std::invalid_argument& refusal) {
+        if (const auto* shortfall = dynamic_cast<const KvCapacityShortfall*>(&refusal)) { vram.shortfall = shortfall->figures(); }
         vram.kv_tokens     = 0;
         vram.kv_bytes      = 0;
         vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) + curve.minimum_device_reservation_bytes;

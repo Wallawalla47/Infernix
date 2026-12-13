@@ -76,8 +76,10 @@ int main() {
                                                               "expert_frames", "graph_allowance_bytes",
                                                               "headroom_bytes", "kv_bytes", "kv_tokens", "kv_tokens_max", "left_bytes",
                                                               "minimum_reservation_bytes", "page_group_tokens",
-                                                              "planned_bytes", "weights_bytes", "workspace_bytes"},
+                                                              "planned_bytes", "shortfall", "weights_bytes",
+                                                              "workspace_bytes"},
                       "vram keys");
+    failures += check(vram["shortfall"].is_null(), "a plan that fits has no shortfall");
     failures += check(vram["weights_bytes"].is_number_unsigned() && vram["kv_tokens"] == 262144 &&
                           vram["bytes_per_page_group"] == 2228224 && vram["page_group_tokens"] == 64 &&
                           vram["expert_frames"].is_null() && vram["expert_cache_bytes"].is_null() && vram["kv_tokens_max"].is_null(),
@@ -115,7 +117,14 @@ int main() {
     offloaded.ram.tier                   = infernix::EnginePlanExpertTier::Ssd;
     offloaded.ram.expert_ram_layout      = infernix::ExpertRamLayout::Exclusive;
     offloaded.max_context                = std::nullopt;
+    offloaded.vram.shortfall             = infernix::EnginePlanShortfall{.required_bytes  = 10141477120ULL,
+                                                                         .headroom_bytes  = 1073741824ULL,
+                                                                         .available_bytes = 9738125312ULL};
     const Json refused = Json::parse(render_plan_json(offloaded));
+    failures += check(refused["vram"]["shortfall"] == Json{{"required_bytes", 10141477120ULL},
+                                                           {"headroom_bytes", 1073741824ULL},
+                                                           {"available_bytes", 9738125312ULL}},
+                      "a KV shortfall's figures");
     failures += check(refused["fits"] == false && refused["error"] == offloaded.error,
                       "a refused plan carries the start's message");
     failures += check(refused["gpu"]["budget_bytes"] == 31000000000ULL, "the OS budget when known");

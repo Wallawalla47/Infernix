@@ -71,7 +71,11 @@ std::string render_plan_json(const infernix::EnginePlan& plan) {
               {"adapter_bytes", optional_json(vram.adapter_bytes)},
               {"headroom_bytes", vram.headroom_bytes},
               {"planned_bytes", vram.planned_bytes},
-              {"left_bytes", vram.left_bytes}}},
+              {"left_bytes", vram.left_bytes},
+              {"shortfall", vram.shortfall ? Json{{"required_bytes", vram.shortfall->required_bytes},
+                                                  {"headroom_bytes", vram.shortfall->headroom_bytes},
+                                                  {"available_bytes", vram.shortfall->available_bytes}}
+                                           : Json(nullptr)}}},
         {"ram",
          Json{{"total_bytes", ram.total_bytes},
               {"available_bytes", ram.available_bytes},

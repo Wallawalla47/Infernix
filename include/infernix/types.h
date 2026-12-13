@@ -2452,6 +2452,15 @@ struct EnginePlanGpu {
     std::optional<std::uint64_t> budget_bytes;
 };
 
+// Why the KV reservation beside the weights does not fit (the Qwen3.5 family's sizing): the reservation the start needs
+// (the minimum one for an automatic capacity, the requested one for an explicit capacity), the automatic headroom it
+// keeps free, and the device memory left after the weights.
+struct EnginePlanShortfall {
+    std::uint64_t required_bytes  = 0;
+    std::uint64_t headroom_bytes  = 0;
+    std::uint64_t available_bytes = 0;
+};
+
 // Engine::plan's device memory. Empty optionals are quantities the architecture does not have.
 struct EnginePlanVram {
     // The dense weights' device arena (with offloaded experts: everything but the routed experts).
@@ -2485,6 +2494,8 @@ struct EnginePlanVram {
     // frames), and what the free memory leaves beside it and the headroom (0 when it does not fit).
     std::uint64_t planned_bytes = 0;
     std::uint64_t left_bytes    = 0;
+    // Set when the plan does not fit because the KV reservation does not (resolve_kv_capacity's refusal).
+    std::optional<EnginePlanShortfall> shortfall;
 };
 
 enum class EnginePlanExpertTier : std::uint8_t {

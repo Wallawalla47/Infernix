@@ -166,7 +166,7 @@ private:
     void on_instance_changed(const InstanceSnapshot& snapshot);
     void handle_incident(const InstanceSnapshot& snapshot);
     // A load that did not fit ("vram" or "ram"): the error and the launch-parameter changes to try.
-    void handle_load_failure(const InstanceSnapshot& snapshot, const std::string& kind, const std::string& detail);
+    void handle_load_failure(const InstanceSnapshot& snapshot, const std::string& kind);
     // Why a server that failed ended: its error and its last warnings and errors.
     [[nodiscard]] std::string failure_detail(const InstanceSnapshot& snapshot) const;
     // Whether `snapshot` failed only because another program took its automatic port first, which

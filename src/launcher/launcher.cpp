@@ -1147,7 +1147,7 @@ void Launcher::on_instance_changed(const InstanceSnapshot& snapshot) {
     case InstanceState::Failed: {
         const std::string error = snapshot.error.value_or("it stopped while loading");
         if (snapshot.incident == "ram") {
-            handle_load_failure(snapshot, "ram", error); // the launcher's RAM floor ended the load
+            handle_load_failure(snapshot, "ram"); // the launcher's RAM floor ended the load
         } else if (snapshot.incident == "cancelled") {
             event("info", "model", alias + ": the load was cancelled"); // an unload or another load: no restart
         } else if (snapshot.incident) {
@@ -1156,7 +1156,7 @@ void Launcher::on_instance_changed(const InstanceSnapshot& snapshot) {
             // The server's own words: its last warnings and errors while it loaded.
             const std::string detail = failure_detail(snapshot);
             if (const std::optional<std::string> kind = classify_load_failure(detail)) {
-                handle_load_failure(snapshot, *kind, detail);
+                handle_load_failure(snapshot, *kind);
             } else {
                 event("error", "model", alias + " failed to load: " + error, {{"model_key", snapshot.model_key}});
                 toast("error", alias + " failed to load: " + error);
@@ -1177,7 +1177,7 @@ bool Launcher::port_retry_due(const InstanceSnapshot& snapshot) const {
     return snapshot.port_retry && !snapshot.incident && classify_load_failure(failure_detail(snapshot)) == "port";
 }
 
-void Launcher::handle_load_failure(const InstanceSnapshot& snapshot, const std::string& kind, const std::string& detail) {
+void Launcher::handle_load_failure(const InstanceSnapshot& snapshot, const std::string& kind) {
     std::optional<ScannedModel> model;
     Args args;
     EnvVars env;
@@ -1199,9 +1199,9 @@ void Launcher::handle_load_failure(const InstanceSnapshot& snapshot, const std::
         }
     }
     Json suggestions = Json::array();
-    if (model && kind == "vram" && !stopping_) {
+    if (model && (kind == "vram" || kind == "ram") && !stopping_) {
         // The server's own plan (about a second; the failed server's memory is free again) names the
-        // largest context that fits exactly, where the refusal's figures give an estimate. It runs here,
+        // largest context that fits exactly and the figures the suggestions take. It runs here,
         // on the supervisor's thread, so the next load starts only after it and does not fill the GPU
         // the plan measures; the next load and every model switch wait for it, so it gets 20 s (a plan
         // that hangs, a driver wedged by the out-of-memory failure, say, leaves the estimate). The
@@ -1215,7 +1215,8 @@ void Launcher::handle_load_failure(const InstanceSnapshot& snapshot, const std::
             suggestions.push_back(to_json(suggestion));
         }
     } else if (model && suggestions.empty()) {
-        for (const LoadSuggestion& suggestion : suggest_load_fixes(kind, *model, args, detail, facts)) {
+        // No plan answered (or it fits now): the suggestions that need no figures.
+        for (const LoadSuggestion& suggestion : suggest_load_fixes(kind, *model, args, PlanFigures{}, facts)) {
             suggestions.push_back(to_json(suggestion));
         }
     }

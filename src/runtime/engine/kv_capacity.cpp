@@ -104,22 +104,28 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
     case KvCapacityMode::Automatic:
         headroom = automatic_headroom_bytes;
         if (available_runtime_bytes < headroom) {
-            throw std::invalid_argument(
+            throw KvCapacityShortfall(
                 "automatic KV headroom requires " + std::to_string(headroom) +
-                " bytes, but only " + std::to_string(available_runtime_bytes) +
-                " bytes are available after weights");
+                    " bytes, but only " + std::to_string(available_runtime_bytes) +
+                    " bytes are available after weights",
+                {.required_bytes  = curve.minimum_device_reservation_bytes,
+                 .headroom_bytes  = headroom,
+                 .available_bytes = available_runtime_bytes});
         }
         capacity_budget -= headroom;
         if (capacity_budget < curve.minimum_device_reservation_bytes) {
             const std::size_t required_total =
                 checked_add(curve.minimum_device_reservation_bytes, headroom,
                             "automatic KV capacity requirement overflows size_t");
-            throw std::invalid_argument(
+            throw KvCapacityShortfall(
                 "automatic KV capacity requires " + std::to_string(required_total) +
-                " bytes total (" + std::to_string(curve.minimum_device_reservation_bytes) +
-                " bytes minimum Engine runtime reservation + " + std::to_string(headroom) +
-                " bytes automatic headroom), but only " +
-                std::to_string(available_runtime_bytes) + " bytes are available after weights");
+                    " bytes total (" + std::to_string(curve.minimum_device_reservation_bytes) +
+                    " bytes minimum Engine runtime reservation + " + std::to_string(headroom) +
+                    " bytes automatic headroom), but only " +
+                    std::to_string(available_runtime_bytes) + " bytes are available after weights",
+                {.required_bytes  = curve.minimum_device_reservation_bytes,
+                 .headroom_bytes  = headroom,
+                 .available_bytes = available_runtime_bytes});
         }
         if (curve.minimum_main_page_groups < curve.maximum_main_page_groups) {
             const std::size_t additional =
@@ -140,10 +146,10 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
         // Explicit mode is the only reachable path here: automatic mode caps pages so that the
         // reservation fits the budget by construction, and explicit mode carries no headroom, so
         // the budget is the full after-weights allowance.
-        throw std::invalid_argument("requested Engine runtime reservation requires " +
-                                    std::to_string(reservation) + " bytes, but only " +
-                                    std::to_string(capacity_budget) +
-                                    " bytes are available after weights");
+        throw KvCapacityShortfall("requested Engine runtime reservation requires " + std::to_string(reservation) +
+                                      " bytes, but only " + std::to_string(capacity_budget) +
+                                      " bytes are available after weights",
+                                  {.required_bytes = reservation, .headroom_bytes = 0, .available_bytes = capacity_budget});
     }
 
     return KvCapacityResolution{

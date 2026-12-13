@@ -184,18 +184,19 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
 
     if (out["fits"] == false) {
         const std::string error = out["error"].is_string() ? out["error"].get<std::string>() : std::string();
-        std::string kind        = classify_load_failure(error).value_or("");
+        const PlanFigures figures = plan_figures(plan);
+        std::string kind          = figures.kv_required_bytes ? "vram" : classify_load_failure(error).value_or("");
         if (kind.empty()) { kind = bytes(vram, "left_bytes") == 0 && !vram.empty() ? "vram" : "ram"; }
         ResourceFacts facts;
         facts.ram_total     = bytes(ram, "total_bytes");
         facts.ram_available = bytes(ram, "available_bytes");
         facts.vram_total    = bytes(gpu, "total_bytes");
         Json suggestions    = Json::array();
-        for (const LoadSuggestion& suggestion : suggest_load_fixes(kind, model, args, error, facts)) {
+        for (const LoadSuggestion& suggestion : suggest_load_fixes(kind, model, args, figures, facts)) {
             suggestions.push_back(to_json(suggestion));
         }
         // The plan's own largest context comes first when it is smaller than asked, in place of the
-        // estimate from the refusal's figures.
+        // estimate from the shortfall's figures.
         if (!context_auto(args) && out["max_context"].is_number_unsigned() && out["max_context"].get<std::uint64_t>() < context_length(args) &&
             out["max_context"].get<std::uint64_t>() > 0) {
             const std::uint64_t fit_tokens = out["max_context"].get<std::uint64_t>();

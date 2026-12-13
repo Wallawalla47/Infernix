@@ -6,11 +6,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
 namespace infernix::runtime {
 
+// resolve_kv_capacity's refusal: the KV reservation beside the weights does not fit, with its figures (Engine::plan
+// reports them as EnginePlanVram::shortfall).
+class KvCapacityShortfall : public std::invalid_argument {
+public:
+    KvCapacityShortfall(const std::string& what, EnginePlanShortfall figures)
+        : std::invalid_argument(what), figures_(figures) {}
+    [[nodiscard]] const EnginePlanShortfall& figures() const noexcept { return figures_; }
+
+private:
+    EnginePlanShortfall figures_;
+};
+
 // Automatic capacity takes what `available_runtime_bytes` leaves after `automatic_headroom_bytes`;
-// explicit capacity ignores the headroom.
+// explicit capacity ignores the headroom. Throws KvCapacityShortfall when the reservation does not fit.
 [[nodiscard]] KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                                                        const SequenceCapacityCurve& curve,
                                                        std::size_t available_runtime_bytes,

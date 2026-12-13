@@ -8,10 +8,9 @@
 namespace infernix::launcher {
 namespace {
 
-constexpr std::uint64_t kStep          = 4096;  // contexts are suggested in whole 4,096-token steps
-constexpr std::uint64_t kMinContext    = 8192;
-constexpr std::uint64_t kDefaultRamFree = 4096; // MiB; infernix-serve's --ram-free-mib default
-constexpr double kGiB                  = 1024.0 * 1024.0 * 1024.0;
+constexpr std::uint64_t kStep       = 4096; // contexts are suggested in whole 4,096-token steps
+constexpr std::uint64_t kMinContext = 8192;
+constexpr double kGiB               = 1024.0 * 1024.0 * 1024.0;
 
 std::string gib(double bytes) {
     char text[32];
@@ -38,25 +37,17 @@ Args with_flag(Args args, std::string_view flag, std::string_view value) {
     return args;
 }
 
-// The KV reservation figures of infernix-serve's sizing errors (bytes).
+// The KV reservation figures of infernix-serve's plan (bytes).
 struct KvShortfall {
-    double minimum   = 0; // the Engine's minimum runtime reservation at this context
+    double minimum   = 0; // the reservation the start needs at this context
     double headroom  = 0; // the automatic headroom kept free
     double available = 0; // VRAM left after the weights
 };
 
-std::optional<KvShortfall> parse_kv_shortfall(std::string_view error) {
-    const std::string text(error);
-    std::smatch match;
-    static const std::regex automatic(R"(\((\d+) bytes minimum Engine runtime reservation \+ (\d+) bytes automatic headroom\), but only (\d+) bytes are available after weights)");
-    if (std::regex_search(text, match, automatic)) {
-        return KvShortfall{std::stod(match[1]), std::stod(match[2]), std::stod(match[3])};
-    }
-    static const std::regex explicit_capacity(R"(requested Engine runtime reservation requires (\d+) bytes, but only (\d+) bytes are available after weights)");
-    if (std::regex_search(text, match, explicit_capacity)) {
-        return KvShortfall{std::stod(match[1]), 0.0, std::stod(match[2])};
-    }
-    return std::nullopt;
+std::optional<KvShortfall> kv_shortfall(const PlanFigures& figures) {
+    if (!figures.kv_required_bytes) { return std::nullopt; }
+    return KvShortfall{static_cast<double>(*figures.kv_required_bytes), static_cast<double>(figures.kv_headroom_bytes),
+                       static_cast<double>(figures.kv_available_bytes)};
 }
 
 // The context whose reservation fits `budget`, from the reservation at `context`. Scaling through
@@ -67,11 +58,11 @@ std::uint64_t fitting_context(std::uint64_t context, double reservation, double 
     return static_cast<std::uint64_t>(tokens) / kStep * kStep;
 }
 
-void vram_suggestions(const ScannedModel& model, const Args& args, std::string_view error, const ResourceFacts& facts,
-                      std::vector<LoadSuggestion>& out) {
+void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFigures& figures,
+                      const ResourceFacts& facts, std::vector<LoadSuggestion>& out) {
     const std::uint64_t context     = context_length(args);
     const std::uint64_t lanes       = number_flag(args, "--max-concurrency").value_or(1);
-    const std::optional<KvShortfall> kv = parse_kv_shortfall(error);
+    const std::optional<KvShortfall> kv = kv_shortfall(figures);
     if (kv) {
         const std::uint64_t fit = fitting_context(context, kv->minimum, kv->available - kv->headroom);
         if (fit >= kMinContext && fit < context) {
@@ -120,11 +111,13 @@ void vram_suggestions(const ScannedModel& model, const Args& args, std::string_v
     }
 }
 
-void ram_suggestions(const ScannedModel& model, const Args& args, const ResourceFacts& facts,
-                     std::vector<LoadSuggestion>& out) {
-    if (model.offloaded_experts) {
-        const std::uint64_t free_now = number_flag(args, "--ram-free-mib").value_or(kDefaultRamFree);
-        const std::uint64_t more     = free_now + 8192;
+void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigures& figures,
+                     const ResourceFacts& facts, std::vector<LoadSuggestion>& out) {
+    // What the start leaves free: the plan's figure (the option or the server's default), else the option given.
+    const std::optional<std::uint64_t> free_now =
+        figures.ram_free_bytes ? std::optional<std::uint64_t>(*figures.ram_free_bytes >> 20) : number_flag(args, "--ram-free-mib");
+    if (model.offloaded_experts && free_now) {
+        const std::uint64_t more     = *free_now + 8192;
         Args changed                 = with_flag(args, "--ram-free-mib", std::to_string(more));
         set_flag(changed, "--expert-ram-mib", "auto");
         out.push_back({"Leave more RAM free",
@@ -149,6 +142,22 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const Resource
 }
 
 } // namespace
+
+PlanFigures plan_figures(const Json& report) {
+    PlanFigures figures;
+    if (!report.is_object()) { return figures; }
+    const Json vram = report.value("vram", Json::object());
+    if (const Json shortfall = vram.is_object() ? vram.value("shortfall", Json(nullptr)) : Json(nullptr); shortfall.is_object()) {
+        figures.kv_required_bytes  = json_or<std::uint64_t>(shortfall, "required_bytes", 0);
+        figures.kv_headroom_bytes  = json_or<std::uint64_t>(shortfall, "headroom_bytes", 0);
+        figures.kv_available_bytes = json_or<std::uint64_t>(shortfall, "available_bytes", 0);
+    }
+    const Json ram = report.value("ram", Json::object());
+    if (ram.is_object() && ram.contains("ram_free_bytes") && ram["ram_free_bytes"].is_number_unsigned()) {
+        figures.ram_free_bytes = ram["ram_free_bytes"].get<std::uint64_t>();
+    }
+    return figures;
+}
 
 Json to_json(const LoadSuggestion& suggestion) {
     return {{"title", suggestion.title},
@@ -198,10 +207,10 @@ std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed) {
 }
 
 std::vector<LoadSuggestion> suggest_load_fixes(const std::string& kind, const ScannedModel& model, const Args& args,
-                                               std::string_view error, const ResourceFacts& facts) {
+                                               const PlanFigures& figures, const ResourceFacts& facts) {
     std::vector<LoadSuggestion> out;
-    if (kind == "vram") { vram_suggestions(model, args, error, facts, out); }
-    if (kind == "ram") { ram_suggestions(model, args, facts, out); }
+    if (kind == "vram") { vram_suggestions(model, args, figures, facts, out); }
+    if (kind == "ram") { ram_suggestions(model, args, figures, facts, out); }
     return out;
 }
 

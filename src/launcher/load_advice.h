@@ -4,8 +4,9 @@
 // own sizing errors: the KV reservation beside the weights, a device allocation) or system RAM
 // (pinning, the SSD expert tier, or the launcher stopping it at the RAM floor) is classified from
 // the server's message, and the suggestions are concrete launch-parameter changes for that model,
-// computed from the figures the message gives where it gives them. A server that could not bind its
-// port gets advice instead (the launcher sets the port).
+// computed from the figures of the server's plan (infernix-serve --plan: the KV shortfall, the RAM it
+// leaves free) where it gave them. A server that could not bind its port gets advice instead (the
+// launcher sets the port).
 
 #include "launcher/args.h"
 #include "launcher/artifact_scan.h"
@@ -27,6 +28,16 @@ struct LoadSuggestion {
 
 [[nodiscard]] Json to_json(const LoadSuggestion& suggestion);
 
+// infernix-serve --plan's figures for these launch parameters (its report's vram.shortfall and ram.ram_free_bytes);
+// empty when the plan gave none.
+struct PlanFigures {
+    std::optional<std::uint64_t> kv_required_bytes;  // the KV reservation the start needs beside the weights
+    std::uint64_t kv_headroom_bytes = 0;              // the automatic headroom it keeps free
+    std::uint64_t kv_available_bytes = 0;             // the device memory after the weights
+    std::optional<std::uint64_t> ram_free_bytes;      // the RAM the start leaves free (--ram-free-mib, or its default)
+};
+[[nodiscard]] PlanFigures plan_figures(const Json& report);
+
 // What the machine looked like when the load failed.
 struct ResourceFacts {
     std::uint64_t ram_total      = 0;
@@ -44,7 +55,7 @@ struct ResourceFacts {
 [[nodiscard]] std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed);
 
 [[nodiscard]] std::vector<LoadSuggestion> suggest_load_fixes(const std::string& kind, const ScannedModel& model,
-                                                             const Args& args, std::string_view error,
+                                                             const Args& args, const PlanFigures& figures,
                                                              const ResourceFacts& facts);
 
 } // namespace infernix::launcher

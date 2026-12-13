@@ -1165,7 +1165,17 @@ void test_load_advice() {
     dense.family = "qwen3.8-27b";
     const Args args = {"--max-context", "240000", "--max-concurrency", "2", "--kv-dtype", "int8", "--host-context-mib", "52000"};
     const ResourceFacts facts{96ull << 30, 60ull << 30, 32607ull << 20, 2ull << 30};
-    const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, kv_error, facts);
+    // The same refusal's figures, as infernix-serve --plan reports them.
+    const Json report = Json::parse(R"({"fits": false, "vram": {"left_bytes": 0, "shortfall": {
+        "required_bytes": 10141477120, "headroom_bytes": 1073741824, "available_bytes": 9738125312}},
+        "ram": {"ram_free_bytes": 4294967296}})");
+    const PlanFigures figures = plan_figures(report);
+    check(figures.kv_required_bytes == 10141477120ULL && figures.kv_headroom_bytes == 1073741824ULL &&
+              figures.kv_available_bytes == 9738125312ULL && figures.ram_free_bytes == 4294967296ULL,
+          "the plan's shortfall and RAM figures are read");
+    check(!plan_figures(Json::parse(R"({"fits": true, "vram": {"shortfall": null}})")).kv_required_bytes,
+          "a plan that fits has no shortfall");
+    const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, figures, facts);
     // Measured: the artifact starts at up to ~196,000 tokens beside the 1 GiB headroom.
     const auto lower = std::find_if(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) {
         return s.args && flag_value(*s.args, "--max-context") != "240000";
@@ -1192,7 +1202,7 @@ void test_load_advice() {
     offloaded.family            = "qwen3.8-flash-next";
     offloaded.offloaded_experts = true;
     const std::vector<LoadSuggestion> ram = suggest_load_fixes(
-        "ram", offloaded, {"--max-context", "262144", "--host-context-mib", "8192"}, "free RAM fell", facts);
+        "ram", offloaded, {"--max-context", "262144", "--host-context-mib", "8192"}, figures, facts);
     check(std::any_of(ram.begin(), ram.end(),
                       [](const LoadSuggestion& s) {
                           return s.args && flag_value(*s.args, "--ram-free-mib") == "12288" &&
@@ -1202,6 +1212,16 @@ void test_load_advice() {
     check(std::any_of(ram.begin(), ram.end(),
                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--host-context-mib") == "4096"; }),
           "a smaller Host prefix cache");
+    // Without the plan's figures: the suggestions that need none (no estimated context, no RAM-free figure guessed).
+    const std::vector<LoadSuggestion> blind = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
+    check(std::none_of(blind.begin(), blind.end(),
+                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--vram-headroom-mib") == "0"; }),
+          "no headroom figure without the plan");
+    const std::vector<LoadSuggestion> blind_ram =
+        suggest_load_fixes("ram", offloaded, {"--max-context", "262144"}, PlanFigures{}, facts);
+    check(std::none_of(blind_ram.begin(), blind_ram.end(),
+                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--ram-free-mib").has_value(); }),
+          "no --ram-free-mib suggestion without its current figure");
 }
 
 void check_event_log(const std::filesystem::path& dir) {

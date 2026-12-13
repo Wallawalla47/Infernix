@@ -77,6 +77,21 @@ int main() {
             "requested Engine runtime reservation requires 1512 bytes, but only 1400 bytes are "
             "available after weights",
         "explicit KV capacity error does not state the after-weights allowance");
+    // The same refusals carry their figures (Engine::plan's EnginePlanVram::shortfall).
+    const auto figures_of = [&](const infernix::KvCapacityPolicy& policy, std::size_t available) {
+        try {
+            (void)infernix::runtime::resolve_kv_capacity(policy, curve, available, 50);
+        } catch (const infernix::runtime::KvCapacityShortfall& shortfall) { return std::optional(shortfall.figures()); }
+        return std::optional<infernix::EnginePlanShortfall>();
+    };
+    const auto automatic_figures = figures_of(infernix::KvCapacityPolicy::automatic(), 1049);
+    failures += check(automatic_figures && automatic_figures->required_bytes == 1000 &&
+                          automatic_figures->headroom_bytes == 50 && automatic_figures->available_bytes == 1049,
+                      "an automatic refusal's figures: the minimum reservation, the headroom, the memory after weights");
+    const auto explicit_figures = figures_of(infernix::KvCapacityPolicy::explicit_capacity(384), 1400);
+    failures += check(explicit_figures && explicit_figures->required_bytes == 1512 &&
+                          explicit_figures->headroom_bytes == 0 && explicit_figures->available_bytes == 1400,
+                      "an explicit refusal's figures: the requested reservation and the memory after weights");
 
     // A plan grown beside the ordinary one (idle-wide-prefill's wider prefill buffers): same KV
     // stride, 100 more bytes of fixed reservation.
