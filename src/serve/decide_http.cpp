@@ -85,6 +85,11 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
                                     ? std::optional(decide_schedule(question, encode))
                                     : std::nullopt);
         }
+        // One evidence snapshot for the decision (RX-57): each URL and file part is read once here, and every
+        // question's request carries those bytes. A failed read fails the decision, not one question.
+        if (request.has_parts()) {
+            service_->resolve_media_sources(request.parts, [&req] { return client_disconnected(req); });
+        }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;

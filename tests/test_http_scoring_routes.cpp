@@ -70,6 +70,43 @@ public:
     }
 };
 
+// RX-57: a decision reads its evidence once. The backend's resolution turns each URL into bytes that differ per
+// call (a URL whose response changes); every question must then carry the bytes of the one call.
+class EvidenceBackend final : public LoopbackBackend {
+public:
+    EvidenceBackend() : LoopbackBackend(kModel) {}
+
+    std::vector<infernix::TokenId> tokenize_text(std::string_view text) const override {
+        return {static_cast<infernix::TokenId>(std::hash<std::string_view>{}(text) % 100000)};
+    }
+
+    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()>) const override {
+        ++resolutions;
+        for (ContentPart& part : parts) {
+            if (part.source.kind != infernix::product::media_acquire::SourceKind::Url) { continue; }
+            const std::string body = "image read " + std::to_string(resolutions);
+            part.source.bytes.assign(body.begin(), body.end());
+            part.source.kind = infernix::product::media_acquire::SourceKind::Bytes;
+        }
+    }
+
+    PreparedRequest prepare(const GenerationRequest& request, GenerationConsumerMode mode,
+                            infernix::GenerationObservationOptions observation,
+                            std::function<bool()> cancelled) const override {
+        for (const ChatTurn& turn : request.messages) {
+            for (const ContentPart& part : turn.content) {
+                if (part.kind == ContentKind::Image) { images.push_back(part.source); }
+            }
+        }
+        return LoopbackBackend::prepare(request, mode, std::move(observation), std::move(cancelled));
+    }
+
+    GenerationOutcome run(PreparedRequest&, const StreamSink*, std::function<bool()>) override { return {}; }
+
+    mutable int resolutions = 0;
+    mutable std::vector<infernix::product::media_acquire::Source> images;
+};
+
 Json chat_body() {
     return Json{{"model", kModel}, {"max_tokens", 4}, {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}};
 }
@@ -129,6 +166,31 @@ void test_scoring_server() {
           "/v1/score refuses an unknown field before scoring");
 }
 
+void test_decide_reads_evidence_once() {
+    EvidenceBackend backend;
+    const LoopbackServer server(backend);
+    Json body;
+    body["model"] = kModel;
+    body["state"] = Json::array({Json{{"type", "image_url"}, {"image_url", {{"url", "http://127.0.0.1:9/image.png"}}}},
+                                 Json{{"type", "text"}, {"text", "the evidence"}}});
+    for (const char* id : {"a", "b", "c"}) {
+        body["questions"][id]["type"]         = "choice";
+        body["questions"][id]["instructions"] = std::string("Pick one for ") + id;
+        body["questions"][id]["criteria"]     = Json{{"left", nullptr}, {"right", nullptr}};
+    }
+    const httplib::Result result = server.post("/v1/decide", body);
+    // The fake backend generates nothing, so the questions answer errors; what matters is what each was given.
+    check(static_cast<bool>(result), "a decision over an image URL got no response");
+    check(backend.resolutions == 1, "the decision's evidence was not read exactly once");
+    bool same = backend.images.size() == 3;
+    for (const auto& source : backend.images) {
+        same = same && source.kind == infernix::product::media_acquire::SourceKind::Bytes &&
+               std::string(source.bytes.begin(), source.bytes.end()) == "image read 1" &&
+               source.value == "http://127.0.0.1:9/image.png";
+    }
+    check(same, "the questions did not all carry the one read of the image URL");
+}
+
 void test_generation_server() {
     GeneratingBackend backend;
     const LoopbackServer server(backend);
@@ -146,6 +208,7 @@ int main() {
     try {
         test_scoring_server();
         test_generation_server();
+        test_decide_reads_evidence_once();
     } catch (const std::exception& exception) {
         std::cerr << "FAIL: " << exception.what() << '\n';
         return 1;

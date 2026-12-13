@@ -303,7 +303,8 @@ infernix::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point de
         media.source_name = "inline-data";
         break;
     case infernix::product::media_acquire::SourceKind::Bytes:
-        media.source_name = "inline-bytes";
+        // A source read once for several requests keeps its URL or path (resolve_media_sources).
+        media.source_name = part.source.value.empty() ? std::string("inline-bytes") : part.source.value;
         break;
     }
     media.bytes               = std::move(source_bytes);
@@ -570,6 +571,20 @@ PreparedRequest GenerationService::prepare_continuation(
                         options_.allow_prefix_reuse ? CacheParticipation::ReadWrite
                                                     : CacheParticipation::Disabled,
                         DeadlinePolicy::ClientPendingTimeout, /*admitted=*/true);
+}
+
+void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts,
+                                              std::function<bool()> is_cancelled) const {
+    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
+    std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
+    for (ContentPart& part : parts) {
+        auto& source = part.source;
+        using infernix::product::media_acquire::SourceKind;
+        if (source.kind != SourceKind::Url && source.kind != SourceKind::Path) { continue; }
+        source.bytes = acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
+                                            queue_retry_after_seconds());
+        source.kind  = SourceKind::Bytes;
+    }
 }
 
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,

@@ -2209,6 +2209,9 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   and `box` each have their own, which also changes with their `digits`), and it comes before the
   evidence, so N questions with one instruction over one state (an image included) prefill and
   encode it once; each further instruction pays its own prefill of the evidence.
+  Each URL or file part of `state` is read once for the decision, before the first question, and every
+  question is given those bytes: a URL whose response changes cannot show two questions different images, and a
+  read that fails fails the decision (its media error) rather than one question. Nothing is kept across requests.
   `usage.cached_input_tokens` and `usage.computed_prefill_tokens` show the split.
   `usage.output_tokens` counts the generated primitives' output steps; readout questions add none.
 - **Failures after validation are per question**: a question that fails during execution answers

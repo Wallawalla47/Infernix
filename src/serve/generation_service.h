@@ -200,6 +200,17 @@ class GenerationBackend {
 public:
     virtual ~GenerationBackend() = default;
 
+    // Reads each URL and file source of `parts` once, in place: its bytes become the source (kind Bytes, its URL or
+    // path kept as the name), under the preparation deadline, `is_cancelled` and one request's media budget, throwing
+    // ApiException as a question's preparation would. A /v1/decide request resolves its evidence so before its
+    // questions are prepared, so every question sees the same image and a later question cannot fail a read the first
+    // one passed (RX-57); nothing is kept across HTTP requests. The default (a backend that acquires no media) leaves
+    // the parts as they are.
+    virtual void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled) const {
+        (void)parts;
+        (void)is_cancelled;
+    }
+
     // Engine owns the once-normalized startup configuration. Serving diagnostics must use this
     // value instead of reinterpreting optional defaults from ServeOptions.
     [[nodiscard]] virtual const infernix::EngineOptions& engine_options() const = 0;
@@ -332,6 +343,8 @@ public:
                          std::function<bool()> is_cancelled = {}) const override;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const override;
+
+    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled) const override;
 
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
                           std::function<bool()> is_cancelled = {}) override;
