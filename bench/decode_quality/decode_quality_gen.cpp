@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     if (argc < 7) {
         std::cerr << "usage: infernix_decode_quality_gen <artifact> <corpus.txt> <out.txt> <segments> "
                      "<prompt_tokens> <new_tokens> [ngram] [mtp [auto] [min-p=P]] [plain] [reproducible] [a8] [path=NAME]... "
-                     "[kv=bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2] [logits=fp32|bf16]\n";
+                     "[kv=bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] [logits=fp32|bf16]\n";
         return 2;
     }
     try {
@@ -163,6 +163,8 @@ int main(int argc, char** argv) {
                 const std::string name = flag.substr(3);
                 if (name == "bf16") {
                     kv = infernix::KvCacheStorage::BFloat16;
+                } else if (name == "bf16p") {
+                    kv = infernix::KvCacheStorage::Bf16Packed;
                 } else if (name == "int8") {
                     kv = infernix::KvCacheStorage::Int8Group64;
                 } else if (name == "fp8") {
