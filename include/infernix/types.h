@@ -2255,7 +2255,8 @@ struct ScoreOptions {
     std::uint32_t top_k = 0;
     // The log-probabilities of candidates_per_position given tokens at every scored position, in
     // [0,kMaximumScoreTopTokens]: candidates holds them position-major (scored positions x
-    // candidates_per_position).
+    // candidates_per_position). Every candidate must be a public token: the call is refused otherwise
+    // (std::invalid_argument, before any forward, on every family).
     std::uint32_t candidates_per_position = 0;
     std::vector<TokenId> candidates;
     // Scored positions (0-based within the scored range, strictly ascending, at most

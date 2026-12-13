@@ -414,6 +414,24 @@ void generation(const char* artifact) {
             std::cout << "continued by " << f.k << " (" << f.reused << " tokens reused): log p " << f.logprob
                       << " equals the scoring route's bit for bit\n";
         }
+        // A candidate outside the vocabulary (-1, or past its last id) is refused before any forward, as on the Qwen
+        // families (RX-23; it once scored as -infinity), and the Engine scores again afterwards.
+        for (const TokenId invalid : {TokenId{-1}, TokenId{1 << 30}}) {
+            ScoreOptions bad = score_options;
+            bad.candidates.back() = invalid;
+            bool refused = false;
+            try {
+                (void)engine.score_tokens(sequence, first, bad);
+            } catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            require(refused, "a scoring candidate " + std::to_string(invalid) + " was not refused");
+        }
+        const ScoreResult again = engine.score_tokens(sequence, first, score_options);
+        require(again.candidate_logprobs.size() == score.candidate_logprobs.size() &&
+                    same_bits(again.candidate_logprobs.back(), score.candidate_logprobs.back()),
+                "after refused candidates the Engine scored differently");
+        std::cout << "scoring candidates outside the vocabulary are refused; the Engine scores on\n";
     }
     lower_tiers(artifact, prompts[0], solo[0]);
 }

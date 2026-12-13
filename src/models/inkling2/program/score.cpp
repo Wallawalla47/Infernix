@@ -16,6 +16,12 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     if (options.candidates.size() != static_cast<std::size_t>(options.candidates_per_position) * (n - first_target)) {
         throw std::invalid_argument("Inkling 2: candidates must hold candidates_per_position for each scored position");
     }
+    // A candidate outside the vocabulary is refused before the forward, as on the other families (RX-23).
+    for (const TokenId candidate : options.candidates) {
+        if (candidate < 0 || candidate >= vocab_) {
+            throw std::invalid_argument("causal score candidate is not a public token");
+        }
+    }
     std::shared_ptr<const std::vector<PromptImage>> images;
     if (!data->images.empty()) {
         check_images(data->images, n);
@@ -47,8 +53,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         }
         for (std::uint32_t k = 0; k < options.candidates_per_position; ++k) {
             const TokenId id = options.candidates[static_cast<std::size_t>(scored) * options.candidates_per_position + k];
-            out.candidate_logprobs.push_back(id >= 0 && id < vocab_ ? static_cast<float>(row[id] - lse)
-                                                                    : -std::numeric_limits<float>::infinity());
+            out.candidate_logprobs.push_back(static_cast<float>(row[id] - lse)); // ids checked above
         }
         if (next_logits < options.logits_positions.size() && options.logits_positions[next_logits] == scored) {
             out.logits.insert(out.logits.end(), row.begin(), row.end());
