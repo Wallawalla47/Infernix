@@ -347,7 +347,11 @@ def parse_arm_log(path):
             prompt_tok = res.get("prompt_tokens")
             comp_tok = res.get("completion_tokens")
             ttft = t.get("ttft")
-            prefill_tps = (prompt_tok / prefill_s) if (prefill_s and prompt_tok) else None
+            # Over the tokens the prefill computed, as serve's prefill_tok_s: a prefix-cache hit's tokens took no prefill
+            # time (CU-20). Records without the field count the whole prompt.
+            computed_tok = res.get("computed_prefill_tokens")
+            prefill_tok = computed_tok if computed_tok is not None else prompt_tok
+            prefill_tps = (prefill_tok / prefill_s) if (prefill_s and prefill_tok) else None
             output_tps = (comp_tok / decode_s) if (decode_s and comp_tok) else None
             rows.append({
                 "request_id": req.get("request_id"),
