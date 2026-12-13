@@ -898,7 +898,13 @@ public:
         SourceCandidate root;
         const BasePlanImpl& b = *base.impl_;
         prefix_ssd_wait_ = false;
-        if (!prefix_ || !b.reuse || prefix_failed_) { return {root}; }
+        if (!prefix_ || !b.reuse || prefix_failed_) {
+            // A request that reuses nothing still retires the Host writes and captures that have landed, as every
+            // admission does in the Qwen3.5 family: until then their blocks count as unevictable
+            // (RuntimeStats::hybrid_evictable_blocks), however long only such requests come.
+            if (prefix_ && !prefix_failed_) { prefix_->poll(); }
+            return {root};
+        }
         namespace pc = runtime::prefix_cache;
         const ResumeStateImpl* r = ContractAccess::resume_impl(resume);
         const std::vector<TokenId>& tokens       = r != nullptr ? r->lane.tokens : b.tokens;
