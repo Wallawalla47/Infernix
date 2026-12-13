@@ -2886,6 +2886,10 @@ struct ModelMetadata {
 };
 
 struct LoadSummary {
+    // Whether a drafter ranks its candidates through a 2-bit head screen (EngineOptions::head_screens): the
+    // Qwen3.8-27B drafter's screened full head, or Qwen4's screened proposal head. head_screens asks for one; this
+    // says one was bound (the artifact's head and drafter take it).
+    bool draft_head_screen = false;
     std::string architecture;
     std::string model_name;
     // EngineOptions::lora_path: the adapter applied, as "<directory>: <modules, rank, scale, factor type, base>";

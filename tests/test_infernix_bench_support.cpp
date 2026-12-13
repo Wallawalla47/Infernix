@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -854,6 +855,23 @@ int test_row_prompts() {
     const qb::RowDiversity shared = qb::row_diversity(rows);
     failures += expect(same.distinct == 1 && same.shared_prefix == 4 && shared.distinct == 2 && shared.shared_prefix == 3,
                        "row diversity did not count identical rows or the longest shared prefix");
+    // RX-40: the committed corpus carries a probe, and the label compares the artifact's ids with it.
+    failures += expect(qb::corpus_manifest_path("dir/bench_corpus.ids") ==
+                           (std::filesystem::path("dir/bench_corpus.manifest.json")).string(),
+                       "the manifest path is not the corpus's sibling");
+    const std::optional<qb::CorpusProbe> probe = qb::load_corpus_probe(std::string(qb::kDefaultCorpusPath));
+    failures += expect(probe.has_value() && !probe->text.empty() && !probe->ids.empty() &&
+                           probe->tokenizer_model_id == "Qwen/Qwen3.6-27B",
+                       "the committed corpus manifest carries no probe");
+    if (probe) {
+        std::vector<infernix::TokenId> other = probe->ids;
+        other.back() += 1;
+        failures += expect(qb::corpus_tokenizer_label(probe, probe->ids, false) == "matched" &&
+                               qb::corpus_tokenizer_label(probe, other, false) == "mismatched" &&
+                               qb::corpus_tokenizer_label(std::nullopt, other, false) == "unverified" &&
+                               qb::corpus_tokenizer_label(probe, probe->ids, true) == "prompt_ids",
+                           "the corpus tokenizer label is wrong");
+    }
     return failures;
 }
 

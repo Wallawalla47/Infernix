@@ -68,6 +68,15 @@ The benchmark slices exact token counts from `bench/fixtures/bench_corpus.ids`, 
 `Engine::prepare_tokens()`, then calls `Engine::generate()` once for each repetition. It does not
 have a private prefill/decode loop and does not call model implementation interfaces.
 
+The corpus is Qwen3.6-27B token ids (`tools/bench/make_bench_corpus.py`; every Qwen3.5/3.6/3.8 and Qwen4 tokenizer
+gives the same ids). Its manifest carries a probe, a text and the ids that tokenizer gave it, which the bench
+encodes with the loaded artifact's tokenizer: `corpus_tokenizer` in the JSON and the header line is `matched` when
+the ids agree, `mismatched` when they do not (Inkling 2: the prompts are then synthetic token sequences, which fix
+a throughput shape but not what a drafter, an acceptance rate or expert locality would see on text; the bench warns),
+`unverified` for a corpus without a probe and `prompt_ids` for `--prompt-ids`. `head_screens` records the 2-bit
+head screens asked for (`--no-head-screens`) and `draft_head_screen` whether a drafter's screen was bound
+(`LoadSummary::draft_head_screen`), so a full draft head and a screened one no longer both read as `full`.
+
 The matrix contains three independently measured test kinds:
 
 - `pp{P}` prepares `P` tokens and requests one output token. This is the smallest request that runs

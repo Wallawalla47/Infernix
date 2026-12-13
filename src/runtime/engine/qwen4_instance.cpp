@@ -1528,6 +1528,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     LoadSummary summary;
     summary.architecture         = text.architecture_name;
     summary.dynamic_ablation     = options.dynamic_ablation;
+    summary.draft_head_screen    = instance->parameters.draft_head.screen.has_value();
     summary.model_name           = instance->model->info().name;
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();

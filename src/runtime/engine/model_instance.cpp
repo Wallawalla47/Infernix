@@ -1909,6 +1909,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
     summary.dynamic_ablation = options.dynamic_ablation;
+    summary.draft_head_screen = instance->parameters.draft_head_screen.has_value();
     summary.prefill_signature = signature;
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {

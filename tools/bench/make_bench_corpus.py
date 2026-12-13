@@ -37,6 +37,8 @@ from typing import Any, Sequence
 
 TOKENIZER_MODEL_ID = "Qwen/Qwen3.6-27B"
 DEFAULT_TOKENS = 65536
+# The paragraphs the manifest's tokenizer probe encodes (build_probe).
+PROBE_PARAGRAPHS = 4
 
 # Curated, in-distribution prose spanning several domains and languages. Order and content are part
 # of the corpus contract: changing them changes the committed ids. Repetition to reach --tokens does
@@ -227,8 +229,17 @@ def parse_ids_text(text: str) -> list[int]:
     return ids
 
 
+def build_probe(tokenizer: Any, paragraphs: Sequence[str]) -> dict[str, Any]:
+    """The first paragraphs' text and the ids the baking tokenizer gives them: infernix_bench encodes the text with
+    the loaded artifact's tokenizer and labels the corpus matched only when the ids agree (RX-40), so the prompts
+    of an artifact whose tokenizer differs are reported as synthetic token sequences."""
+    text = build_text(paragraphs[:PROBE_PARAGRAPHS])
+    return {"text": text, "ids": encode(tokenizer, text)}
+
+
 def build_manifest(
-    ids: Sequence[int], ids_text: str, tokens: int, source_provenance: list[dict[str, str]]
+    ids: Sequence[int], ids_text: str, tokens: int, source_provenance: list[dict[str, str]],
+    probe: dict[str, Any]
 ) -> dict[str, Any]:
     return {
         "artifact_type": "infernix_bench_corpus",
@@ -242,6 +253,7 @@ def build_manifest(
         "ids_sha256": sha256_text(ids_text),
         "source": "source_text" if source_provenance else "builtin_curated_bank",
         "source_files": source_provenance,
+        "probe": probe,
         "note": (
             "meaningful tokens; tiled (rotated) and truncated to exactly `tokens`. "
             "Repetition fills length only and does not bias throughput."
@@ -251,10 +263,10 @@ def build_manifest(
 
 def write_outputs(
     out_path: Path, manifest_path: Path, ids: Sequence[int], tokens: int,
-    source_provenance: list[dict[str, str]]
+    source_provenance: list[dict[str, str]], probe: dict[str, Any]
 ) -> None:
     ids_text = format_ids(ids)
-    manifest = build_manifest(ids, ids_text, tokens, source_provenance)
+    manifest = build_manifest(ids, ids_text, tokens, source_provenance, probe)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(ids_text, encoding="utf-8")
     manifest_path.write_text(
@@ -287,6 +299,12 @@ def check_outputs(out_path: Path, manifest_path: Path) -> int:
     actual_sha = sha256_text(ids_text)
     if actual_sha != manifest.get("ids_sha256"):
         print(f"ids_sha256 mismatch: {actual_sha} != {manifest.get('ids_sha256')}", file=sys.stderr)
+        failures += 1
+    probe = manifest.get("probe")
+    if (not isinstance(probe, dict) or not isinstance(probe.get("text"), str) or not probe["text"]
+            or not isinstance(probe.get("ids"), list) or not probe["ids"]
+            or not all(isinstance(value, int) and value >= 0 for value in probe["ids"])):
+        print("probe missing or malformed: infernix_bench cannot check the artifact's tokenizer", file=sys.stderr)
         failures += 1
     if len(ids) != manifest.get("token_count"):
         print(
@@ -328,7 +346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         paragraphs, source_provenance = list(PARAGRAPHS), []
     ids = bake_ids(tokenizer, paragraphs, args.tokens)
 
-    write_outputs(args.out, manifest_path, ids, args.tokens, source_provenance)
+    write_outputs(args.out, manifest_path, ids, args.tokens, source_provenance, build_probe(tokenizer, paragraphs))
     print(f"wrote {args.out} ({len(ids)} tokens) and {manifest_path}")
     return 0
 

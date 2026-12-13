@@ -408,6 +408,24 @@ int main(int argc, char** argv) {
         fill_cuda_environment(env, options.device);
         env.load   = engine.load_summary();
         env.memory = engine.memory_summary();
+        env.head_screens      = options.head_screens;
+        env.draft_head_screen = env.load.draft_head_screen;
+        {
+            // RX-40: are the corpus's ids this artifact's tokens for the text they were baked from?
+            const std::optional<infernix::bench::CorpusProbe> probe =
+                exact_prompt ? std::nullopt : infernix::bench::load_corpus_probe(options.corpus_path);
+            std::optional<std::vector<infernix::TokenId>> artifact_ids;
+            if (probe) { artifact_ids = engine.tokenize_text(probe->text); }
+            env.corpus_tokenizer          = infernix::bench::corpus_tokenizer_label(probe, artifact_ids, exact_prompt);
+            env.corpus_tokenizer_model_id = probe ? probe->tokenizer_model_id : std::string();
+            if (env.corpus_tokenizer == "mismatched") {
+                std::fprintf(stderr,
+                             "warning: the corpus was baked with %s's tokenizer, and this artifact's tokenizer encodes "
+                             "its probe differently: the prompts are synthetic token sequences (a throughput shape, "
+                             "not what a drafter, acceptance or expert locality would see on text)\n",
+                             env.corpus_tokenizer_model_id.c_str());
+            }
+        }
 
         prime_decode_graph(engine, env, corpus);
 
