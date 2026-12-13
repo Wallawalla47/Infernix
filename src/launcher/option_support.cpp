@@ -178,7 +178,7 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     // A drafter artifact: what the configure page's drafter field offers (classify_family's accepts_draft_model). A
     // Qwen4-35B-A3B artifact that bundles its DFlash2 drafter takes none.
     if (flag == "--draft-model" && !model.accepts_draft_model) { return false; }
-    if (flag == "--lm-head-draft") {
+    if (flag == "--lm-head-draft" || flag == "--no-lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).
         return model.has_proposal && (kind != ModelKind::Inkling2 || model.has_dspark || model.has_draft_companion);

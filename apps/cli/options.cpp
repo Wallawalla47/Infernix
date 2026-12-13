@@ -129,6 +129,7 @@ constexpr std::array kCliOptions{
     CliOption{"--draft-tree-paths"},
     CliOption{"--ngram-tree-nodes"},
     CliOption{"--lm-head-draft", false},
+    CliOption{"--no-lm-head-draft", false},
     CliOption{"--raw-output", false},
     CliOption{"--print-token-ids", false},
     CliOption{"--log-colours"},
@@ -202,7 +203,7 @@ std::string usage_text(const char* argv0) {
            "       [--spec auto|off|mtp|dflash|dflash2|dspark|dspine --draft-tokens "
            "N|auto]\n"
            "       [--draft-model FILE]\n"
-           "       [--lm-head-draft] [--spec-min-p P] [--draft-tree-nodes auto|N] [--draft-tree-paths N]\n"
+           "       [--lm-head-draft|--no-lm-head-draft] [--spec-min-p P] [--draft-tree-nodes auto|N] [--draft-tree-paths N]\n"
            "       [--ngram-draft-tokens 1..63|auto] [--ngram-min-match 4..64] [--ngram-tree-nodes N]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -462,7 +463,9 @@ std::string usage_text(const char* argv0) {
            "                           on the stock model unless the gate, read at the end of one\n"
            "                           of its user messages, sends it to the cut; off (default):\n"
            "                           --ablate cuts every request (docs/ablate.md)\n"
-           "  --lm-head-draft          use the optimized proposal head\n"
+           "  --lm-head-draft          draft from the artifact's proposal head\n"
+           "  --no-lm-head-draft       draft from the full head (screened where it is); neither\n"
+           "                           flag: the head measured fastest for the artifact's drafter\n"
            "  --spec-min-p P           mtp (on Qwen3.8-Flash-Next with a fixed --draft-tokens N\n"
            "                           only), Qwen3.8-Flash-Next dflash2: one-request rounds\n"
            "                           verify drafts only up to the first below probability P,\n"
@@ -685,8 +688,9 @@ Options parse_options(int argc, char** argv) {
             options.speculative.draft_tree_paths = parse_u32(value(arg), "draft-tree-paths");
         } else if (arg == "--ngram-tree-nodes") {
             options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes", true);
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
+        } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
+            options.speculative.proposal_head =
+                arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
         } else if (arg == "--raw-output") {
             options.raw_output = true;
         } else if (arg == "--print-token-ids") {

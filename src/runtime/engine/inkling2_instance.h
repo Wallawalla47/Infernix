@@ -70,9 +70,11 @@ struct ConstructedInkling2 {
 
 // The options this slice runs (models/inkling2/program/program.h): the n-gram archive off; refuses what it cannot run.
 // --spec auto (generation, not --lossless) drafts with the DFlash2 companion --draft-model names, else the bundled
-// DSpark drafter when `bundled_drafter`, else the one of `dflash2_companions`.
+// DSpark drafter when `bundled_drafter`, else the one of `dflash2_companions`. ProposalHead::Auto shortlists the drafts
+// (the proposal head) when the artifact stores its token `ranking` and a drafter runs, else keeps the full head.
 [[nodiscard]] EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter,
-                                                       const std::vector<std::filesystem::path>& dflash2_companions = {});
+                                                       const std::vector<std::filesystem::path>& dflash2_companions = {},
+                                                       bool ranking = false);
 
 // With `plan` (Engine::plan) the construction stops before any weight is read: the device plan lands in *plan and the
 // result is empty. With `shelf` (a start on an EngineHost) the start takes the Model the shelf kept for its weights

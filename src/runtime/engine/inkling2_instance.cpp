@@ -253,7 +253,7 @@ std::vector<std::filesystem::path> inkling2_dflash2_companions_beside(const std:
 }
 
 EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter,
-                                         const std::vector<std::filesystem::path>& dflash2_companions) {
+                                         const std::vector<std::filesystem::path>& dflash2_companions, bool ranking) {
     refuse(options.reference && !options.lossless, "--reference implies --lossless");
     refuse(options.reference && options.kv_cache != KvCacheStorage::BFloat16,
            "the design reference is built for --kv-dtype bf16 only (V stored as FP16); the coded formats are not yet");
@@ -599,6 +599,18 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         refuse(true, "--spec drafts with DSpark (--spec dspark) or a DFlash2 companion (--spec dflash2 --draft-model FILE)");
     } else {
         spec.draft_model.clear();
+    }
+    // The shortlist took DSpark's decode 2.4-5.8 % faster on nine prompts and DFlash2's draft from 2.40 to 0.93 ms
+    // (docs/inkling2-mini.md), the output unchanged: ProposalHead::Auto takes it wherever it can run.
+    if (spec.proposal_head == ProposalHead::Auto) {
+        const bool drafts = spec.backend == SpeculativeBackend::DSpark || spec.backend == SpeculativeBackend::DFlash2;
+        spec.proposal_head = options.purpose == EnginePurpose::Generation && ranking && drafts ? ProposalHead::Optimized
+                                                                                               : ProposalHead::Full;
+        if (options.purpose == EnginePurpose::Generation && drafts) {
+            report(options, spec.proposal_head == ProposalHead::Optimized
+                                ? "Inkling 2: drafting head: the shortlist (--lm-head-draft), measured fastest"
+                                : "Inkling 2: drafting head: the whole vocabulary (the artifact stores no ranking)");
+        }
     }
     refuse_option(options.purpose == EnginePurpose::Generation && spec.proposal_head == ProposalHead::Optimized &&
                       spec.backend != SpeculativeBackend::DSpark && spec.backend != SpeculativeBackend::DFlash2,

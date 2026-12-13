@@ -731,6 +731,62 @@ int main() {
                           "causal scoring did not drop --spec auto");
     }
 
+    // ProposalHead::Auto (the default) resolves to the head measured fastest for the drafter the start runs: the
+    // proposal head where the artifact carries one, the screened full head under DFlash2 on a 5,120-wide FP8 or NVFP4
+    // head, the full head on the offloaded-expert Qwen3.5 artifacts, without a drafter and for scoring; an explicit
+    // choice stays.
+    {
+        using infernix::ProposalHead;
+        using infernix::SpeculativeBackend;
+        using infernix::models::Architecture;
+        using infernix::runtime::ArtifactHeads;
+        const auto head = [](SpeculativeBackend backend, Architecture architecture, bool offloaded,
+                             const ArtifactHeads& heads, ProposalHead asked = ProposalHead::Auto,
+                             infernix::EnginePurpose purpose = infernix::EnginePurpose::Generation) {
+            EngineOptions options;
+            options.purpose                    = purpose;
+            options.speculative.backend        = backend;
+            options.speculative.draft_tokens   = backend == SpeculativeBackend::None ? 0U : 3U;
+            options.speculative.proposal_head  = asked;
+            if (architecture == Architecture::Qwen4 && backend == SpeculativeBackend::DFlash2) {
+                options.speculative.draft_model = "drafter.infernix";
+            }
+            return normalize_engine_options(options, architecture, offloaded, heads).speculative.proposal_head;
+        };
+        const ArtifactHeads proposal{.proposal = true, .proposal_indexed = true};
+        const ArtifactHeads screened{.proposal = true, .proposal_indexed = true, .screened_target = true};
+        failures += check(EngineOptions{}.speculative.proposal_head == ProposalHead::Auto,
+                          "the drafting head is not chosen automatically by default");
+        failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, screened) == ProposalHead::Full &&
+                              head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, proposal) ==
+                                  ProposalHead::Optimized &&
+                              head(SpeculativeBackend::Mtp, Architecture::Qwen3_5, false, screened) ==
+                                  ProposalHead::Optimized &&
+                              head(SpeculativeBackend::DFlash, Architecture::Qwen3_5, false, proposal) ==
+                                  ProposalHead::Optimized,
+                          "Qwen3.5: the screened 27B head under DFlash2, else the proposal head");
+        failures += check(head(SpeculativeBackend::Mtp, Architecture::Qwen3_5, true, proposal) == ProposalHead::Full,
+                          "an offloaded-expert Qwen3.5 artifact drafted from the proposal head");
+        failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen4, false, proposal) ==
+                                  ProposalHead::Optimized &&
+                              head(SpeculativeBackend::Mtp, Architecture::Qwen4, false, proposal) ==
+                                  ProposalHead::Optimized &&
+                              head(SpeculativeBackend::DFlash2, Architecture::Qwen4, false,
+                                   ArtifactHeads{.proposal = true}) == ProposalHead::Full,
+                          "Qwen4: the indexed proposal head under MTP and DFlash2");
+        failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, {}) == ProposalHead::Full &&
+                              head(SpeculativeBackend::None, Architecture::Qwen3_5, false, proposal) ==
+                                  ProposalHead::Full &&
+                              head(SpeculativeBackend::None, Architecture::Qwen3_5, false, proposal, ProposalHead::Auto,
+                                   infernix::EnginePurpose::CausalScoring) == ProposalHead::Full,
+                          "the proposal head without one in the artifact, without a drafter or for scoring");
+        failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, proposal, ProposalHead::Full) ==
+                                  ProposalHead::Full &&
+                              head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, screened,
+                                   ProposalHead::Optimized) == ProposalHead::Optimized,
+                          "an explicit drafting head was replaced");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

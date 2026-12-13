@@ -451,8 +451,15 @@ const SPECULATION: FormSection = {
       kind: "switch",
       flag: "--lm-head-draft",
       label: "Optimized proposal head",
-      help: "The drafter proposes from the artifact's optimized proposal head (on Inkling 2 a shortlist of the most frequent tokens, built from the stored ranking) instead of the full output head. Drafts only: the output is unchanged. Off by default.",
-      usage: "Leave on where the launcher's defaults set it. It measured -3 to +11 % against the full head on Qwen4-35B-A3B, and the screened full head is 1.7-1.8 % faster on the NVFP4 27Bs, so the defaults leave it off there. DSpine refuses it.",
+      help: "The drafter proposes from the artifact's optimized proposal head (on Inkling 2 a shortlist of the most frequent tokens, built from the stored ranking) instead of the full output head. Drafts only: the output is unchanged. Unset (the default): the server takes the head measured fastest for the artifact's drafter, the proposal head everywhere it applies except the Qwen3.8-27B FP8 and NVFP4 heads under DFlash2, whose screened full head is 1.7-1.8 % faster.",
+      usage: "Leave unset. On forces the proposal head (Full drafting head below forces the other). DSpine refuses it.",
+    },
+    {
+      kind: "switch",
+      flag: "--no-lm-head-draft",
+      label: "Full drafting head",
+      help: "The drafter proposes from the full output head (screened where the model has a screen: the Qwen3.8-27B under DFlash2), even where the artifact carries a proposal head. Drafts only: the output is unchanged. Off by default: the server takes the head measured fastest for the artifact's drafter.",
+      usage: "For comparing the heads. With Optimized proposal head also on, the later flag on the command line wins.",
     },
     {
       kind: "auto",

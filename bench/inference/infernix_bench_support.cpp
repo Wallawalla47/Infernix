@@ -596,8 +596,10 @@ std::string usage_text(std::string_view program) {
            "                             in tokens by batch size, e.g. 16,12,12,0 (last entry\n"
            "                             repeats, 0 = single draft)\n"
         << "  --draft-tree-paths <n>     most branches per tree 2..8 (default: 8)\n"
-        << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
-           "backend\n"
+        << "  --lm-head-draft             draft from the artifact's proposal head; requires a "
+           "speculative backend\n"
+        << "  --no-lm-head-draft          draft from the full head (screened where it is); neither "
+           "flag: the head measured fastest for the artifact's drafter\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
@@ -843,8 +845,9 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--ngram-tree-nodes") {
             options.speculative.ngram_tree_nodes =
                 parse_u32(value("--ngram-tree-nodes"), "ngram-tree-nodes", true);
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
+        } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
+            options.speculative.proposal_head =
+                arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
         } else if (arg == "--draft-tree-nodes") {
             product::apply_draft_tree_nodes(options.speculative, value("--draft-tree-nodes"));
         } else if (arg == "--draft-tree-paths") {
@@ -1602,6 +1605,8 @@ std::string proposal_head_name(ProposalHead head) {
         return "full";
     case ProposalHead::Optimized:
         return "optimized";
+    case ProposalHead::Auto:
+        return "auto";
     }
     return "unknown";
 }

@@ -25,11 +25,20 @@ namespace infernix::runtime {
 [[nodiscard]] std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
                                                    const cudaDeviceProp& device);
 
+// What the automatic drafting head (ProposalHead::Auto) reads from a Qwen-family artifact.
+struct ArtifactHeads {
+    bool proposal         = false; // a proposal head (tools.convert --proposal)
+    bool proposal_indexed = false; // ... over the most frequent tokens' indices (Qwen4's --lm-head-draft needs it)
+    bool screened_target  = false; // a 5,120-wide FP8 or NVFP4 output head, which DFlash2 screens (RV-41)
+};
+[[nodiscard]] ArtifactHeads artifact_heads(const artifact::Reader& reader);
+
 // `offloaded_experts`: a Qwen3.5 artifact whose MoE layers offload their routed experts
-// (artifact_offloads_experts), whose defaults follow Qwen3.8-Flash-Next's.
+// (artifact_offloads_experts), whose defaults follow Qwen3.8-Flash-Next's. `heads` resolves ProposalHead::Auto
+// (types.h): the Engine passes the artifact's (artifact_heads); a caller without an artifact gets the full head.
 [[nodiscard]] EngineOptions normalize_engine_options(
     EngineOptions options, models::Architecture architecture = models::Architecture::Qwen3_5,
-    bool offloaded_experts = false);
+    bool offloaded_experts = false, const ArtifactHeads& heads = {});
 
 // Whether a Qwen3.5 artifact stores its routed experts as offloaded banks (Qwen3.5-122B-A10B,
 // docs/maintainer/qwen3_5-122b-offload-design.md).
