@@ -1357,12 +1357,14 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // (2026-11-08, FP4-Local --reproducible, DFlash2 and n-gram auto, BF16 KV, three ABBA blocks of fresh processes,
     // the same tokens): conv 207.2 -> 209.3 tok/s (0.7-1.4 % in each block), struct 481.5 -> 485.4 (0.7-0.9 %); the
     // reproducible ids byte-equal, DFlash2 and plain. The lossless route keeps its own kernels unforked.
-    // An --a8-activations with no decode or verification activation route (Qwen4-35B-A3B's, whose decode reads only the
-    // attention parents' 8-bit weight copies, qsa_parent_q8) keeps them too: its decode activations are the default's. Unforked, Qwen4-35B-A3B Dense8 --a8-activations decoded 327.1-327.6 tok/s plain against
-    // the default's 339.6-339.7, its shared expert waiting for the route and then sharing the device with the routed
-    // experts (85 -> 224 us a token; node traces, RTX 5090, 2026-12-11).
-    if (const auto& text = instance->model->config().text;
-        !options.lossless && !(options.a8_activations && a8.decode_routes())) {
+    // --a8-activations forks too. Where it has no decode or verification activation route (Qwen4-35B-A3B's, whose
+    // decode reads only the attention parents' 8-bit weight copies, qsa_parent_q8), unforked, Qwen4-35B-A3B Dense8
+    // decoded 327.1-327.6 tok/s plain against the default's 339.6-339.7, its shared expert waiting for the route and
+    // then sharing the device with the routed experts (85 -> 224 us a token; node traces, RTX 5090, 2026-12-11). Where
+    // it has one (Flash-Next's 8-bit decode routes) the fork was left out by policy only (candidates MR-05); forked,
+    // Flash-Next decoded faster (DFlash2 at 7 drafts, 2,048 + 128 tokens, A B B A, 2026-12-13): Dense8 114.14 ->
+    // 116.21 tok/s (+1.8 %, halves +2.0 / +1.7 %), FP4-Local 137.03 -> 139.72 (+2.0 %, halves +2.5 / +1.4 %).
+    if (const auto& text = instance->model->config().text; !options.lossless) {
         program_options.shared_expert_early         = true;
         program_options.side_streams_least_priority = text.moe.a16_experts && text.expert_format == QType::NVFP4_MUL;
     }
