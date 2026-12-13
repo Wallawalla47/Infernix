@@ -22,6 +22,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_ablate_real_test
 
+#include "real_test_env.h"
 #include "artifact/safetensors_writer.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
@@ -110,12 +111,12 @@ std::filesystem::path write_sidecar(const std::string& name, const std::function
 infernix::EngineOptions engine_options(const char* artifact, std::uint32_t chunk, const std::filesystem::path& sidecar) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
-    if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
+    if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
         options.ngram_volume_path = ngram;
     }
     options.max_context          = kMaxContext;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(kMaxContext);
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = 1;
     options.max_pending_requests = 1;
@@ -191,7 +192,7 @@ std::vector<float> forced_logprobs(infernix::Engine& engine, const std::vector<i
 
 INFERNIX_REAL_TEST(ablate) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;

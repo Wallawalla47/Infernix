@@ -24,6 +24,7 @@
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
+#include "real_test_env.h"
 #include "artifact/safetensors_writer.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -382,7 +383,7 @@ infernix::PreparedPrompt follow_up_prompt(infernix::Engine& engine, const std::s
 } // namespace
 
 int main() {
-    const char* path = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* path = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (path == nullptr) {
         std::cout << "SKIP: INFERNIX_INKLING2_ARTIFACT is not set\n";
         return 77;
@@ -565,7 +566,7 @@ int main() {
                 infernix::test::inkling2::use_drafter(draft.speculative); // DSpark or the DFlash2 companion
                 draft.speculative.draft_tokens_auto   = true;
                 draft.speculative.draft_tokens        = 7;
-                if (std::getenv("INFERNIX_INKLING2_RANKED") != nullptr) {
+                if (::infernix::test::test_env("INFERNIX_INKLING2_RANKED") != nullptr) {
                     draft.speculative.proposal_head = infernix::ProposalHead::Optimized;
                 }
                 {

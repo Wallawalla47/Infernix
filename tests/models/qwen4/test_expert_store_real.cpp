@@ -4,6 +4,7 @@
 // load reads, and so do the multipliers read from the scale tails, for the first and last layers and
 // every layer holding a record that straddles part files. A GGUF import's banks (per-layer record
 // strides, no scale tail) are checked the same way. Skips (77) without INFERNIX_QWEN4_ARTIFACT.
+#include "real_test_env.h"
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
@@ -51,7 +52,7 @@ artifact::ParameterReference bind_bank(artifact::Binder& binder, const artifact:
 } // namespace
 
 int main() {
-    const char* path = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* path = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (path == nullptr || !std::filesystem::exists(path)) {
         std::cout << "SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n";
         return 77;

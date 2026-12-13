@@ -31,6 +31,7 @@
 // a wrong column or layer is off by order one); the scores identical with and without them; and the same hidden
 // states, within that bound, when the continuation token changes (the capture reads the prompt's column).
 
+#include "real_test_env.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -150,7 +151,7 @@ bool check_hidden_states(infernix::Engine& engine, const std::vector<infernix::T
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || argc < 3) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT and pass @TOKENS REFERENCE.bin\n");
         return 77;
@@ -196,8 +197,8 @@ int main(int argc, char** argv) {
 
         infernix::EngineOptions options;
         options.artifact_path = artifact;
-        if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM")) { options.ngram_volume_path = ngram; }
-        if (const char* mib = std::getenv("INFERNIX_EXPERT_RAM_MIB")) { options.expert_ram_bytes = std::stoull(mib) << 20; }
+        if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM")) { options.ngram_volume_path = ngram; }
+        if (const char* mib = ::infernix::test::test_env("INFERNIX_EXPERT_RAM_MIB")) { options.expert_ram_bytes = std::stoull(mib) << 20; }
         options.purpose       = infernix::EnginePurpose::CausalScoring;
         options.max_context   = static_cast<std::uint32_t>(ids.size());
         options.prefill_chunk = chunk;

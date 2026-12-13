@@ -11,6 +11,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_vram_pressure_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "core/vram_budget.h"
 #include "runtime/expert_offload/vram_monitor.h"
@@ -92,12 +93,12 @@ void check(bool ok, const std::string& what) {
 
 INFERNIX_REAL_TEST(vram_pressure) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     try {
         // The real source first, then the fake that every engine source becomes.
         auto real = infernix::open_vram_budget_source(0);

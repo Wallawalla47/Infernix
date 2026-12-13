@@ -39,6 +39,7 @@
 // rounds draft with, and must draft at least one token per request on average. Each section prints
 // its time.
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "dflash2_drafter.h"
@@ -197,7 +198,7 @@ infernix::EngineOptions engine_options(const Setup& setup, Drafts drafts, std::u
     options.artifact_path = setup.artifact;
     if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
     options.max_context          = 4096;
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = concurrency;
     options.max_pending_requests = 2 * concurrency;
@@ -502,9 +503,9 @@ INFERNIX_REAL_TEST(speculative_sampling) {
     // Unbuffered, so the sections printed so far survive a CUDA_CHECK abort (an exit without flushing stdout).
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
-    setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
-    setup.drafter  = std::getenv("INFERNIX_QWEN4_DFLASH2");
-    setup.ngram    = std::getenv("INFERNIX_QWEN4_NGRAM");
+    setup.artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
+    setup.drafter  = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
+    setup.ngram    = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     if (setup.artifact == nullptr || *setup.artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;

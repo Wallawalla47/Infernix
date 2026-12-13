@@ -61,6 +61,7 @@
 // visit inputs, or a 1-ulp embedding perturbation); INFERNIX_INKLING2_DUMP = a directory writes the teacher-forced
 // x_mlp, cand, tails and routing.
 
+#include "real_test_env.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "infernix/ops/inkling2_attention.h"
@@ -209,7 +210,7 @@ std::vector<double> f32_values(const float* p, std::size_t n) {
 
 // INFERNIX_INKLING2_WINDOW (profiles only): the sliding windows' storage, int8 (unset: BF16).
 ik::KvCodec window_from_env() {
-    const char* w = std::getenv("INFERNIX_INKLING2_WINDOW");
+    const char* w = ::infernix::test::test_env("INFERNIX_INKLING2_WINDOW");
     if (w == nullptr) { return ik::KvCodec::Bf16; }
     if (std::string(w) == "int8") { return ik::KvCodec::Int8G64; }
     throw std::invalid_argument("INFERNIX_INKLING2_WINDOW: int8");
@@ -222,15 +223,15 @@ ik::KvCodec window_from_env() {
 // activations) or INFERNIX_INKLING2_A4R3 (--a16-activations --fast-path expert-a4-residual-3: the NVFP4 layers' prompt
 // experts on three 4-bit terms). Decode and verify calls run A16 under each.
 ops::w4a4_moe::ExpertActivation activation_from_env() {
-    if (std::getenv("INFERNIX_INKLING2_A8") != nullptr) { return ops::w4a4_moe::ExpertActivation::A8; }
-    if (std::getenv("INFERNIX_INKLING2_A4R3") != nullptr) { return ops::w4a4_moe::ExpertActivation::A4R3; }
-    if (std::getenv("INFERNIX_INKLING2_A16") != nullptr) { return ops::w4a4_moe::ExpertActivation::A16; }
+    if (::infernix::test::test_env("INFERNIX_INKLING2_A8") != nullptr) { return ops::w4a4_moe::ExpertActivation::A8; }
+    if (::infernix::test::test_env("INFERNIX_INKLING2_A4R3") != nullptr) { return ops::w4a4_moe::ExpertActivation::A4R3; }
+    if (::infernix::test::test_env("INFERNIX_INKLING2_A16") != nullptr) { return ops::w4a4_moe::ExpertActivation::A16; }
     return ops::w4a4_moe::ExpertActivation::Checkpoint;
 }
 
 // INFERNIX_INKLING2_KV (profiles only): the full visits' pools, int8 (unset: BF16).
 ik::KvCodec kv_from_env() {
-    const char* w = std::getenv("INFERNIX_INKLING2_KV");
+    const char* w = ::infernix::test::test_env("INFERNIX_INKLING2_KV");
     if (w == nullptr) { return ik::KvCodec::Bf16; }
     if (std::string(w) == "int8") { return ik::KvCodec::Int8G64; }
     throw std::invalid_argument("INFERNIX_INKLING2_KV: int8");
@@ -453,7 +454,7 @@ void teacher_forced(const m::Parameters& p, m::Forward& fw, State& state, const 
     state.reset();
     const auto& b  = fw.buffers();
     const auto& mw = prompt ? b.moe : b.moe_decode; // decode and verify calls route on their own workspace
-    const char* dump_dir = std::getenv("INFERNIX_INKLING2_DUMP");
+    const char* dump_dir = ::infernix::test::test_env("INFERNIX_INKLING2_DUMP");
     TailDump dump(dump_dir != nullptr ? c.visits() : 0);
     DeviceRows input(static_cast<std::size_t>(kT) * H), tail(static_cast<std::size_t>(kT) * H);
     DeviceRows msrc0(static_cast<std::size_t>(kT) * H), msrc1(static_cast<std::size_t>(kT) * H);
@@ -732,7 +733,7 @@ bool graph_replay(const m::Parameters& p, m::Forward& fw, State& state, const Re
             std::printf("graph replay %d of a %d-column call at position %d: %s\n", replay + 1, width, c0,
                         same ? "the eager logits bit for bit" : "DIFFERENT");
         }
-        if (std::getenv("INFERNIX_INKLING2_TIME") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_TIME") != nullptr) {
             // Diagnostic: the captured call's time (the same positions replayed; not a qualified measurement).
             cudaEvent_t start = nullptr, stop = nullptr;
             cuda(cudaEventCreate(&start), "event");
@@ -771,7 +772,7 @@ void time_skeleton(cudaGraph_t graph, double round_ms, cudaStream_t stream, cuda
     cudaGraph_t skeleton = nullptr;
     cudaGraphExec_t skeleton_exec = nullptr;
     cuda(cudaGraphClone(&skeleton, graph), "clone");
-    const std::string mode   = std::getenv("INFERNIX_INKLING2_SKELETON");
+    const std::string mode   = ::infernix::test::test_env("INFERNIX_INKLING2_SKELETON");
     const bool trigger       = mode == "trigger";
     const std::string filter = mode == "serial" || mode == "trigger" ? std::string() : mode;
     const int kernels        = skeletonize_graph(skeleton, trigger, filter);
@@ -834,7 +835,7 @@ void profile_rounds(const m::Parameters& p, m::Forward& fw, State& state, const 
     cuda(cudaEventElapsedTime(&ms, start, stop), "event");
     std::printf("timing: %d-column step at context %d: %.4f ms a round (%.1f tokens/s)\n", width, context, ms / kRuns,
                 1000.0 * width * kRuns / ms);
-    const char* skeleton_mode = std::getenv("INFERNIX_INKLING2_SKELETON");
+    const char* skeleton_mode = ::infernix::test::test_env("INFERNIX_INKLING2_SKELETON");
     if (skeleton_mode != nullptr && std::string(skeleton_mode) == "names") {
         print_graph_kernels(graph);
     } else if (skeleton_mode != nullptr) {
@@ -888,14 +889,14 @@ void profile_prefill(const m::Parameters& p, int width) {
     const auto& c = p.model.config().text;
     // INFERNIX_INKLING2_A8: --a8-activations (with the 8-bit weights it implies): the projections' and the NVFP4
     // experts' 8-bit activations.
-    const bool a8 = std::getenv("INFERNIX_INKLING2_A8") != nullptr;
-    const char* ctx   = std::getenv("INFERNIX_INKLING2_CONTEXT");
+    const bool a8 = ::infernix::test::test_env("INFERNIX_INKLING2_A8") != nullptr;
+    const char* ctx   = ::infernix::test::test_env("INFERNIX_INKLING2_CONTEXT");
     const int context = ctx != nullptr ? std::max(0, std::atoi(ctx)) : 0;
     constexpr int kContextChunk = 4096;
     m::Forward fw(p, 1, std::max({width, m::kMaxForwardColumns, context > 0 ? kContextChunk : 0}), activation_from_env(),
                   a8, window_from_env());
     // INFERNIX_INKLING2_PROMPT_PATHS: a comma-separated list of int8 (--fast-path prompt-int8-scores) and pv16 (prompt-pv16).
-    if (const char* paths = std::getenv("INFERNIX_INKLING2_PROMPT_PATHS")) {
+    if (const char* paths = ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_PATHS")) {
         fw.set_prompt_paths(std::string(paths).find("pv16") != std::string::npos, std::string(paths).find("int8") != std::string::npos);
     }
     State state(fw.layout(), 1, (context + width) / ik::kKeyUnit + 2, window_from_env(), kv_from_env());
@@ -929,7 +930,7 @@ void profile_prefill(const m::Parameters& p, int width) {
         plan.position.push_back(context + t);
     }
     plan.first  = {0};
-    plan.prompt = std::getenv("INFERNIX_INKLING2_PREFILL_DECODE") == nullptr; // the decode route only for comparison
+    plan.prompt = ::infernix::test::test_env("INFERNIX_INKLING2_PREFILL_DECODE") == nullptr; // the decode route only for comparison
     const auto call = [&] {
         fw.prepare(plan);
         fw.embed(stream);
@@ -1345,7 +1346,7 @@ void profile_lanes(const m::Parameters& p, const Reference& ref, int lanes, int 
     cuda(cudaEventCreate(&start), "event");
     cuda(cudaEventCreate(&stop), "event");
     double one = 0;
-    const char* group_width = std::getenv("INFERNIX_INKLING2_GROUP_WIDTH");
+    const char* group_width = ::infernix::test::test_env("INFERNIX_INKLING2_GROUP_WIDTH");
     for (int K = 1; K <= ik::kDSparkBlock; ++K) {
         m::CallPlan plan;
         plan.first.assign(static_cast<std::size_t>(lanes), 0);
@@ -1380,7 +1381,7 @@ void profile_lanes(const m::Parameters& p, const Reference& ref, int lanes, int 
         const double per_column = K == 1 ? 0.0 : (round / one - 1.0) / (static_cast<double>(lanes) * (K - 1));
         std::printf("timing: %d lanes x %d columns at context %d: %.4f ms a round (%.3f a column in plain rounds; "
                     "%.1f columns/s)\n", lanes, K, context, round, per_column, 1000.0 * lanes * K / round);
-        const char* skeleton_mode = std::getenv("INFERNIX_INKLING2_SKELETON");
+        const char* skeleton_mode = ::infernix::test::test_env("INFERNIX_INKLING2_SKELETON");
         if (skeleton_mode != nullptr && std::string(skeleton_mode) != "names") { time_skeleton(graph, round, stream, start, stop, kRuns); }
         cuda(cudaGraphExecDestroy(exec), "destroy");
         cuda(cudaGraphDestroy(graph), "destroy");
@@ -1488,17 +1489,17 @@ void profile_prompt_lanes(const m::Parameters& p, int lanes, int width, int cont
 } // namespace
 
 int main() {
-    const char* artifact_path = std::getenv("INFERNIX_INKLING2_ARTIFACT");
-    const char* reference     = std::getenv("INFERNIX_INKLING2_REFERENCE");
+    const char* artifact_path = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
+    const char* reference     = ::infernix::test::test_env("INFERNIX_INKLING2_REFERENCE");
     if (artifact_path == nullptr || *artifact_path == '\0' || reference == nullptr || *reference == '\0') {
         std::cout << "skip: INFERNIX_INKLING2_ARTIFACT and INFERNIX_INKLING2_REFERENCE are needed\n";
         return 77;
     }
     try {
         // The checks read BF16 windows and hold the BF16 windows' criteria.
-        if (window_from_env() != ik::KvCodec::Bf16 && std::getenv("INFERNIX_INKLING2_PROFILE") == nullptr &&
-            std::getenv("INFERNIX_INKLING2_PREFILL_PROFILE") == nullptr &&
-            std::getenv("INFERNIX_INKLING2_PROMPT_LANES_PROFILE") == nullptr) {
+        if (window_from_env() != ik::KvCodec::Bf16 && ::infernix::test::test_env("INFERNIX_INKLING2_PROFILE") == nullptr &&
+            ::infernix::test::test_env("INFERNIX_INKLING2_PREFILL_PROFILE") == nullptr &&
+            ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_LANES_PROFILE") == nullptr) {
             std::printf("FAIL: INFERNIX_INKLING2_WINDOW is for the profiles (INFERNIX_INKLING2_PROFILE, _PREFILL_PROFILE, "
                         "_PROMPT_LANES_PROFILE) only\n");
             return 1;
@@ -1510,8 +1511,8 @@ int main() {
         // INFERNIX_INKLING2_Q8: --q8-weights' conversion, which INFERNIX_INKLING2_A8 implies (other bits: the stages are
         // reported, not judged; see the header).
         models::LoadOptions load_options;
-        load_options.pack_bf16  = std::getenv("INFERNIX_INKLING2_PACK") != nullptr;
-        load_options.q8_weights = std::getenv("INFERNIX_INKLING2_Q8") != nullptr || std::getenv("INFERNIX_INKLING2_A8") != nullptr;
+        load_options.pack_bf16  = ::infernix::test::test_env("INFERNIX_INKLING2_PACK") != nullptr;
+        load_options.q8_weights = ::infernix::test::test_env("INFERNIX_INKLING2_Q8") != nullptr || ::infernix::test::test_env("INFERNIX_INKLING2_A8") != nullptr;
         const bool approximate  = load_options.q8_weights;
         if (approximate) {
             std::printf("approximate route (8-bit weights): the teacher-forced stages are reported, not judged\n");
@@ -1542,31 +1543,31 @@ int main() {
         }
         const m::Parameters parameters(*model);
         // INFERNIX_INKLING2_A8: --a8-activations (approximate: see the header).
-        const bool a8 = std::getenv("INFERNIX_INKLING2_A8") != nullptr;
+        const bool a8 = ::infernix::test::test_env("INFERNIX_INKLING2_A8") != nullptr;
         m::Forward forward(parameters, 1, m::kMaxForwardColumns, activation_from_env(), a8, window_from_env());
         State state(forward.layout(), 1, 1, window_from_env());
         const auto& c = model->config().text;
-        if (const char* width = std::getenv("INFERNIX_INKLING2_PROFILE"); width != nullptr) {
-            const char* ctx   = std::getenv("INFERNIX_INKLING2_CONTEXT");
+        if (const char* width = ::infernix::test::test_env("INFERNIX_INKLING2_PROFILE"); width != nullptr) {
+            const char* ctx   = ::infernix::test::test_env("INFERNIX_INKLING2_CONTEXT");
             const int context = ctx != nullptr ? std::max(1, std::atoi(ctx)) : kT;
             State big(forward.layout(), 1, (context + 64) / ik::kKeyUnit + 1, window_from_env(), kv_from_env());
             profile_rounds(parameters, forward, big, ref, std::max(1, std::atoi(width)), context);
             std::printf("profiled 50 rounds\n");
             return 0;
         }
-        if (const char* width = std::getenv("INFERNIX_INKLING2_PREFILL_PROFILE"); width != nullptr) {
+        if (const char* width = ::infernix::test::test_env("INFERNIX_INKLING2_PREFILL_PROFILE"); width != nullptr) {
             profile_prefill(parameters, std::max(1, std::atoi(width)));
             return 0;
         }
-        if (const char* lanes = std::getenv("INFERNIX_INKLING2_LANES_PROFILE"); lanes != nullptr) {
-            const char* ctx = std::getenv("INFERNIX_INKLING2_CONTEXT");
+        if (const char* lanes = ::infernix::test::test_env("INFERNIX_INKLING2_LANES_PROFILE"); lanes != nullptr) {
+            const char* ctx = ::infernix::test::test_env("INFERNIX_INKLING2_CONTEXT");
             profile_lanes(parameters, ref, std::clamp(std::atoi(lanes), 1, 8), ctx != nullptr ? std::max(1, std::atoi(ctx)) : 4096,
                           a8);
             return 0;
         }
-        if (const char* lanes = std::getenv("INFERNIX_INKLING2_PROMPT_LANES_PROFILE"); lanes != nullptr) {
-            const char* ctx   = std::getenv("INFERNIX_INKLING2_CONTEXT");
-            const char* width = std::getenv("INFERNIX_INKLING2_PROMPT_WIDTH");
+        if (const char* lanes = ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_LANES_PROFILE"); lanes != nullptr) {
+            const char* ctx   = ::infernix::test::test_env("INFERNIX_INKLING2_CONTEXT");
+            const char* width = ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_WIDTH");
             profile_prompt_lanes(parameters, std::clamp(std::atoi(lanes), 1, 8),
                                  width != nullptr ? std::clamp(std::atoi(width), 1, 512) : 32,
                                  ctx != nullptr ? std::max(0, std::atoi(ctx)) : 2048);
@@ -1595,7 +1596,7 @@ int main() {
         }
 
         std::vector<float> hybrid_logits;
-        const char* hybrid = std::getenv("INFERNIX_INKLING2_HYBRID");
+        const char* hybrid = ::infernix::test::test_env("INFERNIX_INKLING2_HYBRID");
         if (hybrid != nullptr) {
             hybrid_logits = free_running(parameters, forward, state, ref, kT, std::string(hybrid) != "perturb", hybrid);
             double worst  = 0;
@@ -1605,22 +1606,22 @@ int main() {
             std::printf("hybrid %s: largest logit difference from the reference %.4f\n", hybrid, worst);
             // INFERNIX_INKLING2_HYBRID_OUT writes the hybrid's free-running logits ([32][V] FP32): with "perturb",
             // the model's own sensitivity to a 1-ulp input change, a floor for comparing other weights' logits.
-            if (const char* out = std::getenv("INFERNIX_INKLING2_HYBRID_OUT"); out != nullptr) {
+            if (const char* out = ::infernix::test::test_env("INFERNIX_INKLING2_HYBRID_OUT"); out != nullptr) {
                 std::ofstream f(out, std::ios::binary);
                 f.write(reinterpret_cast<const char*>(hybrid_logits.data()),
                         static_cast<std::streamsize>(hybrid_logits.size() * 4));
                 std::printf("wrote the hybrid's logits to %s\n", out);
             }
         }
-        const auto verify = free_running(parameters, forward, state, ref, kT, std::getenv("INFERNIX_INKLING2_DRIFT") != nullptr);
+        const auto verify = free_running(parameters, forward, state, ref, kT, ::infernix::test::test_env("INFERNIX_INKLING2_DRIFT") != nullptr);
         // A bit guard for changes claimed to keep the bits: INFERNIX_INKLING2_LOGITS_OUT writes the free-running
         // logits ([32][V] FP32); INFERNIX_INKLING2_LOGITS_GUARD requires them byte for byte.
-        if (const char* out = std::getenv("INFERNIX_INKLING2_LOGITS_OUT"); out != nullptr) {
+        if (const char* out = ::infernix::test::test_env("INFERNIX_INKLING2_LOGITS_OUT"); out != nullptr) {
             std::ofstream f(out, std::ios::binary);
             f.write(reinterpret_cast<const char*>(verify.data()), static_cast<std::streamsize>(verify.size() * 4));
             std::printf("wrote the free-running logits to %s\n", out);
         }
-        if (const char* guard = std::getenv("INFERNIX_INKLING2_LOGITS_GUARD"); guard != nullptr) {
+        if (const char* guard = ::infernix::test::test_env("INFERNIX_INKLING2_LOGITS_GUARD"); guard != nullptr) {
             std::ifstream f(guard, std::ios::binary);
             std::vector<float> want(verify.size());
             f.read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(want.size() * 4));
@@ -1695,7 +1696,7 @@ int main() {
             }
         }
         nll /= kPositions - 1, ref_nll /= kPositions - 1;
-        if (std::getenv("INFERNIX_INKLING2_DRIFT") != nullptr || hybrid != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_DRIFT") != nullptr || hybrid != nullptr) {
             // Diagnostic: per-position NLL, and this forward's own NLL under 1-ulp embedding perturbations.
             for (int t = 0; t + 1 < kPositions; ++t) {
                 const std::size_t id = static_cast<std::size_t>(ids[t + 1]);
@@ -1737,12 +1738,12 @@ int main() {
             ok = ok && same;
             // The prompt route's guard (the Engine test's scoring check reads the same file):
             // INFERNIX_INKLING2_PROMPT_LOGITS_OUT writes its logits, INFERNIX_INKLING2_PROMPT_LOGITS_GUARD requires them.
-            if (const char* out = std::getenv("INFERNIX_INKLING2_PROMPT_LOGITS_OUT"); out != nullptr) {
+            if (const char* out = ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_LOGITS_OUT"); out != nullptr) {
                 std::ofstream f(out, std::ios::binary);
                 f.write(reinterpret_cast<const char*>(one.data()), static_cast<std::streamsize>(one.size() * 4));
                 std::printf("wrote the prompt route's logits to %s\n", out);
             }
-            if (const char* guard = std::getenv("INFERNIX_INKLING2_PROMPT_LOGITS_GUARD"); guard != nullptr) {
+            if (const char* guard = ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_LOGITS_GUARD"); guard != nullptr) {
                 std::ifstream f(guard, std::ios::binary);
                 std::vector<float> want(one.size());
                 f.read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(want.size() * 4));

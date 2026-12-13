@@ -10,6 +10,7 @@
 //
 // The golden belongs to one tokenizer.json (its byte count is recorded); another tokenizer skips.
 
+#include "real_test_env.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -37,7 +38,7 @@ std::string read_file(const std::filesystem::path& path) {
 } // namespace
 
 int main() {
-    const char* directory = std::getenv("INFERNIX_TEST_QWEN4_TOKENIZER_DIR");
+    const char* directory = ::infernix::test::test_env("INFERNIX_TEST_QWEN4_TOKENIZER_DIR");
     if (directory == nullptr || *directory == '\0') {
         std::cout << "skip: INFERNIX_TEST_QWEN4_TOKENIZER_DIR is not set\n";
         return 77;

@@ -23,6 +23,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_dynamic_ablation_real_test
 
+#include "real_test_env.h"
 #include "artifact/safetensors_writer.h"
 #include "real_family.h"
 #include "scope_exit.h"
@@ -123,12 +124,12 @@ infernix::EngineOptions engine_options(const char* artifact, const std::filesyst
                                        std::uint32_t lanes, const char* drafter = nullptr) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
-    if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
+    if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
         options.ngram_volume_path = ngram;
     }
     options.max_context          = kMaxContext;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2 * kMaxContext);
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = lanes;
     options.max_pending_requests = lanes;
@@ -346,7 +347,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         (void)infernix::models::qwen4::testing::take_ablation_restart_fault();
     });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
@@ -568,7 +569,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         }
         // DFlash2 drafting (the 35B's default speculation): the drafter is not cut, and the verification rounds of a cut and
         // a stock lane share their graphs.
-        if (const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2"); drafter != nullptr) {
+        if (const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2"); drafter != nullptr) {
             std::map<std::string, Outcome> ref;
             for (const bool ablate : {false, true}) {
                 std::printf("engine: %s, DFlash2\n", ablate ? "--ablate always on" : "without --ablate");

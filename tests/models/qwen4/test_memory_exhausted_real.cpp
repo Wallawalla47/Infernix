@@ -6,6 +6,7 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_memory_exhausted_real_test
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_workspace_overflow_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "models/engine_host.h"
 #include "memory_exhausted_recovery.h"
@@ -15,12 +16,12 @@
 #include <exception>
 
 INFERNIX_REAL_TEST(memory_exhausted) {
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     const auto fault  = infernix::test::memory_exhausted::Fault::from_argument(argc > 1 ? argv[1] : "");
     int failures = 0;
     try {

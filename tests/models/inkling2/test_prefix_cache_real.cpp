@@ -32,6 +32,7 @@
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
+#include "real_test_env.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
@@ -434,33 +435,33 @@ void lineage(const std::filesystem::path& artifact) {
 
 int main() {
     try {
-        const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+        const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
         if (artifact == nullptr || !std::filesystem::exists(artifact)) {
             std::cout << "SKIP: INFERNIX_INKLING2_ARTIFACT is not set\n";
             return 77;
         }
         using infernix::KvCacheStorage;
-        if (std::getenv("INFERNIX_INKLING2_PREFIX_SSD_ONLY") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_PREFIX_SSD_ONLY") != nullptr) {
             ssd_tier(artifact);
             std::cout << "PASS (the SSD tier case alone)\n";
             return 0;
         }
-        if (std::getenv("INFERNIX_INKLING2_PREFIX_RAM_ONLY") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_PREFIX_RAM_ONLY") != nullptr) {
             ram_resize(artifact);
             std::cout << "PASS (the RAM resize case alone)\n";
             return 0;
         }
-        if (std::getenv("INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY") != nullptr) {
             for (int route = 0; route < 3; ++route) { next_turn(artifact, route); }
             std::cout << "PASS (the next-turn case alone)\n";
             return 0;
         }
-        if (std::getenv("INFERNIX_INKLING2_PREFIX_LINEAGE_ONLY") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_PREFIX_LINEAGE_ONLY") != nullptr) {
             lineage(artifact);
             std::cout << "PASS (the lineage case alone)\n";
             return 0;
         }
-        if (std::getenv("INFERNIX_INKLING2_PREFIX_TIMING") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_PREFIX_TIMING") != nullptr) {
             timing(artifact, false);
             timing(artifact, true);
             return 0;
@@ -491,7 +492,7 @@ int main() {
         // 4. DSpark: the resumed request's tokens are plain decoding's (resume_probe's cold run), and its drafter keeps its
         //    context (the full layer's pages and the sliding rings come back with the snapshot): its acceptance is
         //    reported beside a cold run's of the same continuation.
-        if (std::getenv("INFERNIX_INKLING2_NO_DSPARK") == nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_NO_DSPARK") == nullptr) {
             infernix::EngineOptions options       = cache_options(artifact, KvCacheStorage::BFloat16, 4096, pool);
             infernix::test::inkling2::use_drafter(options.speculative);
             options.speculative.draft_tokens_auto = true;
@@ -692,7 +693,7 @@ int main() {
         //     each equals its cold run; the first image again resumes past it. The question after the image is long, so
         //     the generation opener lies more than kMinimumTapSeparation past the user message's start (the planner
         //     keeps one tap of closer hints, the earliest).
-        if (const char* vision = std::getenv("INFERNIX_INKLING2_VISION_ARTIFACT"); vision != nullptr) {
+        if (const char* vision = ::infernix::test::test_env("INFERNIX_INKLING2_VISION_ARTIFACT"); vision != nullptr) {
             infernix::EngineOptions options = cache_options(vision, KvCacheStorage::BFloat16, 4096, pool);
             options.enable_vision           = true;
             infernix::Engine engine = infernix::test::start_engine(options);

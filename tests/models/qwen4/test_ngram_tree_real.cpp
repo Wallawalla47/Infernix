@@ -39,6 +39,7 @@
 // INFERNIX_QWEN4_TREE_COSTS times DFlash2 tree rounds with their graphs and eagerly beside the chain's (costs;
 // resident experts, a quiet GPU).
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
@@ -250,7 +251,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    const char* kv  = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv  = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_context     = kContext;
     options.max_concurrency = arm_options.lanes;
@@ -582,24 +583,24 @@ int costs(const char* artifact, const char* ngram, const char* dflash2) {
 } // namespace
 
 INFERNIX_REAL_TEST(ngram_tree) {
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;
     }
-    const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
-    const char* dflash2 = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    const char* ngram   = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    const char* dflash2 = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     try {
         const bool with_dflash2 = dflash2 != nullptr && *dflash2 != '\0';
-        const bool neural_only  = std::getenv("INFERNIX_QWEN4_TREE_NEURAL_ONLY") != nullptr;
+        const bool neural_only  = ::infernix::test::test_env("INFERNIX_QWEN4_TREE_NEURAL_ONLY") != nullptr;
         if (neural_only && !with_dflash2) {
             std::printf("skip: INFERNIX_QWEN4_TREE_NEURAL_ONLY needs INFERNIX_QWEN4_DFLASH2\n");
             return 77;
         }
-        if (const char* check = std::getenv("INFERNIX_QWEN4_TREE_CHECK"); check != nullptr) {
+        if (const char* check = ::infernix::test::test_env("INFERNIX_QWEN4_TREE_CHECK"); check != nullptr) {
             return check_rows(artifact, ngram, with_dflash2 ? dflash2 : nullptr, std::string(check) == "auto");
         }
-        if (std::getenv("INFERNIX_QWEN4_TREE_COSTS") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_QWEN4_TREE_COSTS") != nullptr) {
             return costs(artifact, ngram, with_dflash2 ? dflash2 : nullptr);
         }
         std::optional<Arm> copies_tree, copies_chain, dflash2_tree, dflash2_chain;
@@ -622,7 +623,7 @@ INFERNIX_REAL_TEST(ngram_tree) {
             plan.max_context = kContext;
             if (!infernix::test::resident_experts(plan)) { tree_drafts = 3; }
         }
-        if (const char* drafts = std::getenv("INFERNIX_QWEN4_TREE_DRAFTS"); drafts != nullptr && *drafts != '\0') {
+        if (const char* drafts = ::infernix::test::test_env("INFERNIX_QWEN4_TREE_DRAFTS"); drafts != nullptr && *drafts != '\0') {
             tree_drafts = static_cast<std::uint32_t>(std::stoul(drafts));
             if (tree_drafts < 1 || tree_drafts > 7) {
                 std::printf("FAIL: INFERNIX_QWEN4_TREE_DRAFTS must be 1-7\n");

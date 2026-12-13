@@ -42,6 +42,7 @@
 //                                      "<<<END>>>" (infernix_decode_quality_gen's `prompts`), continued greedily
 //   INFERNIX_NGRAM_COPIES_PROBE_TOKENS   their output tokens a prompt (default 400)
 
+#include "real_test_env.h"
 #include "infernix/engine.h"
 #include "models/inkling2/program/test_taps.h"
 
@@ -269,7 +270,7 @@ void check_cases(const std::string& label, const std::vector<Case>& all, const s
 }
 
 bool selected(const std::string& section) {
-    const char* sections = std::getenv("INFERNIX_NGRAM_COPIES_SECTIONS");
+    const char* sections = ::infernix::test::test_env("INFERNIX_NGRAM_COPIES_SECTIONS");
     if (sections == nullptr || *sections == '\0') { return true; }
     const std::string list = std::string(",") + sections + ",";
     return list.find("," + section + ",") != std::string::npos;
@@ -279,7 +280,7 @@ bool selected(const std::string& section) {
 // (INFERNIX_NGRAM_COPIES_PROBE_TOKENS, default 400).
 std::vector<std::string> probe_files() {
     std::vector<std::string> files;
-    const char* list = std::getenv("INFERNIX_NGRAM_COPIES_PROBE_PROMPTS");
+    const char* list = ::infernix::test::test_env("INFERNIX_NGRAM_COPIES_PROBE_PROMPTS");
     if (list == nullptr) { return files; }
     std::stringstream in(list);
     for (std::string file; std::getline(in, file, ';');) {
@@ -289,7 +290,7 @@ std::vector<std::string> probe_files() {
 }
 
 std::uint32_t probe_tokens() {
-    const char* tokens = std::getenv("INFERNIX_NGRAM_COPIES_PROBE_TOKENS");
+    const char* tokens = ::infernix::test::test_env("INFERNIX_NGRAM_COPIES_PROBE_TOKENS");
     return tokens != nullptr && *tokens != '\0' ? static_cast<std::uint32_t>(std::stoul(tokens)) : 400U;
 }
 
@@ -306,8 +307,8 @@ void section(const std::string& name, const std::function<void()>& body) {
 } // namespace
 
 int main() {
-    const char* artifact  = std::getenv("INFERNIX_INKLING2_ARTIFACT");
-    const char* companion = std::getenv("INFERNIX_INKLING2_DFLASH2");
+    const char* artifact  = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
+    const char* companion = ::infernix::test::test_env("INFERNIX_INKLING2_DFLASH2");
     if (artifact == nullptr) {
         std::cout << "skip: set INFERNIX_INKLING2_ARTIFACT\n";
         return 77;

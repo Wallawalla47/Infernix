@@ -24,6 +24,7 @@
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe
 //   INFERNIX_INKLING2_DFLASH2   its DFlash2 companion (recipe inkling2_mini_dflash2)
 
+#include "real_test_env.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "infernix/engine.h"
@@ -995,15 +996,15 @@ std::vector<RealContext> real_contexts(const std::filesystem::path& artifact, co
 } // namespace
 
 int main() {
-    const char* artifact  = std::getenv("INFERNIX_INKLING2_ARTIFACT");
-    const char* companion = std::getenv("INFERNIX_INKLING2_DFLASH2");
+    const char* artifact  = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
+    const char* companion = ::infernix::test::test_env("INFERNIX_INKLING2_DFLASH2");
     if (artifact == nullptr || *artifact == '\0' || companion == nullptr || *companion == '\0') {
         std::cout << "skip: INFERNIX_INKLING2_ARTIFACT and INFERNIX_INKLING2_DFLASH2 are needed\n";
         return 77;
     }
     try {
         int failures = 0;
-        if (std::getenv("INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY") == nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY") == nullptr) {
             const std::vector<RealContext> contexts = real_contexts(artifact, companion); // its Engine released first
             // The host keeps that Engine's model on the device: free it before this check loads its own.
             infernix::test::engine_host().release();
@@ -1011,7 +1012,7 @@ int main() {
             failures += check_drafter(device, artifact, companion, false, contexts);
             failures += check_drafter(device, artifact, companion, true, contexts);
         }
-        if (std::getenv("INFERNIX_INKLING2_DFLASH2_ORACLE_ONLY") == nullptr) { failures += check_engine(artifact, companion); }
+        if (::infernix::test::test_env("INFERNIX_INKLING2_DFLASH2_ORACLE_ONLY") == nullptr) { failures += check_engine(artifact, companion); }
         std::cout << (failures == 0 ? "PASS" : "FAIL") << '\n';
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

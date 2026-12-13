@@ -4,6 +4,7 @@
 //
 //   INFERNIX_INKLING2_ARTIFACT   an artifact converted with the inkling2_mini recipe (tools/convert/inkling2_loop.py)
 
+#include "real_test_env.h"
 #include "artifact/reader.h"
 #include "models/inkling2/load.h"
 
@@ -21,7 +22,7 @@ void require(bool condition, const std::string& message) {
 } // namespace
 
 int main() {
-    const char* path = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* path = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (path == nullptr || *path == '\0') {
         std::cout << "skip: INFERNIX_INKLING2_ARTIFACT is not set\n";
         return 77;

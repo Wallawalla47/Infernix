@@ -18,6 +18,7 @@
 // order (FIFO), so up to C run as one batch; the trace-off/on comparison then also assumes that
 // a request's ids do not depend on the rows it shares a round with.
 
+#include "real_test_env.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "infernix/engine.h"
 
@@ -399,12 +400,12 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
 
 int main(int argc, char** argv) {
     try {
-        const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+        const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
         if (artifact == nullptr || argc < 3) {
             std::cerr << "skipped: set INFERNIX_QWEN4_ARTIFACT and pass PROMPTS.json TRACE.bin\n";
             return 77;
         }
-        const char* ngram_volume = std::getenv("INFERNIX_QWEN4_NGRAM");
+        const char* ngram_volume = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
         const std::filesystem::path prompts_path = argv[1], trace = argv[2];
         RunConfig config;
         bool single_pass = false;

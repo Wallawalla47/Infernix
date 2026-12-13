@@ -46,6 +46,7 @@
 // every token at the last position. It writes the prefill logits of the last position (FP32) for
 // comparison with the reference.
 
+#include "real_test_env.h"
 #include "artifact/reader.h"
 #include "kv_cache_storage.h"
 #include "core/device.h"
@@ -1201,7 +1202,7 @@ bool check_screened_heads(const q4::execution::Parameters& parameters, DeviceCon
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* artifact_env = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact_env = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact_env == nullptr || argc < 2) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT and pass a token list\n");
         return 77;
@@ -1347,7 +1348,7 @@ int main(int argc, char** argv) {
         const q4::execution::Parameters parameters(*model);
         print_memory("parameters");
         const auto& c = model->config().text;
-        const char* ngram_env = std::getenv("INFERNIX_QWEN4_NGRAM");
+        const char* ngram_env = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
         const std::filesystem::path volume_path =
             ngram_env != nullptr ? std::filesystem::path(ngram_env) : q4::default_ngram_volume(artifact_env);
         const q4::NgramVolume volume(volume_path, q4::resolve_ngram_volume(volume_path, c.ple));

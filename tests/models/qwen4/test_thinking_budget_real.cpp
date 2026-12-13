@@ -21,6 +21,7 @@
 // INFERNIX_QWEN4_NGRAM names its n-gram volume (default <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default
 // int8), INFERNIX_QWEN4_DFLASH2 the DFlash2 drafter ("bundled": the artifact's own; its arms skip without it).
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "resident_experts.h"
 #include "kv_cache_storage.h"
@@ -103,7 +104,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    const char* kv          = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv          = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache        = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_context     = 4096;
     options.max_concurrency = arm_options.lanes;
@@ -254,13 +255,13 @@ int compare(const ArmOptions& options, const Arm& arm, const Arm& reference, boo
 } // namespace
 
 INFERNIX_REAL_TEST(thinking_budget) {
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;
     }
-    const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
-    const char* dflash2 = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    const char* ngram   = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    const char* dflash2 = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     if (dflash2 != nullptr && *dflash2 == '\0') { dflash2 = nullptr; }
     try {
         int failures = 0;

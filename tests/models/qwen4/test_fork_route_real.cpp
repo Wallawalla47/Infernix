@@ -21,6 +21,7 @@
 //   infernix_qwen4_fork_route_real_test mtp dflash2
 //   INFERNIX_QWEN4_ARTIFACT=qwen4-35b-fp8.infernix INFERNIX_QWEN4_DFLASH2=bundled infernix_qwen4_fork_route_real_test rows
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "dflash2_drafter.h"
@@ -198,9 +199,9 @@ Outcome run(const Setup& setup, std::string_view drafter) {
 INFERNIX_REAL_TEST(fork_route) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
-    setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
-    setup.ngram    = std::getenv("INFERNIX_QWEN4_NGRAM");
-    setup.drafter  = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    setup.artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
+    setup.ngram    = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    setup.drafter  = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     if (setup.artifact == nullptr || *setup.artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;

@@ -4,6 +4,7 @@
 // the DFlash2 companion INFERNIX_INKLING2_DFLASH2 names (--spec dflash2 --draft-model), so every drafting check runs
 // under either drafter.
 
+#include "real_test_env.h"
 #include "infernix/types.h"
 
 #include <cstdlib>
@@ -13,7 +14,7 @@
 namespace infernix::test::inkling2 {
 
 inline bool dflash2_drafter() {
-    const char* drafter = std::getenv("INFERNIX_INKLING2_DRAFTER");
+    const char* drafter = ::infernix::test::test_env("INFERNIX_INKLING2_DRAFTER");
     return drafter != nullptr && std::string(drafter) == "dflash2";
 }
 
@@ -22,7 +23,7 @@ inline void use_drafter(SpeculativeOptions& speculative) {
         speculative.backend = SpeculativeBackend::DSpark;
         return;
     }
-    const char* companion = std::getenv("INFERNIX_INKLING2_DFLASH2");
+    const char* companion = ::infernix::test::test_env("INFERNIX_INKLING2_DFLASH2");
     if (companion == nullptr || *companion == '\0') {
         throw std::runtime_error("INFERNIX_INKLING2_DRAFTER=dflash2 needs INFERNIX_INKLING2_DFLASH2 (the companion)");
     }

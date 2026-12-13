@@ -17,6 +17,7 @@
 //
 //   INFERNIX_TEST_INKLING_TOKENIZER_DIR  tokenizer.json, tokenizer_config.json and generation_config.json
 
+#include "real_test_env.h"
 #include "media/decode/decode.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "text/tokenizer.h"
@@ -132,7 +133,7 @@ bool throws(const std::function<void()>& body) {
 } // namespace
 
 int main() {
-    const char* directory = std::getenv("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
+    const char* directory = ::infernix::test::test_env("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
     if (directory == nullptr || *directory == '\0') {
         std::cout << "skip: INFERNIX_TEST_INKLING_TOKENIZER_DIR is not set\n";
         return 77;

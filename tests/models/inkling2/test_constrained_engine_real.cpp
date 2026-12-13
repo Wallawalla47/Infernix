@@ -22,6 +22,7 @@
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (its DSpark drafter included)
 
+#include "real_test_env.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
@@ -295,7 +296,7 @@ void report(const std::string& label, const infernix::GenerationResult& r) {
 } // namespace
 
 int main() {
-    const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (artifact == nullptr) {
         std::cout << "skip: set INFERNIX_INKLING2_ARTIFACT\n";
         return 77;

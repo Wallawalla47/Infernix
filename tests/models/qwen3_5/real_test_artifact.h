@@ -10,9 +10,9 @@
 //
 // A test skips (exit 77) when its variable is unset or empty.
 
+#include "real_test_env.h"
+
 #include <cstddef>
-#include <cstdio>
-#include <cstdlib>
 
 namespace infernix::test {
 
@@ -26,15 +26,5 @@ inline constexpr std::size_t kTestHostTierBytes = std::size_t{1} << 30;
 inline constexpr const char* kDenseArtifactVariable     = "INFERNIX_TEST_ARTIFACT";
 inline constexpr const char* kMoeArtifactVariable       = "INFERNIX_TEST_MOE_ARTIFACT";
 inline constexpr const char* kOffloadedArtifactVariable = "INFERNIX_TEST_OFFLOADED_ARTIFACT";
-
-// The artifact `variable` names, or nullptr (after printing the skip reason) when it names none.
-inline const char* real_test_artifact(const char* variable) {
-    const char* value = std::getenv(variable);
-    if (value == nullptr || *value == '\0') {
-        std::printf("skip: %s is not set\n", variable);
-        return nullptr;
-    }
-    return value;
-}
 
 } // namespace infernix::test

@@ -27,6 +27,7 @@
 //   INFERNIX_INKLING2_NO_OWNER_CONFIG / INFERNIX_INKLING2_NO_SCALE_CASE  skip 7 / 6
 //   INFERNIX_INKLING2_ONLY_CANCEL_CASE                                    run 8 alone
 
+#include "real_test_env.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
@@ -284,7 +285,7 @@ void owner_configuration(const std::filesystem::path& artifact) {
 } // namespace
 
 int main() {
-    const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (artifact == nullptr) {
         std::cout << "skip: set INFERNIX_INKLING2_ARTIFACT\n";
         return 77;
@@ -308,7 +309,7 @@ int main() {
         }
         using KV = infernix::KvCacheStorage;
         cancelled_while_paused(artifact, two);
-        if (std::getenv("INFERNIX_INKLING2_ONLY_CANCEL_CASE") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_ONLY_CANCEL_CASE") != nullptr) {
             std::cout << "PASS (case 8 only)\n";
             return 0;
         }
@@ -328,11 +329,11 @@ int main() {
         trees_under_pressure(artifact, two, "greedy, copies alone, n-gram trees", {});
         trees_under_pressure(artifact, two, "greedy, drafter, trees, --kv-dtype int8, no prefix cache",
                              {.dspark = true, .kv = KV::Int8Group64, .cache = false});
-        if (std::getenv("INFERNIX_INKLING2_NO_SCALE_CASE") == nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_NO_SCALE_CASE") == nullptr) {
             pressure(artifact, long_two, "at scale: 32,768-token pool, DSpark, --kv-dtype int8",
                      {.context = 32768, .dspark = true, .kv = KV::Int8Group64});
         }
-        if (std::getenv("INFERNIX_INKLING2_NO_OWNER_CONFIG") == nullptr) { owner_configuration(artifact); }
+        if (::infernix::test::test_env("INFERNIX_INKLING2_NO_OWNER_CONFIG") == nullptr) { owner_configuration(artifact); }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

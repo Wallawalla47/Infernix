@@ -23,6 +23,7 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram]
 //   [INFERNIX_QWEN4_DFLASH2=out.dflash2.ninfer] infernix_qwen4_expert_fault_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "scope_exit.h"
 #include "runtime/expert_offload/expert_offload.h"
@@ -212,13 +213,13 @@ INFERNIX_REAL_TEST(expert_fault) {
         infernix::runtime::expert_offload::testing::set_expert_fault(0);
     });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
-    const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
-    const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    const char* ngram   = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     std::printf("plain decoding:\n");
     int status = run(artifact, ngram, nullptr);
     if (drafter != nullptr) {

@@ -19,6 +19,7 @@
 //
 //   infernix_qwen4_resume_cold_real_test mtp|dflash2...
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/resume_cold_probe.h"
@@ -57,7 +58,7 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
     options.max_context                       = 4096;
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    const char* kv                            = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv                            = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache                          = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                               : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency                   = 1;
@@ -65,10 +66,10 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     options.prefill_chunk                     = 512;
     options.context_cache.host_capacity_bytes = 1ULL << 30;
     options.fast_paths                        = fast_paths;
-    options.expert_a4_activations             = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
-    options.a8_activations                    = std::getenv("INFERNIX_QWEN4_A8") != nullptr;
+    options.expert_a4_activations             = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.a8_activations                    = ::infernix::test::test_env("INFERNIX_QWEN4_A8") != nullptr;
     // Qwen4-35B-A3B Dense8's default route is the 8-bit one: INFERNIX_QWEN4_A16 runs its 16-bit class instead.
-    options.expert_a16_activations            = std::getenv("INFERNIX_QWEN4_A16") != nullptr;
+    options.expert_a16_activations            = ::infernix::test::test_env("INFERNIX_QWEN4_A16") != nullptr;
     if (drafter == "mtp") {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
@@ -168,9 +169,9 @@ int compare_with_exact(const Setup& setup, std::string_view drafter, const infer
 INFERNIX_REAL_TEST(resume_cold) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
-    setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
-    setup.ngram    = std::getenv("INFERNIX_QWEN4_NGRAM");
-    setup.drafter  = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    setup.artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
+    setup.ngram    = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    setup.drafter  = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     if (setup.artifact == nullptr || *setup.artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;

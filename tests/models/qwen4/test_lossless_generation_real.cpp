@@ -8,6 +8,7 @@
 //    order, with another prefill chunk and resumed from the prefix cache.
 // Skips (77) without the artifact.
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
@@ -37,7 +38,7 @@ infernix::EngineOptions base_options(const char* artifact) {
     options.kv_cache      = infernix::KvCacheStorage::BFloat16;
     options.max_context   = kContext;
     options.enable_vision = false;
-    if (const char* volume = std::getenv("INFERNIX_QWEN4_NGRAM"); volume != nullptr && *volume != '\0') {
+    if (const char* volume = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); volume != nullptr && *volume != '\0') {
         options.ngram_volume_path = volume;
     }
     return options;
@@ -98,7 +99,7 @@ void require_same(const std::string& label, const std::vector<infernix::TokenId>
 } // namespace
 
 INFERNIX_REAL_TEST(lossless_generation) {
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n";
         return 77;

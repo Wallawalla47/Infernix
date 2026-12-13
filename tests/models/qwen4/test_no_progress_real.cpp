@@ -12,6 +12,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_no_progress_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "scope_exit.h"
 #include "runtime/contract/execution.h"
@@ -104,12 +105,12 @@ INFERNIX_REAL_TEST(no_progress) {
         infernix::runtime::testing::hold_units(false);
         infernix::runtime::testing::set_no_progress_bounds(0, 0);
     });
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     namespace testing = infernix::runtime::testing;
     int failures = 0;
     try {

@@ -43,6 +43,7 @@
 //   infernix_qwen4_preemption_real_test [--auto-pool] [--mtp] [--plain] [--dflash2] [--penalties]
 //   (default: auto-pool, plain, penalties and MTP, and DFlash2 when INFERNIX_QWEN4_DFLASH2 is set)
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/prefix/test_taps.h"
@@ -122,10 +123,10 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
     // 600 tokens) do not, so the pool runs out about 190 tokens into the paired runs.
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2560);
     options.prefill_chunk        = 512;
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                  : infernix::KvCacheStorage::Int8Group64;
-    options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.expert_a4_activations = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
     options.context_cache.host_capacity_bytes = 2ULL << 30;
@@ -231,10 +232,10 @@ int run_prompt_pause(const char* artifact, const char* ngram) {
     options.max_context          = 4096;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(62U * 64U);
     options.prefill_chunk        = kChunk;
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                  : infernix::KvCacheStorage::Int8Group64;
-    options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.expert_a4_activations = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
     options.fast_paths           = false;
@@ -316,10 +317,10 @@ int run_penalty_pause(const char* artifact, const char* ngram) {
     options.max_context                       = 4096;
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(2560);
     options.prefill_chunk                     = 512;
-    const char* kv                            = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv                            = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache                          = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                               : infernix::KvCacheStorage::Int8Group64;
-    options.expert_a4_activations             = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.expert_a4_activations             = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.max_concurrency                   = 2;
     options.max_pending_requests              = 4;
     options.context_cache.host_capacity_bytes = 2ULL << 30;
@@ -433,13 +434,13 @@ int run_auto_pool(const char* artifact, const char* ngram) {
 } // namespace
 
 INFERNIX_REAL_TEST(preemption) {
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;
     }
-    const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
-    const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    const char* ngram   = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     const bool has_drafter = drafter != nullptr && *drafter != '\0';
     bool plain = true, mtp = true, dflash2 = has_drafter, penalties = true, auto_pool = true;
     if (argc > 1) {

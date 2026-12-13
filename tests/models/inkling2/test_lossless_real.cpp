@@ -21,6 +21,7 @@
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
+#include "real_test_env.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "infernix/engine.h"
@@ -530,7 +531,7 @@ void bf16_logits(const char* artifact) {
 } // namespace
 
 int main() {
-    const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_INKLING2_ARTIFACT is not set\n";
         return 77;

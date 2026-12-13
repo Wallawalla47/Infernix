@@ -14,6 +14,7 @@
 //
 //   INFERNIX_TEST_INKLING_TOKENIZER_DIR  tokenizer.json, tokenizer_config.json and generation_config.json
 
+#include "real_test_env.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "runtime/contract/execution.h"
 #include "text/tokenizer.h"
@@ -342,7 +343,7 @@ JsonShape json_shape(const std::string& text) { return JsonSyntax(text).shape();
 } // namespace
 
 int main() {
-    const char* directory = std::getenv("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
+    const char* directory = ::infernix::test::test_env("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
     if (directory == nullptr || *directory == '\0') {
         std::cout << "skip: INFERNIX_TEST_INKLING_TOKENIZER_DIR is not set\n";
         return 77;

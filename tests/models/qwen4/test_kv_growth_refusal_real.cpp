@@ -12,6 +12,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_kv_growth_refusal_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "scope_exit.h"
 #include "models/qwen4/program/prefix/test_taps.h"
@@ -66,12 +67,12 @@ INFERNIX_REAL_TEST(kv_growth_refusal) {
         (void)infernix::models::qwen4::testing::take_phantom_kv_spare();
     });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     int failures      = 0;
     try {
         infernix::EngineOptions options;

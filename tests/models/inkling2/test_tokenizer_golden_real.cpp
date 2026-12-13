@@ -11,6 +11,7 @@
 //
 // The golden belongs to one tokenizer.json (its byte count is recorded); another tokenizer skips.
 
+#include "real_test_env.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -38,7 +39,7 @@ std::string read_file(const std::filesystem::path& path) {
 } // namespace
 
 int main() {
-    const char* directory = std::getenv("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
+    const char* directory = ::infernix::test::test_env("INFERNIX_TEST_INKLING_TOKENIZER_DIR");
     if (directory == nullptr || *directory == '\0') {
         std::cout << "skip: INFERNIX_TEST_INKLING_TOKENIZER_DIR is not set\n";
         return 77;
@@ -48,7 +49,7 @@ int main() {
         const std::string tokenizer_json   = read_file(root / "tokenizer.json");
         const std::string tokenizer_config = read_file(root / "tokenizer_config.json");
         const std::string generation       = read_file(root / "generation_config.json");
-        const char* override_path          = std::getenv("INFERNIX_TEST_INKLING_TOKENIZER_GOLDEN");
+        const char* override_path          = ::infernix::test::test_env("INFERNIX_TEST_INKLING_TOKENIZER_GOLDEN");
         const std::filesystem::path golden_path =
             override_path != nullptr && *override_path != '\0'
                 ? std::filesystem::path(override_path)

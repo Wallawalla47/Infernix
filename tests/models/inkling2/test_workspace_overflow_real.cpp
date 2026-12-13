@@ -7,6 +7,7 @@
 //
 //   INFERNIX_INKLING2_ARTIFACT=out.infernix infernix_inkling2_workspace_overflow_real_test
 
+#include "real_test_env.h"
 #include "memory_exhausted_recovery.h"
 #include "models/engine_host.h"
 
@@ -16,7 +17,7 @@
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_INKLING2_ARTIFACT\n");
         return 77;

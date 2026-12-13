@@ -26,6 +26,7 @@
 //
 //   infernix_qwen4_decide_real_test [--mtp] [--plain]   (default: both modes)
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
@@ -132,7 +133,7 @@ int readout(infernix::Engine& engine, bool dump, std::size_t suffix) {
     failures += check(std::fabs(r.logprobs[0] - r.top_logprob) <= 1e-4F, "readout: the top token's two readings agree");
     std::printf("        top %d logprob %.6f\n", r.top_token, static_cast<double>(r.top_logprob));
     if (dump) {
-        const std::filesystem::path dir = std::getenv("INFERNIX_DECIDE_DUMP");
+        const std::filesystem::path dir = ::infernix::test::test_env("INFERNIX_DECIDE_DUMP");
         std::ofstream ids(dir / "readout_prompt.ids");
         for (std::size_t i = 0; i < prompt.size(); ++i) { ids << (i ? "," : "") << prompt[i]; }
         std::ofstream values(dir / "readout.txt");
@@ -355,7 +356,7 @@ int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vecto
         infernix::Engine engine(options, infernix::test::engine_host());
         const std::vector<std::string>& paths = engine.load_summary().fast_paths;
         screened = std::find(paths.begin(), paths.end(), "screened-lm-head") != paths.end();
-        failures += readout(engine, !mtp && std::getenv("INFERNIX_DECIDE_DUMP") != nullptr, suffix);
+        failures += readout(engine, !mtp && ::infernix::test::test_env("INFERNIX_DECIDE_DUMP") != nullptr, suffix);
         if (readout_only) { return failures; }
         failures += forced(engine);
         if (!screened) { failures += chain(engine, mtp ? 12U : 6U, mtp ? "chain (MTP verify)" : "chain"); }
@@ -382,12 +383,12 @@ int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vecto
 
 INFERNIX_REAL_TEST(decide) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     bool plain = true, mtp = true, fast_paths = true, readout_only = false;
     std::size_t suffix = 150;
     // --fast-path NAME (repeatable): also run that fast path, qualified or not (the readout's resume

@@ -15,6 +15,7 @@
 //
 //   INFERNIX_INKLING2_VISION_ARTIFACT  the artifact converted with the vision component
 
+#include "real_test_env.h"
 #include "artifact/safetensors_writer.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -166,7 +167,7 @@ infernix::RequestOptions sampled(std::size_t i) {
 } // namespace
 
 int main() {
-    const char* artifact = std::getenv("INFERNIX_INKLING2_VISION_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_VISION_ARTIFACT");
     if (artifact == nullptr) {
         std::cout << "skip: set INFERNIX_INKLING2_VISION_ARTIFACT\n";
         return 77;

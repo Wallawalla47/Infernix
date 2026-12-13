@@ -11,6 +11,7 @@
 //   INFERNIX_INKLING2_VISION_ARTIFACT  an artifact converted with the vision component (part 1 runs without it)
 //   INFERNIX_INKLING2_VISION_GOLDEN    another golden (generate_vision_golden.py --large), in place of the fixture
 
+#include "real_test_env.h"
 #include <algorithm>
 
 #include "core/arena.h"
@@ -106,7 +107,7 @@ int main() {
     try {
         // INFERNIX_INKLING2_VISION_GOLDEN: another golden of generate_vision_golden.py's (--large: 1,296 cells, past the
         // tower's 4,096-token chunks).
-        const char* golden_override = std::getenv("INFERNIX_INKLING2_VISION_GOLDEN");
+        const char* golden_override = ::infernix::test::test_env("INFERNIX_INKLING2_VISION_GOLDEN");
         const std::filesystem::path fixture =
             golden_override != nullptr ? std::filesystem::path(golden_override)
                                        : std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests/fixtures/inkling2/vision_golden.json";
@@ -133,7 +134,7 @@ int main() {
         }
         std::cout << "processor: " << images.size() << " images compared\n";
 
-        const char* artifact_path = std::getenv("INFERNIX_INKLING2_VISION_ARTIFACT");
+        const char* artifact_path = ::infernix::test::test_env("INFERNIX_INKLING2_VISION_ARTIFACT");
         if (artifact_path == nullptr) {
             std::cout << (g_failures == 0 ? "PASS (processor only: no INFERNIX_INKLING2_VISION_ARTIFACT)\n" : "FAILED\n");
             return g_failures == 0 ? 0 : 1;
@@ -169,7 +170,7 @@ int main() {
                 const double g = bf16(got[i]);
                 err += (g - r) * (g - r), ref2 += r * r, dot += g * r, got2 += g * g;
             }
-            if (const char* dump = std::getenv("INFERNIX_INKLING2_VISION_DUMP")) { // diagnostics: the rows, raw BF16
+            if (const char* dump = ::infernix::test::test_env("INFERNIX_INKLING2_VISION_DUMP")) { // diagnostics: the rows, raw BF16
                 std::ofstream out(std::string(dump) + "." + name + ".bf16", std::ios::binary);
                 out.write(reinterpret_cast<const char*>(got.data()), static_cast<std::streamsize>(got.size() * 2));
             }

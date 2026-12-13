@@ -25,6 +25,7 @@
 // activations as an option (every one but FP4-Local and Qwen4-35B-A3B), and every scenario whose start keeps the
 // routed experts resident (no expert frames to lend a wide arena from).
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "scope_exit.h"
 #include "resident_experts.h"
@@ -187,7 +188,7 @@ constexpr std::string_view kScenarios[] = {"banks",   "tier",    "mtp",     "dfl
 
 // One scenario on `artifact`: 0 when its checks pass, 1 when one fails, 77 when it skips.
 int run_scenario(const std::string& scenario, const char* artifact) {
-    const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     if (scenario == "dflash2" && (drafter == nullptr || *drafter == '\0')) {
         std::printf("skip dflash2: INFERNIX_QWEN4_DFLASH2 is not set\n");
         return 77;
@@ -199,7 +200,7 @@ int run_scenario(const std::string& scenario, const char* artifact) {
         const std::vector<std::size_t> lengths = {550, 3000, 9000, 20000};
         infernix::EngineOptions options;
         options.artifact_path = artifact;
-        if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM")) { options.ngram_volume_path = ngram; }
+        if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM")) { options.ngram_volume_path = ngram; }
         options.max_context      = 32768;
         options.prefill_chunk    = 16384;
         options.kv_capacity      = infernix::KvCapacityPolicy::automatic();
@@ -207,7 +208,7 @@ int run_scenario(const std::string& scenario, const char* artifact) {
         options.max_concurrency  = scenario == "two-lanes" ? 2U : 1U;
         options.max_pending_requests = 4;
         if (scenario == "tier") {
-            const char* mib         = std::getenv("INFERNIX_EXPERT_RAM_MIB");
+            const char* mib         = ::infernix::test::test_env("INFERNIX_EXPERT_RAM_MIB");
             options.expert_ram_bytes = (mib != nullptr ? std::stoull(mib) : 30000ULL) << 20;
         }
         if (scenario == "mtp") {
@@ -319,7 +320,7 @@ INFERNIX_REAL_TEST(wide_plan) {
     const infernix::test::ScopeExit clear_switches([] {
         infernix::models::qwen4::testing::record_wide_scopes(false);
     });
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");
         return 77;

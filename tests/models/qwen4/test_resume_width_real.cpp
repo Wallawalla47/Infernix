@@ -18,6 +18,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_resume_width_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/prefix/test_taps.h"
@@ -45,7 +46,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram) 
     if (ngram != nullptr && *ngram != '\0') { options.ngram_volume_path = ngram; }
     options.max_context                       = 4096;
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    const char* kv                            = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv                            = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache                          = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                               : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency                   = 1;
@@ -53,7 +54,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram) 
     options.prefill_chunk                     = 512;
     options.context_cache.host_capacity_bytes = 1ULL << 30;
     options.fast_paths                        = false; // the reproducible route
-    options.expert_a4_activations             = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.expert_a4_activations             = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     return options;
 }
 
@@ -83,7 +84,7 @@ const char* const kThemes[] = {
 
 INFERNIX_REAL_TEST(resume_width) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
@@ -114,7 +115,7 @@ INFERNIX_REAL_TEST(resume_width) {
         for (std::size_t c = 0; c < cases.size(); ++c) {
             if (c % kCasesPerEngine == 0) {
                 holder.reset();
-                holder.emplace(engine_options(artifact, std::getenv("INFERNIX_QWEN4_NGRAM")), infernix::test::engine_host());
+                holder.emplace(engine_options(artifact, ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM")), infernix::test::engine_host());
             }
             infernix::Engine& engine = *holder;
             const auto [r, L] = cases[c];

@@ -13,6 +13,7 @@
 //
 // Plain decoding (no drafter), prefill chunks of 512. Skips (77) without INFERNIX_INKLING2_ARTIFACT.
 
+#include "real_test_env.h"
 #include "test_temp_path.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -208,7 +209,7 @@ int run_file(const char* artifact) {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_INKLING2_ARTIFACT\n");
         return 77;

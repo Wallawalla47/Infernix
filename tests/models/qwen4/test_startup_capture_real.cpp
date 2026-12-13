@@ -17,6 +17,7 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
 //   [INFERNIX_QWEN4_KV=int8] [INFERNIX_QWEN4_LANES=4] infernix_qwen4_startup_capture_real_test plain mtp dflash2
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/graph_set.h"
@@ -66,7 +67,7 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
     options.max_context           = 4096;
     options.kv_capacity           = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    const char* kv                = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv                = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache              = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                   : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency       = setup.lanes;
@@ -214,10 +215,10 @@ int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
 INFERNIX_REAL_TEST(startup_capture) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
-    setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
-    setup.ngram    = std::getenv("INFERNIX_QWEN4_NGRAM");
-    setup.drafter  = std::getenv("INFERNIX_QWEN4_DFLASH2");
-    if (const char* lanes = std::getenv("INFERNIX_QWEN4_LANES"); lanes != nullptr && *lanes != '\0') {
+    setup.artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
+    setup.ngram    = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
+    setup.drafter  = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
+    if (const char* lanes = ::infernix::test::test_env("INFERNIX_QWEN4_LANES"); lanes != nullptr && *lanes != '\0') {
         setup.lanes = static_cast<std::uint32_t>(std::strtoul(lanes, nullptr, 10));
         if (setup.lanes < 2 || setup.lanes > 8) {
             std::fprintf(stderr, "FAIL: INFERNIX_QWEN4_LANES must be 2 to 8\n");

@@ -30,6 +30,7 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
 //   [INFERNIX_QWEN4_REPRODUCIBLE=1] infernix_qwen4_real_cases prefill_group [candidate]
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "dflash2_drafter.h"
 #include "models/engine_host.h"
@@ -56,7 +57,7 @@ constexpr std::uint32_t kMaxContext = 8192;
 constexpr std::uint32_t kReplyTokens = 12;
 
 bool flag(const char* name) {
-    const char* value = std::getenv(name);
+    const char* value = ::infernix::test::test_env(name);
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 bool reproducible() { return flag("INFERNIX_QWEN4_REPRODUCIBLE"); }
@@ -84,7 +85,7 @@ struct Run {
 infernix::EngineOptions base_options(const char* artifact, const char* drafter) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
-    if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
+    if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
         options.ngram_volume_path = ngram;
     }
     options.max_context          = kMaxContext;
@@ -410,7 +411,7 @@ void chat_scenario(const char* artifact, const char* drafter) {
 
 INFERNIX_REAL_TEST(prefill_group) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
@@ -434,7 +435,7 @@ INFERNIX_REAL_TEST(prefill_group) {
         }
         raw_scenario(artifact, nullptr);
         chat_scenario(artifact, nullptr);
-        if (const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2"); drafter != nullptr && *drafter != '\0') {
+        if (const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2"); drafter != nullptr && *drafter != '\0') {
             raw_scenario(artifact, drafter);
             chat_scenario(artifact, drafter);
         } else {

@@ -19,6 +19,7 @@
 //
 // CPU only. Skipped (77) without the directory or its chat_template.jinja.
 
+#include "real_test_env.h"
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -315,7 +316,7 @@ void run_case(const q::Frontend& frontend, const Ids& known, const Case& c,
 } // namespace
 
 int main() {
-    const char* directory = std::getenv("INFERNIX_TEST_QWEN4_TOKENIZER_DIR");
+    const char* directory = ::infernix::test::test_env("INFERNIX_TEST_QWEN4_TOKENIZER_DIR");
     if (directory == nullptr || *directory == '\0') {
         std::cout << "skip: INFERNIX_TEST_QWEN4_TOKENIZER_DIR is not set\n";
         return 77;

@@ -50,6 +50,7 @@
 //   infernix_qwen4_prefix_cache_real_test [--mtp] [--plain] [--next-turn] [--ssd] [--ssd-scale] [--small-tier]
 //   (default: all but --ssd-scale)
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "scope_exit.h"
 #include "test_temp_path.h"
@@ -128,10 +129,10 @@ infernix::EngineOptions base_options(const char* artifact, const char* ngram) {
     // 72 pages (+1 copy-on-write page): a 3,900-token pressure prompt evicts nearly every block.
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(4608);
     options.prefill_chunk        = kChunk;
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                  : infernix::KvCacheStorage::Int8Group64;
-    options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.expert_a4_activations = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.max_concurrency      = 1;
     options.max_pending_requests = 1;
     options.context_cache.host_capacity_bytes = 2ULL << 30;
@@ -753,7 +754,7 @@ struct SsdDirectory {
     bool temporary = false;
 
     SsdDirectory() {
-        if (const char* dir = std::getenv("INFERNIX_TEST_SSD_DIR"); dir != nullptr && *dir != '\0') {
+        if (const char* dir = ::infernix::test::test_env("INFERNIX_TEST_SSD_DIR"); dir != nullptr && *dir != '\0') {
             path = dir;
             return;
         }
@@ -1059,12 +1060,12 @@ INFERNIX_REAL_TEST(prefix_cache) {
         (void)infernix::models::qwen4::testing::take_restore_fault();
     });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     bool plain = true, mtp = true, next_turn = true, ssd = true, ssd_scale = false, small_tier = true;
     bool growth = true;
     for (int i = 1; i < argc; ++i) {
@@ -1086,7 +1087,7 @@ INFERNIX_REAL_TEST(prefix_cache) {
         if (growth) { failures += run_capture_growth(artifact, ngram); }
         if (small_tier) { failures += run_small_host_tier(artifact, ngram); }
         if (ssd) { failures += run_ssd_tier(artifact, ngram); }
-        if (const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2"); ssd && drafter != nullptr) {
+        if (const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2"); ssd && drafter != nullptr) {
             failures += run_ssd_tier(artifact, ngram, drafter);
         }
         if (ssd_scale) { failures += run_ssd_scale(artifact, ngram); }

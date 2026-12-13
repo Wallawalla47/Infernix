@@ -5,6 +5,7 @@
 // expert staging passes nor the selection's presence changes an earlier position); log-probabilities are
 // valid and a repeated text is predicted well. Skips (77) without the artifact.
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
@@ -16,7 +17,7 @@
 #include <vector>
 
 INFERNIX_REAL_TEST(lossless) {
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n";
         return 77;
@@ -31,7 +32,7 @@ INFERNIX_REAL_TEST(lossless) {
     options.kv_cache      = infernix::KvCacheStorage::BFloat16;
     options.fast_paths    = false;
     options.lossless      = true;
-    if (const char* volume = std::getenv("INFERNIX_QWEN4_NGRAM"); volume != nullptr && *volume != '\0') {
+    if (const char* volume = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); volume != nullptr && *volume != '\0') {
         options.ngram_volume_path = volume;
     }
     infernix::Engine engine(options, infernix::test::engine_host());

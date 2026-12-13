@@ -50,6 +50,7 @@
 //   INFERNIX_INKLING2_REFERENCE     the reference dump's path prefix (<prefix>.bin and <prefix>.json: the golden ids)
 //   INFERNIX_INKLING2_PROMPT_LOGITS_GUARD  the forward test's prompt-route logits ([32][V] FP32), for 5
 
+#include "real_test_env.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "models/inkling2/program/test_taps.h"
@@ -105,7 +106,7 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact, st
     options.context_cache.host_capacity_bytes = std::size_t{2} << 30U;
     // INFERNIX_INKLING2_NO_PREFIX_CACHE: the cache off (its taps split prompt calls, which changes the drafter's context
     // rows and so its drafts, never the tokens: the drafts then compare with a run of the same calls).
-    if (std::getenv("INFERNIX_INKLING2_NO_PREFIX_CACHE") != nullptr) { options.context_cache.enabled = false; }
+    if (::infernix::test::test_env("INFERNIX_INKLING2_NO_PREFIX_CACHE") != nullptr) { options.context_cache.enabled = false; }
     options.prefill_chunk        = chunk;
     options.use_cuda_graph       = graphs;
     // The drafters read the whole head unless a case names the shortlist (--lm-head-draft): DSpark's default would
@@ -246,9 +247,9 @@ void stalled_moe(const std::filesystem::path& artifact) {
 } // namespace
 
 int main() {
-    const char* artifact  = std::getenv("INFERNIX_INKLING2_ARTIFACT");
-    const char* reference = std::getenv("INFERNIX_INKLING2_REFERENCE");
-    const char* guard     = std::getenv("INFERNIX_INKLING2_PROMPT_LOGITS_GUARD");
+    const char* artifact  = ::infernix::test::test_env("INFERNIX_INKLING2_ARTIFACT");
+    const char* reference = ::infernix::test::test_env("INFERNIX_INKLING2_REFERENCE");
+    const char* guard     = ::infernix::test::test_env("INFERNIX_INKLING2_PROMPT_LOGITS_GUARD");
     // The default route's fast paths with bf16 pools (engine_options(artifact, 0, true, 1)), when 7 started that Engine.
     std::optional<std::vector<std::string>> plain_paths;
     if (artifact == nullptr || reference == nullptr) {
@@ -256,7 +257,7 @@ int main() {
         return 77;
     }
     try {
-        if (std::getenv("INFERNIX_INKLING2_STALL_ONLY") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_STALL_ONLY") != nullptr) {
             stalled_moe(artifact);
             std::cout << "PASS (the stalled-MoE case alone)\n";
             return 0;
@@ -358,7 +359,7 @@ int main() {
                       << " prefill units ran in another lane's prompt call\n";
             require(shared > 0, "prefill groups: no prompt joined another lane's prompt call");
         }
-        if (std::getenv("INFERNIX_INKLING2_NO_DSPARK") == nullptr) {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_NO_DSPARK") == nullptr) {
             // 7. DSpark: verification keeps a draft only when it equals the target's own draw at its position, so
             // speculative output is plain decoding's, token for token (greedy and sampled, auto and fixed lengths,
             // graphs and eager); C = 2 decodes plainly while still appending the drafter's context. Reported: the
@@ -507,7 +508,7 @@ int main() {
                 try {
                     shortlisted = std::make_unique<infernix::Engine>(infernix::test::start_engine(options));
                 } catch (const std::exception& error) {
-                    if (std::getenv("INFERNIX_INKLING2_RANKED") != nullptr ||
+                    if (::infernix::test::test_env("INFERNIX_INKLING2_RANKED") != nullptr ||
                         std::string(error.what()).find("no token ranking") == std::string::npos) {
                         throw;
                     }

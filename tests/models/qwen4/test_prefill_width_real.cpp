@@ -17,6 +17,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_prefill_width_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/resume_cold_probe.h"
@@ -56,17 +57,17 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram, 
     if (ngram != nullptr && *ngram != '\0') { options.ngram_volume_path = ngram; }
     options.max_context          = kMaxContext;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(kMaxContext);
-    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
+    const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = 1;
     options.max_pending_requests = 1;
     options.prefill_chunk        = chunk;
     options.fast_paths           = false; // the reproducible route
-    options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
-    options.a8_activations        = std::getenv("INFERNIX_QWEN4_A8") != nullptr; // LOSSY routes held to the same equality
+    options.expert_a4_activations = ::infernix::test::test_env("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.a8_activations        = ::infernix::test::test_env("INFERNIX_QWEN4_A8") != nullptr; // LOSSY routes held to the same equality
     // INFERNIX_QWEN4_FAST_PATH=<name>: that path as a candidate beside the route (a path that claims a prompt's bits
     // do not depend on its calls' widths, such as q8-dual-int8, is held to the same equality).
-    if (const char* path = std::getenv("INFERNIX_QWEN4_FAST_PATH"); path != nullptr && *path != '\0') {
+    if (const char* path = ::infernix::test::test_env("INFERNIX_QWEN4_FAST_PATH"); path != nullptr && *path != '\0') {
         const auto parsed = infernix::parse_fast_path(path);
         if (!parsed) { throw std::invalid_argument(std::string("INFERNIX_QWEN4_FAST_PATH: unknown fast path ") + path); }
         options.fast_path_candidates = {*parsed};
@@ -108,7 +109,7 @@ Readout read(infernix::Engine& engine, const std::vector<infernix::TokenId>& tok
 
 INFERNIX_REAL_TEST(prefill_width) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
@@ -136,7 +137,7 @@ INFERNIX_REAL_TEST(prefill_width) {
         for (const std::uint32_t chunk : chunks) {
             std::vector<std::string> cuts;
             std::mutex mutex;
-            infernix::Engine engine(engine_options(artifact, std::getenv("INFERNIX_QWEN4_NGRAM"), chunk, cuts, mutex), infernix::test::engine_host());
+            infernix::Engine engine(engine_options(artifact, ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"), chunk, cuts, mutex), infernix::test::engine_host());
             if (!cuts.empty()) {
                 std::fprintf(stderr, "FAIL: chunk %u was cut at startup: %s\n", chunk, cuts.front().c_str());
                 return 1;

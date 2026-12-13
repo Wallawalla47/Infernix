@@ -7,6 +7,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_walk_interleave_real_test
 
+#include "real_test_env.h"
 #include "real_family.h"
 #include "models/engine_host.h"
 #include "resident_experts.h"
@@ -126,12 +127,12 @@ std::vector<infernix::TokenId> observed(infernix::Engine& engine, infernix::Prep
 
 INFERNIX_REAL_TEST(walk_interleave) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
-    const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     try {
         std::mutex diagnostics_mutex;
         std::vector<std::string> diagnostics;

@@ -53,6 +53,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_real_cases lora
 
+#include "real_test_env.h"
 #include "artifact/safetensors_writer.h"
 #include "dflash2_drafter.h"
 #include "real_family.h"
@@ -218,7 +219,7 @@ const char* g_artifact = nullptr;
 
 void common(infernix::EngineOptions& options) {
     options.artifact_path = g_artifact;
-    if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != 0) {
+    if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != 0) {
         options.ngram_volume_path = ngram;
     }
 }
@@ -426,7 +427,7 @@ infernix::EngineOptions generation(const Setup& setup) {
     options.dynamic_ablation     = setup.dynamic;
     options.loop_adapter_path    = setup.loop;
     if (setup.drafter) {
-        const char* named = std::getenv("INFERNIX_QWEN4_DFLASH2");
+        const char* named = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = 7;
         options.speculative.draft_model  = infernix::test::dflash2_draft_model(named != nullptr ? named : "bundled");
@@ -540,7 +541,7 @@ bool moves(const Comparison& c, std::size_t prompts) { return c.compared == prom
 
 INFERNIX_REAL_TEST(lora) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    g_artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    g_artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (g_artifact == nullptr || *g_artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
@@ -661,7 +662,7 @@ INFERNIX_REAL_TEST(lora) {
                                     forced_plain, module_reproducible.at(m.name), base[Route::Reproducible], kFirst,
                                     m.min_correlation, m.min_ratio, m.max_ratio);
             }
-            if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
+            if (const char* loop = ::infernix::test::test_env("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
                 check_decode_effect("reproducible, --loop-adapter",
                                     forced_logprobs({.lora = strong, .loop = loop}, start, forced),
                                     forced_logprobs({.loop = loop}, start, forced),
@@ -685,7 +686,7 @@ INFERNIX_REAL_TEST(lora) {
         check(keeps(c, 8), "5. eight prompts together give each one's outcome alone (request-invariant)" + c.differing);
         check(lora.repeat && lora.repeat->reused > 0 && *lora.repeat == lora.alone.at(0),
               "5. a repeated prompt reuses its cached prefix and keeps its outcome");
-        if (std::getenv("INFERNIX_QWEN4_DFLASH2") != nullptr) {
+        if (::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2") != nullptr) {
             const Runs drafted = runs("--lora strong, DFlash2, eight lanes", {.lora = strong, .drafter = true}, {}, every);
             c = compare(lora.alone, drafted.together);
             check(keeps(c, 8), "6. DFlash2 drafting under the adapter gives plain decoding's outcomes" + c.differing);
@@ -713,7 +714,7 @@ INFERNIX_REAL_TEST(lora) {
         }
 
         // ---- The loop adapter: section 8 ----
-        if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
+        if (const char* loop = ::infernix::test::test_env("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
             // The loop alone at eight lanes: its own low-rank updates run through the hooks the adapter's do.
             const Runs looped = runs("--loop-adapter, eight lanes", {.loop = loop}, every, every);
             c = compare(looped.alone, looped.together);
