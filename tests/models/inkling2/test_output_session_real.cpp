@@ -350,6 +350,32 @@ void rule_cases(const Harness& h) {
                   turn.content.empty(),
               "escaped envelope keys: a call was demoted to text or named by an earlier member");
     }
+    { // RX-51: arguments are published as written, so an escape that is no Unicode scalar value (a lone surrogate)
+      // makes the call malformed: it publishes as text, as any malformed call does.
+        auto s     = h.settings(nullptr);
+        auto names = std::make_shared<ink::ToolNames>();
+        names->declared = {"write_file"};
+        names->tools    = {ink::DeclaredTool{.name = "write_file"}};
+        s.tools         = std::move(names);
+        ink::OutputSession session(std::move(s));
+        const std::string body = R"({"name":"write_file","args":{"path":"\uD800"}})";
+        const Turn turn        = Harness::run(session, cat({M, CJ, h.encode(body), E, EOS}), 3, true);
+        check(turn.calls.empty() && session.tool_call_parse_diagnostics().structured_call_count == 0,
+              "a call whose arguments hold a lone surrogate escape was published as a call");
+    }
+    { // RX-51: a value no DOM holds (1e400) keeps its digits, and a missing required property beside it is counted.
+        auto s     = h.settings(nullptr);
+        auto names = std::make_shared<ink::ToolNames>();
+        names->declared = {"write_file"};
+        names->tools    = {ink::DeclaredTool{.name = "write_file", .required = {"path", "content"}}};
+        s.tools         = std::move(names);
+        ink::OutputSession session(std::move(s));
+        const std::string body = R"({"name":"write_file","args":{"path":"a","n":1e400}})";
+        const Turn turn        = Harness::run(session, cat({M, CJ, h.encode(body), E, EOS}), 3, true);
+        check(turn.calls.size() == 1 && turn.calls.front().arguments_json == R"({"path":"a","n":1e400})" &&
+                  session.tool_call_parse_diagnostics().required_arguments_missing == 1,
+              "a 1e400 argument lost its digits or hid a missing required property");
+    }
     notation_cases(h);
 }
 

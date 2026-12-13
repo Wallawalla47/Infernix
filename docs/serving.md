@@ -1855,7 +1855,11 @@ constrained call opens its `tool_use` block (`server_tool_use` for a tool search
 is complete, streams `input_json_delta` fragments as the arguments are generated, and closes when the
 call completes; a call the output limit cut closes before `message_delta` with the fragments it
 streamed. Infernix streams every constrained call this way, so a tool's `eager_input_streaming` is
-accepted and changes nothing. Free tool output sends each call as one `input_json_delta`.
+accepted and changes nothing. Free tool output sends each call as one `input_json_delta`. A call's `input` is
+the arguments as the model wrote them, in the aggregate response as in the stream: a number keeps its digits
+whatever its size (`18446744073709551617`, `1e400`), never re-serialized; arguments that are not one JSON object
+by syntax, or whose escapes are not Unicode scalar values (a lone surrogate), are never published as a call. A
+returned `tool_use` input is read as a JSON value, so a number beyond binary64 comes back rounded.
 
 `POST /v1/messages/count_tokens` uses the artifact's tokenizer, chat template, and media expansion
 without generation. It shares the same prompt normalization, tools, Thinking mode, Assistant
