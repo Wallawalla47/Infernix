@@ -237,8 +237,8 @@ public:
                 const std::size_t value_at = i_;
                 if (!value(0)) { return false; }
                 const std::string_view text = s_.substr(value_at, i_ - value_at);
-                if (key_token == "\"name\"") { name = text; }
-                if (key_token == "\"args\"") { args = text; }
+                if (key_is(key_token, "name")) { name = text; }
+                if (key_is(key_token, "args")) { args = text; }
                 ws();
                 if (take(',')) { continue; }
                 if (take('}')) { break; }
@@ -258,6 +258,18 @@ public:
     }
 
 private:
+    // Whether a member's key string token decodes to `word`: an escaped spelling ("n\u0061me") is the same key, as any
+    // JSON reader decodes it (RX-50: matching the raw token demoted such a call, or kept an earlier "name" than the
+    // decoded last one). A token nlohmann rejects (a lone surrogate's escape) is no key of the envelope.
+    static bool key_is(std::string_view token, std::string_view word) {
+        if (token.find('\\') == std::string_view::npos) {
+            return token.size() == word.size() + 2 && token.substr(1, word.size()) == word;
+        }
+        try {
+            return nlohmann::json::parse(token).get<std::string>() == word;
+        } catch (const nlohmann::json::exception&) { return false; }
+    }
+
     static constexpr int kMaximumDepth = 256;
 
     bool take(char c) {

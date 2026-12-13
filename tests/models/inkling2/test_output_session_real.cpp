@@ -332,6 +332,24 @@ void rule_cases(const Harness& h) {
                   session.tool_call_parse_diagnostics().required_arguments_missing == 1,
               "required: a call without a required property was changed or not counted once");
     }
+    { // The envelope's keys as any JSON reader decodes them (RX-50): an escaped "name" or "args" is that key, and of a
+      // repeated one the last (decoded) member counts, so a call is neither demoted to text nor sent to another tool.
+        auto s     = h.settings(nullptr);
+        auto names = std::make_shared<ink::ToolNames>();
+        names->declared = {"write_file", "list_dir"};
+        names->tools    = {ink::DeclaredTool{.name = "write_file"}, ink::DeclaredTool{.name = "list_dir"}};
+        s.tools         = std::move(names);
+        ink::OutputSession session(std::move(s));
+        const auto ids = cat({M, CJ, h.encode(R"({"n\u0061me":"write_file","args":{"path":"a"}})"), E,
+                              M, CJ, h.encode(R"({"name":"list_dir","\u0061rgs":{"depth":1}})"), E,
+                              M, CJ, h.encode(R"({"name":"write_file","n\u0061me":"list_dir","args":{}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 3, true);
+        check(turn.calls.size() == 3 && turn.calls[0].name == "write_file" &&
+                  turn.calls[0].arguments_json == R"({"path":"a"})" && turn.calls[1].name == "list_dir" &&
+                  turn.calls[1].arguments_json == R"({"depth":1})" && turn.calls[2].name == "list_dir" &&
+                  turn.content.empty(),
+              "escaped envelope keys: a call was demoted to text or named by an earlier member");
+    }
     notation_cases(h);
 }
 
