@@ -95,6 +95,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
         stage = BindingStage::Pinned;
     }
     lane.history       = r.history;
+    lane.forced        = r.forced;
     lane.prompt_tokens = r.prompt_tokens;
     lane.rope.prompt_tokens = r.prompt_tokens;
     lane.rope.delta         = prompt.rope_delta;
@@ -232,27 +233,14 @@ void ProgramImpl::rebuild_token_counts(const Lane& lane) {
     if (penalty_host_.size() < bytes) { penalty_host_ = PinnedHostBuffer(bytes); }
     auto* host = static_cast<std::int32_t*>(penalty_host_.data());
     std::fill(host, host + token_domain_, 0);
+    std::size_t next_forced = 0;
     for (std::size_t i = lane.prompt_tokens; i < lane.history.size(); ++i) {
+        while (next_forced < lane.forced.size() && lane.forced[next_forced] < i) { ++next_forced; }
+        if (next_forced < lane.forced.size() && lane.forced[next_forced] == i) { continue; }
         const std::int32_t token = lane.history[i];
         if (token >= 0 && token < token_domain_) { ++host[static_cast<std::size_t>(token)]; }
     }
     upload_pinned(counts, host, bytes, s);
-}
-
-void ProgramImpl::count_forced_tokens(const Lane& lane, std::span<const TokenId> forced) {
-    if (lane.sampling.presence_penalty == 0.0F && lane.sampling.frequency_penalty == 0.0F) { return; }
-    std::vector<std::int32_t> ids;
-    ids.reserve(forced.size());
-    for (const TokenId token : forced) {
-        if (token >= 0 && token < token_domain_) { ids.push_back(static_cast<std::int32_t>(token)); }
-    }
-    if (ids.empty()) { return; }
-    const cudaStream_t s = device_.stream;
-    auto scope           = work_->scope();
-    Tensor device_ids    = work_->alloc(DType::I32, {static_cast<std::int32_t>(ids.size())});
-    upload_pinned(device_ids.data, ids.data(), 4ULL * ids.size(), s); // copied at the call (its staging ring)
-    Tensor counts(lane.sampling.token_counts, DType::I32, {token_domain_});
-    ops::increment_token_counts(device_ids, counts, s);
 }
 
 bool ProgramImpl::start_pause(SequenceHandle sequence) {
@@ -278,6 +266,7 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     saved->generated     = lane.replay || lane.phase == Phase::Decode;
     saved->target        = lane.replay ? lane.prefill_end : lane.state_tokens;
     saved->history       = lane.history;
+    saved->forced        = lane.forced;
     saved->prompt_tokens = lane.prompt_tokens;
     saved->counted       = lane.counted_tokens;
     save_request(lane, *saved);

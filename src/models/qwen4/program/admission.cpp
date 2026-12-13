@@ -138,6 +138,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         stage = BindingStage::Pinned;
     }
     lane.history.assign(data.token_ids.begin(), data.token_ids.end());
+    lane.forced.clear();
     lane.history.reserve(lane.history.size() + q.summary.effective_output_tokens + 1);
     lane.prompt_tokens  = static_cast<std::uint32_t>(lane.history.size());
     // A prompt with media keeps its M-RoPE positions; every other token is its index + delta.

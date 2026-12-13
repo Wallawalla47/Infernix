@@ -270,6 +270,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
     lane.reservation.reset();
     lane.row = KVExecutionRowLease{};
     lane.history.clear();
+    lane.forced.clear();
     lane.history.shrink_to_fit();
     lane.rope = {};
     if (lane.vision) { vision_release(lane); }

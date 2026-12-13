@@ -72,11 +72,19 @@ void ProgramImpl::install_resume_sampling(SequenceState& sequence, RequestContro
     try {
         if (penalties) {
             CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream));
-            const auto generated = std::span<const TokenId>(sequence.ledger)
-                                       .subspan(request.base->summary.prompt_tokens);
+            // The committed output's sampled tokens: the forced ones (SequenceState::forced) are left out, as the
+            // live counts leave them. Replaying the ledger later never touches occurrence counts again.
+            std::vector<TokenId> sampled;
+            sampled.reserve(sequence.ledger.size() - request.base->summary.prompt_tokens);
+            std::size_t next_forced = 0;
+            for (std::size_t p = request.base->summary.prompt_tokens; p < sequence.ledger.size(); ++p) {
+                while (next_forced < sequence.forced.size() && sequence.forced[next_forced] < p) { ++next_forced; }
+                if (next_forced < sequence.forced.size() && sequence.forced[next_forced] == p) { continue; }
+                sampled.push_back(sequence.ledger[p]);
+            }
+            const std::span<const TokenId> generated(sampled);
             validate_licensed_tokens(generated);
-            // Reuse the fixed workspace in bounded chunks, including committed control tokens.
-            // Replaying those tokens later never touches occurrence counts again.
+            // Reuse the fixed workspace in bounded chunks.
             work.reset();
             if (!generated.empty()) {
                 const auto chunk = static_cast<std::int32_t>(

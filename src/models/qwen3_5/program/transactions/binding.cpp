@@ -254,6 +254,7 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
         install_resume_sampling(state, request);
     } else {
         state.ledger = tx.base->prompt->token_ids;
+        state.forced.clear();
         state.ledger_splits.assign(*tx.base->prompt);
         state.rope_delta              = tx.base->prompt->rope_delta;
         state.text_kv_valid           = tx.reuse_frontier;

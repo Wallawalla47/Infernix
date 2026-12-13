@@ -535,11 +535,12 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         const auto forced = tokens.subspan(row * stride, stride);
         // The model reads the pending input token and every forced token but the last, which
         // becomes the next decode input.
+        const auto forced_at = static_cast<std::uint32_t>(lane.history.size());
         lane.history.insert(lane.history.end(), forced.begin(), forced.end());
+        for (std::uint32_t i = 0; i < stride; ++i) { lane.forced.push_back(forced_at + i); } // never counted
         if (lane.proposer) {
             for (const auto token : forced) { lane.proposer->append(token); }
         }
-        count_forced_tokens(lane, forced);
         const auto begin = static_cast<std::int32_t>(lane.state_tokens);
         stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
         const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));

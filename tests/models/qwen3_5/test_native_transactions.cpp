@@ -324,8 +324,9 @@ private:
 };
 
 // Replay restores a lane's occurrence counts (presence and frequency penalties) from its committed
-// output and reproduces the ledger's execution splits; the exact oracle counts committed output
-// events, independently of the execution route.
+// output and reproduces the ledger's execution splits; the exact oracle counts the committed output's sampled
+// tokens (a forced control span is not the model's choice and never counts, CU-03), independently of the execution
+// route.
 void replay_sampling_counts(DeviceContext& device, const qwen::execution::Parameters& parameters,
                             qwen::Frontend& frontend, EngineOptions options) {
     options.max_context = 128;
@@ -393,8 +394,7 @@ void replay_sampling_counts(DeviceContext& device, const qwen::execution::Parame
     const auto vocabulary =
         static_cast<std::int32_t>(parameters.model.resources().public_token_count);
     std::vector<std::int32_t> expected_counts(static_cast<std::size_t>(vocabulary), 0);
-    ++expected_counts.at(static_cast<std::size_t>(first));
-    for (const TokenId token : forced) { ++expected_counts.at(static_cast<std::size_t>(token)); }
+    ++expected_counts.at(static_cast<std::size_t>(first)); // the forced tokens are not counted
     std::vector<TokenId> expected_ledger = prompt;
     expected_ledger.push_back(first);
     expected_ledger.insert(expected_ledger.end(), forced.begin(), forced.end());

@@ -207,28 +207,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
     }
     select_loop_depth(std::span<const std::uint32_t>(lanes.data(), members.size()));
 
-    const bool count_forced_tokens = std::any_of(
-        lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(members.size()),
-        [&](std::uint32_t lane) { return requests[lane].sampling_host.token_counts != nullptr; });
-    if (count_forced_tokens) {
-        work.reset();
-        Tensor forced_ids =
-            work.alloc(DType::I32, {checked_i32(static_cast<std::uint32_t>(row_major_tokens.size()),
-                                                "forced-token batch exceeds int32")});
-        CUDA_CHECK(cudaMemcpyAsync(forced_ids.data, row_major_tokens.data(), forced_ids.bytes(),
-                                   cudaMemcpyHostToDevice, device.stream));
-        for (std::size_t row = 0; row < members.size(); ++row) {
-            const std::uint32_t lane = lanes[row];
-            if (requests[lane].sampling_host.token_counts == nullptr) { continue; }
-            Tensor ids    = forced_ids.slice(0, static_cast<std::int32_t>(row * row_stride),
-                                             static_cast<std::int32_t>(row_stride));
-            Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(lane), 1)
-                                .view({dimension(parameters.model.resources().public_token_count)});
-            ops::increment_token_counts(ids, counts, device.stream);
-        }
-        work.reset();
-    }
-
+    // Forced tokens are not the model's choices: the penalties never count them (SequenceState::forced).
     try {
         for (std::size_t row = 0; row < members.size(); ++row) {
             timing.resume_submit();
@@ -267,10 +246,12 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                                backend_kv_addresses->bound_row(*sequence.kv->backend));
             }
 
+            const auto forced_at = static_cast<std::uint32_t>(sequence.ledger.size());
             sequence.ledger.insert(sequence.ledger.end(), forced.begin(), forced.end());
             if (sequence.ledger.size() != static_cast<std::size_t>(end) + 1U) {
                 throw std::logic_error("forced-token continuation ledger has an invalid shape");
             }
+            for (std::uint32_t i = 0; i < row_stride; ++i) { sequence.forced.push_back(forced_at + i); }
 
             if (is_masked_draft_backend(speculative_backend)) {
                 if (!dflash || !io.dflash_prefill || !dflash_prefill_host_ingress || !sequence.kv ||

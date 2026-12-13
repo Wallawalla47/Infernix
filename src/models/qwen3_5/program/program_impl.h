@@ -217,6 +217,9 @@ struct SequenceState {
     std::vector<TokenId> ledger;
     // Execution frontiers (rewrite splits) of the ledger, which replay reproduces.
     LedgerSplits ledger_splits;
+    // Ledger positions of the forced tokens (append_forced_tokens), ascending. The penalties count only the tokens the
+    // sampler chose, live and in a resume's rebuilt counts alike, as on every family (CU-03, owner 2026-12-13).
+    std::vector<std::uint32_t> forced;
     std::int32_t rope_delta               = 0;
     std::uint32_t text_kv_valid           = 0;
     std::uint32_t mtp_kv_valid            = 0;

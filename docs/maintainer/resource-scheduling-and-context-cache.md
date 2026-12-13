@@ -301,7 +301,8 @@ agent conversations that did not fit the pool together took sources 65K and 71K 
 history this way).
 
 Replay does not republish old output, does not charge the budget again and does not resample historical
-tokens. Penalty counts are restored from committed output and actually counted forced control; the RNG
+tokens. Penalty counts are restored from the committed output's sampled tokens (forced control is never counted, on
+every family: CU-03, 2026-12-13); the RNG
 keeps its logical position, seed and purpose. Replay advances across chunks and does not increase
 cross-request reuse heat.
 

@@ -525,6 +525,7 @@ struct ResumeStateImpl {
     bool generated       = false; // paused after its first token (the ledger runs past the prompt)
     std::uint32_t counted = 0;  // a prompt pause: the prompt frontier the Engine had counted as prefilled
     std::vector<std::int32_t> history; // prompt, then committed output
+    std::vector<std::uint32_t> forced; // history positions of the forced tokens, ascending (Lane::forced)
     std::uint32_t prompt_tokens = 0;
     // Prefix-cache lookup keys over the ledger (the prompt's, extended over published output
     // blocks), and the capture the pause published.
@@ -578,6 +579,9 @@ public:
         std::uint64_t epoch  = 0;
         runtime::BeginSummary begin; // the Begin of the binding
         std::vector<std::int32_t> history; // prompt, then committed output
+        // History positions of the forced tokens (append_forced), ascending: the penalties count only the tokens the
+        // sampler chose, live and in a resume's rebuilt counts alike, as on every family (CU-03, owner 2026-12-13).
+        std::vector<std::uint32_t> forced;
         std::uint32_t prompt_tokens = 0;
         std::uint32_t state_tokens  = 0; // positions already in the model state
         // Where the prefill phase ends: the prompt, or a resumed lane's paused frontier, which its
@@ -918,16 +922,11 @@ public:
         for (const auto token : lane.history) { lane.proposer->append(token); }
     }
 
-    // Penalty counts over the request's output so far (the sampler counts output tokens only),
-    // counted on the host: a binding may overlap a round that still uses the workspace. upload_pinned copies the
+    // Penalty counts over the request's sampled output so far (the sampler counts the tokens it draws; Lane::forced
+    // positions are left out), counted on the host: a binding may overlap a round that still uses the workspace. upload_pinned copies the
     // table at the call (its staging ring), so the next lane's binding rewrites penalty_host_ without waiting for
     // the device: no stream synchronization holds the Engine thread behind the queued rounds.
     void rebuild_token_counts(const Lane& lane);
-
-    // Forced tokens are output tokens: the penalties count them (qwen3_5's append_forced_tokens), as the rebuild
-    // above counts them for a resumed request, so a request's logits do not depend on whether it was paused.
-    // Only a lane with penalties reads its counts (sampling_adjusts); the ids are the rebuild's (in the domain).
-    void count_forced_tokens(const Lane& lane, std::span<const TokenId> forced);
 
     // Pauses a resident at its committed boundary (design §19.3.13): the prefix cache receives the
     // lane's blocks and its state at the frontier, exactly as a consistent abort leaves them, the

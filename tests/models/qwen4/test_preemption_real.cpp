@@ -37,8 +37,8 @@
 // copy happens to lose the race (an exact resume decodes at once, with no prefill call to wait per layer).
 //
 //   penalties (plain mode) Chat turns thinking under a 16-token budget, greedy with presence and frequency penalties:
-//            the forced thinking-close tokens count toward the penalties alike live and in a resume's rebuilt counts,
-//            so the paused B equals its solo run.
+//            the forced thinking-close tokens count toward the penalties neither live nor in a resume's rebuilt counts
+//            (only sampled tokens count, CU-03), so the paused B equals its solo run.
 //
 //   infernix_qwen4_preemption_real_test [--auto-pool] [--mtp] [--plain] [--dflash2] [--penalties]
 //   (default: auto-pool, plain, penalties and MTP, and DFlash2 when INFERNIX_QWEN4_DFLASH2 is set)
@@ -304,7 +304,7 @@ infernix::PreparedPrompt thinking_turn(const infernix::Engine& engine, std::uint
 // penalties  (plain mode) The exact scenario on chat turns that think under a 16-token budget, decoding greedily
 //            with presence and frequency penalties: the Engine forces each turn's thinking close (forced tokens)
 //            early, B is paused after them and resumes from its published state, its penalty counts rebuilt from its
-//            history, and B must equal its solo run, whose counts took the forced tokens as they were appended. A
+//            history's sampled tokens, and B must equal its solo run, whose counts never took the forced tokens. A
 //            chat prompt's publication plants taps at its message boundaries, which split its prefill calls, so the
 //            solo references publish as well, on a cold cache of their own (a first Engine; the two prompts share no
 //            cache block): the pair (a second Engine, also cold) then runs the same call grids.
