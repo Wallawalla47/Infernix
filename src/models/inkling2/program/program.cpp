@@ -3524,6 +3524,9 @@ private:
                 CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0));
             }
             if (!p.path.empty()) { prefix_->index().release_path(p.path); }
+            // The Host writes and captures that have landed since (an earlier request's, which a request that reuses
+            // nothing never polled before its release) publish now, as Qwen4's lane release does.
+            prefix_->poll();
             // A lane released (cancelled) after a stalled MoE call and before the next check: what it published may
             // hold the incomplete expert output, so it goes too (the word stays set for check_moe_error, which fails
             // the other lanes the call may have reached).

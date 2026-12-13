@@ -264,9 +264,9 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
                           label + ": a fresh request after it returned its reference" +
                               (after.error.empty() ? std::string() : " (error '" + after.error + "')"));
         // Whatever the failure unwound left no cached block pinned (a pin or a fill not given back) and no state slot
-        // held by nothing. Checked after the fresh request, which reuses nothing: its admission polls the swept
-        // request's Host writes, and Flash-Next polls none while it idles (a request that reuses a prefix leaves its
-        // write-through pinned until the next admission).
+        // held by nothing. Checked after the fresh request, which reuses nothing: its admission (Qwen3.5, Inkling 2)
+        // or its lane's release (Qwen4, Inkling 2) polls the swept request's Host writes, and no Program polls them
+        // while it idles (a request's last writes keep its blocks pinned until the next request).
         std::string pinned, slots;
         const bool unpinned = nothing_pinned(engine, pinned);
         failures += check(unpinned, label + ": no cached block is left pinned" +
