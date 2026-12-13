@@ -115,6 +115,7 @@ struct HybridPrefixCacheStats {
     std::uint64_t held_device_evictions   = 0;
     std::uint64_t held_snapshot_losses    = 0;
     std::uint64_t held_host_refusals      = 0;
+    std::uint64_t host_move_refusals      = 0; // Host release moves cancelled: their copy could not be posted
     std::uint64_t tool_call_holds         = 0;
     runtime::prefix_cache::SsdTierStats ssd;
 };

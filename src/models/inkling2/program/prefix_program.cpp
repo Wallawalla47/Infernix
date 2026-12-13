@@ -119,6 +119,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     out.host_snapshot_evictions = s.host_snapshot_evictions;
     out.host_dead_reclaims      = s.host_dead_reclaims;
     out.unbacked_node_losses    = s.unbacked_node_losses;
+    out.host_move_refusals      = s.host_move_refusals;
     out.ssd = runtime::prefix_cache::ssd_tier_stats(prefix_->ssd(), s, prefix_->host_layout().slab_bytes,
                                                     prefix_->index().config().ssd_slabs);
     return out;

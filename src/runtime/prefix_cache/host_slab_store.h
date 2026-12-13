@@ -23,6 +23,7 @@
 #include "core/host_memory_worker.h"
 #include "runtime/prefix_cache/prefix_index.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -120,6 +121,10 @@ private:
     std::vector<Chunk> chunks_;
     bool releasing_ = false;
     std::future<void> copy_;
+    // A refused copy post (copy_moves) waits before the next plan: 10 ms, doubling to 1 s, none after a posted one.
+    static constexpr std::chrono::milliseconds kCopyBackoffFirst{10}, kCopyBackoffMost{1000};
+    std::chrono::steady_clock::duration copy_backoff_{};
+    std::chrono::steady_clock::time_point copy_retry_at_{};
     std::future<Grown> growth_;
     std::future<void> freeing_; // the release of the chunks past the ceiling
     std::uint64_t freeing_bytes_ = 0;

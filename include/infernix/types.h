@@ -2709,6 +2709,8 @@ struct RuntimeStats {
     std::uint64_t hybrid_held_device_evictions   = 0;
     std::uint64_t hybrid_held_snapshot_losses    = 0;
     std::uint64_t hybrid_held_host_refusals      = 0;
+    // Host releases whose move copies could not be posted (each waits before it is planned again).
+    std::uint64_t hybrid_host_move_refusals      = 0;
     // Holds placed after a reply ending in a tool call (HybridPrefixCacheOptions::tool_call_hold).
     std::uint64_t hybrid_tool_call_holds         = 0;
     // The SSD tier (ContextCacheOptions::ssd_capacity_bytes; zero without one): its size and bytes

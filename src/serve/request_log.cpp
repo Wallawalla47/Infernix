@@ -976,6 +976,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                  {"held_device_evictions", delta(&RuntimeStats::hybrid_held_device_evictions)},
                  {"held_snapshot_losses", delta(&RuntimeStats::hybrid_held_snapshot_losses)},
                  {"held_host_refusals", delta(&RuntimeStats::hybrid_held_host_refusals)},
+                 {"host_move_refusals", delta(&RuntimeStats::hybrid_host_move_refusals)},
                  {"tool_call_holds", delta(&RuntimeStats::hybrid_tool_call_holds)},
                  {"ssd",
                   current.hybrid_ssd_capacity_bytes == 0

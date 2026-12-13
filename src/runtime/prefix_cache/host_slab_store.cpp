@@ -145,12 +145,16 @@ std::uint64_t HostSlabStore::begin_growth(std::uint64_t bytes, HostMemoryWorker&
 }
 
 void HostSlabStore::copy_moves(PrefixCacheIndex& index, HostMemoryWorker& worker) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < copy_retry_at_) { return; } // a refused post waits (copy_backoff_) before it is planned again
     const std::vector<PrefixCacheIndex::HostMove> moves = index.plan_host_moves();
     if (moves.empty()) { return; }
     // A move commits once copy_ is ready (step): one whose copy was never posted (an allocation failing under the very
     // memory pressure a release answers, or a stopping worker) would hand its entry a `to` slab never written. The plan
-    // is undone instead and the release goes on: the next step plans it again. Its caller still records the release
-    // it began (begin_release's aim), so the steps that finish it keep coming.
+    // is undone instead (the index counts it: host_move_refusals) and the release goes on: a later step plans it
+    // again, 10 ms after the first refusal and twice as long after each further one up to a second (planning it at
+    // every step met the same refusal). Its caller still records the release it began (begin_release's aim), so the
+    // steps that finish it keep coming.
     try {
         std::vector<std::pair<std::byte*, const std::byte*>> copies;
         copies.reserve(moves.size());
@@ -158,8 +162,11 @@ void HostSlabStore::copy_moves(PrefixCacheIndex& index, HostMemoryWorker& worker
         copy_ = worker.post([copies = std::move(copies), bytes = slab_bytes_] {
             for (const auto& [to, from] : copies) { copy_streaming(to, from, bytes); }
         });
+        copy_backoff_ = {};
     } catch (const std::exception&) {
         index.cancel_host_moves(moves);
+        copy_backoff_  = std::clamp<std::chrono::steady_clock::duration>(2 * copy_backoff_, kCopyBackoffFirst, kCopyBackoffMost);
+        copy_retry_at_ = now + copy_backoff_;
     } catch (...) {
         index.cancel_host_moves(moves);
         throw;

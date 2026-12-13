@@ -295,6 +295,8 @@ struct PrefixIndexStats {
     std::uint64_t held_device_evictions   = 0;
     std::uint64_t held_snapshot_losses    = 0;
     std::uint64_t held_host_refusals      = 0;
+    // Host release moves planned and cancelled because their copy could not be posted (HostSlabStore::copy_moves).
+    std::uint64_t host_move_refusals      = 0;
     // SSD tier (§5.7): free slabs; snapshots whose image is only on the SSD; Host copies given up
     // because the SSD holds them (images and blocks); SSD copies given up (dead blocks, backups of
     // Host-resident images, SSD-only snapshots lost).

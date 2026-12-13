@@ -320,6 +320,7 @@ std::vector<PrefixCacheIndex::HostMove> PrefixCacheIndex::plan_host_moves() {
 }
 
 void PrefixCacheIndex::cancel_host_moves(std::span<const HostMove> moves) noexcept {
+    if (!moves.empty()) { ++counters_.host_move_refusals; }
     // plan_host_moves appended them last, in order; each `to` came off the free list, which kept its capacity.
     for (auto move = moves.rbegin(); move != moves.rend(); ++move) {
         if (host_moves_.empty() || host_moves_.back().from != move->from || host_moves_.back().to != move->to) {

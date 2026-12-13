@@ -7,7 +7,17 @@
 #include <exception>
 #include <stdexcept>
 
+#include <atomic>
+#include <new>
+
 namespace infernix {
+
+namespace {
+std::atomic<std::uint32_t> g_refused_posts{0};
+} // namespace
+
+void testing::refuse_host_worker_posts(std::uint32_t count) noexcept { g_refused_posts.store(count); }
+
 
 HostMemoryWorker::HostMemoryWorker(int device) {
     thread_ = std::thread([this, device] { run(device); });
@@ -36,6 +46,9 @@ void HostMemoryWorker::enqueue(std::function<void()> job) {
     {
         std::lock_guard lock(mutex_);
         if (stopping_) { throw std::logic_error("host memory worker is stopping"); }
+        for (std::uint32_t left = g_refused_posts.load(); left != 0;) {
+            if (g_refused_posts.compare_exchange_weak(left, left - 1U)) { throw std::bad_alloc(); }
+        }
         queue_.push_back(std::move(job));
     }
     work_.notify_one();

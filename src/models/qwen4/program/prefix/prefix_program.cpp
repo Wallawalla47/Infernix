@@ -950,6 +950,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     out.held_device_evictions   = index.held_device_evictions;
     out.held_snapshot_losses    = index.held_snapshot_losses;
     out.held_host_refusals      = index.held_host_refusals;
+    out.host_move_refusals      = index.host_move_refusals;
     out.ssd = pc::ssd_tier_stats(prefix_->ssd(), index, prefix_->host_layout().slab_bytes,
                                  prefix_->index().config().ssd_slabs);
     return out;

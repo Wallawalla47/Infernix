@@ -2087,6 +2087,7 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.held_device_evictions           = index.held_device_evictions;
     out.held_snapshot_losses            = index.held_snapshot_losses;
     out.held_host_refusals              = index.held_host_refusals;
+    out.host_move_refusals              = index.host_move_refusals;
     out.tool_call_holds                 = counters.tool_call_holds;
     out.ssd = pc::ssd_tier_stats(hybrid_->ssd(), index, hybrid_->host_layout().slab_bytes, config.ssd_slabs);
     return out;

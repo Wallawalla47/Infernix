@@ -145,6 +145,7 @@ public:
         out.hybrid_held_device_evictions   = hybrid.held_device_evictions;
         out.hybrid_held_snapshot_losses    = hybrid.held_snapshot_losses;
         out.hybrid_held_host_refusals      = hybrid.held_host_refusals;
+        out.hybrid_host_move_refusals      = hybrid.host_move_refusals;
         out.hybrid_tool_call_holds         = hybrid.tool_call_holds;
         const auto& ssd                     = hybrid.ssd;
         out.hybrid_ssd_capacity_bytes       = ssd.capacity_bytes;

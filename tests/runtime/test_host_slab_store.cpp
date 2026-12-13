@@ -115,7 +115,10 @@ pc::HostSlabStore::Progress step_until(pc::HostSlabStore& store, pc::PrefixCache
     throw std::runtime_error("the store did not finish in 10 s");
 }
 
-void test_release_and_growth(int device) {
+// refuse_first_copy (QW-06): the release's first move copies cannot be posted. The plan is cancelled and counted
+// (host_move_refusals), the next steps inside the backoff plan nothing, and once it has passed the release goes on as
+// it would have.
+void test_release_and_growth(int device, bool refuse_first_copy = false) {
     infernix::HostMemoryWorker worker(device);
     pc::HostSlabStore store(kSlab, kSlabs, kSlabs, kChunk, "test Host tier");
     store.set_floor_chunks(1);
@@ -164,9 +167,18 @@ void test_release_and_growth(int device) {
     require(running_top >= kPerChunk, "the running sequence's block lies past the first chunk");
 
     // Three chunks asked: the shrink keeps the floor, evicts to fit and plans the moves past slab 16.
+    if (refuse_first_copy) { infernix::testing::refuse_host_worker_posts(1); }
     require(store.begin_release(index, 3 * kChunk, worker) == 3 * kChunk && store.resizing() &&
                 index.host_ceiling() == kPerChunk && store.shrinkable_bytes() == 0 && store.growable_bytes() == 0,
             "a release of three chunks begins at slab 16");
+    if (refuse_first_copy) {
+        require(index.stats().host_move_refusals == 1 && !index.host_moves_pending(),
+                "a refused copy cancels its plan and is counted");
+        (void)store.step(index, true, worker);
+        require(index.stats().host_move_refusals == 1 && !index.host_moves_pending() && store.resizing(),
+                "a step inside the backoff plans nothing");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30)); // past the first 10 ms
+    }
     require(store.begin_release(index, kChunk, worker) == 0 && store.begin_growth(kChunk, worker) == 0,
             "one resize at a time");
     // While a restore may read a Host slab the moves wait (their bytes are copied meanwhile).
@@ -303,6 +315,7 @@ int main() {
     }
     try {
         test_release_and_growth(0);
+        test_release_and_growth(0, true);
         test_growth_past_start(0);
         test_startup_batches();
     } catch (const std::exception& error) {

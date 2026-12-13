@@ -3129,7 +3129,7 @@ with no Host copy, which remove them and the blocks after them from the cache. W
 snapshots held for waiting requests, `held_device_evictions` counts Device copies of held blocks
 evicted anyway (Host-backed ones first), `held_snapshot_losses` held snapshots that were lost, and
 `held_host_refusals` Host snapshot or block writes skipped because only held snapshots were left to
-evict. `tool_call_holds` counts holds placed after a reply ending in a tool call
+evict. `host_move_refusals` counts Host tier shrinks whose slab moves could not be started (their copy not posted under memory pressure; each waits 10 ms to 1 s before it is planned again). `tool_call_holds` counts holds placed after a reply ending in a tool call
 (`--cache-tool-hold-secs`). `next_turn_prefill` counts the [next-turn prefill](#next-turn-prefill)'s
 passes over the interval: `started`, `completed` (run to the history's end), `yielded` (stopped at a
 unit boundary because a request arrived), `skipped` (the cache already held the history),

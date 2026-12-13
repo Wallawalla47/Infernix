@@ -24,6 +24,12 @@
 
 namespace infernix {
 
+namespace testing {
+// Fault injection for tests: the next `count` HostMemoryWorker::post calls (any worker) throw std::bad_alloc before
+// queueing anything, as an allocation failing under memory pressure does; 0 disarms.
+void refuse_host_worker_posts(std::uint32_t count) noexcept;
+} // namespace testing
+
 class HostMemoryWorker {
 public:
     explicit HostMemoryWorker(int device = -1);
