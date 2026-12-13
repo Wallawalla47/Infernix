@@ -226,16 +226,21 @@ void NgramVolume::read_parallel(std::span<const std::uint64_t> offsets,
     std::vector<std::exception_ptr> errors(kReadThreads);
     std::vector<std::thread> threads;
     threads.reserve(kReadThreads);
-    for (std::size_t t = 0; t < kReadThreads; ++t) {
-        const std::size_t lo = blocks * t / kReadThreads, hi = blocks * (t + 1) / kReadThreads;
-        if (lo == hi) { continue; }
-        threads.emplace_back([&, t, lo, hi] {
-            try {
-                file_.read_direct_blocks(offsets.subspan(lo, hi - lo), table_.block_bytes,
-                                         std::span<std::byte>(rings + t * ring_bytes, ring_bytes),
-                                         [&](std::size_t b, std::span<const std::byte> block) { consume(lo + b, block); });
-            } catch (...) { errors[t] = std::current_exception(); }
-        });
+    try {
+        for (std::size_t t = 0; t < kReadThreads; ++t) {
+            const std::size_t lo = blocks * t / kReadThreads, hi = blocks * (t + 1) / kReadThreads;
+            if (lo == hi) { continue; }
+            threads.emplace_back([&, t, lo, hi] {
+                try {
+                    file_.read_direct_blocks(offsets.subspan(lo, hi - lo), table_.block_bytes,
+                                             std::span<std::byte>(rings + t * ring_bytes, ring_bytes),
+                                             [&](std::size_t b, std::span<const std::byte> block) { consume(lo + b, block); });
+                } catch (...) { errors[t] = std::current_exception(); }
+            });
+        }
+    } catch (...) {
+        for (auto& thread : threads) { thread.join(); } // their reads use this frame's rings and consumer
+        throw;
     }
     for (auto& thread : threads) { thread.join(); }
     for (const auto& error : errors) {

@@ -105,7 +105,13 @@ CsfTables compress_banks(std::span<ExpertBank> banks) {
     };
     const unsigned threads = std::max(1U, std::min(32U, std::thread::hardware_concurrency()));
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < threads; ++i) { pool.emplace_back(work); }
+    try {
+        for (unsigned i = 1; i < threads; ++i) { pool.emplace_back(work); }
+    } catch (...) {
+        next = records; // the started threads take no further record
+        for (auto& thread : pool) { thread.join(); }
+        throw;
+    }
     work();
     for (auto& thread : pool) { thread.join(); }
     if (failure) { std::rethrow_exception(failure); }

@@ -649,15 +649,21 @@ HostExpertTier::HostExpertTier(const ExpertStore& store, Options options)
         for (const std::uint32_t s : tier_.ring()) { ring_.push_back({s, tier_.serial(s)}); }
     }
     // Copy threads: the unpinned records' copies, and the CSF compressions of the fill and the refills.
-    if (unpinned_count_ > 0 || options_.csf) {
-        for (std::uint32_t i = 0; i < std::max<std::uint32_t>(1, options_.copy_threads); ++i) {
-            copiers_.emplace_back([this] { copier_main(); });
+    // A thread that fails to start leaves the destructor unrun: the ones started are stopped and joined first.
+    try {
+        if (unpinned_count_ > 0 || options_.csf) {
+            for (std::uint32_t i = 0; i < std::max<std::uint32_t>(1, options_.copy_threads); ++i) {
+                copiers_.emplace_back([this] { copier_main(); });
+            }
         }
+        agent_ = std::thread([this] { agent_main(); });
+    } catch (...) {
+        stop_threads();
+        throw;
     }
-    agent_ = std::thread([this] { agent_main(); });
 }
 
-HostExpertTier::~HostExpertTier() {
+void HostExpertTier::stop_threads() noexcept {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
@@ -669,7 +675,13 @@ HostExpertTier::~HostExpertTier() {
         copy_stop_ = true;
     }
     copy_wake_.notify_all();
-    for (auto& copier : copiers_) { copier.join(); }
+    for (auto& copier : copiers_) {
+        if (copier.joinable()) { copier.join(); }
+    }
+}
+
+HostExpertTier::~HostExpertTier() {
+    stop_threads();
     // A shrink's decommits and releases queued on the memory worker use this tier's unpinned buffer: they finish
     // before it goes, whichever of the two its owner destroys first (a job the worker dropped is ready, broken).
     for (std::future<void>& job : releases_) {

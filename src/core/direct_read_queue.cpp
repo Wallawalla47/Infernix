@@ -187,7 +187,17 @@ struct DirectReadQueue::Impl {
         }
 #else
         const std::uint32_t n = std::max<std::uint32_t>(1, options.posix_workers);
-        for (std::uint32_t i = 0; i < n; ++i) { workers.emplace_back([this] { work(); }); }
+        try {
+            for (std::uint32_t i = 0; i < n; ++i) { workers.emplace_back([this] { work(); }); }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stopping = true;
+            }
+            work_ready.notify_all();
+            for (auto& w : workers) { w.join(); }
+            throw;
+        }
 #endif
     }
 

@@ -126,6 +126,8 @@ private:
     void flow(int w, int x_per_job, int units_per_job, int down_per_job, XItem&& x_item, UnitItem&& unit_item,
               HJob&& h_job, DownItem&& down_item);
     void barrier();
+    // Stops and joins the workers (the destructor; also a constructor whose later worker failed to start).
+    void stop_workers() noexcept;
     // Worker 0's beat after an item.
     void beat(int w) const {
         if (w == 0 && heartbeat_.word != nullptr) { *heartbeat_.word = ++*heartbeat_.count; }

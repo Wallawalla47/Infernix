@@ -97,19 +97,23 @@ class Prefault {
 public:
     Prefault(const RegisteredHostBuffer& block, unsigned workers)
         : block_(block), chunks_((block.size() + kChunk - 1) / kChunk), done_(chunks_) {
-        for (unsigned w = 0; w < workers; ++w) {
-            threads_.emplace_back([this] {
-                for (std::size_t c = next_.fetch_add(1); c < chunks_ && !stop_.load(); c = next_.fetch_add(1)) {
-                    block_.prefault(c * kChunk, (c + 1) * kChunk);
-                    done_[c].store(true, std::memory_order_release);
-                }
-            });
+        // A thread that fails to start leaves the destructor unrun: the workers already started are stopped and
+        // joined here, while the state they read lives (a joinable std::thread destroyed would end the process).
+        try {
+            for (unsigned w = 0; w < workers; ++w) {
+                threads_.emplace_back([this] {
+                    for (std::size_t c = next_.fetch_add(1); c < chunks_ && !stop_.load(); c = next_.fetch_add(1)) {
+                        block_.prefault(c * kChunk, (c + 1) * kChunk);
+                        done_[c].store(true, std::memory_order_release);
+                    }
+                });
+            }
+        } catch (...) {
+            stop();
+            throw;
         }
     }
-    ~Prefault() {
-        stop_.store(true);
-        for (auto& t : threads_) { t.join(); }
-    }
+    ~Prefault() { stop(); }
     Prefault(const Prefault&)            = delete;
     Prefault& operator=(const Prefault&) = delete;
 
@@ -126,6 +130,14 @@ public:
     }
 
 private:
+    void stop() noexcept {
+        stop_.store(true);
+        for (auto& t : threads_) {
+            if (t.joinable()) { t.join(); }
+        }
+        threads_.clear();
+    }
+
     static constexpr std::size_t kChunk = std::size_t{64} << 20;
     const RegisteredHostBuffer& block_;
     std::size_t chunks_;

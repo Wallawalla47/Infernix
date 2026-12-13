@@ -538,6 +538,9 @@ private:
 
     // The agent thread: agent_loop, and agent_failed when it throws.
     void agent_main() noexcept;
+    // Stops and joins the agent and the copy threads (the destructor; also a constructor whose thread failed to
+    // start).
+    void stop_threads() noexcept;
     void agent_loop();
     // Records the failure and fails every pending ticket and the startup fill (mutex_ not held).
     void agent_failed(std::string what) noexcept;

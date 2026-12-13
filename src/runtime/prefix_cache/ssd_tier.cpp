@@ -41,19 +41,19 @@ constexpr std::size_t kSpareStaging = 1;
 // The codec's worker threads: a FIFO of tasks, and a wait for all of them.
 class SsdTier::Workers {
 public:
+    // A thread that fails to start leaves the destructor unrun: the threads already started are stopped and joined
+    // here, while the queue and the condition variables they wait on live.
     explicit Workers(unsigned count) {
-        for (unsigned i = 0; i < count; ++i) {
-            threads_.emplace_back([this] { run(); });
+        try {
+            for (unsigned i = 0; i < count; ++i) {
+                threads_.emplace_back([this] { run(); });
+            }
+        } catch (...) {
+            stop();
+            throw;
         }
     }
-    ~Workers() {
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        wake_.notify_all();
-        for (std::thread& thread : threads_) { thread.join(); }
-    }
+    ~Workers() { stop(); }
     Workers(const Workers&)            = delete;
     Workers& operator=(const Workers&) = delete;
 
@@ -91,12 +91,24 @@ private:
         }
     }
 
-    std::vector<std::thread> threads_;
+    void stop() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (std::thread& thread : threads_) {
+            if (thread.joinable()) { thread.join(); }
+        }
+        threads_.clear();
+    }
+
     std::mutex mutex_;
     std::condition_variable wake_, idle_;
     std::deque<std::function<void()>> tasks_;
     unsigned running_ = 0;
     bool stop_        = false;
+    std::vector<std::thread> threads_; // last: destroyed first, after stop() has joined them
 };
 
 void SsdTier::AlignedFree::operator()(std::byte* p) const noexcept {
