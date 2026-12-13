@@ -9,6 +9,10 @@ infernix_internal_includes(infernix_ops_relocatable)
 infernix_cuda_relocatable_archive(infernix_ops_relocatable)
 target_link_libraries(infernix_ops_relocatable PUBLIC infernix_core)
 target_link_libraries(infernix_ops PUBLIC infernix_ops_relocatable)
+# Its units call back into infernix_ops (the GDN chunk's prepare, QSA's column kernel): an interface edge only, so a
+# consumer's link line repeats infernix_ops after it (GNU ld resolves an archive's symbols in order) and the archive's
+# own device link gains no dependency.
+target_link_libraries(infernix_ops_relocatable INTERFACE infernix_ops)
 # The kernel images' RAM estimate follows the build's image size (launcher/kernel_images.cu): one source's definition,
 # so switching the option recompiles every CUDA source for the flag itself and nothing else for this.
 if(INFERNIX_CUDA_LINEINFO)

@@ -161,8 +161,9 @@ units whose families list them under it with separable compilation and its own d
 ptxas compiles their kernels measurably worse from the same PTX (RTX 5090, 2026-12-13): the GDN chunked recurrence
 (IMAD for its address arithmetic, 1-6 % slower), Inkling 2's prompt attention (an accumulator spilled in the main
 loop, 4.6-7 %), the HcMix Q8 prefill GEMM (5.8 %) and QSA's shared-key prompt kernel (2-10 %). Relocatable ptxas gives
-them main's allocation back; the archive adds 7.4 MiB to `infernix-serve.exe` and links in seconds. None of its units
-may use `setmaxnreg`. A unit joins it only on a measured kernel loss that no source change (a launch bound, below)
+them main's allocation back; the archive adds 7.4 MiB to `infernix-serve.exe` and links in seconds. Its units call
+back into `infernix_ops`, so it names `infernix_ops` as an interface link: GNU ld reads archives in order and needs
+`infernix_ops` again after it. None of its units may use `setmaxnreg`. A unit joins it only on a measured kernel loss that no source change (a launch bound, below)
 recovers.
 
 Whole-program ptxas also allocates fewer registers than relocatable ptxas when a kernel declares no minimum blocks an
