@@ -116,6 +116,8 @@ inline constexpr std::uint64_t kSpillToleranceBytes = 32ULL << 20;
 struct GraphMemoryReading {
     std::uint64_t bytes   = 0;
     std::uint64_t spilled = 0;
+    // The rise of this process's shared system memory use over the step, whatever its cause (0 when unread).
+    std::uint64_t shared_rise = 0;
 };
 [[nodiscard]] GraphMemoryReading graph_memory(const VramSnapshot& before, const VramSnapshot& after,
                                               bool spill_checked) noexcept;

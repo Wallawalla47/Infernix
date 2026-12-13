@@ -374,6 +374,9 @@ GraphMemoryReading graph_memory(const VramSnapshot& before, const VramSnapshot& 
     } else {
         out.bytes = before.device_free > after.device_free ? before.device_free - after.device_free : 0;
     }
+    if (before.shared_system != 0 && after.shared_system != 0 && after.nonlocal_usage > before.nonlocal_usage) {
+        out.shared_rise = after.nonlocal_usage - before.nonlocal_usage;
+    }
     if (spill_checked && before.shared_system != 0 && after.shared_system != 0) {
         out.spilled = spill_rise(before.nonlocal_usage, after.nonlocal_usage, std::numeric_limits<std::uint64_t>::max(), 0);
     }

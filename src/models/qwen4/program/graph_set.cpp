@@ -209,10 +209,12 @@ void ProgramImpl::capture_graph_set() {
         diagnostic(warning, DiagnosticLevel::Warning);
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-    char line[256];
+    char line[320];
     std::snprintf(line, sizeof(line),
-                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory; %u left to their first use",
-                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20), graph_set_.first_use);
+                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory (shared system memory +%.0f "
+                  "MiB); %u left to their first use",
+                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20),
+                  static_cast<double>(reading.shared_rise) / (1 << 20), graph_set_.first_use);
     diagnostic(line, DiagnosticLevel::Debug);
 }
 
