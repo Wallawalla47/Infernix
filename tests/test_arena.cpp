@@ -156,6 +156,21 @@ int main() {
     const std::size_t peak_before_failures = arena.peak_used();
     failures += expect_throws<std::bad_alloc>(
         [&] { (void)arena.alloc(infernix::DType::FP32, {300}, 256); }, "arena oom");
+    // The overflow says what it asked, where it would have started and the capacity (GitHub #115).
+    try {
+        (void)arena.alloc(infernix::DType::FP32, {300}, 256);
+        ++failures;
+        std::cerr << "arena oom did not throw ArenaExhausted\n";
+    } catch (const infernix::ArenaExhausted& e) {
+        failures += expect_size(e.requested(), 1200, "ArenaExhausted.requested");
+        failures += expect_size(e.offset(), 256, "ArenaExhausted.offset");
+        failures += expect_size(e.capacity(), 1024, "ArenaExhausted.capacity");
+        const char* expected = "workspace arena exhausted: 1200 bytes asked at offset 256 of a 1024-byte arena (0.0 MiB short)";
+        if (std::strcmp(e.what(), expected) != 0) {
+            ++failures;
+            std::cerr << "ArenaExhausted.what: \"" << e.what() << "\"\n";
+        }
+    }
     failures += expect_size(arena.used(), used_before_failures, "arena.used after oom");
     failures += expect_size(arena.peak_used(), peak_before_failures, "arena.peak after oom");
 

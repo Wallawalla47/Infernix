@@ -429,9 +429,12 @@ std::size_t Forward::memoized(int kind, std::int32_t a, std::int32_t b, std::int
 }
 
 std::size_t Forward::plan_run(const PrefillPlan& call) {
-    return memoized(0, call.columns, call.mtp_cells, (call.logits ? 1 : 0) | (call.may_gate ? 2 : 0),
+    return memoized(0, call.columns, call.mtp_cells,
+                    (call.logits ? 1 : 0) | (call.may_gate ? 2 : 0) | (call.trim_last_layer ? 4 : 0),
                     [&](WorkspaceLayoutBuilder& a) {
-                        const CallShape shape{.width = call.columns, .may_gate = call.may_gate};
+                        const CallShape shape{.width           = call.columns,
+                                              .trim_last_layer = call.trim_last_layer,
+                                              .may_gate        = call.may_gate};
                         const FinishShape finish{.mtp_cells = call.mtp_cells, .logit_columns = call.logits ? 1 : 0};
                         Tensor logits(nullptr, DType::FP32, {dim(config_.vocab_size), 1});
                         run_impl(a, nullptr, shape, finish, call.logits ? &logits : nullptr, nullptr);

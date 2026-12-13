@@ -6,12 +6,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <new>
 
 namespace infernix {
 
 struct DeviceSpan {
     void* data        = nullptr;
     std::size_t bytes = 0;
+};
+
+// A DeviceArena allocation past the arena's capacity. A std::bad_alloc, so callers that catch one still do, whose
+// what() names the request, the offset it would start at and the capacity: "bad allocation" alone said neither which
+// allocation failed nor by how much (GitHub #115).
+class ArenaExhausted : public std::bad_alloc {
+public:
+    ArenaExhausted(std::size_t requested, std::size_t offset, std::size_t capacity) noexcept;
+    [[nodiscard]] const char* what() const noexcept override { return message_; }
+    [[nodiscard]] std::size_t requested() const noexcept { return requested_; }
+    [[nodiscard]] std::size_t offset() const noexcept { return offset_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+private:
+    std::size_t requested_ = 0;
+    std::size_t offset_    = 0;
+    std::size_t capacity_  = 0;
+    char message_[192]{};
 };
 
 // Device allocation for long-lived buffers. DeviceArena remains the suballocation primitive for

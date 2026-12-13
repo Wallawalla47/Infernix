@@ -359,8 +359,8 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     }
     // YC-01: a prefill chunk's or forced tokens' final residuals are read only at the logit column (the last) when
     // no MTP cells or residual export take them, so the last layer's MoE runs over its trailing columns alone.
-    fb.trim_last_layer = trims_last_layer() && verify == nullptr && !decode_round && batch == 1 &&
-                         logit_columns == 1 && chunk == nullptr && fb.residual_out.data == nullptr;
+    fb.trim_last_layer = verify == nullptr && !decode_round && prompt_call_trims(batch, logit_columns, chunk) &&
+                         fb.residual_out.data == nullptr;
     // Lossless generation runs the cache form, bounded by the call's largest position (the staged io).
     if (c_.lossless && !options_.causal_scoring) {
         const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);

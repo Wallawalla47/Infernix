@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -46,6 +47,15 @@ void free_pinned(void*& ptr) noexcept {
 }
 
 } // namespace
+
+ArenaExhausted::ArenaExhausted(std::size_t requested, std::size_t offset, std::size_t capacity) noexcept
+    : requested_(requested), offset_(offset), capacity_(capacity) {
+    // alloc_bytes has checked that offset + requested does not overflow.
+    const std::size_t short_by = offset + requested > capacity ? offset + requested - capacity : 0;
+    std::snprintf(message_, sizeof(message_),
+                  "workspace arena exhausted: %zu bytes asked at offset %zu of a %zu-byte arena (%.1f MiB short)",
+                  requested, offset, capacity, static_cast<double>(short_by) / (1024.0 * 1024.0));
+}
 
 DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     if (bytes == 0) { return; }
@@ -236,7 +246,7 @@ DeviceSpan DeviceArena::alloc_bytes(std::size_t bytes, std::size_t align) {
         throw std::overflow_error("arena allocation end offset overflows size_t");
     }
     const std::size_t end = aligned_offset + bytes;
-    if (end > cap_) { throw std::bad_alloc(); }
+    if (end > cap_) { throw ArenaExhausted(bytes, aligned_offset, cap_); }
 
     auto* ptr = static_cast<unsigned char*>(base_) + aligned_offset;
     off_      = end;
