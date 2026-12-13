@@ -1,5 +1,5 @@
 // The tensor-core narrow route of NVFP4 W4A16 experts (design §16.2.1's arithmetic, §19.3.40), included by
-// moe_layer.cu after the A16 narrow kernels: the jobs of at most moe::kMaxColumns columns of a call of at most
+// nvfp4_pass.cu after the A16 narrow kernels: the jobs of at most moe::kMaxColumns columns of a call of at most
 // moe::wide::kA16NmmaCallColumns columns (decode, verification and prefill up to 4,096 columns; wider jobs keep the wide
 // route) on the exact narrow arithmetic at Qwen3.8-Flash-Next's geometry (a16_nmma_call), except calls of at most
 // kA16RowsMaxColumns columns, which take the row-pair kernels (narrow_rows_a16.cuh: faster there, level from four).
@@ -48,14 +48,6 @@ struct Nmma16Shape {
     static_assert(moe::kMaxColumns <= 8, "one MMA's n covers a job's columns");
 };
 
-// Whether a call's W4A16 jobs take these kernels (moe_experts' prepare and launch_pass decide it identically).
-inline bool a16_nmma_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
-    return source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) &&
-           source.narrow_a16 == moe::NarrowA16::kExact && source.wide_a16 != moe::WideA16::kLossless &&
-           source.wide_a16 != moe::WideA16::kA8 && moe::nmma_shape(source.shape) &&
-           moe::wide::a16_nmma_columns(columns) && layout.x_limbs != nullptr && layout.job_ctas != nullptr &&
-           layout.x_acts == nullptr;
-}
 
 __device__ __forceinline__ void nmma16_fill_scaled(std::int32_t* scaled, int threads) {
     for (int i = static_cast<int>(threadIdx.x); i < 256; i += threads) { scaled[i] = canon::e4m3_scaled(static_cast<unsigned>(i)); }

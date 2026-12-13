@@ -64,7 +64,7 @@ template <class T> std::vector<T> host_copy(const T* p, std::size_t n) {
     return v;
 }
 
-// moe_layer.cu's CpuCall (wide_expert.h kCpuCallBytes: two words and kMaxCpuJobs job indices).
+// pass_common.cuh's CpuCall (wide_expert.h kCpuCallBytes: two words and kMaxCpuJobs job indices).
 struct PlanCall {
     std::int32_t pending;
     std::int32_t jobs;

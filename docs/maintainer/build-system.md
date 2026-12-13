@@ -184,7 +184,10 @@ A clean build is bounded by its slowest translation units, so a unit that instan
 set may be split into units that instantiate disjoint parts of it, each part in exactly one unit:
 the causal-attention families' grouped routes compile a head geometry per unit
 (`grouped_<geometry>.cu`), VQ2's prompt route a key codec and head geometry per unit, and FP8 A8
-LinearAdd a K and row-word type per unit. The kernels are the same; a kernel whose type is
+LinearAdd a K and row-word type per unit. The offloaded MoE layer's pass kernels compile in three units
+(`offloaded_sparse_moe/cuda/passes.h`): `moe_layer.cu` keeps routing, dispatch, staging, the CPU and fetch
+channels, the lossless passes and the combine, `nvfp4_pass.cu` the NVFP4 narrow kernels and `tile_pass.cu` the
+GGUF, 8-bit NVFP4 and block-FP8 ones, each family in its own namespace over the shared `pass_common.cuh`. The kernels are the same; a kernel whose type is
 file-local carries its new unit's file name, so its `tools/cuda_stack` list entries move with it.
 
 ## Consumers and verification

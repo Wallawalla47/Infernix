@@ -1,6 +1,6 @@
 // The register-resident row-pair narrow route of NVFP4 W4A16 experts at Qwen3.8-Flash-Next's geometry (design
 // §19.3.52; candidates §30.3#1 / TM-02, after ninferpro f4ffe290a7, 0bfc3f747d, 1b4d12c352 and f48f1c051a, an
-// Apache-2.0 derivative of these kernels), included by moe_layer.cu after the tensor-core narrow kernels: the jobs of
+// Apache-2.0 derivative of these kernels), included by nvfp4_pass.cu after the tensor-core narrow kernels: the jobs of
 // decode and verification calls of at most kA16RowsMaxColumns columns (a16_rows_call; wider ones keep the tensor-core
 // kernels). Every row sum S = sum_b e4m3_scaled(s_b) P_b is the same int64 as the tensor-core and one-pass kernels'
 // and the CPU engine's, so the outputs are theirs bit for bit wherever an expert runs.
@@ -24,11 +24,6 @@
 // group's (Flash-Next: 20 of 160 and of 40; Qwen4-35B-A3B: 16 of 128 and of 32).
 constexpr int kRowsDownGroups = 4;  // output row groups of a down CTA
 constexpr int kRowsMinCtas    = 3;  // CTAs an SM at Flash-Next's geometry (80 registers; four spill); RowsShape::kMinCtas
-// Calls of at most this many columns take these kernels. Op bench, the call as the engine replays it (a CUDA graph,
-// cold L2, every record in frames), against the tensor-core kernels, same hashes: T = 1 28.1 -> 21.6 us, 2 44.5 ->
-// 36.9, 3 52.9 -> 50.8; level from 4 (64.9 / 65.0, 5 74.8 / 75.1, 6 90.3 / 91.6, 8 108.3 / 107.9) where both stream
-// at the bytes' floor (1.59 TB/s here). Design §19.3.52.
-constexpr int kA16RowsMaxColumns = 3;
 
 template <class G>
 struct RowsShape {
@@ -50,16 +45,6 @@ struct RowsShape {
     static constexpr int kMinCtas = kWarpUnits == 16 ? 4 : kRowsMinCtas;
 };
 
-// Whether a call's W4A16 jobs take these kernels (moe_experts' prepare and launch_pass decide it identically). Their x
-// rows are the workspace's x limb rows as A16Act blocks, so a call with jobs on the exact wide route (a trimmed call on
-// a wider call's routes, moe::route_width), which reads those rows as its limbs, keeps the tensor-core kernels: their
-// prepare writes the wide route's limbs, and their outputs are these kernels' bits. The product never builds that
-// call (Qwen4 sets a reference width only where ops::moe_routes_by_width holds, never on a bank whose narrow and
-// wide routes are both exact; only the op tests set one there): the check keeps the Op correct for any reference width.
-inline bool a16_rows_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
-    return columns <= kA16RowsMaxColumns && a16_nmma_call(source, columns, layout) &&
-           !(source.wide_a16 == moe::WideA16::kExact && moe::route_width(source, columns) > moe::kMaxColumns);
-}
 
 // A lane's code words (q, i) of one unit, q = 0..3, and its two rows' scale words (byte 0: row i, byte 1: row i + 8).
 struct UnitRows {

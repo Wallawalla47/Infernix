@@ -19,8 +19,11 @@ endif()
 target_link_libraries(infernix_offloaded_moe_cpu PUBLIC Threads::Threads)
 target_link_libraries(infernix_ops PUBLIC infernix_offloaded_moe_cpu)
 
-# A whole MoE layer: routing, device-side dispatch, the exact expert kernels and the combine.
+# A whole MoE layer: routing, device-side dispatch, staging, the CPU and fetch channels, the lossless passes and the
+# combine; the narrow pass kernels in two more units (cuda/passes.h): NVFP4, and the GGUF tile, 8-bit and block-FP8 ones.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/moe_layer.cu")
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/nvfp4_pass.cu")
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/tile_pass.cu")
 # CSF host records' in-place expansion after copy-engine landings (csf_record.h).
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/csf_expand.cu")
 # The wide route: experts with more than eight columns on block-scaled tensor cores.

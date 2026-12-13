@@ -5,7 +5,7 @@
 // §19.3.23): one routed expert of Qwen3.8-Flash-Next's geometry computed in place from its
 // `nvfp4_expert_rg16_v1` host record, with x and h as two NVFP4 terms per 16-element block under one
 // FP32 row scale (canon::a4r_block_terms) and the terms' products summed exactly in int64. Every ISA
-// variant returns the same bits, and so do the GPU narrow kernels (moe_layer.cu, gate_up_kernel_a4r and
+// variant returns the same bits, and so do the GPU narrow kernels (nvfp4_pass.cu, gate_up_kernel_a4r and
 // down_kernel_a4r), so a CPU-served miss gives the GPU's output bit for bit.
 //
 // A term is an ordinary A4 block (canon::A4Block), so the sums are the W4A4 route's rg16_row_sums over

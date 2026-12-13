@@ -1,5 +1,5 @@
 // Block-FP8 expert banks (fp8_expert_b128_v1, Qwen's official FP8 experts) on the GPU
-// (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25), included by moe_layer.cu after
+// (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25), included by tile_pass.cu after
 // ggml_expert.cuh, whose x encoding, h plane and pass plumbing they share. A record holds the gate,
 // up and down rows (one E4M3FN byte per weight), then the three matrices' BF16 128 x 128 tile scales.
 //
@@ -10,7 +10,6 @@
 // int128 with its tile's scale. Exact in any order: every column count uses these kernels. The
 // digits come from a 256-entry table in shared memory, once per slice for all of a pass's columns.
 
-constexpr int kFp8Tile = fp8b128::kTile;
 
 // Every E4M3FN code's three digits w = w2 * 2^12 + w1 * 2^6 + w0 as int8 bytes 0-2 of one word
 // (byte 3 zero), computed at compile time; each CTA copies the table to shared memory, so a code
@@ -517,21 +516,7 @@ __global__ void __launch_bounds__(fp8t::kThreads, 3)
 
 #include "ops/offloaded_sparse_moe/cuda/fp8_expert_a8.cuh"
 
-// The widest call whose every job takes the narrow kernels on the exact route (moe_narrow_call_columns): no plan, tiles
-// or h encode, and the fork route when its jobs fit the staging slots. The narrow kernels take any column count in
-// passes of kGgmlColumns and give the tiles' bits (both exact; every width of test_offloaded_moe_fp8 is checked bit for
-// bit against the exact host expert). A decode or verification call of up to 16 columns from several rows seldom has a
-// job past eight, so its tiles, planned and launched for every pass, nearly always ran empty: 16-column verification
-// rounds of Qwen4-35B-A3B FP8 at eight rows spent ~0.73 ms a round in them (plan, gate/up tiles, h encode and down
-// tiles at 2.6-4.8 us a launch; nsys node trace, RTX 5090, 2026-12-06).
-inline constexpr int kFp8NarrowCallColumns = 16;
 
-// Whether a block-FP8 bank's call plans the wide tiles for its jobs of more than kMaxColumns columns: past
-// kFp8NarrowCallColumns columns on the exact route, past kMaxColumns on the MXFP8 wide routes (WideA16::kA8,
-// kFp8Pair), whose wide jobs take another arithmetic, so the width that sends a job there stays the qualified one.
-[[nodiscard]] bool fp8_wide_call(const MoeExpertSource& source, int columns) {
-    return moe::route_width(source, columns) > narrow_call_columns(source);
-}
 
 // One pass of a block-FP8 bank's experts (the call's x was encoded by launch_encode_x_ggml).
 // `entries` is the call's entry count when the call is wide (planned by launch_plan_ggml), else 0:

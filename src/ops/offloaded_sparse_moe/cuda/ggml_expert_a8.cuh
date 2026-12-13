@@ -1,5 +1,5 @@
 // GGUF (ggml) expert banks on the 8-bit activation route (`--a8-activations`, MoeGgmlBank::a8; LOSSY,
-// opt-in; docs/maintainer/qwen3_8-flash-next-design.md §19.3.31), included by moe_layer.cu after
+// opt-in; docs/maintainer/qwen3_8-flash-next-design.md §19.3.31), included by tile_pass.cu after
 // ggml_expert.cuh. The arithmetic is ops/ggml/ggml_a8.h's: x and h are quantized per 32-element slice to
 // int8 codes with an FP32 scale, each slice's dot with the weight codes is an exact int32 (dp4a), and a row's
 // slice terms add into an FP32 sum in a8::row_order, which the CPU route (cpu/ggml_expert.h's a8 functions)
@@ -27,7 +27,6 @@ namespace a8  = ggml::a8;
 namespace a8w = ggml::a8::wide;
 
 constexpr int kA8Columns        = 8;   // columns per pass of either kernel
-constexpr int kA8MaxCallColumns = 128; // the widest call the narrow kernels take whole (8 lanes of 16)
 constexpr int kA8XRowBytes      = static_cast<int>(a8::column_words(moe::kHidden, false)) * 4; // 2,880
 static_assert(kA8XRowBytes <= moe::wide::kA16XRowBytes && kA8XRowBytes % 16 == 0,
               "a call's x codes fit the x limb rows");
@@ -35,17 +34,6 @@ static_assert(kGgmlXSlices % a8::kGateUpPartials == 0 && kGgmlHSlices % a8::kDow
               "every partial takes the same number of slices");
 static_assert(kGgmlDownLanes == a8::kDownPartials, "a down row's lanes are its partials");
 
-// Whether a call takes the 8-bit route (moe_experts, the CPU plan and launch_pass decide it identically): every
-// call of at most kA8MaxCallColumns columns, and with WideA16::kA8 every wider one.
-// `columns`: the call's; the route follows moe::route_width.
-__host__ __device__ __forceinline__ bool a8_call(const MoeExpertSource& source, int columns) {
-    return source.ggml.a8 && (moe::route_width(source, columns) <= kA8MaxCallColumns || source.wide_a16 == moe::WideA16::kA8);
-}
-
-// Whether an 8-bit call runs its wide jobs (more than moe::kMaxColumns columns) on the wide tiles.
-__host__ __device__ __forceinline__ bool a8_wide_call(const MoeExpertSource& source, int columns) {
-    return a8_call(source, columns) && moe::route_width(source, columns) > kA8MaxCallColumns;
-}
 
 // The 8-bit codes, scale and code sum of 32 BF16 values at `v` (16-byte aligned): codes into four words
 // of q[0..8) per half (elements 4w + j in byte j of q[w]).

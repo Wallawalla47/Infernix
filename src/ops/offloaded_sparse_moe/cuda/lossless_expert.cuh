@@ -14,7 +14,7 @@
 // and up scales differ) and h for the down rows; each tile's act scales carry the g its rows' sums are
 // multiplied by, exactly.
 
-// (Its includes are at the top of moe_layer.cu: this file lies inside its anonymous namespace.)
+// (Its includes are pass_common.cuh's, at the top of moe_layer.cu: this file lies inside its anonymous namespace.)
 
 constexpr int kLosslessChunkTiles = moe::wide::kLosslessChunkColumns / 64;
 

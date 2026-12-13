@@ -332,12 +332,6 @@ __global__ void __launch_bounds__(fp8m::kThreads, Terms == 1 ? 3 : 2)
     }
 }
 
-// Whether the call is a block-FP8 bank's wide call on an MXFP8 route (WideA16::kA8 or kFp8Pair): its x also takes
-// MXFP8 terms (launch_encode_x_fp8_a8) and its wide jobs the MXFP8 tiles.
-bool fp8_a8_wide_call(const MoeExpertSource& source, int columns) {
-    return source.ggml.gate_up_format == QType::FP8_E4M3FN_B128 && moe::wide::fp8_a8_route(source.wide_a16) &&
-           moe::route_width(source, columns) > moe::kMaxColumns;
-}
 
 // Every token's x as the route's MXFP8 terms into the call's x term plane (beside its exact x limbs, which the
 // narrow jobs read).

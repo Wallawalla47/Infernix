@@ -1,5 +1,5 @@
 // NVFP4 W4A16 expert banks on the 8-bit activation route (`--a8-activations`, NarrowA16::kA8; LOSSY, opt-in;
-// ops/offloaded_sparse_moe/nvfp4_a8.h, which defines the arithmetic), included by moe_layer.cu after
+// ops/offloaded_sparse_moe/nvfp4_a8.h, which defines the arithmetic), included by tile_pass.cu after
 // ggml_expert_a8.cuh, whose slice encoder (a8_quantize_slice: ops/ggml/ggml_a8.h's codec) and pass width it shares.
 // x and h are quantized per 32-element slice to int8 codes with an FP32 scale; a 16-element block's product with
 // the stored doubled E2M1 codes is an exact int32 (four dp4a, one per four weights, against three per weight on
@@ -52,27 +52,6 @@ struct Nvfp4A8Shape {
     static_assert(kGateUpStageBytes % 16 == 0 && kDownStageBytes % 16 == 0, "the stage copies 16-byte pieces");
 };
 
-// Whether an NVFP4 W4A16 bank's call takes these kernels for every job (moe_experts, the CPU plan and launch_pass
-// decide it identically).
-// `columns`: the call's; the route follows moe::route_width.
-__host__ __device__ __forceinline__ bool nvfp4_a8_call(const MoeExpertSource& source, int columns) {
-    return source.narrow_a16 == moe::NarrowA16::kA8 && source.activation == moe::ExpertActivation::kA16 &&
-           !ggml_bank(source) && moe::route_width(source, columns) <= kA8MaxCallColumns;
-}
-
-// Whether a wider call stays on 8-bit activations (WideA16::kA8): its jobs of at most moe::kMaxColumns columns on
-// these kernels, its wider jobs on the wide route's 8-bit grouped GEMM (wide_expert_a8.cuh).
-__host__ __device__ __forceinline__ bool nvfp4_a8_wide_call(const MoeExpertSource& source, int columns) {
-    return source.narrow_a16 == moe::NarrowA16::kA8 && source.wide_a16 == moe::WideA16::kA8 &&
-           source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) &&
-           moe::route_width(source, columns) > kA8MaxCallColumns;
-}
-
-// Whether a call takes the 8-bit activation route on either bank kind (MissRequest::a8): its CPU-served misses
-// (at most kMaxCpuColumns columns each, so narrow jobs) then take the CPU route's 8-bit functions.
-__host__ __device__ __forceinline__ bool a8_route_call(const MoeExpertSource& source, int columns) {
-    return a8_call(source, columns) || nvfp4_a8_call(source, columns) || nvfp4_a8_wide_call(source, columns);
-}
 
 // Rows i and i + 8 of one 144-byte unit: their doubled E2M1 codes as signed bytes (word q: k = 4q .. 4q + 3, the
 // low and high nibbles of the unit's code words 32q + 4i) and their E4M3FN scale words.
@@ -374,7 +353,7 @@ void launch_expert_pass_nvfp4_a8(const MoeDispatch& dispatch, const MoeExpertSou
 void launch_pass_nvfp4_a8(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                           const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                           const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
-                          PassPart part, bool wide = false) {
+                          PassPart part, bool wide) {
     const std::uint8_t* x_rows = moe::wide::a8_x_rows(layout);
     auto* h_plane              = reinterpret_cast<std::uint16_t*>(layout.h_rows);
     const int narrow_max       = wide ? moe::kMaxColumns : std::numeric_limits<int>::max();

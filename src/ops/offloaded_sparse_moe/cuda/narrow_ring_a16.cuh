@@ -1,6 +1,6 @@
 // The A16 narrow ring (docs/maintainer/qwen3_5-122b-offload-design.md §8.6): the narrow experts of a call
 // of at most moe::wide::kRingColumns columns at Qwen3.5-122B-A10B's geometry (moe::wide::ring_call).
-// Included by moe_layer.cu after the one-pass A16 kernels, whose arithmetic it shares.
+// Included by nvfp4_pass.cu after the one-pass A16 kernels, whose arithmetic it shares.
 //
 // The one-pass kernels give each CTA a whole 16-intermediate slice: 55,296 bytes at this geometry, so
 // one CTA per SM, and the slice is staged before its first product. Here one persistent pass serves
@@ -12,7 +12,7 @@
 // (ring_prepare_kernel, which also clears the jobs' words); the consumers read the encoded x from L2.
 // A job's last gate/up task encodes the job's h, and its down tasks wait for that job only, not for the
 // whole gate/up pass. Every product is the one-pass kernels' dp4a and every row sum the same exact
-// int64, so the outputs are those kernels' bit for bit. (moe_layer.cu includes ops/common/mbarrier.cuh and
+// int64, so the outputs are those kernels' bit for bit. (pass_common.cuh includes ops/common/mbarrier.cuh and
 // ops/common/memory.cuh at file scope.)
 
 constexpr int kRingChunkUnits   = 2 * kWarps; // two units per consumer warp per chunk

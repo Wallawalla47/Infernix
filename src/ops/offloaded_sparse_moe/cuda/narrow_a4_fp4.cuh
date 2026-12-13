@@ -1,5 +1,5 @@
 // The narrow route of Qwen4-35B-A3B's NVFP4 W4A4 experts on the block-scaled FP4 tensor cores (included by
-// moe_layer.cu after narrow_a4_mma.cuh): the jobs of calls of at most moe::kMaxColumns columns (decode and
+// nvfp4_pass.cu after narrow_a4_mma.cuh): the jobs of calls of at most moe::kMaxColumns columns (decode and
 // verification) and the narrow jobs of wider calls, at the 2,048 x 512 geometry, for banks whose experts share their
 // gate and up input scales (a4_nmma_call). It runs the wide route's arithmetic (wide_expert.h): x and h quantized to A4
 // by the canonical rule into the W4A4 plane layout (codes of elements j and j + 4 a byte, blocks in plane_block order,

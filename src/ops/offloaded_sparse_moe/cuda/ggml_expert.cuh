@@ -1,5 +1,5 @@
 // GGUF (ggml) expert banks on the GPU (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25), included
-// by moe_layer.cu after its pass helpers. A record holds the gate rows, the up rows (one ggml
+// by tile_pass.cu after the pass helpers (pass_common.cuh). A record holds the gate rows, the up rows (one ggml
 // format) and the down rows (another), each row verbatim GGUF blocks.
 //
 // The arithmetic is ops/ggml/ggml_exact.h: x and h are encoded per column as A16 limbs (ggml_dp4a.cuh's

@@ -133,7 +133,7 @@ INFERNIX_WIDE_HD constexpr std::uint64_t nvfp4_record_bytes(const ExpertShape& s
 static_assert(nvfp4_record_bytes(kFlashNextShape) == kRecordBytes &&
               nvfp4_record_bytes(kQwen3_5_122BShape) == Qwen3_5_122BExperts::kRecordBytes);
 
-// The narrow ring (moe_layer.cu's narrow_ring_a16.cuh; Qwen3.5-122B-A10B design §8.6): calls of at most
+// The narrow ring (nvfp4_pass.cu's narrow_ring_a16.cuh; Qwen3.5-122B-A10B design §8.6): calls of at most
 // kRingColumns columns of an NVFP4 W4A16 bank at Qwen3.5-122B-A10B's geometry on the exact route run
 // their narrow experts as one persistent pass over every job's gate/up and down tasks. Its workspace:
 // every column's x and every entry's h in the dp4a layout (kA16ActBytes per 16 elements), two words
@@ -174,7 +174,7 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
            wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8;
 }
 
-// A block-FP8 bank's MXFP8 wide routes (moe_layer.cu's fp8_expert_a8.cuh): its wide jobs read every token's x and
+// A block-FP8 bank's MXFP8 wide routes (tile_pass.cu's fp8_expert_a8.cuh): its wide jobs read every token's x and
 // write every wide entry's h as fp8_a8_terms(route) MXFP8 terms per 32 values, each term K E4M3 codes then K / 32
 // UE8M0 words, padded to 16 bytes: one under WideA16::kA8 (--a8-activations: an E4M3 code per value, the 8-bit
 // class), two under WideA16::kFp8Pair (expert-fp8-pair: the second term encodes what the first left). The workspace
@@ -288,7 +288,7 @@ struct ExpertsWorkspace {
     // W4A16
     std::uint8_t* x_limbs;        // [columns][a16_x_row_bytes(shape)]: every token's x limbs (wide calls), or its
                                   // A8 codes on the 8-bit route (a8_x_rows), or its A16Act blocks for the NVFP4
-                                  // row-pair narrow kernels (moe_layer.cu's narrow_rows_a16.cuh)
+                                  // row-pair narrow kernels (nvfp4_pass.cu's narrow_rows_a16.cuh)
     std::uint8_t* h_rows;         // [entries][a16_h_row_bytes(shape)]: BF16 h, rewritten as limbs for wide entries;
                                   // kBf16: BF16 [entries][shape.intermediate] (its only activation plane)
     std::int32_t* x_emax;         // [columns]: column exponent of each token's x
@@ -346,7 +346,7 @@ static_assert(a8_x_row_bytes(kFlashNextShape) <= A16Planes<FlashNextExperts>::kX
 inline constexpr int kLosslessChunkColumns = 2048;
 [[nodiscard]] std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries);
 
-// Bytes of a call's CPU bookkeeping (moe_layer.cu's CpuCall: two words and kMaxCpuJobs job indices).
+// Bytes of a call's CPU bookkeeping (pass_common.cuh's CpuCall: two words and kMaxCpuJobs job indices).
 inline constexpr std::size_t kCpuCallBytes = 2304; // 2 words + 512 indices, rounded to 256
 
 [[nodiscard]] std::int32_t max_tiles(std::int32_t max_jobs, std::int32_t entries);

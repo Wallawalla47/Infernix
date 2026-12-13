@@ -11171,7 +11171,7 @@ most eight columns the same two terms per x and h row (`canon::a4r_block_terms`,
 `quantize_nvfp4_terms_k16`'s encoding with the wide route's row scale, `canonical_math.h`) and sums the
 terms' products exactly: S = Σ_t Σ_b P_{t,b} Sw_b Sa_{t,b} in int64 (|S| < 2^56), y = bf16(((fl32(S) ·
 2^-20) · r) · α) (`NarrowA16::kA4Residual`). The GPU narrow kernels (`gate_up_kernel_a4r`,
-`down_kernel_a4r` in moe_layer.cu: the W4A4 kernels' half2 unit products, both terms against one
+`down_kernel_a4r` in nvfp4_pass.cu: the W4A4 kernels' half2 unit products, both terms against one
 converted weight word, one pass per column, two gate/up CTAs per SM at 50.0 KB; h in BF16 through the
 workspace's h rows, encoded by each down CTA since its row scale spans all 640 elements) and the CPU
 engine (`a4r_expert.h`: the W4A4 row sums over two terms per column, four columns per weight pass;
