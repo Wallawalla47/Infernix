@@ -276,6 +276,10 @@ assumption has a matching wrapper or launcher predicate and is never inferred fr
 
 `src/ops/common/` and category-private common code contain narrow zero-cost arithmetic, memory,
 warp, and MMA facilities. They are not a second semantic catalog and are not included by models.
+`src/ops/common/fp_codec.cuh` holds the E4M3 and E2M1 value decodes kernels share; a new kernel decodes
+through it. Three kernels keep their own spelling because it compiles to different instructions (the
+NVFP4 linear codec's scale-pair decode, the screened head's FP8 value, the offloaded MoE pass's
+word-wide E2M1 unpack); moving one is a measured change, not a re-use.
 
 A family may share private launch or computation bodies across related Ops. Each owning Op still
 defines its output mapping, observable fusion boundary, validation, and dispatch; sharing does not
