@@ -135,13 +135,19 @@ binary to use its own CLI without compatibility flags in the candidate:
 ```
 
 The controller applies a common one-second statistics interval, enables request logging, and
-records these effective arguments in its manifest. Host capacity is the prefix cache's slab pool,
+records these effective arguments in its manifest. It owns `--host`, `--port`, `--request-log-jsonl`
+and `--log-file`: a profile that sets one is refused, so the client and the report read the
+port and logs the server actually uses. Host capacity is the prefix cache's slab pool,
 one byte budget for KV blocks and snapshots; when comparing a baseline with separate pools, match its
 actual aggregate backing. `--device-snapshot-slots` is extra state capacity beyond active lanes.
 
 Before loading servers, the controller stages the selected immutable artifact once under
-`/dev/shm/infernix-artifacts/`. It reuses that copy while the source identity is unchanged; insufficient
-tmpfs space is an explicit error. Server warmup completes before measurement and does not populate
+`/dev/shm/infernix-artifacts/<name>-<source identity>/<artifact file name>`. It reuses that copy while
+the source identity is unchanged; insufficient tmpfs space is an explicit error. The artifact keeps its
+file name, and the controller symlinks its `<artifact>.ngram` volume and the `.infernix`/`.ninfer`
+files beside it into that directory, so Serve's default companion discovery resolves as beside the
+source (companions are read from the source storage, not copied). A campaign leases its copy until it
+exits; only copies no live campaign leases are removed. Server warmup completes before measurement and does not populate
 the logical prefix cache.
 
 Each sample gets a fresh process. Results are written under the selected `--output-dir`, or the
@@ -189,7 +195,10 @@ python3 tools/bench/summarize_serve_ttft.py profiles/bench/candidate \
 ```
 
 The report reads runs declared by the manifest and exposes missing, invalid and unconstructed
-samples. TTFT groups retain raw samples, median, range and dispersion. Changed request graphs
+samples; a plan whose raw artifact is already another plan's is refused, rotated request-log
+segments (`PATH.N`) are read oldest first, and a baseline comparison requires equal `kv_dtype`
+for every profile both campaigns ran. The manifest's `completed_runs` counts attempts that exited
+cleanly with a constructed workload; `valid_artifact_count` counts artifacts that identify their model. TTFT groups retain raw samples, median, range and dispersion. Changed request graphs
 use new names or a new `measurement_contract`; mismatched contracts are excluded from numerical
 baseline comparisons. Request classes and workload phases report TTFT, terminal latency and
 output-event gaps separately. Fixed traces also report injection span, send lateness, actual

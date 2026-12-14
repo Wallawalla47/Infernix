@@ -296,11 +296,22 @@ def _scheduling_observations(
     }
 
 
+def _log_segments(path: Path) -> list[Path]:
+    """The request log and its retained rotations, oldest first (Serve keeps them as PATH.N, N=1 newest)."""
+    rotated = sorted(
+        (int(candidate.suffix[1:]), candidate)
+        for candidate in path.parent.glob(f"{path.name}.*")
+        if candidate.suffix[1:].isdigit() and candidate.is_file()
+    )
+    return [candidate for _, candidate in reversed(rotated)] + ([path] if path.is_file() else [])
+
+
 def attach_generation_diagnostics(run: dict[str, Any], path: Path | None) -> str | None:
     """Join one isolated server log using wire identities, never submission order or time."""
     requests = run.get("requests", [])
     run["global_diagnostics"] = {"status": "unavailable", "reason": "request_log_missing"}
-    if path is None or not path.is_file():
+    segments = _log_segments(path) if path is not None else []
+    if not segments:
         for request in requests:
             request["diagnostics"] = unavailable_diagnostics("request_log_missing")
         return None
@@ -308,29 +319,30 @@ def attach_generation_diagnostics(run: dict[str, Any], path: Path | None) -> str
     by_wire: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)
     runtime_events = []
     try:
-        with path.open(encoding="utf-8") as source:
-            for line_number, line in enumerate(source, 1):
-                if not line.strip():
-                    continue
-                event = json.loads(line)
-                if not isinstance(event, dict):
-                    raise ValueError(f"line {line_number} is not an object")
-                if event.get("artifact_type") != "infernix_serve_request_log":
-                    raise ValueError(f"line {line_number} has an unknown artifact type")
-                server = event.get("server_instance_id")
-                runtime_events.append(event)
-                identity = event.get("request")
-                if not isinstance(identity, dict) or not isinstance(server, str) or not server:
-                    continue
-                numeric_id = identity.get("request_id")
-                if type(numeric_id) is not int:
-                    continue
-                key = (server, numeric_id)
-                groups[key].append(event)
-                for field in ("http_request_id", "response_id"):
-                    value = identity.get(field)
-                    if isinstance(value, str) and value:
-                        by_wire[(field, value)].add(key)
+        for segment in segments:
+            with segment.open(encoding="utf-8") as source:
+                for line_number, line in enumerate(source, 1):
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError(f"{segment.name} line {line_number} is not an object")
+                    if event.get("artifact_type") != "infernix_serve_request_log":
+                        raise ValueError(f"{segment.name} line {line_number} has an unknown artifact type")
+                    server = event.get("server_instance_id")
+                    runtime_events.append(event)
+                    identity = event.get("request")
+                    if not isinstance(identity, dict) or not isinstance(server, str) or not server:
+                        continue
+                    numeric_id = identity.get("request_id")
+                    if type(numeric_id) is not int:
+                        continue
+                    key = (server, numeric_id)
+                    groups[key].append(event)
+                    for field in ("http_request_id", "response_id"):
+                        value = identity.get(field)
+                        if isinstance(value, str) and value:
+                            by_wire[(field, value)].add(key)
     except (OSError, UnicodeError, ValueError) as error:
         run["global_diagnostics"] = {"status": "unavailable", "reason": "invalid_request_log"}
         for request in requests:

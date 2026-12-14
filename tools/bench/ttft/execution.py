@@ -131,6 +131,7 @@ class RequestHandle:
         self._first_output = threading.Event()
         self._completed = threading.Event()
         self._done = threading.Event()
+        self._gate_cancelled = threading.Event()
 
     def _progress(
         self,
@@ -254,7 +255,10 @@ class RequestHandle:
     def _run(self, gate: threading.Event | None) -> None:
         if gate is not None:
             self._progress("request.gate_wait")
-            gate.wait()
+            # A cancelled request must not wait for an arrival that will never be signalled; its
+            # execution then returns at once as cancelled before start.
+            while not gate.wait(0.05) and not self._gate_cancelled.is_set():
+                pass
             self._progress("request.gate_released")
         try:
             result = self._prepared.execute(
@@ -324,6 +328,7 @@ class RequestHandle:
             ):
                 return None
             timestamp = self._prepared.cancel()
+            self._gate_cancelled.set()
             if self.cancel_ns is None:
                 self.cancel_ns = timestamp
             never_started = self._thread is None

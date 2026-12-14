@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime as dt
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -120,6 +122,39 @@ def _ensure_port_free() -> None:
         connection.close()
 
 
+_LEASE_MARK = ".lease-"
+
+
+def _process_alive(pid: int) -> bool:
+    if os.name == "nt":  # the campaign runs on Linux; never reclaim another process's lease elsewhere
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _link_companions(source: Path, stage_dir: Path) -> list[str]:
+    """Link the artifact's n-gram volume and its sibling artifacts (DFlash2 drafters) into the stage."""
+
+    names = [f"{source.name}.ngram"] + sorted(
+        sibling.name for sibling in source.parent.iterdir()
+        if sibling.suffix in {".infernix", ".ninfer"} and sibling.name != source.name
+    )
+    linked = []
+    for name in names:
+        target = source.parent / name
+        if target.is_file():
+            link = stage_dir / name
+            link.unlink(missing_ok=True)
+            os.symlink(target, link)
+            linked.append(name)
+    return linked
+
+
 def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
     """Materialize the immutable artifact once in tmpfs for all fresh Serve processes."""
 
@@ -133,7 +168,11 @@ def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
         f"{status.st_dev:x}-{status.st_ino:x}-{status.st_size:x}-{status.st_mtime_ns:x}"
     )
     cache_prefix = f"{source.stem}-"
-    cached = RAM_WEIGHTS_ROOT / f"{cache_prefix}{fingerprint}.ninfer"
+    # One directory per source identity keeps the artifact's own file name, so Serve's name-derived
+    # companions (`<artifact>.ngram`, DFlash2 drafters beside it) resolve exactly as beside the source.
+    identity = f"{cache_prefix}{fingerprint}"
+    stage_dir = RAM_WEIGHTS_ROOT / identity
+    cached = stage_dir / source.name
     record: dict[str, Any] = {
         "kind": "tmpfs",
         "source": str(source),
@@ -146,17 +185,41 @@ def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
 
     RAM_WEIGHTS_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     RAM_WEIGHTS_ROOT.chmod(0o700)
-    cache_valid = cached.is_file() and cached.stat().st_size == status.st_size
 
-    # Every file under this private directory is a derived copy owned by this controller. Remove
-    # interrupted staging files, obsolete source identities, and incomplete copies.
+    # A lease marks this identity as in use until this process exits. Cleanup below removes only
+    # identities that no live campaign leases, so concurrent campaigns never lose their input.
+    lease = RAM_WEIGHTS_ROOT / f"{identity}{_LEASE_MARK}{os.getpid()}"
+    lease.touch()
+    atexit.register(lease.unlink, missing_ok=True)
+    leased = set()
     for candidate in RAM_WEIGHTS_ROOT.iterdir():
-        manager_owned = (
-            candidate.name.startswith(cache_prefix)
-            or candidate.name.startswith(f".{cache_prefix}")
-        )
-        if manager_owned and (candidate != cached or not cache_valid):
+        owner, mark, pid = candidate.name.rpartition(_LEASE_MARK)
+        if not mark or not pid.isdigit():
+            continue
+        if _process_alive(int(pid)):
+            leased.add(owner)
+        else:
             candidate.unlink(missing_ok=True)
+    for candidate in RAM_WEIGHTS_ROOT.iterdir():
+        name = candidate.name.removeprefix(".")
+        if not name.startswith(cache_prefix) or candidate.name in leased or name in leased:
+            continue
+        if candidate.is_dir():
+            if candidate.name != identity:
+                shutil.rmtree(candidate, ignore_errors=True)
+        elif _LEASE_MARK not in candidate.name:
+            candidate.unlink(missing_ok=True)  # a flat copy or staging file of an older layout
+
+    stage_dir.mkdir(mode=0o700, exist_ok=True)
+    for leftover in stage_dir.glob(f".{cached.name}.staging-*"):
+        if not leftover.name.rpartition("-")[2].isdigit() or not _process_alive(
+            int(leftover.name.rpartition("-")[2])
+        ):
+            leftover.unlink(missing_ok=True)
+    record["companions"] = _link_companions(source, stage_dir)
+    cache_valid = cached.is_file() and cached.stat().st_size == status.st_size
+    if not cache_valid:
+        cached.unlink(missing_ok=True)
 
     if cache_valid:
         record["reused"] = True
@@ -167,7 +230,7 @@ def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
         )
         return cached, record
 
-    staging = RAM_WEIGHTS_ROOT / f".{cached.name}.staging-{os.getpid()}"
+    staging = stage_dir / f".{cached.name}.staging-{os.getpid()}"
 
     filesystem = os.statvfs(RAM_WEIGHTS_ROOT)
     available = filesystem.f_bavail * filesystem.f_frsize
@@ -311,6 +374,7 @@ def _server_command(
     common_args: Sequence[str],
     profile_args: Sequence[str],
 ) -> list[str]:
+    _reject_controller_options((*common_args, *profile_args), "profile arguments")
     return [
         str(serve),
         str(weights),
@@ -323,6 +387,20 @@ def _server_command(
         *_without_stats_interval((*common_args, *profile_args)),
         "--log-stats-interval-ms", "1000",
     ]
+
+
+CONTROLLER_OPTIONS = ("--host", "--port", "--request-log-jsonl", "--log-file")
+
+
+def _reject_controller_options(arguments: Sequence[str], where: str) -> None:
+    """The controller reads the port, the request log and the Serve log it chose: profiles cannot move them."""
+    for argument in arguments:
+        option = argument.partition("=")[0]
+        if option in CONTROLLER_OPTIONS:
+            raise CampaignError(
+                f"{where} set {option}, which the campaign controller owns "
+                "(the client and the report read the controller's port and logs)"
+            )
 
 
 def _without_stats_interval(arguments: Sequence[str]) -> list[str]:
@@ -354,6 +432,7 @@ def _load_profiles(path: Path | None) -> tuple[tuple[str, ...], dict[str, tuple[
     def arguments(raw: Any, name: str) -> tuple[str, ...]:
         if not isinstance(raw, list) or not all(isinstance(arg, str) for arg in raw):
             raise CampaignError(f"profile config {name} must be a list of argument strings")
+        _reject_controller_options(raw, f"profile config {name}")
         return tuple(raw)
 
     common = arguments(value.get("common_args", []), "common_args")
@@ -437,6 +516,11 @@ def _read_run(path: Path) -> dict[str, Any]:
         raise CampaignError(f"cannot read run artifact {path}: {error}") from error
     if not isinstance(value, dict) or value.get("artifact_type") != "infernix_serve_ttft_run":
         raise CampaignError(f"runner produced an invalid artifact: {path}")
+    requests = value.get("requests")
+    if not isinstance(requests, list) or not all(
+        isinstance(request, dict) and isinstance(request.get("role"), str) for request in requests
+    ):
+        raise CampaignError(f"runner artifact has no valid requests array: {path}")
     return value
 
 
@@ -606,7 +690,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     _write_json(manifest_path, manifest)
 
     failures: list[dict[str, Any]] = []
-    valid_runs: list[Path] = []
+    valid_runs: list[Path] = []  # artifacts that identify their model, failed attempts included
+    completed_runs: list[Path] = []  # attempts that exited cleanly with a constructed workload
     print(
         f"TTFT campaign={campaign_name} runs={total} output={output_dir}",
         flush=True,
@@ -648,6 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise CampaignError(
                         f"runner returned {returncode}, status={run.get('status')!r}"
                     )
+                completed_runs.append(raw_path)
                 resume = next(
                     (request for request in run["requests"] if request["role"] == "resume"),
                     None,
@@ -674,7 +760,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         manifest["status"] = "interrupted"
         manifest["completed_at"] = dt.datetime.now().astimezone().isoformat()
-        manifest["completed_runs"] = len(valid_runs)
+        manifest["completed_runs"] = len(completed_runs)
+        manifest["valid_artifact_count"] = len(valid_runs)
         manifest["failure_count"] = len(failures)
         manifest["summary_json"] = str(output_dir / "summary.json")
         manifest["summary_csv"] = str(output_dir / "summary.csv")
@@ -692,7 +779,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     manifest["status"] = "failed" if failures else "complete"
     manifest["completed_at"] = dt.datetime.now().astimezone().isoformat()
-    manifest["completed_runs"] = len(valid_runs)
+    manifest["completed_runs"] = len(completed_runs)
+    manifest["valid_artifact_count"] = len(valid_runs)
     manifest["failure_count"] = len(failures)
     manifest["summary_json"] = str(output_dir / "summary.json")
     manifest["summary_csv"] = str(output_dir / "summary.csv")

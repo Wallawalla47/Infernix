@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -560,6 +561,7 @@ def load_campaign(path: Path) -> CampaignData:
 
     plans: list[PlannedRun] = []
     keys: set[tuple[str, str, int]] = set()
+    raw_identities: set[str] = set()
     for index, value in enumerate(raw_plans, start=1):
         context = f"{manifest_path} plan {index}"
         if not isinstance(value, dict):
@@ -574,6 +576,12 @@ def load_campaign(path: Path) -> CampaignData:
             raise ReportError(f"{manifest_path} repeats plan {key}")
         keys.add(key)
         raw = _relocate(root, recorded_root, _required(value, "raw", str, context))
+        identity = os.path.normcase(os.path.realpath(raw))
+        if identity in raw_identities:
+            raise ReportError(
+                f"{context} reuses raw artifact {raw}, already the raw artifact of another plan"
+            )
+        raw_identities.add(identity)
         progress = _relocate(
             root, recorded_root, _required(value, "progress", str, context)
         )
@@ -1064,11 +1072,19 @@ def _cross_campaign_rows(
 
 
 def _validate_baseline(current: CampaignData, baseline: CampaignData) -> None:
-    for field in ("model_profile", "kv_dtype"):
-        if current.manifest.get(field) != baseline.manifest.get(field):
+    if current.manifest.get("model_profile") != baseline.manifest.get("model_profile"):
+        raise ReportError(
+            f"baseline model_profile mismatch: "
+            f"{baseline.manifest.get('model_profile')!r} != {current.manifest.get('model_profile')!r}"
+        )
+    # The scalar kv_dtype is null for a mixed-profile campaign: compare what each profile ran with.
+    current_kv = current.manifest.get("profile_kv_dtypes") or {}
+    baseline_kv = baseline.manifest.get("profile_kv_dtypes") or {}
+    for profile in sorted(current_kv.keys() & baseline_kv.keys()):
+        if current_kv[profile] != baseline_kv[profile]:
             raise ReportError(
-                f"baseline {field} mismatch: "
-                f"{baseline.manifest.get(field)!r} != {current.manifest.get(field)!r}"
+                f"baseline kv_dtype mismatch for profile {profile}: "
+                f"{baseline_kv[profile]!r} != {current_kv[profile]!r}"
             )
 
 
@@ -1527,7 +1543,7 @@ def summarize_campaign(
         }
         result["comparison_qualification"] = {
             "status": "conditions_unverified",
-            "checked": ["model_profile", "kv_dtype", "measurement_contract"],
+            "checked": ["model_profile", "profile_kv_dtypes", "measurement_contract"],
             "reason": "Resource geometry, backend, Graph, observation settings and offered inputs "
                       "must be checked before treating these observed TTFT deltas as performance changes.",
         }

@@ -146,9 +146,29 @@ class _LiveRequestLog:
     def __init__(self, context: CaseContext) -> None:
         value = context.notes.get("request_log_jsonl")
         self.path = Path(value) if isinstance(value, str) else None
-        self.offset = self.path.stat().st_size if self.path is not None and self.path.is_file() else 0
+        self.offset = self._record_boundary(self.path)
         self.samples = 0
         self.error: str | None = None
+
+    @staticmethod
+    def _record_boundary(path: Path | None) -> int:
+        """Start after the last complete record; a record still being written is read whole."""
+        if path is None or not path.is_file():
+            return 0
+        try:
+            with path.open("rb") as source:
+                size = source.seek(0, 2)
+                position = size
+                while position > 0:
+                    start = max(0, position - 65536)
+                    source.seek(start)
+                    newline = source.read(position - start).rfind(b"\n")
+                    if newline >= 0:
+                        return start + newline + 1
+                    position = start
+        except OSError:
+            return 0
+        return 0
 
     def poll(self) -> list[dict[str, Any]]:
         if self.path is None or not self.path.is_file() or self.error is not None:
