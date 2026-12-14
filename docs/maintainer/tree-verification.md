@@ -497,7 +497,8 @@ pages and table rows.
    records of R rows of W columns a layer (within a one-row round's storage): on resident experts as
    its shape's CUDA Graph, on offloaded experts uncaptured (below). Each tree
    column's target is the logits column of the first path holding it, gathered into a [vocab, N]
-   workspace buffer; `speculative_accept_sparse_tree` verifies the tree as above.
+   workspace buffer in one launch (ops::gather_listed_columns; a batch of N device copies ran on a copy engine,
+   60-100 us a round, candidates RX-105); `speculative_accept_sparse_tree` verifies the tree as above.
 3. The row of the first path through the accepted path's last column becomes row 0 of an ordinary
    one-row round of width W: its GDN records moved into the one-row view (every layer and plane in one launch,
    core::promote_gdn_replay_row; nothing when the layout is already the commit's), its PLE

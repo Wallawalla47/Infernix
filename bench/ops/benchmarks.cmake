@@ -23,6 +23,7 @@ infernix_add_op_bench(infernix_gelu_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gel
 infernix_add_op_bench(infernix_layer_norm_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/layer_norm_bench.cu")
 infernix_add_op_bench(infernix_vision_pos_embed_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/vision_pos_embed_bench.cu")
 infernix_add_op_bench(infernix_scatter_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/scatter_bench.cu")
+infernix_add_op_bench(infernix_gather_listed_columns_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gather_listed_columns_bench.cu")
 infernix_add_op_bench(infernix_scatter_bf16_batch_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/scatter_bf16_batch_bench.cu")
 infernix_add_op_bench(infernix_packed_softmax_attention_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/packed_softmax_attention_bench.cu")

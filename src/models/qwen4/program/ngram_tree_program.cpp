@@ -15,8 +15,8 @@
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "models/qwen4/program/program_impl.h"
 
-#include "core/copy_batch.h"
 #include "core/dtype.h"
+#include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/speculative_tree.h"
@@ -515,18 +515,13 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             if (at < 0) { at = r * W + i; }
         }
     }
-    const std::size_t column_bytes = static_cast<std::size_t>(vocab_) * dtype_size(logits.dtype);
-    // The gathered columns live in the workspace until the acceptance has read them.
+    // The gathered columns live in the workspace until the acceptance has read them. One launch gathers them (a batch
+    // of N device copies ran on a copy engine: 60-100 us a round, candidates RX-105).
     auto gather_scope        = work_->scope();
     const Tensor tree_logits = work_->alloc(logits.dtype, {vocab_, N, 1});
     {
-        CopyBatch gather(s);
-        for (std::int32_t c = 0; c < N; ++c) {
-            gather.add(static_cast<std::byte*>(tree_logits.data) + column_bytes * static_cast<std::size_t>(c),
-                       static_cast<const std::byte*>(logits.data) + column_bytes * static_cast<std::size_t>(source[c]),
-                       column_bytes);
-        }
-        gather.flush();
+        Tensor gathered = tree_logits.view({vocab_, N});
+        ops::gather_listed_columns(logits, source, gathered, s);
     }
     const TreeIo& io = plan_.tree_io;
     const auto tree_word = [&](std::size_t offset) { return static_cast<std::int32_t*>(tree_device_.p) + offset; };

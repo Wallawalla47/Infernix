@@ -1,9 +1,11 @@
 #include "infernix/ops/rows.h"
+#include "core/dtype.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -71,6 +73,45 @@ int split_case(const std::vector<std::int32_t>& widths, std::int32_t tokens, std
     return failures;
 }
 
+// gather_listed_columns (candidates RX-105) of an [rows, T] matrix of `element_bytes`-byte words (bit patterns: the copy
+// is exact whatever they encode) into [rows, N], the output placed `shift` elements into its buffer (a nonzero shift
+// misaligns it: the element-wise route). Every output word against the host copy, and the guards around the output.
+int listed_case(DType dtype, std::int32_t rows, std::int32_t tokens, const std::vector<std::int32_t>& columns,
+                std::int32_t shift) {
+    const std::size_t element = dtype_size(dtype);
+    const std::string label   = std::string("gather_listed_columns ") + (dtype == DType::FP32 ? "fp32" : "bf16") + " " +
+                              std::to_string(rows) + "x" + std::to_string(tokens) + " n=" + std::to_string(columns.size()) +
+                              " shift=" + std::to_string(shift);
+    const std::size_t words_in = static_cast<std::size_t>(rows) * tokens * element / 2;
+    const auto input           = bit_pattern(words_in, 0x5EEDu + static_cast<std::uint32_t>(rows));
+    GuardedDeviceBuffer device_input(words_in * 2);
+    device_input.copy_from_host(input.data(), words_in * 2);
+    const auto n                = static_cast<std::int32_t>(columns.size());
+    const std::size_t out_bytes = static_cast<std::size_t>(rows) * n * element;
+    GuardedDeviceBuffer device_output(out_bytes + static_cast<std::size_t>(shift) * element);
+    device_output.fill(0xCD);
+    const Tensor in(device_input.data(), dtype, {rows, tokens});
+    Tensor out(static_cast<std::uint8_t*>(device_output.data()) + static_cast<std::size_t>(shift) * element, dtype, {rows, n});
+    ops::gather_listed_columns(in, columns, out, nullptr);
+    cuda_synchronize();
+    std::vector<std::uint8_t> got(out_bytes);
+    device_output.copy_to_host(got.data(), out_bytes, static_cast<std::size_t>(shift) * element);
+    const auto* source       = reinterpret_cast<const std::uint8_t*>(input.data());
+    const std::size_t column = static_cast<std::size_t>(rows) * element;
+    int failures             = 0;
+    for (std::int32_t i = 0; i < n && failures == 0; ++i) {
+        if (std::memcmp(got.data() + static_cast<std::size_t>(i) * column,
+                        source + static_cast<std::size_t>(columns[static_cast<std::size_t>(i)]) * column, column) != 0) {
+            std::cerr << label << ": output column " << i << " is not input column " << columns[static_cast<std::size_t>(i)]
+                      << '\n';
+            ++failures;
+        }
+    }
+    failures += device_output.verify_guards(label + " output");
+    failures += device_input.verify_guards(label + " input");
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(rows) {
@@ -94,5 +135,20 @@ INFERNIX_OP_TEST(rows) {
     failures += split_case({8, 16}, 70000, 0);
     failures += split_case({7, 9}, 70000, 0);
     std::cout << (failures ? "FAIL" : "OK") << " split_rows\n";
+    // gather_listed_columns: a tree's 15 nodes from 2 x 8 columns (repeats, out of order) and 32 nodes from 3 x 16 at
+    // the vocabulary's 248,320 rows, both types (the 16-byte route); one and two columns; the element-wise routes (an
+    // odd BF16 row count, a misaligned output).
+    const std::vector<std::int32_t> tree15{0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15};
+    std::vector<std::int32_t> tree32;
+    for (std::int32_t i = 0; i < 32; ++i) { tree32.push_back((i * 7) % 48); }
+    for (const DType dtype : {DType::FP32, DType::BF16}) {
+        failures += listed_case(dtype, 248320, 16, tree15, 0);
+        failures += listed_case(dtype, 248320, 48, tree32, 0);
+        failures += listed_case(dtype, 248320, 16, {15, 0, 15, 3}, 0);
+        failures += listed_case(dtype, 4096, 3, {2}, 0);
+        failures += listed_case(dtype, 1000, 5, {4, 4}, 1);
+    }
+    failures += listed_case(DType::BF16, 1001, 4, {3, 1, 0}, 0);
+    std::cout << (failures ? "FAIL" : "OK") << " split_rows, gather_listed_columns\n";
     return failures ? 1 : 0;
 }
