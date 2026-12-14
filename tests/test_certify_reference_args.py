@@ -67,9 +67,13 @@ with tempfile.TemporaryDirectory() as name:
         result = verify(directory, [plain, part])
         check(result.returncode != 0 and "different artifacts or settings" in result.stderr,
               f"parts {plain.name} and {part.name} were joined ({result.returncode}: {result.stderr.strip()})")
-    identity = {"artifact": [{"path": "a", "bytes": 1, "modified": 1}], "noise_units": 511, "noise_scale": 1.0}
+    moved = reference(directory, "moved", manifest, artifact=str(directory / "elsewhere" / "missing.infernix"))
+    result = verify(directory, [plain, moved])
+    check(result.returncode != 0 and "different artifacts" not in result.stderr,
+          f"parts of one artifact file in another folder were refused ({result.stderr.strip()})")
+    identity = {"artifact": [{"name": "a", "bytes": 1, "modified": 1}], "noise_units": 511, "noise_scale": 1.0}
     first = reference(directory, "first", manifest, identity=identity)
-    changed = reference(directory, "changed", manifest, identity={**identity, "artifact": [{"path": "a", "bytes": 2,
+    changed = reference(directory, "changed", manifest, identity={**identity, "artifact": [{"name": "a", "bytes": 2,
                                                                                          "modified": 1}]})
     result = verify(directory, [first, changed])
     check(result.returncode != 0 and "different artifact files or settings" in result.stderr,

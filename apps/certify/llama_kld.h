@@ -115,8 +115,9 @@ void round_to_bf16_under_softcap(std::span<float> values, double cap) noexcept;
 // From the evaluated run's whole logits row, in llama.cpp's arithmetic. The row must hold a finite logit
 // (has_finite_logit); -inf entries (masked tokens) are allowed beside it, NaN and +inf are refused (candidates RX-180:
 // a finite value BF16 rounding carried past its largest). llama.cpp adds the log-sum back to the largest logit in
-// FP32; a row whose logits share an offset so large that this loses more than kNormalizationLoss (|logits| above
-// about 8,000) is refused, as that arithmetic would report a distribution that is not the row's (candidates RX-179).
+// FP32; a row whose logits share an offset so large that this loses more than kNormalizationLoss is refused, as that
+// arithmetic would report a distribution that is not the row's (candidates RX-179). The loss is at most half FP32's
+// spacing at the largest logit, so only rows whose largest logit is 32,768 or more in magnitude can be refused.
 inline constexpr double kNormalizationLoss = 1.0e-3;
 [[nodiscard]] Position compare_logits(std::span<const float> logits, std::span<const std::uint16_t> base, TokenId target);
 

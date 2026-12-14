@@ -236,6 +236,9 @@ void check_unscorable_rows() {
     require(std::isinf(large[0]) && refused(large), "a logit BF16 rounding carried to +inf is refused");
     require(refused({std::numeric_limits<float>::quiet_NaN(), 0.0F}), "a NaN logit is refused");
     require(refused({1.0e8F, 1.0e8F}), "a row whose offset leaves no room for its normalization is refused");
+    // Below 32,768 FP32's half spacing (at most 2^-10) stays under the bound: such a row is scored.
+    const llama::Position below = llama::compare_logits(std::vector<float>{30000.0F, 30000.0F}, uniform, 0);
+    require(std::abs(below.nll - std::log(2.0)) < 1.0e-3, "a row below 32,768 is scored within the bound");
     const llama::Position at_zero = llama::compare_logits(std::vector<float>{0.0F, 0.0F}, uniform, 0);
     const llama::Position offset  = llama::compare_logits(std::vector<float>{30.0F, 30.0F}, uniform, 0);
     require(std::abs(at_zero.nll - std::log(2.0)) < 1e-6 && std::abs(at_zero.kld) < 1e-6 &&

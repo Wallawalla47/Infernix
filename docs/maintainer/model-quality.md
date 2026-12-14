@@ -49,15 +49,17 @@ and the chunk size only picks the scatter. So:
 | `tools/quality/llama_kld.py` | those arms' published statistics (perplexity, mean KLD, KLD 99.9 %, top-1 agreement) with chunk-bootstrap intervals, paired differences, and llama-perplexity's printout read line by line |
 | `tools/quality/engine_compare.py` | one weight set's comparison as an ordered, resumable run: the reference, noise twins, Infernix with fast paths off, its defaults, each fast path alone, other engines; and its report |
 
-A reference's parts must describe one reference: each records its identity (the artifact's files by path, size and
+A reference's parts must describe one reference: each records its identity (the artifact's files by name, size and
 modification time, the route, KV and logits types, the noise seed, units and scale, the activation option and the
-prefill signature), and parts that disagree are refused. Parts written before 2026-12-14 record no identity and are
-checked on the settings they do record (`verify` says the provenance is incomplete; a noisy one needs its
-`--noise-units` and `--noise-scale` named). `verify` refuses a window outside the corpus set and a run that compares
+prefill signature) in its metadata (`PART.json`, which every reader of a reference needs), and parts that disagree
+are refused. Parts written before 2026-12-14 record no identity and are checked on the settings they do record, the
+artifact's file name among them (`verify` says the provenance is incomplete; a noisy one needs its `--noise-units`
+and `--noise-scale` named). `verify` refuses a window outside the corpus set and a run that compares
 none. A reference row whose log-probabilities exceed 0, or whose top probabilities sum above 1, by more than FP32
 rounding (10^-3) is refused, as is such a pair in a divergence. The llama.cpp arms refuse a row holding NaN or +inf (a
 finite logit `--round-logits bf16` carried past BF16's largest) and one whose logits share an offset so large that
-llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats; logits above about 8,000), naming the row.
+llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats, possible only where the largest logit is
+32,768 or more in magnitude), naming the row.
 
 Perplexity scoring runs prefill only; decode kernels, speculative verification and n-gram drafting
 need the decode tools. The generator uses only Engine API that NInfer also has, so the

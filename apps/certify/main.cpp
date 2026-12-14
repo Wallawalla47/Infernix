@@ -495,13 +495,14 @@ std::vector<std::filesystem::path> artifact_files(const std::string& artifact) {
     return out;
 }
 
-// What a reference was computed from and how (candidates RX-174, RX-175): the artifact's files by path, size and
-// modification time (a file replaced under its name is another model) and every setting of the reference Engine
-// that changes its bits. Every part of a reference records it, and a reference's parts must agree on it.
+// What a reference was computed from and how (candidates RX-174, RX-175): the artifact's files by name, size and
+// modification time (a file replaced under its name is another model; one moved or copied to another folder keeps
+// all three) and every setting of the reference Engine that changes its bits. Every part of a reference records it,
+// and a reference's parts must agree on it.
 json reference_identity(const Options& options, const infernix::Engine& engine) {
     json files = json::array();
     for (const std::filesystem::path& file : artifact_files(options.artifact)) {
-        files.push_back({{"path", file.string()},
+        files.push_back({{"name", file.filename().string()},
                          {"bytes", std::filesystem::file_size(file)},
                          {"modified", std::filesystem::last_write_time(file).time_since_epoch().count()}});
     }
@@ -518,7 +519,7 @@ json reference_identity(const Options& options, const infernix::Engine& engine) 
 
 // The fields every reference's metadata has recorded, also those written before the identity was.
 json recorded_settings(const json& meta) {
-    return json{{"artifact", meta.value("artifact", std::string())},
+    return json{{"artifact", std::filesystem::path(meta.value("artifact", std::string())).filename().string()},
                 {"route", meta.at("route")},
                 {"kv_dtype", meta.at("kv_dtype")},
                 {"logits_dtype", meta.value("logits_dtype", std::string("fp32"))},
@@ -556,8 +557,8 @@ std::vector<json> reference_metadata(const Options& options) {
     }
     if (!identified && metas.size() > 1) {
         std::cerr << "note: reference parts without a recorded identity (written before 2026-12-14): their parts "
-                     "agree on artifact path, route, KV and logits types, noise seed and prefill signature; artifact "
-                     "file sizes and noise units and scale are not recorded (provenance incomplete)\n";
+                     "agree on artifact file name, route, KV and logits types, noise seed and prefill signature; "
+                     "artifact file sizes and noise units and scale are not recorded (provenance incomplete)\n";
     }
     return metas;
 }
@@ -689,6 +690,8 @@ int run_reference(const Options& options) {
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const auto started           = std::chrono::steady_clock::now();
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
+    // The identity of what is scored, taken before any scoring.
+    const json identity = reference_identity(options, engine);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     // --reference REF (with --design): the same pass also measures the design against REF (the lossless
     // reference), its design error, written as an arm (OUT.compare.*), so disclosure costs no second pass. REF is
@@ -758,7 +761,7 @@ int run_reference(const Options& options) {
     meta["noise_units"] = options.noise_units;
     meta["noise_scale"] = options.noise_scale;
     meta["expert_a4_activations"] = options.expert_a4_activations;
-    meta["identity"]   = reference_identity(options, engine);
+    meta["identity"]   = identity;
     meta["windows"]    = window_list;
     meta["load"]       = load_json(engine);
     meta["seconds"]    = seconds_since(started);
