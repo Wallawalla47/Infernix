@@ -18,6 +18,14 @@
 // A row folds its units in ascending order from the lane's first unit it can see; the units a CTA adds for its other
 // rows change nothing in it, and every value it reads is its own (an MMA's output element reads only its row and
 // column), so a column's bits depend only on its position and lane, never on the call's width or its other columns.
+// A full row's units fold in fixed absolute segments of kPromptSegmentUnits units (keys [8192 s, 8192 s + 8192)): each
+// segment from (m, l, acc) = (-inf, 0, 0), then the segments merged in ascending order, merge(T, P) = T for an empty P
+// (m = -inf), P for an empty T, else m = max(m_T, m_P), c_T = ex2(m_T - m), c_P = ex2(m_P - m), l = fma(l_T, c_T, l_P c_P)
+// and acc = fma(acc_T, c_T, acc_P c_P) (2026-12-14, KK-02). A CTA of a wide call walks its units, each warp merging a
+// finished segment into the CTA's running total (a slot of the workspace's statistics); a narrow call (a grid short of
+// the SMs) runs each segment of a tile as a CTA of its own, which stores its rows' partial, and the tile's last segment
+// CTA merges them in the same order: the same operations on the same values, so the same bits either way. A sliding
+// row (its window, at most 17 units) folds in one run.
 // They are the prompt route's own, not the decode route's: decode (attention.cu) folds the bias as a sequential fma
 // chain, so a position's prompt and decode rows differ in general.
 
@@ -35,6 +43,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -59,6 +68,22 @@ constexpr int kBiasColumns   = 80;                         // 79 distances a uni
 constexpr int kStages        = 2;
 
 constexpr int kTableColumns  = 128; // the distances a CTA's rows meet in one unit: 64 rows + 64 keys - 1, whole
+constexpr int kSegmentUnits  = kPromptSegmentUnits;
+
+// A wide CTA's running totals (each warp's rows' m, l and acc as its lanes hold them: 17 float4 a lane, chunk c of lane
+// ln of warp w at float4 (c * kWarps + w) * 32 + ln) in a slot of AttentionWorkspace::stats, taken from a bitmask in
+// AttentionWorkspace::counters for the CTA's lifetime (a narrow call's CTAs store their partials in stats' own records
+// instead: never both in one call). The slots outnumber the CTAs a GPU holds at once (checked at the first launch).
+constexpr int kSlotChunks         = 17;
+constexpr std::size_t kSlotFloats = std::size_t{kSlotChunks} * kWarps * 32 * 4;
+constexpr std::size_t kStatsFloats =
+    std::size_t{kMaxAttentionColumns} * kHeads * kFullSplits * detail::kStatWords;
+constexpr int kSlots     = static_cast<int>(kStatsFloats / kSlotFloats) / 32 * 32;
+constexpr int kSlotWords = kSlots / 32;
+static_assert(kSlotWords >= 1 && kSlotWords <= kMaxAttentionGroups * kKvHeads, "the slot bitmask fits the counters");
+// A narrow call's tiles: a counter each (tile, KV head) in AttentionWorkspace::counters; its partials in stats' records
+// [column][head][segment] (the decode route's layout).
+constexpr int kMaxSplitTiles = kMaxAttentionGroups;
 
 // A call of several lanes' columns (prefill groups): each CTA's columns [begin, end), at most kTileColumns of one lane
 // (each lane's columns from its first in tiles of 64). count 0: one lane's call, CTA t its columns 64 t .. 64 t + 63.
@@ -87,6 +112,8 @@ struct SharedT {
     alignas(16) std::uint16_t table[kRelDim][kTableColumns];
     alignas(16) std::uint8_t code[Quantized ? 2 * kCodePlane : 16];
     alignas(16) float key_scale[Q8 ? kKeyUnit : 1][2]; // Q8: the unit's keys' group scales
+    int slot;                                          // a wide CTA's slot (merge workspace)
+    int last;                                          // a narrow call's segment CTA: whether it merges its tile
 };
 static_assert(sizeof(SharedT<false>) <= 99 * 1024 && sizeof(SharedT<true>) <= 99 * 1024 && sizeof(SharedT<true, true>) <= 99 * 1024);
 
@@ -200,6 +227,23 @@ __device__ __forceinline__ void pv_unit(float (&acc)[16][4], const unsigned (&pa
     }
 }
 
+// merge(T, P) of a row's running total T and the segment after it P (the file's description), as both modes compute it:
+// `take` 1 keeps T (P empty), 2 takes P (T empty), 0 the formula with c_T, c_P.
+struct MergeRow {
+    float m, l, ct, cp;
+    int take;
+};
+__device__ __forceinline__ MergeRow merge_row(float mt, float lt, float mp, float lp) {
+    if (mp == neg_inf()) { return {mt, lt, 1.0F, 0.0F, 1}; }
+    if (mt == neg_inf()) { return {mp, lp, 0.0F, 1.0F, 2}; }
+    const float m  = mt > mp ? mt : mp;
+    const float ct = ex2(canon::add_rn(mt, -m)), cp = ex2(canon::add_rn(mp, -m));
+    return {m, canon::fma_rn(lt, ct, canon::mul_rn(lp, cp)), ct, cp, 0};
+}
+__device__ __forceinline__ float merge_value(const MergeRow& r, float t, float p) {
+    return r.take == 1 ? t : r.take == 2 ? p : canon::fma_rn(t, r.ct, canon::mul_rn(p, r.cp));
+}
+
 // Quantized: the instance for a quantized pool or window ring (attention.cu's split): the BF16 instance has no decoders.
 // Int8: an int8 G64 pool or ring's instance, its unit decoded by kv_decode8_int8 (the decode route's int8 instance's
 // decoder: the generic decoder's words, without its per-value integer conversions).
@@ -209,8 +253,12 @@ __device__ __forceinline__ void pv_unit(float (&acc)[16][4], const unsigned (&pa
 //   t = fma(u_1, w_1, fl32(u_0 w_0)), u_g = fl32(I_g * sk_g), w_g = fl32(fl32(d_g * kInvSqrtD) * kLog2e), sk_g the key's FP16 scale,
 //   then t = fma(bias, kLog2e, t) where the key has one
 // so no key is decoded and no product rounded before the groups' sum. A row's bits depend on its own q and the keys alone.
-template <bool Quantized, bool Int8 = false, bool Q8 = false, bool Pv16 = false>
-__global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const AttentionArgs a, const PromptTiles tiles) {
+// Segments: the instance that folds a full visit in segments (wide: merged into a slot; `split`: a CTA a segment); the
+// others fold continuously, which is the same bits wherever a CTA's units lie in one segment (sliding visits, and full
+// visits before kSegmentUnits units).
+template <bool Quantized, bool Int8 = false, bool Q8 = false, bool Pv16 = false, bool Segments = false>
+__global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const AttentionArgs a, const PromptTiles tiles,
+                                                                       const int split) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm = *reinterpret_cast<SharedT<Quantized, Q8>*>(smem_raw);
     // Longest first: a later tile sees more keys (a lane's tiles ascend in position), so the CTAs, in launch order,
@@ -243,6 +291,40 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
     // The warp's units (outside them every row of the warp sees nothing: skipped, a no-op).
     const int w_lo = (full ? first : max(first, max(wpos0 - (kWindow - 1), 0))) / kKeyUnit;
     const int w_hi = wpos_last / kKeyUnit;
+    // A full CTA's segments lo / S .. hi / S. Split (a narrow call; full visits only): this CTA folds segment z of its
+    // rows, units u0 .. u1; else it walks lo .. hi, merging each finished segment into its slot (`segmented`).
+    const bool split_cta = Segments && split != 0;
+    const int segment    = split_cta ? static_cast<int>(blockIdx.z) : 0;
+    if (split_cta && (segment < lo / kSegmentUnits || segment > hi / kSegmentUnits)) { return; }
+    const int u0 = split_cta ? max(lo, segment * kSegmentUnits) : lo;
+    const int u1 = split_cta ? min(hi, segment * kSegmentUnits + kSegmentUnits - 1) : hi;
+    // A unit's stage: the plain instances' from lo (their code before segments), the Segments instances' absolute.
+    const auto stage_of = [&](int unit) { return Segments ? unit & 1 : (unit - lo) & 1; };
+    const bool segmented = Segments && full && split == 0 && hi / kSegmentUnits > lo / kSegmentUnits;
+    // The warp's float4s of the CTA's slot (`segmented`).
+    const auto slot = [&] {
+        return reinterpret_cast<float4*>(a.ws.stats + static_cast<std::size_t>(sm.slot) * kSlotFloats) + warp * 32 + ln;
+    };
+    if (segmented) {
+        if (tid == 0) {
+            int got = -1;
+            while (got < 0) {
+                for (int w = 0; w < kSlotWords && got < 0; ++w) {
+                    unsigned free = ~atomicOr(&a.ws.counters[w], 0U);
+                    while (free != 0U) {
+                        const unsigned bit = free & (0U - free);
+                        if ((atomicOr(&a.ws.counters[w], bit) & bit) == 0U) {
+                            got = 32 * w + (__ffs(static_cast<int>(bit)) - 1);
+                            break;
+                        }
+                        free &= ~bit;
+                    }
+                }
+            }
+            sm.slot = got;
+        }
+        __syncthreads();
+    }
 
     // q of the warp's rows as A fragments (8 k16 steps of the head dimension; Q8: 4 k32 steps of its codes, with the rows' group
     // factors w_g).
@@ -337,7 +419,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                         if constexpr (Q8) { // a key row's 16-byte chunks XOR-swizzled (conflict-free ldmatrix)
                             if (plane == 0) {
                                 const int row = i >> 3, chunk = i & 7;
-                                ops::cp_async<16, Cache::cg>(key_codes((unit - lo) & 1) + row * kD + ((chunk ^ (row & 7)) << 4), codes + 16 * i);
+                                ops::cp_async<16, Cache::cg>(key_codes(stage_of(unit)) + row * kD + ((chunk ^ (row & 7)) << 4), codes + 16 * i);
                                 continue;
                             }
                         }
@@ -383,14 +465,14 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
         }
     };
 
-    if (lo <= hi) {
+    if (u0 <= u1) {
         if constexpr (Quantized) {
-            stage_codes(lo);
+            stage_codes(u0);
             ops::cp_wait<0>();
             __syncthreads();
             decode_staged();
         } else {
-            load_unit(0, lo);
+            load_unit(Segments ? u0 & 1 : 0, u0);
         }
     }
     // A unit's work, `Far` for a unit whose nearest distance is past the relative table (no table, no bias): the units ascend, so a CTA's far
@@ -399,10 +481,10 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
         int stage = 0;
         if constexpr (Quantized) {
             __syncthreads(); // the tile holds this unit; every reader of the code stage is done
-            if (unit + 1 <= hi) { stage_codes(unit + 1); }
+            if (unit + 1 <= u1) { stage_codes(unit + 1); }
         } else {
-            stage = (unit - lo) & 1;
-            if (unit + 1 <= hi) {
+            stage = stage_of(unit);
+            if (unit + 1 <= u1) {
                 load_unit(stage ^ 1, unit + 1);
                 ops::cp_wait<1>();
             } else {
@@ -486,7 +568,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                 sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0F;
                 const int krow = 8 * nt + (ln & 7);
                 if constexpr (Q8) {
-                    const std::uint8_t* codes = key_codes((unit - lo) & 1) + krow * kD;
+                    const std::uint8_t* codes = key_codes(stage_of(unit)) + krow * kD;
                     const float4 sk = *reinterpret_cast<const float4*>(sm.key_scale[8 * nt + 2 * t4]);
 #pragma unroll
                     for (int grp = 0; grp < 2; ++grp) {
@@ -612,18 +694,131 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
         }
         __syncthreads(); // the stage is refilled next
         if constexpr (Quantized) {
-            if (unit + 1 <= hi) {
+            if (unit + 1 <= u1) {
                 ops::cp_wait<0>();
                 __syncthreads(); // every thread's copies into the code stage have landed
                 decode_staged();
             }
         }
     };
+    // A wide CTA's segment boundary before `unit`: each live warp merges its finished segment into the slot's total (the
+    // CTA's first segment, the lane's first unit's, is stored as it is) and starts the next from (-inf, 0, 0).
+    const auto boundary = [&](int unit) {
+        if (warp_live) {
+            float4* const at = slot();
+            if (unit / kSegmentUnits - 1 > first / (kKeyUnit * kSegmentUnits)) {
+                const float4 ml = __ldcg(at + 16 * kWarps * 32);
+                const MergeRow row[2] = {merge_row(ml.x, ml.z, m_row[0], l_row[0]), merge_row(ml.y, ml.w, m_row[1], l_row[1])};
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    const float4 t = __ldcg(at + n * kWarps * 32);
+                    acc[n][0] = merge_value(row[0], t.x, acc[n][0]);
+                    acc[n][1] = merge_value(row[0], t.y, acc[n][1]);
+                    acc[n][2] = merge_value(row[1], t.z, acc[n][2]);
+                    acc[n][3] = merge_value(row[1], t.w, acc[n][3]);
+                }
+                m_row[0] = row[0].m, m_row[1] = row[1].m, l_row[0] = row[0].l, l_row[1] = row[1].l;
+            }
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                __stcg(at + n * kWarps * 32, make_float4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]));
+                acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0F;
+            }
+            __stcg(at + 16 * kWarps * 32, make_float4(m_row[0], m_row[1], l_row[0], l_row[1]));
+            m_row[0] = m_row[1] = neg_inf();
+            l_row[0] = l_row[1] = 0.0F;
+        }
+    };
     const auto far_unit = [&](int unit) { return p_first - unit * kKeyUnit - 63 >= kRelativeExtent; };
-    int unit            = lo;
-    for (; unit <= hi && far_unit(unit); ++unit) { run_unit.template operator()<true>(unit); }
-    for (; unit <= hi; ++unit) { run_unit.template operator()<false>(unit); }
+    // The units in runs (a wide segmented CTA's segments, else one run): far units first (they ascend), then near.
+    int unit = u0;
+    if constexpr (Segments) {
+        for (;;) {
+            const int run_end = segmented ? min(u1, unit / kSegmentUnits * kSegmentUnits + kSegmentUnits - 1) : u1;
+            for (; unit <= run_end && far_unit(unit); ++unit) { run_unit.template operator()<true>(unit); }
+            for (; unit <= run_end; ++unit) { run_unit.template operator()<false>(unit); }
+            if (unit > u1) { break; }
+            boundary(unit);
+        }
+    } else {
+        for (; unit <= u1 && far_unit(unit); ++unit) { run_unit.template operator()<true>(unit); }
+        for (; unit <= u1; ++unit) { run_unit.template operator()<false>(unit); }
+    }
     pdl::trigger_dependents();
+    if (segmented) {
+        // The last segment: merged with the slot's total in registers; then the slot goes back.
+        if (warp_live) {
+            float4* const at = slot();
+            const float4 ml  = __ldcg(at + 16 * kWarps * 32);
+            const MergeRow row[2] = {merge_row(ml.x, ml.z, m_row[0], l_row[0]), merge_row(ml.y, ml.w, m_row[1], l_row[1])};
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                const float4 t = __ldcg(at + n * kWarps * 32);
+                acc[n][0] = merge_value(row[0], t.x, acc[n][0]);
+                acc[n][1] = merge_value(row[0], t.y, acc[n][1]);
+                acc[n][2] = merge_value(row[1], t.z, acc[n][2]);
+                acc[n][3] = merge_value(row[1], t.w, acc[n][3]);
+            }
+            m_row[0] = row[0].m, m_row[1] = row[1].m, l_row[0] = row[0].l, l_row[1] = row[1].l;
+        }
+        __syncthreads();
+        if (tid == 0) { atomicAnd(&a.ws.counters[sm.slot / 32], ~(1U << (sm.slot % 32))); }
+    }
+    if (Segments && split != 0) {
+        // This segment's partial for the warp's rows: record [column][head][segment] (m, l, -, -, acc; `split` records a
+        // column's head, the call's segments), then the tile's last segment CTA merges every segment's in order (a full
+        // visit: the tile's units from the lane's first).
+        const int segment = static_cast<int>(blockIdx.z);
+        const int s_first = a.map.first[lane] / kKeyUnit / kSegmentUnits;
+        const int s_last  = a.map.position[last_col] / kKeyUnit / kSegmentUnits;
+        if (warp_live) {
+#pragma unroll
+            for (int hr = 0; hr < 2; ++hr) {
+                const int col = wc0 + g + 8 * hr;
+                if (col > last_col) { continue; }
+                float* rec = a.ws.stats + ((static_cast<std::size_t>(col) * kHeads + head) * split + segment) * detail::kStatWords;
+                if (t4 == 0) { __stcg(reinterpret_cast<float2*>(rec), make_float2(m_row[hr], l_row[hr])); }
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    __stcg(reinterpret_cast<float2*>(rec + 4 + 8 * n + 2 * t4), make_float2(acc[n][2 * hr], acc[n][2 * hr + 1]));
+                }
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        std::uint32_t* const counter = a.ws.counters + tile * kKvHeads + kv;
+        if (tid == 0) { sm.last = atomicAdd(counter, 1U) == static_cast<unsigned>(s_last - s_first) ? 1 : 0; }
+        __syncthreads();
+        if (sm.last == 0) { return; }
+        __threadfence();
+        if (tid == 0) { *counter = 0U; } // every segment CTA of the tile has counted: ready for the next call
+        if (!warp_live) { return; }
+        // T: segment s_first's partial; then merge(T, P) for each later segment in order.
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+            const int col = min(wc0 + g + 8 * hr, last_col); // a row past the call repeats the last's (never stored)
+            const float* base = a.ws.stats + (static_cast<std::size_t>(col) * kHeads + head) * split * detail::kStatWords;
+            const float2 ml   = __ldcg(reinterpret_cast<const float2*>(base + s_first * detail::kStatWords));
+            m_row[hr] = ml.x, l_row[hr] = ml.y;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                const float2 t = __ldcg(reinterpret_cast<const float2*>(base + s_first * detail::kStatWords + 4 + 8 * n + 2 * t4));
+                acc[n][2 * hr] = t.x, acc[n][2 * hr + 1] = t.y;
+            }
+            for (int s = s_first + 1; s <= s_last; ++s) {
+                const float* rec    = base + s * detail::kStatWords;
+                const float2 p      = __ldcg(reinterpret_cast<const float2*>(rec));
+                const MergeRow merge = merge_row(m_row[hr], l_row[hr], p.x, p.y);
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    const float2 v = __ldcg(reinterpret_cast<const float2*>(rec + 4 + 8 * n + 2 * t4));
+                    acc[n][2 * hr]     = merge_value(merge, acc[n][2 * hr], v.x);
+                    acc[n][2 * hr + 1] = merge_value(merge, acc[n][2 * hr + 1], v.y);
+                }
+                m_row[hr] = merge.m, l_row[hr] = merge.l;
+            }
+        }
+    }
     if (!warp_live) { return; }
     if constexpr (Quantized) {
         if (detail::rotated_pool(a)) { unrotate_rows(acc, t4); }
@@ -654,7 +849,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
 
 } // namespace
 
-void attention_prompt(const AttentionArgs& a, cudaStream_t stream) {
+void attention_prompt(const AttentionArgs& a, cudaStream_t stream, std::int32_t last_position) {
     if (a.columns <= 0 || a.columns > a.ws.capacity || a.host_groups == nullptr || a.groups <= 0) {
         throw std::invalid_argument("inkling2 attention_prompt: 1..capacity columns, its groups on the host");
     }
@@ -705,9 +900,40 @@ void attention_prompt(const AttentionArgs& a, cudaStream_t stream) {
         allow(attention_prompt_kernel<true, true, false, true>, coded_bytes);
         allow(attention_prompt_kernel<true, true, true, false>, q8_bytes);
         allow(attention_prompt_kernel<true, true, true, true>, q8_bytes);
+        allow(attention_prompt_kernel<false, false, false, false, true>, plain_bytes);
+        allow(attention_prompt_kernel<true, false, false, false, true>, coded_bytes);
+        allow(attention_prompt_kernel<true, true, false, false, true>, coded_bytes);
+        allow(attention_prompt_kernel<false, false, false, true, true>, plain_bytes);
+        allow(attention_prompt_kernel<true, false, false, true, true>, coded_bytes);
+        allow(attention_prompt_kernel<true, true, false, true, true>, coded_bytes);
+        allow(attention_prompt_kernel<true, true, true, false, true>, q8_bytes);
+        allow(attention_prompt_kernel<true, true, true, true, true>, q8_bytes);
         return true;
     }();
     (void)attribute;
+    // The SMs, and the CTAs they hold at once, which a wide call's slots must cover (every instance runs one CTA an SM).
+    static const int sms = [] {
+        int device = 0, count = 0, most = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+        const auto occupancy = [&](auto kernel, int bytes) {
+            int blocks = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, kThreads, static_cast<std::size_t>(bytes)));
+            most = std::max(most, blocks);
+        };
+        occupancy(attention_prompt_kernel<false>, plain_bytes);
+        occupancy(attention_prompt_kernel<true>, coded_bytes);
+        occupancy(attention_prompt_kernel<true, true>, coded_bytes);
+        occupancy(attention_prompt_kernel<true, true, true, false>, q8_bytes);
+        occupancy(attention_prompt_kernel<false, false, false, false, true>, plain_bytes);
+        occupancy(attention_prompt_kernel<true, false, false, false, true>, coded_bytes);
+        occupancy(attention_prompt_kernel<true, true, false, false, true>, coded_bytes);
+        occupancy(attention_prompt_kernel<true, true, true, false, true>, q8_bytes);
+        if (count * most > kSlots) {
+            throw std::runtime_error("inkling2 attention_prompt: the GPU holds more CTAs than the merge workspace's slots");
+        }
+        return count;
+    }();
     const bool quantized = detail::quantized_pool(a);
     const bool int8      = a.kv.codec == KvCodec::Int8G64;
     if (reinterpret_cast<std::uintptr_t>(a.layer.relative_table) % 16 != 0) {
@@ -716,15 +942,32 @@ void attention_prompt(const AttentionArgs& a, cudaStream_t stream) {
     // The int8 scores read a full visit's pool. A sliding visit is staged as BF16 in a wide call and reads its own ring in a narrow one, so
     // a window's rows keep the BF16 scores at every width. PV16 runs in every instance.
     const bool q8 = int8 && a.layer.full && a.int8_scores;
-    const dim3 grid(static_cast<unsigned>(tiles.count != 0 ? tiles.count : (a.columns + kTileColumns - 1) / kTileColumns),
-                    kKvHeads);
+    dim3 grid(static_cast<unsigned>(tiles.count != 0 ? tiles.count : (a.columns + kTileColumns - 1) / kTileColumns),
+              kKvHeads);
+    // A full visit runs the Segments instance where a CTA may span segments: positions past the first segment, an unknown
+    // last position, or under capture (a graph replays at other positions). A narrow call (its grid short of the SMs)
+    // of a full visit past one segment runs each segment as CTAs of its own, the same bits; not under capture (a graph
+    // would bake the segment count of this call's positions).
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    const bool capturing = capture != cudaStreamCaptureStatusNone;
+    const bool segmented = a.layer.full &&
+                           (capturing || last_position < 0 || last_position >= kKeyUnit * kSegmentUnits);
+    const int segments = segmented && last_position >= 0 ? last_position / (kKeyUnit * kSegmentUnits) + 1 : 1;
+    // Its records [column][head][segment] fit the workspace's kMaxAttentionColumns x kHeads x kFullSplits.
+    const bool split   = segmented && !capturing && segments >= 2 && a.columns * segments <= kMaxAttentionColumns * kFullSplits &&
+                       static_cast<int>(grid.x) <= kMaxSplitTiles && static_cast<int>(grid.x) * kKvHeads < sms;
+    if (split) { grid.z = static_cast<unsigned>(segments); }
     const pdl::LaunchConfig config{grid, dim3(kThreads),
                                    static_cast<std::size_t>(q8 ? q8_bytes : quantized ? coded_bytes : plain_bytes), stream};
-    const auto kernel = q8             ? (a.pv16 ? attention_prompt_kernel<true, true, true, true> : attention_prompt_kernel<true, true, true, false>)
-                        : !quantized   ? (a.pv16 ? attention_prompt_kernel<false, false, false, true> : attention_prompt_kernel<false>)
-                        : int8         ? (a.pv16 ? attention_prompt_kernel<true, true, false, true> : attention_prompt_kernel<true, true>)
-                                       : (a.pv16 ? attention_prompt_kernel<true, false, false, true> : attention_prompt_kernel<true>);
-    CUDA_CHECK(pdl::launch_consumer(config, kernel, a, tiles));
+    const auto pick = [&]<bool S>() {
+        return q8           ? (a.pv16 ? attention_prompt_kernel<true, true, true, true, S> : attention_prompt_kernel<true, true, true, false, S>)
+               : !quantized ? (a.pv16 ? attention_prompt_kernel<false, false, false, true, S> : attention_prompt_kernel<false, false, false, false, S>)
+               : int8       ? (a.pv16 ? attention_prompt_kernel<true, true, false, true, S> : attention_prompt_kernel<true, true, false, false, S>)
+                            : (a.pv16 ? attention_prompt_kernel<true, false, false, true, S> : attention_prompt_kernel<true, false, false, false, S>);
+    };
+    const auto kernel = segmented ? pick.template operator()<true>() : pick.template operator()<false>();
+    CUDA_CHECK(pdl::launch_consumer(config, kernel, a, tiles, split ? segments : 0));
 }
 
 } // namespace infernix::ops::inkling2

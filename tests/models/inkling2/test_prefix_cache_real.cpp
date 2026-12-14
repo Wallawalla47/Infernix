@@ -29,6 +29,9 @@
 //     default route, DSpark (auto) and the reproducible route.
 // 15. Lineage supersession (INFERNIX_INKLING2_PREFIX_LINEAGE_ONLY runs it alone): with the Host tier full, a
 //     conversation's third turn resumes at its second turn's snapshot, not at the first one it superseded.
+// 16. Past the prompt route's first segment (8,192 keys; attention_prompt.cu): a 10,000-token prompt's continuation
+//     resumed (a narrow call, whose full rows run each segment as CTAs of their own) and cold (its last chunk of 4,096 a
+//     wide call, each CTA walking the segments), BF16 and INT8 pools.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -482,6 +485,15 @@ int main() {
                 check_probe("decoded prefix", infernix::test::resume_probe(engine, long_prompt(engine, 2200, 7), 24, sep),
                             2048);
             }
+        }
+        // 16. Past the first segment.
+        for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64}) {
+            infernix::EngineOptions options = cache_options(artifact, kv, 4096, 4 * 16384);
+            options.max_context             = 16384;
+            infernix::Engine engine         = infernix::test::start_engine(options);
+            const infernix::TokenId sep     = engine.tokenize_text("\n").front();
+            check_probe(std::string("segments ") + infernix::kv_cache_cli_name(kv),
+                        infernix::test::resume_probe(engine, long_prompt(engine, 10000, 31), 0, sep), 9984);
         }
         // 2. Chunks of 100.
         {

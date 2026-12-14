@@ -870,7 +870,9 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     // (2026-11-23, rounds at context 512 / 4096: --q8-weights -0.3 to -1.6 %, --a8-activations -0.03 to -1.4 % at one to
     // eight columns; a BF16 W_o (the default route) was +0.07 / +0.25 % slower at one column, so it waits as before).
     at.trigger_at_entry = q8(a.output);
-    prompt_ ? ik::attention_prompt(at, stream) : ik::attention(at, stream);
+    std::int32_t last_position = -1; // the call's largest position: a narrow prompt call's segment CTAs
+    for (const CallLane& l : call_lanes_) { last_position = std::max(last_position, l.position + l.count - 1); }
+    prompt_ ? ik::attention_prompt(at, stream, last_position) : ik::attention(at, stream);
     mark("attention");
     if (staged) {
         stage_window(s, vs, false, stream);

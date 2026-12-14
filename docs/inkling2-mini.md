@@ -478,7 +478,7 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
 - **The prefix cache** is on by default in `infernix-serve` (the `infernix` CLI runs without it). It
   caches only state computed from prompts, so a continuing turn would resume at the previous prompt's
   end and prefill the previous reply again; the server's idle [next-turn prefill](serving.md#next-turn-prefill)
-  (`--cache-next-turn-ms`, 1 s by default, off on `--lossless`) prefills the reply as the next request will
+  (`--cache-next-turn-ms`, 150 ms by default, off on `--lossless`) prefills the reply as the next request will
   render it once nothing else runs, so the next turn resumes at the history's end. Requests arriving together that share a long prefix (one
   document, different questions) prefill it once: the others wait for the first's snapshot where they
   diverge (four questions on a 122K-token document, 7.5K tokens past its last snapshot: 1.4-2.0 s to

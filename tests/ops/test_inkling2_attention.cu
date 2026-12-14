@@ -1383,13 +1383,18 @@ std::vector<double> q8_row(const std::uint16_t* q) {
 // within half a BF16 ulp of FP64 (scores over the kernel's stored q, r and represented K/V, the bias bf16 of the FP64 sum
 // r.P, which the kernel forms by one BF16 MMA step in FP32, softmax with the sink) plus sigmoid(gate) times (one ulp of the inner BF16 a + 2^-11 of the row's
 // largest |v|: p is rounded to FP16 for P x V) plus 2^-16 of the row's largest |v|; the call as calls of 37, 64 and 49
-// columns from the same initial state gives the same bits; a repeated call the same bits. A quantized full pool
-// (`codec`): the same criteria over its decoded represented values, and the chunked calls' codes and side records the
-// one call's. `P0` moves the call deeper: at 3,000 a full row's first units lie wholly past the relative table (the
-// kernels' far units, no bias), and most units are open (every key visible to every row of a warp).
+// columns from the same initial state gives the same bits, and so do calls of 149 and 1 columns; a repeated call the
+// same bits. A quantized full pool (`codec`): the same criteria over its decoded represented values, and the chunked
+// calls' codes and side records the one call's. `P0` moves the call deeper: at 3,000 a full row's first units lie
+// wholly past the relative table (the kernels' far units, no bias), and most units are open (every key visible to every
+// row of a warp). `First` (the lane's first position) with a P0 past 8,192 puts a full row's keys in several of the
+// prompt route's fixed segments: the 150-column call (its last position unknown, so wide) walks them in one CTA and
+// merges them in its slot, its chunks of at most 64 columns and the same 150 columns with their last position known
+// run each segment as a CTA of its own (the narrow calls), so the chunkings and the split call check the two forms
+// give the same bits.
 void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf16, int P0 = 1000, bool int8_scores = false,
-                 bool pv16 = false) {
-    constexpr int T = 150, First = 37;
+                 bool pv16 = false, int First = 37) {
+    constexpr int T = 150;
     const int pages = ik::staging_ring_pages(T);
     std::mt19937 gen(seed);
     const auto normal = [&](std::size_t n, float sd) {
@@ -1414,12 +1419,15 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
     auto kv_k = normal(kv_words, 1.0F), kv_v = normal(kv_words, 1.0F);
     for (auto& x : kv_v) { x = h16(f(x)); }
     std::vector<int> block_table;
+    // The lane's units from its first position's: pool pages in a shuffled order.
+    const int table_stride = std::max(kTableStride, (P0 + T - 1) / U + 1);
     if (full) {
         std::vector<int> order(kPoolPages);
         for (int i = 0; i < kPoolPages; ++i) { order[i] = i; }
         std::shuffle(order.begin(), order.end(), gen);
-        block_table.assign(kTableStride, -1);
-        for (int b = 0; b <= (P0 + T - 1) / U; ++b) { block_table[b] = order[b]; }
+        block_table.assign(table_stride, -1);
+        check((P0 + T - 1) / U - First / U < kPoolPages, "the prompt case's pool holds the lane's units");
+        for (int b = First / U; b <= (P0 + T - 1) / U; ++b) { block_table[b] = order[b - First / U]; }
     }
     const bool quantized = codec != ik::KvCodec::Bf16;
     const Form kform = key_form(codec), vform = value_form(codec);
@@ -1428,13 +1436,21 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         encode_pool(kform, kv_k, k_side, false);
         encode_pool(vform, kv_v, v_side, true);
     }
-    char kind[64];
-    std::snprintf(kind, sizeof kind, "%s%s%s%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
-                  quantized ? codec_name(codec) : "", P0 != 1000 ? " deep" : "", int8_scores ? " int8 scores" : "", pv16 ? " pv16" : "");
-    char names[3][128];
+    char kind[96];
+    char segments[40] = "";
+    if (full && (P0 + T - 1) / (U * ik::kPromptSegmentUnits) != First / (U * ik::kPromptSegmentUnits)) {
+        std::snprintf(segments, sizeof segments, " segments %d-%d", First / (U * ik::kPromptSegmentUnits),
+                      (P0 + T - 1) / (U * ik::kPromptSegmentUnits));
+    }
+    std::snprintf(kind, sizeof kind, "%s%s%s%s%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
+                  quantized ? codec_name(codec) : "", P0 != 1000 ? " deep" : "", int8_scores ? " int8 scores" : "", pv16 ? " pv16" : "",
+                  segments);
+    char names[5][128];
     std::snprintf(names[0], sizeof names[0], "%s prompt attention vs FP64", kind);
     std::snprintf(names[1], sizeof names[1], "  %s: repeated prompt call", kind);
     std::snprintf(names[2], sizeof names[2], "  %s: calls of 37, 64, 49 = one call", kind);
+    std::snprintf(names[3], sizeof names[3], "  %s: calls of 149, 1 = one call", kind);
+    std::snprintf(names[4], sizeof names[4], "  %s: the call split by segment = one call", kind);
     const auto row_of = [&](int head, int pos) -> std::size_t {
         if (!full) { return ((std::size_t(head) * pages + (pos / U) % pages) * U + pos % U) * D; }
         return ((std::size_t(block_table[pos / U]) * NKV + head) * U + pos % U) * D; // page-major pool
@@ -1464,7 +1480,8 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         std::vector<std::uint8_t> ks, vs;
     };
     // Columns [c0, c0 + n) of the call as one prompt call.
-    const auto run_prompt = [&](int c0, int n) {
+    // `wide`: the call's last position left unknown (-1), so it never splits by segment.
+    const auto run_prompt = [&](int c0, int n, bool wide = false) {
         // The history snapshot: ring rows of positions P0 + c0 - 4 .. - 1 at slots pos & 3.
         const auto kr = download(dkr, kring.size()), vr = download(dvr, vring.size());
         std::vector<std::uint16_t> kh(std::size_t(ik::kHistorySlots) * KVW), vh(kh.size());
@@ -1502,7 +1519,7 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         a.kv.ring_pages     = pages;
         a.kv.lane_stride    = std::int64_t{NKV} * pages * U * D;
         a.kv.table          = full ? dbt : nullptr;
-        a.kv.table_stride   = full ? kTableStride : 0;
+        a.kv.table_stride   = full ? table_stride : 0;
         a.kv.pool_pages     = full ? kPoolPages : 0;
         a.kv.codec          = codec;
         a.kv.k_side         = quantized ? dks : nullptr;
@@ -1512,7 +1529,7 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         a.out               = dout;
         a.int8_scores       = int8_scores;
         a.pv16              = pv16;
-        ik::attention_prompt(a, nullptr);
+        ik::attention_prompt(a, nullptr, wide ? -1 : P0 + c0 + n - 1);
         cuda_check(cudaDeviceSynchronize(), "attention_prompt");
         Got g;
         g.out = download(dout, std::size_t(n) * QW);
@@ -1524,7 +1541,7 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         return g;
     };
     reset();
-    const Got got = run_prompt(0, T);
+    const Got got = run_prompt(0, T, true);
     std::vector<float> keys         = represented(kform, got.kk, got.ks, false);
     const std::vector<float> values = represented(vform, got.vv, got.vs, true);
     // Under int8_scores (full visits over an int8 G64 pool): the keys' exact code x scale (no BF16 rounding) and the rows' quantized q. PV16 (FP16 partials
@@ -1607,7 +1624,7 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
     }
     tally.report();
     reset();
-    const Got again = run_prompt(0, T);
+    const Got again = run_prompt(0, T, true);
     Tally repeat{names[1]};
     repeat.exact(again.out.data(), got.out.data(), got.out.size());
     repeat.report();
@@ -1627,6 +1644,21 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         chunks.exact(part.vs.data(), got.vs.data(), got.vs.size());
     }
     chunks.report();
+    reset();
+    Tally last{names[3]};
+    c0 = 0;
+    for (const int n : {T - 1, 1}) {
+        part = run_prompt(c0, n);
+        last.exact(part.out.data(), got.out.data() + std::size_t(c0) * QW, std::size_t(n) * QW);
+        c0 += n;
+    }
+    last.report();
+    // The same call with its last position known: split by segment where it spans several and fits (else as wide).
+    reset();
+    Tally split{names[4]};
+    const Got known = run_prompt(0, T);
+    split.exact(known.out.data(), got.out.data(), got.out.size());
+    split.report();
     for (void* x : {static_cast<void*>(dq), static_cast<void*>(dr), static_cast<void*>(dk), static_cast<void*>(dv),
                     static_cast<void*>(dsink), static_cast<void*>(dgate), static_cast<void*>(dktaps),
                     static_cast<void*>(dvtaps), static_cast<void*>(dqs), static_cast<void*>(drs), static_cast<void*>(dtable),
@@ -1691,6 +1723,16 @@ INFERNIX_OP_TEST(inkling2_attention) {
         prompt_case(false, seed++, ik::KvCodec::Bf16, 1000 + offset);
         prompt_case(true, seed++, ik::KvCodec::Int8G64, 1000 + offset);
     }
+    // The prompt route's fixed segments (KK-02): calls across the first boundary (key 8,192, a tile's rows on both
+    // sides) in every full instance, and one row over three boundaries (keys from 8,100 to 24,700: far units too).
+    for (const ik::KvCodec codec : {ik::KvCodec::Bf16, ik::KvCodec::Int8G64, ik::KvCodec::Fp8Row, ik::KvCodec::Bf16Packed,
+                                    ik::KvCodec::Vq2}) {
+        prompt_case(true, seed++, codec, 8160, false, false, 8150);
+    }
+    prompt_case(true, seed++, ik::KvCodec::Int8G64, 8160, true, false, 8150);
+    prompt_case(true, seed++, ik::KvCodec::Int8G64, 8160, true, true, 8150);
+    prompt_case(true, seed++, ik::KvCodec::Bf16, 8160, false, true, 8150);
+    prompt_case(true, seed++, ik::KvCodec::Bf16, 24560, false, false, 16300);
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

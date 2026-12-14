@@ -58,6 +58,9 @@ inline constexpr std::int32_t kKeyUnit                = 64;  // a unit of keys: 
 inline constexpr std::int32_t kWindowRingPages        = 17;  // a sliding visit's ring: 17 pages, 1088 positions
 inline constexpr std::int32_t kSlidingSplits          = 18;  // the units a group's columns can touch
 inline constexpr std::int32_t kFullSplits             = 32;
+// The prompt route's full rows fold their keys in fixed absolute segments of this many units (8,192 keys), merged in
+// order (attention_prompt.cu): a row's bits depend on its position alone, and a narrow call's segments run side by side.
+inline constexpr std::int32_t kPromptSegmentUnits     = 128;
 inline constexpr std::int32_t kMaxAttentionLaneColumns = 16; // a group's columns
 inline constexpr std::int32_t kMaxAttentionColumns     = w4a4_moe::kMaxColumns;
 inline constexpr std::int32_t kMaxAttentionLanes       = 8;
@@ -210,7 +213,10 @@ struct AttentionLayer {
 
 // Call scratch for calls of up to `capacity` columns: the final q and r, the splits' statistics of one launch of
 // attention rows (a call's groups run in launches spanning at most kMaxAttentionColumns columns each) and the
-// per-(group, KV head) counters (each last CTA resets its own). Zero the memory once before the first call.
+// per-(group, KV head) counters (each last CTA resets its own). attention_prompt keeps its full rows' segment merges
+// there too: a narrow call's partials in the statistics and a counter per (tile, KV head), a wide call's running totals
+// in slots of the statistics taken from a bitmask in the counters (each CTA clears its bit). Zero the memory once
+// before the first call.
 struct AttentionWorkspace {
     std::int32_t capacity    = 0;
     std::uint16_t* q         = nullptr; // [capacity][24][128]
@@ -271,7 +277,10 @@ void attention(const AttentionArgs& args, cudaStream_t stream);
 // sigmoid(gate)). Other bits than attention()'s; a column's bits depend only on its position and lane. With pv16 each
 // unit's P x V accumulates in FP16 before it joins acc; with int8_scores the score sums of a 64-dim group are exact int32 dots of the
 // row's q codes (ggml_a8.h's codec over the group's 64 values) and the key's stored codes, t = fma(u_1, w_1, fl32(u_0 w_0)), u_g =
-// fl32(I_g sk_g) and w_g = fl32(fl32(d_g / sqrt 128) log2 e), then the bias by one fma.
-void attention_prompt(const AttentionArgs& args, cudaStream_t stream);
+// fl32(I_g sk_g) and w_g = fl32(fl32(d_g / sqrt 128) log2 e), then the bias by one fma. A full row's keys fold in
+// fixed absolute segments of kPromptSegmentUnits units, merged in order (attention_prompt.cu). `last_position`, the
+// call's largest position, lets a narrow call run its segments side by side; -1 (unknown): every CTA walks its units
+// (the same bits).
+void attention_prompt(const AttentionArgs& args, cudaStream_t stream, std::int32_t last_position = -1);
 
 } // namespace infernix::ops::inkling2

@@ -3324,14 +3324,17 @@ from it. A snapshot's state image is about 200 MB beside 2 MiB of KV a 64-token 
 from the SSD is slower than its prefill and the source choice re-prefills it (by the cost model at 2 GB/s, below about
 2,800 tokens on the default route; on `--lossless`, whose prefill runs at about 340 to 450 tokens a second, it prefers the read
 at any length). `--cache-tool-hold-secs` is not built for Inkling 2 yet and is refused. The
-[next-turn prefill](#next-turn-prefill) is on by default after 1 s idle (`--cache-next-turn-ms 1000`; off with
+[next-turn prefill](#next-turn-prefill) is on by default after 150 ms idle (`--cache-next-turn-ms 150`; off with
 `--lossless`, whose prefill units take seconds): the cache keeps only prompt-computed state, so without it every
 next turn prefills the previous reply again, and the pass prefills the history on the prompt route, whose bits do
 not depend on where a call starts, so a turn resumed from it gives an uncached run's output on every route. On a
-~122K-token document with a ~1.2K-token reply, the next turn's first token came at 159 ms against 200-221 ms
-without the pass when it arrived after the pass, and at 258-288 ms when it arrived while the pass ran (it waits
-for the pass's unit, then resumes in a narrow call): hence the 1 s quiet period, longer than Qwen3.5's 150 ms, so
-an agent that answers within a second never meets a running pass.
+cached ~122K-token document with replies of 590-1,275 tokens, a next turn sent 0.2 s after the reply reached its
+first token in 53-87 ms with the pass against 141-155 ms without it, and in 50-53 ms either way 1.1 s and 3 s after.
+A turn that meets a running pass waits for its unit (the whole reply, a wide call of about 130 ms for 1K tokens),
+then resumes in a narrow call, 26 ms since the prompt route's
+[segments](maintainer/inkling2_mini-design.md#93-prefill); a turn arriving just as the pass starts was not
+measured. Until 2026-12-14 the default was 1 s: before the segments, a turn arriving while the pass ran took
+258-288 ms against 201-221 ms without it.
 
 ### Next-turn prefill
 
@@ -3344,7 +3347,7 @@ so every next turn recomputes the previous reply. After each reply that ended on
 token or stop string; not one cut by its limit or cancelled), the server renders the conversation
 with that reply appended as its next request will (the request's template options; a tool result
 follows a reply that calls tools, a user turn any other), and once the server has had nothing to run
-for `--cache-next-turn-ms` (default 150 ms; Inkling 2 1 s), prefills that history into the prefix cache as an
+for `--cache-next-turn-ms` (default 150 ms), prefills that history into the prefix cache as an
 internal request. The next request then resumes at the history's end (on `--reproducible`, at the
 grid position at or before it, so its output still equals an uncached run's).
 
@@ -3364,14 +3367,14 @@ grid position at or before it, so its output still equals an uncached run's).
   the reply's end (94 % of continuing turns in a Dense8 replay), and on `--reproducible` a turn resumed
   from the pass's grid snapshot did not equal an uncached run, so `--reproducible` and `--lossless`
   refuse a non-zero `--cache-next-turn-ms` there.
-- Inkling 2: on after 1 s (off on `--lossless`). Its cache keeps only prompt-computed state, so every next turn
+- Inkling 2: on after 150 ms (off on `--lossless`). Its cache keeps only prompt-computed state, so every next turn
   needs the pass. The unit a request waits out is the pass's whole prefill call: the reply (up to a 4,096-token call,
   ~0.67 s at 122K context, derived from the prompt route's timing), after which a turn of that conversation resumes
-  in a narrow call (~125 ms at 122K). Measured on a ~122K-token document with ~1.2K-token replies sent back with
-  their reasoning, at a 150 ms quiet period: the next turn's first token 159 ms against 200-221 ms without the pass
-  when it came after the pass, 258-288 ms when it came during it; hence the 1 s default. At 1 s: a turn 0.2 s after
-  the reply level with no pass (no pass starts: 355 / 202 ms both), 1.1 s after it (the pass running) 194-213
-  against 196-213 ms (+7.5 % at worst), 3 s after it 158-159 against 200-228 ms (-21 to -30 %).
+  in a narrow call (26 ms at 122K since the prompt route's segments, 2026-12-14; ~125 ms before). Measured on a
+  cached ~122K-token document with 590-1,275-token replies sent back with their reasoning (2026-12-14, two servers an
+  arm): a turn 0.2 s after the reply 53-87 ms at 150 ms against 141-155 ms at 1 s, 1.1 s and 3 s after it 50-53 ms
+  either way. Until then the default was 1 s: before the segments, a turn that came during the pass took 258-288 ms
+  against 201-221 ms without it (2026-11-26).
 
 Speculative backends preserve protocol output shapes, stop behavior, and usage accounting. If a stop
 truncates a multi-token MTP, DFlash or DFlash2 round, the Engine commits the exact accepted target prefix so

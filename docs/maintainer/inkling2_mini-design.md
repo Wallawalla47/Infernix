@@ -683,11 +683,13 @@ form Qwen3.8-Flash-Next's binding takes:
   conversations each on a cached ~122K-token document, ~0.7-1.2K-token replies): turn 2's first token 159 ms against
   200-221 ms without the pass when it came 3 s after the reply, but 258-288 ms against 201-221 ms when it came 0.2 s
   after (it waits for the running pass's unit, the whole reply, then resumes in a narrow call, ~125 ms at 122K). So
-  the quiet period defaults to 1 s here (Qwen3.5's 150 ms): a client answering within it never meets a pass; one
-  arriving in the next ~0.2 s (the reply's prefill at 122K) still does. Measured at 1 s (each phase its own
-  question): 0.2 s after the reply level with no pass (355 / 202 ms both), 1.1 s after it 194-213 against 196-213 ms
-  (+7.5 % at worst), 3 s after it 158-159 against 200-228 ms (−21 to −30 %). The gain reaches clients that send the
-  reply back as rendered (its reasoning included). Off by default on `--lossless`.
+  the quiet period defaulted to 1 s (measured at 1 s: 0.2 s after the reply level with no pass, 355 / 202 ms both;
+  1.1 s after it 194-213 against 196-213 ms, +7.5 % at worst; 3 s after it 158-159 against 200-228 ms, −21 to −30 %).
+  Since §9.3's segments (2026-12-14) the narrow resume takes 26 ms at 122K, and the default is Qwen3.5's 150 ms
+  again (candidates KK-03; two servers an arm, 590-1,275-token replies on a cached ~122K document): a turn 0.2 s after
+  the reply 53-87 ms at 150 ms against 141-155 ms at 1 s, 50-53 ms either way 1.1 s and 3 s after. A turn arriving
+  just as the pass starts still waits for its unit (~130 ms for 1K tokens; not measured). The gain reaches clients
+  that send the reply back as rendered (its reasoning included). Off by default on `--lossless`.
 - **Not built yet**: tool-call holds and prefetching for waiting requests.
 
 Sizes: an image is 190 MiB with BF16 windows, 107 MiB with INT8 windows (by default every profile but `bf16` and
@@ -1038,12 +1040,40 @@ route's int8 instance's decoder: the codes widened under a constant exponent and
 words by HMUL2 and a key's by one packed conversion, no per-value integer conversion; bit-equal to `decode_unit`'s int8
 path (the `inkling2_kv_decode` op test, exhaustively). Same bits (4,096-column calls after 0, 32,768 and 118,784
 positions hash as before); attention 38.1 → 37.5, 161.6 → 152.2 and 464.3 → 432.3 ms, the calls 204.7 → 204.3,
-329.6 → 320.2 and 631.8 → 599.9 ms (the forward test's prefill profile, INT8 pools, ABBA). The narrow calls stay slow: a call of one tile is 8 CTAs (the KV heads), each walking
-every key unit before it, ~0.9 us a key at 122K (attention 114.7 ms of the one-column call), so a resumed request's
-first token at long context waits ~125 ms for its last call, and units narrower than a wave of tiles lose prefill rate
-(§14.5). Splitting a row's keys into fixed absolute segments merged in order would keep calls width-invariant, but at a
-cost: wide calls would merge in place (a second accumulator set, past the kernel's registers) or write per-segment
-partials (0.4-1.5 GB of workspace at 240K for a 4,096-column call); not built.
+329.6 → 320.2 and 631.8 → 599.9 ms (the forward test's prefill profile, INT8 pools, ABBA). The narrow calls were slow: a call of one tile is 8 CTAs (the KV heads), each walking every key unit before it,
+~0.9 us a key at 122K (attention 114.7 ms of the one-column call), so a resumed request's first token at long context
+waited ~125 ms for its last call, and units narrower than a wave of tiles lose prefill rate (§14.5).
+
+**Fixed absolute segments** (2026-12-14, candidates KK-02). A full visit's keys fold in fixed absolute segments of
+`kPromptSegmentUnits` = 128 units (8,192 keys), each from (-inf, 0, 0), merged in ascending order: an empty partial is
+skipped, else m = max, c = ex2(m_part - m) for each side, l and acc by one fma of the two scaled sides. A row's bits
+depend on its position alone, whatever the call's width:
+- A wide call's CTA walks its units as before and, at each segment's end, merges the finished segment into a slot of
+  the workspace's statistics (480 slots of 17 float4 a thread, taken from a bitmask in the counters and given back at
+  the CTA's end; the GPU's resident CTAs must not exceed the slots, checked once). The last segment merges in registers.
+- A narrow call (its grid short of the SMs, at most 16 tiles, its records [column][head][segment] within the
+  workspace's 128 x 32: 273 columns at 122K, 136 at 240K; not under capture) runs each segment as CTAs of its own
+  (grid z) that store their partials; each tile's last CTA (a counter per tile and KV head) merges them in order.
+- `Segments` is a template parameter: the plain instances, which sliding visits and calls inside one segment run, are
+  the earlier kernel (their SASS identical to it); a full visit runs the Segments instances where its CTAs may span
+  segments (a last position past 8,191, unknown, or a capture, whose graph replays at other positions).
+
+Bits: rows at positions of 8,192 and more on full layers change on the default and reproducible prompt routes (a
+different fold order); every other row, and the lossless route, is unchanged. The op test's chunkings (37, 64, 49;
+149, 1) and the same 150 columns split by segment equal the wide call bit for bit in every pool format, with
+segments 0-1 and 1-3. Measured (the forward test's prefill profile, RTX 5090, INT8 pools with the default route's int8
+scores, N B B N against the build before, 2026-12-14): one column after 122,000 positions 81.1 -> 18.9 ms (attention
+72.5 -> 10.3), 64 columns 89.6 -> 26.3, 147 columns 93.1 -> 39.3; 512 columns (wide: past the narrow records) 108.1 ->
+109.2 (+1.1 %), 4,096 columns after 118,784 432.1 -> 436.0 (+0.9 %) and after 32,768 239.2 -> 240.4 (+0.5 %); BF16
+pools one column 100.4 -> 20.1 ms, 4,096 after 32,768 259.1 -> 260.2 (+0.4 %). The wide costs were measured with
+plain instances first compiled from new expressions (0.4-1.8 % slower than the kernel before, the same bits); with
+them compiled from the earlier kernel's own expressions (their SASS identical), the wide costs stayed (512 columns
++1.5 %, 4,096 after 118,784 +1.0 % and after 32,768 +0.6 %, BF16 +0.4 %; one column -76.6 %, 147 columns -57.9 %;
+the same bits as before): they are the Segments instances' slot merges on full layers.
+Served (the owner's INT8 configuration, a continuing turn on a cached ~111K prompt, two each): 8 new tokens 135.9 ->
+70.3 ms to the first token, 32 new tokens 125.9 -> 79.8 (the 128-token turns, 133-147 columns, ran the wide form
+before the narrow records' bound took them: 127.0 -> 138.8). Rejected before: per-segment partials for every call
+(0.4-1.5 GB at 240K) and a second accumulator set (past the registers); the slots need neither.
 
 ### 9.4 Formats
 
@@ -1995,7 +2025,8 @@ its prefill's own device time rose 13.6 % (8,900 → 7,685 tokens a second, the 
 the prefill ran slower in the smaller units, not just interleaved (likely, unverified: a unit of ~900 columns at 115K
 fills 120 of the prompt kernel's CTAs, under one wave on 170 SMs; §9.3's grid is the call's 64-column tiles × the KV
 heads). Slower overall for a fairer share, so not adopted (candidates PF-01); a prompt kernel that splits a row's keys
-(the narrow call's own fix) would remove the reason.
+would remove the reason. §9.3's split by segment (2026-12-14) does not: it takes calls of at most 4,096 column-segments
+(273 columns at 122K), not these ~900-column units.
 
 ### 14.6 Prompts that arrive together (prefill groups)
 

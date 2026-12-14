@@ -52,7 +52,7 @@ using detail::kv_row;
 using detail::neg_inf;
 
 constexpr unsigned kAll        = 0xFFFFFFFFU;
-constexpr int kStatWords       = 132;
+using detail::kStatWords;
 constexpr int kAccOffset       = 4;
 constexpr float kClipQK        = kQkClipThreshold;
 constexpr float kClipR         = kRelativeClipThreshold;

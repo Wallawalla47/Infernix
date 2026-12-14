@@ -47,7 +47,7 @@ constexpr const char* kNoNgramArchive =
     "sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own "
     "history: --ngram-draft-tokens)";
 // The idle next-turn prefill's default quiet period (--cache-next-turn-ms; see normalize's note).
-constexpr std::chrono::milliseconds kInkling2NextTurnPrefillQuiet{1000};
+constexpr std::chrono::milliseconds kInkling2NextTurnPrefillQuiet{150};
 
 void report(const EngineOptions& options, const std::string& text) {
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s", text.c_str());
@@ -488,11 +488,15 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         // Idle-time prefill of finished turns (hybrid-prefix-cache-spec §7.9): the cache keeps prompt-computed state
         // only, so a next turn would otherwise prefill the previous reply again; the pass prefills it on the prompt
         // route, whose bits do not depend on where a call starts, so a turn resumed from it equals an uncached run. The
-        // default quiet is 1 s, not Qwen3.5's 150 ms: a turn that arrives while the pass runs waits for its unit (the
-        // whole reply) and then resumes in a narrow call, which costs ~125 ms at 122K (2026-11-26, a ~1.2K-token reply
-        // on a 122K document: 258-288 ms to the first token against 201-221 ms without the pass at a 0.2 s pause, 159
-        // against 200-221 ms at 3 s). Off by default on --lossless: the pass yields at a prefill unit, which that route
-        // (340-450 tokens a second) takes seconds to finish.
+        // default quiet is Qwen3.5's 150 ms. From 2026-11-26 it was 1 s: a turn arriving while the pass ran waited for
+        // its unit (the whole reply), then resumed in a narrow call of ~125 ms at 122K (258-288 ms to the first token
+        // against 201-221 ms without the pass at a 0.2 s pause). The prompt route's segments (2026-12-14) made the
+        // narrow resume fast (26 ms at 122K; the pass itself, the whole reply, stays a wide call of ~130 ms for 1K
+        // tokens): on a cached 122K document with replies of 590-1,275 tokens, a turn 0.2 s after the reply took 53-87
+        // ms at 150 ms against 141-155 ms at 1 s (which prefilled the reply in the turn), and 50-53 ms either way at
+        // 1.1 and 3 s. Not measured: a turn arriving just as the pass starts, which waits for its unit (at most ~130 ms
+        // for 1K tokens) before the 26 ms resume. Off by default on --lossless: the pass yields at a prefill unit,
+        // which that route (340-450 tokens a second) takes seconds to finish.
         hybrid.next_turn_prefill_quiet = hybrid.next_turn_prefill_quiet.value_or(
             options.lossless ? std::chrono::milliseconds{0} : kInkling2NextTurnPrefillQuiet);
         refuse(hybrid.next_turn_prefill_quiet->count() < 0 ||

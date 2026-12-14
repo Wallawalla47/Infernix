@@ -21,6 +21,8 @@ inline constexpr int kQWidth     = kHeads * kD;      // 3072
 inline constexpr int kRWidth     = kHeads * kRelDim; // 384
 inline constexpr float kInvSqrtD = static_cast<float>(0.08838834764831845);
 inline constexpr float kLog2e    = static_cast<float>(1.4426950408889634);
+// A split's statistics record in AttentionWorkspace::stats: m, l, two unused words, acc[128].
+inline constexpr int kStatWords  = 132;
 
 __device__ __forceinline__ float neg_inf() { return canon::f32_from_bits(0xFF800000U); }
 
