@@ -1093,6 +1093,7 @@ public:
     }
 
     MemorySummary memory() const noexcept;
+    std::uint64_t kv_mapped_bytes() const noexcept;
 
     // RuntimeStats::memory (the prefix cache's Host and SSD tiers are the Engine's to fill).
     MemoryUsage memory_usage() const noexcept;

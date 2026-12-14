@@ -830,6 +830,14 @@ void ProgramImpl::release_all() noexcept {
     }
 }
 
+// The KV pool's device bytes, whichever backing holds it: an elastic range, a topped-up range (which maps even the floor)
+// or one allocation. memory() and memory_usage() both read it (candidates EA-08).
+std::uint64_t ProgramImpl::kv_mapped_bytes() const noexcept {
+    if (kv_vmm_) { return kv_vmm_->mapped_bytes(); }
+    if (kv_top_up_vmm_) { return kv_top_up_vmm_->mapped_bytes(); }
+    return kv_backing_.bytes;
+}
+
 MemorySummary ProgramImpl::memory() const noexcept {
     MemorySummary out;
     out.max_context             = options_.max_context;
@@ -837,7 +845,7 @@ MemorySummary ProgramImpl::memory() const noexcept {
     out.kv_capacity_page_groups = kv_pages_;
     out.kv_capacity_max_page_groups = kv_pages_;
     out.kv_cache                = options_.kv_cache;
-    out.kv_payload_bytes        = kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes;
+    out.kv_payload_bytes        = kv_mapped_bytes();
     out.workspace_logical_peak_bytes = work_capacity_;
     const std::uint64_t weights = parameters_.model.device_weight_bytes();
     out.weights                 = ArenaMemorySummary{weights, weights, weights};
@@ -885,9 +893,7 @@ MemoryUsage ProgramImpl::memory_usage() const noexcept {
     out.device.workspace        = work_capacity_;
     out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;
     out.device.cuda_graphs      = graph_set_.bytes > 0 ? static_cast<std::uint64_t>(graph_set_.bytes) : 0;
-    out.device.kv               = kv_vmm_ ? kv_vmm_->mapped_bytes()
-                                  : kv_top_up_vmm_ ? kv_top_up_vmm_->mapped_bytes()
-                                                   : kv_backing_.bytes;
+    out.device.kv               = kv_mapped_bytes();
     if (const std::uint32_t backed = kv_vmm_ ? pool_->backed_pages() : pool_->capacity_pages(); backed != 0) {
         // The pages only the prefix cache holds are its part (each page's share of the pool with its tables).
         const std::uint64_t page      = out.device.kv / backed;

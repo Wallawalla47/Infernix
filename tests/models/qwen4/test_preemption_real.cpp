@@ -428,6 +428,15 @@ int run_auto_pool(const char* artifact, const char* ngram) {
         const infernix::GenerationResult result = handles[i].wait();
         failures += check(result.generated_token_ids.size() == 32, "request " + std::to_string(i) + " completes");
     }
+    // Candidates EA-08: the topped-up pool's mapped range (its floor included) is the KV payload, in the summary the
+    // CLI and the request log read as in the runtime statistics' memory view.
+    const std::uint64_t payload = engine.memory_summary().kv_payload_bytes;
+    const infernix::MemoryUsage::Device device = engine.runtime_stats().memory.device;
+    std::printf("  KV payload %llu MiB; runtime memory KV %llu + prefix %llu MiB\n",
+                static_cast<unsigned long long>(payload >> 20U), static_cast<unsigned long long>(device.kv >> 20U),
+                static_cast<unsigned long long>(device.prefix >> 20U));
+    failures += check(payload != 0, "the summary reports the topped-up pool's KV payload");
+    failures += check(payload == device.kv + device.prefix, "the summary's payload is the runtime memory's KV and prefix");
     return failures;
 }
 
