@@ -10,6 +10,14 @@ the scope it was entered from instead of copying its variables, and a `for` loop
 element by element through one Jinja2-style `loop` object. `{% break %}` and `{% continue %}` follow
 Jinja2's loop-controls extension, including its compile-time refusal outside a loop.
 
+Values follow Jinja2 3.1.6 where the base did not: `attribute=` filters (`map`, `selectattr`,
+`rejectattr`, `sort`, `min`, `max`) share one dotted-path resolver with integer parts and the
+`default` fallback, and `select`/`reject` take a test, not an attribute; `sort`, `min`, `max` and
+`dictsort` fold case unless `case_sensitive`; mappings compare by content in any key order;
+`%` takes the divisor's sign; `int` and `float` convert the whole text. Integers are exact int64:
+arithmetic that leaves int64 is a template error (Jinja2 would widen it), `int` of a number
+outside int64 gives its default, and an int/float comparison is exact, never through a double.
+
 Unicode case data is generated from Unicode 17.0.0 `SpecialCasing.txt` and
 `DerivedCoreProperties.txt`, under [UNICODE-LICENSE](UNICODE-LICENSE):
 

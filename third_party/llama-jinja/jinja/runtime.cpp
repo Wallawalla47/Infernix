@@ -268,34 +268,66 @@ value binary_expression::execute_impl(context& ctx) {
     // Float operations
     if ((is_val<value_int>(left_val) || is_val<value_float>(left_val)) &&
         (is_val<value_int>(right_val) || is_val<value_float>(right_val))) {
-        double a = left_val->as_float();
-        double b = right_val->as_float();
-        if (kind == operation::add || kind == operation::subtract || kind == operation::multiply) {
-            double res    = (kind == operation::add) ? a + b : (kind == operation::subtract) ? a - b : a * b;
-            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
-                return mk_val<value_float>(res);
-            } else {
-                return mk_val<value_int>(static_cast<int64_t>(res));
+        const bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
+        if (kind == operation::less || kind == operation::greater ||
+            kind == operation::greater_equal || kind == operation::less_equal) {
+            // exact over int64, and for a mixed int/float pair; a NaN orders as nothing
+            const int order = numeric_order(*left_val, *right_val);
+            switch (kind) {
+            case operation::less: return mk_val<value_bool>(order == -1);
+            case operation::greater: return mk_val<value_bool>(order == 1);
+            case operation::greater_equal: return mk_val<value_bool>(order == 0 || order == 1);
+            default: return mk_val<value_bool>(order == -1 || order == 0);
             }
-        } else if (kind == operation::divide) {
-            return mk_val<value_float>(a / b);
-        } else if (kind == operation::modulo) {
-            double rem    = std::fmod(a, b);
-            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
+        } else if (!is_float &&
+                   (kind == operation::add || kind == operation::subtract ||
+                    kind == operation::multiply || kind == operation::modulo)) {
+            // integer arithmetic is exact over int64; a result outside it is an error
+            const int64_t a = left_val->val_int;
+            const int64_t b = right_val->val_int;
+            int64_t res     = 0;
+            bool overflow   = false;
+            if (kind == operation::add) {
+                overflow = b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b;
+                res      = overflow ? 0 : a + b;
+            } else if (kind == operation::subtract) {
+                overflow = b > 0 ? a < INT64_MIN + b : a > INT64_MAX + b;
+                res      = overflow ? 0 : a - b;
+            } else if (kind == operation::multiply) {
+                if (a > 0) {
+                    overflow = b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a;
+                } else {
+                    overflow = b > 0 ? a < INT64_MIN / b : a != 0 && b < INT64_MAX / a;
+                }
+                res = overflow ? 0 : a * b;
+            } else {
+                // Python's modulo: the result takes the divisor's sign
+                if (b == 0) throw std::runtime_error("integer modulo by zero");
+                res = b == -1 ? 0 : a % b;
+                if (res != 0 && (res < 0) != (b < 0)) res += b;
+            }
+            if (overflow) {
+                throw std::runtime_error("Integer overflow in operation " + op.value);
+            }
+            return mk_val<value_int>(res);
+        } else {
+            const double a = left_val->as_float();
+            const double b = right_val->as_float();
+            if (kind == operation::add) return mk_val<value_float>(a + b);
+            if (kind == operation::subtract) return mk_val<value_float>(a - b);
+            if (kind == operation::multiply) return mk_val<value_float>(a * b);
+            if (kind == operation::divide) return mk_val<value_float>(a / b);
+            if (kind == operation::modulo) {
+                if (b == 0.0) throw std::runtime_error("float modulo by zero");
+                double rem = std::fmod(a, b);
+                // Python's modulo: the result takes the divisor's sign, a zero too
+                if (rem == 0.0) {
+                    rem = std::copysign(0.0, b);
+                } else if ((rem < 0.0) != (b < 0.0)) {
+                    rem += b;
+                }
                 return mk_val<value_float>(rem);
-            } else {
-                return mk_val<value_int>(static_cast<int64_t>(rem));
             }
-        } else if (kind == operation::less) {
-            return mk_val<value_bool>(a < b);
-        } else if (kind == operation::greater) {
-            return mk_val<value_bool>(a > b);
-        } else if (kind == operation::greater_equal) {
-            return mk_val<value_bool>(a >= b);
-        } else if (kind == operation::less_equal) {
-            return mk_val<value_bool>(a <= b);
         }
     }
 
@@ -505,6 +537,9 @@ value unary_expression::execute_impl(context& ctx) {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
+            if (operand_val->as_int() == INT64_MIN) {
+                throw std::runtime_error("Integer overflow in operation -");
+            }
             return mk_val<value_int>(-operand_val->as_int());
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());

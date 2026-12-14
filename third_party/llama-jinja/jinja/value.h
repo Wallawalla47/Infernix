@@ -236,25 +236,55 @@ struct value_equality {
 // primitive value types
 //
 
+// The order of two numeric values (ints, floats, booleans): -1, 0, 1, or numeric_unordered when
+// a NaN is involved. Integers compare exactly over int64, a mixed int/float pair exactly too.
+constexpr int numeric_unordered = 2;
+
+inline int order_int_float(int64_t i, double f) noexcept {
+    if (std::isnan(f)) return numeric_unordered;
+    if (f >= 9223372036854775808.0) return -1;
+    if (f < -9223372036854775808.0) return 1;
+    const double floor_f = std::floor(f);
+    const auto fi        = static_cast<int64_t>(floor_f);
+    if (i != fi) return i < fi ? -1 : 1;
+    return f > floor_f ? -1 : 0;
+}
+
+inline int numeric_order(const value_t& a, const value_t& b) noexcept {
+    const bool a_float = (a.kinds() & kind_float) != 0;
+    const bool b_float = (b.kinds() & kind_float) != 0;
+    if (!a_float && !b_float) return a.val_int < b.val_int ? -1 : a.val_int > b.val_int ? 1 : 0;
+    if (a_float && b_float) {
+        return a.val_flt < b.val_flt ? -1 : a.val_flt > b.val_flt ? 1
+               : a.val_flt == b.val_flt                           ? 0
+                                                                  : numeric_unordered;
+    }
+    if (b_float) return order_int_float(a.val_int, b.val_flt);
+    const int flipped = order_int_float(b.val_int, a.val_flt);
+    return flipped == numeric_unordered ? flipped : -flipped;
+}
+
+// A float as an integer: truncated, saturated at the int64 range, 0 for NaN and infinities.
+inline int64_t float_to_int(double v) noexcept {
+    if (!std::isfinite(v)) return 0;
+    if (v >= 9223372036854775808.0) return INT64_MAX;
+    if (v < -9223372036854775808.0) return INT64_MIN;
+    return static_cast<int64_t>(v);
+}
+
 struct value_int_t : public value_t {
     static constexpr std::uint32_t kind = kind_int;
 
     value_int_t(int64_t v) {
         val_int = v;
-        val_flt = float_of(v);
-    }
-
-    static double float_of(int64_t v) noexcept {
-        const double result = static_cast<double>(v);
-        return static_cast<int64_t>(result) != v ? (v < 0 ? -INFINITY : INFINITY) : result;
+        val_flt = static_cast<double>(v);
     }
 
     // The hash of the integer v. A float or boolean equal to an integer hashes as that integer.
     static hasher hash_of(int64_t v) noexcept {
         static const std::size_t type_hash = typeid(value_int_t).hash_code();
-        const double flt                   = float_of(v);
         hasher hash;
-        hash.update(&type_hash, sizeof(type_hash)).update(&v, sizeof(v)).update(&flt, sizeof(flt));
+        hash.update(&type_hash, sizeof(type_hash)).update(&v, sizeof(v));
         return hash;
     }
 
@@ -276,17 +306,10 @@ struct value_int_t : public value_t {
 
     virtual bool is_hashable() const override { return true; }
 
-    virtual hasher unique_hash() const noexcept override {
-        static const std::size_t type_hash = typeid(value_int_t).hash_code();
-        hasher hash;
-        hash.update(&type_hash, sizeof(type_hash))
-            .update(&val_int, sizeof(val_int))
-            .update(&val_flt, sizeof(val_flt));
-        return hash;
-    }
+    virtual hasher unique_hash() const noexcept override { return hash_of(val_int); }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        return other.is_numeric() && numeric_order(*this, other) == 0;
     }
 
     virtual bool nonequal(const value_t& other) const override {
@@ -301,7 +324,7 @@ struct value_float_t : public value_t {
 
     value_float_t(double v) {
         val_flt = v;
-        val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
+        val_int = float_to_int(v);
     }
 
     std::uint32_t kinds() const noexcept override { return kind; }
@@ -323,20 +346,20 @@ struct value_float_t : public value_t {
     virtual bool is_hashable() const override { return true; }
 
     virtual hasher unique_hash() const noexcept override {
-        if (static_cast<double>(val_int) == val_flt) {
+        // a float equal to an integer hashes as that integer
+        if (val_flt >= -9223372036854775808.0 && val_flt < 9223372036854775808.0 &&
+            std::floor(val_flt) == val_flt) {
             return value_int_t::hash_of(val_int);
         } else {
             static const std::size_t type_hash = typeid(value_float_t).hash_code();
             hasher hash;
-            hash.update(&type_hash, sizeof(type_hash))
-                .update(&val_int, sizeof(val_int))
-                .update(&val_flt, sizeof(val_flt));
+            hash.update(&type_hash, sizeof(type_hash)).update(&val_flt, sizeof(val_flt));
             return hash;
         }
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        return other.is_numeric() && numeric_order(*this, other) == 0;
     }
 
     virtual bool nonequal(const value_t& other) const override {
@@ -414,7 +437,7 @@ struct value_bool_t : public value_t {
     virtual hasher unique_hash() const noexcept override { return value_int_t::hash_of(val_int); }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        return other.is_numeric() && numeric_order(*this, other) == 0;
     }
 
     virtual bool nonequal(const value_t& other) const override {
@@ -526,7 +549,7 @@ struct value_array_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() &&
+        return typeid(*this) == typeid(other) &&
                std::equal(val_arr.begin(), val_arr.end(), other.val_arr.begin(),
                           other.val_arr.end(), value_equivalence());
     }
@@ -581,15 +604,19 @@ struct value_object_t : public value_t {
     }
 
     // The value stored under an (already checked) key, or null.
-    value* find_value(const value& key) {
+    const value* find_value(const value& key) const {
         if (index) {
             const auto found = index->find(key);
             return found == index->end() ? nullptr : &found->second;
         }
-        for (auto& pair : val_obj) {
+        for (const auto& pair : val_obj) {
             if (*pair.first == *key) return &pair.second;
         }
         return nullptr;
+    }
+
+    value* find_value(const value& key) {
+        return const_cast<value*>(std::as_const(*this).find_value(key));
     }
 
     value_object_t(const std::map<value, value>& obj) {
@@ -699,21 +726,31 @@ struct value_object_t : public value_t {
 
     virtual hasher unique_hash() const noexcept override {
         auto hash = hasher(typeid(*this));
+        // equal objects hash alike whatever their insertion order: sum the entries' hashes
+        size_t sum = 0;
         for (const auto& [key, val] : val_obj) {
             // must use digest to prevent problems from "concatenation" property of hasher
             // for ex. hash of key="ab", value="c" should be different from key="a", value="bc"
+            hasher entry;
             const size_t key_hash = key->unique_hash().digest();
             const size_t val_hash = val->unique_hash().digest();
-            hash.update(&key_hash, sizeof(key_hash));
-            hash.update(&val_hash, sizeof(val_hash));
+            entry.update(&key_hash, sizeof(key_hash));
+            entry.update(&val_hash, sizeof(val_hash));
+            sum += entry.digest();
         }
+        hash.update(&sum, sizeof(sum));
         return hash;
     }
 protected:
+    // Equal when both hold the same keys with equal values, whatever the insertion order.
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() &&
-               std::equal(val_obj.begin(), val_obj.end(), other.val_obj.begin(),
-                          other.val_obj.end(), value_equivalence());
+        if (typeid(*this) != typeid(other) || val_obj.size() != other.val_obj.size()) return false;
+        const auto& peer = static_cast<const value_object_t&>(other);
+        for (const auto& [key, val] : val_obj) {
+            const value* found = peer.find_value(key);
+            if (!found || !(*val == **found)) return false;
+        }
+        return true;
     }
 };
 

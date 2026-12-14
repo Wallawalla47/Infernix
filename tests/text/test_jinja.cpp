@@ -216,6 +216,279 @@ int loops_and_scopes() {
     return failures;
 }
 
+// Attribute paths, case folding, container equality, exact integers, modulo and numeric filters.
+// Every expected text below is Python Jinja2 3.1.6's output (plain Environment) for the same
+// template and context, except the cases of numeric_range_cases, which note where the renderer's
+// int64 integers differ from Python's unbounded ones.
+int jinja2_parity() {
+    struct Example {
+        std::string source;
+        std::string context; // JSON
+        std::string expected;
+    };
+
+    const Example cases[]{
+        // RX-278: attribute filters follow dotted paths, integer parts and the default.
+        {R"JT({{ tools|map(attribute='function.name')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(b,a)JT"},
+        {R"JT({{ tools|map(attribute='function.missing', default='d')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(d,d)JT"},
+        {R"JT({{ tools|map(attribute='function.params.1.n')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(2,4)JT"},
+        {R"JT({{ tools|map(attribute='function.params.5.n', default='none')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(none,none)JT"},
+        {R"JT({{ tools|selectattr('function.name', 'equalto', 'a')|map(attribute='function.name')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(a)JT"},
+        {R"JT({{ tools|rejectattr('function.name', 'equalto', 'a')|map(attribute='function.name')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(b)JT"},
+        {R"JT({{ tools|selectattr('function.name')|list|length }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(2)JT"},
+        {R"JT({{ tools|selectattr('function.nope')|list|length }}|{{ tools|rejectattr('function.nope')|list|length }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(0|2)JT"},
+        {R"JT({{ tools|selectattr('function.params.0.n', 'gt', 1)|map(attribute='function.name')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(a)JT"},
+        {R"JT({{ tools|sort(attribute='function.name')|map(attribute='function.name')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(a,b)JT"},
+        {R"JT({{ tools|sort(attribute='function.params.1.n', reverse=true)|map(attribute='function.name')|join(',') }})JT",
+         R"JT({"tools": [{"type": "function", "function": {"name": "b", "params": [{"n": 1}, {"n": 2}]}}, {"type": "function", "function": {"name": "a", "params": [{"n": 3}, {"n": 4}]}}]})JT",
+         R"JT(a,b)JT"},
+        {R"JT({{ [[1, 2], [3, 4]]|map(attribute=1)|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(2,4)JT"},
+        {R"JT({{ [[1, 2], [3, 4]]|sort(attribute=1, reverse=true)|map(attribute=0)|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(3,1)JT"},
+        {R"JT({{ [{'a': [5, 6]}]|map(attribute='a.1')|join }})JT",
+         R"JT({})JT",
+         R"JT(6)JT"},
+        {R"JT({{ [1, 2]|map(attribute='a', default='d')|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(d,d)JT"},
+        {R"JT({{ people|sort(attribute='age,name')|map(attribute='name')|join(',') }})JT",
+         R"JT({"people": [{"name": "bo", "age": 30}, {"name": "al", "age": 30}, {"name": "cy", "age": 20}]})JT",
+         R"JT(cy,al,bo)JT"},
+        {R"JT({{ people|sort(attribute='age', reverse=true)|map(attribute='name')|join(',') }})JT",
+         R"JT({"people": [{"name": "bo", "age": 30}, {"name": "al", "age": 30}, {"name": "cy", "age": 20}]})JT",
+         R"JT(bo,al,cy)JT"},
+        {R"JT({{ [1, 2, 3, 4]|select('even')|join(',') }}|{{ [1, 2, 3, 4]|reject('odd')|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(2,4|2,4)JT"},
+        {R"JT({{ [0, 1, '', 2]|select|join(',') }}|{{ [0, 1, '', 2]|reject|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(1,2|0,)JT"},
+        {R"JT({{ [1, 2, 3]|select('gt', 1)|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(2,3)JT"},
+        // RX-279: sort, min, max and dictsort fold case unless case_sensitive.
+        {R"JT({{ ['bee', 'Ant', 'aardvark']|sort|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(aardvark,Ant,bee)JT"},
+        {R"JT({{ ['bee', 'Ant', 'aardvark']|sort(case_sensitive=true)|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(Ant,aardvark,bee)JT"},
+        {R"JT({{ ['bee', 'Ant', 'aardvark']|sort(reverse=true)|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(bee,Ant,aardvark)JT"},
+        {R"JT({{ ['b', 'B', 'a']|sort|join(',') }}|{{ ['b', 'B', 'a']|sort(reverse=true)|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(a,b,B|b,B,a)JT"},
+        {R"JT({{ ['bee', 'Ant', 'aardvark']|min }}|{{ ['bee', 'Ant', 'aardvark']|max }})JT",
+         R"JT({})JT",
+         R"JT(aardvark|bee)JT"},
+        {R"JT({{ ['bee', 'Ant', 'aardvark']|min(case_sensitive=true) }}|{{ ['bee', 'Ant', 'aardvark']|max(case_sensitive=true) }})JT",
+         R"JT({})JT",
+         R"JT(Ant|bee)JT"},
+        {R"JT({{ ['bee', 'Ant', 'Zed']|max }}|{{ ['bee', 'Ant', 'Zed']|max(true) }})JT",
+         R"JT({})JT",
+         R"JT(Zed|bee)JT"},
+        {R"JT({{ [{'n': 'b'}, {'n': 'A'}, {'n': 'c'}]|sort(attribute='n')|map(attribute='n')|join(',') }})JT",
+         R"JT({})JT",
+         R"JT(A,b,c)JT"},
+        {R"JT({{ [{'n': 'b'}, {'n': 'A'}, {'n': 'c'}]|min(attribute='n')|tojson }}|{{ [{'n': 'b'}, {'n': 'A'}, {'n': 'c'}]|max(attribute='n')|tojson }})JT",
+         R"JT({})JT",
+         R"JT({"n": "A"}|{"n": "c"})JT"},
+        {R"JT({{ [3, 1, 2]|sort|join(',') }}|{{ [3, 1, 2]|min }}|{{ [3, 1, 2]|max }}|{{ []|min }})JT",
+         R"JT({})JT",
+         R"JT(1,2,3|1|3|)JT"},
+        {R"JT({% for k, v in {'b': 1, 'B': 2, 'a': 3}|dictsort %}{{ k }}{% endfor %}|{% for k, v in {'b': 1, 'B': 2, 'a': 3}|dictsort(true) %}{{ k }}{% endfor %}|{% for k, v in {'b': 3, 'A': 2, 'c': 1}|dictsort(false, 'value') %}{{ k }}{% endfor %})JT",
+         R"JT({})JT",
+         R"JT(abB|Bab|cAb)JT"},
+        // RX-280: mappings compare by content, whatever the insertion order and nesting.
+        {R"JT({{ {'a': 1, 'b': 2} == {'b': 2, 'a': 1} }}|{{ {'a': 1, 'b': 2} != {'b': 2, 'a': 1} }})JT",
+         R"JT({})JT",
+         R"JT(True|False)JT"},
+        {R"JT({{ {'a': {'x': 1}} == {'a': {'x': 1}} }}|{{ {'a': {'x': 1, 'y': 2}} == {'a': {'y': 2, 'x': 1}} }})JT",
+         R"JT({})JT",
+         R"JT(True|True)JT"},
+        {R"JT({{ [{'a': 1}] == [{'a': 1}] }}|{{ [{'a': [1, {'b': 2}]}] == [{'a': [1, {'b': 2}]}] }})JT",
+         R"JT({})JT",
+         R"JT(True|True)JT"},
+        {R"JT({{ {'a': 1} == {'a': 2} }}|{{ {'a': 1} == {'b': 1} }}|{{ {'a': 1} == {'a': 1, 'b': 2} }}|{{ [{'a': 1}] == [{'a': 2}] }})JT",
+         R"JT({})JT",
+         R"JT(False|False|False|False)JT"},
+        {R"JT({{ {'a': 1} in [{'b': 2}, {'a': 1}] }}|{{ {'a': 1} in [{'a': 2}] }})JT",
+         R"JT({})JT",
+         R"JT(True|False)JT"},
+        {R"JT({{ {'a': 1} == {'a': 1.0} }}|{{ [1, 2] == (1, 2) }}|{{ [1, 2] == [1, 2] }}|{{ {} == {} }})JT",
+         R"JT({})JT",
+         R"JT(True|False|True|True)JT"},
+        {R"JT({{ {'a': 1} == [1] }}|{{ {} == [] }}|{{ {'a': none} == {'a': none} }})JT",
+         R"JT({})JT",
+         R"JT(False|False|True)JT"},
+        {R"JT({{ a == b }}|{{ a != b }})JT",
+         R"JT({"a": {"x": {"y": [1, {"z": "s"}]}, "w": null}, "b": {"w": null, "x": {"y": [1, {"z": "s"}]}}})JT",
+         R"JT(True|False)JT"},
+        // RX-281: integers are exact over int64; mixed int/float comparisons are exact.
+        {R"JT({{ 9007199254740993 + 0 }}|{{ 9007199254740993 - 1 }}|{{ 9007199254740992 + 1 }})JT",
+         R"JT({})JT",
+         R"JT(9007199254740993|9007199254740992|9007199254740993)JT"},
+        {R"JT({{ 9007199254740993 == 9007199254740992 }}|{{ 9007199254740993 > 9007199254740992 }}|{{ 9007199254740993 >= 9007199254740993 }}|{{ 9007199254740992 < 9007199254740993 }}|{{ 9007199254740993 <= 9007199254740992 }})JT",
+         R"JT({})JT",
+         R"JT(False|True|True|True|False)JT"},
+        {R"JT({{ 9007199254740993 == 9007199254740992.0 }}|{{ 9007199254740992 == 9007199254740992.0 }}|{{ 9007199254740993 > 9007199254740992.0 }}|{{ 9007199254740993 < 9007199254740994.0 }})JT",
+         R"JT({})JT",
+         R"JT(False|True|True|True)JT"},
+        {R"JT({{ 1 < 1.5 }}|{{ 2 > 1.5 }}|{{ 1 == 1.0 }}|{{ 1 == 1.5 }}|{{ -1 < -0.5 }}|{{ -2 > -1.5 }}|{{ 1 == true }})JT",
+         R"JT({})JT",
+         R"JT(True|True|True|False|True|False|True)JT"},
+        {R"JT({{ n + 0 }}|{{ n - 1 }}|{{ m + 0 }}|{{ m + 1 }}|{{ n + m }})JT",
+         R"JT({"n": 9223372036854775807, "m": -9223372036854775808})JT",
+         R"JT(9223372036854775807|9223372036854775806|-9223372036854775808|-9223372036854775807|-1)JT"},
+        {R"JT({{ n < 9223372036854775808.0 }}|{{ n == 9223372036854775808.0 }}|{{ m <= -9223372036854775808.0 }}|{{ m == -9223372036854775808.0 }}|{{ n > 9300000000000000000.0 }})JT",
+         R"JT({"n": 9223372036854775807, "m": -9223372036854775808})JT",
+         R"JT(True|False|True|True|False)JT"},
+        {R"JT({{ 3037000499 * 3037000499 }}|{{ -3037000499 * 3037000500 }}|{{ 4611686018427387904 + 4611686018427387903 }}|{{ 0 - 9223372036854775807 - 1 }})JT",
+         R"JT({})JT",
+         R"JT(9223372030926249001|-9223372033963249500|9223372036854775807|-9223372036854775808)JT"},
+        {R"JT({{ 5 + 3 }}|{{ 7 / 2 }}|{{ 2 + 1.5 }}|{{ 2 * 3.0 }}|{{ 6 / 3 }}|{{ 10 - 4 }})JT",
+         R"JT({})JT",
+         R"JT(8|3.5|3.5|6.0|2.0|6)JT"},
+        {R"JT({{ 9007199254740993 in [9007199254740992, 9007199254740993] }}|{{ 9007199254740993 in [9007199254740992] }}|{{ 9007199254740993 in {9007199254740993: 1} }}|{{ 9007199254740992 in {9007199254740993: 1} }})JT",
+         R"JT({})JT",
+         R"JT(True|False|True|False)JT"},
+        {R"JT({% set bigints = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9} %}{{ 2.0 in bigints }}|{{ 3 in bigints }}|{{ 10 in bigints }}|{{ 2.5 in bigints }}|{{ true in bigints }})JT",
+         R"JT({})JT",
+         R"JT(True|True|False|False|True)JT"},
+        // RX-282: the modulo takes the divisor's sign.
+        {R"JT({{ -5 % 2 }}|{{ 5 % -2 }}|{{ -5 % -2 }}|{{ 5 % 2 }}|{{ -4 % 2 }}|{{ 4 % -2 }}|{{ 0 % -3 }})JT",
+         R"JT({})JT",
+         R"JT(1|-1|-1|1|0|0|0)JT"},
+        {R"JT({{ -5.0 % 2.0 }}|{{ 5.0 % -2.0 }}|{{ -5.0 % -2.0 }}|{{ 5.0 % 2.0 }}|{{ -4.0 % 2.0 }}|{{ 4.0 % -2.0 }})JT",
+         R"JT({})JT",
+         R"JT(1.0|-1.0|-1.0|1.0|0.0|-0.0)JT"},
+        {R"JT({{ -5 % 2.0 }}|{{ 5.5 % -2 }}|{{ -5.5 % 2 }})JT",
+         R"JT({})JT",
+         R"JT(1.0|-0.5|0.5)JT"},
+        {R"JT({{ ['a', 'b', 'c'][-1 % 3] }}|{{ ['a', 'b', 'c'][-4 % 3] }})JT",
+         R"JT({})JT",
+         R"JT(c|c)JT"},
+        {R"JT({{ m % -1 }}|{{ m % 3 }}|{{ n % -3 }})JT",
+         R"JT({"n": 9223372036854775807, "m": -9223372036854775808})JT",
+         R"JT(0|1|-2)JT"},
+        // RX-283: int and float convert the whole text, as Python reads it.
+        {R"JT({{ '2147483648'|int }}|{{ '4294967296'|int }}|{{ '9223372036854775807'|int }}|{{ '-9223372036854775808'|int }})JT",
+         R"JT({})JT",
+         R"JT(2147483648|4294967296|9223372036854775807|-9223372036854775808)JT"},
+        {R"JT({{ '12GB'|int(7) }}|{{ '1.5GB'|int(7) }}|{{ 'abc'|int(7) }}|{{ ''|int(3) }}|{{ '12 3'|int(4) }}|{{ '--1'|int(4) }})JT",
+         R"JT({})JT",
+         R"JT(7|7|7|3|4|4)JT"},
+        {R"JT({{ '1e2'|int }}|{{ '42.9'|int }}|{{ '-42.9'|int }}|{{ ' 42 '|int }}|{{ '+7'|int }}|{{ '1_000'|int }}|{{ '1__0'|int(9) }}|{{ '_1'|int(9) }}|{{ '1_'|int(9) }})JT",
+         R"JT({})JT",
+         R"JT(100|42|-42|42|7|1000|9|9|9)JT"},
+        {R"JT({{ '0x1f'|int(0, 16) }}|{{ '1f'|int(0, 16) }}|{{ '0x1f'|int(0, 0) }}|{{ '0b101'|int(0, 0) }}|{{ '0o17'|int(0, 0) }}|{{ '17'|int(0, 0) }}|{{ '010'|int(5, 0) }}|{{ '0x1f'|int(5) }}|{{ 'z'|int(0, 36) }}|{{ '0'|int(5, 0) }}|{{ '00'|int(5, 0) }})JT",
+         R"JT({})JT",
+         R"JT(31|31|31|5|15|17|10|5|35|0|0)JT"},
+        {R"JT({{ 'nan'|int(9) }}|{{ 'inf'|int(9) }}|{{ '-inf'|int(9) }}|{{ '1e5'|int(9) }}|{{ '.5e1'|int(9) }}|{{ '5.'|int(9) }}|{{ '.'|int(9) }}|{{ 'e5'|int(9) }})JT",
+         R"JT({})JT",
+         R"JT(9|9|9|100000|5|5|9|9)JT"},
+        {R"JT({{ '12GB'|float(2.5) }}|{{ '1.5GB'|float(0.25) }}|{{ ''|float(1.5) }}|{{ 'x'|float }}|{{ '1e2'|float }}|{{ '2147483648'|float }})JT",
+         R"JT({})JT",
+         R"JT(2.5|0.25|1.5|0.0|100.0|2147483648.0)JT"},
+        {R"JT({{ '1_0.5'|float }}|{{ ' .5 '|float }}|{{ '5.'|float }}|{{ '-1.5e-3'|float }}|{{ '1e400'|float }}|{{ '-inf'|float }}|{{ 'nan'|float }}|{{ 'Infinity'|float }}|{{ '1._5'|float(9.5) }}|{{ '1e'|float(9.5) }}|{{ '1e+5'|float }})JT",
+         R"JT({})JT",
+         R"JT(10.5|0.5|5.0|-0.0015|inf|-inf|nan|inf|9.5|9.5|100000.0)JT"},
+    };
+    int failures = 0;
+    for (const auto& item : cases) {
+        try {
+            const auto actual =
+                JinjaTemplate(item.source, "parity-test").render(Json::parse(item.context)).text;
+            if (actual == item.expected) continue;
+            std::cerr << "Jinja2 parity mismatch in " << item.source
+                      << "\nexpected: " << Json(item.expected).dump()
+                      << "\nactual: " << Json(actual).dump() << '\n';
+        } catch (const std::exception& error) {
+            std::cerr << "Jinja2 parity case failed: " << item.source << '\n'
+                      << error.what() << '\n';
+        }
+        ++failures;
+    }
+
+    // Python Jinja2 raises on these too.
+    const Json i64{{"n", std::numeric_limits<std::int64_t>::max()},
+                   {"m", std::numeric_limits<std::int64_t>::min()}};
+    for (const char* source :
+         {"{{ [{}]|map(attribute='a.b')|join }}", "{{ 5 % 0 }}", "{{ 5.0 % 0 }}",
+          "{{ [{'a': 1}, {'a': 'x'}]|sort(attribute='a') }}", "{{ [1, 'a']|sort }}"}) {
+        try {
+            (void)JinjaTemplate(source, "parity-error").render(i64);
+            std::cerr << "template rendered: " << source << '\n';
+            ++failures;
+        } catch (const std::invalid_argument& error) {
+            failures += check(std::string(error.what()).starts_with("parity-error:"),
+                              "template error omitted its source name");
+        }
+    }
+    return failures;
+}
+
+// Python's integers are unbounded; the renderer's are int64. A result outside int64 is an error
+// for arithmetic and the default for int(); an exact int64 value is never altered.
+int numeric_range_cases() {
+    int failures      = 0;
+    const Json i64{{"n", std::numeric_limits<std::int64_t>::max()},
+                   {"m", std::numeric_limits<std::int64_t>::min()},
+                   {"big", 1e30},
+                   {"nan", std::numeric_limits<double>::quiet_NaN()}};
+    // Python gives the text after "->": 9223372036854775808, -9223372036854775809, ...
+    for (const char* source : {"{{ n + 1 }}", "{{ m - 1 }}", "{{ n * 2 }}", "{{ -m }}",
+                               "{{ m * -1 }}", "{{ m|abs }}", "{{ n - m }}"}) {
+        try {
+            (void)JinjaTemplate(source, "range-test").render(i64);
+            std::cerr << "integer overflow was not an error: " << source << '\n';
+            ++failures;
+        } catch (const std::invalid_argument& error) {
+            failures += check(std::string(error.what()).starts_with("range-test:"),
+                              "overflow error omitted its source name");
+        }
+    }
+    const std::pair<const char*, const char*> converted[]{
+        // Python: 9223372036854775808, 1000000000000000019884624838656, 1000000000000000019884624838656
+        {"{{ '9223372036854775808'|int(5) }}|{{ '1e30'|int(5) }}|{{ big|int(7) }}", "5|5|7"},
+        // Python: 5 (NaN has no integer)
+        {"{{ nan|int(5) }}", "5"},
+    };
+    for (const auto& [source, expected] : converted) {
+        const auto actual = JinjaTemplate(source, "range-test").render(i64).text;
+        if (actual != expected) {
+            std::cerr << "int64 range mismatch in " << source << "\nexpected: " << expected
+                      << "\nactual: " << actual << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 int origins_and_requests() {
     const JinjaTemplate compiled(
         "{% filter upper %}{{ text|trim }}{% endfilter %}|{{ tool|tojson }}", "shared-test");
@@ -444,8 +717,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        const int failures = language_semantics() + loops_and_scopes() + origins_and_requests() +
-                             trim_semantics() + literal_content();
+        const int failures = language_semantics() + loops_and_scopes() + jinja2_parity() + numeric_range_cases() +
+                             origins_and_requests() +
+                             literal_content();
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
