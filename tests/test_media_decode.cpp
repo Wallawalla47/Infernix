@@ -120,7 +120,10 @@ void expect_pixel(const infernix::media::decode::Image& image, int x, int y,
         const int actual = image.rgb[offset + static_cast<std::size_t>(channel)];
         if (actual < expected[static_cast<std::size_t>(channel)] - tolerance ||
             actual > expected[static_cast<std::size_t>(channel)] + tolerance) {
-            throw std::runtime_error("decoded JPEG pixel mismatch");
+            throw std::runtime_error("decoded pixel mismatch at (" + std::to_string(x) + ", " + std::to_string(y) +
+                                     ") channel " + std::to_string(channel) + ": " + std::to_string(actual) +
+                                     ", expected " + std::to_string(expected[static_cast<std::size_t>(channel)]) +
+                                     " +- " + std::to_string(tolerance));
         }
     }
 }
@@ -580,19 +583,39 @@ void test_anamorphic_geometry() {
     }
 }
 
-// RX-287: the same encoded samples tagged BT.709 and SMPTE 170M convert to the RGB FFmpeg gives each tag.
+// RX-287: the same encoded samples tagged BT.709 and SMPTE 170M convert with their tag's matrix. The expected RGB is
+// FFmpeg 8.1's scale filter (plain bilinear) for each tag; the decoder's interpolated chroma and accurate rounding,
+// and swscale's own versions (6.1 on Ubuntu 24.04), move a channel by a few levels, while the two matrices differ by
+// up to 23. Each clip must lie within 4 of its own tag's RGB and nearer it than the other tag's.
 void test_yuv_matrix_tags() {
     namespace md = infernix::media::decode;
-    const std::array<std::pair<std::string_view, const std::array<std::array<int, 3>, 4>*>, 2> clips = {{
+    using Expected = std::array<std::array<int, 3>, 4>;
+    const std::array<std::pair<std::string_view, const Expected*>, 2> clips = {{
         {video_png_fixtures::colour_709_mkv, &video_png_fixtures::colour_709_expected},
         {video_png_fixtures::colour_601_mkv, &video_png_fixtures::colour_601_expected}}};
     const std::array<std::array<int, 2>, 4> points = {{{4, 4}, {12, 4}, {4, 12}, {12, 12}}};
-    for (const auto& [encoded, expected] : clips) {
-        const auto bytes = decode_base64(encoded);
-        const md::Video video = md::decode_video(bytes, {}, 2.0, 1, 4);
+    for (std::size_t clip = 0; clip < clips.size(); ++clip) {
+        const Expected& own   = *clips[clip].second;
+        const Expected& other = *clips[1 - clip].second;
+        const md::Video video = md::decode_video(decode_base64(clips[clip].first), {}, 2.0, 1, 4);
         if (video.frames.size() != 1) { throw std::runtime_error("colour clip: not one frame"); }
+        int own_distance = 0, other_distance = 0;
+        std::string seen;
         for (std::size_t i = 0; i < points.size(); ++i) {
-            expect_pixel(video.frames[0], points[i][0], points[i][1], (*expected)[i], 2);
+            const md::Image& image    = video.frames[0];
+            const std::size_t offset = (static_cast<std::size_t>(points[i][1]) * image.width + points[i][0]) * 3;
+            for (std::size_t c = 0; c < 3; ++c) {
+                const int actual = image.rgb[offset + c];
+                own_distance += std::abs(actual - own[i][c]);
+                other_distance += std::abs(actual - other[i][c]);
+                seen += std::to_string(actual) + (c < 2 ? "," : " ");
+            }
+            expect_pixel(video.frames[0], points[i][0], points[i][1], own[i], 4);
+        }
+        if (own_distance >= other_distance) {
+            throw std::runtime_error(std::string(clip == 0 ? "BT.709" : "SMPTE 170M") + " clip decoded as " + seen +
+                                     "is not nearer its own matrix (" + std::to_string(own_distance) + " vs " +
+                                     std::to_string(other_distance) + ")");
         }
     }
 }
