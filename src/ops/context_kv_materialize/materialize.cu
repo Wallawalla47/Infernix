@@ -473,6 +473,16 @@ bool launch_projection(const Tensor& context, const Tensor& positions, const Ten
     constexpr int kKWarps = H % 512 == 0 ? 8 : 4;
     switch (route) {
     case Route::KSplit16:
+        // Qwen4-35B-A3B's DFlash2 drafter (H 2,048, two KV heads) in decode: at most 8 columns fill one 8-column
+        // fragment, so the 16-column tile's second fragment is pure waste (candidates RX-189). Same scratch, K warps,
+        // scale order and epilogue; the envelope decides, never the committed counts.
+        if constexpr (H == 2048) {
+            if (device_layers.kv_heads == 2 && envelope.max_count * context.ne[2] <= 8) {
+                launch_grouped<H, 8, kKWarps>(context, positions, counts, state_slots, device_layers, envelope,
+                                              key_scratch, stream);
+                return true;
+            }
+        }
         launch_grouped<H, 16, kKWarps>(context, positions, counts, state_slots, device_layers, envelope,
                                        key_scratch, stream);
         return true;
