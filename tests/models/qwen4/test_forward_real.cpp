@@ -6,6 +6,7 @@
 //       [--routes OUT.bin] [--blocks OUT.bin]
 //   infernix_qwen4_forward_real_test TOKENS --dump-logits OUT.bin [--chunk N] [--kv KV]
 //       [--dump-from P] [TOKENS --dump-logits OUT.bin [--chunk N] [--kv KV] [--dump-from P]]...
+//       [--expert-b16-prompt]
 //   infernix_qwen4_forward_real_test TOKENS --cpu-columns [--kv KV]
 //   infernix_qwen4_forward_real_test TOKENS --decode-widths [--kv KV]
 //   infernix_qwen4_forward_real_test TOKENS --trim-last-layer [--default-fast-paths [--drop-fast-path NAME]...]
@@ -33,7 +34,11 @@
 // them in Strata's --dump-logits layout (int32 vocabulary, int32 rows, then one FP32 row per
 // position) and prints the perplexity. With --dump-from P only positions from P on are written and
 // scored (long texts: the logits of every position would not fit on disk). Several such texts are
-// scored in order with one model load. --rope-yarn-factor F, anywhere, loads the model with that text
+// scored in order with one model load. --expert-b16-prompt, anywhere, runs the dump's prefill calls on the
+// 16-bit experts' prompt class (ForwardFastPaths::expert_b16_prompt), as an Engine whose routed experts stay
+// resident runs them on every route but the lossless one: the reference infernix_qwen4_score_real_test judges such
+// an Engine against (the experts are still read from the pinned bank; where they live changes no arithmetic).
+// --rope-yarn-factor F, anywhere, loads the model with that text
 // YaRN factor (contexts up to the native positions times F); --expert-a4-activations, anywhere, runs
 // the routed experts of FP4-Local or Qwen4-35B-A3B with 4-bit activations; and
 // --stream-experts, anywhere, leaves the expert banks in the artifact and reads each layer's records
@@ -1232,8 +1237,13 @@ int main(int argc, char** argv) {
         // FP4-Local's optional 4-bit expert activations).
         models::LoadOptions load;
         bool a8_activations = false;
+        bool b16_prompt     = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
+            if (arg == "--expert-b16-prompt") {
+                b16_prompt = true;
+                continue;
+            }
             if (arg == "--rope-yarn-factor") {
                 if (i + 1 >= argc) { throw std::invalid_argument("--rope-yarn-factor needs a value"); }
                 load.rope_yarn_factor = std::stof(argv[++i]);
@@ -1330,6 +1340,7 @@ int main(int argc, char** argv) {
             }
         }
         const bool scoring = !jobs.front().dump_path.empty();
+        if (b16_prompt && !scoring) { throw std::invalid_argument("--expert-b16-prompt applies to --dump-logits"); }
         for (const Job& job : jobs) {
             if (job.dump_path.empty() != !scoring || (jobs.size() > 1 && job.dump_path.empty())) {
                 throw std::invalid_argument("several token lists are scored only, each with its own --dump-logits");
@@ -1364,7 +1375,9 @@ int main(int argc, char** argv) {
                 const auto n                = static_cast<std::int32_t>(tokens.size());
                 const std::int32_t context  = std::max<std::int32_t>(256, (n + 63) / 64 * 64);
                 const std::int32_t chunk    = std::min(job.chunk, n);
-                Harness harness(parameters, device, context, chunk, 1, job.kv);
+                q4::execution::ForwardFastPaths fast{};
+                fast.expert_b16_prompt = b16_prompt;
+                Harness harness(parameters, device, context, chunk, 1, job.kv, fast);
                 DeviceBuffer logits(vocab * chunk * sizeof(float));
                 std::ofstream out(job.dump_path, std::ios::binary);
                 const std::int32_t from      = std::min(job.dump_from, n);
