@@ -160,6 +160,8 @@ INFERNIX_OP_TEST(inkling2_vision) {
     qkv_case(1, 3);    // the class token alone
     qkv_case(49, 5);   // 3 x 4 cells
     qkv_case(4097, 7); // 32 x 32 cells
+    // Either side of the row-kernel threshold (vision.cu: a block a row from kRowsKernelMinRows).
+    for (const int tokens : {129, 257, 513, 1025, 2049}) { qkv_case(tokens, static_cast<std::uint32_t>(tokens)); }
     // A 5,120-square picture: 128 x 128 cells of four patches and the class token, 65,537 rows, past one launch's
     // 65,535 (candidates RX-83: the launch failed, and CUDA_CHECK aborts).
     qkv_case(65537, 19);
