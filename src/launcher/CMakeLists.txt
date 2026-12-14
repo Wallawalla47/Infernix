@@ -4,20 +4,7 @@
 set(INFERNIX_LAUNCHER_UI ${PROJECT_SOURCE_DIR}/apps/launcher/assets/index.html.gz)
 set(INFERNIX_LAUNCHER_CATALOG ${PROJECT_SOURCE_DIR}/apps/launcher/catalog.json)
 set(INFERNIX_LAUNCHER_ASSETS ${CMAKE_BINARY_DIR}/generated/launcher_assets.cpp)
-set(_launcher_asset_inputs ${PROJECT_SOURCE_DIR}/cmake/EmbedLauncherAssets.cmake ${INFERNIX_LAUNCHER_CATALOG})
-if(EXISTS ${INFERNIX_LAUNCHER_UI})
-  list(APPEND _launcher_asset_inputs ${INFERNIX_LAUNCHER_UI})
-endif()
-add_custom_command(
-  OUTPUT ${INFERNIX_LAUNCHER_ASSETS}
-  COMMAND ${CMAKE_COMMAND}
-          -DUI=${INFERNIX_LAUNCHER_UI}
-          -DCATALOG=${INFERNIX_LAUNCHER_CATALOG}
-          -DOUT=${INFERNIX_LAUNCHER_ASSETS}
-          -P ${PROJECT_SOURCE_DIR}/cmake/EmbedLauncherAssets.cmake
-  DEPENDS ${_launcher_asset_inputs}
-  COMMENT "Embedding the launcher's web UI and catalog"
-  VERBATIM)
+infernix_embed_launcher_assets(${INFERNIX_LAUNCHER_ASSETS} ${INFERNIX_LAUNCHER_UI} ${INFERNIX_LAUNCHER_CATALOG})
 
 add_library(infernix_launcher STATIC
   ablation.cpp

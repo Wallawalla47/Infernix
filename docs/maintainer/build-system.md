@@ -101,7 +101,11 @@ build steps (the Linux `PDFIUM_ROOT` path, the configure line's version), which 
 `cmake/Dependencies.cmake` discovers system CUDA, Threads, FFmpeg, libjpeg, conditional curl and optional PDFium, and
 exposes the repository-pinned JSON/HTTP headers and conditional spdlog library. External include
 requirements follow their consuming targets. `cmake/InfernixTargets.cmake` provides private
-project includes and the two CUDA archive policies.
+project includes, the two CUDA archive policies, the Windows runtime DLL staging and the launcher's embedded
+assets. The apps' DLLs (FFmpeg, libjpeg, curl, PDFium) are staged beside them on every build of an app, so a
+staged DLL that went missing or changed upstream is copied again without a relink; the launcher's web UI bundle
+is optional, and adding or removing it after configure re-runs CMake on the next build, which embeds it or builds
+the launcher without a UI.
 
 `src/CMakeLists.txt` explicitly enters the component directories. Each component's
 `CMakeLists.txt` owns its targets, dependency visibility and compile properties:

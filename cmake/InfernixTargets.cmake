@@ -67,12 +67,49 @@ function(infernix_stage_runtime_dlls target)
     endif()
     return()
   endif()
-  # TARGET_FILE_DIR is the directory the linker actually wrote the executable to: apps/<Config>/
-  # under a multi-config generator (Visual Studio), apps/ under a single-config one (Ninja).
-  add_custom_command(TARGET ${target} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      ${_infernix_rt_dlls} "$<TARGET_FILE_DIR:${target}>"
-    COMMENT "Staging runtime DLLs (ffmpeg/curl) next to ${target}"
+  # One staging target for the directory the caller's executables are written to (<binary dir>/<Config>/ under a
+  # multi-config generator, <binary dir>/ under a single-config one), which every build of one of them runs:
+  # copy_if_different leaves current DLLs alone and stages a missing or changed one again (candidates RX-205: a
+  # post-link copy ran only when the executable relinked). The executables do not depend on its files, so nothing
+  # relinks for it. (A generator expression naming the executable would make the staging depend on it: a cycle.)
+  get_property(_infernix_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(_infernix_multi_config)
+    set(_infernix_app_dir "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+  else()
+    set(_infernix_app_dir "${CMAKE_CURRENT_BINARY_DIR}")
+  endif()
+  string(MD5 _infernix_dir_key "${CMAKE_CURRENT_BINARY_DIR}")
+  string(SUBSTRING "${_infernix_dir_key}" 0 12 _infernix_dir_key)
+  set(_infernix_stage infernix_stage_runtime_dlls_${_infernix_dir_key})
+  if(NOT TARGET ${_infernix_stage})
+    add_custom_target(${_infernix_stage}
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_infernix_app_dir}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_infernix_rt_dlls} "${_infernix_app_dir}"
+      COMMENT "Staging runtime DLLs (ffmpeg/curl) in ${CMAKE_CURRENT_BINARY_DIR}"
+      VERBATIM)
+  endif()
+  add_dependencies(${target} ${_infernix_stage})
+endfunction()
+
+# The launcher's embedded web UI and download catalog (src/launcher): a custom command writing the C++ source `out`
+# from `ui` (gzip-compressed HTML, optional: a tree without it builds a launcher that says it has no UI) and
+# `catalog`, by cmake/EmbedLauncherAssets.cmake. Whether `ui` exists is part of the build graph (candidates RX-204):
+# CONFIGURE_DEPENDS re-checks it on every build, so adding or removing it after configure re-runs CMake, and the
+# command names it only while it exists, so the source is written again either way.
+function(infernix_embed_launcher_assets out ui catalog)
+  file(GLOB _infernix_ui_present CONFIGURE_DEPENDS "${ui}")
+  set(_infernix_inputs "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedLauncherAssets.cmake" "${catalog}")
+  set(_infernix_ui_arg "")
+  if(_infernix_ui_present)
+    list(APPEND _infernix_inputs "${ui}")
+    set(_infernix_ui_arg "${ui}")
+  endif()
+  add_custom_command(
+    OUTPUT "${out}"
+    COMMAND ${CMAKE_COMMAND} "-DUI=${_infernix_ui_arg}" "-DCATALOG=${catalog}" "-DOUT=${out}"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedLauncherAssets.cmake"
+    DEPENDS ${_infernix_inputs}
+    COMMENT "Embedding the launcher's web UI and catalog"
     VERBATIM)
 endfunction()
 
