@@ -31,17 +31,26 @@ RUN mkdir -p /opt/pdfium && tar -xzf /tmp/pdfium.tgz -C /opt/pdfium && rm /tmp/p
 WORKDIR /src
 COPY . .
 
-RUN cmake -S . -B /build -G Ninja \
+# The build context has no .git, so the revision the binaries record is supplied: README.md's build command
+# passes `git describe`. cmake/GenerateBuildId.cmake reads it from the environment, and the build fails
+# rather than stamp the `unknown` fallback.
+ARG INFERNIX_BUILD_ID
+RUN test -n "$INFERNIX_BUILD_ID" || { echo "pass --build-arg INFERNIX_BUILD_ID=<revision>" >&2; exit 1; } \
+    && cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DINFERNIX_BUILD_APPS=ON \
         -DBUILD_TESTING=OFF \
         -DINFERNIX_BUILD_BENCHMARKS=OFF \
         -DPDFIUM_ROOT=/opt/pdfium \
-    && cmake --build /build --parallel --target infernix infernix-serve
+    && cmake --build /build --parallel --target infernix infernix-serve \
+    && grep -qaF -- "$INFERNIX_BUILD_ID" /build/apps/infernix \
+    && grep -qaF -- "$INFERNIX_BUILD_ID" /build/apps/infernix-serve
 
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG INFERNIX_BUILD_ID
+LABEL org.opencontainers.image.revision=$INFERNIX_BUILD_ID
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         ca-certificates \

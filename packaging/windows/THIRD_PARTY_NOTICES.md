@@ -15,6 +15,7 @@ package, under the file name given here.
 | Jinja template engine (adapted) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT; Unicode data under the Unicode licence | `llama-jinja-LICENSE.txt`, `llama-jinja-UNICODE-LICENSE.txt` |
 | cpp-httplib | [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) | MIT | `cpp-httplib-LICENSE.txt` |
 | JSON for Modern C++ | [nlohmann/json](https://github.com/nlohmann/json) | MIT | `nlohmann-json-LICENSE.txt` |
+| toml++ | [marzer/tomlplusplus](https://github.com/marzer/tomlplusplus) | MIT | `tomlplusplus-LICENSE.txt` |
 | spdlog, with its bundled {fmt} | [gabime/spdlog](https://github.com/gabime/spdlog), [fmtlib/fmt](https://github.com/fmtlib/fmt) | MIT | `spdlog-LICENSE.txt`, `fmt-LICENSE.txt` |
 | utf8proc | [JuliaStrings/utf8proc](https://github.com/JuliaStrings/utf8proc) | MIT; Unicode data under the Unicode licence | `utf8proc-LICENSE.txt` |
 | CUDA runtime (`cudart_static`) | NVIDIA CUDA Toolkit 13 | NVIDIA CUDA Toolkit EULA (the runtime is a redistributable component) | — |

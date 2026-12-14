@@ -25,7 +25,7 @@ cd /d "%~dp0"
 if "%1"=="configure" (
   call :configure
 ) else if "%1"=="build" (
-  if not exist build-windows\build.ninja call :configure
+  call :ensure_configured
   if errorlevel 1 exit /b 1
   cmake --build build-windows --config Release
 ) else (
@@ -34,9 +34,24 @@ if "%1"=="configure" (
 )
 exit /b %errorlevel%
 
+:ensure_configured
+call :generator
+if not "%generator%"=="Ninja Multi-Config" call :configure
+exit /b %errorlevel%
+
+REM The generator build-windows was configured with, from its cache (empty when there is none). build.ninja
+REM does not tell: plain Ninja writes it too, with a single-configuration layout.
+:generator
+set "generator="
+if exist build-windows\CMakeCache.txt (
+  for /f "tokens=1,* delims==" %%a in ('findstr /b /c:"CMAKE_GENERATOR:INTERNAL=" build-windows\CMakeCache.txt') do set "generator=%%b"
+)
+exit /b 0
+
 :configure
-if exist build-windows\CMakeCache.txt if not exist build-windows\build.ninja (
-  echo build-windows was configured with another generator: deleting it for the Ninja build
+call :generator
+if exist build-windows\CMakeCache.txt if not "%generator%"=="Ninja Multi-Config" (
+  echo build-windows was configured with another generator [%generator%]: deleting it for the Ninja Multi-Config build
   rmdir /s /q build-windows
   if exist build-windows exit /b 1
 )

@@ -600,7 +600,9 @@ downloaded, and `PDFIUM_ROOT` names a tree elsewhere (run `build_native.bat conf
 To run on another PC, copy the DLLs beside the executables; it needs an RTX 50-series GPU, NVIDIA driver 580
 or later and the Visual C++ redistributable. `packaging\windows\package_release.ps1` packs the server, launcher,
 DLLs and licences into a release zip ([third-party notices](packaging/windows/THIRD_PARTY_NOTICES.md)); it
-needs a build with PDFium.
+needs a clean build from a git checkout (or with `INFERNIX_BUILD_ID` set) whose executables carry that exact
+revision, with PDFium, and the FFmpeg source and port record of the installed vcpkg tree. It checks them all, and
+publishes the release zip and the FFmpeg source zip together or not at all.
 
 <a name="quick-start-linux"></a>
 
@@ -628,10 +630,13 @@ cannot see it use: keep that limit below what Windows can spare, or set `--host-
 ### Docker
 
 The [`Dockerfile`](Dockerfile) builds the server in a CUDA 13.4 image, for Docker or Podman with the NVIDIA
-Container Toolkit on the host. Mount the model's folder and publish the port:
+Container Toolkit on the host. The build context holds only the tracked sources the build compiles (the
+[`.dockerignore`](.dockerignore) is an allowlist) and has no `.git`, so pass the revision the binaries record
+(`git describe`, with `--dirty` marking uncommitted changes); the build fails without it, and the image carries it
+as its `org.opencontainers.image.revision` label. Mount the model's folder and publish the port:
 
 ```bash
-docker build -t infernix .
+docker build --build-arg INFERNIX_BUILD_ID="$(git describe --always --tags --dirty)" -t infernix .
 ```
 
 ```bash

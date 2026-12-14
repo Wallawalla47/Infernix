@@ -38,7 +38,12 @@ gate: an older CUDA compiler stops the configuration. CUDA 13.2 miscompiles `sm_
 `--a8-activations` row kernel `rows_mma_kernel<GGML_IQ4_NL, BF16, 1>` stops with an illegal
 instruction, #48; another engine measured silently wrong output, Strata #4879), the toolkits
 before 13.4 are untested, and a miscompiled build need not announce itself. The startup log prints
-the nvcc version beside the build id (`build <id> (CUDA 13.4.x)`). Later toolkits pass the gate but
+the nvcc version beside the build id (`build <id> (CUDA 13.4.x)`). The build id is `INFERNIX_BUILD_ID` when that
+environment variable is set and non-empty (the `Dockerfile` takes it as a build argument), otherwise `git describe`
+when the source directory is itself the top of a Git worktree (a tree extracted below another repository is not
+attributed to it), otherwise `unknown`, which `packaging/windows/package_release.ps1` refuses to ship.
+`build_native.bat` keeps `build-windows` on Ninja Multi-Config and deletes a tree configured with any other
+generator, plain Ninja included. Later toolkits pass the gate but
 are not validated: CUDA 13.5's release notes name no `sm_120` code-generation change. Moving to a new toolkit first checks the
 kernels' SASS against the 13.4 build (`sass_identity.py`), then the changed kernels against their
 oracles and the `--lossless` reference store bit for bit.
@@ -82,8 +87,8 @@ package export or configure-time dependency download.
 
 PDFium is the one prebuilt dependency fetched before configuring: `tools/deps/fetch_pdfium.py`
 downloads bblanchon/pdfium-binaries at the release it pins (the build without V8 and XFA), checks the
-archive against its pinned SHA-256 and unpacks it to `build-deps/pdfium/<release>/<platform>`, where
-`build_native.bat` finds it; the Linux build and the `Dockerfile` pass the tree as `PDFIUM_ROOT`. Without
+archive against its pinned SHA-256, unpacks and checks it beside `build-deps/pdfium/<release>/<platform>` and
+renames it there (an interrupted run installs nothing), where `build_native.bat` finds it; the Linux build and the `Dockerfile` pass the tree as `PDFIUM_ROOT`. Without
 it the build succeeds, `infernix_citations_test` skips its PDF cases and the server refuses PDF documents
 (`documents_not_supported`); Windows release packaging requires it. The configure prints which PDFium it
 found. A `PDFIUM_ROOT` naming another tree drops the cached PDFium paths and finds them again, so a new

@@ -4,9 +4,10 @@
 #
 # The id is `<base>[-dirty]`:
 #
-#   <base>   $INFERNIX_BUILD_ID if that env var is set (the one-off restamp build_*.bat
-#            scripts use it), otherwise `git describe --always --tags` from the source
-#            tree.
+#   <base>   $INFERNIX_BUILD_ID if that env var is set and non-empty (the one-off restamp
+#            build_*.bat scripts and the Dockerfile's build argument use it), otherwise
+#            `git describe --always --tags` when the source tree is the top of a Git worktree,
+#            otherwise `unknown` (which the release packager refuses).
 #   -dirty   appended when the product sources differ from HEAD -- see below.
 #
 # Generating it at build time -- instead of configure time, as apps/CMakeLists.txt did -- means
@@ -30,19 +31,31 @@
 
 set(INFERNIX_PRODUCT_ROOTS src include apps cmake third_party)
 
-if(ENV{INFERNIX_BUILD_ID})
+if(DEFINED ENV{INFERNIX_BUILD_ID} AND NOT "$ENV{INFERNIX_BUILD_ID}" STREQUAL "")
   set(_id "$ENV{INFERNIX_BUILD_ID}")
 else()
   set(_id "")
   set(_dirty "")
   find_program(_git_executable git)
   if(_git_executable)
+    # The id names SRC_DIR only if SRC_DIR is itself the top of a Git worktree: a source archive
+    # extracted below some other repository would otherwise be stamped with that repository's commit.
+    # `--show-prefix` is empty at the top level and names the subdirectory below it.
     execute_process(
-      COMMAND "${_git_executable}" describe --always --tags
+      COMMAND "${_git_executable}" rev-parse --show-prefix
       WORKING_DIRECTORY "${SRC_DIR}"
-      OUTPUT_VARIABLE _id
+      OUTPUT_VARIABLE _git_prefix
       OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _git_prefix_result
       ERROR_QUIET)
+    if(_git_prefix_result EQUAL 0 AND NOT _git_prefix)
+      execute_process(
+        COMMAND "${_git_executable}" describe --always --tags
+        WORKING_DIRECTORY "${SRC_DIR}"
+        OUTPUT_VARIABLE _id
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    endif()
     if(_id)
       # Tracked modifications and new files under the compiled roots, relative to HEAD. Untracked
       # files elsewhere (local logs, watchers, experiment output) are invisible here by design.
@@ -71,8 +84,9 @@ else()
     set(_id "unknown")
     # A build that cannot record its real identity must not pass silently: the startup log would
     # otherwise show "build unknown" for a real binary.
-    message(WARNING "INFERNIX build id unavailable (git missing or not a repository) -- "
-                    "the startup log will record 'build unknown'. Rebuild from a git "
+    message(WARNING "INFERNIX build id unavailable (git missing, or SRC_DIR is not the top of a "
+                    "git worktree) -- the startup log will record 'build unknown', and "
+                    "packaging/windows/package_release.ps1 refuses such a build. Rebuild from a git "
                     "checkout (or set INFERNIX_BUILD_ID) to record the real id.")
   else()
     set(_id "${_id}${_dirty}")

@@ -1,34 +1,21 @@
-.git
-.cache
-.claude
-.codex
-.idea
-.pytest_cache
-.vscode
+# The Dockerfile builds infernix and infernix-serve (BUILD_TESTING and benchmarks off): the build context is
+# exactly the tracked inputs of that build, and nothing else in the workspace (local review and tooling
+# directories, model artifacts, build trees, caches) is sent to the daemon or reaches the builder's cache.
+*
 
-build
-build-*
-cmake-build-*
-eval/runs
-eval/server-logs
-out
-profiles
-logs
-models
+!CMakeLists.txt
+!CMakePresets.json
+!LICENSE
+!apps
+!cmake
+!include
+!src
+!third_party
 
+# Generated or installed trees below the allowed directories.
+**/node_modules
 **/__pycache__
 **/.venv
 **/venv
-
-*.bin
-*.gguf
-*.log
-*.ncu-rep
-*.ninfer
-*.infernix
-*.nsys-rep
-*.pyc
-*.qdrep
-*.qus
-*.safetensors
-*.sqlite
+**/build
+**/build-*

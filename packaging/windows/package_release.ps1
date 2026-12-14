@@ -6,7 +6,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\package_release.ps1 [-Executables infernix-serve.exe,infernix.exe]
 #
-# Output in -OutDir (default dist): infernix-<version>-windows-x64.zip and ffmpeg-<version>-source.zip.
+# Output in -OutDir (default dist): infernix-<version>-windows-x64.zip and ffmpeg-<version>-source.zip, published together
+# only after the build id, the PDFium and vcpkg DLLs and the FFmpeg port have been checked.
 param(
     [string]$BuildDir    = '',
     [string]$OutDir      = '',
@@ -20,6 +21,7 @@ if (-not $BuildDir) { $BuildDir = "$repo\build-windows\apps\Release" }
 if (-not $OutDir) { $OutDir = "$repo\dist" }
 if (-not $VcpkgRoot) { $VcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' } }
 $installed = "$VcpkgRoot\installed\$Triplet"
+function Get-Sha256([string]$path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash }
 
 # Every shipped DLL must belong to one of these vcpkg packages (their copyright files are the licences).
 $dllPackages = [ordered]@{
@@ -41,6 +43,7 @@ $compiled = [ordered]@{
     'third_party\llama-jinja\UNICODE-LICENSE'                     = 'llama-jinja-UNICODE-LICENSE.txt'
     'third_party\cpp-httplib\LICENSE'                             = 'cpp-httplib-LICENSE.txt'
     'third_party\nlohmann\LICENSE.MIT'                            = 'nlohmann-json-LICENSE.txt'
+    'third_party\tomlplusplus\LICENSE'                            = 'tomlplusplus-LICENSE.txt'
     'third_party\spdlog\LICENSE'                                  = 'spdlog-LICENSE.txt'
     'third_party\spdlog\include\spdlog\fmt\bundled\fmt.license.rst' = 'fmt-LICENSE.txt'
     'third_party\utf8proc\LICENSE.md'                             = 'utf8proc-LICENSE.txt'
@@ -58,15 +61,34 @@ if (-not (Test-Path $stamp)) { throw "no stamped build id at ${stamp}: build the
 if ((Get-Content -Raw $stamp) -notmatch '#define INFERNIX_BUILD_ID "([^"]+)"') { throw "no build id in $stamp" }
 $build = $Matches[1]
 if ($build -like '*-dirty') { throw "build $build has uncommitted changes: commit and rebuild before packaging" }
+# `unknown` is cmake\GenerateBuildId.cmake's fallback for a tree it cannot attribute to a commit.
+if ($build -eq 'unknown' -or $build -notmatch '^[0-9A-Za-z][0-9A-Za-z._+-]*$') {
+    throw "build '$build' does not identify a revision: build from a git checkout, or set INFERNIX_BUILD_ID, and rebuild"
+}
+# Each executable must hold the whole id, not just a prefix of a longer one (a later revision after the tag,
+# `windows-2026.12.11-178-gabc`, begins with the tag): an occurrence counts only when no identifier character
+# (the ones an id is made of) touches either end.
+function Test-Identity([string]$path, [string]$id) {
+    $image = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($path))
+    $part = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-'
+    for ($at = $image.IndexOf($id, [System.StringComparison]::Ordinal); $at -ge 0;
+         $at = $image.IndexOf($id, $at + 1, [System.StringComparison]::Ordinal)) {
+        $end = $at + $id.Length
+        if (($at -eq 0 -or $part.IndexOf($image[$at - 1]) -lt 0) -and ($end -ge $image.Length -or $part.IndexOf($image[$end]) -lt 0)) { return $true }
+    }
+    return $false
+}
 foreach ($exe in $Executables) {
-    & findstr.exe /m /c:"$build" "$BuildDir\$exe" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "$exe does not carry build ${build}: rebuild it" }
+    if (-not (Test-Identity "$BuildDir\$exe" $build)) { throw "$exe does not carry build ${build}: rebuild it" }
 }
 
 $name  = "infernix-$($build -replace '^windows-', '')-windows-x64"
-$stage = "$OutDir\$name"
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+# Everything is assembled under $work and only moved into $OutDir once both archives are complete.
+$work  = "$OutDir\.publishing-$PID"
+$stage = "$work\$name"
+if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 New-Item -ItemType Directory -Force "$stage\licenses" | Out-Null
+try {
 
 foreach ($exe in $Executables) { Copy-Item "$BuildDir\$exe" $stage }
 # pdfium.dll (PDF documents) comes from the tree the build was configured with (PDFIUM_ROOT,
@@ -77,17 +99,28 @@ $pdfiumRoot = if ($pdfiumEntry) { $pdfiumEntry.Matches[0].Groups[1].Value } else
 if (-not (Test-Path "$BuildDir\pdfium.dll") -or -not $pdfiumRoot -or -not (Test-Path "$pdfiumRoot\licenses")) {
     throw "no PDFium in this build: run tools\deps\fetch_pdfium.py, configure with PDFIUM_ROOT and rebuild"
 }
+# The DLL staged beside the executables is the one in the tree whose licences are copied: a DLL left from an
+# earlier PDFIUM_ROOT would otherwise ship with the wrong notices.
+if (-not (Test-Path "$pdfiumRoot\bin\pdfium.dll") -or (Get-Sha256 "$BuildDir\pdfium.dll") -ne (Get-Sha256 "$pdfiumRoot\bin\pdfium.dll")) {
+    throw "$BuildDir\pdfium.dll is not $pdfiumRoot\bin\pdfium.dll: rebuild so the apps stage the configured PDFium"
+}
 Copy-Item "$BuildDir\pdfium.dll" $stage
 New-Item -ItemType Directory -Force "$stage\licenses\pdfium" | Out-Null
 Copy-Item "$pdfiumRoot\LICENSE" "$stage\licenses\pdfium\pdfium-binaries-LICENSE.txt"
 Copy-Item "$pdfiumRoot\licenses\*" "$stage\licenses\pdfium"
 $needed = @{}
+$ffmpegDlls = @()
 foreach ($dll in Get-ChildItem "$BuildDir\*.dll" | Where-Object { $_.Name -ne 'pdfium.dll' }) {
     $package = $null
     foreach ($pattern in $dllPackages.Keys) { if ($dll.Name -match $pattern) { $package = $dllPackages[$pattern] } }
     if (-not $package) { throw "$($dll.Name) is not covered by THIRD_PARTY_NOTICES.md: add it before shipping" }
+    # The licence and source come from the installed vcpkg package: the DLL must be that package's own file.
+    if (-not (Test-Path "$installed\bin\$($dll.Name)") -or (Get-Sha256 $dll.FullName) -ne (Get-Sha256 "$installed\bin\$($dll.Name)")) {
+        throw "$($dll.Name) is not the one installed in $installed\bin: rebuild so the apps stage the installed vcpkg tree"
+    }
     Copy-Item $dll.FullName $stage
     $needed[$package] = $true
+    if ($package -eq 'ffmpeg') { $ffmpegDlls += $dll.Name }
 }
 foreach ($package in $needed.Keys) {
     $copyright = "$installed\share\$package\copyright"
@@ -112,30 +145,68 @@ Copy-Item "$repo\tools\ablate\ablatelib\*.py" "$stage\ablate\ablatelib"
 # gatedata.py: copied byte for byte).
 Copy-Item "$repo\tools\ablate\prompts\*.txt", "$repo\tools\ablate\prompts\*.json" "$stage\ablate\prompts"
 
-$zip = "$OutDir\$name.zip"
-if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path $stage -DestinationPath $zip
+$zip = "$work\$name.zip"
+$outputs = @($zip)
 
-# FFmpeg's corresponding source: the source release vcpkg built and the port that built it.
+# FFmpeg's corresponding source: the source release vcpkg built and the port that built it, checked against
+# the dependency build the DLLs came from before anything is published.
 if ($needed['ffmpeg']) {
-    $list = Get-ChildItem "$VcpkgRoot\installed\vcpkg\info\ffmpeg_*_$Triplet.list" | Select-Object -First 1
+    $list = Get-ChildItem "$VcpkgRoot\installed\vcpkg\info\ffmpeg_*_$Triplet.list" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $list -or $list.Name -notmatch '^ffmpeg_([^_]+)_') { throw 'cannot find the installed FFmpeg version' }
-    $version = $Matches[1]
-    $tarball = Get-ChildItem "$VcpkgRoot\downloads\ffmpeg-ffmpeg-n$version.tar.*" | Select-Object -First 1
+    $version = ($Matches[1] -split '#')[0]  # the upstream version; a port revision follows '#'
+    $recorded = Get-Content $list.FullName
+    foreach ($dllName in $ffmpegDlls) {
+        if ($recorded -notcontains "$Triplet/bin/$dllName") { throw "$dllName is not in the installed FFmpeg package ($($list.Name))" }
+    }
+    $tarball = Get-ChildItem "$VcpkgRoot\downloads\ffmpeg-ffmpeg-n$version.tar.*" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $tarball) { throw "FFmpeg $version source not in $VcpkgRoot\downloads: run vcpkg install ffmpeg again" }
-    $portVersion = (Get-Content -Raw "$VcpkgRoot\ports\ffmpeg\vcpkg.json" | ConvertFrom-Json).version
+    $portDir = "$VcpkgRoot\ports\ffmpeg"
+    $portVersion = (Get-Content -Raw "$portDir\vcpkg.json" | ConvertFrom-Json).version
     if ($portVersion -ne $version) { throw "the vcpkg ffmpeg port is $portVersion but $version is installed" }
-    $sourceStage = "$OutDir\ffmpeg-$version-source"
-    if (Test-Path $sourceStage) { Remove-Item -Recurse -Force $sourceStage }
+    # vcpkg recorded the SHA-256 of every port file when it built the package: the port to publish must be that one.
+    $abiFile = "$installed\share\ffmpeg\vcpkg_abi_info.txt"
+    if (-not (Test-Path $abiFile)) { throw "no vcpkg build record at ${abiFile}: reinstall ffmpeg" }
+    $abi = @{}
+    foreach ($line in Get-Content $abiFile) {
+        $field = $line.Trim() -split ' ', 2
+        if ($field.Count -eq 2) { $abi[$field[0]] = $field[1].Trim() }
+    }
+    foreach ($file in Get-ChildItem $portDir -File) {
+        if ($abi[$file.Name] -ne (Get-Sha256 $file.FullName).ToLower()) {
+            throw "the vcpkg ffmpeg port file $($file.Name) is not the one that built the installed FFmpeg: reinstall ffmpeg"
+        }
+    }
+    foreach ($patch in $abi.Keys | Where-Object { $_ -like '*.patch' }) {
+        if (-not (Test-Path "$portDir\$patch")) { throw "the vcpkg ffmpeg port lacks $patch, which built the installed FFmpeg" }
+    }
+    $sourceStage = "$work\ffmpeg-$version-source"
     New-Item -ItemType Directory -Force "$sourceStage\vcpkg-port" | Out-Null
     Copy-Item $tarball.FullName $sourceStage
-    Copy-Item "$VcpkgRoot\ports\ffmpeg\*" "$sourceStage\vcpkg-port"
+    Copy-Item "$portDir\*" "$sourceStage\vcpkg-port"
     Copy-Item "$installed\share\ffmpeg\copyright" "$sourceStage\LICENSE.txt"
-    $sourceZip = "$OutDir\ffmpeg-$version-source.zip"
-    if (Test-Path $sourceZip) { Remove-Item -Force $sourceZip }
+    Copy-Item $abiFile "$sourceStage\vcpkg-port\vcpkg_abi_info.txt"
+    $sourceZip = "$work\ffmpeg-$version-source.zip"
     Compress-Archive -Path $sourceStage -DestinationPath $sourceZip
-    Remove-Item -Recurse -Force $sourceStage
-    "FFmpeg source: $sourceZip"
+    $outputs += $sourceZip
 }
-Remove-Item -Recurse -Force $stage
-"Release: $zip"
+
+Compress-Archive -Path $stage -DestinationPath $zip
+# The archive must hold every file staged.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+try { $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }) } finally { $archive.Dispose() }
+foreach ($file in Get-ChildItem $stage -Recurse -File) {
+    $entry = "$name/" + $file.FullName.Substring($stage.Length + 1).Replace('\', '/')
+    if ($entries -notcontains $entry) { throw "$zip lacks $entry" }
+}
+
+# Publish: both archives are complete, so replace the earlier release's.
+foreach ($output in $outputs) {
+    Move-Item -Force $output "$OutDir\$(Split-Path -Leaf $output)"
+}
+if ($sourceZip) { "FFmpeg source: $OutDir\$(Split-Path -Leaf $sourceZip)" }
+"Release: $OutDir\$name.zip"
+}
+finally {
+    if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+}

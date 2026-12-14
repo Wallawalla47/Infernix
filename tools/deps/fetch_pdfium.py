@@ -5,13 +5,15 @@ without V8 and XFA. Checks the archive against its pinned SHA-256, unpacks it an
     py -3.11 -I tools/deps/fetch_pdfium.py [--platform win-x64|linux-x64] [--dest DIR] [--archive FILE]
 
 --dest defaults to build-deps/pdfium/<release>/<platform> in the repository (which build_native.bat uses);
---archive unpacks an archive already downloaded instead of downloading it (it must still match the pin).
+--archive unpacks an archive already downloaded instead of downloading it (it must exist and still match the pin).
+The tree is unpacked and checked beside --dest and renamed into place, so an interrupted run installs nothing.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import platform
 import shutil
 import sys
@@ -26,6 +28,14 @@ ARCHIVES = {
     "linux-x64": ("pdfium-linux-x64.tgz", "384ab5c51882408a143a21f9c14dcd2caf1f75280ae41c554d0489b46c3dba9f"),
 }
 URL = "https://github.com/bblanchon/pdfium-binaries/releases/download/{release}/{name}"
+# What a whole tree holds: the config, the headers, the library (and its import library on Windows) and the
+# licences the release packaging copies. PIN_FILE is written last, once the archive checked out.
+REQUIRED = {
+    "win-x64": ("PDFiumConfig.cmake", "include/fpdfview.h", "bin/pdfium.dll", "lib/pdfium.dll.lib", "LICENSE",
+                "licenses"),
+    "linux-x64": ("PDFiumConfig.cmake", "include/fpdfview.h", "lib/libpdfium.so", "LICENSE", "licenses"),
+}
+PIN_FILE = ".infernix-pdfium-pin"
 REPOSITORY = Path(__file__).resolve().parents[2]
 
 
@@ -66,11 +76,44 @@ def main() -> int:
     target = args.platform or default_platform()
     name, pinned = ARCHIVES[target]
     dest = args.dest or REPOSITORY / "build-deps" / "pdfium" / RELEASE.replace("/", "-") / target
-    if (dest / "PDFiumConfig.cmake").exists():
+    if args.archive is not None and not args.archive.is_file():
+        raise SystemExit(f"{args.archive}: no such archive")
+    if installed(dest, target, pinned):
         print(dest)
         return 0
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # The tree is unpacked and checked beside its destination, then renamed into place: an interrupted run
+    # leaves no destination for the next run to mistake for an install.
+    staging = Path(tempfile.mkdtemp(prefix=dest.name + ".staging-", dir=dest.parent))
+    try:
+        install(args.archive, staging, target, name, pinned)
+        if dest.exists():
+            shutil.rmtree(dest)  # an incomplete or foreign tree
+        os.replace(staging, dest)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(dest)
+    return 0
+
+
+def pin_text(target: str, pinned: str) -> str:
+    return f"{RELEASE} {target} {pinned}\n"
+
+
+def installed(dest: Path, target: str, pinned: str) -> bool:
+    """True when `dest` is a whole tree of the pinned archive: the pin record written after the checks below."""
+    record = dest / PIN_FILE
+    return record.is_file() and record.read_text(encoding="utf-8") == pin_text(target, pinned) \
+        and not missing(dest, target)
+
+
+def missing(tree: Path, target: str) -> list[str]:
+    return [item for item in REQUIRED[target] if not (tree / item).exists()]
+
+
+def install(archive: Path | None, staging: Path, target: str, name: str, pinned: str) -> None:
+    """Unpacks the archive (downloading it unless given) into the empty `staging`, checks it, and records the pin."""
     with tempfile.TemporaryDirectory() as scratch:
-        archive = args.archive
         if archive is None:
             archive = Path(scratch) / name
             url = URL.format(release=RELEASE.replace("/", "%2F"), name=name)
@@ -80,15 +123,11 @@ def main() -> int:
         actual = sha256(archive)
         if actual != pinned:
             raise SystemExit(f"{archive}: SHA-256 {actual} is not the pinned {pinned}")
-        staging = Path(scratch) / "unpacked"
-        staging.mkdir()
         unpack(archive, staging)
-        if not (staging / "PDFiumConfig.cmake").exists():
-            raise SystemExit(f"{archive} holds no PDFiumConfig.cmake")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(staging, dest)
-    print(dest)
-    return 0
+        absent = missing(staging, target)
+        if absent:
+            raise SystemExit(f"{archive} lacks {', '.join(absent)}")
+        (staging / PIN_FILE).write_text(pin_text(target, pinned), encoding="utf-8")
 
 
 if __name__ == "__main__":
