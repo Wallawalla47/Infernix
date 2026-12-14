@@ -322,6 +322,33 @@ void test_gate(int streams, int hidden, int columns, std::uint32_t seed) {
 //         tiny beside the terms (the FP32 remainder alone exceeds it);
 //   5     the same against norms of 0 (the FP32 sum is accurate there: a control).
 // Columns 0-3 must gate BF16 1/2 exactly; all six against the oracle.
+// RX-128: a stream wider than 2,816 rounds its FP32 dot more often than the FP64 trigger's 2^-19 A assumes; the gate
+// refuses it rather than trust that bound (one at 3,072 is refused, one at 2,816 runs).
+void test_gate_width_limit() {
+    for (const int hidden : {2816, 3072}) {
+        const auto W = static_cast<std::int32_t>(hidden);
+        DeviceBuffer d_key(2ULL * hidden), d_value(2ULL * hidden), d_residual(2ULL * hidden), d_key_norm(2ULL * hidden),
+            d_query_norm(2ULL * hidden), d_conv_norm(2ULL * hidden), d_gated(2ULL * hidden),
+            d_normalized(2ULL * hidden);
+        for (DeviceBuffer* b : {&d_key, &d_value, &d_residual, &d_key_norm, &d_query_norm, &d_conv_norm}) { b->fill(0); }
+        Tensor t_key(d_key.p, DType::BF16, {W, 1}), t_value(d_value.p, DType::BF16, {W, 1});
+        Tensor t_residual(d_residual.p, DType::BF16, {W, 1}), t_key_norm(d_key_norm.p, DType::BF16, {W});
+        Tensor t_query_norm(d_query_norm.p, DType::BF16, {W}), t_conv_norm(d_conv_norm.p, DType::BF16, {W});
+        Tensor t_gated(d_gated.p, DType::BF16, {W, 1}), t_normalized(d_normalized.p, DType::BF16, {W, 1});
+        bool refused = false;
+        try {
+            ops::ple_gate(t_key, t_value, t_residual, t_key_norm, t_query_norm, t_conv_norm, 1, 1.0e-6F, t_gated,
+                          t_normalized, nullptr);
+            cuda_synchronize();
+        } catch (const std::exception&) { refused = true; }
+        if (refused != (hidden > 2816)) {
+            ++g_failures;
+            std::fprintf(stderr, "ple_gate H=%d: %s (want %s)\n", hidden, refused ? "refused" : "ran",
+                         hidden > 2816 ? "refused" : "ran");
+        }
+    }
+}
+
 void test_gate_cancellation() {
     constexpr int S = 4, H = 2048, T = 6;
     const std::size_t width = static_cast<std::size_t>(S) * H;
@@ -509,6 +536,7 @@ INFERNIX_OP_TEST(ple) {
         test_gate(2, 300, 5, 150);
         test_gate(3, 1000, 2, 151);
         test_gate_cancellation();
+        test_gate_width_limit();
         // Dilation is the n-gram size (3); widths shorter and longer than the span, a sequence per
         // row, the in-place, moved and verification (no destination) state updates.
         for (const bool distinct : {false, true}) {

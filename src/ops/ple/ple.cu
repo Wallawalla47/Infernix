@@ -373,6 +373,10 @@ void ple_gate(const Tensor& key, const Tensor& value, const Tensor& residual,
     const int width = key.ne[0], columns = key.ne[1];
     require(streams > 0 && width % streams == 0, "gate width must hold whole streams");
     const int hidden = width / streams;
+    // gate_kernel's FP64 trigger bounds the FP32 dot's error by 2^-19 A: 19 + ceil(hidden / 256) roundings, at most
+    // 30 for hidden 2,816 (Qwen4's PLE streams are 2,048: 27). A wider stream rounds more than the trigger assumes
+    // (RX-128, 2026-12-14).
+    require(hidden <= 2816, "gate streams wider than 2,816 exceed the FP64 trigger's error bound");
     require(value.ne[0] == hidden && value.ne[1] == columns && residual.ne[0] == width &&
                 residual.ne[1] == columns && key_norm.numel() == width && query_norm.numel() == width &&
                 conv_norm.numel() == width && gated.ne[0] == width && gated.ne[1] == columns &&
