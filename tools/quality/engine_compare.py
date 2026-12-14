@@ -181,18 +181,21 @@ def _artifact_files(artifact: str) -> list[Path]:
     return [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
 
 
-def _named_files(argv: list[str], work: Path | None = None) -> list[dict]:
+def _named_files(argv: list[str], work: Path | None = None, primary: str | None = None) -> list[dict]:
     """The files an argument list names (companions: a draft model, an n-gram volume, an engine's binary and model),
-    outside WORK: the run's own outputs there (the reference base an archived run removes) are bound by their steps."""
+    outside WORK: the run's own outputs there (the reference base an archived run removes) are bound by their steps.
+    Every part of a numbered artifact (RX-142: a replaced later part kept the identity), except PRIMARY's, whose parts
+    the manifest binds: it is named by the file given."""
     inside = Path(work).resolve() if work is not None else None
+    main = Path(primary).resolve() if primary else None
     out = []
     for a in argv:
         if not isinstance(a, str) or len(a) <= 2 or not Path(a).is_file():
             continue
         if inside is not None and Path(a).resolve().is_relative_to(inside):
             continue
-        # Every part of a numbered artifact, as for the primary one (RX-142: a replaced later shard kept the identity).
-        out += [_file_identity(p) for p in _artifact_files(a)]
+        parts = [Path(a)] if main is not None and Path(a).resolve() == main else _artifact_files(a)
+        out += [_file_identity(p) for p in parts]
     return out
 
 
@@ -226,7 +229,7 @@ def _digest(value) -> str:
 def step_identity(config: dict, step: Step) -> dict:
     """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
     certify = config["certify"]
-    files = _named_files([a for a in step.argv if a != certify], _work(config))
+    files = _named_files([a for a in step.argv if a != certify], _work(config), config["artifact"])
     if step.engine is not None and step.engine.get("kind") == "positions":
         # An imported arm runs nothing: its rows are the files themselves, read again at report time (RX-142).
         files += [_file_identity(step.engine["prefix"] + suffix) for suffix in (".positions.csv", ".json")]

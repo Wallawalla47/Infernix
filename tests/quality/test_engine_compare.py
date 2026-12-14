@@ -346,6 +346,16 @@ def test_a_replaced_later_shard_or_imported_rows_change_the_identity(tmp_path):
     after = [engine_compare.step_identity(config, s) for s in (alt, rows)]
     assert before[0] != after[0], "a replaced second shard left the step's identity unchanged"
     assert before[1] != after[1], "replaced imported rows left the step's identity unchanged"
+    # The primary's parts are the manifest's: a step naming it keeps the identity sealed before RX-142, so an existing
+    # work directory still resumes.
+    for i in (1, 2):
+        (models / f"main-0000{i}-of-00002.infernix").write_bytes(b"main part")
+    primary = models / "main-00001-of-00002.infernix"
+    config = _config(tmp_path, work=str(tmp_path / "work"), artifact=str(primary))
+    arm = engine_compare.Step("P-arm", "default", "P", ["certify.exe", "prefill", str(primary)], 1)
+    sealed_before = [{"path": str(primary.resolve()), "size": primary.stat().st_size,
+                      "mtime_ns": primary.stat().st_mtime_ns}]
+    assert engine_compare.step_identity(config, arm)["files"] == sealed_before
 
 
 def test_a_twin_without_top_flips_leaves_the_other_ratios(tmp_path):
