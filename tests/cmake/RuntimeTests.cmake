@@ -36,6 +36,16 @@ infernix_add_test(infernix_kv_capacity_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_kv_capacity.cpp"
   LIBRARIES infernix_runtime_support)
 
+# The EngineHost model shelf's reuse key against artifacts rewritten in place (RX-294, RX-295): the executable prints a
+# key; model_shelf_interop.py writes the artifacts with the production writer and compares the keys.
+add_executable(infernix_model_shelf_test "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_model_shelf.cpp")
+infernix_test_includes(infernix_model_shelf_test)
+target_link_libraries(infernix_model_shelf_test PRIVATE infernix_engine infernix_artifact)
+add_test(NAME infernix_model_shelf_interop_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../runtime/model_shelf_interop.py"
+    $<TARGET_FILE:infernix_model_shelf_test>)
+set_property(TEST infernix_model_shelf_interop_test APPEND PROPERTY LABELS cpu)
+
 # Engine::plan's shared steps (infernix-serve --plan): the start's capacity resolution and refusals.
 infernix_add_test(infernix_engine_plan_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_engine_plan.cpp"

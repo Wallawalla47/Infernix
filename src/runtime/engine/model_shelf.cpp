@@ -44,8 +44,14 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     ModelKey key;
     key.architecture = architecture;
     key.device       = options.device;
-    for (std::size_t file = 0; file < reader.directory().files.size(); ++file) { stamp(reader.file_path(file), key.files); }
-    stamp(load.draft_model, key.files);
+    const auto add_artifact = [&key](const artifact::Reader& artifact) {
+        for (std::size_t file = 0; file < artifact.directory().files.size(); ++file) {
+            stamp(artifact.file_path(file), key.files);
+        }
+        key.artifacts.push_back(artifact.artifact_id());
+    };
+    add_artifact(reader);
+    if (!load.draft_model.empty()) { add_artifact(artifact::Reader(load.draft_model)); }
     stamp(load.loop_adapter, key.files);
     key.load = load;
     if (architecture == models::Architecture::Qwen4) {
@@ -143,11 +149,16 @@ void ModelShelf::release() noexcept {
 }
 
 void ModelShelf::release_locked() noexcept {
-    if (key_) { (void)cudaSetDevice(key_->device); } // the weights are freed on their device
+    // The weights are freed on their device; the caller's device is restored after, as a start that frees a kept
+    // Model goes on to read and allocate on its own (candidates RX-296).
+    int caller          = -1;
+    const bool restore  = key_ && cudaGetDevice(&caller) == cudaSuccess && caller != key_->device;
+    if (key_) { (void)cudaSetDevice(key_->device); }
     inkling2_.reset();
     qwen3_5_.reset();
     qwen4_.reset();
     key_.reset();
+    if (restore) { (void)cudaSetDevice(caller); }
 }
 
 std::uint64_t ModelShelf::kept_device_bytes() const noexcept {
