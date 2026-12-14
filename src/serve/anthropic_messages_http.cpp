@@ -275,7 +275,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             return;
         }
         try {
-            set_ngram_generation_header(res, state->final_outcome.ngram_archive);
+            set_ngram_generation_header(res, totals.ngram_archive);
             const std::vector<AnthropicResponseSegment> segments = state->segments();
             set_owned_json_content(res,
                                    request.prewarm
@@ -384,7 +384,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 std::vector<std::string> terminal;
                 try {
                     terminal = encoder->finish(state->final_segment(), totals, state->stop_reason);
-                    if (auto comment = ngram_generation_comment(state->final_outcome.ngram_archive);
+                    if (auto comment = ngram_generation_comment(totals.ngram_archive);
                         !comment.empty()) {
                         terminal.insert(terminal.begin(), std::move(comment));
                     }

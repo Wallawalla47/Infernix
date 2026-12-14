@@ -471,19 +471,25 @@ struct NgramArchive::Impl {
     // Makes room for `physical` bytes of the Engine's budget and `logical` of `owner`'s by erasing the weakest
     // entries (kind, then age; the owner's own for its budget, the least recently used session's for the Engine's) of
     // at most `priority`, passing over entries whose erasure releases nothing (RX-39). Erases nothing and returns
-    // false when even every eligible entry would not make the room.
+    // false when even every eligible entry would not make the room: both budgets are judged before the first erasure,
+    // so a reservation the Engine's budget cannot take leaves the owner's committed sources alone (RX-300). The owner's
+    // erasures count toward the Engine's room, which global_releasable already includes.
     bool room(const std::shared_ptr<Session>& owner, std::size_t physical, std::size_t logical,
               NgramSourceKind priority = NgramSourceKind::Tool) {
+        if (owner && !Charge::fits(owner->budget, logical) &&
+            !fits_after(owner->budget, local_releasable(*owner, priority), logical)) {
+            return false;
+        }
+        if (!Charge::fits(budget, physical) && !fits_after(budget, global_releasable(sessions, priority), physical)) {
+            return false;
+        }
         if (owner && !Charge::fits(owner->budget, logical)) {
-            if (!fits_after(owner->budget, local_releasable(*owner, priority), logical)) { return false; }
             while (!Charge::fits(owner->budget, logical)) {
                 const auto entry = weakest_yielding(owner->entries, priority, local_yield);
                 if (entry == owner->entries.end()) { return false; }
                 owner->entries.erase(entry);
             }
         }
-        if (Charge::fits(budget, physical)) { return true; }
-        if (!fits_after(budget, global_releasable(sessions, priority), physical)) { return false; }
         while (!Charge::fits(budget, physical)) {
             std::shared_ptr<Session> victim;
             for (const auto& session : sessions) {
@@ -505,11 +511,13 @@ struct NgramArchive::Impl {
         sessions.erase(it);
     }
 
-    std::shared_ptr<Session> create(std::string_view key) {
+    // A new session for `key`; at the session limit the least recently used inactive one leaves first, never `keep`
+    // (a fork's ancestor: evicting it would leave the fork nothing to retry against, RX-299). Null when none may leave.
+    std::shared_ptr<Session> create(std::string_view key, const std::shared_ptr<Session>& keep = {}) {
         if (sessions.size() == limits.sessions) {
             auto victim = sessions.end();
             for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-                if (!(*it)->active && (victim == sessions.end() || (*it)->seen < (*victim)->seen)) {
+                if (!(*it)->active && *it != keep && (victim == sessions.end() || (*it)->seen < (*victim)->seen)) {
                     victim = it;
                 }
             }
@@ -636,7 +644,7 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
             return {};
         }
         const bool created = !session;
-        if (created) { session = impl_->create(key); }
+        if (created) { session = impl_->create(key, ancestor); }
         if (!session) { return {}; }
         // A session this call created leaves again unless the call returns its request: a failed bind (a refusal or
         // an allocation) leaves the key as it found it, so the same fork can be retried.

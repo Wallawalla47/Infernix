@@ -524,7 +524,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         }
 
         try {
-            set_ngram_generation_header(res, rounds.final_outcome.ngram_archive);
+            set_ngram_generation_header(res, outcome.ngram_archive);
             set_owned_json_content(res, response->body.dump(), prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(make_internal_request_failure(
@@ -654,8 +654,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 std::string terminal;
                 try {
                     terminal = stream->encoder->terminal(finished->response);
-                    if (auto comment =
-                            ngram_generation_comment(stream->rounds.final_outcome.ngram_archive);
+                    if (auto comment = ngram_generation_comment(outcome.ngram_archive);
                         !comment.empty()) {
                         terminal.insert(0, comment);
                     }

@@ -39,6 +39,19 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
             gate->turn = round->turn;
         }
     };
+    // The draft archive's generation the response reports: the last generation's, or, when it published none, the
+    // latest an earlier generation published (RX-301).
+    const auto published = [](const infernix::NgramArchiveStats& stats) {
+        return stats.enabled && stats.bound && stats.published && stats.generation != 0;
+    };
+    if (!published(total.ngram_archive)) {
+        for (auto round = rounds.rbegin(); round != rounds.rend(); ++round) {
+            if (published(round->outcome.ngram_archive)) {
+                total.ngram_archive = round->outcome.ngram_archive;
+                break;
+            }
+        }
+    }
     for (const ServerToolRound& round : rounds) {
         const GenerationOutcome& earlier = round.outcome;
         total.prompt_tokens += earlier.prompt_tokens;
@@ -154,6 +167,12 @@ void append_server_round(GenerationRequest& request, const ServerToolRound& roun
     request.messages.insert(request.messages.end(), round.results.begin(), round.results.end());
     request.continuation = infernix::PromptContinuationMode::NewAssistantTurn;
     request.max_tokens   = std::max(0, request.max_tokens - outcome.completion_tokens);
+    // The client's draft-archive instructions are one-shot: its first generation reset or forked the key and published
+    // there, so a continuation binds the same key as it stands (a reset again would revoke that publication, a fork
+    // again would be refused as a merge into a published destination: candidates RX-301).
+    request.ngram_session.reset = false;
+    request.ngram_session.parent.clear();
+    request.ngram_session.parent_generation = 0;
 
     ToolChoice& choice = request.tool_choice;
     if (choice.mode == ToolChoiceMode::Required) { choice.mode = ToolChoiceMode::Auto; }

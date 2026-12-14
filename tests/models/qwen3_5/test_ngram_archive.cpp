@@ -539,10 +539,77 @@ void failed_fork_is_retryable() {
     require(bound, "no fault position let the fork bind");
 }
 
+// RX-299: at the session limit a fork's destination never evicts the fork's own ancestor. With another inactive
+// session it evicts that one, and a fork cancelled before its publication can be retried; with none, the fork is
+// refused and the ancestor is untouched.
+void fork_at_session_limit_keeps_its_ancestor() {
+    const std::vector<TokenId> source = text(64, 5000);
+    {
+        NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 2, 64});
+        require(archive.publish(begin(archive, "parent", source)), "parent publication");
+        require(archive.publish(begin(archive, "other", text(64, 9000))), "other publication");
+        const auto parent = archive.stats("parent");
+        auto fork         = archive.begin("child", {}, {}, "parent", parent.generation);
+        require(fork != nullptr, "a fork at the session limit was refused with an inactive non-ancestor to evict");
+        fork.reset(); // cancelled before its publication
+        require(archive.stats("parent").generation == parent.generation &&
+                    archive.stats("parent").sources == parent.sources,
+                "a fork at the session limit evicted its own ancestor");
+        auto retry = archive.begin("child", {}, {}, "parent", parent.generation);
+        require(retry != nullptr && archive.publish(std::move(retry)), "a cancelled fork could not be retried");
+    }
+    {
+        NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 2, 64});
+        require(archive.publish(begin(archive, "parent", source)), "parent publication");
+        auto active       = begin(archive, "busy", text(64, 9000)); // active: it may not be evicted
+        const auto parent = archive.stats("parent");
+        require(archive.begin("child", {}, {}, "parent", parent.generation) == nullptr,
+                "a fork whose only possible victim is its ancestor was bound");
+        require(archive.stats("parent").generation == parent.generation &&
+                    archive.stats("parent").sources == parent.sources,
+                "a refused fork evicted its ancestor");
+        require(archive.publish(std::move(active)), "the active session's publication");
+    }
+}
+
+// RX-300: a staging reservation the Engine's budget cannot take, even after eviction, erases nothing, so a request
+// bound and then cancelled leaves its session's committed sources as they were. Here a fork's entries and a pinned
+// snapshot of it hold the session's sources, so erasing the session's own entries frees its budget but not the
+// Engine's.
+void impossible_reservation_keeps_committed_sources() {
+    const std::vector<TokenId> first = text(16384, 100000), second = text(16384, 200000), third = text(16384, 300000);
+    std::size_t base = 0, per = 0;
+    {
+        NgramArchive probe(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+        require(probe.publish(begin(probe, "a", first)), "probe publication");
+        const std::size_t one = probe.bytes();
+        require(probe.publish(begin(probe, "a", second)), "second probe publication");
+        per  = probe.bytes() - one;
+        base = one - per;
+    }
+    const std::size_t session = base + 2 * per + per / 2;
+    NgramArchive archive(NgramArchiveLimits{session, session + base + per / 4, 4, 64});
+    require(archive.publish(begin(archive, "a", first)) && archive.publish(begin(archive, "a", second)),
+            "the session's publications");
+    require(archive.stats("a").sources == 2, "the session did not keep both sources");
+    auto fork = archive.begin("b", {}, {}, "a", archive.stats("a").generation);
+    require(fork != nullptr && archive.publish(std::move(fork)), "the fork's publication");
+    auto pin_request = archive.begin("b", {});
+    require(pin_request != nullptr, "the pin's bind");
+    const auto pin = pin_request->snapshot();
+    require(archive.publish(std::move(pin_request)), "the pin's publication");
+    auto request = begin(archive, "a", third);
+    request.reset(); // cancelled before its publication
+    require(archive.stats("a").sources == 2, "an impossible staging reservation erased the session's committed sources");
+    require(copied(*pin, first) && copied(*pin, second), "the pinned snapshot lost a source");
+}
+
 int main() {
     try {
         snapshot_charge_covers_its_allocations();
         failed_fork_is_retryable();
+        fork_at_session_limit_keeps_its_ancestor();
+        impossible_reservation_keeps_committed_sources();
         lifecycle();
         compaction_and_dedup();
         owner_lifetime();

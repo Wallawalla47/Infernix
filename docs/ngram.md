@@ -296,6 +296,10 @@ A successful publication reports its completed generation in the non-streaming
 comment `: infernix-draft-generation: N` before their terminal event. Ordinary SSE
 clients ignore this comment; explicit-fork clients can read it without access to
 server logs. No generation is advertised for unbound or unpublished requests.
+A response that runs server-side tools in several generations applies the reset or fork to its
+first generation only; the later ones bind the same session as it then stands, and the response
+reports the latest generation any of them published. A fork at the session limit never
+evicts its own parent: with no other inactive session to evict it is refused, the parent intact.
 
 Immutable spans use exact-checked 16/8/4-token position indexes. Unchanged sources
 deduplicate, and a validated copy cursor avoids repeat lookup while a span continues.

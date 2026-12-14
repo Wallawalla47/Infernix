@@ -2729,6 +2729,39 @@ int test_multi_round_cache_creation() {
                               !none.timings.max_output_gap_seconds,
                           "the longest output pause merges by maximum across generations");
     }
+    // Candidates RX-301: the client's draft-archive reset and fork are its first generation's; a continuation binds the
+    // same key as it stands. The response reports the latest generation a round published, also when the last did not.
+    {
+        GenerationRequest continuation;
+        continuation.max_tokens                      = 64;
+        continuation.ngram_session.key               = "conversation";
+        continuation.ngram_session.reset             = true;
+        continuation.ngram_session.parent            = "earlier";
+        continuation.ngram_session.parent_generation = 3;
+        append_server_round(continuation, ServerToolRound{.outcome = one}, {});
+        failures += check(continuation.ngram_session.key == "conversation" && !continuation.ngram_session.reset &&
+                              continuation.ngram_session.parent.empty() &&
+                              continuation.ngram_session.parent_generation == 0,
+                          "a hosted-tool continuation repeated the client's draft-archive reset or fork");
+        const auto stats = [](std::uint64_t generation, bool published) {
+            infernix::NgramArchiveStats s;
+            s.enabled = s.bound = true;
+            s.published         = published;
+            s.generation        = generation;
+            return s;
+        };
+        GenerationOutcome first = one, middle = two, last = three;
+        first.ngram_archive  = stats(4, true);
+        middle.ngram_archive = stats(5, true);
+        last.ngram_archive   = stats(0, false);
+        const std::vector<ServerToolRound> published{ServerToolRound{.outcome = first},
+                                                     ServerToolRound{.outcome = middle}};
+        failures += check(combine_round_outcomes(published, last).ngram_archive.generation == 5,
+                          "a rounds response did not report the latest published draft generation");
+        last.ngram_archive = stats(6, true);
+        failures += check(combine_round_outcomes(published, last).ngram_archive.generation == 6,
+                          "a rounds response did not report the last generation's publication");
+    }
     // Time per output token is the generations' walls over the intervals inside them (issue #98): 12, 8 and 6
     // tokens give 11 + 7 + 5 intervals, not 26 - 1; the tool rounds between them are in neither.
     {

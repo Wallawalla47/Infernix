@@ -43,7 +43,8 @@ struct ServerToolRound {
 // Extends `request` with `round` — the assistant turn (reasoning, text and calls) followed by the
 // result turns — so the next generation continues after them. The round's output tokens leave the
 // response's budget, and a tool choice that forced a call was satisfied by it: the continuation's
-// choice becomes automatic, and a selection that named only server tools is lifted.
+// choice becomes automatic, and a selection that named only server tools is lifted. The draft
+// archive's reset and fork were the first generation's: the continuation keeps only the key.
 void append_server_round(GenerationRequest& request, const ServerToolRound& round,
                          std::span<const std::string> server_tool_names);
 
