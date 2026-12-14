@@ -20,16 +20,21 @@ class SseEvent:
 
 
 class SseDecoder:
-    """Decode arbitrarily fragmented UTF-8 SSE bytes.
+    """Decode arbitrarily fragmented UTF-8 SSE bytes (WHATWG event-stream parsing).
 
     `received_ns` on an emitted event is the timestamp of the chunk that completed its terminating
     blank line.  This is the only timestamp a protocol adapter may use for first-output timing.
+    An event is dispatched only when a blank line completes it and it carries a `data` field: an
+    `id` or `retry` block only updates the decoder's state (reported on later events), and an event
+    still incomplete at end of stream is discarded.
     """
 
     def __init__(self) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self._buffer = ""
         self._pending_cr = False
+        self._event_id: str | None = None
+        self._retry_ms: int | None = None
 
     def _normalize(self, text: str, *, final: bool) -> str:
         if self._pending_cr:
@@ -40,12 +45,9 @@ class SseDecoder:
             text = text[:-1]
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
-    @staticmethod
-    def _parse(block: str, received_ns: int) -> SseEvent | None:
+    def _parse(self, block: str, received_ns: int) -> SseEvent | None:
         event_type = "message"
         data: list[str] = []
-        event_id: str | None = None
-        retry_ms: int | None = None
         for line in block.split("\n"):
             if not line or line.startswith(":"):
                 continue
@@ -57,18 +59,30 @@ class SseDecoder:
             elif field == "data":
                 data.append(value)
             elif field == "id" and "\x00" not in value:
-                event_id = value
+                self._event_id = value
             elif field == "retry" and value.isdigit():
-                retry_ms = int(value)
-        if not data and event_type == "message" and event_id is None and retry_ms is None:
+                self._retry_ms = int(value)
+        if not data:
             return None
         return SseEvent(
             event=event_type,
             data="\n".join(data),
             received_ns=received_ns,
-            event_id=event_id,
-            retry_ms=retry_ms,
+            event_id=self._event_id,
+            retry_ms=self._retry_ms,
         )
+
+    def _dispatch_complete(self, received_ns: int) -> list[SseEvent]:
+        events: list[SseEvent] = []
+        while True:
+            boundary = self._buffer.find("\n\n")
+            if boundary < 0:
+                return events
+            block = self._buffer[:boundary]
+            self._buffer = self._buffer[boundary + 2 :]
+            event = self._parse(block, received_ns)
+            if event is not None:
+                events.append(event)
 
     def feed(self, data: bytes, received_ns: int) -> list[SseEvent]:
         try:
@@ -76,31 +90,16 @@ class SseDecoder:
         except UnicodeDecodeError as error:
             raise SseDecodeError(f"SSE stream is not valid UTF-8: {error}") from error
         self._buffer += self._normalize(text, final=False)
-        events: list[SseEvent] = []
-        while True:
-            boundary = self._buffer.find("\n\n")
-            if boundary < 0:
-                break
-            block = self._buffer[:boundary]
-            self._buffer = self._buffer[boundary + 2 :]
-            event = self._parse(block, received_ns)
-            if event is not None:
-                events.append(event)
-        return events
+        return self._dispatch_complete(received_ns)
 
     def finish(self, received_ns: int) -> list[SseEvent]:
+        """End of stream: a trailing carriage return completes its line, and whatever is still
+        incomplete after that is discarded, never dispatched."""
         try:
             tail = self._decoder.decode(b"", final=True)
         except UnicodeDecodeError as error:
             raise SseDecodeError(f"SSE stream ends in invalid UTF-8: {error}") from error
         self._buffer += self._normalize(tail, final=True)
-        if self._pending_cr:
-            self._buffer += "\n"
-            self._pending_cr = False
-        if not self._buffer:
-            return []
-        # SSE dispatches the last event at EOF even when the final blank line is omitted.
-        block = self._buffer.rstrip("\n")
+        events = self._dispatch_complete(received_ns)
         self._buffer = ""
-        event = self._parse(block, received_ns)
-        return [] if event is None else [event]
+        return events

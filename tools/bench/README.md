@@ -221,7 +221,9 @@ profiles/bench/infernix-<preset>-<timestamp>/
 ```
 
 Use `--resume` to skip completed JSON reports in an existing `--output-dir`, and `--preset smoke`
-for a minimal script/runner check. `--no-build` uses the binary supplied by `--bench` without
+for a minimal script/runner check. A report is skipped only when its `.identity.json` file beside it records the same
+effective command and the same size and modification time of the bench executable, weights and corpus; any other
+report is deleted and the case runs again. `--no-build` uses the binary supplied by `--bench` without
 building it.
 
 Each raw report must be `infernix_bench_report` schema v30, the version `infernix_bench` writes. The flattened summary and schema-v5 matrix

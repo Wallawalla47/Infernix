@@ -185,6 +185,32 @@ def test_arbitrary_artifact_labels_reach_the_requested_backend(tmp_path: Path) -
         (tmp_path / f"{point.key}.json").write_text("{}")
 
 
+def test_case_only_artifact_aliases_do_not_share_a_file_on_a_case_insensitive_filesystem(
+    tmp_path: Path,
+) -> None:
+    from tools.bench.run_serve_corpus import filename_label
+
+    artifact = tmp_path / "custom.ninfer"
+    artifact.touch()
+    artifacts = parse_artifacts([f"Fixture={artifact}", f"fixture={artifact}"])
+    points = build_points(
+        artifacts,
+        Namespace(
+            mode=["mtp0"],
+            suite=["decode-saturation"],
+            concurrency=[1],
+            sampling="greedy",
+            kv_dtype="fp8",
+        ),
+    )
+    assert len(points) == 2
+    # Windows and macOS resolve names case-insensitively: compare the files' folded names.
+    assert len({point.key.casefold() for point in points}) == 2
+    assert len({filename_label(point.target).casefold() for point in points}) == 2
+    # The exact alias stays readable in the name and in the point's metadata.
+    assert all(point.key.startswith(point.target) for point in points)
+
+
 @pytest.mark.parametrize(
     "kv_dtype,cache_name", [("int8", "int8-group64"), ("fp8", "fp8-e4m3-row256")]
 )

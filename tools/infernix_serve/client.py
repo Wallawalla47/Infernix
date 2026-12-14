@@ -246,6 +246,10 @@ class InfernixServeClient:
             headers["Authorization"] = f"Bearer {self._api_key}"
         exchange = self._http.prepare("GET", path, b"", headers)
         result = exchange.execute()
+        if result.error is not None or result.cancelled:
+            raise ServeProtocolError(
+                f"GET {path} did not complete: {result.error or 'cancelled'}"
+            )
         if result.status != 200:
             raise ServeProtocolError(
                 f"GET {path} returned HTTP {result.status}: "

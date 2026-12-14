@@ -16,14 +16,15 @@ against the build before it), with the same --a/--b arguments or none. --route l
 lossless route instead (--lossless; its bits never change between builds), reproducible (default) on --reproducible
 (its bits may change between engine versions, so a difference there is a finding to explain, not by itself a defect),
 both on each in turn. --models FILE compares several artifacts in one run, each in <out>/<label>/<route>: a JSON list
-of {"label": str, "model": str, "args": str}, args (optional) both processes' arguments for that artifact.
+of {"label": str, "model": str, "args": [str, ...]}, args (optional) both processes' arguments for that artifact,
+one list item per argument. --a and --b are repeatable, one argument each (--a=--draft-model --a "E:/My Models/d.ninfer").
 
 Requests file: a JSON list of {"label": str, "body": {...}}, each body an OpenAI Chat Completions request (give
 sampled requests a "seed"); "stream" is forced off and "model" set to the server's own id (GET /v1/models). Exit
 status: 0 when every digest matches, 1 on a difference (in any run), else 2 on a failure to run.
 
 py -3.11 -I tools/reproducible_digest.py --serve <infernix-serve> (--model <artifact> | --models <file.json>)
-    --requests <file.json> --out <dir> [--a "ARGS"] [--b "ARGS"] [--b-serve <infernix-serve>]
+    --requests <file.json> --out <dir> [--a=ARG ...] [--b=ARG ...] [--b-serve <infernix-serve>]
     [--route reproducible|lossless|both] [--b-warmup <file.json>] [--b-concurrent] [--expert-state FILE] [--b-cold]
     [--port 18431] [--timeout 1800]
 """
@@ -42,6 +43,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Sequence
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))  # the repository root (a -I run adds no script directory)
 from tools.artifact.reader import Artifact  # noqa: E402
@@ -146,32 +148,35 @@ def takes_expert_state(model: str) -> bool:
     return config.get("architectures") != ["Inkling2LoopForCausalLM"]
 
 
-def serve_argv(serve: str, model: str, route: str, port: int, log: Path, state: str | None, extra: str) -> list[str]:
+def serve_argv(serve: str, model: str, route: str, port: int, log: Path, state: str | None,
+               extra: Sequence[str]) -> list[str]:
     """One process's command line: the route's flag, the request log, the expert state (None: none), then its own
-    arguments."""
+    arguments, one list item per argument (a path with spaces stays one)."""
     return [serve, model, f"--{route}", "--port", str(port), "--request-log-jsonl", str(log),
-            *(["--expert-state", state] if state is not None else []), *extra.split()]
+            *(["--expert-state", state] if state is not None else []), *extra]
 
 
 def read_models(path: Path) -> list[dict]:
-    """--models: a JSON list of {"label": str, "model": str, "args": str}, args (optional) both processes' further
-    infernix-serve arguments for that artifact (an n-gram volume, a drafter)."""
+    """--models: a JSON list of {"label": str, "model": str, "args": [str, ...]}, args (optional) both processes'
+    further infernix-serve arguments for that artifact (an n-gram volume, a drafter), one argument per item."""
     models = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(models, list) or not models:
         raise ValueError(f"{path}: expected a non-empty JSON list")
     labels = set()
     for item in models:
         if (not isinstance(item, dict) or not isinstance(item.get("label"), str) or not item["label"]
-                or not isinstance(item.get("model"), str) or not isinstance(item.get("args", ""), str)):
-            raise ValueError(f"{path}: every model needs a label and a model path (args, if given, a string)")
+                or not isinstance(item.get("model"), str)
+                or not isinstance(item.get("args", []), list)
+                or not all(isinstance(token, str) for token in item.get("args", []))):
+            raise ValueError(f"{path}: every model needs a label and a model path (args, if given, a list of strings)")
         if item["label"] in labels:
             raise ValueError(f"{path}: label {item['label']!r} repeats")
         labels.add(item["label"])
     return models
 
 
-def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route: str, serve: str, extra: str,
-                port: int, warmup: list[dict], requests: list[dict], at_once: bool, cold: bool) -> Path:
+def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route: str, serve: str,
+                extra: Sequence[str], port: int, warmup: list[dict], requests: list[dict], at_once: bool, cold: bool) -> Path:
     log = out / f"{tag}.jsonl"
     log.unlink(missing_ok=True)
     state = "off" if takes_expert_state(model) else None
@@ -212,8 +217,10 @@ def main() -> int:
     which.add_argument("--models", type=Path, help="artifacts compared in turn (JSON list of label, model, args)")
     ap.add_argument("--requests", required=True, type=Path, help="the compared requests (JSON list)")
     ap.add_argument("--out", required=True, help="an existing directory for the logs")
-    ap.add_argument("--a", default="", help="process A's further infernix-serve arguments (split at whitespace)")
-    ap.add_argument("--b", default="", help="process B's further infernix-serve arguments (split at whitespace)")
+    ap.add_argument("--a", action="append", default=[], metavar="ARG",
+                    help="one further infernix-serve argument of process A; repeat it (--a=--flag --a VALUE)")
+    ap.add_argument("--b", action="append", default=[], metavar="ARG",
+                    help="one further infernix-serve argument of process B; repeat it (--b=--flag --b VALUE)")
     ap.add_argument("--b-serve", help="process B's infernix-serve (another build); default --serve")
     ap.add_argument("--route", choices=("reproducible", "lossless", "both"), default="reproducible",
                     help="the route both processes run on (both: each artifact on each route)")
@@ -244,13 +251,13 @@ def main() -> int:
             title = " ".join(part for part in (entry["label"], route) if part)
             # One run alone writes into --out; several each into <out>/<label>/<route>.
             out = Path(args.out) if len(models) * len(routes) == 1 else Path(args.out, entry["label"] or "model", route)
-            both = entry.get("args", "")
+            both = entry.get("args", [])
             try:
                 out.mkdir(parents=True, exist_ok=True)
-                log_a = run_process("a", args, out, entry["model"], route, args.serve, f"{both} {args.a}", args.port,
+                log_a = run_process("a", args, out, entry["model"], route, args.serve, [*both, *args.a], args.port,
                                     [], requests, False, False)
                 log_b = run_process("b", args, out, entry["model"], route, args.b_serve or args.serve,
-                                    f"{both} {args.b}", args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
+                                    [*both, *args.b], args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
                 a = digests_from_log(log_a, labels)
                 b = digests_from_log(log_b, labels)
             except (OSError, ValueError, RuntimeError) as error:

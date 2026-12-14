@@ -158,3 +158,60 @@ def test_matrix_rejects_different_report_schema(tmp_path, version) -> None:
                                        "tool": "infernix_bench"}), encoding="utf-8")
     with pytest.raises(ValueError, match="unsupported benchmark report identity"):
         load_bench_report(report_path)
+
+
+def fake_matrix_tree(tmp_path: Path) -> dict[str, Path]:
+    bench = tmp_path / "infernix_bench.exe"
+    corpus = tmp_path / "corpus.ids"
+    if not bench.exists():
+        bench.write_bytes(b"bench")
+        corpus.write_text(" ".join(["1"] * 600), encoding="utf-8")
+    return {"bench": bench, "corpus": corpus}
+
+
+def run_matrix(tmp_path: Path, monkeypatch, weights: Path, *, resume: bool) -> list[list[str]]:
+    from tools.bench import run_infernix_bench_matrix as matrix
+
+    tree = fake_matrix_tree(tmp_path)
+    executed: list[list[str]] = []
+
+    def fake_run(command, stdout_path, stderr_path) -> int:
+        executed.append(list(command))
+        report = Path(command[command.index("--output-file") + 1])
+        report.write_text(
+            json.dumps(
+                {
+                    "schema_version": REPORT_SCHEMA_VERSION,
+                    "artifact_type": "infernix_bench_report",
+                    "tool": "infernix_bench",
+                    "artifact": {"path": command[command.index("--weights") + 1]},
+                    "tests": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(matrix, "run_command", fake_run)
+    argv = [
+        "--preset", "smoke", "--bench", str(tree["bench"]), "--weights", str(weights),
+        "--corpus", str(tree["corpus"]), "--output-dir", str(tmp_path / "out"), "--no-build",
+        "--limit", "1",
+    ]
+    assert matrix.main([*argv, "--resume"] if resume else argv) == 0
+    return executed
+
+
+def test_resume_reuses_a_report_only_for_the_same_command_and_inputs(tmp_path, monkeypatch) -> None:
+    old, new = tmp_path / "old.ninfer", tmp_path / "new.ninfer"
+    old.write_bytes(b"old weights")
+    new.write_bytes(b"new weights")
+    assert len(run_matrix(tmp_path, monkeypatch, old, resume=False)) == 1
+    # Same command and unchanged files: the report is reused.
+    assert run_matrix(tmp_path, monkeypatch, old, resume=True) == []
+    # Another weights file: the old result must not stand in for it.
+    rerun = run_matrix(tmp_path, monkeypatch, new, resume=True)
+    assert len(rerun) == 1 and str(new.resolve()) in rerun[0]
+    # The same path with other contents is another artifact.
+    new.write_bytes(b"different weights of another size")
+    assert len(run_matrix(tmp_path, monkeypatch, new, resume=True)) == 1

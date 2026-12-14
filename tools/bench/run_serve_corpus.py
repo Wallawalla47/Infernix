@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import hashlib
 import http.client
 import json
 import math
@@ -306,8 +307,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def filename_label(label: str) -> str:
-    """Keep arbitrary public aliases distinct inside one report filename component."""
-    return quote(label, safe="")
+    """Keep arbitrary public aliases distinct inside one report filename component, also on a
+    case-insensitive filesystem: the readable quoted alias is followed by a digest of the exact alias."""
+    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:8]
+    return f"{quote(label, safe='')}-{digest}"
 
 
 def parse_artifacts(values: Sequence[str]) -> list[tuple[str, Path]]:

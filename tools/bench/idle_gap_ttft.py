@@ -9,16 +9,20 @@ Against a running `infernix-serve` (prefix cache on, one request at a time), eac
               tokens: the document is a cache hit, so the request prefills only the question
 and the time from sending request 2 to its first streamed token is the measurement. A GPU that has
 dropped to a low-power clock state pays the climb back inside it. Gaps are shuffled within every repeat.
-Just before request 2 the client reads the GPU's performance state and SM clock from nvidia-smi.
+Inside a gap the client reads the serving GPU's (--gpu) performance state and SM clock from nvidia-smi; a gap of
+0.5 s or less is read right after request 2 so the probe never delays it. Every row records the measured idle time
+(idle_s). A pair counts only if both streams finished with output and request 2 reused at least half of request 1's
+prompt tokens (the usage chunk's cached_tokens); any other pair is written with ttft2 null and a "rejected" reason.
 
   idle_gap_ttft.py run --url http://127.0.0.1:8095 [--model NAME] --corpus docs.txt --out arm.jsonl
-                       [--gaps 0,3,12,30,60] [--repeats 6] [--doc-tokens 20000] [--question-tokens 200]
+                       [--gaps 0,3,12,30,60] [--repeats 6] [--doc-tokens 20000] [--question-tokens 200] [--gpu 0]
   idle_gap_ttft.py summary arm_a.jsonl [arm_b.jsonl ...]    per gap: n, median and p90 TTFT, P-state counts
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import random
 import statistics
@@ -28,13 +32,25 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 CHARS_PER_TOKEN = 3.6  # English prose and markdown; the server's own counts are in its request log
+MIN_CACHED_FRACTION = 0.5  # of the seed's prompt tokens the continuation must reuse to count as a warm-prefix sample
 
 
-def post_stream(url: str, body: dict, timeout: float = 900.0) -> tuple[float | None, float]:
-    """Seconds to the first streamed token and to the end of the response."""
+@dataclass
+class StreamResult:
+    first: float | None  # seconds to the first streamed token (None: the stream produced no output)
+    total: float
+    done: bool  # the stream ended with its [DONE] frame
+    prompt_tokens: int | None  # from the final usage chunk, None when the server sent none
+    cached_tokens: int | None
+
+
+def post_stream(url: str, body: dict, timeout: float = 900.0) -> StreamResult:
+    """Seconds to the first streamed token and to the end of the response, whether the stream finished, and the
+    prompt and cached prompt tokens of its usage chunk."""
     request = urllib.request.Request(
         url + "/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
@@ -42,6 +58,8 @@ def post_stream(url: str, body: dict, timeout: float = 900.0) -> tuple[float | N
     )
     start = time.perf_counter()
     first = None
+    done = False
+    prompt_tokens = cached_tokens = None
     with urllib.request.urlopen(request, timeout=timeout) as response:
         for raw in response:
             line = raw.decode("utf-8", "replace").strip()
@@ -49,21 +67,34 @@ def post_stream(url: str, body: dict, timeout: float = 900.0) -> tuple[float | N
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
+                done = True
                 break
-            for choice in json.loads(payload).get("choices", ()):
+            chunk = json.loads(payload)
+            usage = chunk.get("usage")
+            if isinstance(usage, dict):
+                prompt_tokens = usage.get("prompt_tokens")
+                cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            for choice in chunk.get("choices", ()):
                 delta = choice.get("delta") or {}
                 if first is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")):
                     first = time.perf_counter() - start
-    return first, time.perf_counter() - start
+    return StreamResult(first, time.perf_counter() - start, done, prompt_tokens, cached_tokens)
 
 
-def gpu_state() -> dict:
+def gpu_state(gpu: str = "0") -> dict:
+    """P-state, SM clock and power of the serving GPU (an nvidia-smi index). A listing of several GPUs is read by its
+    index column, so another device's row is never taken for the serving one."""
     try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=pstate,clocks.sm,power.draw", "--format=csv,noheader,nounits"],
+        text = subprocess.run(
+            ["nvidia-smi", "-i", str(gpu), "--query-gpu=index,pstate,clocks.sm,power.draw",
+             "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10, check=True,
-        ).stdout.strip().split(",")
-        return {"pstate": out[0].strip(), "sm_mhz": float(out[1]), "watts": float(out[2])}
+        ).stdout
+        rows = [[cell.strip() for cell in row] for row in csv.reader(text.splitlines()) if row]
+        row = next((r for r in rows if r[0] == str(gpu)), rows[0] if len(rows) == 1 else None)
+        if row is None:
+            return {}
+        return {"pstate": row[1], "sm_mhz": float(row[2]), "watts": float(row[3])}
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return {}
 
@@ -101,8 +132,20 @@ def run(args: argparse.Namespace) -> int:
     def body(messages: list[dict]) -> dict:
         return {
             "model": model, "messages": messages, "max_tokens": 1, "stream": True, "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": False},
+            "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": False},
         }
+
+    def rejection(seed: StreamResult, follow: StreamResult) -> str | None:
+        """Why a pair is not a warm-prefix measurement (None: it is one)."""
+        if not seed.done or seed.first is None:
+            return "seed request did not finish with output"
+        if not follow.done or follow.first is None:
+            return "continuation did not finish with output"
+        if not seed.prompt_tokens or follow.cached_tokens is None:
+            return "no usage reported: prefix reuse unconfirmed"
+        if follow.cached_tokens < MIN_CACHED_FRACTION * seed.prompt_tokens:
+            return f"no prefix hit: {follow.cached_tokens} of the seed's {seed.prompt_tokens} tokens cached"
+        return None
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -114,20 +157,30 @@ def run(args: argparse.Namespace) -> int:
             for gap in order:
                 document = window(doc_chars)
                 question = "Answer in one word: " + window(question_chars)
-                first1, total1 = post_stream(args.url, body([{"role": "user", "content": document}]))
+                seed = post_stream(args.url, body([{"role": "user", "content": document}]))
+                idle_start = time.perf_counter()
+                state: dict = {}
                 if gap > 0.5:
+                    # The probe runs inside the gap; the wait ends at the gap, or when the probe does if it ran over.
                     time.sleep(gap - 0.3)
-                state = gpu_state()
-                if gap > 0.5:
-                    time.sleep(0.3)
-                first2, total2 = post_stream(args.url, body([
+                    state = gpu_state(args.gpu)
+                    time.sleep(max(0.0, gap - (time.perf_counter() - idle_start)))
+                idle_s = time.perf_counter() - idle_start
+                follow = post_stream(args.url, body([
                     {"role": "user", "content": document},
                     {"role": "assistant", "content": "Understood."},
                     {"role": "user", "content": question},
                 ]))
+                if not state:
+                    state = gpu_state(args.gpu)  # a (near) zero gap is not delayed by the probe: read right after
                 if repeat >= 0:
-                    sink.write(json.dumps({"repeat": repeat, "gap": gap, "ttft1": first1, "ttft2": first2,
-                                           "total2": total2, **state}) + "\n")
+                    why = rejection(seed, follow)
+                    row = {"repeat": repeat, "gap": gap, "idle_s": round(idle_s, 3), "ttft1": seed.first,
+                           "ttft2": follow.first if why is None else None, "total2": follow.total,
+                           "prompt_tokens": seed.prompt_tokens, "cached_tokens": follow.cached_tokens, **state}
+                    if why is not None:
+                        row["rejected"] = why
+                    sink.write(json.dumps(row) + "\n")
                     sink.flush()
     return 0
 
@@ -175,6 +228,7 @@ def main() -> int:
     runner.add_argument("--repeats", type=int, default=6)
     runner.add_argument("--doc-tokens", type=int, default=20000)
     runner.add_argument("--question-tokens", type=int, default=200)
+    runner.add_argument("--gpu", default="0", help="the serving GPU's nvidia-smi index (default 0)")
     runner.add_argument("--seed", type=int, default=20261026)
     runner.add_argument("--startup-seconds", type=float, default=600.0)
     reporter = sub.add_parser("summary")

@@ -30,7 +30,12 @@ class Response:
 
 
 def request(
-    base_url: str, method: str, path: str, payload: Any | None = None
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Any | None = None,
+    *,
+    timeout: float = 300,
 ) -> Response:
     body = None
     headers = {"Accept": "application/json"}
@@ -41,7 +46,7 @@ def request(
         base_url + path, data=body, headers=headers, method=method
     )
     try:
-        with urllib.request.urlopen(req, timeout=300) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             return Response(
                 status=response.status,
                 content_type=response.headers.get_content_type(),
@@ -55,9 +60,14 @@ def request(
 
 
 def json_response(
-    base_url: str, method: str, path: str, payload: Any | None = None
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Any | None = None,
+    *,
+    timeout: float = 300,
 ) -> dict[str, Any]:
-    response = request(base_url, method, path, payload)
+    response = request(base_url, method, path, payload, timeout=timeout)
     if response.status != 200 or response.content_type != "application/json":
         raise ContractError(
             f"{method} {path} returned status={response.status} content-type={response.content_type}"
@@ -74,13 +84,13 @@ def json_response(
 def wait_for_health(base_url: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            if json_response(base_url, "GET", "/health") == {"status": "ok"}:
+            if json_response(base_url, "GET", "/health", timeout=remaining) == {"status": "ok"}:
                 return
-        except (ContractError, urllib.error.URLError) as error:
+        except (ContractError, OSError) as error:  # URLError and socket timeouts are OSErrors
             last_error = error
-        time.sleep(0.25)
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
     raise ContractError(
         f"server did not become healthy within {timeout:g}s: {last_error}"
     )

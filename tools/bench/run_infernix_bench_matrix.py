@@ -260,6 +260,35 @@ def load_bench_report(report_path: Path) -> dict[str, Any]:
     return report
 
 
+def file_fingerprint(path: Path) -> dict[str, Any]:
+    stat = path.stat()
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def run_identity(command: Sequence[str], args: argparse.Namespace) -> dict[str, Any]:
+    """What a report was produced from: the effective command and the executable, weights and corpus files."""
+    return {
+        "command": [str(part) for part in command],
+        "bench": file_fingerprint(args.bench),
+        "weights": file_fingerprint(args.weights),
+        "corpus": file_fingerprint(args.corpus),
+    }
+
+
+def identity_path(report_path: Path) -> Path:
+    return report_path.with_name(report_path.stem + ".identity.json")
+
+
+def report_is_reusable(report_path: Path, identity: dict[str, Any]) -> bool:
+    """A report is reusable only if it is valid and was produced from this very identity."""
+    try:
+        recorded = json.loads(identity_path(report_path).read_text(encoding="utf-8"))
+        load_bench_report(report_path)
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
+        return False
+    return recorded == identity
+
+
 def report_rows(report_path: Path, case: BenchCase) -> list[dict[str, Any]]:
     report = load_bench_report(report_path)
     config = report.get("config", {})
@@ -543,13 +572,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     for index, record in enumerate(command_records, start=1):
         case = cases[index - 1]
         report_path = Path(record["report"])
-        if args.resume and report_path.is_file():
-            try:
-                load_bench_report(report_path)
-                print(f"[{index}/{len(cases)}] skip {case.name} (existing report)")
-                continue
-            except (json.JSONDecodeError, OSError, TypeError, ValueError):
-                pass
+        identity = run_identity(record["command"], args)
+        if args.resume and report_is_reusable(report_path, identity):
+            print(f"[{index}/{len(cases)}] skip {case.name} (existing report, same command and inputs)")
+            continue
+        # No earlier result may stand in for this run, whether it fails or succeeds.
+        report_path.unlink(missing_ok=True)
+        identity_path(report_path).unlink(missing_ok=True)
 
         stdout_path = log_dir / f"{case.suite}.{case.name}.stdout.txt"
         stderr_path = log_dir / f"{case.suite}.{case.name}.stderr.txt"
@@ -580,6 +609,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "command": record["command"],
                 }
             )
+        else:
+            identity_path(report_path).write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
 
     rows: list[dict[str, Any]] = []
     for record, case in zip(command_records, cases, strict=True):

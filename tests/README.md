@@ -612,8 +612,9 @@ the fork and a 16-column call must have taken it; an artifact whose expert calls
 block-FP8 bank on its exact route) is skipped and reported.
 
 The entries above compare requests inside one Engine. `tools/reproducible_digest.py` compares two processes: it
-starts `infernix-serve --reproducible` twice with launch arguments of your choice (`--a`, `--b`: fewer expert frames
-through `--vram-headroom-mib`, another `--ram-free-mib`, `--max-concurrency`), sends process B other requests first
+starts `infernix-serve --reproducible` twice with launch arguments of your choice (`--a`, `--b`: repeatable, one
+argument per use, so a path with spaces stays whole; fewer expert frames through `--vram-headroom-mib`, another
+`--ram-free-mib`, `--max-concurrency`), sends process B other requests first
 (`--b-warmup`) and, with `--b-concurrent`, the compared requests at once, and compares the SHA-256 digests of each
 compared request's committed token ids from the request log. Each process starts from its own copy of
 `--expert-state` (or `off`; `--b-cold`: B without it), and the ports default to 18431-18432. It exits 1 when a
@@ -623,13 +624,13 @@ launch-fitted chunk is the route's documented launch-dependent case). With `--b-
 (an engine-wide refactor, a build flag or a toolchain change against the build before it), and `--route lossless`
 runs both on `--lossless`, whose bits no build may change; on the default `--reproducible` route a difference
 between builds is a finding to explain (its bits may change between engine versions); `--route both` runs each.
-`--models FILE` compares several artifacts in one run (a JSON list of `label`, `model` and optional `args` for both
-processes, such as an n-gram volume), each in `<out>/<label>/<route>`. `tests/test_reproducible_digest.py` covers
+`--models FILE` compares several artifacts in one run (a JSON list of `label`, `model` and optional `args`, a list of
+arguments, for both processes, such as an n-gram volume), each in `<out>/<label>/<route>`. `tests/test_reproducible_digest.py` covers
 its log reading, command lines and multi-run report.
 
 ```bash
 python3.11 -I tools/reproducible_digest.py --serve build/apps/infernix-serve --model out/model.infernix \
-  --requests requests.json --b-warmup warmup.json --b "--vram-headroom-mib 3072 --max-concurrency 2" \
+  --requests requests.json --b-warmup warmup.json --b=--vram-headroom-mib --b=3072 --b=--max-concurrency --b=2 \
   --b-concurrent --out /tmp/digest
 python3.11 -I tools/reproducible_digest.py --serve old/apps/infernix-serve --b-serve build/apps/infernix-serve \
   --models models.json --requests requests.json --route both --out /tmp/digest-builds
