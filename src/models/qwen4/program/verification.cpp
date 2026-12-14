@@ -33,7 +33,7 @@ execution::ForwardVerify ProgramImpl::verify_view(std::int32_t batch, std::int32
                                std::to_string(width) + " columns exceeds the plan's records");
     }
     execution::ForwardVerify v;
-    v.gdn        = records_.narrowed(width, records_.spec.record_capacity);
+    v.gdn        = records_.narrowed(width, replay_rows(width));
     v.ple_inputs = Tensor(ple_records_.p, DType::BF16, {width_, width, batch});
     v.qsa_keys   = Tensor(qsa_records_.p, DType::BF16, {di_, width, batch, dim(c_.attention_layers)});
     return v;

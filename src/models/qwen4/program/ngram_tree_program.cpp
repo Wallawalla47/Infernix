@@ -220,10 +220,10 @@ void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int
         CUDA_CHECK(cudaMemcpyAsync(records, staged.data, run * layers, cudaMemcpyDeviceToDevice, s));
     }
     // GDN replay records: the verification recorded `rows` rows of W columns a layer (layer l's row r at outer index
-    // l * rows + r, verify_paths); the commit folds the one-row round's view of the storage (l * capacity). Row
+    // l * rows + r, verify_paths); the commit folds the one-row round's view of the storage (l * replay_rows(W)). Row
     // `row` of each layer moves to its place in one launch (candidates RX-106: a device copy a layer and plane cost the
     // host ~0.7 ms a tree round).
-    promote_gdn_replay_row(records_, W, rows, row, s);
+    promote_gdn_replay_row(records_, W, rows, row, replay_rows(W), s);
     if (row == 0) { return; }
     // PLE convolution inputs [width, W, rows]: row `row` onto row 0.
     {
@@ -318,9 +318,9 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     const std::size_t column_size = static_cast<std::size_t>(vocab_) * dtype_size(logits_dtype);
     // The one-row round's records (verify_view(1, W) and the commit's layout) into `into`.
     const auto copy_records = [&](RowReference& into) {
-        const GdnReplayRecords view = records_.narrowed(W, records_.spec.record_capacity);
+        const GdnReplayRecords view = records_.narrowed(W, replay_rows(W));
         const auto layers           = static_cast<std::size_t>(records_.spec.layers);
-        const auto capacity         = static_cast<std::size_t>(records_.spec.record_capacity);
+        const auto capacity         = static_cast<std::size_t>(replay_rows(W));
         const std::array<const Tensor*, 4> planes{&view.conv, &view.key, &view.value, &view.gate};
         for (std::size_t k = 0; k < planes.size(); ++k) {
             const std::size_t run = planes[k]->bytes() / (capacity * layers);

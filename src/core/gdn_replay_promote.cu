@@ -17,8 +17,9 @@ constexpr int kThreads   = 128;
 constexpr int kMaxBlocks = 1024;
 
 // Every thread owns one 16-byte offset of one plane's blocks and moves it through every layer, block l * rows + row
-// onto block l * capacity. With capacity <= rows every destination lies below every later layer's source, so the
-// layers go in increasing order; with capacity > rows above every earlier layer's source, so in decreasing order. A
+// onto block l * capacity (the destination rows). With capacity <= rows every destination lies below every later
+// layer's source, so the layers go in increasing order; with capacity > rows above every earlier layer's source, so in
+// decreasing order. A
 // write therefore lands only on a source already consumed, and always by the same thread (candidates RX-106).
 __global__ void __launch_bounds__(kThreads)
     promote_gdn_replay_row_kernel(const __grid_constant__ PromotePlanes planes, int layers, int rows, int capacity,
@@ -42,12 +43,13 @@ __global__ void __launch_bounds__(kThreads)
 } // namespace
 
 void promote_gdn_replay_row(const GdnReplayRecords& records, std::int32_t width, std::int32_t rows, std::int32_t row,
-                            cudaStream_t stream) {
-    const std::int32_t capacity = records.spec.record_capacity;
+                            std::int32_t destination_rows, cudaStream_t stream) {
+    const std::int32_t capacity = destination_rows;
     if (row < 0 || row >= rows) { throw std::invalid_argument("promote_gdn_replay_row: row must be in [0, rows)"); }
+    // Both views validate that their blocks fit the storage (layer l's destination block l * capacity, `width`
+    // columns, lies inside the destination view's).
+    (void)records.narrowed(width, capacity);
     if (row == 0 && rows == capacity) { return; }
-    // The `rows`-row view validates that its blocks fit the storage; the destinations (layer l's block l * capacity,
-    // `width` columns) lie inside the native view's.
     const GdnReplayRecords view = records.narrowed(width, rows);
     const auto layers           = static_cast<std::size_t>(records.spec.layers);
     const Tensor* list[4]       = {&view.conv, &view.key, &view.value, &view.gate};

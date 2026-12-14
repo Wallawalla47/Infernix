@@ -8374,7 +8374,10 @@ change at merge time.
   weights are read. Verification buffers hold the widest verification the round policy forms (§19.3.5),
   not lanes x W (candidates VM-02, 2026-11-04): one row of up to W columns, and with pair speculation two
   rows of at most 1 + min(2, drafts) columns, since rounds of three or more rows decode plain. The GDN replay
-  records keep that many rows (2, else 1) of W columns a layer, the PLE and QSA records and the acceptance
+  records keep that many columns a layer (in rows of W; candidates RX-187, 2026-12-14: rows were kept of W columns
+  each, though the widest window and the most rows never run together), a width w laid out at min(rows,
+  columns / w) rows a layer (`replay_rows`, which the verification, its fold, a tree's promoted path and the
+  commit share), the PLE and QSA records and the acceptance
   workspace that many columns and rows, and the logits max(lanes, those columns); `verify_view` and the logit
   views refuse a wider round.
 - **Startup order.** `construct_qwen4`: RAM ledger, then the VRAM pre-check (dense bytes from

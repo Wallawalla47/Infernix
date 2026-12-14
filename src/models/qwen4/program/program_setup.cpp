@@ -235,8 +235,11 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     // (verify_columns columns), the round's I32 arrays.
     if (W > 1) {
         LayoutBuilder records_builder;
+        // GDN replay records hold the verification's simultaneous columns (verify_columns, in rows of the widest W),
+        // not verify_rows rows of W: the widest window and the most rows never run together (candidates RX-187). A
+        // width's layer stride is replay_rows(width).
         d.records       = plan_gdn_replay_records(records_builder, {.layers          = dim(c.gdn_layers),
-                                                                    .record_capacity = d.verify_rows,
+                                                                    .record_capacity = (d.verify_columns + W - 1) / W,
                                                                     .width           = W,
                                                                     .conv_channels   = dim(c.gdn.conv_channels()),
                                                                     .qk_heads        = dim(c.gdn.key_heads),

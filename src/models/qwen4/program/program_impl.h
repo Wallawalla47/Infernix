@@ -2339,12 +2339,17 @@ private:
     std::int32_t* spec_host(std::size_t offset) const { return static_cast<std::int32_t*>(spec_host_.data()) + offset; }
     std::int32_t* spec_device(std::size_t offset) const { return static_cast<std::int32_t*>(spec_device_.p) + offset; }
 
-    // The records hold the widest verification's rows and columns (plan_device).
+    // The records hold the plan's simultaneous verification columns (plan_device); a verification of `width`
+    // columns a row records layer l's row r at l * replay_rows(width) + r, and the fold, a tree's promoted path and the
+    // commit read it there.
     execution::ForwardVerify verify_view(std::int32_t batch, std::int32_t width) const;
+    std::int32_t replay_rows(std::int32_t width) const noexcept {
+        return std::min(plan_.verify_rows, records_.spec.width * records_.spec.record_capacity / width);
+    }
 
     const ops::GdnReplayFoldPlan& fold(std::int32_t width) {
         auto& plan = folds_.at(static_cast<std::size_t>(width));
-        if (!plan) { plan.emplace(records_.narrowed(width, records_.spec.record_capacity), gdn_->all_layers_view()); }
+        if (!plan) { plan.emplace(records_.narrowed(width, replay_rows(width)), gdn_->all_layers_view()); }
         return *plan;
     }
 

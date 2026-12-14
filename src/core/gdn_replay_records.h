@@ -73,12 +73,13 @@ struct GdnReplayRecords {
 
 /**
  * In stream order, row `row` of every layer of the records viewed as narrowed(width, rows) becomes row 0 of the same
- * layer of the one-row view narrowed(width, record_capacity): in every plane, layer l's block l * rows + row (a row
- * of `width` columns) is moved onto block l * record_capacity, in one launch (a tree round's accepted path promoted to
- * a one-row round). Every other byte is unchanged. Nothing is done when row is 0 and rows is the capacity. The
- * planes' bases and blocks are 16-byte aligned; row is in [0, rows).
+ * layer of the view narrowed(width, destination_rows) (the one a one-row round of that width reads): in every plane,
+ * layer l's block l * rows + row (a row of `width` columns) is moved onto block l * destination_rows, in one launch (a
+ * tree round's accepted path promoted to a one-row round). Every other byte is unchanged. Nothing is done when row is
+ * 0 and rows is destination_rows. Both views fit the storage; the planes' bases and blocks are 16-byte aligned; row is
+ * in [0, rows).
  */
 void promote_gdn_replay_row(const GdnReplayRecords& records, std::int32_t width, std::int32_t rows, std::int32_t row,
-                            cudaStream_t stream);
+                            std::int32_t destination_rows, cudaStream_t stream);
 
 } // namespace infernix
