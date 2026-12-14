@@ -6,6 +6,8 @@
 //            with the documented error, RuntimeStats counts one recovery, and a request queued behind it is
 //            admitted again and, once units run, returns the same tokens as before the stall.
 //   after    With the hooks cleared the Engine serves a fresh request as before (no stale stall interval).
+//   described  The heal's description of the held state fails once (testing::EngineFaultSite::ProgressStateText):
+//            the heal still runs (candidates EA-12: it used to leave the watch disarmed for the whole stall).
 //
 // Exact route (fast paths off). Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact
 // (INFERNIX_QWEN4_NGRAM: its volume).
@@ -104,6 +106,7 @@ INFERNIX_REAL_TEST(no_progress) {
     const infernix::test::ScopeExit clear_switches([] {
         infernix::runtime::testing::hold_units(false);
         infernix::runtime::testing::set_no_progress_bounds(0, 0);
+        infernix::runtime::testing::request_engine_fault(infernix::runtime::testing::EngineFaultSite::None);
     });
     const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
@@ -168,6 +171,28 @@ INFERNIX_REAL_TEST(no_progress) {
         failures += check(engine.runtime_stats().no_progress_recoveries == recoveries_before + 1,
                           "no further recovery after the hooks were cleared");
         std::printf("   (progress-again lines: %d)\n", heal_lines.load());
+
+        // Candidates EA-12: the description of the held state fails once (a host allocation) as the heal begins (the
+        // warning bound is past the heal's, so the heal's description is the first). The heal still runs.
+        std::printf("== heal with a failed description\n");
+        testing::set_no_progress_bounds(60000, 2000);
+        testing::request_engine_fault(testing::EngineFaultSite::ProgressStateText);
+        testing::hold_units(true);
+        Async described(engine, held_prompt, 16);
+        const std::optional<Outcome> healed = described.wait(std::chrono::seconds(30));
+        testing::hold_units(false);
+        const bool fault_taken = testing::engine_fault_site().load() == testing::EngineFaultSite::None;
+        testing::request_engine_fault(testing::EngineFaultSite::None);
+        testing::set_no_progress_bounds(0, 0);
+        failures += check(fault_taken, "the description fault was reached");
+        failures += check(healed.has_value() && healed->error.find("made no progress") != std::string::npos,
+                          "the held request was healed despite the failed description" +
+                              (healed ? " (got '" + healed->error + "')" : std::string(" (no answer in 30 s)")));
+        failures += check(engine.runtime_stats().no_progress_recoveries == recoveries_before + 2,
+                          "RuntimeStats counted the second recovery");
+        const std::vector<infernix::TokenId> after_fault =
+            engine.generate(engine.prepare_tokens(queued), greedy(16)).generated_token_ids;
+        failures += check(after_fault == reference, "a fresh request after it returns the same tokens");
     } catch (const std::exception& error) {
         testing::hold_units(false);
         testing::set_no_progress_bounds(0, 0);

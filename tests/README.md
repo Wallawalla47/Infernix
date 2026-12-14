@@ -418,7 +418,13 @@ paired turns, and `pair-window-restore` pairs a turn while its resume is still r
 ordinary request stays queued beside the free decision lane, and four decisions in turn (more than the Engine's
 three lanes) each take it and answer while the generations still hold theirs, none charging the waiting request's
 FIFO allowance or queueing behind it, and publish no endpoint snapshot (an ordinary request of its shape does: the
-positive control).
+positive control). Four scenarios exercise the Engine's own failure paths through test hooks (candidates EA-03, EA-06,
+EA-11, EA-13): `next-turn-fault` fails the idle-time pass's allocation once (the pass is dropped, the Engine serves on
+and a later pass starts), `admission-cutoff` polls a queued stream's admission at and past its cutoff (each poll
+returns at once), `completion-monitor` reads the request monitor while a finishing request's client is not yet woken
+(its row keeps its output count), and `expiry-fault` fails the queue expiry sweep's allocation with two requests about
+to expire (every client is answered; the Engine fails, as for any host allocation failure on its worker).
+`infernix_qwen4_no_progress_real_test` also fails the heal's state description once (the heal still runs).
 `infernix_qwen4_memory_exhausted_real_test` and `infernix_qwen3_5_memory_exhausted_real_test` (the
 dense `INFERNIX_TEST_ARTIFACT`) make the N-th CUDA call of the Engine's work report no device memory, over a
 sweep of N from binding through prefill into decode (`tests/memory_exhausted_recovery.h`): the request in

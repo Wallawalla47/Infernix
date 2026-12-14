@@ -1327,9 +1327,11 @@ prefill-chunk grid, as Qwen3.5's does (`infernix_qwen4_resume_width_real_test` r
   next one begins. The history end (one token before the prompt's end) carries an exact opener hint
   (§7.1). So the history is reasoning-stripped exactly where the next request strips it. Text only.
 - **Start.** The worker starts it once the Engine has had nothing pending, resident, paused or binding
-  for `next_turn_prefill_quiet` (default 150 ms) after the later of the reply and its last unit: an
+  for `next_turn_prefill_quiet` (default 150 ms) after the later of the reply and the end of its last
+  busy worker cycle (settlement included; idle wakeups do not move it): an
   internal request (no consumer, no outstanding capacity, one output token that is discarded) pushed
-  to the empty queue. A submitted request drops a turn not yet started.
+  to the empty queue. A submitted request drops a turn not yet started, and so does a later reply's
+  registration, at once, even while that reply is still rendering (candidates EA-04).
 - **Skip.** At admission, when the best source already holds all but one block of the history's
   deepest reusable frontier (the history end; without `free-cache-resume` its grid position, the
   Program's `hybrid_resume_grid()`), the request ends before binding: the echoing agent loop's

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <compare>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -161,6 +162,31 @@ inline std::atomic<void (*)()>& shutdown_cleanup_hook() noexcept {
 inline std::atomic<void (*)()>& fresh_binding_hook() noexcept {
     static std::atomic<void (*)()> hook{nullptr};
     return hook;
+}
+// Called on the worker right after a completing request's runtime statistics are published and before its client is
+// woken (EngineCore::complete_success), for a test that reads the request monitor in that window. Null: none.
+inline std::atomic<void (*)()>& completion_publication_hook() noexcept {
+    static std::atomic<void (*)()> hook{nullptr};
+    return hook;
+}
+// A host allocation failure at one worker site, for the Engine's recovery from it (candidates EA-06, EA-11, EA-12):
+// the next time the worker reaches the armed site it throws std::bad_alloc, once. Process-wide.
+enum class EngineFaultSite : std::uint32_t {
+    None              = 0,
+    ExpirySweep       = 1, // the queue expiry sweep's owner list (EngineCore::expire_pending_requests)
+    IdlePassStart     = 2, // the idle-time pass's request (EngineCore::start_next_turn_locked)
+    ProgressStateText = 3, // the no-progress watch's description of the held requests (describe_progress_state)
+};
+inline std::atomic<EngineFaultSite>& engine_fault_site() noexcept {
+    static std::atomic<EngineFaultSite> site{EngineFaultSite::None};
+    return site;
+}
+inline void request_engine_fault(EngineFaultSite site) noexcept { engine_fault_site().store(site); }
+// Throws std::bad_alloc if `site` is armed, disarming it.
+inline void engine_fault_point(EngineFaultSite site) {
+    if (engine_fault_site().load(std::memory_order_relaxed) == EngineFaultSite::None) [[likely]] { return; }
+    EngineFaultSite expected = site;
+    if (engine_fault_site().compare_exchange_strong(expected, EngineFaultSite::None)) { throw std::bad_alloc(); }
 }
 } // namespace testing
 

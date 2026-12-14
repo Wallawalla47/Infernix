@@ -120,6 +120,7 @@ public:
             throw std::invalid_argument("Engine core bounds are invalid");
         }
         paused_.reserve(max_outstanding_);
+        expiring_.reserve(max_outstanding_ + 1U); // the queue, and the idle-time pass's request
         if (options.speculative.ngram_archive_bytes != 0) {
             ngram_archive_ = std::make_unique<NgramArchive>(typename NgramArchive::Limits{
                 .session_bytes = options.speculative.ngram_session_bytes,
@@ -685,30 +686,41 @@ private:
     // again); a request answered without admission and without an error (cancelled in the queue)
     // returns true. A cancellation marks the request and keeps waiting for the worker's answer, as
     // the wait loop does.
+    // Each wait ends at the next cancellation poll or at `until`, whichever is first, so a cutoff that has passed
+    // returns at once; a start published after `until` (seen after a late wake) still counts as queued at `until`
+    // (candidates EA-03). Once cancelled, it waits for the worker's answer whatever the cutoff.
     bool await_request_admission(const std::shared_ptr<Request>& request,
                                  const CancellationView& cancellation, Clock::time_point until) {
+        bool cancelling = false;
         for (;;) {
             std::exception_ptr error;
             bool settled = false;
             {
                 std::unique_lock lock(request->mutex);
-                request->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
-                    return request->response_done || request->stream_start.has_value();
-                });
-                settled = request->response_done || request->stream_start.has_value();
-                if (request->response_done && !request->stream_start.has_value()) {
-                    error = request->error;
+                const auto ready = [&] { return request->response_done || request->stream_start.has_value(); };
+                if (!ready()) {
+                    Clock::time_point wake = Clock::now() + std::chrono::milliseconds(10);
+                    if (!cancelling) { wake = std::min(wake, until); }
+                    request->cv.wait_until(lock, wake, ready);
+                }
+                if (request->stream_start.has_value()) {
+                    settled = cancelling || request->stream_start_at <= until;
+                } else if (request->response_done) {
+                    settled = true;
+                    error   = request->error;
                 }
             }
             if (settled) {
                 if (error != nullptr) { std::rethrow_exception(error); }
                 return true;
             }
+            if (cancelling) { continue; }
             bool cancel = false;
             try {
                 cancel = cancellation.requested();
             } catch (...) { cancel = true; }
             if (cancel) {
+                cancelling = true;
                 request->cancelled.store(true, std::memory_order_release);
                 request_admission_check();
                 queue_cv_.notify_one();
@@ -900,6 +912,7 @@ private:
                 .prompt               = request->prompt_summary,
                 .reused_prompt_tokens = begin.reused_prompt_tokens,
             };
+            request->stream_start_at = Clock::now();
         }
         request->cv.notify_one();
     }
@@ -1033,6 +1046,7 @@ private:
         }
         result.scheduling.paused_ns            = request->paused_ns;
         result.prompt                          = request->prompt_summary;
+        request->final_output_tokens           = request->generated.size();
         result.generated_token_ids             = std::move(request->generated);
         result.content                         = std::move(request->content);
         result.reasoning                       = std::move(request->reasoning);
@@ -1106,6 +1120,7 @@ private:
         // caller is on the worker thread, which owns the state the snapshot reads; the gauges still count this
         // request as running until the publication after its slot is released.
         publish_runtime_stats();
+        if (const auto hook = testing::completion_publication_hook().load()) { hook(); }
         {
             std::lock_guard lock(request->mutex);
             if (request->response_done) { return; }
@@ -1341,19 +1356,34 @@ private:
         if (changed) { publish_runtime_stats(); }
     }
 
+    // Completes a request that is in none of the worker's lists with `error`, whatever throws on the way: a completion
+    // that fails (an allocation for its scheduling observation, say) still answers its consumer and returns its
+    // capacity once (candidates EA-06).
+    void complete_error_detached(const std::shared_ptr<Request>& request, const std::exception_ptr& error) noexcept {
+        try {
+            complete_error(request, error);
+            return;
+        } catch (...) {}
+        answer_error(request, error);
+        if (mark_completed(request)) { release_reserved_capacity(); }
+    }
+
     [[nodiscard]] bool expire_pending_requests() {
-        std::vector<std::shared_ptr<Request>> cancelled;
-        std::vector<std::shared_ptr<Request>> expired;
+        // The requests leaving the queue go into expiring_, whose room is taken before the first one leaves: a request
+        // erased from pending_ is always one this function answers (candidates EA-06). The Engine reserves room for its
+        // whole bound at startup, so the reserve below allocates nothing in practice.
         bool have_pending = false;
         {
             std::lock_guard lock(queue_mutex_);
+            testing::engine_fault_point(testing::EngineFaultSite::ExpirySweep);
+            expiring_.reserve(pending_.size());
             const auto now = Clock::now();
             for (auto it = pending_.begin(); it != pending_.end();) {
                 if ((*it)->cancelled.load(std::memory_order_acquire)) {
-                    cancelled.push_back(*it);
+                    expiring_.push_back({*it, false});
                     it = pending_.erase(it);
                 } else if (now >= (*it)->deadline) {
-                    expired.push_back(*it);
+                    expiring_.push_back({*it, true});
                     it = pending_.erase(it);
                 } else {
                     ++it;
@@ -1361,24 +1391,28 @@ private:
             }
             have_pending = !pending_.empty();
         }
+        if (expiring_.empty()) { return have_pending; }
+        std::size_t done = 0;
         try {
-            for (const auto& request : cancelled) { complete_detached_cancelled(request); }
-            for (const auto& request : expired) {
-                complete_error(request,
-                               std::make_exception_ptr(RequestError(
-                                   RequestErrorKind::QueueTimeout,
-                                   "inference request expired while waiting for admission")));
+            for (; done < expiring_.size(); ++done) {
+                const auto& [request, expired] = expiring_[done];
+                if (!expired) {
+                    complete_detached_cancelled(request);
+                } else {
+                    complete_error(request, std::make_exception_ptr(RequestError(
+                                                RequestErrorKind::QueueTimeout,
+                                                "inference request expired while waiting for admission")));
+                }
             }
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
-            for (const auto& request : cancelled) { complete_error(request, error); }
-            for (const auto& request : expired) { complete_error(request, error); }
+            for (; done < expiring_.size(); ++done) { complete_error_detached(expiring_[done].first, error); }
+            expiring_.clear();
             throw;
         }
-        if (!cancelled.empty() || !expired.empty()) {
-            request_admission_check();
-            publish_runtime_stats();
-        }
+        expiring_.clear();
+        request_admission_check();
+        publish_runtime_stats();
         return have_pending;
     }
 
@@ -1686,10 +1720,12 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
+        request->prefill_work_tokens += progress.processed_prompt_tokens;
         // --dynamic-ablation (Inkling 2, Qwen3.8-27B): a cut pass's positions below those the request had counted,
         // computed again: the server's prefill work, not the request's computed prompt.
         if constexpr (requires { progress.recut_prompt_tokens; }) {
             cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
+            request->prefill_work_tokens += progress.recut_prompt_tokens;
         }
         if (request->background) { next_turn_counters_.tokens += progress.processed_prompt_tokens; }
         if (!request->admitted_begin) {
@@ -2956,11 +2992,12 @@ private:
             if (!instance_.program->recover_after_failure()) { return false; }
             admission_decision_.reset();
             if (materializing_) {
-                // In no list while it binds or restores: answered here, once its transaction is aborted.
+                // In no list while it binds or restores: answered here, once its transaction is aborted, however its
+                // completion fails (candidates EA-06).
                 const auto request = materializing_->request;
                 materializing_.reset();
                 request->suspended.reset();
-                complete_error(request, error);
+                complete_error_detached(request, error);
                 ++failed;
             }
             context_owner_.reset(); // a pausing owner holds its lane: it fails with the others below
@@ -3043,11 +3080,9 @@ private:
             materializing_ ? materializing_->request : nullptr;
         // Every client is answered whatever throws on the way (an allocation, or the Program's queries in
         // publish_runtime_stats after a device failure): this function is noexcept, so a throw would end the
-        // process instead. A completion that throws still answers its client.
+        // process instead. A completion that throws still answers its client and returns its capacity.
         const auto complete = [&](const std::shared_ptr<Request>& request) noexcept {
-            try {
-                complete_error(request, error);
-            } catch (...) { answer_error(request, error); }
+            complete_error_detached(request, error);
         };
         // An orderly stop saves the prefix cache during the Program cleanup, which takes seconds
         // for a large Host tier: answer every request first rather than after the save.
@@ -3140,13 +3175,17 @@ private:
 
     // Starts the prepared turn's pass once due, as an internal request at the queue's head (the
     // queue is empty: the Engine is idle). queue_mutex_ held. Returns whether it started.
-    bool start_next_turn_locked();
+    bool start_next_turn_locked() noexcept;
 
     // At each worker boundary: a pass that has ended is forgotten, and a running one yields to any
     // real request (waiting, paused, binding or resident). It is cancelled, so it ends at the next
     // unit boundary as a client's cancellation would, keeping the blocks and snapshots it published
     // (the endpoint at its frontier, or a tap there on the reproducible route's grid).
     void yield_next_turn();
+
+    // Releases the pass's request once it has been answered (also as the worker goes idle, so an idle Engine does
+    // not keep a finished pass's prompt and output alive until the next arrival). True when no pass is held.
+    bool forget_finished_next_turn() noexcept;
 
     // Whether the cache already holds the pass's history: its deepest snapshot could not land a
     // block past the best source (the reproducible route resumes only on its grid).
@@ -3155,6 +3194,7 @@ private:
 
     // What every request the Engine holds is doing, for the no-progress Warning.
     [[nodiscard]] std::string describe_progress_state() const {
+        testing::engine_fault_point(testing::EngineFaultSite::ProgressStateText);
         std::string out;
         const auto owner = scheduler_.progress_owner();
         out += owner ? "service turn: request " + std::to_string(*owner) : std::string("no service turn");
@@ -3211,8 +3251,7 @@ private:
                                        executed ? "" : ": no request is left");
                 }
                 no_progress_since_.reset();
-                no_progress_reported_  = false;
-                no_progress_recovered_ = false;
+                no_progress_reported_ = false;
                 return;
             }
             if (!no_progress_since_) {
@@ -3228,14 +3267,19 @@ private:
             const Clock::duration recovery_bound = recovery_ms != 0 ? Clock::duration(std::chrono::milliseconds(recovery_ms))
                                                                     : Clock::duration(kNoProgressRecovery);
             if (!no_progress_reported_ && stalled >= warning_bound) {
-                no_progress_reported_ = true;
+                no_progress_reported_   = true;
+                const std::string state = progress_state_text();
                 publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
                                    "no progress for %.0f s while holding requests: %s",
-                                   std::chrono::duration<double>(stalled).count(), describe_progress_state().c_str());
+                                   std::chrono::duration<double>(stalled).count(),
+                                   state.empty() ? kUndescribedState : state.c_str());
             }
-            if (no_progress_recovered_ || stalled < recovery_bound) { return; }
-            no_progress_recovered_ = true;
-            const std::string state = describe_progress_state();
+            if (stalled < recovery_bound) { return; }
+            // The next attempt's interval starts before anything here can fail: an attempt that fails however (its
+            // diagnostic text included) is tried again after another interval, never left disarmed (candidates EA-12).
+            no_progress_since_ = now;
+            // What the requests were waiting on before recovery changes it (for the message if recovery is refused).
+            const std::string state = progress_state_text();
             char what[160];
             std::snprintf(what, sizeof(what), "the Engine made no progress for %.0f s while holding requests",
                           std::chrono::duration<double>(stalled).count());
@@ -3243,18 +3287,26 @@ private:
                 ++no_progress_recoveries_;
                 // A new interval starts: what remains (queued requests) must progress on its own.
                 no_progress_since_.reset();
-                no_progress_reported_  = false;
-                no_progress_recovered_ = false;
+                no_progress_reported_ = false;
             } else {
                 // Not recovered now (a bind or restore holds the Program, or the Program refused): another interval
                 // tries again rather than none, while the requests are still held.
                 publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                    "%s, and its state cannot be recovered now (%s): tried again in %.0f s", what,
-                                   state.c_str(), std::chrono::duration<double>(recovery_bound).count());
-                no_progress_since_     = now;
-                no_progress_recovered_ = false;
+                                   state.empty() ? kUndescribedState : state.c_str(),
+                                   std::chrono::duration<double>(recovery_bound).count());
             }
         } catch (...) {} // the watch never fails the Engine
+    }
+
+    static constexpr const char* kUndescribedState = "the state could not be described";
+    // describe_progress_state, or empty when it fails (an allocation): the watch acts without its text.
+    [[nodiscard]] std::string progress_state_text() const noexcept {
+        try {
+            return describe_progress_state();
+        } catch (...) {
+            return {};
+        }
     }
 
     void worker_loop() noexcept {
@@ -3347,8 +3399,7 @@ private:
                                        error.what());
                 }
             }
-            bool executed   = false;
-            worker_busy_at_ = Clock::now();
+            bool executed = false;
             // A test's out-of-memory or workspace overflow injection (testing::request_memory_fault,
             // request_arena_fault): armed on this thread once the request it is for has arrived (queued or resident),
             // so the idle cycles before it (1 ms apart since the timer resolution is held) do not count it down.
@@ -3562,14 +3613,15 @@ private:
                 if (lane) {
                     const auto request = slots_[*lane];
                     set_host_work_class(HostWorkClass::Prefill);
-                    // The unit's tokens age the other prefilling lanes (Scheduler::next_prefill).
-                    const std::uint64_t tokens_before = request->computed_prompt_tokens + request->replayed_tokens;
+                    // The unit's tokens age the other prefilling lanes (Scheduler::next_prefill): the positions it
+                    // computed, which a rewind (a dynamic-ablation probe or cut) does not take back (candidates EA-07).
+                    const std::uint64_t tokens_before = request->prefill_work_tokens + request->replayed_tokens;
                     // A group's companions, held across the call (a completed one may leave its slot).
                     std::vector<std::shared_ptr<Request>> companions;
                     std::vector<std::uint64_t> companion_before;
                     for (std::size_t i = 1; i < group.size(); ++i) {
                         companions.push_back(slots_[group[i]]);
-                        companion_before.push_back(companions.back()->computed_prompt_tokens);
+                        companion_before.push_back(companions.back()->prefill_work_tokens);
                     }
                     if (request->is_replaying()) {
                         const auto replay_started = Clock::now();
@@ -3627,10 +3679,10 @@ private:
                                                         tokens, std::numeric_limits<std::uint32_t>::max())),
                                                     decision_led);
                     };
-                    age(*lane, request->computed_prompt_tokens + request->replayed_tokens - tokens_before);
+                    age(*lane, request->prefill_work_tokens + request->replayed_tokens - tokens_before);
                     update_recovery(request);
                     for (std::size_t i = 0; i < companions.size(); ++i) {
-                        age(group[i + 1], companions[i]->computed_prompt_tokens - companion_before[i]);
+                        age(group[i + 1], companions[i]->prefill_work_tokens - companion_before[i]);
                         update_recovery(companions[i]);
                     }
                     executed = true;
@@ -3671,6 +3723,11 @@ private:
                 fail_all_locked(error);
                 return;
             }
+            // The idle-time pass's quiet period runs from the end of the Engine's last work, settlement included, and
+            // idle wakeups do not move it (candidates EA-04).
+            worker_busy_at_ = Clock::now();
+            // A pass answered this cycle is not kept alive through the idle time that follows (candidates EA-01).
+            (void)forget_finished_next_turn();
             execution_lock.unlock();
             if (!executed) {
                 // About 1 ms with timer_resolution_ held (15.7 ms at Windows' default tick, candidates QN-27).
@@ -3752,6 +3809,7 @@ private:
     struct NextTurnInput {
         PromptInput input;
         std::uint64_t epoch = 0;
+        std::uint64_t order = 0; // next_turn_registrations_ at its registration
         Clock::time_point registered;
     };
     struct NextTurnCandidate {
@@ -3759,6 +3817,7 @@ private:
         typename Request::OutputSession output;
         PromptSummary summary;
         double prepare_seconds = 0.0;
+        std::uint64_t order    = 0; // its NextTurnInput's
         Clock::time_point registered;
     };
     struct NextTurnCounters {
@@ -3771,8 +3830,10 @@ private:
     std::uint64_t submission_epoch_ = 0;                   // queue_mutex_: requests submitted
     std::optional<NextTurnCandidate> next_turn_candidate_; // queue_mutex_: prepared, not started
     std::uint64_t next_turn_serial_ = 0;                   // queue_mutex_: wakes the idle worker
-    std::uint64_t next_turn_registrations_ = 0;            // queue_mutex_: orders prefill_next_turn's calls
-    Clock::time_point worker_busy_at_{};                   // worker: the last cycle that had work
+    // queue_mutex_: orders prefill_next_turn's calls; the latest registration's order, the only one whose pass may be
+    // prepared or started (candidates RX-136, EA-04).
+    std::uint64_t next_turn_registrations_ = 0;
+    Clock::time_point worker_busy_at_{};                   // worker: the end of the last cycle that had work
     // worker (watch_progress): since when the Engine has held requests and completed nothing, and whether
     // that was reported.
     static constexpr std::chrono::seconds kNoProgressWarning{30};
@@ -3781,7 +3842,6 @@ private:
     static constexpr std::chrono::seconds kNoProgressRecovery{120};
     std::optional<Clock::time_point> no_progress_since_;
     bool no_progress_reported_      = false;
-    bool no_progress_recovered_     = false;
     std::uint64_t no_progress_recoveries_ = 0;
     // worker: units recovered (RecoverableExecutionError, out of device memory, a workspace overflow) since the last
     // unit that succeeded; the kMaximumUnitRecoveries-th in a row stops the Engine. And the out-of-memory and
@@ -3794,6 +3854,9 @@ private:
     std::uint64_t memory_exhausted_recoveries_ = 0;
     std::uint64_t arena_exhausted_recoveries_  = 0;
     std::shared_ptr<Request> next_turn_request_;           // worker: the pass queued, binding or resident
+    // worker: the requests one expiry sweep takes from the queue, and whether each expired (else it was cancelled);
+    // reserved at startup (expire_pending_requests).
+    std::vector<std::pair<std::shared_ptr<Request>, bool>> expiring_;
     NextTurnCounters next_turn_counters_;                  // worker
     std::atomic<std::uint64_t> next_turn_dropped_{0};
     std::atomic<bool> next_turn_disabled_{false};          // its preparation thread did not start

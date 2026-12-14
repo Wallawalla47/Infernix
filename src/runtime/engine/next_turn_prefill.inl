@@ -16,12 +16,20 @@ void EngineCore<Instance>::prefill_next_turn(PromptInput conversation) noexcept 
         const Clock::time_point registered = Clock::now();
         std::uint64_t epoch                = 0;
         std::uint64_t order                = 0;
+        bool superseded                    = false;
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_ || failed_) { return; }
             epoch = submission_epoch_;
             order = ++next_turn_registrations_;
+            // An earlier reply's prepared pass is replaced now, not when this one is ready: it must not start while
+            // this one is still rendering (candidates EA-04).
+            if (next_turn_candidate_ && next_turn_candidate_->order < order) {
+                next_turn_candidate_.reset();
+                superseded = true;
+            }
         }
+        if (superseded) { next_turn_dropped_.fetch_add(1, std::memory_order_relaxed); }
         // Ordered with the epoch: a call descheduled between the two locks must not replace a later reply, waiting
         // or already taken for preparation (candidates RX-136). The preparation thread takes the mailbox in order, so
         // its candidates follow it.
@@ -35,8 +43,8 @@ void EngineCore<Instance>::prefill_next_turn(PromptInput conversation) noexcept 
             }
             next_turn_newest_ = order;
             replaced          = next_turn_input_.has_value();
-            next_turn_input_.emplace(
-                NextTurnInput{.input = std::move(conversation), .epoch = epoch, .registered = registered});
+            next_turn_input_.emplace(NextTurnInput{
+                .input = std::move(conversation), .epoch = epoch, .order = order, .registered = registered});
         }
         if (replaced) { next_turn_dropped_.fetch_add(1, std::memory_order_relaxed); }
         next_turn_cv_.notify_one();
@@ -64,9 +72,11 @@ void EngineCore<Instance>::next_turn_prepare_loop() noexcept {
             turn.swap(next_turn_input_);
         }
         const std::uint64_t epoch = turn->epoch;
-        const auto current        = [this, epoch] {
+        const std::uint64_t order = turn->order;
+        // Still the latest reply, with no request since it was registered.
+        const auto current = [this, epoch, order] {
             std::lock_guard lock(queue_mutex_);
-            return !stopping_ && !failed_ && submission_epoch_ == epoch;
+            return !stopping_ && !failed_ && submission_epoch_ == epoch && next_turn_registrations_ == order;
         };
         bool accepted = false;
         try {
@@ -92,13 +102,15 @@ void EngineCore<Instance>::next_turn_prepare_loop() noexcept {
                 bool replaced = false;
                 {
                     std::lock_guard lock(queue_mutex_);
-                    if (!stopping_ && !failed_ && submission_epoch_ == epoch &&
+                    // A later reply registered meanwhile (even after this one's last cancellation check): refused.
+                    if (!stopping_ && !failed_ && submission_epoch_ == epoch && next_turn_registrations_ == order &&
                         summary.prompt_tokens <= max_context_) {
                         replaced = next_turn_candidate_.has_value();
                         next_turn_candidate_.emplace(NextTurnCandidate{.prompt          = std::move(prompt),
                                                               .output          = std::move(output),
                                                               .summary         = summary,
                                                               .prepare_seconds = seconds,
+                                                              .order           = order,
                                                               .registered      = turn->registered});
                         ++next_turn_serial_;
                         accepted = true;
@@ -124,37 +136,62 @@ auto EngineCore<Instance>::next_turn_due() const -> std::optional<Clock::time_po
 }
 
 template <class Instance>
-bool EngineCore<Instance>::start_next_turn_locked() {
+bool EngineCore<Instance>::start_next_turn_locked() noexcept {
     const auto due = next_turn_due();
     if (!due || Clock::now() < *due) { return false; }
-    NextTurnCandidate candidate = std::move(*next_turn_candidate_);
-    next_turn_candidate_.reset();
+    std::optional<NextTurnCandidate> candidate;
+    candidate.swap(next_turn_candidate_);
+    if (candidate->order != next_turn_registrations_) {
+        // A later reply registered after this one was prepared (candidates EA-04): it replaces this pass.
+        next_turn_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (next_request_id_ == 0 || next_publication_order_ == 0) { return false; }
-    auto request = std::make_shared<Request>(
-        next_request_id_++, next_publication_order_++, std::move(candidate.prompt),
-        std::move(candidate.output), candidate.summary, candidate.prepare_seconds,
-        next_turn_options(), OutputConsumerMode::Aggregate, GenerationObservationOptions{},
-        Clock::time_point::max(), Clock::now());
-    request->background        = true;
-    request->consumer_released = true;
-    request->capacity_released = true;
-    pending_.push_back(request);
-    next_turn_request_ = request;
+    // The worker calls this from its idle branch, outside the cycle's failure handling: an allocation that fails
+    // here drops this pass once and leaves nothing queued for it (candidates EA-11). The IDs advance only once the
+    // request is in the queue.
+    std::shared_ptr<Request> request;
+    try {
+        testing::engine_fault_point(testing::EngineFaultSite::IdlePassStart);
+        request = std::make_shared<Request>(
+            next_request_id_, next_publication_order_, std::move(candidate->prompt), std::move(candidate->output),
+            candidate->summary, candidate->prepare_seconds, next_turn_options(), OutputConsumerMode::Aggregate,
+            GenerationObservationOptions{}, Clock::time_point::max(), Clock::now());
+        request->background        = true;
+        request->consumer_released = true;
+        request->capacity_released = true;
+        pending_.push_back(request);
+    } catch (...) {
+        next_turn_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    ++next_request_id_;
+    ++next_publication_order_;
+    next_turn_request_ = std::move(request);
     ++next_turn_counters_.started;
     request_admission_check();
     return true;
 }
 
 template <class Instance>
-inline void EngineCore<Instance>::yield_next_turn() {
-    if (!next_turn_request_) { return; }
+inline bool EngineCore<Instance>::forget_finished_next_turn() noexcept {
+    if (!next_turn_request_) { return true; }
+    // Held here until after the guard: the member can be the request's only owner (a pass that the cache-coverage
+    // skip or a normal finish completed and nothing else holds), and its mutex must not be destroyed while locked
+    // (candidates EA-01).
+    const std::shared_ptr<Request> request = next_turn_request_;
+    bool done                              = false;
     {
-        std::lock_guard lock(next_turn_request_->mutex);
-        if (next_turn_request_->response_done) {
-            next_turn_request_.reset();
-            return;
-        }
+        std::lock_guard lock(request->mutex);
+        done = request->response_done;
     }
+    if (done) { next_turn_request_.reset(); }
+    return done;
+}
+
+template <class Instance>
+inline void EngineCore<Instance>::yield_next_turn() {
+    if (forget_finished_next_turn()) { return; }
     // A pass that has already reached its end settles at this boundary anyway.
     if (next_turn_request_->cancelled.load(std::memory_order_acquire) ||
         next_turn_request_->is_model_finished()) {

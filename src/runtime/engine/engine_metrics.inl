@@ -205,7 +205,8 @@ void EngineCore<Instance>::publish_runtime_stats() {
         out.prompt_tokens          = request.prompt_summary.prompt_tokens;
         out.reused_prompt_tokens   = request.admitted_begin ? request.admitted_begin->reused_prompt_tokens : 0U;
         out.computed_prompt_tokens = request.computed_prompt_tokens;
-        out.output_tokens          = request.generated.size();
+        // A completing request's tokens are in its result by now (complete_success).
+        out.output_tokens          = request.final_output_tokens.value_or(request.generated.size());
         out.preemptions            = request.preemption_count;
         out.snapshot_restores      = request.snapshot_restores;
         out.replay_restores        = request.replay_restores;

@@ -247,6 +247,13 @@ struct RequestRecord {
     std::uint64_t paused_ns                = 0;
     std::optional<Clock::time_point> paused_at;
     std::uint32_t computed_prompt_tokens = 0;
+    // The prompt positions its prefill units have computed, never decreasing: a rewound or cut pass's positions
+    // count where computed_prompt_tokens takes them back. Other lanes' prefill ageing is charged from it
+    // (candidates EA-07).
+    std::uint64_t prefill_work_tokens = 0;
+    // The generated count once its result took `generated` (complete_success): what the request monitor shows for
+    // a finishing request until its lane leaves the monitor (candidates EA-13).
+    std::optional<std::size_t> final_output_tokens;
     // The prompt frontier the stream's PromptProgress last carried (Engine thread). Cumulative: a rewound prompt
     // (--dynamic-ablation's cut pass) holds it until the new pass passes it.
     std::uint32_t published_prompt_frontier = 0;
@@ -266,6 +273,7 @@ struct RequestRecord {
     std::mutex mutex;
     std::condition_variable cv;
     std::optional<GenerationStart> stream_start;
+    Clock::time_point stream_start_at{}; // when stream_start was published (EngineCore::await_request_admission)
     std::optional<PromptProgress> stream_progress;
     // GenerationObservationOptions::progress: the newest position not yet delivered (coalesced).
     std::optional<GenerationProgressObservation> live_progress;

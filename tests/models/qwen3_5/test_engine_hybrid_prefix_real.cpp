@@ -2,6 +2,7 @@
 // §13.3). Requires INFERNIX_TEST_ARTIFACT; INFERNIX_HYBRID_REAL_SCENARIO selects one scenario.
 
 #include "real_family.h"
+#include "scope_exit.h"
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "runtime/contract/execution.h"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -1903,6 +1905,236 @@ int exercise_next_turn(const char* artifact, bool reproducible) {
     return failures;
 }
 
+// Candidates EA-03: GenerationHandle::await_admission with a cutoff that has come (or passed) returns at once for a
+// request still queued, instead of sleeping a 10 ms poll first; with no cutoff it returns at admission.
+int exercise_admission_cutoff(const char* artifact) {
+    infernix::EngineOptions options =
+        hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    options.max_pending_requests = 2;
+    infernix::Engine engine      = infernix::test::start_engine(options);
+    DiscardOutput sink;
+    int failures    = 0;
+    const auto fail = [&](const std::string& message) {
+        std::cerr << "admission-cutoff: " << message << '\n';
+        ++failures;
+    };
+    std::atomic<bool> stop{false};
+    const infernix::CancellationView stopped([&stop] { return stop.load(); });
+    infernix::GenerationHandle running = engine.submit(engine.prepare_tokens(synthetic_tokens(300, 51)), greedy(2048),
+                                                       infernix::OutputConsumerMode::Streaming);
+    if (!running.await_admission({}, std::chrono::steady_clock::now() + std::chrono::seconds(60))) {
+        fail("the running request was not admitted");
+    }
+    infernix::GenerationHandle queued = engine.submit(engine.prepare_tokens(synthetic_tokens(300, 52)), greedy(4),
+                                                      infernix::OutputConsumerMode::Streaming);
+    double worst_ms = 0.0;
+    for (const auto offset : {std::chrono::milliseconds(0), std::chrono::milliseconds(-1)}) {
+        for (int call = 0; call < 9; ++call) {
+            const auto started = std::chrono::steady_clock::now();
+            const bool settled = queued.await_admission({}, started + offset);
+            const double ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            worst_ms           = std::max(worst_ms, ms);
+            if (settled) { fail("a request still queued behind the running one settled"); }
+        }
+    }
+    if (worst_ms >= 5.0) { fail("a poll whose cutoff had come took " + std::to_string(worst_ms) + " ms"); }
+    stop = true;
+    (void)running.wait(&sink, stopped);
+    if (!queued.await_admission({}, std::chrono::steady_clock::time_point::max())) {
+        fail("the queued request did not settle once the lane was free");
+    }
+    if (queued.wait(&sink).generated_token_ids.size() != 4) { fail("the queued request did not complete"); }
+    if (failures == 0) {
+        std::cout << "admission-cutoff: 18 polls at or past their cutoff took at most " << worst_ms << " ms\n";
+    }
+    return failures;
+}
+
+// Candidates EA-06: a host allocation failure in the queue expiry sweep (testing::EngineFaultSite::ExpirySweep) once
+// took requests out of the queue before failing, so their clients waited for ever. Two queued requests that expire
+// together, the fault armed: every client (the running one too) is answered, within seconds.
+std::atomic<int> g_expiry_answered{0};
+
+int exercise_expiry_fault(const char* artifact) {
+    namespace testing = infernix::runtime::testing;
+    infernix::EngineOptions options =
+        hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    options.max_pending_requests = 3;
+    options.pending_timeout_ms   = 300;
+    const infernix::test::ScopeExit disarm([] { testing::request_engine_fault(testing::EngineFaultSite::None); });
+    auto engine = std::make_unique<infernix::Engine>(infernix::test::start_engine(options));
+    int failures = 0;
+    auto running = std::make_shared<infernix::GenerationHandle>(
+        engine->submit(engine->prepare_tokens(synthetic_tokens(300, 61)), greedy(2048),
+                       infernix::OutputConsumerMode::Streaming));
+    if (!running->await_admission({}, std::chrono::steady_clock::now() + std::chrono::seconds(60))) {
+        std::cerr << "expiry-fault: the running request was not admitted\n";
+        return 1;
+    }
+    g_expiry_answered = 0;
+    std::vector<std::shared_ptr<infernix::GenerationHandle>> handles{running};
+    for (std::uint32_t seed : {62U, 63U}) {
+        handles.push_back(std::make_shared<infernix::GenerationHandle>(
+            engine->submit(engine->prepare_tokens(synthetic_tokens(300, seed)), greedy(4))));
+    }
+    std::vector<std::thread> clients;
+    std::array<std::string, 3> outcomes;
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+        clients.emplace_back([&outcomes, i, handle = handles[i]] {
+            DiscardOutput discard;
+            try {
+                (void)handle->wait(i == 0 ? &discard : nullptr);
+                outcomes[i] = "completed";
+            } catch (const std::exception& error) { outcomes[i] = error.what(); }
+            ++g_expiry_answered;
+        });
+    }
+    // Both queued requests expire 300 ms after submission, in the same sweep; the fault is armed just before.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    testing::request_engine_fault(testing::EngineFaultSite::ExpirySweep);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (g_expiry_answered.load() < 3 && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (g_expiry_answered.load() < 3) {
+        std::cerr << "expiry-fault: only " << g_expiry_answered.load() << " of 3 clients were answered in 20 s\n";
+        std::fflush(nullptr);
+        std::_Exit(1); // a client waits for ever: the process cannot join it
+    }
+    for (std::thread& client : clients) { client.join(); }
+    std::cout << "expiry-fault: running: " << outcomes[0] << "; queued: " << outcomes[1] << "; " << outcomes[2] << '\n';
+    if (testing::engine_fault_site().load() != testing::EngineFaultSite::None) {
+        std::cerr << "expiry-fault: the fault was not reached\n";
+        ++failures;
+    }
+    handles.clear();
+    engine.reset();
+    return failures;
+}
+
+// Candidates EA-13: the request monitor's row for a completing request kept reading its token vector after the result
+// took it, so between the publication before the client's wake and the lane's release it showed 0 output tokens. The
+// completion hook holds the worker in that window while the test reads the monitor.
+std::atomic<bool> g_hold_completion{false};
+std::atomic<bool> g_completion_held{false};
+
+void hold_completion() {
+    if (!g_hold_completion.exchange(false)) { return; }
+    g_completion_held = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+}
+
+int exercise_completion_monitor(const char* artifact) {
+    namespace testing = infernix::runtime::testing;
+    infernix::EngineOptions options =
+        hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    infernix::Engine engine = infernix::test::start_engine(options);
+    testing::completion_publication_hook().store(&hold_completion);
+    const infernix::test::ScopeExit clear([] { testing::completion_publication_hook().store(nullptr); });
+    g_completion_held = false;
+    g_hold_completion = true;
+    std::thread client([&] { (void)engine.generate(engine.prepare_tokens(synthetic_tokens(300, 71)), greedy(12)); });
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!g_completion_held.load() && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    int failures = 0;
+    if (!g_completion_held.load()) {
+        std::cerr << "completion-monitor: the completion hook was not reached\n";
+        ++failures;
+    } else {
+        const infernix::RequestMonitor monitor = engine.request_monitor();
+        const auto row = std::find_if(monitor.requests.begin(), monitor.requests.end(),
+                                      [](const infernix::RequestMonitorEntry& entry) { return !entry.background; });
+        if (row == monitor.requests.end()) {
+            std::cerr << "completion-monitor: the completing request is not in the monitor\n";
+            ++failures;
+        } else if (row->output_tokens != 12) {
+            std::cerr << "completion-monitor: the completing request shows " << row->output_tokens
+                      << " output tokens, not 12\n";
+            ++failures;
+        }
+    }
+    client.join();
+    if (failures == 0) { std::cout << "completion-monitor: the finishing row kept its 12 output tokens\n"; }
+    return failures;
+}
+
+// Candidates EA-11: the idle-time pass's request is built on the worker's idle branch, outside its cycle's failure
+// handling, so a host allocation failure there ended the process. With the fault armed
+// (testing::EngineFaultSite::IdlePassStart) the pass is dropped once and the Engine serves on: a foreground request
+// completes, and a later pass starts.
+int exercise_next_turn_fault(const char* artifact) {
+    const std::string name = "next-turn-fault";
+    infernix::EngineOptions options =
+        hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    options.context_cache.hybrid.next_turn_prefill_quiet = std::chrono::milliseconds{20};
+    namespace testing = infernix::runtime::testing;
+    const infernix::test::ScopeExit disarm([] { testing::request_engine_fault(testing::EngineFaultSite::None); });
+    const auto chat = [](std::vector<infernix::ChatMessage> messages) {
+        infernix::PromptInput input;
+        input.messages                  = std::move(messages);
+        input.options.enable_thinking   = false;
+        input.options.preserve_thinking = false;
+        return input;
+    };
+    const auto request = [](std::uint32_t outputs) {
+        infernix::RequestOptions result    = greedy(outputs);
+        result.stop.include_model_defaults = true;
+        return result;
+    };
+    int failures            = 0;
+    infernix::Engine engine = infernix::test::start_engine(options);
+    std::vector<infernix::ChatMessage> history{
+        text_message(infernix::ChatRole::System, "You answer questions about computers in plain words."),
+        text_message(infernix::ChatRole::User, "Explain in about 80 words what a page table does.")};
+    const infernix::GenerationResult first = engine.generate(engine.prepare(chat(history)), request(96));
+    history.push_back(text_message(infernix::ChatRole::Assistant, first.content));
+
+    const infernix::RuntimeStats idle = engine.runtime_stats();
+    testing::request_engine_fault(testing::EngineFaultSite::IdlePassStart);
+    engine.prefill_next_turn(chat(history));
+    // The drop happens on the idle worker, which publishes nothing (and allocates nothing to report it): its counts
+    // show in the statistics the next request publishes.
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (testing::engine_fault_site().load() != testing::EngineFaultSite::None &&
+           std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool taken = testing::engine_fault_site().load() == testing::EngineFaultSite::None;
+    testing::request_engine_fault(testing::EngineFaultSite::None);
+    // The Engine serves on.
+    std::vector<infernix::ChatMessage> turn2 = history;
+    turn2.push_back(text_message(infernix::ChatRole::User, "Now in one sentence."));
+    const infernix::GenerationResult second = engine.generate(engine.prepare(chat(turn2)), request(24));
+    if (second.generated_token_ids.empty()) {
+        std::cerr << name << ": the request after the fault generated nothing\n";
+        ++failures;
+    }
+    const infernix::RuntimeStats dropped = engine.runtime_stats();
+    if (!taken || dropped.next_turn_prefills_dropped != idle.next_turn_prefills_dropped + 1 ||
+        dropped.next_turn_prefills_started != idle.next_turn_prefills_started) {
+        std::cerr << name << ": the faulted pass was not dropped once (fault taken " << taken << ", dropped +"
+                  << dropped.next_turn_prefills_dropped - idle.next_turn_prefills_dropped << ", started +"
+                  << dropped.next_turn_prefills_started - idle.next_turn_prefills_started << ")\n";
+        ++failures;
+    }
+    turn2.push_back(text_message(infernix::ChatRole::Assistant, second.content));
+    const infernix::RuntimeStats before = engine.runtime_stats();
+    engine.prefill_next_turn(chat(turn2));
+    if (!await_next_turn(engine, before) ||
+        engine.runtime_stats().next_turn_prefills_started != before.next_turn_prefills_started + 1) {
+        std::cerr << name << ": a later pass did not start\n";
+        ++failures;
+    }
+    if (failures == 0) { std::cout << name << ": the faulted pass was dropped; the Engine served on\n"; }
+    return failures;
+}
+
 // The yield half of exercise_next_turn: a new conversation with a long document; the request that
 // shares its history arrives once the pass has computed its first chunk.
 template <class Chat, class Request>
@@ -1990,7 +2222,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
     }
     const char* selected            = std::getenv("INFERNIX_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 28> kScenarios{"all",
+    constexpr std::array<std::string_view, 32> kScenarios{"all",
                                                           "decision-lanes",
                                                           "pair-window",
                                                           "pair-window-restore",
@@ -2001,6 +2233,10 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
                                                           "ssd-restore-mtp",
                                                           "next-turn",
                                                           "next-turn-reproducible",
+                                                          "next-turn-fault",
+                                                          "admission-cutoff",
+                                                          "expiry-fault",
+                                                          "completion-monitor",
                                                           "issue29",
                                                           "restore-exact",
                                                           "restore-exact-mtp",
@@ -2075,6 +2311,11 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
         if (all || scenario == "decision-lanes") { failures += exercise_decision_lanes(artifact); }
         if (all || scenario == "next-turn") { failures += exercise_next_turn(artifact, false); }
         if (all || scenario == "next-turn-reproducible") { failures += exercise_next_turn(artifact, true); }
+        if (all || scenario == "next-turn-fault") { failures += exercise_next_turn_fault(artifact); }
+        if (all || scenario == "admission-cutoff") { failures += exercise_admission_cutoff(artifact); }
+        if (all || scenario == "completion-monitor") { failures += exercise_completion_monitor(artifact); }
+        // The fault fails its own Engine (as any host allocation failure on the worker does).
+        if (all || scenario == "expiry-fault") { failures += exercise_expiry_fault(artifact); }
         if (all || scenario == "turns-protocol") {
             protocol_hints = true;
             failures += exercise_turns(artifact, 1ULL << 30);
