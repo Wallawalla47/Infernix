@@ -723,6 +723,45 @@ void test_decisions_keep_the_prefill_bound() {
             "a Replay that waited was not served before the next decision unit");
 }
 
+// The bound at odd waits (candidates EA-02): a lane with R tokens left is overdue once others have prefilled 2R + 1,
+// not only from 2R + 2 (the halved key floor(waited / 2) still read R there). Within the bound (2R) a fresh decision
+// keeps its turn. A Replay (R = 0) is overdue after a single token. A new request on the waiting lane starts its own
+// wait.
+void test_odd_waits_keep_the_prefill_bound() {
+    for (std::uint32_t remaining = 0; remaining <= 512; ++remaining) {
+        for (std::uint32_t waited = remaining == 0 ? 1 : 2 * remaining - 1; waited <= 2 * remaining + 2; ++waited) {
+            Scheduler scheduler;
+            Slots slots{};
+            slots[0] = request(1, remaining == 0 ? Request::Phase::Replay : Request::Phase::Prefill);
+            slots[0]->remaining = remaining;
+            slots[1]            = decision(100, Request::Phase::Prefill);
+            slots[1]->remaining = 512;
+            scheduler.prefill_executed(1, 2, slots, waited, true);
+            slots[1]            = decision(101, Request::Phase::Prefill); // a fresh decision
+            slots[1]->remaining = 512;
+            const auto lane     = scheduler.next_prefill(slots, 2);
+            const bool overdue  = waited > 2 * remaining;
+            if (lane != (overdue ? 0U : 1U)) {
+                throw std::runtime_error("prefill ageing bound: remaining " + std::to_string(remaining) + ", waited " +
+                                         std::to_string(waited) + ": lane " +
+                                         (lane ? std::to_string(*lane) : std::string("none")) + " served, expected " +
+                                         (overdue ? "the waiting lane" : "the decision"));
+            }
+        }
+    }
+    // A replacement request on the waiting lane does not inherit the wait.
+    Scheduler scheduler;
+    Slots slots{};
+    slots[0]            = request(1, Request::Phase::Prefill);
+    slots[0]->remaining = 40;
+    slots[1]            = decision(100, Request::Phase::Prefill);
+    slots[1]->remaining = 512;
+    scheduler.prefill_executed(1, 2, slots, 81, true);
+    slots[0]            = request(2, Request::Phase::Prefill);
+    slots[0]->remaining = 40;
+    require(scheduler.next_prefill(slots, 2) == 1u, "a replacement request inherited its lane's odd wait");
+}
+
 void test_decision_is_last_victim() {
     Scheduler scheduler;
     Slots slots{};
@@ -767,6 +806,7 @@ int main() {
         test_decision_lanes();
         test_decision_prefill_turn();
         test_decisions_keep_the_prefill_bound();
+        test_odd_waits_keep_the_prefill_bound();
         test_decision_is_last_victim();
         std::cout << "ok\n";
         return 0;

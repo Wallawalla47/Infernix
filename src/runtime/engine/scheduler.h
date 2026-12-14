@@ -170,7 +170,7 @@ public:
     // The lane whose prefill or Replay unit runs next: the least remaining prompt first, aged
     // (engine-architecture §"Prefill order"). A lane's key is the prompt tokens it still prefills (a
     // Replay counts none: it resumes a request that already had its turn) minus half the tokens other
-    // lanes prefilled while it waited. The lane closest to its first token therefore keeps the turn
+    // lanes prefilled while it waited (compared doubled, so a half token counts). The lane closest to its first token therefore keeps the turn
     // (its key falls by every token it prefills, a waiting lane's by half of each), so prompts that arrive
     // together reach their first tokens one after another instead of all together, and a short prompt
     // beside a long one goes first; a waiting lane outranks any newcomer once others have prefilled twice
@@ -486,12 +486,15 @@ public:
     }
 
 private:
+    // Twice the aged key, 2 x remaining - waited: exact at odd waits, so a lane is overdue (negative) as soon as others
+    // have prefilled more than twice its remaining prompt, not one token later (candidates EA-02).
     template <class R>
     [[nodiscard]] std::int64_t prefill_key(const R& request, std::uint32_t lane) const noexcept {
         const std::int64_t remaining =
             request.is_replaying() ? 0 : static_cast<std::int64_t>(request.prefill_remaining_tokens());
         const std::uint64_t waited = prefill_waiter_[lane] == request.id ? prefill_waited_[lane] : 0;
-        return remaining - static_cast<std::int64_t>(waited / 2U);
+        constexpr std::uint64_t kMaximumWaited = std::uint64_t{1} << 62U;
+        return 2 * remaining - static_cast<std::int64_t>(std::min(waited, kMaximumWaited));
     }
 
     std::uint32_t prefill_cursor_      = 0;
