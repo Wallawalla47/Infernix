@@ -10,11 +10,12 @@ from pathlib import Path
 from tools.quality import certify
 
 
-def plan(tmp_path: Path, keys: tuple[str, ...], mode: str = "full", extra: tuple[str, ...] = ()) -> tuple[list[dict], dict]:
+def plan(tmp_path: Path, keys: tuple[str, ...], mode: str = "full", extra: tuple[str, ...] = (),
+         out: str = "run") -> tuple[list[dict], dict]:
     local = {k: {"path": f"/models/{k}.infernix", "ngram_volume": f"/models/{k}.ngram",
                  "draft_model": "/models/dflash2.infernix"} for k in keys}
     (tmp_path / "local.json").write_text(json.dumps(local), encoding="utf-8")
-    run = tmp_path / "run"
+    run = tmp_path / out
     assert certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / "build"),
                          "--store", str(tmp_path / "store"), "--out", str(run), "--mode", mode, *extra]) == 0
     return (json.loads((run / "steps.json").read_text(encoding="utf-8")),
@@ -47,15 +48,78 @@ def test_the_35b_is_certified_with_its_conformance_capture(tmp_path: Path) -> No
     assert any(a.endswith("main-design-bf16.ref") or "main-design-bf16" in a for a in default["argv"])
 
 
+def test_reuse_needs_the_files_the_earlier_result_was_made_from(tmp_path: Path) -> None:
+    """RX-139: an artifact replaced under its key (here the same path, new content) takes no earlier result: its G1
+    conformance and end-to-end checks and its single-request arm are made again. Unchanged files are reused."""
+    models = tmp_path / "models"
+    models.mkdir()
+    local = {"q27gw": {"path": str(models / "q27gw.infernix"), "ngram_volume": str(models / "q27gw.ngram")}}
+    for f in local["q27gw"].values():
+        Path(f).write_bytes(b"weights")
+    (tmp_path / "local.json").write_text(json.dumps(local), encoding="utf-8")
+
+    def planned(out: str, *extra: str) -> tuple[set[str], dict]:
+        assert certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / "build"),
+                             "--store", str(tmp_path / "store"), "--out", str(tmp_path / out), "--mode", "release",
+                             *extra]) == 0
+        steps = json.loads((tmp_path / out / "steps.json").read_text(encoding="utf-8"))
+        return {s["name"] for s in steps}, json.loads((tmp_path / out / "plan.json").read_text(encoding="utf-8"))
+
+    planned("earlier")
+    earlier = tmp_path / "earlier"
+    (earlier / "checks" / "shadow-q27gw.json").write_text('{"passed": true}', encoding="utf-8")
+    (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
+    (earlier / "arms" / "q27gw-main-bf16-prefill-default.json").write_text("{}", encoding="utf-8")
+    names, same = planned("same", "--reuse", str(earlier))
+    assert "e2e-q27gw-identity" not in names and "arm-q27gw-main-bf16-prefill-default" not in names
+    assert any(c["name"].startswith("B q27gw reference conformance (G1, from") for c in same["checks"])
+    Path(local["q27gw"]["path"]).write_bytes(b"other weights")
+    names, replaced = planned("replaced", "--reuse", str(earlier))
+    assert "e2e-q27gw-identity" in names, "an end-to-end result of the replaced artifact was reused"
+    assert "arm-q27gw-main-bf16-prefill-default" in names, "an arm of the replaced artifact was reused"
+    assert not any("from earlier" in c["name"] for c in replaced["checks"]), "a result of the replaced artifact was reused"
+
+
+def test_a_reference_of_an_earlier_scoring_generation_is_made_again(tmp_path: Path) -> None:
+    """RX-141: the stored references carry their scoring generation. One made before RX-109's log-sum (the old name) is
+    neither read nor overwritten; the run makes the current generation's beside it."""
+    old = tmp_path / "store" / "q27gw" / "main-lossless.ref"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old scores")
+    Path(str(old) + ".json").write_text("{}", encoding="utf-8")
+    steps, _ = plan(tmp_path, ("q27gw",), mode="release")
+    reference = next(s for s in steps if s["name"] == "ref-q27gw-lossless")
+    assert all(f"-s{certify.SCORING}" in o for o in reference["outputs"])
+    assert not any(str(old) in a for s in steps for a in s["argv"]), "a step reads the earlier generation's reference"
+    assert old.read_bytes() == b"old scores"
+
+
+def test_an_interrupted_capture_is_run_again(tmp_path: Path) -> None:
+    """RX-138: the capture's logits are part of its output. Metadata beside missing or short logits leaves the step to
+    run again; the whole pair completes it."""
+    steps, _ = plan(tmp_path, ("q4m",), mode="release")
+    capture = next(s for s in steps if s["name"] == "capture-q4m")
+    meta, logits = (Path(o) for o in capture["outputs"])
+    assert meta.suffix == ".json" and logits.suffix == ".f32"
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(json.dumps({"vocab": 4, "sequences": [{"positions": [15, 31]}, {"positions": [15]}]}),
+                    encoding="utf-8")
+    assert not certify.complete(logits), "metadata without its logits completed the capture"
+    logits.write_bytes(b"\0" * (4 * 4 * 3 - 4))
+    assert not certify.complete(logits), "logits a row short completed the capture"
+    logits.write_bytes(b"\0" * (4 * 4 * 3))
+    assert certify.complete(logits) and certify.complete(meta)
+
+
 def test_declared_designs_use_their_design_reference(tmp_path: Path) -> None:
     steps, _ = plan(tmp_path, ("q27", "q27gw", "fp4l"))
     by_name = {s["name"]: s["argv"] for s in steps}
     reference = lambda name: by_name[name][by_name[name].index("--reference") + 1]
-    assert reference("arm-q27-main-bf16-prefill-default").endswith("main-design-bf16.ref")
-    assert reference("arm-q27gw-main-bf16-prefill-default").endswith("main-lossless.ref")
-    assert reference("arm-q27gw-main-int8-prefill-default").endswith("main-design-int8.ref")
+    assert reference("arm-q27-main-bf16-prefill-default").endswith(f"main-design-bf16-s{certify.SCORING}.ref")
+    assert reference("arm-q27gw-main-bf16-prefill-default").endswith(f"main-lossless-s{certify.SCORING}.ref")
+    assert reference("arm-q27gw-main-int8-prefill-default").endswith(f"main-design-int8-s{certify.SCORING}.ref")
     assert "--expert-a4-activations" in by_name["arm-fp4l-a4-main-bf16-prefill-default"]
-    assert Path(reference("arm-fp4l-a4-main-bf16-prefill-default")).parts[-2:] == ("fp4l-a4", "main-design-bf16.ref")
+    assert Path(reference("arm-fp4l-a4-main-bf16-prefill-default")).parts[-2:] == ("fp4l-a4", f"main-design-bf16-s{certify.SCORING}.ref")
     # fp4l and fp4l-a4 share one lossless reference
     assert sum(1 for s in steps if s["name"] == "ref-fp4l-lossless") == 1
 
@@ -109,15 +173,15 @@ def test_stored_items_are_made_a_layer_at_a_time_and_cover_the_main_set(tmp_path
     assert not default["outputs"][0].startswith(store) and "--windows" not in default["argv"]
     # every part of the reference is passed to an arm, layer 0 under its old name
     references = [a for i, a in enumerate(default["argv"][1:]) if default["argv"][i] == "--reference"]
-    assert len(references) == layers and references[0].endswith("main-lossless.ref")
+    assert len(references) == layers and references[0].endswith(f"main-lossless-s{certify.SCORING}.ref")
 
 
 def test_a_kv_format_is_judged_against_the_twin_of_its_own_design(tmp_path: Path) -> None:
     _, plan_json = plan(tmp_path, ("q27gw",))
     by_label = {d["label"]: d for d in plan_json["decisions"]}
     assert all("main-twin-nvfp4" in t for t in by_label["q27gw main nvfp4 prefill-default"]["twin"])
-    assert all("main-twin.w" in t for t in by_label["q27gw main bf16 prefill-default"]["twin"])
-    assert all("main-twin.w" in t for t in by_label["q27gw long bf16 prefill-default"]["twin"])
+    assert all(f"main-twin-s{certify.SCORING}.w" in t for t in by_label["q27gw main bf16 prefill-default"]["twin"])
+    assert all(f"main-twin-s{certify.SCORING}.w" in t for t in by_label["q27gw long bf16 prefill-default"]["twin"])
 
 
 def test_only_the_default_route_is_measured_and_one_request_decode_arms_chain_their_segments(tmp_path: Path) -> None:
@@ -133,8 +197,7 @@ def test_only_the_default_route_is_measured_and_one_request_decode_arms_chain_th
 
 def test_reuse_takes_the_unchanged_checks_and_the_single_request_arms_earlier_windows(tmp_path: Path) -> None:
     earlier = tmp_path / "earlier"
-    (earlier / "arms").mkdir(parents=True)
-    (earlier / "checks").mkdir()
+    plan(tmp_path, ("q27gw",), mode="release", out="earlier")  # records its inputs
     for name in ("q27gw-main-bf16-prefill-default", "q27gw-main-bf16-decode-default-one",
                  "q27gw-main-bf16-decode-default-stress"):
         (earlier / "arms" / f"{name}.json").write_text("{}", encoding="utf-8")
@@ -156,7 +219,7 @@ def test_reuse_takes_the_unchanged_checks_and_the_single_request_arms_earlier_wi
     names = {c["name"]: c["result"] for c in plan_json["checks"]}
     assert names["F q27gw identity (from earlier)"] == str(earlier / "checks" / "e2e-q27gw-identity.json")
     # release spot checks: one lossless reference per attention family
-    assert [n for n in by_name if n.startswith("verify-")] == ["verify-q27gw-main-lossless"]
+    assert [n for n in by_name if n.startswith("verify-")] == [f"verify-q27gw-main-lossless-s{certify.SCORING}"]
 
 
 def test_a_declared_design_discloses_its_shipped_routes_against_lossless(tmp_path: Path) -> None:
@@ -166,5 +229,5 @@ def test_a_declared_design_discloses_its_shipped_routes_against_lossless(tmp_pat
     item = disclosures["q27 default route against lossless (engine and design error)"]
     assert "kv" not in item  # reported, no ceiling
     argv = by_name["arm-q27-main-bf16-prefill-default-vs-lossless"]
-    assert argv[argv.index("--reference") + 1].endswith("main-lossless.ref")
+    assert argv[argv.index("--reference") + 1].endswith(f"main-lossless-s{certify.SCORING}.ref")
     assert not any(label.startswith("q27gw") and "against lossless" in label for label in disclosures)

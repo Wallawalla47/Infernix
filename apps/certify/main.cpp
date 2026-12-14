@@ -743,6 +743,10 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
         sequences.push_back({{"index", window.index}, {"id", window.id}, {"domain", window.domain}, {"tokens", input},
                              {"positions", score.logits_positions}});
     }
+    // The metadata is written last and only over complete logits: certify.py takes the pair as done when the metadata
+    // parses and the logits hold every row it names (RX-138).
+    logits_out.close();
+    if (logits_out.fail()) { throw std::runtime_error("cannot finish " + options.out.string() + ".f32"); }
     json meta          = provenance(options, &corpus);
     meta["route"]      = "lossless";
     meta["vocab"]      = vocab;

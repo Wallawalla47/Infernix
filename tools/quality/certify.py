@@ -8,8 +8,12 @@ steps on one machine, decided into one certificate.
 `plan` writes RUN/steps.json (every command in run order, its outputs and watchdog) and RUN/plan.json (what the
 certificate decides); `run` executes the steps not yet done, in order, logging each to RUN/logs and RUN/status.jsonl,
 then writes RUN/certificate/certificate.{json,html}. A run resumes where it stopped: a step whose outputs exist is
-skipped. References and noise twins live in STORE, keyed by artifact, set, route and KV format; the lossless route,
-the design reference and the noise twin never change their bits, so later runs reuse them. The main set is stored in
+skipped (a capture's logits only at the length its metadata declares). References and noise twins live in STORE, keyed
+by artifact, set, route, KV format and scoring generation (SCORING); within a generation the lossless route, the
+design reference and the noise twin never change their bits, so later runs reuse them, and a scoring fix that changes
+them raises SCORING, so the next run makes them again beside the old ones. --reuse EARLIER takes an earlier run's
+check results and single-request arms only where its plan.json recorded the same input files (path, size and time,
+every part) and, for an arm, the same generation. The main set is stored in
 layers of 32 windows (the corpus grows a layer at a time): each layer of a reference or twin is its own part, so a
 larger corpus makes only its new layers, and the arms, which measure the shipped default route, run on every window.
 The reproducible route has no quality arms: its promise (bit-exact, request-invariant) is tested bitwise (block F).
@@ -55,6 +59,11 @@ LONG_REPRESENTATIVES = ("q27gw", "q35", "rc")  # dense Qwen3.5, MoE Qwen3.5, Fla
 CONFORMANCE = ("q27gw", "q35", "fp8", "q4m")   # G1: one artifact per architecture (Flash-Next: the official FP8)
 CAPTURE = ("--windows", "0,8,16,24", "--tokens", "512", "--every", "16")  # 4 sequences, 31 positions each
 LAYER = 32  # main-set windows per corpus layer (tools/quality/iqs_corpus.py)
+# The scoring generation of what the store keeps across builds (the lossless and design references and their noise
+# twins) and of an earlier run's arms, which were scored against them. Raised when infernix-certify's scoring gives
+# other values for the same artifact and corpus; the stored names carry it, so a new run makes its items again beside
+# the old ones, which are kept (RX-141). 2: RX-109's log-sum, 2026-12-14 (aeacbd1f5).
+SCORING = 2
 TWIN_SEED = 20261022
 # The one-request decode arms: a window's segments run in order, each resuming from the previous segment's
 # cached prompt (the prefix cache), so a window prefills about 3,840 tokens instead of 7,168.
@@ -164,6 +173,12 @@ class Planner:
         # An earlier run on a build whose serving, default and reproducible routes this build leaves unchanged:
         # its end-to-end, functional and conformance results and its single-request default arms are reused.
         self.reuse = reuse
+        # Each reusable result's inputs, by name (plan.json's "inputs"): an earlier run's result is reused only where
+        # it recorded the same ones, so a result never stands for files it was not made from (RX-139).
+        self.inputs: dict[str, dict] = {}
+        earlier = (reuse / "plan.json") if reuse else None
+        self.earlier_inputs: dict[str, dict] = (json.loads(earlier.read_text(encoding="utf-8")).get("inputs", {})
+                                                if earlier and earlier.is_file() else {})
         self.certify = exe(build, "infernix-certify")
         self.serve = exe(build, "infernix-serve")
         self.configs = [c for c in CONFIGS if c.artifact in local and (only is None or c.key in only)]
@@ -185,10 +200,10 @@ class Planner:
 
     # Paths -------------------------------------------------------------------------------------------------
     def lossless(self, artifact: str, set_name: str = "main") -> Path:
-        return self.store / artifact / f"{set_name}-lossless.ref"
+        return self.store / artifact / f"{set_name}-lossless-s{SCORING}.ref"
 
     def design(self, config: Config, kv: str) -> Path:
-        return self.store / config.key / f"main-design-{kv}.ref"
+        return self.store / config.key / f"main-design-{kv}-s{SCORING}.ref"
 
     def reference(self, config: Config, kv: str) -> Path:
         """R(A, K): the lossless route for a 16-bit configuration on BF16 KV, else the design reference."""
@@ -198,7 +213,7 @@ class Planner:
 
     def twin(self, config: Config, kv: str = "bf16") -> Path:
         """The noise twin of R(A, K): the lossless route's for a 16-bit configuration on BF16 KV, else the design's."""
-        return self.store / config.key / ("main-twin" if kv == "bf16" else f"main-twin-{kv}")
+        return self.store / config.key / (f"main-twin-s{SCORING}" if kv == "bf16" else f"main-twin-{kv}-s{SCORING}")
 
     def parts(self, path: Path, legacy: bool = True) -> list[Path]:
         """A stored main-set item's layers, in window order."""
@@ -333,8 +348,10 @@ class Planner:
         """G1: the lossless route's whole logits rows, which tools/quality/shadow compares bit for bit
         with the publisher's model code in exact arithmetic (on the CPU, after the GPU blocks)."""
         out = self.store / c.artifact / "conformance"
-        self.certify_step("B", f"capture-{c.artifact}", "capture", c, list(CAPTURE), out, 30)
-        if earlier := self.reused(f"shadow-{c.artifact}"):
+        # Both members of the pair: complete() holds the logits to the length the metadata declares (RX-138).
+        self.certify_step("B", f"capture-{c.artifact}", "capture", c, list(CAPTURE), out, 30,
+                          outputs=[Path(str(out) + ".json"), Path(str(out) + ".f32")])
+        if earlier := self.reused(f"shadow-{c.artifact}", self.entry_files(c.artifact)[:2]):
             self.checks.append({"name": f"B {c.artifact} reference conformance (G1, from {self.reuse.name})",
                                 "result": str(earlier)})
             return
@@ -363,7 +380,10 @@ class Planner:
         for name, command, args in arms:
             step = f"arm-{c.key}-{set_name}-{kv}-{name}"
             earlier = self.reuse / "arms" / self.arm(c, kv, name, set_name).name if self.reuse else None
-            if set_name == "main" and name in SINGLE_REQUEST_ARMS and earlier and Path(str(earlier) + ".json").is_file():
+            single = set_name == "main" and name in SINGLE_REQUEST_ARMS
+            # Scored against the stored reference: the same scoring generation as well as the same files (RX-139/141).
+            same = single and self.same_inputs(step, self.entry_files(c.artifact), scoring=True)
+            if single and same and earlier and Path(str(earlier) + ".json").is_file():
                 # windows 0-31 from the earlier run, the later layers in this one
                 parts = [earlier] + [layer_path(self.arm(c, kv, name, set_name), k, legacy=False)
                                      for k in range(1, self.layers)]
@@ -439,24 +459,38 @@ class Planner:
             suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
                                                                 "-E", "lossless"], env, 240))
         for name, argv, env, minutes in suites:
-            if earlier := self.reused(name):
+            if earlier := self.reused(name, [v for v in env.values() if v]):
                 self.checks.append({"name": f"F {name} (from {self.reuse.name})", "result": str(earlier)})
                 continue
             result = self.run / "checks" / f"{name}.json"
             self.add(Step("F", name, argv, [str(result)], minutes, env=env, check=str(result)))
             self.checks.append({"name": f"F {name}", "result": str(result)})
 
-    def reused(self, name: str) -> Path | None:
-        """The earlier run's result of a check this build leaves unchanged."""
+    def entry_files(self, key: str) -> list[str]:
+        """The files an artifact key names: the artifact, its n-gram volume and its draft model."""
+        entry = self.local[key]
+        return [entry["path"], entry.get("ngram_volume", ""), entry.get("draft_model", "")]
+
+    def same_inputs(self, name: str, files: list[str], scoring: bool = False) -> bool:
+        """Records what result NAME is made from here and says whether the earlier run made it from the same: every
+        part of every file by path, size and modification time and, for a scored result, the scoring generation."""
+        identity = {"files": input_identity(files), **({"scoring": SCORING} if scoring else {})}
+        self.inputs[name] = identity
+        return self.earlier_inputs.get(name) == identity
+
+    def reused(self, name: str, files: list[str]) -> Path | None:
+        """The earlier run's result of a check this build leaves unchanged, made from the same files."""
         found = self.reuse / "checks" / f"{name}.json" if self.reuse else None
-        return found if found and found.is_file() else None
+        same = self.same_inputs(name, files)
+        return found if found and found.is_file() and same else None
 
     def sensitivity(self) -> None:
         """The identity comparison can see a difference: some representative's default route showed one."""
         identities = [self.run / "checks" / f"e2e-{c.key}-identity.json" for c in self.configs if c.representative]
         if not identities:
             return
-        if earlier := self.reused("e2e-sensitivity"):
+        files = [f for c in self.configs if c.representative for f in self.entry_files(c.artifact)]
+        if earlier := self.reused("e2e-sensitivity", files):
             self.checks.append({"name": f"F identity comparison sensitivity (negative controls, from {self.reuse.name})",
                                 "result": str(earlier)})
             return
@@ -479,13 +513,21 @@ class Planner:
         if c.representative:
             jobs += [("longgen", [], 60), ("tasks", [], 90)]
         for check, args, minutes in jobs:
-            if earlier := self.reused(f"e2e-{c.key}-{check}"):
+            if earlier := self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact)):
                 self.checks.append({"name": f"F {c.key} {check} (from {self.reuse.name})", "result": str(earlier)})
                 continue
             result = self.run / "checks" / f"e2e-{c.key}-{check}.json"
             self.add(Step("F", f"e2e-{c.key}-{check}", [*base, check, *common, "--out", str(result), *args],
                           [str(result)], minutes))
             self.checks.append({"name": f"F {c.key} {check}", "result": str(result)})
+
+
+def input_identity(files: list[str]) -> list[dict]:
+    """Files by path, size and modification time, every part of a numbered artifact (engine_compare's identity): a
+    file replaced under its name is not the one measured. Empty names are skipped."""
+    from tools.quality.engine_compare import _artifact_files, _file_identity
+
+    return [_file_identity(p) for f in files if f for p in _artifact_files(f)]
 
 
 def complete(path: Path) -> bool:
@@ -495,6 +537,15 @@ def complete(path: Path) -> bool:
         try:
             json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, UnicodeDecodeError):
+            return False
+    if path.suffix == ".f32":
+        # A capture's logits (infernix-certify capture): one vocabulary-wide binary32 row per position its metadata
+        # names. Missing metadata or a short or long file is an interrupted capture, run again (RX-138).
+        try:
+            meta = json.loads(Path(str(path)[:-len(".f32")] + ".json").read_text(encoding="utf-8"))
+            rows = sum(len(s["positions"]) for s in meta["sequences"])
+            return rows > 0 and path.stat().st_size == 4 * int(meta["vocab"]) * rows
+        except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError):
             return False
     return True
 
@@ -526,7 +577,7 @@ def plan_command(args) -> int:
     prov = provenance(planner.build, args.mode)
     prov["left_out"] = planner.left_out
     plan = {"provenance": prov, "decisions": planner.decisions, "disclosures": planner.disclosures,
-            "checks": planner.checks}
+            "checks": planner.checks, "inputs": planner.inputs}
     (run / "plan.json").write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
     blocks: dict[str, int] = {}
     for s in planner.steps:
@@ -613,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--only", help="comma-separated configuration keys")
     plan.add_argument("--reuse", metavar="RUN", help="an earlier run on a build with the same serving, default and "
                       "reproducible routes: reuse its end-to-end, functional and conformance results and the earlier "
-                      "windows of its single-request default arms")
+                      "windows of its single-request default arms, each only where made from the same files")
     plan.add_argument("--kv-cell", action="append", default=[], metavar="KEY:FORMAT",
                       help="a KV format measured on a non-representative configuration (the release's rotation cell)")
     run = commands.add_parser("run")
