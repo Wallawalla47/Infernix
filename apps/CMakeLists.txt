@@ -56,7 +56,8 @@ add_executable(infernix-perplexity
   perplexity/main.cpp
   perplexity/corpus.cpp
   perplexity/evaluation.cpp
-  perplexity/distribution.cpp)
+  perplexity/distribution.cpp
+  perplexity/output_paths.cpp)
 infernix_internal_includes(infernix-perplexity)
 target_include_directories(infernix-perplexity PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party
@@ -74,7 +75,8 @@ add_executable(infernix-certify
   certify/main.cpp
   certify/iqs_corpus.cpp
   certify/llama_kld.cpp
-  perplexity/distribution.cpp)
+  perplexity/distribution.cpp
+  perplexity/output_paths.cpp)
 infernix_internal_includes(infernix-certify)
 target_include_directories(infernix-certify PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party

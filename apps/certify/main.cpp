@@ -51,6 +51,7 @@
 
 #include "infernix_build_id.h"
 #include "distribution.h"
+#include "output_paths.h"
 #include "iqs_corpus.h"
 #include "llama_kld.h"
 #include "infernix/engine.h"
@@ -370,6 +371,31 @@ json read_json(const std::filesystem::path& path) {
     return json::parse(in);
 }
 
+// The files a command writes from --out, by suffix ("" is --out itself), checked against every input and against each
+// other before the command creates any (RX-72: reference --out naming a --reference part truncated it on opening).
+void refuse_output_collisions(const Options& options, std::initializer_list<const char*> suffixes) {
+    std::vector<perplexity::NamedPath> outputs;
+    for (const char* suffix : suffixes) {
+        outputs.push_back({std::string("--out") + (*suffix != '\0' ? std::string(" (") + suffix + ")" : std::string()),
+                           options.out.empty() ? std::filesystem::path{}
+                                               : std::filesystem::path(options.out.string() + suffix)});
+    }
+    std::vector<perplexity::NamedPath> inputs{{"the artifact", std::filesystem::path(options.artifact)},
+                                              {"--corpus", options.corpus},
+                                              {"--text", options.text},
+                                              {"--tokens-from", options.tokens_from},
+                                              {"--llama-base", options.llama_base},
+                                              {"--logits", options.logits_file},
+                                              {"--rows", options.rows_file == "-" ? std::filesystem::path{} : options.rows_file},
+                                              {"--draft-model", std::filesystem::path(options.speculative.draft_model)},
+                                              {"--ngram-volume", std::filesystem::path(options.ngram_volume)}};
+    for (const std::filesystem::path& part : options.references) {
+        inputs.push_back({"--reference", part});
+        inputs.push_back({"--reference's metadata", std::filesystem::path(part.string() + ".json")});
+    }
+    perplexity::refuse_output_collisions(outputs, inputs);
+}
+
 json load_json(const infernix::Engine& engine) {
     const infernix::LoadSummary load = engine.load_summary();
     return json{{"architecture", load.architecture},
@@ -541,22 +567,26 @@ int run_reference(const Options& options) {
     if (!options.design && options.kv != "bf16") {
         throw std::invalid_argument("the lossless reference uses bf16 KV; a KV format's codec needs --design");
     }
+    if (!options.references.empty() && !options.design) {
+        throw std::invalid_argument("reference --reference compares a design reference: add --design");
+    }
+    refuse_output_collisions(options, {"", ".json", ".compare.json", ".compare.positions.csv"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const auto started           = std::chrono::steady_clock::now();
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
+    // --reference REF (with --design): the same pass also measures the design against REF (the lossless
+    // reference), its design error, written as an arm (OUT.compare.*), so disclosure costs no second pass. REF is
+    // read before any output is created, so a part that fails leaves every file as it was.
+    std::vector<perplexity::ReferenceWindow> compared;
+    if (!options.references.empty()) { compared = read_reference(options, corpus, windows); }
     perplexity::ReferenceWriter writer(options.out, perplexity::ReferenceHeader{.corpus_id = corpus.corpus_id,
                                                                                 .mode      = corpus.set.name,
                                                                                 .context   = corpus.set.window_tokens,
                                                                                 .stride    = corpus.set.window_tokens,
                                                                                 .top_k     = kTop});
-    // --reference REF (with --design): the same pass also measures the design against REF (the lossless
-    // reference), its design error, written as an arm (OUT.compare.*), so disclosure costs no second pass.
-    std::vector<perplexity::ReferenceWindow> compared;
     std::optional<RowWriter> compare_rows;
     if (!options.references.empty()) {
-        if (!options.design) { throw std::invalid_argument("reference --reference compares a design reference: add --design"); }
-        compared = read_reference(options, corpus, windows);
         compare_rows.emplace(std::filesystem::path(options.out.string() + ".compare.positions.csv"));
     }
     json window_list = json::array();
@@ -657,6 +687,7 @@ int run_verify(Options options) {
 // logits rows (little-endian binary32, one vocabulary-sized row per position, in order).
 int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t every) {
     if (options.out.empty()) { throw std::invalid_argument("capture needs --out"); }
+    refuse_output_collisions(options, {".f32", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     Options exact                = options;
     exact.design                 = false;
@@ -694,6 +725,7 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
 // compute every position.
 int run_mask(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("mask needs --out"); }
+    refuse_output_collisions(options, {""});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     Options exact                = options;
     exact.design                 = false;
@@ -725,6 +757,7 @@ int run_mask(const Options& options) {
 
 int run_prefill(const Options& options) {
     if (options.out.empty() || options.references.empty()) { throw std::invalid_argument("prefill needs --reference and --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const auto started           = std::chrono::steady_clock::now();
     infernix::EngineOptions engine_options;
@@ -790,6 +823,7 @@ struct Segment {
 
 int run_decode(const Options& options) {
     if (options.out.empty() || options.references.empty()) { throw std::invalid_argument("decode needs --reference and --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     const std::uint32_t forced   = corpus.set.decode_tokens;
     if (forced > infernix::kMaximumConstraintSteps) { throw std::runtime_error("decode_tokens exceeds the constraint step limit"); }
@@ -1024,6 +1058,7 @@ std::int32_t arm_chunks(const Options& options, const llama::BaseHeader& header)
 
 int run_llama_reference(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("reference needs --out"); }
+    refuse_output_collisions(options, {"", ".json"});
     if (options.text.empty() == options.tokens_from.empty()) {
         throw std::invalid_argument("reference --format llama-kld takes exactly one of --text and --tokens-from");
     }
@@ -1118,6 +1153,7 @@ void parallel_for(std::size_t count, std::uint32_t threads, const Body& body) {
 
 int run_llama_prefill(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("prefill needs --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     llama::BaseReader base(options.llama_base);
     const llama::BaseHeader& header = base.header();
     const auto started              = std::chrono::steady_clock::now();
@@ -1195,6 +1231,7 @@ int run_llama_prefill(const Options& options) {
 // two forms on one route check that graphs change nothing. --concurrency N runs N chunks at once.
 int run_llama_decode(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("decode needs --out"); }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     if (options.prefix_reuse) {
         throw std::invalid_argument("the llama-kld decode arm forces each chunk in one request: no --prefix-reuse");
     }
@@ -1376,6 +1413,7 @@ int run_llama_compare(const Options& options) {
     if (options.out.empty() || options.llama_base.empty() || options.logits_file.empty()) {
         throw std::invalid_argument("llama-compare needs --llama-base, --logits and --out");
     }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     llama::BaseReader base(options.llama_base);
     llama::BaseReader other(options.logits_file);
     const llama::BaseHeader& header = base.header();
@@ -1431,6 +1469,7 @@ int run_llama_rows(const Options& options) {
     if (options.out.empty() || options.llama_base.empty() || options.rows_file.empty()) {
         throw std::invalid_argument("llama-rows needs --llama-base, --rows and --out");
     }
+    refuse_output_collisions(options, {".positions.csv", ".summary.txt", ".json"});
     llama::BaseReader base(options.llama_base);
     const llama::BaseHeader& header = base.header();
     const std::int32_t chunks       = arm_chunks(options, header);

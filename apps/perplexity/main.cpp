@@ -2,6 +2,7 @@
 #include "corpus.h"
 #include "distribution.h"
 #include "evaluation.h"
+#include "output_paths.h"
 
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
@@ -375,6 +376,22 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         infernix::product::StartupLogRenderer& startup_log,
         const std::shared_ptr<infernix::product::TerminalProgress>& progress) {
     const Clock::time_point total_started = Clock::now();
+    // No output may be an input or another output: refused before the model loads and before any file is created
+    // (RX-72: --save-top-tokens naming the --kl-reference file truncated the reference on opening).
+    {
+        const auto given = [](const char* role, const std::optional<std::filesystem::path>& path) {
+            return infernix::perplexity::NamedPath{role, path.value_or(std::filesystem::path{})};
+        };
+        const infernix::perplexity::NamedPath outputs[] = {given("--save-top-tokens", options.save_top_tokens),
+                                                          given("--save-tokens", options.save_tokens)};
+        const infernix::perplexity::NamedPath inputs[] = {
+            {"the artifact", options.artifact},       given("--corpus", options.corpus),
+            given("--text", options.text),            given("--kl-reference", options.kl_reference),
+            given("--ngram-volume", options.ngram_volume), {"--lora", options.lora},
+            {"--loop-adapter", options.loop_adapter}, {"--ablate", options.ablate},
+            {"--expert-stripe", options.expert_stripe}};
+        infernix::perplexity::refuse_output_collisions(outputs, inputs);
+    }
     infernix::EngineOptions engine_options;
     engine_options.artifact_path    = options.artifact;
     engine_options.lora_path        = options.lora;
@@ -448,20 +465,11 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                                                                 .mode      = corpus.mode,
                                                                 .context   = options.context,
                                                                 .stride    = options.stride};
-    std::optional<infernix::perplexity::ReferenceWriter> top_tokens;
-    if (options.save_top_tokens) { top_tokens.emplace(*options.save_top_tokens, reference_header); }
-    std::optional<infernix::perplexity::ReferenceReader> kl_reference;
-    if (options.kl_reference) {
-        kl_reference.emplace(*options.kl_reference);
-        const infernix::perplexity::ReferenceHeader& saved = kl_reference->header();
-        if (saved.corpus_id != reference_header.corpus_id || saved.mode != reference_header.mode ||
-            saved.context != reference_header.context || saved.stride != reference_header.stride) {
-            throw std::runtime_error("--kl-reference was recorded for corpus " + saved.corpus_id +
-                                     " / " + saved.mode + " with context/stride " +
-                                     std::to_string(saved.context) + "/" +
-                                     std::to_string(saved.stride));
-        }
-    }
+    // --kl-reference is read and checked before --save-top-tokens is created (open_reference_files).
+    infernix::perplexity::ReferenceFiles reference_files =
+        infernix::perplexity::open_reference_files(options.save_top_tokens, options.kl_reference, reference_header);
+    std::optional<infernix::perplexity::ReferenceWriter>& top_tokens   = reference_files.save;
+    std::optional<infernix::perplexity::ReferenceReader>& kl_reference = reference_files.compare;
     // The evaluated run's own most probable token, for top-1 agreement.
     const std::uint32_t own_top_tokens =
         top_tokens ? infernix::perplexity::kReferenceTopTokens : (kl_reference ? 1U : 0U);

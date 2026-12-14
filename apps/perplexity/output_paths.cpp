@@ -1,0 +1,81 @@
+#include "output_paths.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <stdexcept>
+#include <system_error>
+
+namespace infernix::perplexity {
+namespace {
+
+std::filesystem::path normal_form(const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::path full = std::filesystem::weakly_canonical(path, error);
+    if (error) { full = std::filesystem::absolute(path, error); }
+    return full.lexically_normal();
+}
+
+} // namespace
+
+bool same_file(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::error_code error;
+    if (std::filesystem::exists(a, error) && std::filesystem::exists(b, error)) {
+        const bool same = std::filesystem::equivalent(a, b, error);
+        if (!error) { return same; }
+    }
+#ifdef _WIN32
+    std::wstring left = normal_form(a).native(), right = normal_form(b).native();
+    const auto fold   = [](std::wstring& text) {
+        std::transform(text.begin(), text.end(), text.begin(), [](wchar_t c) { return std::towlower(c); });
+    };
+    fold(left);
+    fold(right);
+    return left == right;
+#else
+    return normal_form(a) == normal_form(b);
+#endif
+}
+
+void refuse_output_collisions(std::span<const NamedPath> outputs, std::span<const NamedPath> inputs) {
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const NamedPath& out = outputs[i];
+        if (out.path.empty()) { continue; }
+        for (const NamedPath& in : inputs) {
+            if (!in.path.empty() && same_file(out.path, in.path)) {
+                throw std::invalid_argument(out.role + " " + out.path.string() + " is the same file as " + in.role +
+                                            " " + in.path.string() + ": writing it would destroy that input");
+            }
+        }
+        for (std::size_t j = i + 1; j < outputs.size(); ++j) {
+            const NamedPath& other = outputs[j];
+            if (!other.path.empty() && same_file(out.path, other.path)) {
+                throw std::invalid_argument(out.role + " " + out.path.string() + " and " + other.role + " " +
+                                            other.path.string() + " are the same file");
+            }
+        }
+    }
+}
+
+ReferenceFiles open_reference_files(const std::optional<std::filesystem::path>& save,
+                                    const std::optional<std::filesystem::path>& compare, const ReferenceHeader& header) {
+    if (save && compare) {
+        const NamedPath outputs[] = {{"--save-top-tokens", *save}};
+        const NamedPath inputs[]  = {{"--kl-reference", *compare}};
+        refuse_output_collisions(outputs, inputs);
+    }
+    ReferenceFiles files;
+    if (compare) {
+        files.compare.emplace(*compare);
+        const ReferenceHeader& saved = files.compare->header();
+        if (saved.corpus_id != header.corpus_id || saved.mode != header.mode || saved.context != header.context ||
+            saved.stride != header.stride) {
+            throw std::runtime_error("--kl-reference was recorded for corpus " + saved.corpus_id + " / " + saved.mode +
+                                     " with context/stride " + std::to_string(saved.context) + "/" +
+                                     std::to_string(saved.stride));
+        }
+    }
+    if (save) { files.save.emplace(*save, header); }
+    return files;
+}
+
+} // namespace infernix::perplexity

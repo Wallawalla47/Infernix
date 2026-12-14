@@ -111,7 +111,12 @@ the number of tokens before the predicted one, in buckets `[0,1K)`, `[1K,2K)`, `
 Each stream and each window carries its own `kl_divergence` (a window's has the overall statistics
 without quantiles or buckets), so stream- and window-level paired comparisons are possible. The
 evaluator refuses a reference recorded for a different corpus, mode, context or stride, or whose
-windows hold different tokens.
+windows hold different tokens. It reads `--kl-reference` before it creates `--save-top-tokens`, and
+refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`) that is the same file
+as an input or as the other output (another spelling of the path or a link included), so such a
+command leaves the reference as it was. `infernix-certify` checks its `--out` files the same way
+against `--reference`'s parts and the other inputs, and its `reference --design --reference` reads
+the parts before it writes.
 
 `--save-tokens FILE` writes each scored window's input tokens, targets and fingerprint as JSON, so an
 external evaluator can write a `--kl-reference` file for the same windows

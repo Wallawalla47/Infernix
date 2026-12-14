@@ -31,6 +31,16 @@ infernix_add_test(infernix_perplexity_evaluation_test CPU
 target_include_directories(infernix_perplexity_evaluation_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/perplexity)
 
+# The quality tools' outputs against their inputs (RX-72): a refused output leaves the reference it named intact.
+infernix_add_test(infernix_quality_outputs_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_quality_outputs.cpp"
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/distribution.cpp
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/output_paths.cpp
+  LIBRARIES infernix_core infernix::json)
+
+target_include_directories(infernix_quality_outputs_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/apps/perplexity)
+
 infernix_add_test(infernix_llama_kld_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_llama_kld.cpp"
           ${PROJECT_SOURCE_DIR}/apps/certify/llama_kld.cpp
