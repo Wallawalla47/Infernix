@@ -125,9 +125,8 @@ authority is Transformers' `modeling_qwen4_moe.py` at main e5f7ee3 (PR #51678, 2
 configuration from `qwen4_exp` as it stood at that commit (only indexer defaults differ, and the artifact stores those
 fields). Its n-gram rows are FP8 E4M3FN with a per-tensor BF16 scale, decoded as below. `tools/quality/shadow` runs
 each model on its own commit and module. On 2026-12-14 the NVFP4 Dense8 artifact's route (its FP8 volume; certify
-key `q4m`, the IQS-1 main set, windows 0/8/16/24 of 512 tokens, every 16th position) matched it on the first window:
-all 7,697,920 logits at its 31 kept positions bit for bit (15 minutes on the CPU); the other three windows were not
-run.
+key `q4m`, the IQS-1 main set, windows 0/8/16/24 of 512 tokens, every 16th position) matched it on all four windows:
+all 30,791,680 logits at the 124 kept positions bit for bit, top-1 equal at each (62 minutes on the CPU).
 
 **Embedding and streams.** The token's row decoded exactly and rounded to BF16; R = C copies of it.
 Rotary cos and sin as in §2 (the text positions, interleaved MRoPE).
