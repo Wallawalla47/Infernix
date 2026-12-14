@@ -3281,11 +3281,15 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             if (const ops::DirectionCut cut = ablate_cut(layer, AblateParameters::Lane::Mlp, batch); cut.active()) {
                 ops::moe_combine_cut_inject(routed, routing, shared, cut, *inject, *residual, s);
             } else if (carried && layer + 1 < config_.num_hidden_layers && batch != nullptr &&
-                       batch->draft_features.data == nullptr && !parameters_.layers[layer + 1].ple &&
-                       routing.mask.valid == nullptr && !loop_step_at(layer + 1) &&
+                       (batch->draft_features.data == nullptr || (taps_mixer_inputs() && !parameters_.loop)) &&
+                       !parameters_.layers[layer + 1].ple && routing.mask.valid == nullptr && !loop_step_at(layer + 1) &&
                        combine_mix_takes(parameters_.layers[layer + 1].attn_hc, T)) {
                 // The next layer's mix forms the combine (layer_impl; nothing reads the residual before it: not a
-                // visit whose loop step reads or rewrites the stack first, loop_before).
+                // visit whose loop step reads or rewrites the stack first, loop_before). DFlash2 features stay out of
+                // the way when the drafter taps mixer inputs (RX-121, 2026-12-14): it reads the next layer's mixer
+                // input, formed after the combine (capture_mixer_input), never this residual; a stream-mean drafter
+                // reads the residual at the layer's end (capture_draft_features) and keeps the combine here, as does
+                // a loop adapter's call.
                 carry_.moe     = ops::MoeCombinePending{routed, routing.weights, routing.shared_gate, shared};
                 carry_.pending = true;
             } else {
