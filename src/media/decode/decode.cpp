@@ -719,9 +719,12 @@ struct VideoScan {
     int sampled_frames = 0;
 };
 
+// Retains the planned frames the decoder delivers. A suffix it never reaches is accepted once the minimum is kept (a
+// container longer than its video, as with a longer audio track); the plan's indices are then cut to the frames kept,
+// so every caller's timestamps describe the pictures actually sampled (candidates RX-81: a five-frame clip with a
+// 3.5 s audio track kept 5 of 7 planned indices, and its last timestamp averaged a frame that does not exist).
 template <typename Retain>
-VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                     const VideoPlan& plan, Retain&& retain) {
+VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy, VideoPlan& plan, Retain&& retain) {
     Decoder decoder(bytes, policy.max_decoded_pixels);
     VideoScan scan;
     std::size_t wanted            = 0;
@@ -755,6 +758,7 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
         }
     }
     scan.sampled_frames = static_cast<int>(wanted);
+    plan.indices.resize(wanted);
     return scan;
 }
 
