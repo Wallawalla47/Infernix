@@ -1590,10 +1590,16 @@ private:
 
     // The io bytes a decode or verification round of `columns` columns reads: everything before
     // the n-gram rows (ids, positions, slots, table rows, logit columns) and its columns' rows.
-    // Prefill and forced-token calls copy the whole layout (their MTP cells follow the rows).
+    // Prefill and forced-token calls also read the MTP and vision words after the rows (io_tail).
     std::size_t io_prefix(std::int32_t columns) const {
         return io_layout_.ngram + static_cast<std::size_t>(columns) * hash_.heads() * ngram_table().row_bytes;
     }
+
+    // The io words after the n-gram rows (MTP ids, cells, rotations, vision columns): [io_tail(), io_layout_.bytes).
+    // The rows between a call's own (io_prefix) and these are the widest call's, so a call moves neither them
+    // (candidates MR-12: a 6-token call copied and uploaded the whole layout, ~1 ms of host copies and a 0.8 ms
+    // upload on the 35B with its BF16-P12 volume).
+    std::size_t io_tail() const noexcept { return io_layout_.mtp_ids; }
 
     SequenceHandle handle(std::uint32_t lane) const noexcept {
         return ContractAccess::make_sequence(this, lane, lanes_[lane].epoch);

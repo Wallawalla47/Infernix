@@ -2181,7 +2181,11 @@ bigram, 8-15 the trigram; EOS closes windows and pads the start; vision placehol
 and `NgramVolume::read_rows` probes a direct-mapped, pageable 2^20-row cache (~170 MB, alive with
 the Program), reading each distinct missing 4 KiB block once through a 64-deep polled ring (S1).
 Prefill and forced-token calls read their rows before the launch and upload them with the io
-(`upload_pinned`; prefill: the whole layout). Verification rounds (S2), and plain decode rounds
+(`upload_pinned`: everything before the rows, the call's own columns' rows and the MTP and vision words after the
+rows; since 2026-12-14, candidates MR-12, not the whole layout, whose rows are sized for the widest call: on the 35B
+Dense8 with its FP8 volume a 6-token header call took 12.05-12.15 → 11.74-11.90 ms and the two-call continuing
+turns of 16-63 tokens 31.97-32.68 → 31.45-31.85 ms, every run of the new build below every run of the old, ids
+unchanged). Verification rounds (S2), and plain decode rounds
 with a row missing from the host cache (S4b), read them after the launch: the verify graph runs `upload_pinned_when` (Core) before `ple_embed`, which copies the
 rows from the pinned io once the pinned ready word equals the round's io `gate` word. The anchor
 column (committed tokens) and every column of an n-gram copy row are read while the drafter runs;

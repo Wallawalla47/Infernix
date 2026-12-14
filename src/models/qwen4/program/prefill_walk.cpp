@@ -250,16 +250,19 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
         const execution::VisionInput* vision     = stage_vision(lane, static_cast<std::uint32_t>(b), w);
         std::byte* host_slot = host_area + c * walk_.io_stride;
         std::byte* slot      = area + walk_.residual_bytes + c * walk_.io_stride;
+        // The chunk's own n-gram rows and the words after the rows (io_tail): the layout's other rows are the widest
+        // call's.
+        const std::size_t head = io_prefix(w);
         if (prefetched) {
-            const std::size_t rows = static_cast<std::size_t>(w) * hash_.heads() * ngram_table().row_bytes;
-            const std::size_t tail = io_layout_.ngram + rows;
             std::memcpy(host_slot, io_host_.data(), io_layout_.ngram);
-            std::memcpy(host_slot + tail, static_cast<const std::byte*>(io_host_.data()) + tail, io_layout_.bytes - tail);
             ++walk_prefetched_chunks_;
         } else {
-            std::memcpy(host_slot, io_host_.data(), io_layout_.bytes);
+            std::memcpy(host_slot, io_host_.data(), head);
         }
-        upload_pinned(slot, host_slot, io_layout_.bytes, s); // not behind the ring's copies (W7)
+        std::memcpy(host_slot + io_tail(), static_cast<const std::byte*>(io_host_.data()) + io_tail(),
+                    io_layout_.bytes - io_tail());
+        upload_pinned(slot, host_slot, head, s); // not behind the ring's copies (W7)
+        upload_pinned(slot + io_tail(), host_slot + io_tail(), io_layout_.bytes - io_tail(), s);
         if (chunk) {
             chunk->ids              = rebase_tensor(chunk->ids, slot);
             chunk->positions        = rebase_tensor(chunk->positions, slot);

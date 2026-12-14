@@ -26,14 +26,11 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
              const execution::MtpChunk* chunk, const execution::VisionInput* vision,
              bool streamed, const execution::NgramRowGate* gate) {
     const cudaStream_t s = device_.stream;
-    // Read by the SMs, so it never queues on the copy engine behind expert promotions (W7).
-    if (gate != nullptr) {
-        upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
-        upload_pinned(static_cast<std::byte*>(io_device_.p) + io_layout_.mtp_ids, host_io() + io_layout_.mtp_ids,
-                      io_layout_.bytes - io_layout_.mtp_ids, s);
-    } else {
-        upload_pinned(io_device_.p, io_host_.data(), io_layout_.bytes, s);
-    }
+    // Read by the SMs, so it never queues on the copy engine behind expert promotions (W7). The call's own n-gram
+    // rows (the gate's land on their own) and the words after the rows.
+    upload_pinned(io_device_.p, io_host_.data(), gate != nullptr ? io_layout_.ngram : io_prefix(batch * width), s);
+    upload_pinned(static_cast<std::byte*>(io_device_.p) + io_tail(), host_io() + io_tail(), io_layout_.bytes - io_tail(),
+                  s);
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this call
     settle_round(); // a deferred update precedes the next forward
     residency_->before_round(s);
