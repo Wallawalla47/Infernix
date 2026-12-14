@@ -1920,7 +1920,8 @@ pages, the 19.2 MiB PTX ISA holds the same 1.2 MiB of text as the 2.3 MiB Runtim
 context. Bytes are already bounded by the request
 body (`--max-request-mib`) and the request's media byte budget (256 MiB at most), which counts a PDF's
 bytes but not its rendered pages (the vision budget bounds those). A request's PDFs may hold at most
-1,000 pages together (`pdf_too_many_pages`), which bounds only the reading before the context check:
+1,000 pages together (`pdf_too_many_pages`; each PDF's page count, cached or not, is checked against the
+pages the request has left before any of its pages is read), which bounds only the reading before the context check:
 about 1 ms a page for the text (0.65-0.98 ms measured on those manuals), 1-2 ms a page for the
 smallest images and 3-6 ms for the largest. PDFium serves one page at a time across the server, in
 arrival order, so concurrent PDF requests take turns by page.
@@ -1954,9 +1955,13 @@ valid ones are dropped; `<cite>` without IDs, and a `</cite>` that closes nothin
 empty tag gives no block; a tag around punctuation alone (a model that writes
 `claim <cite ids="0.1">.</cite>`, as Qwen models without thinking often do) gives its citations to the
 text block before it, which the punctuation ends; a tag still open when the text ends (the output
-limit, a tool call) closes there, and one the end cut part-way is dropped. The model never cites
+limit, a tool call) closes there, and one the end cut part-way is dropped. A tag longer than 512 bytes
+(opening or closing, whitespace included) is text, wherever the stream splits it. The model never cites
 inside its thinking. An assistant text block with citations sent back as history is rendered as the
-cite tag it came from, so the next turn's prompt repeats what the model wrote and keeps the prefix
+cite tag it came from (a `char_location` or `content_block_location` range cites every chunk it overlaps,
+not counting the whitespace between sentences, so a range that stops at a full stop and one that takes the
+space after it agree; a range over whitespace alone, or naming no chunk, leaves the block plain text without
+its citations), so the next turn's prompt repeats what the model wrote and keeps the prefix
 cache (a punctuation tag's block comes back as one tag around the whole block, which differs from
 the generated text from that block on). `output_tokens`
 counts the generated tokens, the tags included; `cited_text` is not generated and costs nothing.

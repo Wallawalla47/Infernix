@@ -66,9 +66,11 @@ class PdfCache {
 public:
     explicit PdfCache(std::size_t capacity_bytes) : capacity_bytes_(capacity_bytes) {}
 
-    // Every page's text and size. Throws media::pdf::Error.
+    // Every page's text and size, for a PDF of at most `max_pages` pages (the page count is checked before any page
+    // is read, and for a cached PDF too). Throws media::pdf::Error.
     [[nodiscard]] std::shared_ptr<const std::vector<media::pdf::PageText>>
-    text(std::span<const std::uint8_t> bytes, const std::function<void()>& checkpoint = {});
+    text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages = kPdfMaximumPages,
+         const std::function<void()>& checkpoint = {});
 
     // Each requested page's image as encoded media, rendering the ones not cached in one pass. Throws
     // media::pdf::Error.

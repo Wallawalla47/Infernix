@@ -153,6 +153,19 @@ int test_registry() {
                               .cited_text = "The sky is blue."};
     failures += check(registry.ids_for(location) == std::vector<CitationId>{CitationId{0, 1}},
                       "a char location did not map back to its chunk");
+    // The whitespace that separates a sentence from the next is not part of what a range must cover (RX-255).
+    const auto first_chunk = std::vector<CitationId>{CitationId{0, 0}};
+    for (const std::uint64_t end : {19ULL, 20ULL}) {
+        location = {.kind = CitationLocation::Kind::Char, .source_index = 0, .start = 0, .end = end, .cited_text = ""};
+        failures += check(registry.ids_for(location) == first_chunk,
+                          "a char range ending at " + std::to_string(end) + " did not map to its sentence");
+    }
+    location = {.kind = CitationLocation::Kind::Char, .source_index = 0, .start = 19, .end = 20, .cited_text = " "};
+    failures += check(registry.ids_for(location).empty(), "a char range of whitespace alone mapped to a sentence");
+    // A range inside a sentence, or across two, cites every sentence it overlaps.
+    location = {.kind = CitationLocation::Kind::Char, .source_index = 0, .start = 10, .end = 25, .cited_text = ""};
+    failures += check(registry.ids_for(location) == std::vector<CitationId>{CitationId{0, 0}, CitationId{0, 1}},
+                      "a char range across two sentences did not cite both");
     location.source_index = 5;
     failures += check(registry.ids_for(location).empty(), "a citation of a missing document mapped to IDs");
     return failures;
@@ -204,7 +217,14 @@ Parsed run_parser(const CitationRegistry& registry, const std::vector<std::strin
 int test_cite_parser() {
     int failures                    = 0;
     const CitationRegistry registry = sample_registry();
+    // A closing tag is text past the tag limit, however the feeds split it (RX-254): one of exactly the limit (the
+    // `>` is its 512th byte) closes, one byte longer does not.
+    const std::string closer_pad(CiteParser::kMaximumCiteTagBytes - 7U, ' ');
+    const std::string long_pad(CiteParser::kMaximumCiteTagBytes - 6U, ' ');
     const std::vector<std::pair<std::string, std::string>> cases = {
+        {"A <cite ids=\"0.1\">claim</cite" + closer_pad + "> tail", "A {0:1-1|claim} tail"},
+        {"A <cite ids=\"0.1\">claim</cite" + long_pad + "> tail",
+         "A {0:1-1|claim</cite" + long_pad + "> tail}"},
         {"A <cite ids=\"0.1\">claim</cite> end.", "A {0:1-1|claim} end."},
         {"<cite ids='0.0, 0.1'>both</cite>", "{0:0-1|both}"},
         {"<cite ids=\"[0.1]\">bracketed</cite>", "{0:1-1|bracketed}"},
@@ -562,6 +582,29 @@ int test_pdf_cache_concurrent_render() {
                      std::to_string(image_bytes) + "-byte image)");
 }
 
+// Page sizing under a token budget on the 32-pixel grid (RX-256).
+int test_render_size() {
+    using infernix::media::pdf::render_size;
+    using infernix::media::pdf::RenderSize;
+    int failures = 0;
+    // A 100:1 page: its short edge rounds up to one grid step and the long edge's rounding overshoots the budget,
+    // yet 32 x 2048 fits the 64-token budget and the processor's aspect bound.
+    const RenderSize narrow = render_size(30, 3000, {.max_pixels = 65'536, .min_pixels = 0, .edge_multiple = 32});
+    failures += check(narrow == RenderSize{.width = 32, .height = 2048},
+                      "a 30 x 3000 page sized to " + std::to_string(narrow.width) + " x " + std::to_string(narrow.height));
+    // Rounding down falls below the minimum: the nearest aspect among all admissible grid sizes, 224 x 320.
+    const RenderSize letter =
+        render_size(612, 792, {.max_pixels = 78'848, .min_pixels = 65'536, .edge_multiple = 32, .max_points_scale = 2.0});
+    failures += check(letter == RenderSize{.width = 224, .height = 320},
+                      "a Letter page under a 77-token cap sized to " + std::to_string(letter.width) + " x " +
+                          std::to_string(letter.height));
+    // An elongated page that no admissible size keeps within the processor's aspect bound renders none.
+    failures += check(render_size(10, 3000, {.max_pixels = 65'536, .min_pixels = 0, .edge_multiple = 32}) ==
+                          RenderSize{},
+                      "a page past the aspect bound got an image");
+    return failures;
+}
+
 int test_pdf() {
     if (!infernix::media::pdf::available()) {
         std::cout << "SKIP: built without PDFium\n";
@@ -719,6 +762,29 @@ int test_pdf() {
         failures += check(resolve_documents(pdf_request({half}, false), pdf_options(0, 0)).request.has_value(),
                           "a 600-page PDF was refused");
     }
+    // The request's page budget is checked before a PDF's pages are read, for a cached PDF too (RX-257): 950 pages,
+    // then 300 more, reads 950 pages and none of the 300.
+    {
+        const std::vector<std::uint8_t> big   = make_pdf(std::vector<std::string>(950, "Big."));
+        const std::vector<std::uint8_t> small = make_pdf(std::vector<std::string>(300, "Small."));
+        std::size_t read_pages                = 0;
+        DocumentResolveOptions options        = pdf_options(0, 0);
+        options.checkpoint                    = [&] { ++read_pages; };
+        failures += check(api_code([&] { (void)resolve_documents(pdf_request({big, small}, false), options); }) ==
+                              "pdf_too_many_pages",
+                          "950 and 300 pages together were accepted");
+        failures += check(read_pages == 950, "pages read before the page-limit error: " + std::to_string(read_pages));
+        infernix::serve::PdfCache cache(256ULL << 20);
+        options.cache = &cache;
+        failures += check(resolve_documents(pdf_request({big}, false), options).request.has_value() &&
+                              resolve_documents(pdf_request({small}, false), options).request.has_value(),
+                          "a 950-page and a 300-page PDF were not read alone");
+        read_pages = 0;
+        failures += check(api_code([&] { (void)resolve_documents(pdf_request({big, small}, false), options); }) ==
+                                  "pdf_too_many_pages" &&
+                              read_pages == 0,
+                          "cached PDFs of 950 and 300 pages were accepted together");
+    }
     failures += check(api_code([] {
                           (void)resolve_documents(pdf_request({std::vector<std::uint8_t>{'n', 'o', 't'}}, false),
                                                   pdf_options(0, 0));
@@ -755,6 +821,7 @@ int main() {
     failures += test_document_rendering();
     failures += test_response_blocks();
     failures += test_history_identity();
+    failures += test_render_size();
     failures += test_pdf();
     failures += test_pdf_cache_concurrent_render();
     if (failures != 0) {

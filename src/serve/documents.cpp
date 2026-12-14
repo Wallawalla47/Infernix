@@ -33,6 +33,12 @@ namespace {
     document_error(error.what(), "invalid_pdf");
 }
 
+media::pdf::Error too_many_pages(std::size_t count, std::uint32_t max_pages) {
+    return media::pdf::Error(media::pdf::ErrorKind::TooManyPages,
+                             "the PDF has " + std::to_string(count) + " pages, more than the " +
+                                 std::to_string(max_pages) + " a document may hold");
+}
+
 std::uint64_t hash_bytes(std::span<const std::uint8_t> bytes) noexcept {
     return content_hash(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
 }
@@ -207,19 +213,22 @@ void PdfCache::trim() {
 }
 
 std::shared_ptr<const std::vector<media::pdf::PageText>>
-PdfCache::text(std::span<const std::uint8_t> bytes, const std::function<void()>& checkpoint) {
+PdfCache::text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages, const std::function<void()>& checkpoint) {
     const std::uint64_t hash = hash_bytes(bytes);
     {
         const std::lock_guard lock(mutex_);
-        if (const Entry* entry = find(hash, bytes)) { return entry->text; }
+        if (const Entry* entry = find(hash, bytes)) {
+            if (entry->text->size() > max_pages) { throw too_many_pages(entry->text->size(), max_pages); }
+            return entry->text;
+        }
     }
     auto text = std::make_shared<const std::vector<media::pdf::PageText>>(
-        media::pdf::read_text(bytes, kPdfMaximumPages, checkpoint));
+        media::pdf::read_text(bytes, max_pages, checkpoint));
     std::size_t cost = bytes.size();
     for (const media::pdf::PageText& page : *text) { cost += page.text.size() + sizeof(page); }
     if (cost > capacity_bytes_ / 2U) { return text; }
     const std::lock_guard lock(mutex_);
-    if (const Entry* entry = find(hash, bytes)) { return entry->text; } // another request read it meanwhile
+    if (const Entry* entry = find(hash, bytes)) { return entry->text; } // another request read it meanwhile (same count)
     entries_.push_front(Entry{.hash   = hash,
                               .bytes  = std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
                               .text   = text,
@@ -304,7 +313,7 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
     // The PDFs in request order: their bytes and text, then their page images from the budget as it stands there.
     std::unordered_map<const DocumentSource*, PdfInput> pdfs;
     PageImageBudget budget(options);
-    std::uint64_t total_pages = 0;
+    std::uint32_t total_pages = 0;
     for (const ChatTurn& turn : request.messages) {
         for (const ContentPart& part : turn.content) {
             if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) { budget.other_media(); }
@@ -319,13 +328,17 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
             PdfInput input;
             input.bytes = options.acquire(part.document->pdf);
             try {
-                input.text = cache.text(input.bytes, options.checkpoint);
-                total_pages += input.text->size();
-                if (total_pages > kPdfMaximumPages) {
-                    document_error("the request's PDFs hold more than " + std::to_string(kPdfMaximumPages) +
-                                       " pages together (" + std::to_string(total_pages) + " so far)",
+                // A PDF may hold only the pages the request has left, checked before any of its pages is read.
+                try {
+                    input.text = cache.text(input.bytes, kPdfMaximumPages - total_pages, options.checkpoint);
+                } catch (const media::pdf::Error& error) {
+                    if (error.kind() != media::pdf::ErrorKind::TooManyPages || total_pages == 0) { throw; }
+                    document_error(std::string(error.what()) + "; the request's PDFs may hold " +
+                                       std::to_string(kPdfMaximumPages) + " pages together (" +
+                                       std::to_string(total_pages) + " already read)",
                                    "pdf_too_many_pages");
                 }
+                total_pages += static_cast<std::uint32_t>(input.text->size());
                 const std::vector<media::pdf::RenderSize> sizes = budget.allocate(*input.text);
                 std::vector<media::pdf::RenderRequest> requests;
                 for (std::size_t page = 0; page < sizes.size(); ++page) {

@@ -67,7 +67,8 @@ struct RenderSize {
 
 // The size a page of `width_points` x `height_points` renders at under `policy`; 0 x 0 when it renders none (no
 // pixels allowed, an aspect ratio past 100 that the Vision processor would refuse after rounding, or no size on
-// the grid within [min_pixels, max_pixels]).
+// the grid within [min_pixels, max_pixels] and the processor's aspect limit of 200). A page whose rounded-down size
+// is outside those bounds gets the grid size nearest its aspect ratio.
 [[nodiscard]] RenderSize render_size(double width_points, double height_points, const RenderPolicy& policy) noexcept;
 
 struct RenderRequest {

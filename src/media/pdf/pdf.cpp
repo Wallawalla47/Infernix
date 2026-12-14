@@ -29,25 +29,36 @@ RenderSize render_size(double width_points, double height_points, const RenderPo
     const auto min_pixels = static_cast<double>(policy.min_pixels);
     double width          = fit(width_points);
     double height         = fit(height_points);
-    if (width * height < min_pixels) {
-        // Rounding down left the page below the minimum (a page budget near it): the grid size within the bounds
-        // whose aspect ratio is nearest the page's, the larger on a tie.
+    constexpr double kMaximumAspect = 200.0; // the Vision processor refuses a more elongated image
+    const auto admissible           = [&](double w, double h) {
+        return w * h <= max_pixels && w * h >= min_pixels && std::max(w, h) / std::min(w, h) <= kMaximumAspect;
+    };
+    if (!admissible(width, height)) {
+        // Rounding down left the size outside the bounds (a page budget near the minimum, or a narrow page whose
+        // short edge rounded up to one grid step): the grid size within them whose aspect ratio is nearest the
+        // page's, the larger on a tie. For each width the best height is the grid height next to width / aspect,
+        // moved into the bounds that width allows.
         const double aspect = width_points / height_points;
         double best         = -1.0;
-        for (double w = multiple; w * multiple <= max_pixels; w += multiple) {
-            const double h = std::floor(max_pixels / w / multiple) * multiple;
-            if (h < multiple || w * h < min_pixels) { continue; }
+        const auto consider = [&](double w, double h) {
+            if (!admissible(w, h)) { return; }
             const double error = std::abs(std::log((w / h) / aspect));
             if (best < 0.0 || error < best - 1e-12 || (std::abs(error - best) <= 1e-12 && w * h > width * height)) {
                 best   = error;
                 width  = w;
                 height = h;
             }
+        };
+        for (double w = multiple; w * multiple <= max_pixels; w += multiple) {
+            const double low  = std::max(multiple, std::ceil(min_pixels / w / multiple) * multiple);
+            const double high = std::floor(max_pixels / w / multiple) * multiple;
+            if (low > high) { continue; }
+            const double ideal = w / aspect;
+            consider(w, std::clamp(std::floor(ideal / multiple) * multiple, low, high));
+            consider(w, std::clamp(std::ceil(ideal / multiple) * multiple, low, high));
         }
         if (best < 0.0) { return {}; }
     }
-    // Outside the bounds (the processor would resize it, and the budget would count the wrong size): no image.
-    if (width * height > max_pixels || width * height < min_pixels) { return {}; }
     return RenderSize{.width = static_cast<int>(width), .height = static_cast<int>(height)};
 }
 

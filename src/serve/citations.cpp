@@ -131,6 +131,27 @@ bool no_sentence_end(std::string_view text, std::size_t mark, bool full_stop, ch
     return line == 0 || text[line - 1] == '\n';
 }
 
+// A text chunk's code-point range without the whitespace around it; the whole range for a chunk of whitespace.
+std::pair<std::uint64_t, std::uint64_t> significant_range(const CitationChunk& chunk) noexcept {
+    const std::string_view text = chunk.text;
+    std::uint64_t point         = chunk.start;
+    std::uint64_t first         = 0;
+    std::uint64_t last          = 0;
+    bool seen                   = false;
+    for (std::size_t byte = 0; byte < text.size(); ++point) {
+        const std::size_t space = space_at(text, byte);
+        if (space != 0) {
+            byte += space;
+            continue;
+        }
+        if (!seen) { first = point; }
+        seen = true;
+        byte += sequence_length(text, byte);
+        last = point + 1U;
+    }
+    return seen ? std::pair{first, last} : std::pair{chunk.start, chunk.end};
+}
+
 } // namespace
 
 std::uint64_t code_point_count(std::string_view text) noexcept {
@@ -290,9 +311,13 @@ std::vector<CitationId> CitationRegistry::ids_for(const CitationLocation& locati
     const DocumentSource::Format format =
         location.kind == CitationLocation::Kind::Char ? DocumentSource::Format::Text : DocumentSource::Format::Content;
     if (source->format != format) { return {}; }
+    // A chunk is cited when the range overlaps its text: for characters the chunk's own text, not the whitespace
+    // that separates it from the next sentence, so a range that ends at the full stop and one that takes the space
+    // after it cite the same chunk. A range over whitespace alone cites none; block indices are whole.
     for (std::size_t chunk = 0; chunk < source->chunks.size(); ++chunk) {
         const CitationChunk& item = source->chunks[chunk];
-        if (item.start >= location.start && item.end <= location.end) {
+        const auto [start, end]   = format == DocumentSource::Format::Text ? significant_range(item) : std::pair{item.start, item.end};
+        if (start < location.end && end > location.start) {
             ids.push_back(CitationId{.source = source_position, .chunk = static_cast<std::uint32_t>(chunk)});
         }
     }
@@ -442,7 +467,8 @@ std::vector<CiteParser::Event> CiteParser::feed(std::string_view text) {
             while (i < rest.size() && is_tag_space(rest[i])) { ++i; }
             if (i == rest.size()) {
                 match = Match::Incomplete;
-            } else if (rest[i] == '>') {
+            } else if (rest[i] == '>' && i < kMaximumCiteTagBytes) {
+                // Like an opening tag, a closing tag is text past the limit, wherever the feeds split it.
                 match  = Match::Close;
                 length = i + 1U;
             }
