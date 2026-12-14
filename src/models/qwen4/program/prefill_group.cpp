@@ -52,11 +52,18 @@ std::optional<std::uint32_t> ProgramImpl::group_lane(const SequenceHandle& seque
     return lane;
 }
 
-bool ProgramImpl::prefill_groups() const {
+const char* ProgramImpl::prefill_group_blocker() const {
     // MTP's cells and a scored prompt's residual export read every column of a call; a layer walk holds the call region
-    // and the stream; the lossless route's calls are one lane's.
-    return options_.max_concurrency > 1 && !mtp_ && !scoring_ && !options_.causal_scoring && !c_.lossless && !c_.loops() &&
-           !walk_.active && temporary_switches::continuing_prompt() <= 0.0;
+    // and the stream; the lossless route's calls are one lane's; a looping adapter's prompt calls hold one request
+    // (Forward::run_impl's loop_prompt).
+    if (options_.max_concurrency <= 1) { return "one lane"; }
+    if (mtp_) { return "MTP"; }
+    if (scoring_ || options_.causal_scoring) { return "causal scoring"; }
+    if (c_.lossless) { return "the lossless route"; }
+    if (c_.loops()) { return "a looping adapter"; }
+    if (temporary_switches::continuing_prompt() > 0.0) { return "the continuing-prompt switch"; }
+    if (walk_.active) { return "a layer walk in progress"; }
+    return nullptr;
 }
 
 bool ProgramImpl::group_width_allowed(std::int32_t columns) const {
@@ -65,8 +72,8 @@ bool ProgramImpl::group_width_allowed(std::int32_t columns) const {
 
 void ProgramImpl::report_prefill_groups() {
     if (options_.max_concurrency < 2) { return; }
-    if (!prefill_groups()) {
-        diagnostic("prefill groups: off (MTP, causal scoring or the lossless route)", DiagnosticLevel::Debug);
+    if (const char* blocker = prefill_group_blocker(); blocker != nullptr) {
+        diagnostic(std::string("prefill groups: off (") + blocker + ")", DiagnosticLevel::Debug);
         return;
     }
     // The widest exact group: routes_by_width holds from a width on (W4A4 and the A4-residual terms past 8 columns,

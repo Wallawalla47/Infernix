@@ -3491,8 +3491,11 @@ private:
     };
     // The lane's unit when it can join a prefill group (group_unit), else nothing.
     [[nodiscard]] std::optional<GroupUnit> group_unit(const Lane& lane) const;
-    // Whether this Program runs prefill groups at all (prefill_joins's fixed conditions).
-    [[nodiscard]] bool prefill_groups() const;
+    // Whether this Program runs prefill groups now: prefill_group_blocker() finds nothing in the way.
+    [[nodiscard]] bool prefill_groups() const { return prefill_group_blocker() == nullptr; }
+    // What keeps prompt calls from forming a group (the condition both admission and the startup report read; the
+    // walk the only one that changes while the Program runs), or nullptr when nothing does.
+    [[nodiscard]] const char* prefill_group_blocker() const;
     // Whether a joint call of `columns` columns may form: no routed expert job takes its kernel by the call's width,
     // or the prefill-groups fast path couples the grouped prompts.
     [[nodiscard]] bool group_width_allowed(std::int32_t columns) const;
