@@ -1918,11 +1918,15 @@ private:
             owner->speculative_stats  = std::move(progress.request_speculative);
         }
         if (materializing_) {
-            const auto control  = std::move(*materializing_);
-            const auto& request = control.request;
+            // Copied, not moved: materializing_ keeps the request until it is installed in its slot below, so an
+            // exception on the way (the Restored observation allocates) reaches fail_all_locked with the request still
+            // findable there, and its waiter gets a terminal error rather than waiting on a worker that has exited
+            // (candidates RX-133).
+            const MaterializingRequest control = *materializing_;
+            const auto& request               = control.request;
             if (!progress.published) {
                 // Cleared first: completing the request publishes the runtime stats, which list materializing_'s
-                // request (moved into `control` above).
+                // request.
                 materializing_.reset();
                 complete_detached_cancelled(request);
                 request_admission_check();
