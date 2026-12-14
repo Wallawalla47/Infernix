@@ -100,7 +100,12 @@ under test with the same corpus, mode, context and stride:
 
 The run scores the reference's tokens at every position and reports KL(reference ‖ this run)
 over those tokens plus one bucket for all other tokens. Merging the other tokens can only lower the
-divergence, so the result is a lower bound of the full KL divergence; `mean_reference_top_mass`
+divergence, so the result is a lower bound of the full KL divergence, up to rounding: each bucket's
+probability is one minus the sum of its side's top probabilities, from FP32 log-probabilities, so on a
+near-certain row (the top tokens within about 1e-7 of all the mass) the rounding of that sum decides the
+bucket, and a row's value can come out a few times 1e-8 below zero, or up to about 4e-7 where the full
+divergence is near 1e-12 (candidates RX-73, a controlled test on rows of that shape). That is far below any
+budget the quality tools decide on, so the approximation is kept; `mean_reference_top_mass`
 shows how much probability they cover (95 % for 32 tokens on Qwen3.8-27B; references written
 before 2026-10-12 hold 32). It also reports top-1 agreement (the same most probable token: the two
 runs' top token ids are equal, an exact tie in either broken by token id, as llama-perplexity's "Same top p"
