@@ -3746,6 +3746,7 @@ private:
     std::uint64_t submission_epoch_ = 0;                   // queue_mutex_: requests submitted
     std::optional<NextTurnCandidate> next_turn_candidate_; // queue_mutex_: prepared, not started
     std::uint64_t next_turn_serial_ = 0;                   // queue_mutex_: wakes the idle worker
+    std::uint64_t next_turn_registrations_ = 0;            // queue_mutex_: orders prefill_next_turn's calls
     Clock::time_point worker_busy_at_{};                   // worker: the last cycle that had work
     // worker (watch_progress): since when the Engine has held requests and completed nothing, and whether
     // that was reported.
@@ -3774,6 +3775,7 @@ private:
     std::mutex next_turn_mutex_;
     std::condition_variable next_turn_cv_;
     std::optional<NextTurnInput> next_turn_input_;         // next_turn_mutex_: awaiting preparation
+    std::uint64_t next_turn_newest_ = 0;                   // next_turn_mutex_: the latest registration taken
     bool next_turn_stop_ = false;                          // next_turn_mutex_
     std::thread next_turn_thread_;
 

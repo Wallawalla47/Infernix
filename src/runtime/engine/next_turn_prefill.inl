@@ -15,16 +15,26 @@ void EngineCore<Instance>::prefill_next_turn(PromptInput conversation) noexcept 
         conversation.options.continuation = PromptContinuationMode::NextTurnHistory;
         const Clock::time_point registered = Clock::now();
         std::uint64_t epoch                = 0;
+        std::uint64_t order                = 0;
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_ || failed_) { return; }
             epoch = submission_epoch_;
+            order = ++next_turn_registrations_;
         }
+        // Ordered with the epoch: a call descheduled between the two locks must not replace a later reply, waiting
+        // or already taken for preparation (candidates RX-136). The preparation thread takes the mailbox in order, so
+        // its candidates follow it.
         bool replaced = false;
         {
             std::lock_guard lock(next_turn_mutex_);
             if (next_turn_stop_) { return; }
-            replaced = next_turn_input_.has_value();
+            if (order < next_turn_newest_) {
+                next_turn_dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            next_turn_newest_ = order;
+            replaced          = next_turn_input_.has_value();
             next_turn_input_.emplace(
                 NextTurnInput{.input = std::move(conversation), .epoch = epoch, .registered = registered});
         }
