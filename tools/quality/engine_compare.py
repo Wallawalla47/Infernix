@@ -636,6 +636,14 @@ def _floor(twins: list[dict]) -> dict[str, float]:
             "disagreement": float(np.mean([1 - t["same_top"]["value"] for t in twins]))}
 
 
+def _over_floor(value: float, floor: float) -> float:
+    """A statistic over the noise twin's: +inf above a zero floor, NaN (undefined) for zero over zero (RX-143: a twin
+    with no top-1 flip, or a run too small for any, is a valid floor of 0)."""
+    if floor != 0:
+        return value / floor
+    return float("nan") if value == 0 else float("inf")
+
+
 def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bool | None,
             statistics: bool) -> dict:
     """The decision rule on a path's paired increment (llama_kld.paired of the path's arm against its base). "no
@@ -766,10 +774,10 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
                       "|---|---|---|---|---|"]
             for step in defaults:
                 s = stats[step.id]
-                ratios = {"mean_kld": tuple(s["mean_kld"][k] / floor["mean_kld"] for k in ("value", "low", "high")),
-                          "p999_kld": tuple(s["p999_kld"][k] / floor["p999_kld"] for k in ("value", "low", "high")),
+                ratios = {"mean_kld": tuple(_over_floor(s["mean_kld"][k], floor["mean_kld"]) for k in ("value", "low", "high")),
+                          "p999_kld": tuple(_over_floor(s["p999_kld"][k], floor["p999_kld"]) for k in ("value", "low", "high")),
                           # Disagreement's interval: 1 - agreement's, so its low end is the agreement's high end.
-                          "disagreement": tuple((1 - s["same_top"][k]) / floor["disagreement"]
+                          "disagreement": tuple(_over_floor(1 - s["same_top"][k], floor["disagreement"])
                                                 for k in ("value", "high", "low"))}
                 out.setdefault("default_ratios", {})[step.id] = ratios
                 path = "prompt" if step.protocol == "P" else "decode"

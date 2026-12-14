@@ -326,6 +326,22 @@ def test_a_missing_payload_is_measured_again(tmp_path):
     assert "P-default-int8" not in engine_compare.report(config, resamples=50)["arms"]
 
 
+def test_a_twin_without_top_flips_leaves_the_other_ratios(tmp_path):
+    # RX-143: the twin flips no top-1 prediction (positive KLD): its disagreement floor is 0. The report finishes, the
+    # disagreement ratio is +inf for an arm that flips and the KLD ratios stay finite.
+    (tmp_path / "model.infernix").write_bytes(b"weights")
+    (tmp_path / "wiki.test.raw").write_text("text", encoding="utf-8")
+    config = _config(tmp_path, artifact=str(tmp_path / "model.infernix"), text=str(tmp_path / "wiki.test.raw"),
+                     twin_seeds=[1], decode=False)
+    _meta(tmp_path, "reference.kld", chunks=40)
+    rng = np.random.default_rng(9)
+    _arm(tmp_path, "P-twin-s1", rng.exponential(2e-3, 800), np.ones(800, dtype=bool))
+    _arm(tmp_path, "P-default-int8", rng.exponential(1e-3, 800), rng.random(800) > 0.01)
+    ratios = engine_compare.report(_sealed(config), resamples=50)["default_ratios"]["P-default-int8"]
+    assert np.isinf(ratios["disagreement"][0]) and np.isfinite(ratios["mean_kld"][0])
+    assert engine_compare._over_floor(0.0, 0.0) != engine_compare._over_floor(0.0, 0.0)  # 0 over 0: NaN
+
+
 def test_a_payload_short_of_its_declared_rows_is_measured_again(tmp_path):
     # RX-131: a positions CSV cut short beside metadata that declares every row is not a finished step.
     config = _measured(tmp_path)
