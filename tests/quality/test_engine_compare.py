@@ -326,6 +326,28 @@ def test_a_missing_payload_is_measured_again(tmp_path):
     assert "P-default-int8" not in engine_compare.report(config, resamples=50)["arms"]
 
 
+def test_a_replaced_later_shard_or_imported_rows_change_the_identity(tmp_path):
+    # RX-142: an alternate artifact named by its first part, and an imported positions arm (an empty argv).
+    (tmp_path / "work").mkdir()
+    config = _config(tmp_path, work=str(tmp_path / "work"))  # the models lie outside the work directory
+    models = tmp_path / "models"
+    models.mkdir()
+    for i in (1, 2):
+        (models / f"alt-0000{i}-of-00002.infernix").write_bytes(b"part")
+    alt = engine_compare.Step("E-alt", "engine", "P", ["certify.exe", "prefill", str(models / "alt-00001-of-00002.infernix")],
+                              1, engine={"kind": "certify"})
+    imported = tmp_path / "imported"
+    (tmp_path / "imported.positions.csv").write_text("chunk,kld\n0,0.1\n", encoding="utf-8")
+    (tmp_path / "imported.json").write_text('{"rows": 1}', encoding="utf-8")
+    rows = engine_compare.Step("E-rows", "engine", "D", [], 1, engine={"kind": "positions", "prefix": str(imported)})
+    before = [engine_compare.step_identity(config, s) for s in (alt, rows)]
+    (models / "alt-00002-of-00002.infernix").write_bytes(b"another part")
+    (tmp_path / "imported.positions.csv").write_text("chunk,kld\n0,0.25\n", encoding="utf-8")
+    after = [engine_compare.step_identity(config, s) for s in (alt, rows)]
+    assert before[0] != after[0], "a replaced second shard left the step's identity unchanged"
+    assert before[1] != after[1], "replaced imported rows left the step's identity unchanged"
+
+
 def test_a_twin_without_top_flips_leaves_the_other_ratios(tmp_path):
     # RX-143: the twin flips no top-1 prediction (positive KLD): its disagreement floor is 0. The report finishes, the
     # disagreement ratio is +inf for an arm that flips and the KLD ratios stay finite.

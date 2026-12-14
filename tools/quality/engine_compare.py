@@ -191,7 +191,8 @@ def _named_files(argv: list[str], work: Path | None = None) -> list[dict]:
             continue
         if inside is not None and Path(a).resolve().is_relative_to(inside):
             continue
-        out.append(_file_identity(a))
+        # Every part of a numbered artifact, as for the primary one (RX-142: a replaced later shard kept the identity).
+        out += [_file_identity(p) for p in _artifact_files(a)]
     return out
 
 
@@ -225,8 +226,11 @@ def _digest(value) -> str:
 def step_identity(config: dict, step: Step) -> dict:
     """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
     certify = config["certify"]
-    return {"manifest": _digest(manifest(config)), "argv": step.argv,
-            "files": _named_files([a for a in step.argv if a != certify], _work(config)), "engine": step.engine}
+    files = _named_files([a for a in step.argv if a != certify], _work(config))
+    if step.engine is not None and step.engine.get("kind") == "positions":
+        # An imported arm runs nothing: its rows are the files themselves, read again at report time (RX-142).
+        files += [_file_identity(step.engine["prefix"] + suffix) for suffix in (".positions.csv", ".json")]
+    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine}
 
 
 def _identity_path(config: dict, step: Step) -> Path:
