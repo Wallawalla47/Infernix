@@ -20,7 +20,7 @@ struct PeftLoraModule {
     std::uint32_t rank  = 0;
     std::uint64_t in    = 0; // A's columns
     std::uint64_t out   = 0; // B's rows
-    float alpha         = 0;
+    double alpha        = 0; // as configured (reported only; it may lie outside FP32's range where scale does not)
     float scale         = 0; // alpha / rank, or alpha / sqrt(rank) with rsLoRA (PEFT's `scaling`)
 };
 

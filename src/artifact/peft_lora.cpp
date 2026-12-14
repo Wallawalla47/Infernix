@@ -177,8 +177,14 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         wrong_type("lora_alpha", config.at("lora_alpha"), "a number");
     }
     if (config.contains("r") && !config.at("r").is_number_unsigned()) { wrong_type("r", config.at("r"), "a positive integer"); }
+    // PEFT writes each pattern map as an object ({} when unused); absent and null read as empty. Any other container
+    // (an object wrapped in a list, a string) is refused: read as empty, every module would silently take r and
+    // lora_alpha instead of its override.
     for (const char* patterns : {"rank_pattern", "alpha_pattern"}) {
-        if (!config.contains(patterns) || !config.at(patterns).is_object()) { continue; }
+        if (!config.contains(patterns) || config.at(patterns).is_null()) { continue; }
+        if (!config.at(patterns).is_object()) {
+            wrong_type(patterns, config.at(patterns), "an object mapping module patterns to values");
+        }
         const bool rank = std::string_view(patterns) == "rank_pattern";
         for (const auto& [key, value] : config.at(patterns).items()) {
             if (rank ? !value.is_number_unsigned() : !value.is_number()) {
@@ -275,11 +281,21 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
                                 std::to_string(m.rank));
         }
         const double alpha = alpha_value != nullptr ? alpha_value->get<double>() : default_alpha;
-        m.alpha            = static_cast<float>(alpha);
+        m.alpha            = alpha;
         // PEFT computes the scaling in Python floats (doubles, from the configured alpha) and multiplies by it in the
         // factors' dtype.
         const double scale = rslora_ ? alpha / std::sqrt(static_cast<double>(m.rank))
                                      : alpha / static_cast<double>(m.rank);
+        // The kernels take the scale as FP32. One FP32 cannot hold (an infinite alpha, a quotient past FLT_MAX, or a
+        // nonzero one that rounds to zero) is refused, never clipped: the module would add an infinite or no update.
+        if (!std::isfinite(scale) || std::fabs(scale) > static_cast<double>(std::numeric_limits<float>::max()) ||
+            (scale != 0.0 && static_cast<float>(scale) == 0.0F)) {
+            std::ostringstream figures;
+            figures << "alpha " << alpha << " over " << (rslora_ ? "sqrt(rank) " : "rank ") << m.rank << " gives scale "
+                    << scale;
+            throw ArtifactError("LoRA adapter " + weights.string() + " is refused: module '" + module + "': " +
+                                figures.str() + ", which FP32 cannot hold");
+        }
         m.scale = static_cast<float>(scale);
         modules_.push_back(std::move(m));
     }

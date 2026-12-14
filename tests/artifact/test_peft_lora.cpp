@@ -157,6 +157,29 @@ void valid_adapters() {
         const PeftLoraAdapter adapter(dir.path);
         require(module_named(adapter, kDown).scale == 0.25F, "the first matching alpha_pattern key in file order (8 / 32)");
     }
+    // A null alpha_pattern reads as no overrides: down_proj takes lora_alpha (32 / 32).
+    {
+        Dir dir("pattern_null");
+        write_safetensors(dir.path / "adapter_model.safetensors", factors("BF16"));
+        Json c             = config();
+        c["alpha_pattern"] = nullptr;
+        write_json(dir.path / "adapter_config.json", c);
+        const PeftLoraAdapter adapter(dir.path);
+        require(module_named(adapter, kDown).scale == 1.0F, "a null alpha_pattern gives lora_alpha / r (32 / 32)");
+    }
+    // A large finite scale FP32 holds is kept exactly as PEFT computes it, though its alpha lies past FP32's range
+    // (alpha 1e39 / rank 32), and a zero alpha gives a zero scale.
+    {
+        Dir dir("large_scale");
+        write_safetensors(dir.path / "adapter_model.safetensors", factors("BF16"));
+        Json c             = config();
+        c["alpha_pattern"] = {{"down_proj", 1e39}, {"q_proj", 0}};
+        write_json(dir.path / "adapter_config.json", c);
+        const PeftLoraAdapter adapter(dir.path);
+        require(module_named(adapter, kDown).scale == static_cast<float>(1e39 / 32.0), "scale 1e39 / 32");
+        require(module_named(adapter, kDown).alpha == 1e39, "the configured alpha is reported as stated");
+        require(module_named(adapter, kQ).scale == 0.0F, "a zero alpha gives a zero scale");
+    }
 }
 
 void refusals() {
@@ -197,6 +220,21 @@ void refusals() {
                 "states rank_pattern['q_proj'] as \"16\"");
     with_config("pattern alpha as text", [](Json& c) { c["alpha_pattern"] = {{"q_proj", "x"}}; },
                 "states alpha_pattern['q_proj'] as \"x\"");
+    // A pattern map that is not an object (RX-65): read as empty, down_proj silently took lora_alpha (scale 1, 4x the
+    // intended 0.25) or r.
+    with_config("alpha_pattern in a list", [](Json& c) { c["alpha_pattern"] = Json::array({c["alpha_pattern"]}); },
+                "states alpha_pattern as [{\"layers.3.mlp.down_proj\":8}], not an object mapping module patterns");
+    with_config("alpha_pattern as text", [](Json& c) { c["alpha_pattern"] = "layers.3.mlp.down_proj"; },
+                "states alpha_pattern as \"layers.3.mlp.down_proj\", not an object");
+    with_config("rank_pattern as a list", [](Json& c) { c["rank_pattern"] = Json::array(); },
+                "states rank_pattern as [], not an object");
+    // A scale FP32 cannot hold is refused, not clipped or flushed.
+    with_config("infinite scale", [](Json& c) { c["alpha_pattern"] = {{"down_proj", 1e50}}; },
+                "module 'model.language_model.layers.3.mlp.down_proj': alpha 1e+50 over rank 32 gives scale "
+                "3.125e+48, which FP32 cannot hold");
+    with_config("scale past FLT_MAX", [](Json& c) { c["lora_alpha"] = 6e39; }, "which FP32 cannot hold");
+    with_config("scale rounding to zero", [](Json& c) { c["alpha_pattern"] = {{"down_proj", 1e-50}}; },
+                "which FP32 cannot hold");
     with_config("bias as boolean", [](Json& c) { c["bias"] = true; }, "states bias as true");
     with_config("peft_type as number", [](Json& c) { c["peft_type"] = 3; }, "states peft_type as 3, not a string");
     with_config("peft_type null", [](Json& c) { c["peft_type"] = nullptr; }, "adapter of no stated type");

@@ -73,7 +73,10 @@ Refused, with a message that names the adapter and says why ("LoRA adapter C:\ad
 - everything that is not plain LoRA on linear weights: DoRA (`use_dora`), LoRA biases (`lora_bias`, `bias` other than
   `none`), `modules_to_save`, trainable tokens, `layer_replication`, `fan_in_fan_out`, aLoRA, QALoRA,
   `target_parameters`, and every variant's own `*_config` (an initialization method's config — LoftQ, EVA, CorDA,
-  LoRA-GA — is accepted: it acts before training).
+  LoRA-GA — is accepted: it acts before training);
+- a `rank_pattern` or `alpha_pattern` that is not an object (absent, `null` and `{}` mean no overrides), and a
+  module's scale that FP32 cannot hold (infinite, past FP32's largest value, or nonzero but rounding to zero): the
+  scale is computed in double, as PEFT does, and is never clipped.
 
 ## How it is computed
 
