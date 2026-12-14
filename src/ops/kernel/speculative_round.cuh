@@ -1115,11 +1115,10 @@ speculative_tree_warp_accept(SamplingWorkspace workspace, const SpeculativeTreeR
                 token_rank = c;
             }
         }
-        float mass       = 1.0f;
-        float taken_mass = 0.0f;
-        unsigned taken   = 0U;
-        bool advanced    = false;
-        int j            = 0;
+        float mass     = 1.0f;
+        unsigned taken = 0U;
+        bool advanced  = false;
+        int j          = 0;
         for (int s = first; s >= 0; s = tree.next_sibling[s], ++j) {
             const int x = drafts[row * k + s - 1];
             const unsigned x_lane =
@@ -1127,7 +1126,14 @@ speculative_tree_warp_accept(SamplingWorkspace workspace, const SpeculativeTreeR
             const float qx        = x_lane ? __shfl_sync(0xffffffffU, qv, __ffs(x_lane) - 1) : 0.0f;
             const unsigned w_lane = __ballot_sync(0xffffffffU, lane < n && token == x);
             const float wx        = w_lane ? __shfl_sync(0xffffffffU, w, __ffs(w_lane) - 1) : 0.0f;
-            const float keep      = 1.0f - taken_mass;
+            // Q_j's denominator: the represented q_v mass of the untaken candidates, summed as the proposal's draw
+            // (draw_untaken) sums it. One minus the taken mass lost it to FP32 rounding when an earlier sibling held
+            // nearly all of q_v (candidates RX-107: a second sibling accepted ~79 % of the time where 50 % is right,
+            // or never once the first's q rounded to one).
+            const float keep = j == 0 ? 1.0f
+                                      : warp_sum(lane < kSparseSpeculativeCandidates && ((taken >> lane) & 1U) == 0U
+                                                     ? qv
+                                                     : 0.0f);
             const float Qx        = j == 0 ? qx : (keep > 0.0f ? qx / keep : 0.0f);
             const float rx        = j == 0 ? wx : (mass > 0.0f ? wx / mass : 0.0f);
             const float u =
@@ -1151,7 +1157,6 @@ speculative_tree_warp_accept(SamplingWorkspace workspace, const SpeculativeTreeR
                 mass = warp_sum(lane < n ? w : 0.0f);
             }
             if (x_lane) taken |= 1U << (__ffs(x_lane) - 1);
-            taken_mass += qx;
         }
         if (advanced) continue;
         const float u = sampling_uniform(cfg.seed, old_length + tree.depth[v] + 1,

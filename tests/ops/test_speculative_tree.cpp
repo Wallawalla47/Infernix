@@ -28,11 +28,13 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace infernix;
@@ -897,6 +899,216 @@ int distribution_case(int m) {
     std::cout << label << " chi2=" << chi2 << " trials=" << trials << '\n';
     int failures = expect(chi2 < 30.0, label + ": chi-square " + std::to_string(chi2));
     failures += expect(outside == 0, label + ": emitted a token outside the target support");
+    failures += expect(inconsistent == 0, label + ": accepted path disagrees with its token");
+    failures += ws.verify_guards(label);
+    return failures;
+}
+
+// Candidates RX-107: siblings 1001 then 1002 under a q whose first rank holds nearly all the mass (q(1001) the FP32
+// just below one, q(1002) 7.54e-8: 1 - q(1001) = 1.19e-7; or q(1001) rounded to one, q(1002) 4.14e-8: 1 - q(1001)
+// = 0), the target 1/2 on 1002 and 1003 and nothing on 1001. Restricted to the untaken candidates the second
+// sibling's law is all on 1002, so it is accepted with probability 1/2 and the first token is 1002 or 1003 at 1/2
+// each. The old denominator (one minus the taken mass) accepted it ~79 % of the time in the first case and never in
+// the second (where the correction still drew 1002 half the time).
+int dominant_sibling_case(float q_first, float q_second, const std::string& label) {
+    const int n = 3, k = 2, batch = 8;
+    const std::vector<int> parent{-1, 0, 0};
+    std::vector<ops::SpeculativeTreeRow> rows(static_cast<std::size_t>(batch), host_row(parent, 1, true));
+    auto tree_rows = upload_rows(rows);
+    AcceptBuffers b(n, batch);
+    std::vector<std::uint16_t> logits(static_cast<std::size_t>(kPhysicalRows) * n * batch, f32_to_bf16(-100.0F));
+    for (int r = 0; r < batch; ++r)
+        for (int c = 0; c < n; ++c)
+            for (const int token : {1002, 1003})
+                logits[(static_cast<std::size_t>(r) * n + c) * kPhysicalRows + token] = f32_to_bf16(0.0F);
+    std::vector<int> candidates(static_cast<std::size_t>(kCandidates) * k * batch);
+    std::vector<float> proposal(candidates.size(), 0.0F);
+    for (std::size_t column = 0; column < static_cast<std::size_t>(k) * batch; ++column)
+        for (int j = 0; j < kCandidates; ++j) {
+            candidates[column * kCandidates + j] = j < 3 ? 1001 + j : 2000 + j;
+            proposal[column * kCandidates + j]   = j == 0 ? q_first : j == 1 ? q_second : 0.0F;
+        }
+    std::vector<int> drafts(static_cast<std::size_t>(k) * batch);
+    for (int r = 0; r < batch; ++r) {
+        drafts[static_cast<std::size_t>(r) * k]     = 1001;
+        drafts[static_cast<std::size_t>(r) * k + 1] = 1002;
+    }
+    write_logits(b.logits, logits);
+    write_buffer(b.candidates, candidates);
+    write_buffer(b.q, proposal);
+    write_buffer(b.drafts, drafts);
+    b.targets.fill(0);
+    write_buffer(b.extents, std::vector<int>(static_cast<std::size_t>(batch), k));
+    GuardedDeviceBuffer ws(ops::speculative_accept_sparse_tree_workspace_capacity_bytes(kTokenDomain, n, batch, batch));
+    constexpr int kLaunches = 1024;
+    std::int64_t second = 0, third = 0, other = 0, side_accepted = 0, inconsistent = 0;
+    std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch));
+    for (int launch = 0; launch < kLaunches; ++launch) {
+        for (int r = 0; r < batch; ++r) {
+            auto& config       = configs[static_cast<std::size_t>(r)];
+            config.temperature = 1.0F;
+            config.seed        = 0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(launch * batch + r + 1);
+        }
+        write_buffer(b.configs, configs);
+        write_buffer(b.lengths, std::vector<int>(static_cast<std::size_t>(batch), 40));
+        write_buffer(b.anchors, std::vector<int>(static_cast<std::size_t>(batch), 1));
+        run_tree_accept(b, tree_rows, ws, nullptr);
+        cuda_synchronize();
+        const auto licensed = read_buffer<int>(b.licensed, static_cast<std::size_t>(n) * batch);
+        const auto path     = read_buffer<int>(b.path, static_cast<std::size_t>(n) * batch);
+        const auto accepted = read_buffer<int>(b.accepted, static_cast<std::size_t>(batch));
+        for (int r = 0; r < batch; ++r) {
+            const int token = licensed[static_cast<std::size_t>(r) * n];
+            (token == 1002 ? second : token == 1003 ? third : other) += 1;
+            if (accepted[static_cast<std::size_t>(r)] == 1) {
+                ++side_accepted;
+                if (path[static_cast<std::size_t>(r) * n + 1] != 2 || token != 1002) ++inconsistent;
+            }
+        }
+    }
+    const double trials   = static_cast<double>(kLaunches) * batch;
+    const double expected = trials / 2.0;
+    const double chi2     = ((second - expected) * (second - expected) + (third - expected) * (third - expected)) / expected;
+    const double share    = static_cast<double>(side_accepted) / trials;
+    std::cout << label << ": 1002 " << second << ", 1003 " << third << ", side draft accepted " << side_accepted << " of "
+              << trials << " (chi2 " << chi2 << ")\n";
+    // One degree of freedom; 20 is a tail probability near 8e-6. The side draft's share: 1/2 (8,192 trials, sd 0.0055).
+    int failures = expect(chi2 < 20.0, label + ": first-token chi-square " + std::to_string(chi2));
+    failures += expect(other == 0, label + ": emitted a token outside the target support");
+    failures += expect(share > 0.46 && share < 0.54, label + ": side draft accepted " + std::to_string(share) +
+                                                         " of the time, not about 1/2");
+    failures += expect(inconsistent == 0, label + ": accepted path disagrees with its token");
+    failures += ws.verify_guards(label);
+    return failures;
+}
+
+// The first-token law of a one-level sampled tree whose root has children `drafts` (sibling order), the proposal
+// `q` over candidate ranks `ids`, and the target `p` (token -> probability), in FP64 by the contract's walk.
+std::map<int, double> sibling_walk_law(const std::vector<int>& ids, const std::vector<float>& q,
+                                       const std::vector<int>& drafts, std::map<int, double> r) {
+    std::map<int, double> law;
+    std::vector<bool> taken(ids.size(), false);
+    double carry = 1.0;
+    for (const int x : drafts) {
+        double mass = 0.0;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (!taken[i]) { mass += static_cast<double>(q[i]); }
+        }
+        std::map<int, double> restricted;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (!taken[i] && mass > 0.0) { restricted[ids[i]] += static_cast<double>(q[i]) / mass; }
+        }
+        const double qx     = restricted.count(x) != 0U ? restricted[x] : 0.0;
+        const double accept = qx > 0.0 ? std::min(1.0, r[x] / qx) : 1.0;
+        law[x] += carry * accept;
+        carry *= 1.0 - accept;
+        std::map<int, double> next;
+        double total = 0.0;
+        for (const auto& [token, value] : r) {
+            const double left = std::max(value - (restricted.count(token) != 0U ? restricted[token] : 0.0), 0.0);
+            if (left > 0.0) { next[token] = left, total += left; }
+        }
+        for (auto& [token, value] : next) { value /= total; }
+        r = next;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] == x) { taken[i] = true; }
+        }
+    }
+    for (const auto& [token, value] : r) { law[token] += carry * value; }
+    return law;
+}
+
+// Candidates RX-107, general form: a root with drafts.size() sampled children, candidate ranks `ids` with stored
+// proposal `q` (the rest of the 16 ranks other tokens at q 0), the target logit 0 on `support` and -100 elsewhere
+// (BF16), temperature 1. The first emitted token's histogram over 8,192 seeded rows against the FP64 law above
+// (chi-square), and every accepted path's column against its token. `support` gives (token, logit); the target is the
+// FP64 softmax of the stored BF16 logits (the -100 background's mass, below 1e-38, left out).
+int sibling_law_case(const std::vector<int>& ids, const std::vector<float>& q, const std::vector<int>& drafts,
+                     const std::vector<std::pair<int, float>>& support, const std::string& label) {
+    const int k = static_cast<int>(drafts.size()), n = k + 1, batch = 8;
+    std::vector<int> parent(static_cast<std::size_t>(n), 0);
+    parent[0] = -1;
+    std::vector<ops::SpeculativeTreeRow> rows(static_cast<std::size_t>(batch), host_row(parent, 1, true));
+    auto tree_rows = upload_rows(rows);
+    AcceptBuffers b(n, batch);
+    std::vector<std::uint16_t> logits(static_cast<std::size_t>(kPhysicalRows) * n * batch, f32_to_bf16(-100.0F));
+    for (int r = 0; r < batch; ++r)
+        for (int c = 0; c < n; ++c)
+            for (const auto& [token, logit] : support)
+                logits[(static_cast<std::size_t>(r) * n + c) * kPhysicalRows + token] = f32_to_bf16(logit);
+    std::vector<int> candidates(static_cast<std::size_t>(kCandidates) * k * batch);
+    std::vector<float> proposal(candidates.size(), 0.0F);
+    for (std::size_t column = 0; column < static_cast<std::size_t>(k) * batch; ++column)
+        for (int j = 0; j < kCandidates; ++j) {
+            const bool listed = static_cast<std::size_t>(j) < ids.size();
+            candidates[column * kCandidates + j] = listed ? ids[static_cast<std::size_t>(j)] : 3000 + j;
+            proposal[column * kCandidates + j]   = listed ? q[static_cast<std::size_t>(j)] : 0.0F;
+        }
+    std::vector<int> draft_words(static_cast<std::size_t>(k) * batch);
+    for (int r = 0; r < batch; ++r)
+        for (int j = 0; j < k; ++j) draft_words[static_cast<std::size_t>(r) * k + j] = drafts[static_cast<std::size_t>(j)];
+    write_logits(b.logits, logits);
+    write_buffer(b.candidates, candidates);
+    write_buffer(b.q, proposal);
+    write_buffer(b.drafts, draft_words);
+    b.targets.fill(0);
+    write_buffer(b.extents, std::vector<int>(static_cast<std::size_t>(batch), k));
+    GuardedDeviceBuffer ws(ops::speculative_accept_sparse_tree_workspace_capacity_bytes(kTokenDomain, n, batch, batch));
+    std::map<int, double> target;
+    double z = 0.0;
+    for (const auto& [token, logit] : support) { z += std::exp(static_cast<double>(bf16_to_f32(f32_to_bf16(logit)))); }
+    for (const auto& [token, logit] : support) {
+        target[token] = std::exp(static_cast<double>(bf16_to_f32(f32_to_bf16(logit)))) / z;
+    }
+    const std::map<int, double> law = sibling_walk_law(ids, q, drafts, target);
+    constexpr int kLaunches = 1024;
+    std::map<int, std::int64_t> counts;
+    std::int64_t inconsistent = 0;
+    std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch));
+    for (int launch = 0; launch < kLaunches; ++launch) {
+        for (int r = 0; r < batch; ++r) {
+            auto& config       = configs[static_cast<std::size_t>(r)];
+            config.temperature = 1.0F;
+            config.seed        = 0xD1B54A32D192ED03ULL * static_cast<std::uint64_t>(launch * batch + r + 1);
+        }
+        write_buffer(b.configs, configs);
+        write_buffer(b.lengths, std::vector<int>(static_cast<std::size_t>(batch), 40));
+        write_buffer(b.anchors, std::vector<int>(static_cast<std::size_t>(batch), 1));
+        run_tree_accept(b, tree_rows, ws, nullptr);
+        cuda_synchronize();
+        const auto licensed = read_buffer<int>(b.licensed, static_cast<std::size_t>(n) * batch);
+        const auto path     = read_buffer<int>(b.path, static_cast<std::size_t>(n) * batch);
+        const auto accepted = read_buffer<int>(b.accepted, static_cast<std::size_t>(batch));
+        for (int r = 0; r < batch; ++r) {
+            const int token = licensed[static_cast<std::size_t>(r) * n];
+            ++counts[token];
+            if (accepted[static_cast<std::size_t>(r)] == 1) {
+                const int column = path[static_cast<std::size_t>(r) * n + 1];
+                if (column < 1 || column > k || drafts[static_cast<std::size_t>(column - 1)] != token) { ++inconsistent; }
+            }
+        }
+    }
+    const double trials = static_cast<double>(kLaunches) * batch;
+    double chi2         = 0.0;
+    int cells           = 0;
+    std::int64_t outside = 0;
+    for (const auto& [token, count] : counts) {
+        if (law.count(token) == 0U || law.at(token) <= 0.0) { outside += count; }
+    }
+    std::cout << label << ":";
+    for (const auto& [token, probability] : law) {
+        if (probability <= 0.0) { continue; }
+        const double expected = trials * probability;
+        const double got      = counts.count(token) != 0U ? static_cast<double>(counts.at(token)) : 0.0;
+        chi2 += (got - expected) * (got - expected) / expected;
+        ++cells;
+        std::cout << " " << token << " " << got << " (law " << probability << ")";
+    }
+    std::cout << ", chi2 " << chi2 << "\n";
+    // 1-3 degrees of freedom; each bound has a tail probability near 1e-5.
+    const double bound = cells <= 2 ? 20.0 : cells == 3 ? 23.0 : 25.9;
+    int failures = expect(chi2 < bound, label + ": first-token chi-square " + std::to_string(chi2));
+    failures += expect(outside == 0, label + ": emitted a token the law gives no probability");
     failures += expect(inconsistent == 0, label + ": accepted path disagrees with its token");
     failures += ws.verify_guards(label);
     return failures;
@@ -2547,6 +2759,14 @@ INFERNIX_OP_TEST(speculative_tree) {
             failures += chain_equivalence_case();
             failures += chain_equivalence_case(24);
             for (int m = 1; m <= 4; ++m) failures += distribution_case(m);
+            failures += dominant_sibling_case(0.9999998808F, 7.543459901e-8F, "dominant sibling (FP32)");
+            failures += dominant_sibling_case(1.0F, 4.139936749e-8F, "dominant sibling rounded to one (FP32)");
+            // Three siblings under a dominant first rank, and a first sibling from rank 1 (RX-107's general form).
+            failures += sibling_law_case({1001, 1002, 1003}, {0.9999998808F, 7.543459901e-8F, 1.0e-8F},
+                                         {1001, 1002, 1003}, {{1002, 0.0F}, {1003, 0.0F}, {1004, 0.0F}},
+                                         "three siblings (FP32)");
+            failures += sibling_law_case({1001, 1002}, {0.75F, 0.25F}, {1002, 1001}, {{1001, 2.1972246F}, {1003, 0.0F}},
+                                         "first sibling of rank 1 (FP32)");
         } catch (const std::exception& error) {
             std::cerr << "speculative tree FP32 test threw: " << error.what() << '\n';
             return 1;
@@ -2572,6 +2792,14 @@ INFERNIX_OP_TEST(speculative_tree) {
         failures += chain_equivalence_case();
         failures += chain_equivalence_case(24);
         for (int m = 1; m <= 4; ++m) failures += distribution_case(m);
+        failures += dominant_sibling_case(0.9999998808F, 7.543459901e-8F, "dominant sibling");
+        failures += dominant_sibling_case(1.0F, 4.139936749e-8F, "dominant sibling rounded to one");
+        // Three siblings under a dominant first rank, and a first sibling from rank 1 (RX-107's general form).
+        failures += sibling_law_case({1001, 1002, 1003}, {0.9999998808F, 7.543459901e-8F, 1.0e-8F},
+                                     {1001, 1002, 1003}, {{1002, 0.0F}, {1003, 0.0F}, {1004, 0.0F}},
+                                     "three siblings");
+        failures += sibling_law_case({1001, 1002}, {0.75F, 0.25F}, {1002, 1001}, {{1001, 2.1972246F}, {1003, 0.0F}},
+                                     "first sibling of rank 1");
         failures += selector_case(16, 4);
         failures += selector_case(32, 8);
         failures += selector_case(24, 2);

@@ -251,6 +251,13 @@ loop:
     stop
 ```
 
+Q_j's denominator is the represented q_v mass of the untaken candidates, summed as the proposal's draw sums it.
+Until 2026-12-14 the kernel took one minus the taken mass, which FP32 rounding loses when an earlier sibling holds
+nearly all of q_v: a second sibling under a first of q = 1 - 2^-23 was accepted about 79 % of the time where 50 % is
+right, and never once that q rounded to one (candidates RX-107). The fix changes the tokens and accepted lengths of
+sampled tree rounds (Qwen3.5 and Qwen4, DFlash2 and n-gram trees) on the default and reproducible routes; greedy, chain,
+Gumbel and transport rows keep their bits.
+
 Counter keys use the logical position `L + depth + 1` of the emitted token, exactly as the chain
 does (`L` is the old round length). One node per depth is processed in a walk, so no key repeats.
 With m=1 the loop is the chain acceptance, bit for bit. Greedy rows accept the child equal to the
