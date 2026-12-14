@@ -448,9 +448,13 @@ Call make_call(const q4::TextConfig& c, const q4::NgramVolume& volume, const std
     call.batch.ngram_rows = Tensor(put(ngram.data(), ngram.size()), DType::U8,
                                    {static_cast<std::int32_t>(row_bytes), static_cast<std::int32_t>(heads), columns});
     call.batch.ngram_format = volume.table().format;
-    // An FP8 volume that is not the artifact's own carries its per-tensor scale (as the Engine passes it).
+    // A volume that is not the artifact's own carries its scale, as the Engine passes it (program_setup.cpp,
+    // graph_set.cpp): an FP8 volume's per-tensor BF16 scale, an NVFP4 volume's FP32 multiplier (candidates RX-155:
+    // without it an FP4-Local table stopped at the first PLE).
     if (const auto scale = volume.table().fp8_scale) {
         call.batch.ngram_scale = Tensor(put(&*scale, sizeof(*scale)), DType::BF16, {1});
+    } else if (const auto multiplier = volume.table().nvfp4_scale) {
+        call.batch.ngram_scale = Tensor(put(&*multiplier, sizeof(*multiplier)), DType::FP32, {1});
     }
     call.host_slots       = std::move(slots);
     call.host_rows        = std::move(rows);
