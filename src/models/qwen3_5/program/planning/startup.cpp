@@ -1456,8 +1456,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     if (plan.features.vision) {
         const std::uint64_t capped =
             std::min<std::uint64_t>(plan.capacity, kMaximumVisionItemTokens);
-        const std::uint32_t merged = static_cast<std::uint32_t>(
-            std::min(capped, static_cast<std::uint64_t>(plan.features.vision_max_merged_tokens)));
+        // EngineOptions::vision_max_merged_tokens 0 leaves the compiled limit, as the frontend reads it (candidates
+        // RX-89: the zero reached plan_workspace, which refuses an empty workspace, before any weight was read).
+        const std::uint64_t configured = plan.features.vision_max_merged_tokens == 0
+                                             ? capped
+                                             : static_cast<std::uint64_t>(plan.features.vision_max_merged_tokens);
+        const std::uint32_t merged = static_cast<std::uint32_t>(std::min(capped, configured));
         out.vision = execution::VisionContext::plan_workspace(
             *parameters.model.config().vision, *parameters.vision, merged, out.general_capacity);
         if (plan.features.overlay_vision()) {

@@ -153,29 +153,51 @@ int main() {
         base.use_cuda_graph                        = false;
         base.context_cache.hybrid.device_snapshot_slots = 1;
         // The planner refuses options whose components differ from the loaded ones.
-        auto model = qwen::load_model(
-            artifact, infernix::models::load_options(base, infernix::models::Architecture::Qwen3_5), device);
-        const qwen::execution::Parameters parameters(*model);
-        const auto capacity = [&](std::uint32_t max_context) {
-            infernix::EngineOptions options = base;
+        const auto capacity = [&](const qwen::execution::Parameters& parameters, const infernix::EngineOptions& loaded,
+                                  std::uint32_t max_context) {
+            infernix::EngineOptions options = loaded;
             options.max_context             = max_context;
             options.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(max_context);
             auto planner     = qwen::make_sequence_planner(parameters, device, options);
             const auto pages = planner.capacity_curve().minimum_main_page_groups;
             return std::move(planner).finalize(pages).workspace_capacity_bytes();
         };
-        // Increasing total context cannot exceed the single Vision item's 16K workspace.
-        const auto at_item_limit    = capacity(16384);
-        const auto above_item_limit = capacity(131072);
-        if (at_item_limit == 0 || at_item_limit > kWorkspaceCeiling ||
-            above_item_limit != at_item_limit) {
-            throw std::runtime_error("Vision workspace exceeded the single-item bound: at=" +
-                                     std::to_string(at_item_limit) +
-                                     " above=" + std::to_string(above_item_limit));
+        std::size_t at_item_limit = 0;
+        {
+            auto model = qwen::load_model(
+                artifact, infernix::models::load_options(base, infernix::models::Architecture::Qwen3_5), device);
+            const qwen::execution::Parameters parameters(*model);
+            // Increasing total context cannot exceed the single Vision item's 16K workspace.
+            at_item_limit                  = capacity(parameters, base, 16384);
+            const auto above_item_limit    = capacity(parameters, base, 131072);
+            if (at_item_limit == 0 || at_item_limit > kWorkspaceCeiling ||
+                above_item_limit != at_item_limit) {
+                throw std::runtime_error("Vision workspace exceeded the single-item bound: at=" +
+                                         std::to_string(at_item_limit) +
+                                         " above=" + std::to_string(above_item_limit));
+            }
+            test_handoff_lifetime(device, parameters);
         }
-        test_handoff_lifetime(device, parameters);
         std::cout << "Vision workspace remains bounded for long text context\n";
         std::cout << "Vision handoff survives request rotation and replay\n";
+        // Candidates RX-89: EngineOptions::vision_max_merged_tokens 0 leaves the compiled item limit. The planner took
+        // the zero as the item's size and refused it ("Vision workspace extents must be positive") before a weight was
+        // read; it now plans what the default (32,768, over the compiled 16,384) plans, and an explicit 64 plans less.
+        const auto capacity_with_limit = [&](std::uint32_t limit) {
+            infernix::EngineOptions options   = base;
+            options.vision_max_merged_tokens = limit;
+            auto model                        = qwen::load_model(
+                artifact, infernix::models::load_options(options, infernix::models::Architecture::Qwen3_5), device);
+            const qwen::execution::Parameters parameters(*model);
+            return capacity(parameters, options, 16384);
+        };
+        const std::size_t zero  = capacity_with_limit(0);
+        const std::size_t small = capacity_with_limit(64);
+        if (zero != at_item_limit || small == 0 || small >= at_item_limit) {
+            throw std::runtime_error("a zero Vision item limit plans " + std::to_string(zero) + " bytes and 64 plans " +
+                                     std::to_string(small) + "; the default plans " + std::to_string(at_item_limit));
+        }
+        std::cout << "a zero Vision item limit plans the default's workspace, 64 a smaller one\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
