@@ -225,10 +225,7 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
     if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
-    // --max-context auto: the start's own answer, which program_options already carries. A second search from that
-    // answer could stop at another edge: whether a context fits is not monotone over a few pages, because a topped-up
-    // pool's startup floor maps whole KV chunks of planes laid out back to back (kv_chunks), so its bytes rise and fall
-    // with the page count, and --plan reported up to 576 tokens more than the start took (2026-12-14).
+    // --max-context auto: the start's own answer, which program_options already carries.
     if (options.max_context_auto) {
         plan.max_context = program_options.max_context;
         return;
@@ -238,18 +235,28 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     const bool kv_follows = (program_options.resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic) ||
                             (program_options.kv_capacity_tokens != 0 &&
                              program_options.kv_capacity_tokens == program_options.max_context);
-    plan.max_context = largest_fitting_context(config.text.context_ceiling(), program_options.max_context,
-                                               [&](std::uint32_t context) {
+    const auto trial_plan = [&](std::uint32_t context) {
         models::qwen4::ProgramOptions trial = program_options;
         trial.max_context                       = context;
         if (kv_follows) { trial.kv_capacity_tokens = context; }
         // A resident Program's vision window grows with the context below 32,768 tokens, as the start sizes it.
         if (program_options.resident_experts) { trial.resident_vision_window_bytes = resident_vision_window(load, context); }
-        const auto trial_plan = models::qwen4::Program::plan_device(trial, config, public_tokens);
-        return size_expert_vram(options, label, before, start_device_bytes(beside, trial_plan),
-                                trial_plan.graph_bound, trial_plan.expert_frame_bytes, trial_plan.max_frames, elastic, {})
+        return models::qwen4::Program::plan_device(trial, config, public_tokens);
+    };
+    const auto fits = [&](std::uint32_t context) {
+        const auto trial = trial_plan(context);
+        return size_expert_vram(options, label, before, start_device_bytes(beside, trial), trial.graph_bound,
+                                trial.expert_frame_bytes, trial.max_frames, elastic, {})
             .refusal.empty();
-    });
+    };
+    const std::uint32_t upper = config.text.context_ceiling();
+    plan.max_context          = largest_fitting_context(upper, program_options.max_context, fits);
+    if (plan.max_context) {
+        // A mapped pool's whole KV chunks: a few dozen pages past the bisection's edge may fit too.
+        plan.max_context = settle_fitting_context(*plan.max_context, upper,
+                                                  trial_plan(*plan.max_context).kv_settle_pages * kPagedKVPageSize,
+                                                  kPagedKVPageSize, fits);
+    }
 }
 
 // Why DFlash2 trees (--draft-tree-nodes) cannot run on this start, or nullptr. A tree round is chosen from measured
@@ -1095,18 +1102,24 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         std::uint32_t upper    = plan.config().text.context_ceiling();
         if (explicit_kv) { upper = std::min(upper, options.kv_capacity.explicit_tokens); }
         const VramSnapshot reading = vram->query();
-        const auto fits = [&](std::uint32_t context) {
+        const auto trial_plan = [&](std::uint32_t context) {
             models::qwen4::ProgramOptions trial = program_options;
             trial.max_context                       = context;
             trial.kv_capacity_tokens                = explicit_kv ? options.kv_capacity.explicit_tokens : context;
             trial.resident_vision_window_bytes      = resident_vision_window(plan, context);
-            const auto trial_plan = models::qwen4::Program::plan_device(trial, plan.config(), plan.public_token_count());
-            return size_expert_vram(options, label, reading, start_device_bytes(beside, trial_plan),
-                                    trial_plan.graph_bound, 0, 0, false, device_contributors(dense, trial_plan))
+            return models::qwen4::Program::plan_device(trial, plan.config(), plan.public_token_count());
+        };
+        const auto fits = [&](std::uint32_t context) {
+            const auto trial = trial_plan(context);
+            return size_expert_vram(options, label, reading, start_device_bytes(beside, trial), trial.graph_bound, 0, 0,
+                                    false, device_contributors(dense, trial))
                 .refusal.empty();
         };
-        const auto found = largest_fitting_context(upper, std::min(options.max_context == 0 ? upper : options.max_context, upper), fits);
-        if (!found) { throw std::runtime_error(kMaxContextNoFit); }
+        const auto edge = largest_fitting_context(upper, std::min(options.max_context == 0 ? upper : options.max_context, upper), fits);
+        if (!edge) { throw std::runtime_error(kMaxContextNoFit); }
+        // A topped-up pool's floor maps whole KV chunks, so a few dozen pages past the bisection's edge may fit too.
+        const std::optional<std::uint32_t> found = settle_fitting_context(
+            *edge, upper, trial_plan(*edge).kv_settle_pages * kPagedKVPageSize, kPagedKVPageSize, fits);
         options.max_context                          = *found;
         program_options.max_context                  = *found;
         program_options.kv_capacity_tokens           = explicit_kv ? options.kv_capacity.explicit_tokens : *found;

@@ -278,5 +278,33 @@ int main() {
                           "everything fits: the bound");
     }
 
+    // ---- a fit that alternates below the largest: settle_fitting_context completes the edge ----
+    {
+        // Qwen4-35B-A3B's Dense8 at four lanes (2026-12-14): a topped-up pool's floor maps whole KV chunks, so by
+        // 64-token page the contexts fit up to 738,048, again at 738,240 and from 738,560 to 738,688, and never past
+        // it. Bisection stops at one of those edges; the largest is 738,688.
+        const auto fits = [](std::uint32_t context) {
+            const std::uint32_t page_end = (context + 63) / 64 * 64;
+            return page_end <= 738048 || page_end == 738240 || (page_end >= 738560 && page_end <= 738688);
+        };
+        for (const std::uint32_t asked : {8192U, 738304U, 738560U, 1U << 20}) {
+            const auto edge = largest_fitting_context(1U << 20, asked, fits);
+            failures += check(edge && fits(*edge) && !fits(*edge + 1), "bisection stops at an edge");
+            failures += check(settle_fitting_context(*edge, 1U << 20, 64 * 16, 64, fits) == 738688U,
+                              "settled: the largest context that fits, whatever the edge");
+        }
+        failures += check(settle_fitting_context(738048, 1U << 20, 0, 64, fits) == 738048U, "no window: the edge");
+        failures += check(settle_fitting_context(738048, 1U << 20, 64 * 3, 64, fits) == 738240U,
+                          "a window short of the largest: the largest within it");
+        failures += check(settle_fitting_context(738048, 738600, 64 * 16, 64, fits) == 738560U,
+                          "the bound holds the window");
+        failures += check(settle_fitting_context(738048, 1U << 20, 64 * 16, 64,
+                                                 [&](std::uint32_t context) {
+                                                     if (context > 738300) { throw std::invalid_argument("past positions"); }
+                                                     return fits(context);
+                                                 }) == 738240U,
+                          "a context that throws does not fit");
+    }
+
     return failures == 0 ? 0 : 1;
 }

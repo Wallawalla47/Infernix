@@ -140,4 +140,17 @@ std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::u
     return low;
 }
 
+std::uint32_t settle_fitting_context(std::uint32_t edge, std::uint32_t upper, std::uint32_t above, std::uint32_t step,
+                                     const std::function<bool(std::uint32_t)>& fits) {
+    std::uint32_t largest = edge;
+    step                  = std::max<std::uint32_t>(step, 1);
+    const std::uint64_t last = std::min<std::uint64_t>(upper, static_cast<std::uint64_t>(edge) + above);
+    for (std::uint64_t context = static_cast<std::uint64_t>(edge) + step; context <= last; context += step) {
+        try {
+            if (fits(static_cast<std::uint32_t>(context))) { largest = static_cast<std::uint32_t>(context); }
+        } catch (const std::invalid_argument&) {}
+    }
+    return largest;
+}
+
 } // namespace infernix::runtime

@@ -365,6 +365,10 @@ struct ProgramDevicePlan {
     std::uint64_t expert_frame_bytes   = 0; // one average expert frame (the cache's sizing unit)
     std::uint32_t max_frames           = 0; // the most frames the expert cache uses
     std::uint32_t graph_bound          = 0; // CUDA graph executables the Program may instantiate
+    // How far past a --max-context search's edge (runtime::settle_fitting_context) a context may still fit, in pages:
+    // a mapped pool (elastic or topped up) maps whole chunks of planes laid out back to back, so its bytes rise and
+    // fall as the context grows; 0 where the pool is carved from the block whole.
+    std::uint32_t kv_settle_pages      = 0;
     // Where the driver places them: every allocation above but the expert cache's tables and an elastic KV pool is
     // carved from one block, each at kProgramBlockAlignment (one cudaMalloc, so its 2 MiB pages round them once);
     // an elastic pool maps `kv_mapped` bytes of whole pages; the expert cache's route log is an allocation of its own

@@ -436,6 +436,15 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
                                         : 0;
     b.kv           = d.kv_elastic || d.kv_floor_pages != 0 ? b.kv_mapped : part(d.kv);
     b.kv_max       = d.kv_floor_pages != 0 ? kv_mapped_bytes(d, d.kv_pages) : d.kv;
+    if (d.kv_elastic || d.kv_floor_pages != 0) {
+        // The mapped pages' whole chunks (kv_chunks): each plane and the block tables round up by under two chunks,
+        // while a page more adds every plane's page bytes, so a context that fits lies within this many pages of
+        // the edge a bisection of the fitting contexts stops at.
+        std::uint64_t page_bytes = 0;
+        for (const auto& plane : d.pool.planes) { page_bytes += plane.storage.region.bytes / d.pool.spec.page_group_count; }
+        const std::uint64_t rounding = 2 * (d.pool.planes.size() + 1) * kKvChunkBytes;
+        b.kv_settle_pages = static_cast<std::uint32_t>((rounding + page_bytes - 1) / std::max<std::uint64_t>(page_bytes, 1)) + 1;
+    }
     b.workspace = part(d.work);
     b.staging   = part(d.staging);
     const std::uint64_t mtp_column = d.mtp ? d.mtp_column_bytes * lanes : 0;
