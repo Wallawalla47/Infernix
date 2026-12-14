@@ -1696,6 +1696,9 @@ still hits. The output contract takes the tools as at the end of the history: a 
 value joins it as a deferred declaration, a withdrawn one leaves it (the tool section still lists a
 withdrawn listed tool, as the conversation saw it), and a redefined one is constrained by its newer
 definition. `tool_choice` may name a tool the history defines and may not force one it withdrew.
+A server tool search does not offer a deferred tool a message already showed, and it loads a
+redefined tool as its newer definition; a recorded search result resolves its `tool_reference`s
+against the definitions in force where it stands in the history.
 With a `tool_addition` in the messages, every top-level tool may be deferred. `cache_control` on a
 tool block (or its definition, not both) is a breakpoint after the System message. Refused:
 `tool_reference_unresolved` for a name in neither `tools` nor an earlier definition,
@@ -1754,7 +1757,8 @@ value above 20 samples with 20, as on Chat Completions), and `stop_sequences` en
 
 Thinking supports `disabled`, `adaptive`, `enabled` and `between_tools`. `between_tools` (no
 thinking up front, thinking between tool calls) answers a user turn without Thinking and thinks
-when the request continues after `tool_result` blocks; only the generation prompt differs, so the
+when the request continues after `tool_result` blocks (system messages that follow them, with text
+or only an effort, do not end that continuation); only the generation prompt differs, so the
 history and its cached prefix stay the same. It takes no `budget_tokens` or `display`, as in the
 Anthropic API. Enabled Thinking takes
 `budget_tokens >= 1024`, and that budget is passed to Engine. Unlike the Anthropic API,
@@ -1998,10 +2002,16 @@ cache keeps serving the conversation, and the first prompt carries none of the d
   with `IGNORECASE`, field by field (a field is one string, so `^` and `$` anchor to a name or a
   description), in linear time: patterns that need backtracking (backreferences, lookaround,
   possessive quantifiers, atomic and conditional groups) are refused as invalid input, as is a
-  pattern over 200 characters or one that expands past 10,000 automaton states. Name matches come
+  pattern over 200 characters or one that expands past 10,000 automaton states. Case folding
+  follows Python's: only A-Z under `(?a)`, and in the default Unicode mode lowercase mappings plus
+  `re`'s extra equivalences (`i`/dotless `ı`, `s`/`ſ`, `σ`/`ς`, `µ`/`μ`, ...), for literals and
+  classes alike. Group names must be Python identifiers and unique, `(?<name>...)` is not Python
+  syntax, and a flag turned on and off in one group (`(?i-i:...)`) or `a` with `u` is refused as
+  Python's `re` refuses it. Name matches come
   first, then other matches, each in declaration order. The BM25 search (k1 1.2, b 0.75) ranks
   tools by word tokens split at non-alphanumerics and lower-to-upper case changes, lowercased, with a
-  final plural `s` removed from words over three characters; name words count twice; queries are
+  final plural `s` removed from words over three characters; name words count twice; fields and
+  queries are normalized to NFC first, so composed and decomposed spellings are one word; queries are
   at most 500 characters. Results are capped by `limit` (1 to 10,000, default 5).
 - **Server-side searches continue the response.** When the model calls a search tool Infernix
   executes (Anthropic's search tools, a hosted Responses `tool_search`), the response does not end:

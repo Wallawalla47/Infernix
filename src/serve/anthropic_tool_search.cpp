@@ -25,10 +25,8 @@ ContentPart text_content(std::string text) {
     return part;
 }
 
-const ToolDefinition& referenced_tool(const GenerationRequest& request, const std::string& name) {
-    for (const ToolDefinition& tool : request.tools) {
-        if (tool.name == name) { return tool; }
-    }
+const ToolDefinition& referenced_tool(const AnthropicToolLookup& find_tool, const std::string& name) {
+    if (const ToolDefinition* tool = find_tool(name)) { return *tool; }
     bad_request("Tool reference '" + name + "' not found in available tools", "messages",
                 "tool_reference_not_found");
 }
@@ -71,7 +69,7 @@ Json search_error(const char* code, const std::string& message) {
 } // namespace
 
 ChatTurn lower_anthropic_tool_search_result(const RequestJson& content, std::string tool_use_id,
-                                            const GenerationRequest& request) {
+                                            const AnthropicToolLookup& find_tool) {
     ChatTurn turn;
     turn.role         = ChatRole::Tool;
     turn.tool_call_id = std::move(tool_use_id);
@@ -88,7 +86,7 @@ ChatTurn lower_anthropic_tool_search_result(const RequestJson& content, std::str
                 bad_request("tool_references entries must be tool_reference blocks", "messages");
             }
             const std::string name = require_member_string(reference, "tool_name", "tool_reference");
-            const ToolDefinition& tool = referenced_tool(request, name);
+            const ToolDefinition& tool = referenced_tool(find_tool, name);
             if (std::none_of(turn.loaded_tools.begin(), turn.loaded_tools.end(),
                              [&](const ToolDefinition& loaded) { return loaded.name == name; })) {
                 ToolDefinition copy = tool;
@@ -174,7 +172,13 @@ AnthropicToolSearchResult AnthropicToolSearchExecutor::execute(const ToolCall& c
     } catch (const Json::exception& error) {
         content = search_error("invalid_tool_input", error.what());
     }
-    ChatTurn turn = lower_anthropic_tool_search_result(content, call.id, request_.generation);
+    // The references are to the effective definitions indexed above, not to the declarations they replaced.
+    ChatTurn turn = lower_anthropic_tool_search_result(
+        content, call.id, [this](const std::string& name) -> const ToolDefinition* {
+            const auto found = std::find_if(deferred_.begin(), deferred_.end(),
+                                            [&](const ToolDefinition& tool) { return tool.name == name; });
+            return found != deferred_.end() ? &*found : nullptr;
+        });
     return AnthropicToolSearchResult{.content = std::move(content), .turn = std::move(turn)};
 }
 

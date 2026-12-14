@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -85,6 +86,66 @@ bool python_class_space(std::int32_t value, bool ascii) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Case-insensitive matching as Python's re does it. ASCII mode folds only A-Z. Unicode mode compares
+// simple lowercase mappings, plus the extra equivalences of re._casefix (3.13) that lowercasing alone
+// misses (i/dotless i, s/long s, sigma/final sigma, mu/micro, ...), listed by lowercase code point.
+
+constexpr std::pair<std::int32_t, std::int32_t> kExtraCases[] = {
+    {0x69, 0x131},   {0x73, 0x17f},   {0xb5, 0x3bc},   {0x131, 0x69},   {0x17f, 0x73},   {0x345, 0x3b9},
+    {0x345, 0x1fbe}, {0x390, 0x1fd3}, {0x3b0, 0x1fe3}, {0x3b2, 0x3d0},  {0x3b5, 0x3f5},  {0x3b8, 0x3d1},
+    {0x3b9, 0x345},  {0x3b9, 0x1fbe}, {0x3ba, 0x3f0},  {0x3bc, 0xb5},   {0x3c0, 0x3d6},  {0x3c1, 0x3f1},
+    {0x3c2, 0x3c3},  {0x3c3, 0x3c2},  {0x3c6, 0x3d5},  {0x3d0, 0x3b2},  {0x3d1, 0x3b8},  {0x3d5, 0x3c6},
+    {0x3d6, 0x3c0},  {0x3f0, 0x3ba},  {0x3f1, 0x3c1},  {0x3f5, 0x3b5},  {0x432, 0x1c80}, {0x434, 0x1c81},
+    {0x43e, 0x1c82}, {0x441, 0x1c83}, {0x442, 0x1c84}, {0x442, 0x1c85}, {0x44a, 0x1c86}, {0x463, 0x1c87},
+    {0x1c80, 0x432}, {0x1c81, 0x434}, {0x1c82, 0x43e}, {0x1c83, 0x441}, {0x1c84, 0x442}, {0x1c84, 0x1c85},
+    {0x1c85, 0x442}, {0x1c85, 0x1c84}, {0x1c86, 0x44a}, {0x1c87, 0x463}, {0x1c88, 0xa64b}, {0x1e61, 0x1e9b},
+    {0x1e9b, 0x1e61}, {0x1fbe, 0x345}, {0x1fbe, 0x3b9}, {0x1fd3, 0x390}, {0x1fe3, 0x3b0}, {0xa64b, 0x1c88},
+    {0xfb05, 0xfb06}, {0xfb06, 0xfb05},
+};
+
+std::int32_t ascii_lowercase(std::int32_t value) {
+    return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value;
+}
+
+// The extra equivalents of the lowercase code point `lower` (a contiguous run of kExtraCases).
+std::pair<const std::pair<std::int32_t, std::int32_t>*, const std::pair<std::int32_t, std::int32_t>*>
+extra_cases(std::int32_t lower) {
+    const auto* first = std::begin(kExtraCases);
+    const auto* last  = std::end(kExtraCases);
+    const auto* begin = std::lower_bound(first, last, lower,
+                                         [](const auto& item, std::int32_t key) { return item.first < key; });
+    const auto* end   = begin;
+    while (end != last && end->first == lower) { ++end; }
+    return {begin, end};
+}
+
+bool has_extra_cases(std::int32_t lower) {
+    const auto [begin, end] = extra_cases(lower);
+    return begin != end;
+}
+
+// Whether text code point `lower` (already lowercased) matches the pattern literal `pattern_lower`.
+bool extra_case_equivalent(std::int32_t pattern_lower, std::int32_t lower) {
+    const auto [begin, end] = extra_cases(pattern_lower);
+    return std::any_of(begin, end, [&](const auto& item) { return item.second == lower; });
+}
+
+// Every code point whose simple lowercase is `lower`, as sorted (lower, source) pairs. Cased characters
+// all lie below U+20000.
+const std::vector<std::pair<std::int32_t, std::int32_t>>& lowercase_sources() {
+    static const std::vector<std::pair<std::int32_t, std::int32_t>> sources = [] {
+        std::vector<std::pair<std::int32_t, std::int32_t>> result;
+        for (std::int32_t value = 0; value < 0x20000; ++value) {
+            const std::int32_t lower = unicode::simple_lowercase(value);
+            if (lower != value) { result.emplace_back(lower, value); }
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }();
+    return sources;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Pattern representation
 
 enum class Category : std::uint8_t {
@@ -103,10 +164,41 @@ struct CharClass {
     bool fold    = false;
     bool ascii   = false;
 
-    [[nodiscard]] bool contains_exact(std::int32_t value) const {
+    [[nodiscard]] bool in_ranges(std::int32_t value) const {
         for (const auto& [low, high] : ranges) {
             if (value >= low && value <= high) { return true; }
         }
+        return false;
+    }
+
+    // Python lowercases the character and tests it against the lowercased members (plus their extra
+    // equivalents): some member must lowercase to the character or to one of its equivalents.
+    [[nodiscard]] bool in_ranges_folded(std::int32_t value) const {
+        if (ascii) {
+            const std::int32_t lower = ascii_lowercase(value);
+            return in_ranges(lower) || (lower >= 'a' && lower <= 'z' && in_ranges(lower - ('a' - 'A')));
+        }
+        const std::int32_t lower = unicode::simple_lowercase(value);
+        const auto member        = [&](std::int32_t target) {
+            if (in_ranges(target)) { return true; }
+            const auto& sources = lowercase_sources();
+            auto at             = std::lower_bound(sources.begin(), sources.end(), std::pair{target, std::int32_t{0}});
+            for (; at != sources.end() && at->first == target; ++at) {
+                if (in_ranges(at->second)) { return true; }
+            }
+            return false;
+        };
+        if (member(lower)) { return true; }
+        const auto [begin, end] = extra_cases(lower);
+        return std::any_of(begin, end, [&](const auto& item) { return member(item.second); });
+    }
+
+    [[nodiscard]] bool contains_exact(std::int32_t value) const {
+        if (in_ranges(value)) { return true; }
+        return in_categories(value);
+    }
+
+    [[nodiscard]] bool in_categories(std::int32_t value) const {
         for (const Category category : categories) {
             switch (category) {
             case Category::Digit:
@@ -135,10 +227,8 @@ struct CharClass {
     [[nodiscard]] bool matches(std::int32_t value) const {
         bool inside = contains_exact(value);
         if (!inside && fold) {
-            const std::int32_t lower = unicode::simple_lowercase(value);
-            const std::int32_t upper = unicode::simple_uppercase(value);
-            inside = (lower != value && contains_exact(lower)) ||
-                     (upper != value && contains_exact(upper));
+            const std::int32_t lower = ascii ? ascii_lowercase(value) : unicode::simple_lowercase(value);
+            inside = in_ranges_folded(value) || (lower != value && in_categories(lower));
         }
         return inside != negated;
     }
@@ -282,6 +372,14 @@ private:
             std::size_t scan = position_ + 2U;
             while (scan < pattern_.size() && flag_letter(pattern_[scan])) { ++scan; }
             if (scan >= pattern_.size() || pattern_[scan] != ')') { return; }
+            const auto holds = [&](std::int32_t letter) {
+                return std::find(pattern_.begin() + static_cast<std::ptrdiff_t>(position_ + 2U),
+                                 pattern_.begin() + static_cast<std::ptrdiff_t>(scan), letter) !=
+                       pattern_.begin() + static_cast<std::ptrdiff_t>(scan);
+            };
+            if (holds('a') && holds('u')) {
+                invalid_pattern("bad inline flags: flags 'a', 'u' and 'L' are incompatible", scan);
+            }
             for (std::size_t index = position_ + 2U; index < scan; ++index) {
                 apply_flag(flags_, pattern_[index], true, index);
             }
@@ -408,8 +506,11 @@ private:
     std::size_t literal(std::int32_t value) {
         Node node;
         node.kind  = NodeKind::Literal;
-        node.value = flags_.ignore_case ? unicode::simple_lowercase(value) : value;
+        node.value = !flags_.ignore_case ? value
+                     : flags_.ascii      ? ascii_lowercase(value)
+                                         : unicode::simple_lowercase(value);
         node.fold  = flags_.ignore_case;
+        node.ascii = flags_.ascii;
         return add(std::move(node));
     }
 
@@ -485,9 +586,6 @@ private:
                 unsupported_pattern("backreference", start);
             } else if (kind == '<' && (peek(1) == '=' || peek(1) == '!')) {
                 unsupported_pattern("lookbehind", start);
-            } else if (kind == '<') {
-                ++position_;
-                parse_group_name(start);
             } else if (kind == '=' || kind == '!') {
                 unsupported_pattern("lookahead", start);
             } else if (kind == '>') {
@@ -497,8 +595,9 @@ private:
             } else if (flag_letter(kind) || kind == '-') {
                 parse_scoped_flags(start);
             } else {
-                invalid_pattern("unknown extension ?" + std::string(1, static_cast<char>(kind)),
-                                start + 1U);
+                std::string extension = kind >= 0 ? unicode::codepoint_to_utf8(kind) : std::string();
+                if (kind == '<' && peek(1) >= 0) { extension += unicode::codepoint_to_utf8(peek(1)); }
+                invalid_pattern("unknown extension ?" + extension, start + 1U);
             }
         }
         const std::size_t inner = parse_alternation(depth + 1U);
@@ -513,11 +612,19 @@ private:
         while (!at_end() && peek() != '>') { ++position_; }
         if (at_end()) { invalid_pattern("missing >, unterminated name", name_start); }
         if (position_ == name_start) { invalid_pattern("missing group name", name_start); }
+        // A Python identifier: a letter or '_', then letters, digits, marks and '_'.
         for (std::size_t index = name_start; index < position_; ++index) {
-            if (!python_word(pattern_[index], false)) {
-                invalid_pattern("bad character in group name", name_start);
-            }
+            const std::int32_t value = pattern_[index];
+            const bool allowed       = value == '_' || unicode::is_letter(value) ||
+                                 (index != name_start && (unicode::is_decimal_digit(value) || unicode::is_mark(value)));
+            if (!allowed) { invalid_pattern("bad character in group name", name_start); }
         }
+        std::vector<std::int32_t> name(pattern_.begin() + static_cast<std::ptrdiff_t>(name_start),
+                                       pattern_.begin() + static_cast<std::ptrdiff_t>(position_));
+        if (std::find(group_names_.begin(), group_names_.end(), name) != group_names_.end()) {
+            invalid_pattern("redefinition of group name", name_start);
+        }
+        group_names_.push_back(std::move(name));
         (void)start;
         ++position_; // '>'
     }
@@ -525,16 +632,23 @@ private:
     // `(?flags-flags:...)`. A flag group without ':' after the start is a misplaced global flag.
     void parse_scoped_flags(std::size_t start) {
         bool enable = true;
+        std::vector<std::int32_t> turned_on;
+        std::vector<std::int32_t> turned_off;
         while (!at_end() && peek() != ':' && peek() != ')') {
             const std::int32_t value = peek();
             if (value == '-') {
                 if (!enable) { invalid_pattern("bad inline flag", position_); }
                 enable = false;
+                if (peek(1) == ':' || peek(1) == ')') { invalid_pattern("missing flag", position_ + 1U); }
             } else if (flag_letter(value)) {
                 if (!enable && (value == 'a' || value == 'u' || value == 'L')) {
                     invalid_pattern("bad inline flag: cannot turn off flags 'a', 'u' and 'L'",
                                     position_);
                 }
+                if (!enable && std::find(turned_on.begin(), turned_on.end(), value) != turned_on.end()) {
+                    invalid_pattern("bad inline flags: flag turned on and off", position_ + 1U);
+                }
+                (enable ? turned_on : turned_off).push_back(value);
                 apply_flag(flags_, value, enable, position_);
             } else {
                 invalid_pattern("unknown flag", position_);
@@ -542,6 +656,10 @@ private:
             ++position_;
         }
         if (peek() != ':') { invalid_pattern("global flags not at the start of the expression", start); }
+        if (std::find(turned_on.begin(), turned_on.end(), 'a') != turned_on.end() &&
+            std::find(turned_on.begin(), turned_on.end(), 'u') != turned_on.end()) {
+            invalid_pattern("bad inline flags: flags 'a', 'u' and 'L' are incompatible", position_);
+        }
         ++position_;
     }
 
@@ -722,6 +840,7 @@ private:
     }
 
     std::vector<std::int32_t> pattern_;
+    std::vector<std::vector<std::int32_t>> group_names_;
     std::size_t position_ = 0;
     Flags flags_;
 };
@@ -731,7 +850,8 @@ private:
 
 enum class Op : std::uint8_t {
     Literal,
-    FoldedLiteral,
+    FoldedLiteral,      // Unicode case-insensitive; x is nonzero when the literal has extra equivalents
+    AsciiFoldedLiteral, // ASCII case-insensitive
     Any,
     AnyNewline,
     Class,
@@ -784,7 +904,13 @@ private:
         case NodeKind::Empty:
             return;
         case NodeKind::Literal:
-            emit({.op = node.fold ? Op::FoldedLiteral : Op::Literal, .value = node.value});
+            if (!node.fold) {
+                emit({.op = Op::Literal, .value = node.value});
+            } else if (node.ascii) {
+                emit({.op = Op::AsciiFoldedLiteral, .value = node.value});
+            } else {
+                emit({.op = Op::FoldedLiteral, .value = node.value, .x = has_extra_cases(node.value) ? 1U : 0U});
+            }
             return;
         case NodeKind::Any:
             emit({.op = node.dotall ? Op::AnyNewline : Op::Any});
@@ -902,7 +1028,11 @@ public:
                     advance = text == instruction.value;
                     break;
                 case Op::FoldedLiteral:
-                    advance = folded == instruction.value;
+                    advance = folded == instruction.value ||
+                              (instruction.x != 0 && extra_case_equivalent(instruction.value, folded));
+                    break;
+                case Op::AsciiFoldedLiteral:
+                    advance = ascii_lowercase(text) == instruction.value;
                     break;
                 case Op::Any:
                     advance = text != '\n';
@@ -1017,7 +1147,9 @@ std::vector<std::string> tokenize(std::string_view text) {
         if (!token.empty()) { tokens.push_back(normalize_token(token)); }
         token.clear();
     };
-    for (const unicode::CodepointSpan span : unicode::utf8_codepoints(text, "tool search text")) {
+    // Canonically equivalent spellings (composed or decomposed) are one term.
+    const std::string normalized = unicode::normalize_nfc(text);
+    for (const unicode::CodepointSpan span : unicode::utf8_codepoints(normalized, "tool search text")) {
         const std::int32_t value = span.value;
         const bool part =
             unicode::is_letter(value) || unicode::is_number(value) || unicode::is_mark(value);

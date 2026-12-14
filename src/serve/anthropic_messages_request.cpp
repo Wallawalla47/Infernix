@@ -254,7 +254,6 @@ private:
         bool withdrawn = false;
         bool shown     = false; // the model has it at this point (listed, or shown by a message)
         bool redefined = false; // definition differs from the declaration
-        bool shown_when_added = false; // added by value without defer_loading
     };
     State* find(const std::string& name);
     State& reference(const Json& tool, const char* block);
@@ -281,11 +280,18 @@ struct LoweringContext {
     }
 };
 
-const ToolDefinition& referenced_tool(const LoweringContext& context, const std::string& name) {
-    if (const ToolDefinition* current = timeline_definition(context.timeline, name)) { return *current; }
+// The definition a reference loads at the current point of the history: one a system message defined or
+// redefined before it, else the declaration.
+const ToolDefinition* find_referenced_tool(const LoweringContext& context, const std::string& name) {
+    if (const ToolDefinition* current = timeline_definition(context.timeline, name)) { return current; }
     for (const ToolDefinition& tool : context.request.tools) {
-        if (tool.name == name) { return tool; }
+        if (tool.name == name) { return &tool; }
     }
+    return nullptr;
+}
+
+const ToolDefinition& referenced_tool(const LoweringContext& context, const std::string& name) {
+    if (const ToolDefinition* tool = find_referenced_tool(context, name)) { return *tool; }
     bad_request("Tool reference '" + name + "' not found in available tools", "messages",
                 "tool_reference_not_found");
 }
@@ -590,8 +596,9 @@ ParsedToolResult parse_server_tool_search_result(const Json& block, AssistantRou
     if (!block.contains("content") || !block.at("content").is_object()) {
         bad_request("tool_search_tool_result blocks must contain a content object", "messages");
     }
-    ChatTurn lowered = lower_anthropic_tool_search_result(block.at("content"), tool_use_id,
-                                                          context.request);
+    ChatTurn lowered = lower_anthropic_tool_search_result(
+        block.at("content"), tool_use_id,
+        [&context](const std::string& name) { return find_referenced_tool(context, name); });
     ParsedToolResult result;
     result.tool_use_id          = std::move(tool_use_id);
     result.content              = std::move(lowered.content);
@@ -1661,7 +1668,6 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
             State created;
             created.definition          = std::move(parsed.definition);
             created.shown               = !parsed.defer_loading;
-            created.shown_when_added    = created.shown;
             state                       = &states_.emplace_back(name, std::move(created)).second;
             touched.push_back(Before{state, false, {}});
             continue;
@@ -1674,8 +1680,7 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
         }
         state->withdrawn = false;
         if (!parsed.defer_loading) {
-            state->shown            = true;
-            state->shown_when_added = true;
+            state->shown = true;
         }
     }
     std::vector<std::string> removed;
@@ -1714,6 +1719,12 @@ void ToolTimeline::finalize(GenerationRequest& request) const {
     std::vector<ToolDefinition> added;
     for (const auto& [name, state] : states_) {
         if (state.declared != nullptr) {
+            // A deferred tool a message showed is no tool-search candidate (the model has its definition).
+            if (state.shown && state.declared->deferred) {
+                for (ToolDefinition& tool : request.tools) {
+                    if (tool.name == name) { tool.shown_in_messages = true; }
+                }
+            }
             if (state.withdrawn) {
                 request.tool_contract_changes.push_back(ToolContractChange{name, std::nullopt});
             } else if (state.redefined) {
@@ -1725,7 +1736,7 @@ void ToolTimeline::finalize(GenerationRequest& request) const {
         // Contract-only (the tool section never lists it); one the model was shown is not a tool-search candidate.
         ToolDefinition tool    = state.definition;
         tool.deferred          = true;
-        tool.shown_in_messages = state.shown_when_added;
+        tool.shown_in_messages = state.shown;
         added.push_back(std::move(tool));
     }
     // With no tool listed in `tools` (all deferred, or none), the prompt would carry no tool section, and the Qwen
@@ -1959,13 +1970,15 @@ void lower_tools(const Json& body, GenerationRequest& request,
                                                               [](const ToolDefinition& tool) { return tool.deferred; });
 }
 
-// Whether the request continues the assistant's turn after tool results: its last message is a user
-// message carrying tool_result blocks.
+// Whether the request continues the assistant's turn after tool results: its last conversational message
+// (system updates, with text or effort only, are no turn) is a user message carrying tool_result blocks.
 bool continues_after_tool_results(const Json& body) {
-    if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
-        return false;
-    }
-    const Json& last = body.at("messages").back();
+    if (!body.contains("messages") || !body.at("messages").is_array()) { return false; }
+    const Json& messages = body.at("messages");
+    std::size_t end      = messages.size();
+    while (end > 0 && messages[end - 1U].is_object() && messages[end - 1U].value("role", "") == "system") { --end; }
+    if (end == 0) { return false; }
+    const Json& last = messages[end - 1U];
     if (!last.is_object() || last.value("role", "") != "user" || !last.contains("content") ||
         !last.at("content").is_array()) {
         return false;

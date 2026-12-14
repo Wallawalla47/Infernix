@@ -2271,8 +2271,13 @@ int test_tool_search_execution() {
                           std::string("invalid search input was accepted: ") + arguments);
     }
     // History lowering of the same content gives the same turn.
-    const ChatTurn lowered =
-        lower_anthropic_tool_search_result(found.content, "srvtoolu_test", request.generation);
+    const ChatTurn lowered = lower_anthropic_tool_search_result(
+        found.content, "srvtoolu_test", [&](const std::string& name) -> const ToolDefinition* {
+            for (const ToolDefinition& tool : request.generation.tools) {
+                if (tool.name == name) { return &tool; }
+            }
+            return nullptr;
+        });
     failures += check(lowered.loaded_tools.size() == found.turn.loaded_tools.size() &&
                           lowered.loaded_tools[0].name == found.turn.loaded_tools[0].name &&
                           lowered.loaded_tools[0].input_schema_json ==
@@ -2449,6 +2454,178 @@ int test_tool_search_history_errors() {
 
 // The response's cache creation is what its generations reported: their sum, with a generation that
 // reported nothing (no prefix cache, no publishing permission) absent only when none of them did.
+// A system update after the tool results (text, or an effort only) leaves the request a continuation after tool
+// results; an ordinary new user turn does not.
+int test_between_tools_after_system_updates() {
+    Json body        = base_request();
+    body["thinking"] = Json{{"type", "between_tools"}};
+    body["tools"]    = Json::array({Json{{"name", "probe"}, {"input_schema", Json{{"type", "object"}}}}});
+    body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "go"}},
+         Json{{"role", "assistant"},
+              {"content", Json::array({Json{{"type", "tool_use"}, {"id", "toolu_1"}, {"name", "probe"},
+                                            {"input", Json::object()}}})}},
+         Json{{"role", "user"},
+              {"content", Json::array({Json{{"type", "tool_result"}, {"tool_use_id", "toolu_1"}, {"content", "ok"}}})}}});
+    int failures = check(parse(body).generation.enable_thinking == true, "the plain tool result did not think");
+    Json text_update = body;
+    text_update["messages"].push_back(Json{{"role", "system"}, {"content", "A note."}});
+    Json effort_update = body;
+    effort_update["messages"].push_back(
+        Json{{"role", "system"}, {"content", ""}, {"output_config", Json{{"effort", "low"}}}});
+    Json both_updates = text_update;
+    both_updates["messages"].push_back(
+        Json{{"role", "system"}, {"content", ""}, {"output_config", Json{{"effort", "high"}}}});
+    for (const Json* update : {&text_update, &effort_update, &both_updates}) {
+        const GenerationRequest request = parse(*update).generation;
+        failures += check(request.enable_thinking == true &&
+                              parse_anthropic_count_tokens_request(*update).generation.enable_thinking == true,
+                          "a trailing system update turned between_tools thinking off after tool results");
+    }
+    failures += check(parse(effort_update).generation.reasoning_effort == RequestedReasoningEffort::Low &&
+                          parse(both_updates).generation.reasoning_effort == RequestedReasoningEffort::High,
+                      "a trailing system update discarded the requested effort");
+    Json new_user = body;
+    new_user["messages"].push_back(Json{{"role", "user"}, {"content", "and another thing"}});
+    new_user["messages"].push_back(Json{{"role", "system"}, {"content", "A note."}});
+    failures += check(parse(new_user).generation.enable_thinking == false,
+                      "a new user turn followed by a system update continued after tool results");
+    new_user["messages"].erase(new_user["messages"].end() - 1);
+    failures += check(parse(new_user).generation.enable_thinking == false,
+                      "a new user turn continued after tool results");
+    return failures;
+}
+
+Json search_use_block(const std::string& pattern) {
+    return Json{{"type", "server_tool_use"},
+                {"id", "srvtoolu_1"},
+                {"name", "tool_search_tool_regex"},
+                {"input", Json{{"pattern", pattern}}}};
+}
+
+Json search_result_block(const std::string& tool) {
+    return Json{{"type", "tool_search_tool_result"},
+                {"tool_use_id", "srvtoolu_1"},
+                {"content", Json{{"type", "tool_search_tool_search_result"},
+                                 {"tool_references", Json::array({Json{{"type", "tool_reference"}, {"tool_name", tool}}})}}}};
+}
+
+Json system_tool_message(Json block) {
+    return Json{{"role", "system"}, {"content", Json::array({std::move(block)})}};
+}
+
+Json tool_definition_addition(Json definition) {
+    return Json{{"type", "tool_addition"},
+                {"tool", Json{{"type", "tool_definition"}, {"definition", std::move(definition)}}}};
+}
+
+// Tool search over a history whose system messages show, redefine and define deferred tools.
+int test_tool_search_effective_tools() {
+    int failures = 0;
+    const auto search = [&](const Json& body, const std::string& pattern) {
+        const AnthropicMessagesRequest request = parse(body);
+        AnthropicToolSearchExecutor executor(request);
+        return executor.execute(ToolCall{.id = "srvtoolu_1", .name = "tool_search_tool_regex",
+                                         .arguments_json = Json{{"pattern", pattern}}.dump()});
+    };
+    const auto names = [](const AnthropicToolSearchResult& result) {
+        std::vector<std::string> found;
+        for (const Json& reference : result.content.at("tool_references")) {
+            found.push_back(reference.at("tool_name").get<std::string>());
+        }
+        return found;
+    };
+
+    // RX-272: a deferred top-level tool a message showed by reference is not offered again.
+    Json body        = search_request_body();
+    body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "Forecast for Paris?"}},
+         system_tool_message(Json{{"type", "tool_addition"},
+                                  {"tool", Json{{"type", "tool_reference"}, {"name", "get_forecast"}}}})});
+    failures += check(names(search(body, "forecast|tide")) == std::vector<std::string>{"get_tides"},
+                      "a deferred tool shown by reference was offered by the search again");
+    // A reference to a tool the history added deferred shows it as well.
+    Json snow = deferred_tool("get_snow", "Snow depth for a resort");
+    Json hidden_body = search_request_body();
+    hidden_body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "hi"}}, system_tool_message(tool_definition_addition(snow)),
+         Json{{"role", "assistant"}, {"content", "Ok."}}, Json{{"role", "user"}, {"content", "again"}},
+         system_tool_message(Json{{"type", "tool_addition"},
+                                  {"tool", Json{{"type", "tool_reference"}, {"name", "get_snow"}}}})});
+    failures += check(names(search(hidden_body, "snow|tide")) == std::vector<std::string>{"get_tides"},
+                      "an inline deferred tool shown by a later reference was offered again");
+
+    // RX-273: a redefined deferred tool is found and loaded as its newer definition.
+    Json redefined          = deferred_tool("get_tides", "Tide tables for a harbour, new edition");
+    Json redefine_body      = search_request_body();
+    redefine_body["messages"] = Json::array({Json{{"role", "user"}, {"content", "Tides?"}},
+                                             system_tool_message(tool_definition_addition(redefined))});
+    const AnthropicToolSearchResult redefined_found = search(redefine_body, "new edition");
+    failures += check(names(redefined_found) == std::vector<std::string>{"get_tides"} &&
+                          redefined_found.turn.loaded_tools.size() == 1 &&
+                          redefined_found.turn.loaded_tools[0].description == "Tide tables for a harbour, new edition",
+                      "a search loaded the replaced definition of a redefined tool");
+    // ... and the replayed result loads the definition in force where it stands.
+    const auto replay = [&](Json first_system, Json second_system) {
+        Json replayed        = search_request_body();
+        replayed["messages"] = Json::array({Json{{"role", "user"}, {"content", "Tides?"}}});
+        if (!first_system.is_null()) { replayed["messages"].push_back(std::move(first_system)); }
+        replayed["messages"].push_back(
+            Json{{"role", "assistant"},
+                 {"content", Json::array({search_use_block("tide"), search_result_block("get_tides"),
+                                          Json{{"type", "text"}, {"text", "Found it."}}})}});
+        replayed["messages"].push_back(Json{{"role", "user"}, {"content", "Thanks."}});
+        if (!second_system.is_null()) { replayed["messages"].push_back(std::move(second_system)); }
+        return parse(replayed).generation;
+    };
+    const auto loaded_description = [](const GenerationRequest& request) {
+        for (const ChatTurn& turn : request.messages) {
+            if (turn.role == infernix::ChatRole::Tool && !turn.loaded_tools.empty()) {
+                return turn.loaded_tools[0].description;
+            }
+        }
+        return std::string("none");
+    };
+    failures += check(loaded_description(replay(system_tool_message(tool_definition_addition(redefined)), Json())) ==
+                          "Tide tables for a harbour, new edition",
+                      "a replayed result did not load the definition an earlier system message set");
+    failures += check(loaded_description(replay(Json(), system_tool_message(tool_definition_addition(redefined)))) ==
+                          "Tide tables for a harbour",
+                      "a replayed result loaded a definition a later system message set");
+
+    // RX-274: a result for a tool first declared inline replays, and its search finds the tool.
+    Json inline_body        = search_request_body();
+    inline_body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "Snow?"}}, system_tool_message(tool_definition_addition(snow))});
+    const AnthropicToolSearchResult inline_found = search(inline_body, "snow");
+    failures += check(names(inline_found) == std::vector<std::string>{"get_snow"} &&
+                          inline_found.turn.loaded_tools.size() == 1,
+                      "a search did not find a deferred tool declared inline");
+    Json inline_replay        = inline_body;
+    inline_replay["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "Snow?"}}, system_tool_message(tool_definition_addition(snow)),
+         Json{{"role", "assistant"},
+              {"content", Json::array({search_use_block("snow"), search_result_block("get_snow"),
+                                       Json{{"type", "text"}, {"text", "Found it."}}})}},
+         Json{{"role", "user"}, {"content", "Thanks."}}});
+    const GenerationRequest inline_replayed = parse(inline_replay).generation;
+    failures += check(loaded_description(inline_replayed) == "Snow depth for a resort" &&
+                          parse_anthropic_count_tokens_request(inline_replay).generation.messages.size() ==
+                              inline_replayed.messages.size(),
+                      "a replayed search result for an inline-declared deferred tool did not lower");
+    // A result for a tool no earlier message declared stays an error.
+    Json early_replay        = inline_replay;
+    early_replay["messages"] = Json::array({Json{{"role", "user"}, {"content", "Snow?"}},
+                                            Json{{"role", "assistant"},
+                                                 {"content", Json::array({search_use_block("snow"),
+                                                                          search_result_block("get_snow")})}},
+                                            Json{{"role", "user"}, {"content", "Thanks."}},
+                                            system_tool_message(tool_definition_addition(snow))});
+    failures += check(api_code([&] { (void)parse(early_replay); }) == "tool_reference_not_found",
+                      "a search result for a tool defined only later was accepted");
+    return failures;
+}
+
 int test_multi_round_cache_creation() {
     struct Pair {
         std::optional<std::uint32_t> first;
@@ -2855,6 +3032,8 @@ int main() {
     failures += test_tool_search_round_trip();
     failures += test_multi_round_cache_creation();
     failures += test_tool_search_history_errors();
+    failures += test_between_tools_after_system_updates();
+    failures += test_tool_search_effective_tools();
     failures += test_tool_search_stream();
     failures += test_tool_input_as_written();
     if (failures != 0) {

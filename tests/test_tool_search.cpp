@@ -4,6 +4,7 @@
 
 #include "serve/tool_search.h"
 
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -145,6 +146,122 @@ int test_regex_refusals() {
     return failures;
 }
 
+std::string utf8(std::uint32_t code_point) {
+    std::string text;
+    if (code_point < 0x80U) {
+        text += static_cast<char>(code_point);
+    } else if (code_point < 0x800U) {
+        text += static_cast<char>(0xc0U | (code_point >> 6));
+        text += static_cast<char>(0x80U | (code_point & 0x3fU));
+    } else {
+        text += static_cast<char>(0xe0U | (code_point >> 12));
+        text += static_cast<char>(0x80U | ((code_point >> 6) & 0x3fU));
+        text += static_cast<char>(0x80U | (code_point & 0x3fU));
+    }
+    return text;
+}
+
+// Whether the pattern, searched case-insensitively, finds `text` (a description; the name is empty).
+bool finds(const std::string& pattern, const std::string& text) {
+    const std::vector<ToolDefinition> tools{tool("", text, "{}")};
+    return !ToolSearchIndex(tools).regex(pattern, 1).empty();
+}
+
+// Python 3.13 `re.search(pattern, text, re.I)` (re.I | re.A under "(?a)") gave each expected result.
+int test_regex_case_rules() {
+    struct Case {
+        std::string pattern;
+        std::string text;
+        bool expected;
+    };
+    const std::string kelvin = utf8(0x212a);
+    const std::string sigma = utf8(0x3a3), small_sigma = utf8(0x3c3), final_sigma = utf8(0x3c2);
+    const std::string dotless_i = utf8(0x131), dotted_i = utf8(0x130), long_s = utf8(0x17f);
+    const std::string e_acute = utf8(0xe9), capital_e_acute = utf8(0xc9);
+    const std::string angstrom = utf8(0x212b), a_ring = utf8(0xe5), ohm = utf8(0x2126), omega = utf8(0x3c9);
+    const std::string micro = utf8(0xb5), mu = utf8(0x3bc), capital_mu = utf8(0x39c);
+    const std::vector<Case> cases{
+        {"(?a)k", kelvin, false},
+        {"k", kelvin, true},
+        {"(?a)[a-z]", kelvin, false},
+        {"[a-z]", kelvin, true},
+        {"(?a)[^a-z]", kelvin, true},
+        {"[^a-z]", kelvin, false},
+        {sigma, final_sigma, true},
+        {final_sigma, sigma, true},
+        {"[" + sigma + "]", final_sigma, true},
+        {"[" + small_sigma + "]", final_sigma, true},
+        {"(?a)" + sigma, small_sigma, false},
+        {"(?a)" + sigma, final_sigma, false},
+        {"[a-z]", dotless_i, true},
+        {"(?a)[a-z]", dotless_i, false},
+        {"i", dotless_i, true},
+        {"(?a)i", dotless_i, false},
+        {dotless_i, "I", true},
+        {"[^a-z]", dotless_i, false},
+        {"i", dotted_i, true},
+        {dotted_i, "i", true},
+        {"s", long_s, true},
+        {long_s, "S", true},
+        {"[a-z]", long_s, true},
+        {"(?a)[a-z]", long_s, false},
+        {a_ring, angstrom, true},
+        {"[" + a_ring + "]", angstrom, true},
+        {angstrom, a_ring, true},
+        {omega, ohm, true},
+        {"[" + omega + "]", ohm, true},
+        {micro, mu, true},
+        {"[" + micro + "]", capital_mu, true},
+        {mu, micro, true},
+        {e_acute, capital_e_acute, true},
+        {"(?a)" + e_acute, capital_e_acute, false},
+        {"(?a)A", "a", true},
+        {"(?a)[A-Z]", "q", true},
+        {"(?a)[a-z]", "Q", true},
+        {R"(\w)", kelvin, true},
+        {R"((?a)[\W])", kelvin, true},
+    };
+    int failures = 0;
+    for (const Case& item : cases) {
+        failures += check(finds(item.pattern, item.text) == item.expected,
+                          "case folding differs from Python re for pattern '" + item.pattern + "' on '" + item.text + "'");
+    }
+    return failures;
+}
+
+// Python's re rejects each of these when it compiles the pattern.
+int test_regex_group_and_flag_validation() {
+    const std::vector<ToolDefinition> tools = catalog();
+    const ToolSearchIndex index(tools);
+    int failures = 0;
+    for (const std::string pattern : {"(?P<1>a)", "(?P<a>a)(?P<a>b)", "(?<n>a)", "(?i-i:a)", "(?x-x:a)", "(?i-ii:a)",
+                                      "(?i-:a)", "(?-:a)", "(?au)a", "(?au:a)", "(?P<a-b>a)", "(?P<>a)"}) {
+        failures += check(input_error([&] { (void)regex(index, pattern); }).find("Invalid regular expression pattern") == 0,
+                          "a pattern Python refuses was accepted: " + pattern);
+    }
+    for (const std::string pattern : {"(?P<_a1>weather)", "(?P<a>get)(?P<b>_)", "(?a-i:weather)", "(?-i:weather)",
+                                      "(?i-s:weather)", "(?a:weather)"}) {
+        failures += check(input_error([&] { (void)regex(index, pattern); }).empty(),
+                          "a pattern Python accepts was refused: " + pattern);
+    }
+    return failures;
+}
+
+int test_bm25_unicode_normalization() {
+    const std::string composed   = "caf" + utf8(0xe9);
+    const std::string decomposed = "cafe" + utf8(0x301);
+    int failures                 = 0;
+    for (const std::pair<std::string, std::string>& item :
+         {std::pair{composed, decomposed}, std::pair{decomposed, composed}}) {
+        const std::vector<ToolDefinition> tools{tool("lookup", "Find a " + item.first + " nearby", "{}"),
+                                                tool("other", "Unrelated", "{}")};
+        const ToolSearchIndex index(tools);
+        failures += check(index.bm25(item.second, 5) == std::vector<std::size_t>{0},
+                          "BM25 missed a canonically equivalent spelling");
+    }
+    return failures;
+}
+
 int test_bm25() {
     const std::vector<ToolDefinition> tools = catalog();
     const ToolSearchIndex index(tools);
@@ -170,7 +287,10 @@ int main() {
     int failures = 0;
     failures += test_regex_matching();
     failures += test_regex_refusals();
+    failures += test_regex_case_rules();
+    failures += test_regex_group_and_flag_validation();
     failures += test_bm25();
+    failures += test_bm25_unicode_normalization();
     if (failures != 0) {
         std::cerr << failures << " tool search check(s) failed\n";
         return 1;

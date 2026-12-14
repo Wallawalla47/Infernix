@@ -13,6 +13,7 @@
 #include "serve/request_json.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -78,9 +79,12 @@ AnthropicCountTokensRequest parse_anthropic_count_tokens_request(const RequestJs
 // search and a later request that replays the response as history render the same tokens.
 //
 // Lowers one `tool_search_tool_result` content object; throws ApiException for a malformed object
-// or a tool_reference to a tool the request does not declare.
+// or a tool_reference to a tool `find_tool` does not resolve. `find_tool` gives the definition a
+// reference loads as it stands where the result stands (nullptr: unknown): the declared one, or the
+// one a mid-conversation system message defined or redefined before it.
+using AnthropicToolLookup = std::function<const ToolDefinition*(const std::string& name)>;
 ChatTurn lower_anthropic_tool_search_result(const RequestJson& content, std::string tool_use_id,
-                                            const GenerationRequest& request);
+                                            const AnthropicToolLookup& find_tool);
 
 // One executed search: the `tool_search_tool_result` content and the result turn the model reads.
 struct AnthropicToolSearchResult {

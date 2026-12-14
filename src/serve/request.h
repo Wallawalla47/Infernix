@@ -173,9 +173,9 @@ struct ToolDefinition {
     // A deferred tool is declared for parsing and constraints but left out of the prompt's tool
     // list; the model sees its definition only where a later turn loads it (ChatTurn::loaded_tools).
     bool deferred = false;
-    // Declared by an Anthropic mid-conversation tool_addition without defer_loading: the model saw it where it was
-    // added (`deferred` is set as well, so the tool section never lists it), so a server tool search does not offer
-    // it again.
+    // Shown to the model by an Anthropic message: added mid-conversation by a tool_addition without defer_loading,
+    // or a deferred tool a tool_addition reference made visible (`deferred` is set as well, so the tool section never
+    // lists it), so a server tool search does not offer it again (candidates RX-272).
     bool shown_in_messages = false;
     std::optional<std::string> input_examples_json;
     std::optional<CacheBoundary> cache_boundary_after;
