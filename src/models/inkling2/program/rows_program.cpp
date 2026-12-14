@@ -6,15 +6,18 @@ bool ProgramImpl::rows_eligible(std::span<const SequenceHandle> sequences, std::
         if ((!drafting() && copy_window() == 0) || lossless_ || sequences.size() < 2 || budgets.size() != sequences.size()) {
             return false;
         }
+        bool drafts = false; // a row that drafts or copies (else every row rides: a plain round)
         for (std::size_t r = 0; r < sequences.size(); ++r) {
             const Lane& lane = lanes_[lane_of(sequences[r])];
-            if (lane.penalties || lane.constraint || lane.processed == 0 || lane.tokens.size() != lane.processed + 1U ||
+            if ((lane.penalties && !rider(lane)) || lane.constraint || lane.processed == 0 ||
+                lane.tokens.size() != lane.processed + 1U ||
                 std::uint64_t{lane.processed} + ops::inkling2::kDSparkBlock > o_.max_context ||
                 budgets[r].generated_tokens_remaining == 0) {
                 return false;
             }
+            drafts = drafts || !lane.penalties;
         }
-        return true;
+        return drafts;
     }
 
 bool ProgramImpl::propose_row_copies(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets) {
@@ -24,6 +27,7 @@ bool ProgramImpl::propose_row_copies(std::span<const SequenceHandle> sequences, 
         copy                      = {};
         const std::uint32_t index = lane_of(sequences[r]);
         const Lane& lane          = lanes_[index];
+        if (lane.penalties) { continue; } // a rider (rows_eligible)
         index_copies(index, lane.tokens.size());
         const std::uint32_t limit =
             std::min({copy_window(), static_cast<std::uint32_t>(ops::inkling2::kMarkovSteps),
@@ -192,8 +196,9 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                     dflash2_ ? dflash2_->host_probabilities(row)[i] : drafter_->host_probabilities(row)[i];
                 stage_draft(drafts[b][static_cast<std::size_t>(i)], probabilities[b][static_cast<std::size_t>(i)]);
             }
-            limit[b] = drafted ? draft_steps : 0;
             const std::size_t r = order[b];
+            // A rider (rows_eligible) verifies its pending input alone: no drafts, no copy, no padding below.
+            limit[b] = drafted && !lanes_[index[r]].penalties ? draft_steps : 0;
             const RowCopy& copy = row_copies_[r];
             if (!copies || copy.count == 0 || (!dealt && copy.count < steps)) { continue; }
             const Lane& lane    = lanes_[index[r]];
@@ -230,7 +235,8 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                 const std::size_t r = order[b];
                 const auto licensed = static_cast<std::int32_t>(budgets[r].generated_tokens_remaining);
                 if (copied[b]) { return copy_tokens(copy_p[b], std::min({k, limit[b], licensed - 1})); }
-                if (!drafted) { return 1.0; } // no drafts (copies alone): a row without a copy verifies its input only
+                // No drafts (copies alone, or a rider): a row without a copy verifies its input only.
+                if (!drafted || lanes_[index[r]].penalties) { return 1.0; }
                 return runtime::speculative::expected_draft_tokens(
                     lanes_[index[r]].calibration,
                     std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(draft_steps)),
@@ -272,10 +278,17 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                 }
             }
             // One width more every kProbeInterval rounds, K each (at most what each row has), keeps the longer widths'
-            // cost and acceptance measured and every row's acceptance (a row dealt no drafts observes none).
-            if (++cost.rounds % kProbeInterval == 0) {
+            // cost and acceptance measured and every row's acceptance (a row dealt no drafts observes none). A round
+            // with a rider, whose one column takes no padding, probes with the next width's deal where the rows hold it.
+            bool riders = false;
+            for (std::size_t b = 0; b < n; ++b) { riders = riders || lanes_[index[order[b]]].penalties; }
+            if (++cost.rounds % kProbeInterval == 0 && (!riders || K < top)) {
                 K = std::min(K + 1, steps);
-                for (std::size_t b = 0; b < n; ++b) { own[b] = std::min(K, limit[b]); }
+                if (riders) {
+                    own = share[static_cast<std::size_t>(K)];
+                } else {
+                    for (std::size_t b = 0; b < n; ++b) { own[b] = std::min(K, limit[b]); }
+                }
             } else {
                 own = share[static_cast<std::size_t>(K)];
                 double uniform = 0.0;
@@ -285,7 +298,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                     ++cost.own_rounds;
                 }
             }
-            if (K != 0 && inkling2::testing::skewed_dealing()) {
+            if (K != 0 && !riders && inkling2::testing::skewed_dealing()) { // a rider takes no padding
                 // The test seam: the n x K drafts from a rotating row on, each row all it drafted until none are left.
                 std::int32_t left = static_cast<std::int32_t>(n) * K;
                 for (std::size_t i = 0; i < n; ++i) {
@@ -322,6 +335,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
             short_by -= width[b];
         }
         for (std::size_t b = 0; b < n && short_by > 0; ++b) {
+            if (lanes_[index[order[b]]].penalties) { continue; } // a rider: every column it has is sampled and counted
             const std::int32_t pad = std::min(short_by, ik::kDSparkBlock - width[b]);
             for (std::int32_t i = own[b]; i < own[b] + pad; ++i) {
                 drafts[b][static_cast<std::size_t>(i)] =

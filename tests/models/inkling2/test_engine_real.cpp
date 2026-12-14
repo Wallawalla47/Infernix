@@ -468,6 +468,31 @@ int main() {
                 if (automatic) { require(unequal > 0, label + ": no round dealt its rows unequal widths"); }
                 if (skewed) { require(empty > 0 && full > 0, label + ": no row verified none or all of its drafts"); }
                 infernix::models::inkling2::testing::set_skewed_dealing(false);
+                if (automatic && !skewed) {
+                    // 7d. A penalised row rides (CR-C15): a 160-token greedy reply with presence and frequency penalties
+                    // beside the plain greedy reply gives its tokens alone and drafts nothing, while the rounds of the two
+                    // still draft (before: one penalised row made every round plain).
+                    infernix::RequestOptions penalised = greedy(160);
+                    penalised.execution.sampling.presence_penalty  = 0.5F;
+                    penalised.execution.sampling.frequency_penalty = 0.3F;
+                    const Tokens alone = engine.generate(engine.prepare(chat(texts()[2])), penalised).generated_token_ids;
+                    const std::uint64_t before = infernix::models::inkling2::testing::rows_drafted_together();
+                    auto rider = engine.submit(engine.prepare(chat(texts()[2])), penalised);
+                    auto plain = engine.submit(engine.prepare(chat(texts()[1])), long_greedy);
+                    const auto rider_result = rider.wait();
+                    const auto plain_result = plain.wait();
+                    require_same(label + ", C = 2: a penalised reply beside a drafting one", alone,
+                                 rider_result.generated_token_ids);
+                    require_same(label + ", C = 2: the reply beside a penalised one", plain_long,
+                                 plain_result.generated_token_ids);
+                    const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together() - before;
+                    std::cout << label << ", C = 2 with a penalised row: " << together << " rows drafted in rounds of "
+                              << "several rows; the penalised row drafted " << rider_result.speculative.drafted_tokens
+                              << ", the other " << plain_result.speculative.accepted_tokens << " of "
+                              << plain_result.speculative.drafted_tokens << " accepted\n";
+                    require(rider_result.speculative.drafted_tokens == 0, label + ": the penalised row drafted");
+                    require(together > 0, label + ": a penalised row made every round of the two plain");
+                }
             }
             {
                 // 7c. Prefill groups under DSpark (auto, graphs): two sampled prompts and the parsed reply (sampling its

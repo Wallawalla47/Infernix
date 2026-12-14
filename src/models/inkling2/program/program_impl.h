@@ -1631,8 +1631,14 @@ private:
         value               = samples <= 1 ? sample : (1.0 - weight) * value + weight * sample;
     }
 
-    // Whether every row could draft (or copy, with copies on): its one pending input (no forced tokens), its drafter
-    // context (F >= 1), a whole block of positions left in the context, no penalty counting its draws and no token
+    // A row that rides a round of several drafting rows with no drafts of its own: penalised (its counts take every
+    // draw, so it verifies only its pending input, which samples as a plain round's) where the drafts are dealt
+    // (draft_tokens_auto, or copies alone); its own drafting stays off (PF-06). Set by rows_eligible.
+    [[nodiscard]] bool rider(const Lane& lane) const noexcept {
+        return lane.penalties && (o_.draft_tokens_auto || !drafting());
+    }
+    // Whether every row could draft (or copy, with copies on), or ride (rider) beside one that does: its one pending
+    // input (no forced tokens), its drafter context (F >= 1), a whole block of positions left in the context, no token
     // constraint. A grammar and a reasoning ban are fine, as in a one-row round.
     [[nodiscard]] bool rows_eligible(std::span<const SequenceHandle> sequences,
                                      std::span<const runtime::RoundBudget> budgets) const;

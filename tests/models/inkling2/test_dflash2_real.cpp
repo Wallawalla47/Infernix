@@ -16,7 +16,9 @@
 // 2. Through the Engine: speculative tokens equal plain decoding's (verification keeps a draft
 //    only when it equals the target's own draw), greedy, top-20 sampled (the default) and sampled over the whole
 //    vocabulary (whose drafts are coupled with the draws), one request and rounds of several rows drafting together (C = 2, 4, 8), with and without --lm-head-draft,
-//    graphs and eager, and a request resumed from the prefix cache (its rings restored). Reported: the acceptance, and
+//    graphs and eager, a request resumed from the prefix cache (its rings restored), and a greedy reply with presence and
+//    frequency penalties riding the rounds of two beside a drafting one (CR-C15: its tokens alone, no drafts of its own,
+//    the rounds still drafting). Reported: the acceptance, and
 //    the sampled acceptance (top 20, whole vocabulary) at a fixed 7 drafts by position. Then the acceptance gates (acceptance_gates, each
 //    failure counted: token equality cannot see the drafter): a request alone and beside three others draft alike, rings
 //    the commits wrote serve as well as a prefill's, and DFlash2 accepts more than DSpark on a code and a maths prompt.
@@ -887,10 +889,15 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
     };
     const char* names[] = {", greedy ", ", sampled ", ", whole vocabulary "};
     std::vector<Tokens> plain[3];
+    infernix::RequestOptions penalised = greedy(160);
+    penalised.execution.sampling.presence_penalty  = 0.5F;
+    penalised.execution.sampling.frequency_penalty = 0.3F;
+    Tokens penalised_alone;
     {
         infernix::EngineOptions options = engine_options(artifact, 1);
         options.speculative.backend     = infernix::SpeculativeBackend::None;
         infernix::Engine engine = infernix::test::start_engine(options);
+        penalised_alone = engine.generate(engine.prepare(chat(texts()[2])), penalised).generated_token_ids;
         for (std::size_t i = 0; i < texts().size(); ++i) {
             for (const Sampling s : {kGreedy, kTop20, kWhole}) {
                 plain[s].push_back(engine.generate(engine.prepare(chat(texts()[i])), request(s, i)).generated_token_ids);
@@ -930,6 +937,25 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
                         total.fallback_steps += result.speculative.fallback_steps;
                     }
                     report(label + names[s] + "(every request)", total);
+                }
+                if (concurrency == 2 && graphs && !shortlist) {
+                    // A penalised row rides (CR-C15): its tokens alone and no drafts, while the rounds of two draft.
+                    const std::uint64_t before = m::testing::rows_drafted_together();
+                    auto rider = engine.submit(engine.prepare(chat(texts()[2])), penalised);
+                    auto other = engine.submit(engine.prepare(chat(texts()[0])), greedy(160));
+                    const auto rider_result = rider.wait();
+                    const auto other_result = other.wait();
+                    require_same(label + ", a penalised reply beside a drafting one", penalised_alone,
+                                 rider_result.generated_token_ids);
+                    require_same(label + ", the reply beside a penalised one", plain[kGreedy][0],
+                                 other_result.generated_token_ids);
+                    const std::uint64_t together = m::testing::rows_drafted_together() - before;
+                    std::printf("%s, a penalised row beside a drafting one: %llu rows drafted in rounds of several rows, "
+                                "the penalised row drafted %llu\n",
+                                label.c_str(), static_cast<unsigned long long>(together),
+                                static_cast<unsigned long long>(rider_result.speculative.drafted_tokens));
+                    require(rider_result.speculative.drafted_tokens == 0, label + ": the penalised row drafted");
+                    require(together > 0, label + ": a penalised row made every round of the two plain");
                 }
                 if (concurrency == 1 && graphs) {
                     // The same prompt again: resumed from the prefix cache (the drafter's rings restored with the state).

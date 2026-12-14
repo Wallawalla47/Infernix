@@ -15,7 +15,9 @@
 // 4. `storage`: forced copies beside DSpark under every --kv-dtype (each format's default windows) and the bf16 pool's
 //    int8 and bf16p --kv-window-dtype, each against that storage's plain tokens.
 // 5. `c2`: two requests at once give their solo tokens: rounds of two rows deal each row's copy (at most 7 drafts, a
-//    row's group) or its drafter's block, by the policy and forced, and the greedy repeat ran copy rounds.
+//    row's group) or its drafter's block, by the policy and forced, and the greedy repeat ran copy rounds. With copies
+//    alone, a greedy reply with presence and frequency penalties beside the greedy repeat rides its rounds (CR-C15): its
+//    tokens alone, no drafts of its own, rounds of the two run.
 // 6. `trees`: n-gram trees (--ngram-tree-nodes 16) and DFlash2 trees (--draft-tree-nodes 16), 3 paths, on the copy
 //    workloads and the two-versions prompt. Every tree that forms (testing::set_tree_policy Always): n-gram trees with
 //    copies as their policy takes them and forced (a rejected wide copy's other source wins), alone (graphs and eager)
@@ -432,6 +434,31 @@ int main() {
                         // Copies alone and forced copies must copy.
                         if (force || drafter == Drafter::None) {
                             check(one.speculative.ngram_rounds > 0, label + ": the greedy repeat ran no copy round");
+                        }
+                        if (!force && drafter == Drafter::None) {
+                            // A penalised row rides the copying row's rounds (CR-C15).
+                            infernix::RequestOptions penalised = all[1].options;
+                            penalised.execution.sampling.presence_penalty  = 0.5F;
+                            penalised.execution.sampling.frequency_penalty = 0.3F;
+                            infernix::PromptInput alone_prompt = all[1].prompt;
+                            const Tokens alone =
+                                engine.generate(engine.prepare(std::move(alone_prompt)), penalised).generated_token_ids;
+                            const std::uint64_t together_before = testing::rows_drafted_together();
+                            infernix::PromptInput c = all[0].prompt, r = all[1].prompt;
+                            auto copying = engine.submit(engine.prepare(std::move(c)), all[0].options);
+                            auto rider   = engine.submit(engine.prepare(std::move(r)), penalised);
+                            const infernix::GenerationResult copied = copying.wait(), rode = rider.wait();
+                            check_same(label + ": " + all[0].name + " beside a penalised reply", copy_reference[0],
+                                       copied.generated_token_ids);
+                            check_same(label + ": a penalised reply beside the copying one", alone,
+                                       rode.generated_token_ids);
+                            const std::uint64_t together = testing::rows_drafted_together() - together_before;
+                            std::cout << label << ", a penalised row beside the copying one: " << together
+                                      << " rows in rounds of several rows, the penalised row drafted "
+                                      << rode.speculative.drafted_tokens + rode.speculative.ngram_drafted_tokens << "\n";
+                            check(rode.speculative.drafted_tokens + rode.speculative.ngram_drafted_tokens == 0,
+                                  label + ": the penalised row drafted");
+                            check(together > 0, label + ": a penalised row made every round of the two plain");
                         }
                     });
                 }

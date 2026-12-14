@@ -1683,6 +1683,18 @@ Built 2026-11-25 (the owner's request after the dashboard showed no drafts at th
 - **Eligibility.** Every row as a one-row round requires (its one pending input, F ≥ 1, no penalties, no token
   constraint), with a whole block of context left; a grammar row's columns sample under its own masks and a reasoning
   ban ends its row at the first close it draws. Otherwise, and without CUDA graphs, the round decodes plainly.
+- **Riders** (2026-12-14, candidates PF-06 / CR-C15). A penalised row (its counts take every draw, so it verifies
+  only its pending input) no longer makes the round plain where the drafts are dealt (`--draft-tokens auto`, or copies
+  alone): it rides with no drafts and no copies, one column, never padded, beside at least one row that drafts; its
+  token samples as a plain round's does. The deal's probe compares the drafting rows' share at K + 1 when K is under
+  the top, and a rider round takes no skewed deal; the rate tables count a rider's one column as one token. Measured
+  (two lanes, DSpark auto, the owner's configuration, a penalised request beside a plain one, two servers an arm):
+  the plain request's reply 2.25-2.29 → 1.33-1.34 s (−41 %, 460 drafted and 220 accepted over 128 rounds), the
+  penalised one's 2.27-2.29 → 2.31 s (+1.0 %), the pair's wall 2.28-2.29 → 2.31 s (+1.0 %): the penalised row now
+  pays its share of the verify columns. Each request's tokens are its plain decoding's (the Engine test's case 7d,
+  the DFlash2 test's penalised rider at C = 2, the n-gram copies test's two-row section). Not built: constrained
+  (`/v1/decide`) rows, forced tokens (at most once a request) and rows near the context's end (the last 8
+  positions).
 - **Measured** (2026-11-26, RTX 5090, the owner's configuration: 240K context, 4 lanes, INT8 KV, `--lm-head-draft`, the
   thinking budget, vision offload; the same build with these rounds on and off, warm-up discarded, B A A B, 512
   tokens a request): four requests on a shared ~100K-token prefix 138.9 / 138.3 against 123.1 / 123.4 tok/s by wall
