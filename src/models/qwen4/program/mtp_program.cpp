@@ -125,32 +125,53 @@ void ProgramImpl::observe_round(Clock::time_point start, std::int32_t batch) {
     // below. A mean seeded by it stayed high: on Qwen4-35B-A3B Dense8 (2026-12-09, copy-heavy prompts) 16-column
     // copy rounds measured 9.8 ms after a first cycle of about 18.5 ms, but their EWMA read 13.9 ms after 8 cycles,
     // so the policy kept 7-draft copies and lost rounds to the drafter.
-    const bool captured = std::exchange(round_captured_, false);
+    // A call between the rounds (a prefill chunk, an admission, a pause, a finish, ...) or a capture interrupted the
+    // cycle (interrupt_round): it measures nothing (RX-69).
+    const bool interrupted = std::exchange(round_interrupted_, false);
+    const double seconds   = std::chrono::duration<double>(start - last_round_start_).count();
     // The previous one-row round's cycle by its kind and columns (copy_choice).
-    if (!captured && last_kind_ != CycleKind::None && batch == 1) {
-        record_cycle(last_kind_, last_columns_, std::chrono::duration<double>(start - last_round_start_).count());
-    }
+    if (!interrupted && last_kind_ != CycleKind::None && batch == 1) { record_cycle(last_kind_, last_columns_, seconds); }
     // The previous rows round's cycle (rows_cost) when this round has as many rows: a drafted width, or a plain
-    // round that proposed nothing.
-    if (!captured && rows_last_ >= 2 && batch == rows_last_ && (rows_last_width_ > 1 || !rows_last_drafted_)) {
-        record_rows_cycle(rows_last_, rows_last_width_, std::chrono::duration<double>(start - last_round_start_).count());
+    // round that proposed nothing. A plain cycle lost to a row change or an interruption brings its row count's
+    // next plain probe earlier (PlainCycleProbe, RX-71).
+    if (rows_last_ >= 2 && (rows_last_width_ > 1 || !rows_last_drafted_)) {
+        if (!interrupted && batch == rows_last_) {
+            record_rows_cycle(rows_last_, rows_last_width_, seconds);
+        } else if (rows_last_width_ == 1) {
+            rows_cycles_[static_cast<std::size_t>(rows_last_)].probe.lost();
+        }
     }
     rows_last_ = 0;
     last_kind_    = CycleKind::None;
     last_columns_ = 0;
-    if (!captured && last_round_steps_ >= 0 && batch == 1) {
-        const double seconds = std::chrono::duration<double>(start - last_round_start_).count();
-        RoundCostFit& f      = round_cost_;
-        const double k       = last_round_steps_;
-        double a = 0.0, b = 0.0;
-        // Before the fit, a cycle past kCostGapRatio mean cycles is a gap.
-        const double predict = round_cost_fit(a, b) ? a + b * k : (f.n > 0.0 ? f.t / f.n : seconds);
-        if (seconds < kCostGapRatio * predict) {
-            f.n  = kCostDecay * f.n + 1.0;
-            f.k  = kCostDecay * f.k + k;
-            f.kk = kCostDecay * f.kk + k * k;
-            f.t  = kCostDecay * f.t + seconds;
-            f.kt = kCostDecay * f.kt + k * seconds;
+    if (last_round_steps_ >= 0 && batch == 1) {
+        if (interrupted) {
+            ++cost_cycles_interrupted_;
+        } else if (round_cost_.observe(last_round_steps_, seconds)) {
+            ++cost_cycles_taken_;
+        } else {
+            ++cost_cycles_gaps_;
+        }
+        if ((cost_cycles_taken_ + cost_cycles_gaps_ + cost_cycles_interrupted_) % kCycleReport == 0) {
+            double a = 0.0, b = 0.0;
+            char line[256];
+            if (round_cost_.fit(a, b)) {
+                std::snprintf(line, sizeof(line),
+                              "MTP draft cost: %.3f rounds a draft (fit %.2f ms + %.2f ms a draft); one-row cycles "
+                              "%llu taken, %llu gaps, %llu interrupted",
+                              std::min(b / a, kCostMax), 1e3 * a, 1e3 * b,
+                              static_cast<unsigned long long>(cost_cycles_taken_),
+                              static_cast<unsigned long long>(cost_cycles_gaps_),
+                              static_cast<unsigned long long>(cost_cycles_interrupted_));
+            } else {
+                std::snprintf(line, sizeof(line),
+                              "MTP draft cost: the prior %.2f rounds a draft (no fit yet); one-row cycles %llu taken, "
+                              "%llu gaps, %llu interrupted",
+                              kWidthCost, static_cast<unsigned long long>(cost_cycles_taken_),
+                              static_cast<unsigned long long>(cost_cycles_gaps_),
+                              static_cast<unsigned long long>(cost_cycles_interrupted_));
+            }
+            diagnostic(line, DiagnosticLevel::Debug);
         }
     }
     last_round_start_ = start;
@@ -204,7 +225,7 @@ double ProgramImpl::cycle_seconds(CycleKind kind, std::int32_t columns) const no
 void ProgramImpl::record_cycle(CycleKind kind, std::int32_t columns, double seconds) {
     if (kind == CycleKind::None || columns < 1 || static_cast<std::size_t>(columns) >= kCycleColumns) { return; }
     // A cycle that held an idle gap or another call (a prefill chunk, an admission) is not a round's.
-    if (any_cycle_measured() ? seconds > kCostGapRatio * cycle_seconds(kind, columns) : seconds > kFirstCycleSeconds) {
+    if (any_cycle_measured() ? seconds > kCycleGapRatio * cycle_seconds(kind, columns) : seconds > kFirstCycleSeconds) {
         return;
     }
     CycleTimes& t = cycle_times_[static_cast<std::size_t>(kind)];

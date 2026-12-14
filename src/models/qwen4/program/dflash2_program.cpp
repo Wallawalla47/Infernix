@@ -371,7 +371,7 @@ void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, doubl
     auto& mean    = c.seconds[static_cast<std::size_t>(width)];
     auto& n       = c.samples[static_cast<std::size_t>(width)];
     // A cycle that held an idle gap or another call (a prefill chunk, an admission) is not a round's.
-    if (n >= kTimeSamples ? seconds > kCostGapRatio * mean : seconds > kFirstCycleSeconds) { return; }
+    if (n >= kTimeSamples ? seconds > kCycleGapRatio * mean : seconds > kFirstCycleSeconds) { return; }
     mean = n == 0 ? seconds : n < kTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
                                                : (1.0 - kTimeWeight) * mean + kTimeWeight * seconds;
     n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
@@ -384,7 +384,7 @@ void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, doubl
 bool ProgramImpl::rows_propose(std::int32_t rows) {
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
     if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
-        c.samples[1] < kTimeSamples && c.rounds > 0 && ++c.measures % kRowsProbe == 0) {
+        c.rounds > 0 && c.probe.take(c.samples[1], kTimeSamples, kRowsProbe)) {
         ++c.plain;
         return false;
     }
@@ -511,12 +511,12 @@ void ProgramImpl::report_rows(std::int32_t rows) {
             cycles += cell;
         }
     }
-    char text[512];
+    char text[640];
     std::snprintf(text, sizeof(text),
-                  "%s, rounds of %d rows: widths%s; %llu rounds plain by the gate; cycles%s; expected "
-                  "speed-up of drafting %.2f",
+                  "%s, rounds of %d rows: widths%s; %llu rounds plain by the gate (%u plain-cycle probes, %u plain "
+                  "cycles lost to a row change or an interruption); cycles%s; expected speed-up of drafting %.2f",
                   mtp_ ? "mtp-rows" : "dflash2-rows", rows, widths.c_str(), static_cast<unsigned long long>(c.plain),
-                  cycles.c_str(), c.gain);
+                  c.probe.attempts, c.probe.lost_cycles, cycles.c_str(), c.gain);
     diagnostic(text, DiagnosticLevel::Debug);
     c.widths = {};
     c.plain  = 0;

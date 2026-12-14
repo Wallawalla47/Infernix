@@ -39,8 +39,11 @@ void Program::set_maintenance_waker(std::function<void()> waker) { impl_->set_ma
 // a DFlash2 verification's commit waits on the device behind a host gate until commit() (ProgramImpl::CommitGate):
 // the entry points that can touch the expert cache, launch a forward or report on it release the gate with no
 // committed column and settle the update first; decode settles it while its proposal drafts, commit defers it, and
-// planning and accessors leave both.
+// planning and accessors leave both. The entry points that run anything between two decode rounds (a forward, a
+// copy, a cache save, maintenance) also mark the rounds' cycle interrupted, so no round-time estimate takes their time
+// or an idle gap before them (ProgramImpl::interrupt_round).
 void Program::maintain() {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     impl_->apply_vram_target(true);
     impl_->maintain_expert_state();
@@ -49,7 +52,10 @@ void Program::maintain() {
 }
 
 // It settles a deferred round only when the SSD expert tier resizes (ProgramImpl::quiet_expert_tier).
-void Program::maintain_busy() { impl_->maintain_ram(false); }
+void Program::maintain_busy() {
+    impl_->interrupt_round();
+    impl_->maintain_ram(false);
+}
 
 void Program::start_ram_resize(std::uint64_t reserve_bytes, bool trim_host_tier) {
     impl_->start_ram_resize(reserve_bytes, trim_host_tier);
@@ -68,11 +74,13 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
 BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                           const SourceCandidate& source, ResumeState* resume,
                                           ExecutionUnitKind, std::uint32_t) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->start_binding(base, lane, source, resume);
 }
 
 ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->poll_context(cancellation);
 }
@@ -111,6 +119,7 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
 }
 
 bool Program::start_pause(SequenceHandle sequence, runtime::ExecutionTiming*) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->start_pause(sequence);
 }
@@ -120,12 +129,14 @@ std::uint32_t Program::pause_replay_tokens(SequenceHandle sequence) const noexce
 }
 
 ReplayProgress Program::advance_replay(SequenceHandle sequence, runtime::ExecutionTiming*) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->advance_replay(sequence);
 }
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming*,
                                          runtime::TokenMaskProvider* masks) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->advance_prefill(sequence, masks);
 }
@@ -136,6 +147,7 @@ bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandl
 
 PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences, runtime::ExecutionTiming*,
                                                     runtime::TokenMaskProvider* masks) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->advance_prefill_group(sequences, masks);
 }
@@ -150,6 +162,7 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
                                                        std::uint32_t row_stride,
                                                        std::span<const std::optional<std::uint32_t>>,
                                                        runtime::ExecutionTiming*) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->append_forced(sequences, row_major_tokens, row_stride);
 }
@@ -159,9 +172,13 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
     return impl_->commit(std::move(pending), decisions);
 }
 
-DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept { return impl_->discard(std::move(pending)); }
+DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
+    impl_->interrupt_round();
+    return impl_->discard(std::move(pending));
+}
 
 FinishResult Program::finish(SequenceHandle sequence) noexcept {
+    impl_->interrupt_round();
     impl_->settle_deferred_or_drop();
     return impl_->finish(sequence);
 }
@@ -169,6 +186,7 @@ FinishResult Program::finish(SequenceHandle sequence) noexcept {
 bool Program::can_finish_held(SequenceHandle sequence) const noexcept { return impl_->can_finish_held(sequence); }
 
 FinishResult Program::finish_held(SequenceHandle sequence) noexcept {
+    impl_->interrupt_round();
     impl_->settle_deferred_or_drop();
     return impl_->finish_held(sequence);
 }
@@ -176,13 +194,20 @@ FinishResult Program::finish_held(SequenceHandle sequence) noexcept {
 void Program::release_finished(SequenceHandle sequence) noexcept { impl_->release_finished(sequence); }
 
 AbortResult Program::abort(SequenceHandle sequence) noexcept {
+    impl_->interrupt_round();
     impl_->settle_deferred_or_drop();
     return impl_->abort(sequence);
 }
 
-void Program::fail_all_cleanup() noexcept { impl_->release_all(); }
+void Program::fail_all_cleanup() noexcept {
+    impl_->interrupt_round();
+    impl_->release_all();
+}
 
-bool Program::recover_after_failure() noexcept { return impl_->recover_after_failure(); }
+bool Program::recover_after_failure() noexcept {
+    impl_->interrupt_round();
+    return impl_->recover_after_failure();
+}
 
 void Program::shutdown_cleanup() noexcept {
     impl_->settle_deferred_or_drop();
@@ -194,6 +219,7 @@ void Program::shutdown_cleanup() noexcept {
 
 runtime::prefix_cache::PersistResult Program::attach_prefix_cache_file(const std::filesystem::path& path, std::string fingerprint,
                                                          const StartupObserver& observer) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->attach_prefix_cache_file(path, std::move(fingerprint), observer);
 }
@@ -201,11 +227,13 @@ runtime::prefix_cache::PersistResult Program::attach_prefix_cache_file(const std
 std::optional<runtime::prefix_cache::PersistResult> Program::prefix_shutdown_save() const { return impl_->prefix_shutdown_save(); }
 
 std::optional<runtime::prefix_cache::PersistResult> Program::save_prefix_cache_now(const CancellationView& abandoned) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->save_prefix_cache_now(abandoned);
 }
 
 ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options) {
+    impl_->interrupt_round();
     impl_->settle_deferred();
     return impl_->causal_score(std::move(prompt), first_target, options);
 }

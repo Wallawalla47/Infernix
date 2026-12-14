@@ -30,6 +30,11 @@ infernix_add_test(infernix_qwen4_tool_calls_test CPU
   LIBRARIES infernix_engine infernix_core infernix_grammar infernix::json
   NEEDS_SOURCE_DIR)
 
+# The decode round timings that choose draft lengths (round_timing.h): the draft-cost fit's gap bounds and the rows
+# rounds' plain-cycle probes, replaying candidates RX-69 and RX-71. CPU only.
+infernix_add_test(infernix_qwen4_round_timing_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_round_timing.cpp")
+
 infernix_add_test(infernix_qwen4_expert_cache_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
   LIBRARIES infernix_qwen4_calibrated_order

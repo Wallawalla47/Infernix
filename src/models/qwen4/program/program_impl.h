@@ -35,6 +35,7 @@
 #include "models/qwen4/expert_offload.h"
 #include "runtime/expert_offload/placement.h"
 #include "models/qwen4/program/calibrated_order.h"
+#include "models/qwen4/program/round_timing.h"
 #include "runtime/expert_offload/drafter_pool.h"
 #include "runtime/expert_offload/ram_monitor.h"
 #include "models/qwen4/program/ngram_volume.h"
@@ -1197,6 +1198,13 @@ public:
             deferred_.pending = false;
         }
     }
+
+    // A call between two decode rounds that is no part of their cycle: a prefill chunk or group, an admission or its
+    // context transaction, a forced append, a pause or replay, a finish or an abort, a score, a cache save, maintenance,
+    // recovery (Program forwards each), and a graph capture. The next round measures no cycle, so no estimate takes
+    // that call's time or an idle gap before it (RX-69: a first one-row cycle holding a 5 s idle gap kept the draft
+    // cost's prior through 160 rounds).
+    void interrupt_round() noexcept { round_interrupted_ = true; }
 
 private:
     // ---------------------------------------------------------------- VRAM monitor (design §19.3.7)
@@ -2408,39 +2416,28 @@ private:
     // choose_draft_length's choice as the lane's policy round `round` (1-based), without counting it.
     std::int32_t draft_length_at(const Lane& lane, std::uint64_t round) const;
 
-    // The cost of one draft in K = 0 rounds (design 11.3), learned online: consecutive one-row MTP
-    // rounds' start-to-start times (drafting, verification, commit and host work) against their
-    // drafter steps K, fit as t = a + b K by exponentially weighted least squares; a draft then costs
-    // b / a rounds. The probes (one draft more every kProbeInterval rounds) keep K varied. Until
-    // the fit has kCostMinRounds rounds of spread K (or when it is not positive), the measured prior
-    // kWidthCost stands. A cycle past kCostGapRatio predicted rounds held an idle gap and is skipped.
-    struct RoundCostFit {
-        double n = 0.0, k = 0.0, kk = 0.0, t = 0.0, kt = 0.0;
-    };
+    // The cost of one draft in K = 0 rounds (design 11.3), learned online from consecutive one-row MTP rounds'
+    // start-to-start cycles (drafting, verification, commit and host work) against their drafter steps K
+    // (RoundCostFit, round_timing.h); until it is determined, the measured prior kWidthCost stands.
     RoundCostFit round_cost_;
     Clock::time_point last_round_start_{};
     std::int32_t last_round_steps_ = -1; // -1: the previous round was not a one-row MTP round
-
-    // The fit's a and b (seconds, seconds per draft); false while it is not determined or positive.
-    [[nodiscard]] bool round_cost_fit(double& a, double& b) const noexcept {
-        const RoundCostFit& f = round_cost_;
-        const double spread   = f.n * f.kk - f.k * f.k;
-        if (f.n < kCostMinRounds || spread < kCostMinSpread * f.n * f.n) { return false; }
-        b = (f.n * f.kt - f.k * f.t) / spread;
-        a = (f.t - b * f.k) / f.n;
-        return a > 0.0 && b > 0.0;
-    }
+    // The one-row MTP cycles offered to round_cost_: taken, skipped as gaps, and dropped as interrupted (a call
+    // between the rounds, interrupt_round), reported every kCycleReport offers.
+    std::uint64_t cost_cycles_taken_ = 0, cost_cycles_gaps_ = 0, cost_cycles_interrupted_ = 0;
+    static constexpr std::uint64_t kCycleReport = 1024;
 
     [[nodiscard]] double width_cost() const noexcept {
         // The replay bench (INFERNIX_TMP_REPLAY_BENCH) keeps the prior: draft lengths then follow
         // acceptance only, so A/B arms replaying one greedy request run the same rounds.
         if (replay_clock_) { return kWidthCost; }
         double a = 0.0, b = 0.0;
-        return round_cost_fit(a, b) ? std::min(b / a, kCostMax) : kWidthCost;
+        return round_cost_.fit(a, b) ? std::min(b / a, kCostMax) : kWidthCost;
     }
 
     // At a decode round's start: the previous round's cycle when both are one-row MTP rounds (an
-    // n-gram round's width does not follow its drafter steps: not sampled).
+    // n-gram round's width does not follow its drafter steps: not sampled), and the cycles of the copy and tree
+    // rounds and of the rows rounds. None when a call between the two rounds interrupted the cycle (interrupt_round).
     void observe_round(Clock::time_point start, std::int32_t batch);
 
     // Copy and tree rounds by measured round time (design 11.3): one-row rounds' start-to-start cycles by
@@ -2452,7 +2449,6 @@ private:
     static constexpr std::size_t kCycleColumns       = 33;
     static constexpr double kTimeWeight              = 0.1;
     static constexpr std::uint32_t kTimeSamples      = 3;
-    static constexpr double kFirstCycleSeconds       = 0.5; // before any measurement, a longer cycle is a gap
     static constexpr double kTreeRoundSurcharge      = 0.2; // a tree round's verify, page copies and gather
     static constexpr double kTreeGainPrior           = 1.1; // a tree's tokens over its main chain's, before rounds
     // While the estimates decline DFlash2 trees, a probe verifies one anyway, so the gain and the tree rounds'
@@ -2472,7 +2468,7 @@ private:
     std::array<CycleTimes, 6> cycle_times_{};
     CycleKind last_kind_       = CycleKind::None; // the round's kind and columns, when it is a one-row round
     std::int32_t last_columns_ = 0;
-    bool round_captured_       = false; // a graph was captured since the last round's start (observe_round)
+    bool round_interrupted_    = false; // interrupt_round since the last round's start (observe_round)
     std::uint64_t copy_policy_rounds_ = 0;
     // Every lane's drafter rounds, and those with a copy available (a new request's starting point, copy_choice).
     double process_drafter_tokens_ = 0.0, process_drafter_columns_ = 0.0;
@@ -3730,13 +3726,8 @@ private:
     [[nodiscard]] double dflash_proposal_cost() const noexcept {
         return options_.resident_experts ? kResidentDFlashProposalCost : kDFlashProposalCost;
     }
-    // The online draft cost (width_cost): sample decay (about 50 rounds), the rounds and the share of
-    // K's variance (of the mean square) it needs, its ceiling, and the cycle that counts as a gap.
-    static constexpr double kCostDecay     = 0.98;
-    static constexpr double kCostMinRounds = 16.0;
-    static constexpr double kCostMinSpread = 0.02;
-    static constexpr double kCostMax       = 2.0;
-    static constexpr double kCostGapRatio  = 3.0;
+    // The online draft cost's ceiling (width_cost; its fit is RoundCostFit's).
+    static constexpr double kCostMax = 2.0;
     // Two-row rounds: at most 2 drafts per row, each costing kPairWidthCost plain two-row rounds
     // (C = 2 decode on the 5090, AIME prompts sampled: K = 1 and 2 rounds took 1.44 and 1.95 plain
     // two-row rounds; K = 3, 8 columns, took 3.1 and lost to plain decode; design 19.3.5).
@@ -3960,7 +3951,7 @@ private:
         double gain        = 0.0;                                   // the best drafting width's expected speed-up
         std::uint64_t rounds = 0, gated = 0, plain = 0;            // drafted rounds; gated ones; plain rounds by the gate
         std::uint64_t gain_rounds = 0;                             // drafted rounds in `gain` (restarts: rows_cost)
-        std::uint64_t measures = 0;                                // proposing rounds while the plain cycle is unmeasured
+        PlainCycleProbe probe;                                     // plain probes while the plain cycle is unmeasured
         std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};  // the widths chosen since the last report
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
@@ -3994,7 +3985,9 @@ private:
     // kRowsProbe-th round plain until its plain cycle has kTimeSamples: a plain cycle is measured only on a round that
     // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
     // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
-    // plain, 2026-12-08). Offloaded experts keep the gate they were measured with (2026-12-05/06).
+    // plain, 2026-12-08). A probe whose cycle a row change lost brings the next one earlier, and past
+    // PlainCycleProbe::kAttempts probes the row count keeps its prior (RX-71). Offloaded experts keep the gate they
+    // were measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows);
     // A rows round's drafts per row with --draft-tokens auto, after its proposal: the K in [least, most] that maximizes
     // the rows' expected tokens (a drafter row's from its drafts' calibrated probabilities, a copy row's from its

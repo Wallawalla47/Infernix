@@ -303,7 +303,7 @@ void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>&
         ++graph_set_.captured;
     } else {
         graph.executable.launch(s);
-        round_captured_ = true; // the cycle that holds it is not a round's (observe_round)
+        interrupt_round(); // the cycle that holds it is not a round's (observe_round)
         if (graph_set_.at_startup) {
             diagnostic("CUDA graph " + graph_label(graph) +
                            " captured at its first use: the startup capture did not "
