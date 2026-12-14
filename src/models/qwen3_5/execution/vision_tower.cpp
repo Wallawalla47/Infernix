@@ -10,6 +10,7 @@
 #include "infernix/ops/residual_add.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/softmax_attention.h"
+#include "infernix/ops/vision_patches.h"
 #include "infernix/ops/vision_pos_embed.h"
 
 #include <algorithm>
@@ -28,6 +29,8 @@ std::int32_t dim(std::uint64_t v) {
 }
 
 constexpr std::size_t kAlignment = 256;
+static_assert(kPreparedStillPatchSamples == static_cast<std::size_t>(ops::kStillPatchSamples) &&
+              kPreparedVisionPatchFeatures == 2 * kPreparedStillPatchSamples);
 
 void copy_host(const void* src, Tensor& dst, cudaStream_t stream) {
     if (dst.bytes() == 0) { return; }
@@ -55,7 +58,7 @@ Tensor columns_of(const Tensor& storage, std::int32_t columns) {
 } // namespace
 
 void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionParameters& parameters,
-                  const VisionItemControl& control, std::span<const std::uint16_t> patches,
+                  const VisionItemControl& control, const VisionPatchData& patches,
                   const VisionEmbedBuffers& buffers, Tensor& x, VisionWeightStream* weight_stream) {
     nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision,
                                   static_cast<std::uint64_t>(control.patch_count));
@@ -64,7 +67,17 @@ void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionP
     Tensor pos_indices  = buffers.pos_indices;
     Tensor pos_weights  = buffers.pos_weights;
     copy_host(control.position_ids.data(), position_ids, stream);
-    copy_host(patches.data(), patch_bf16, stream);
+    if (!patches.still.empty()) {
+        // A still's samples (a quarter of the words) cross the link once, into x: the projection writes x only after
+        // the expansion has read them (candidates RX-87).
+        if (patches.patch_count() != static_cast<std::size_t>(patch_bf16.ne[1]) || x.bytes() < patches.still.size()) {
+            throw std::logic_error("Vision embed: the still's samples do not fit their patches or x");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(x.data, patches.still.data(), patches.still.size(), cudaMemcpyHostToDevice, stream));
+        ops::vision_expand_still_patches(static_cast<const std::uint8_t*>(x.data), patch_bf16, stream);
+    } else {
+        copy_host(patches.bf16.data(), patch_bf16, stream);
+    }
     if (weight_stream != nullptr) { weight_stream->prelude_ready(stream); }
     project(patch_bf16, parameters.patch_embedding, x, buffers.patch_scratch, stream);
     ops::add_bias(parameters.patch_embedding_bias, x, stream);
@@ -243,7 +256,7 @@ VisionTowerPass::VisionTowerPass(DeviceContext& device, const VisionConfig& conf
         const VisionTowerItem& item = items_[i];
         const Tensor x              = layout_.items[i].x.bind(arena_);
         if (item.control == nullptr || static_cast<std::size_t>(x.ne[1]) != item.control->patch_count ||
-            item.patches.size() != item.control->patch_count * static_cast<std::size_t>(config_.patch_width()) ||
+            item.patches.patch_count() != item.control->patch_count ||
             item.output.dtype != DType::BF16 || item.output.ne[0] != parameters_.merger_fc2.weight.n ||
             static_cast<std::size_t>(item.output.ne[1]) != item.control->merged_count || !item.output.is_contiguous()) {
             throw std::invalid_argument("Vision pass item does not match its layout or output");

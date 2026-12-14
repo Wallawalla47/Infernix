@@ -18,6 +18,7 @@ set(infernix_op_tests
   gdn_gating_proj
   rope
   vision_pos_embed
+  vision_patches
   sampling
   scalar
   cast
@@ -57,6 +58,7 @@ set(infernix_op_family_cast elementwise)
 set(infernix_op_family_state_codec elementwise)
 set(infernix_op_family_prepare_ragged_prefix elementwise)
 set(infernix_op_family_rows elementwise)
+set(infernix_op_family_vision_patches elementwise)
 set(infernix_op_family_scatter elementwise)
 set(infernix_op_family_scatter_bf16_batch elementwise)
 set(infernix_op_family_target_logprobs sampling)

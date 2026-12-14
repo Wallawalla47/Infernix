@@ -1239,10 +1239,11 @@ has a 32,768 merged-token envelope (131,072 raw patches); the effective Vision l
 `min(--max-context, 32768)`. There is no fixed image/video item-count limit: item count is admitted
 through aggregate source-byte, decoded-pixel, raw-patch, Vision-token, and live-memory budgets.
 
-Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
-pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media
-in later requests reuses the exact immutable BF16 patch input; concurrent identical misses use one
-single-flight build. `--media-cache-mib` bounds LRU-retained payloads, while
+Media cache misses run as independent decode → resize → patch-pack tasks on a bounded host worker
+pool (a video's patches as BF16 words; an image's as its 8-bit samples, a quarter of the bytes, which
+the GPU expands to the same words). Prepared payloads are keyed by SHA-256 of the acquired bytes plus
+modality, so repeated media in later requests reuses the exact immutable patch input; concurrent
+identical misses use one single-flight build. `--media-cache-mib` bounds LRU-retained payloads, while
 `--media-live-mib` bounds every cache-, request-, or runtime-referenced payload. Cache eviction does
 not invalidate a request reference, and live bytes are returned only when the final reference is
 released. A request-level preparation gate derived from the live limit prevents concurrent partial

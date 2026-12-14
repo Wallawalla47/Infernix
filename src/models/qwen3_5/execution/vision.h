@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "models/qwen3_5/frontend/vision_patches.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/vision_prefill.h"
@@ -30,7 +31,7 @@ struct PinnedVisionResult;
 struct VisionOverlayWindowStats;
 
 struct VisionItemView {
-    std::span<const std::uint16_t> patches;
+    qwen3_5::VisionPatchData patches;
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 

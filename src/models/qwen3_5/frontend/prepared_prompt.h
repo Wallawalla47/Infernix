@@ -4,6 +4,7 @@
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include "models/qwen3_5/frontend/frontend.h"
+#include "models/qwen3_5/frontend/vision_patches.h"
 #include "runtime/speculative/ngram_proposer.h"
 
 #include <array>
@@ -21,7 +22,6 @@ namespace frontend {
 struct ToolCallOutputContract;
 }
 
-inline constexpr std::size_t kPreparedVisionPatchFeatures = 3ULL * 2ULL * 16ULL * 16ULL;
 inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
 // Aggregate prompt capacity and one-item execution capacity are intentionally distinct. Multiple
 // media items are retained by one prepared prompt but pass through the Vision tower sequentially.
@@ -33,9 +33,12 @@ inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
 
 struct PreparedMediaPayload {
-    // Exact row-major BF16 input consumed by the Vision patch projection.
+    // The Vision patch projection's input in one of its two forms (VisionPatchData): a video's exact row-major BF16
+    // words, or a still's 8-bit samples.
     std::unique_ptr<std::uint16_t[]> patches;
     std::size_t patch_elements = 0;
+    std::unique_ptr<std::uint8_t[]> samples;
+    std::size_t sample_bytes = 0;
 
     [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
         return {patches.get(), patch_elements};
@@ -44,6 +47,11 @@ struct PreparedMediaPayload {
     [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
         return {patches.get(), patch_elements};
     }
+
+    [[nodiscard]] std::span<std::uint8_t> mutable_samples() noexcept { return {samples.get(), sample_bytes}; }
+
+    [[nodiscard]] VisionPatchData data() const noexcept { return {span(), {samples.get(), sample_bytes}}; }
+    [[nodiscard]] std::size_t patch_count() const noexcept { return data().patch_count(); }
 };
 
 enum class PromptModality : std::uint8_t {

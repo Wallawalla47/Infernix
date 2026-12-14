@@ -67,7 +67,7 @@ std::size_t payload_bytes(const PreparedMedia& media) {
         std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
         throw std::overflow_error("prepared media patch byte count overflows size_t");
     }
-    return media.payload->patch_elements * sizeof(std::uint16_t);
+    return media.payload->data().bytes();
 }
 
 std::uint32_t resolve_threads(std::uint32_t requested) {
@@ -240,14 +240,15 @@ struct MediaPreprocessCache::Impl {
     }
 
     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
-    allocate_payload(std::size_t elements, const PreparationControl& control) {
+    allocate_payload(std::size_t elements, const PreparationControl& control, bool still) {
         if (elements == 0) {
             throw std::invalid_argument("prepared media patch allocation must be nonzero");
         }
-        if (elements > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
+        const std::size_t element_bytes = still ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
+        if (elements > std::numeric_limits<std::size_t>::max() / element_bytes) {
             throw std::overflow_error("prepared media patch allocation overflows size_t");
         }
-        const std::size_t bytes = elements * sizeof(std::uint16_t);
+        const std::size_t bytes = elements * element_bytes;
         if (bytes > state->account->limit) {
             throw RequestError(
                 RequestErrorKind::MediaBudgetExceeded,
@@ -268,9 +269,14 @@ struct MediaPreprocessCache::Impl {
 
         qwen3_5::PreparedMediaPayload* payload = nullptr;
         try {
-            payload                 = new qwen3_5::PreparedMediaPayload();
-            payload->patches        = std::make_unique<std::uint16_t[]>(elements);
-            payload->patch_elements = elements;
+            payload = new qwen3_5::PreparedMediaPayload();
+            if (still) {
+                payload->samples      = std::make_unique<std::uint8_t[]>(elements);
+                payload->sample_bytes = elements;
+            } else {
+                payload->patches        = std::make_unique<std::uint16_t[]>(elements);
+                payload->patch_elements = elements;
+            }
         } catch (...) {
             delete payload;
             state->account->release(bytes);
@@ -301,7 +307,12 @@ MediaPreprocessCache::~MediaPreprocessCache() = default;
 
 std::shared_ptr<qwen3_5::PreparedMediaPayload>
 MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationControl& control) {
-    return impl_->allocate_payload(elements, control);
+    return impl_->allocate_payload(elements, control, false);
+}
+
+std::shared_ptr<qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::allocate_still_payload(std::size_t samples, const PreparationControl& control) {
+    return impl_->allocate_payload(samples, control, true);
 }
 
 MediaPreparationPermit

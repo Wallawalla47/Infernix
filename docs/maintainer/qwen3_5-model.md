@@ -449,7 +449,11 @@ LMDeploy, mlx-vlm, TGI; vLLM, SGLang and TensorRT-LLM composite over a backgroun
 frames with alpha are composited over white. It then resizes to
 merge-aligned dimensions, normalizes RGB and packs BF16 patch rows. Each row contains
 `3 * 2 * 16 * 16 = 1536` values in the defined channel/temporal/spatial order. Images repeat their
-frame to supply the temporal pair.
+frame to supply the temporal pair: an image's prepared payload keeps each patch's 768 samples
+(channel-major 16 × 16 rows, `frontend/vision_patches.h`) and the tower uploads them into the item's
+residual buffer, where `ops::vision_expand_still_patches` writes both planes' words with the same
+normalization (v / 127.5 − 1, each step correctly rounded in FP32), bit for bit the frontend's former
+rows; a video's payload is its BF16 rows (since 2026-12-14, candidates RX-87).
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
 of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated

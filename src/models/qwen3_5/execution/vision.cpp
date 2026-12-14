@@ -307,8 +307,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     const auto tokens64                       = control.merged_count;
     nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision,
                                    static_cast<std::uint64_t>(patches64));
-    if (item.patches.size() !=
-        checked_mul(patches64, dimension(config_.patch_width()), "patch elements")) {
+    if (item.patches.patch_count() != patches64) {
         throw std::invalid_argument("Vision processor patch buffer has invalid shape");
     }
     if (output.dtype != DType::BF16 || output.ne[0] != parameters_.merger_fc2.weight.n ||
@@ -404,12 +403,9 @@ VisionPrefillSession::VisionPrefillSession(
         }
         const Tensor output =
             VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
-        const std::size_t patch_elements = checked_mul(
-            control.patch_count, static_cast<std::size_t>(context_.config().patch_width()),
-            "item patch elements");
         const auto& payload = prompt_.media_payloads[use.prepared_item_index];
         if (output.bytes() > workspace_plan_.handoff_capacity_bytes || !payload ||
-            payload->patch_elements != patch_elements) {
+            payload->patch_count() != control.patch_count) {
             throw std::invalid_argument("Vision suffix item storage has an invalid shape");
         }
         previous_end  = use.end;
@@ -481,7 +477,7 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
             // Revoke that binding before enqueueing any work, including a failed encode.
             handoff_.owner_ = nullptr;
             ++handoff_.generation_;
-            context_.encode(VisionItemView{payload->span(), &control}, output, workspace_,
+            context_.encode(VisionItemView{payload->data(), &control}, output, workspace_,
                             workspace_plan_);
             timers_.back().record_stop();
         }

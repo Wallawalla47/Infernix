@@ -122,18 +122,16 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
             const qwen3_5::VisionItemControl& control = plan.control->items[index];
             const std::size_t prepared_index          = prepared_begin + index;
             const qwen3_5::VisionItem& source         = prompt.vision_items.at(prepared_index);
-            const std::size_t patch_elements =
-                control.patch_count * static_cast<std::size_t>(config.patch_width());
             const auto& payload = prompt.media_payloads.at(prepared_index);
             if (source.patch_begin != control.patch_begin || payload == nullptr ||
-                payload->patch_elements != patch_elements) {
+                payload->patch_count() != control.patch_count) {
                 throw std::invalid_argument("overlay item patch payload has an invalid shape");
             }
             Tensor output = VisionContext::bind_output(lease_span, window_plan,
                                                        control.merged_count);
 
             if (index != first_control) { stream.reset(device.stream); }
-            context.encode(VisionItemView{payload->span(), &control}, output, lease_span,
+            context.encode(VisionItemView{payload->data(), &control}, output, lease_span,
                            window_plan, &stream);
 
             const std::size_t embedding_bytes = output.bytes();

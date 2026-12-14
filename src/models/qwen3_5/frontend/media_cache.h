@@ -106,8 +106,12 @@ public:
     MediaPreprocessCache(const MediaPreprocessCache&)            = delete;
     MediaPreprocessCache& operator=(const MediaPreprocessCache&) = delete;
 
+    // A payload of `elements` BF16 words (a video), or of `samples` bytes (a still's samples, VisionPatchData),
+    // reserved against the live-byte capacity until its last holder lets it go.
     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control);
+    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    allocate_still_payload(std::size_t samples, const PreparationControl& control);
 
     [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control) const;
 

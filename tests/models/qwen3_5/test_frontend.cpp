@@ -175,14 +175,27 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
-float bf16_value(std::uint16_t bits) {
-    return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16U);
-}
-
 std::uint16_t bf16_bits(float value) {
     std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
     bits += 0x7fffU + ((bits >> 16U) & 1U);
     return static_cast<std::uint16_t>(bits >> 16U);
+}
+
+// A still's prepared samples as the projection's words (ops::vision_expand_still_patches: both temporal planes,
+// v / 127.5 - 1 rounded to BF16), so image checks read the words the tower projects.
+std::vector<std::uint16_t> expand_still(std::span<const std::uint8_t> samples) {
+    std::vector<std::uint16_t> words(samples.size() * 2);
+    for (std::size_t p = 0; p < samples.size() / 768; ++p) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            for (std::size_t t = 0; t < 2; ++t) {
+                for (std::size_t yx = 0; yx < 256; ++yx) {
+                    words[p * 1536 + c * 512 + t * 256 + yx] =
+                        bf16_bits(static_cast<float>(samples[p * 768 + c * 256 + yx]) / 127.5F - 1.0F);
+                }
+            }
+        }
+    }
+    return words;
 }
 
 std::string read_file(const char* path) {
@@ -414,8 +427,6 @@ infernix::PromptInput image_input() {
     input.messages.push_back(std::move(message));
     return input;
 }
-
-bool near(float actual, float expected) { return std::abs(actual - expected) < 1.0e-6F; }
 
 constexpr std::array<std::uint8_t, 32> kGradientDigest{
     0x1e, 0x8c, 0xd9, 0x22, 0x40, 0xfa, 0x10, 0x62, 0x7b, 0x60, 0x86, 0x8e, 0xe9, 0x66, 0x41, 0xa2,
@@ -1803,12 +1814,15 @@ int test_text_and_image_prepare(const Frontend& frontend) {
                 "image frontend MRoPE positions are incorrect");
         }
     }
-    const std::span<const std::uint16_t> image_patches =
-        prepared_data.media_payloads.size() == 1 && prepared_data.media_payloads.front()
-            ? prepared_data.media_payloads.front()->span()
-            : std::span<const std::uint16_t>{};
+    // A still keeps its samples (candidates RX-87), no BF16 words.
+    const bool still_payload = prepared_data.media_payloads.size() == 1 && prepared_data.media_payloads.front() &&
+                               prepared_data.media_payloads.front()->span().empty() &&
+                               prepared_data.media_payloads.front()->data().still.size() == 16 * 768;
+    const std::vector<std::uint16_t> image_words =
+        still_payload ? expand_still(prepared_data.media_payloads.front()->data().still) : std::vector<std::uint16_t>{};
+    const std::span<const std::uint16_t> image_patches = image_words;
     failures += check(
-        image_patches.size() == 16 * 1536 && prepared_data.prepare.raw_patches == 16 &&
+        still_payload && image_patches.size() == 16 * 1536 && prepared_data.prepare.raw_patches == 16 &&
             prepared_data.prepare.vision_tokens == 4 && prepared_data.identity.reusable &&
             prepared_data.identity.rewrite_checkpoint &&
             prepared_data.identity.rewrite_checkpoint->kind ==
@@ -4272,6 +4286,8 @@ int test_invalid_media_classification() {
 }
 
 int test_media_cache_reuses_immutable_payload() {
+    // A still's payload is its 8-bit samples (candidates RX-87): 768 bytes a patch, a quarter of the BF16 words.
+    constexpr std::size_t kStillBytes = 16 * infernix::models::qwen3_5::kPreparedStillPatchSamples;
     const Frontend frontend = make_frontend(resources());
     auto first              = frontend.prepare(image_input());
     auto second             = frontend.prepare(image_input());
@@ -4279,12 +4295,12 @@ int test_media_cache_reuses_immutable_payload() {
     const auto& second_data = FrontendFactory::inspect(second);
     int failures            = check(
         first_data.prepare.media_cache_misses == 1 && first_data.prepare.media_cache_hits == 0 &&
-            first_data.prepare.built_patch_bytes == 16 * 1536 * sizeof(std::uint16_t),
+            first_data.prepare.built_patch_bytes == kStillBytes,
         "first media preparation did not publish one cache miss");
     failures += check(
         second_data.prepare.media_cache_hits == 1 && second_data.prepare.media_cache_misses == 0 &&
             second_data.prepare.built_patch_bytes == 0 &&
-            second_data.prepare.reused_patch_bytes == 16 * 1536 * sizeof(std::uint16_t),
+            second_data.prepare.reused_patch_bytes == kStillBytes,
         "second media preparation did not use the prepared-media cache");
     failures +=
         check(first_data.media_payloads.size() == 1 && second_data.media_payloads.size() == 1 &&
@@ -4292,7 +4308,7 @@ int test_media_cache_reuses_immutable_payload() {
               "cache hit did not share the immutable per-item patch payload");
     const infernix::MediaCacheSummary cache = frontend.media_cache_summary();
     failures += check(cache.entries == 1 && cache.misses == 1 && cache.hits == 1 &&
-                          cache.retained_bytes == 16 * 1536 * sizeof(std::uint16_t) &&
+                          cache.retained_bytes == kStillBytes &&
                           cache.live_bytes == cache.retained_bytes &&
                           cache.preprocess_threads >= 1 && cache.preprocess_threads <= 16,
                       "Frontend media-cache accounting does not describe the retained payload");
@@ -4307,8 +4323,8 @@ int test_media_payload_outlives_frontend_cache() {
     }
     const auto& data = FrontendFactory::inspect(survivor);
     return check(data.media_payloads.size() == 1 && data.media_payloads.front() &&
-                     data.media_payloads.front()->patch_elements == 16 * 1536 &&
-                     near(bf16_value(data.media_payloads.front()->span().front()), -1.0F),
+                     data.media_payloads.front()->patch_count() == 16 &&
+                     data.media_payloads.front()->data().still.front() == 0, // a black pixel: -1
                  "request-pinned media payload did not survive its Frontend cache owner");
 }
 

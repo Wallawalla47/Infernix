@@ -59,8 +59,7 @@ void ProgramImpl::vision_reserve(Lane& lane, std::shared_ptr<const VisionAdmissi
         for (std::size_t k = 0; k < vision->control.items.size(); ++k) {
             const auto& payload = prompt.media_payloads.at(first + k);
             const auto& control = vision->control.items[k];
-            if (!payload || payload->patch_elements !=
-                                control.patch_count * static_cast<std::size_t>(parameters_.model.config().vision->patch_width())) {
+            if (!payload || payload->patch_count() != control.patch_count) {
                 throw std::invalid_argument("Qwen4: a Vision item's patches do not match its grid");
             }
             vision->payloads.push_back(payload);
@@ -200,7 +199,7 @@ void ProgramImpl::vision_step(Lane& lane) {
             patches.push_back(control.patch_count);
             const Tensor output(static_cast<std::byte*>(v.handoff.data) + 2ULL * out * column, DType::BF16,
                                 {out, static_cast<std::int32_t>(control.merged_count)});
-            items.push_back({.patches = v.payloads[k]->span(), .control = &control, .output = output});
+            items.push_back({.patches = v.payloads[k]->data(), .control = &control, .output = output});
             column += control.merged_count;
         }
         v.layout = std::make_unique<vx::VisionPassLayout>(vx::plan_vision_pass(config, *parameters_.vision, patches));

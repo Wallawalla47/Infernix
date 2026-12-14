@@ -12,6 +12,7 @@
 #include "core/tensor.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/execution/parameters.h"
+#include "models/qwen3_5/frontend/vision_patches.h"
 #include "models/qwen3_5/program/vision_control.h"
 
 #include <cstddef>
@@ -49,10 +50,11 @@ struct VisionMergerBuffers {
 };
 
 // Uploads the item's (pageable) patches and control arrays on `stream`, then x = patch projection
-// + bias + bilinear position embedding. x: BF16 [H, P]. With a weight stream, the projection waits
+// + bias + bilinear position embedding. x: BF16 [H, P]. A still's samples are uploaded into x's storage and
+// expanded into `patches` there (the projection then overwrites x). With a weight stream, the projection waits
 // for the streamed prelude weights (the uploads overlap it).
 void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionParameters& parameters,
-                  const VisionItemControl& control, std::span<const std::uint16_t> patches,
+                  const VisionItemControl& control, const VisionPatchData& patches,
                   const VisionEmbedBuffers& buffers, Tensor& x, VisionWeightStream* weight_stream = nullptr);
 
 // One encoder layer in place on x: LN, fused QKV + bias, 2-D RoPE, non-causal attention per
@@ -71,7 +73,7 @@ void vision_merge(cudaStream_t stream, const VisionConfig& config, const VisionP
 
 // One item of a pass: its pageable patches, its control plan and its caller-owned output.
 struct VisionTowerItem {
-    std::span<const std::uint16_t> patches;
+    VisionPatchData patches;
     const VisionItemControl* control = nullptr;
     Tensor output; // BF16 [out, V]
 };

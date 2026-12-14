@@ -250,6 +250,25 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
     cursor += local;
 }
 
+// A still's patch as its samples (VisionPatchData): each channel's 16 x 16 rows, in order; the device expands them
+// to append_patch's words for two copies of the image (ops::vision_expand_still_patches).
+void append_still_patch(const media::decode::Image& image, int grid_y, int grid_x, std::span<std::uint8_t> out,
+                        std::size_t& cursor) {
+    if (cursor > out.size() || out.size() - cursor < kPreparedStillPatchSamples) {
+        throw std::logic_error("Vision still patch writer exceeded its allocation");
+    }
+    std::uint8_t* destination = out.data() + cursor;
+    for (int channel = 0; channel < 3; ++channel) {
+        for (int y = 0; y < kPatch; ++y) {
+            const std::uint8_t* source =
+                image.rgb.data() +
+                (static_cast<std::size_t>(grid_y * kPatch + y) * image.width + grid_x * kPatch) * 3 + channel;
+            for (int x = 0; x < kPatch; ++x) { *destination++ = source[static_cast<std::size_t>(x) * 3]; }
+        }
+    }
+    cursor += kPreparedStillPatchSamples;
+}
+
 void add_budget(PreprocessStats& stats, const VisionItem& item);
 void enforce_media_item_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
@@ -289,23 +308,23 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, std::uint32_t max_lo
     add_budget(item_stats, out.item);
     enforce_media_item_resource_limits(item_stats, options);
     request_budget.claim(out.item);
-    const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
-    out.payload                = cache.allocate_payload(elements, control);
+    // A still keeps its samples, a quarter of the BF16 words (candidates RX-87).
+    const std::size_t samples = static_cast<std::size_t>(gh) * gw * kPreparedStillPatchSamples;
+    out.payload               = cache.allocate_still_payload(samples, control);
     resize_bicubic(image, size, control);
     std::size_t cursor = 0;
-    const std::vector<const media::decode::Image*> frames{&image, &image};
     for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
         check_preparation_control(control);
         for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
             for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
                 for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
-                    append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
-                                 out.payload->mutable_span(), cursor);
+                    append_still_patch(image, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
+                                       out.payload->mutable_samples(), cursor);
                 }
             }
         }
     }
-    if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
+    if (cursor != samples) { throw std::logic_error("Vision patch writer left a short payload"); }
     return out;
 }
 
@@ -1112,7 +1131,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             stop_preparation.store(true, std::memory_order_relaxed);
             continue;
         }
-        if (!media.payload || media.payload->patch_elements % kPatchFeatures != 0) {
+        if (!media.payload || media.payload->patch_count() == 0) {
             preparation_error = std::make_exception_ptr(
                 std::logic_error("preprocessed patch buffer is not row aligned"));
             stop_preparation.store(true, std::memory_order_relaxed);
@@ -1120,7 +1139,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         }
         VisionItem item  = std::move(media.item);
         item.patch_begin = patch_cursor;
-        item.patch_count = media.payload->patch_elements / kPatchFeatures;
+        item.patch_count = media.payload->patch_count();
         patch_cursor += item.patch_count;
         try {
             PreprocessStats item_stats;
@@ -1133,7 +1152,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             stop_preparation.store(true, std::memory_order_relaxed);
             continue;
         }
-        stats.patch_bytes += media.payload->patch_elements * sizeof(std::uint16_t);
+        stats.patch_bytes += media.payload->data().bytes();
         items.push_back(std::move(item));
         output.media_payloads.push_back(std::move(media.payload));
     }
