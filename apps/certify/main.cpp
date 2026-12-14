@@ -701,6 +701,13 @@ int run_verify(Options options) {
 // publisher's model code run in exact arithmetic. PREFIX.json holds the tokens and positions, PREFIX.f32 the
 // logits rows (little-endian binary32, one vocabulary-sized row per position, in order).
 int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t every) {
+    // Before anything loads or any output is created (RX-140): position r predicts token r + 1, so the first scored
+    // position, every - 1, needs tokens > every; with none the vocabulary width below was a division by zero.
+    if (every == 0) { throw std::invalid_argument("--every must be positive"); }
+    if (tokens <= every) {
+        throw std::invalid_argument("--tokens " + std::to_string(tokens) + " scores no position at --every " +
+                                    std::to_string(every) + ": --tokens must exceed --every");
+    }
     if (options.out.empty()) { throw std::invalid_argument("capture needs --out"); }
     refuse_output_collisions(options, {".f32", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
@@ -708,6 +715,13 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
     exact.design                 = false;
     infernix::Engine engine(reference_engine(exact, std::max(tokens, 2U)));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
+    for (const certify::Window& window : windows) {
+        if (selected(options, window.index) && window.tokens.size() < tokens) {
+            throw std::invalid_argument("window " + std::to_string(window.index) + " holds " +
+                                        std::to_string(window.tokens.size()) + " tokens, fewer than --tokens " +
+                                        std::to_string(tokens));
+        }
+    }
     std::ofstream logits_out(std::filesystem::path(options.out.string() + ".f32"), std::ios::binary | std::ios::trunc);
     if (!logits_out) { throw std::runtime_error("cannot write " + options.out.string() + ".f32"); }
     json sequences = json::array();
@@ -719,6 +733,10 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
         // Scored position r predicts token r + 1.
         for (std::uint32_t r = every - 1; r + 1 < tokens; r += every) { score.logits_positions.push_back(r); }
         const infernix::ScoreResult scored = engine.score_tokens(input, 1, score);
+        if (scored.logits.empty() || scored.logits.size() % score.logits_positions.size() != 0) {
+            throw std::runtime_error("window " + std::to_string(window.index) + ": " + std::to_string(scored.logits.size()) +
+                                     " logits for " + std::to_string(score.logits_positions.size()) + " positions");
+        }
         vocab = scored.logits.size() / score.logits_positions.size();
         logits_out.write(reinterpret_cast<const char*>(scored.logits.data()),
                          static_cast<std::streamsize>(scored.logits.size() * sizeof(float)));
