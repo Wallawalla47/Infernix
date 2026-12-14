@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace infernix::models::inkling2 {
@@ -170,6 +171,18 @@ std::uint64_t image_prefix_key(std::uint64_t cumulative, const PromptImage& imag
     return mix64(key, words.size());
 }
 
+// A cancelled or expired request stops at the next stage boundary: on entry, after the template is rendered, after
+// tokenization, between images and an image's cell rows, and before the prefix keys (candidates EA-15). Null: none.
+void check_control(const PreparationControl* control, std::string_view stage) {
+    if (control == nullptr) { return; }
+    if (control->cancellation.requested()) {
+        throw RequestError(RequestErrorKind::Cancelled, "inference request was cancelled during " + std::string(stage));
+    }
+    if (control->deadline != Clock::time_point{} && Clock::now() >= control->deadline) {
+        throw RequestError(RequestErrorKind::QueueTimeout, "inference request expired during " + std::string(stage));
+    }
+}
+
 } // namespace
 
 struct Frontend::Impl {
@@ -284,9 +297,11 @@ struct Frontend::Impl {
     }
 
     // The tokens a render takes once its images are expanded (the context check), from the images' geometry.
-    [[nodiscard]] std::vector<std::int32_t> geometry_cells(std::span<const OwnedMedia* const> media) const {
+    [[nodiscard]] std::vector<std::int32_t> geometry_cells(std::span<const OwnedMedia* const> media,
+                                                           const PreparationControl* control = nullptr) const {
         std::vector<std::int32_t> out;
         for (const OwnedMedia* item : media) {
+            check_control(control, "image geometry");
             const MediaGeometry g = image_geometry(*item);
             const ImageCells c    = image_cells(g.width, g.height, *vision, max_cells, item->image_max_long_side);
             if (c.over_budget && item->image_resize_policy == ImageResizePolicy::RejectOversized) {
@@ -347,7 +362,9 @@ struct Frontend::Impl {
 
     // The render before image expansion (one placeholder an image), its images in `media`.
     [[nodiscard]] Rendered render(const PromptInput& input, std::size_t max_tokens,
-                                  std::vector<const OwnedMedia*>& media) const {
+                                  std::vector<const OwnedMedia*>& media,
+                                  const PreparationControl* control = nullptr) const {
+        check_control(control, "prompt preparation");
         const Json ctx = context(input, media);
         text::TemplateOutput rendered;
         try {
@@ -357,6 +374,7 @@ struct Frontend::Impl {
         } catch (const std::exception& error) {
             throw std::invalid_argument(std::string("chat template: ") + error.what());
         }
+        check_control(control, "tokenization");
         Rendered out;
         // The answer's opener's two tokens follow the rendered text: its encoding takes the rest of `max_tokens`.
         const std::size_t opener = input.options.open_answer ? 2U : 0U;
@@ -489,16 +507,6 @@ Frontend::Rendered Frontend::render(const PromptInput& input, std::size_t max_to
 
 namespace {
 
-// A cancelled or expired request stops between images and between an image's cell rows.
-void check_control(const PreparationControl& control) {
-    if (control.cancellation.requested()) {
-        throw RequestError(RequestErrorKind::Cancelled, "inference request was cancelled during image preparation");
-    }
-    if (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline) {
-        throw RequestError(RequestErrorKind::QueueTimeout, "inference request expired during image preparation");
-    }
-}
-
 // The prompt's length past the context limit, as the Engine reports it (`limit` = max_context + 1 bounds the
 // tokenization: a render that reached it is "more than").
 [[noreturn]] void context_exceeded(std::size_t tokens, std::uint32_t max_context, bool exact) {
@@ -511,24 +519,25 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     const auto start  = Clock::now();
     const auto limit  = static_cast<std::size_t>(impl_->max_context) + 1U;
     std::vector<const OwnedMedia*> media;
-    Rendered rendered = impl_->render(input, limit, media);
+    Rendered rendered = impl_->render(input, limit, media, &control);
     const auto encoded = Clock::now();
+    check_control(&control, "prompt preparation");
     const bool exact   = rendered.ids.size() < limit;
     if (rendered.ids.size() > impl_->max_context) { context_exceeded(rendered.ids.size(), impl_->max_context, exact); }
     auto data = std::make_unique<PreparedPromptData>();
     if (!media.empty()) {
         // The expanded length from the images' geometry first (an overlong prompt fails before any pixel decode).
-        const std::vector<std::int32_t> cells = impl_->geometry_cells(media);
+        const std::vector<std::int32_t> cells = impl_->geometry_cells(media, &control);
         std::size_t total                      = rendered.ids.size() - media.size();
         for (const std::int32_t c : cells) { total += static_cast<std::size_t>(c); }
         if (total > impl_->max_context) { context_exceeded(total, impl_->max_context, exact); }
         const auto media_start = Clock::now();
         std::vector<std::int32_t> processed_cells;
         for (const OwnedMedia* item : media) {
-            check_control(control);
+            check_control(&control, "image preparation");
             PromptImage image;
             image.image = process_image(*item, *impl_->vision, impl_->max_cells,
-                                        [&] { check_control(control); });
+                                        [&] { check_control(&control, "image preparation"); });
             processed_cells.push_back(image.image.cells());
             data->stats.media_bytes += item->bytes.size();
             data->stats.raw_patches += static_cast<std::uint64_t>(image.image.cells()) * impl_->vision->merge *
@@ -551,6 +560,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     // The rendered effort (context()): "none" for an explicit none, or thinking turned off without an effort.
     data->gate_thinking = input.options.reasoning_effort ? *input.options.reasoning_effort != ReasoningEffort::None
                                                          : input.options.enable_thinking != false;
+    check_control(&control, "prefix preparation");
     // The prefix cache's keys: each image's content key accumulated into every block at or past its first token's.
     {
         namespace pc         = runtime::prefix_cache;
@@ -559,7 +569,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             // The cumulative key of the images through each one, and then each block's: the last image begun before its end.
             std::uint64_t through = 0;
             for (const PromptImage& image : data->images) {
-                check_control(control);
+                check_control(&control, "prefix preparation");
                 through = image_prefix_key(through, image);
                 data->image_prefix_keys.push_back(through);
             }
@@ -579,15 +589,16 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     return PreparedPrompt(std::move(data));
 }
 
-std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl&) const {
+std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     const auto limit = static_cast<std::size_t>(impl_->max_context) + 1U;
     std::vector<const OwnedMedia*> media;
-    const Rendered rendered = impl_->render(input, limit, media);
+    const Rendered rendered = impl_->render(input, limit, media, &control);
+    check_control(&control, "prompt preparation");
     const bool exact        = rendered.ids.size() < limit;
     std::size_t total       = rendered.ids.size();
     if (!media.empty() && total <= impl_->max_context) {
         total -= media.size();
-        for (const std::int32_t c : impl_->geometry_cells(media)) { total += static_cast<std::size_t>(c); }
+        for (const std::int32_t c : impl_->geometry_cells(media, &control)) { total += static_cast<std::size_t>(c); }
     }
     if (total > impl_->max_context) { context_exceeded(total, impl_->max_context, exact); }
     return static_cast<std::uint32_t>(total);

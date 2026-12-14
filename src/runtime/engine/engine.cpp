@@ -604,6 +604,19 @@ std::uint64_t EngineHost::kept_bytes() const noexcept {
 
 namespace {
 
+// PreparationControl's contract (types.h) for every family, at the Engine's entry and return: a request that is cancelled
+// or expired before or during its preparation is refused even where its frontend has no checkpoint for the stage it
+// was in (candidates EA-15).
+void check_preparation_control(const PreparationControl& control) {
+    if (control.cancellation.requested()) {
+        throw RequestError(RequestErrorKind::Cancelled, "inference request was cancelled during prompt preparation");
+    }
+    if (control.deadline != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() >= control.deadline) {
+        throw RequestError(RequestErrorKind::QueueTimeout, "inference request expired during prompt preparation");
+    }
+}
+
 // Process settings every start applies first.
 void prepare_process(const EngineOptions& options) {
     // Before any host thread starts: a throttled process runs every one of them slower.
@@ -685,8 +698,10 @@ Engine& Engine::operator=(Engine&&) noexcept = default;
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    check_preparation_control(control);
     return impl_->with_frontend([&](const auto& frontend) {
         auto prepared      = frontend.prepare(std::move(input), control);
+        check_preparation_control(control);
         PromptSummary info = prepared.summary();
         info.thinking_close_tokens = frontend.thinking_close_tokens();
         const SamplingMode sampling_mode =
@@ -832,8 +847,11 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
 
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->with_frontend(
+    check_preparation_control(control);
+    const std::uint32_t tokens = impl_->with_frontend(
         [&](const auto& frontend) { return frontend.count_tokens(std::move(input), control); });
+    check_preparation_control(control);
+    return tokens;
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {

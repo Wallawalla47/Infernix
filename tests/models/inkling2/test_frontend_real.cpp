@@ -25,12 +25,14 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -356,6 +358,35 @@ int main() {
         }
         check(context_error, "a prompt past max_context is a context-length error");
         check(frontend.count_tokens(question) == plain.token_ids().size(), "count_tokens counts the prepared ids");
+        // Candidates EA-15: the preparation controls apply to text-only preparation and counting too (they were read
+        // only between images): an expired or cancelled request is refused with the matching error.
+        {
+            const infernix::PreparationControl expired{
+                .deadline = std::chrono::steady_clock::now() - std::chrono::seconds(1), .cancellation = {}};
+            const infernix::PreparationControl cancelled{.deadline     = {},
+                                                         .cancellation = infernix::CancellationView([] { return true; })};
+            const auto kind_of = [](auto&& call) -> std::optional<infernix::RequestErrorKind> {
+                try {
+                    call();
+                } catch (const infernix::RequestError& error) { return error.kind(); }
+                return std::nullopt;
+            };
+            check(kind_of([&] { (void)frontend.prepare(question, expired); }) == infernix::RequestErrorKind::QueueTimeout,
+                  "an expired text request is refused in preparation");
+            check(kind_of([&] { (void)frontend.count_tokens(question, expired); }) ==
+                      infernix::RequestErrorKind::QueueTimeout,
+                  "an expired text request is refused in counting");
+            check(kind_of([&] { (void)frontend.prepare(question, cancelled); }) == infernix::RequestErrorKind::Cancelled,
+                  "a cancelled text request is refused in preparation");
+            check(kind_of([&] { (void)frontend.count_tokens(question, cancelled); }) ==
+                      infernix::RequestErrorKind::Cancelled,
+                  "a cancelled text request is refused in counting");
+            const infernix::PreparationControl open{
+                .deadline = std::chrono::steady_clock::now() + std::chrono::hours(1), .cancellation = {}};
+            check(frontend.prepare(question, open).token_ids().size() == plain.token_ids().size() &&
+                      frontend.count_tokens(question, open) == plain.token_ids().size(),
+                  "a request within its deadline prepares and counts as without controls");
+        }
 
         // 4. Images (--vision): each image part's one placeholder becomes its cells' image tokens right after
         // <|content_image|>, in order; a placeholder typed in client text stays text; the context check counts the
