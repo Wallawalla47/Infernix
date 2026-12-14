@@ -148,6 +148,56 @@ def test_drifted_split_pattern_is_normalized_to_standard(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "split_fields, expected_invert",
+    [
+        ({"behavior": "Removed", "invert": False}, False),
+        ({"invert": False}, False),  # a missing behavior fails the runtime
+        ({"behavior": "Isolated", "invert": True}, False),
+        ({"behavior": "Isolated"}, None),  # a missing invert is false: left as it is
+    ],
+)
+def test_a_correct_regex_with_other_split_fields_is_normalized(tmp_path, split_fields, expected_invert):
+    tokenizer = {
+        "model": {"type": "BPE", "vocab": {"a": 0}},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": STD_QWEN_SPLIT_PATTERN}, **split_fields},
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+            ],
+        },
+    }
+    _write_text_resources(tmp_path, tokenizer, {})
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    split = json.loads(payloads[references["text"]["tokenizer.json"]])["pre_tokenizer"]["pretokenizers"][0]
+    assert split["pattern"]["Regex"] == STD_QWEN_SPLIT_PATTERN
+    assert split["behavior"] == "Isolated"
+    assert split.get("invert") is expected_invert
+
+
+def _preset(**extra):
+    return {"temperature": 0.6, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "presence_penalty": 0.0,
+            "frequency_penalty": 0.0, **extra}
+
+
+@pytest.mark.parametrize(
+    "penalty, accepted",
+    [(1, True), (1.0, True), (True, False), (False, False), ("1", False), (1.5, False), (None, False)],
+)
+def test_repetition_penalty_must_be_the_number_one(tmp_path, penalty, accepted):
+    _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": {"a": 0}}}, {})
+    sampling = tmp_path / "sampling.json"
+    sampling.write_text(
+        json.dumps({"thinking": _preset(repetition_penalty=penalty), "non_thinking": _preset()})
+    )
+    if accepted:
+        load_resources(tmp_path, vocab_size=4, overrides={"sampling.json": sampling})
+    else:
+        with pytest.raises(ValueError, match="repetition_penalty"):
+            load_resources(tmp_path, vocab_size=4, overrides={"sampling.json": sampling})
+
+
 def test_standard_tokenizer_assets_are_not_reserialized(tmp_path):
     tokenizer = {
         "model": {"type": "BPE", "vocab": {"a": 0}},

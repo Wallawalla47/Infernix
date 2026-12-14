@@ -73,6 +73,24 @@ def _pairs(values, label):
     return result
 
 
+def refuse_output_collisions(model_out: Path, ngram_out: Path) -> None:
+    """The model, its report and the n-gram volume (with the writer's staging name) are four distinct files.
+
+    Checked before conversion: a collision would otherwise show only after the model was written."""
+    names = {
+        "model": model_out,
+        "report": Path(str(model_out) + ".conversion.json"),
+        "n-gram volume": ngram_out,
+        "n-gram volume staging": ngram_out.with_name(ngram_out.name + ".tmp"),
+    }
+    seen: dict[str, str] = {}
+    for label, path in names.items():
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            raise ValueError(f"the {label} and the {seen[key]} are the same file: {path}")
+        seen[key] = label
+
+
 def _recipe_parts(value: str):
     """Split a FILE[:function] recipe reference.
 
@@ -353,6 +371,7 @@ def main(argv=None):
                 ngram_out = args.ngram_out or Path(str(args.out) + ".ngram")
                 if ngram_out.exists():
                     raise FileExistsError(f"n-gram volume already exists: {ngram_out}")
+                refuse_output_collisions(args.out, ngram_out)
                 model.config["ngram_table"]["volume_id"] = os.urandom(16).hex()
         else:
             if args.ngram_out is not None:
@@ -437,37 +456,52 @@ def main(argv=None):
             print(f"wrote {args.out}: {', '.join(refreshed)} refreshed from {refresh_path} "
                   f"({len(report['refresh']['objects'])} objects), {report['refresh']['seconds']:.1f}s", flush=True)
             return
-        report = convert(
-            model,
-            recipe,
-            args.out,
-            name=args.name,
-            provenance=provenance,
-            device=args.device,
-            rows_per_chunk=args.rows_per_chunk,
-            workers=args.workers,
-            max_buffered_bytes=args.max_buffered_bytes,
-            max_file_bytes=args.max_file_bytes,
-            progress=progress,
-            grafts=grafts,
-        )
-        print(
-            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
-            flush=True,
-        )
+        # The artifact embeds the volume's id, so it is published only once the volume exists: the volume is
+        # written when every object is ready, just before the model's files are published. A failure of
+        # either leaves neither behind.
+        volume_written = False
+        before_publish = None
         if is_qwen4 and ngram_out is not None:
             table = model.config["ngram_table"]
 
             def ngram_progress(index, total):
                 print(f"[ngram {index+1}/{total}]", flush=True)
 
-            qwen4.write_ngram_volume(
-                table_of(),
-                ngram_out,
-                bytes.fromhex(table["volume_id"]),
-                progress=ngram_progress,
+            def before_publish():
+                nonlocal volume_written
+                qwen4.write_ngram_volume(
+                    table_of(),
+                    ngram_out,
+                    bytes.fromhex(table["volume_id"]),
+                    progress=ngram_progress,
+                )
+                volume_written = True
+                print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+
+        try:
+            report = convert(
+                model,
+                recipe,
+                args.out,
+                name=args.name,
+                provenance=provenance,
+                device=args.device,
+                rows_per_chunk=args.rows_per_chunk,
+                workers=args.workers,
+                max_buffered_bytes=args.max_buffered_bytes,
+                max_file_bytes=args.max_file_bytes,
+                progress=progress,
+                grafts=grafts,
+                before_publish=before_publish,
             )
-            print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+        except BaseException:
+            if volume_written:
+                ngram_out.unlink(missing_ok=True)  # written by this run, for a model that was not published
+            raise
+        print(
+            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

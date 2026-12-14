@@ -136,7 +136,9 @@ When upstream republishes one component and keeps every other tensor (Qwen4-35B-
 other object of the existing artifact byte for byte. Give the recipe, components, sources and options
 the artifact was converted with (its `.conversion.json` records them): every refreshed object must
 keep its id, format, layout and shape, and each refreshed parameter its binding and Uses, or nothing
-is written. The new artifact keeps the existing directory, n-gram binding and grafts, records the
+is written. An object a kept parameter or kept Use also reads (an activation divisor shared between the
+drafter and the main model, for example) cannot be refreshed alone: name every component that reads
+it. The new artifact keeps the existing directory, n-gram binding and grafts, records the
 refresh under `provenance.refreshed`, and gets its own `artifact_id`. Several components are named
 with commas (`--refresh mtp,dflash2=ARTIFACT`); each must also be in `--components`.
 For NVIDIA's QAD 27B, whose export keeps the MTP decoder layer but omits its stem (`mtp.fc` and the
@@ -702,7 +704,11 @@ one file. Larger artifacts use an entry such as `models/my_qwen.ninfer` plus
 entry path to Infernix and keep all its recorded parts together. `--max-file-bytes` changes the limit.
 
 Conversion writes `models/my_qwen.ninfer.conversion.json` alongside the artifact, recording sources,
-methods, formats, component configs, files and timing. Existing output files are not overwritten.
+methods, formats, component configs, files and timing. Existing output files are not overwritten. The
+report is staged under a name of its own before the artifact is published, and a file already beside the
+artifact is never touched; a Qwen4 artifact's n-gram volume is written just before its model is
+published, so a failed conversion leaves neither. `--ngram-out` must not name the model, its report or
+the volume's own `.tmp` staging file.
 The report is useful for reproducing a recipe; the Engine reads the artifact itself.
 
 ```bash
@@ -720,8 +726,10 @@ Renaming moves a whole file set in place, for example a `.ninfer` artifact to `.
 take the new entry's names and the entry's file table is rewritten inside its existing directory
 space, so no payload moves. `--numbered` names the files as numbered shards instead,
 `my_qwen-00001-of-00003.infernix` (the entry, the file to open) to `my_qwen-00003-of-00003.infernix`.
-The conversion report follows; other sidecars (an n-gram volume, a saved expert state) are listed
-and keep their names.
+The conversion report follows, with only its `output` and `files` entries (the moved files' paths)
+updated; its provenance is copied as it is. The report is read and staged before anything moves, so an
+unreadable report refuses the rename and the set stays as it was. Other sidecars (an n-gram volume, a
+saved expert state) are listed and keep their names.
 
 Conversion rejects missing logical coverage, invalid source geometry, unsupported encodings and
 invalid method output. Actual Op

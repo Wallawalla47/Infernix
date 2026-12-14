@@ -139,7 +139,8 @@ Recipe `qwen3_8_flash_next_gsq_rco_iq3s` imports
   `mtp.*` tensors, `config.json` and the tokenizer files. `tools/convert/fetch_tensors.py` range-reads
   just those from
   [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) at a pinned
-  revision (~2.7 GB instead of the whole checkpoint). The drafter is re-quantized as in recipes
+  revision (~2.7 GB instead of the whole checkpoint; `--out` must not exist yet, and every file is staged
+  and moved into place only when the fetch is complete). The drafter is re-quantized as in recipes
   A-C, except that its routed experts are `q2_g64_fp16` instead of `q4_g64_fp16`. It only proposes
   tokens, so the outputs are unchanged, and MTP with n-gram drafts decodes about 3 % faster.
 - The vision tower comes from the repository's `mmproj` (BF16; unsloth's `mmproj-BF16.gguf` is the

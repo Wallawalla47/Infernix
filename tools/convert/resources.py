@@ -50,8 +50,11 @@ def validate_sampling(value: dict, path: Path) -> None:
         top_k = preset.get("top_k")
         if type(top_k) is not int or not 1 <= top_k <= 20:
             raise ValueError(f"{path}: {mode}.top_k must be an integer in [1,20]")
-        if preset.get("repetition_penalty", 1) != 1:
-            raise ValueError(f"{path}: {mode}.repetition_penalty must be 1 (the sampler has none)")
+        if "repetition_penalty" in preset:
+            # As the runtime: a JSON number (not a boolean) equal to 1.
+            penalty = preset["repetition_penalty"]
+            if isinstance(penalty, bool) or not isinstance(penalty, (int, float)) or penalty != 1:
+                raise ValueError(f"{path}: {mode}.repetition_penalty must be the number 1 (the sampler has none)")
 
 # Must stay byte-identical to kQwenSplitPattern in
 # src/models/qwen3_5/frontend/tokenizer.cpp: the runtime tokenizer validates
@@ -142,12 +145,19 @@ def _normalize_qwen_split(tokenizer: dict) -> bool:
     pattern = split.get("pattern")
     if not isinstance(pattern, dict):
         return False
-    if pattern.get("Regex") == STD_QWEN_SPLIT_PATTERN:
-        return False
-    pattern["Regex"] = STD_QWEN_SPLIT_PATTERN
-    split["behavior"] = "Isolated"
-    split["invert"] = False
-    return True
+    # The runtime (src/text/tokenizer.cpp validate_pipeline) requires the exact regex, behavior "Isolated" (a missing
+    # behavior fails) and invert false (missing is false), all of which its own splitting ignores.
+    changed = False
+    if pattern.get("Regex") != STD_QWEN_SPLIT_PATTERN:
+        pattern["Regex"] = STD_QWEN_SPLIT_PATTERN
+        changed = True
+    if split.get("behavior") != "Isolated":
+        split["behavior"] = "Isolated"
+        changed = True
+    if "invert" in split and split["invert"] is not False:
+        split["invert"] = False
+        changed = True
+    return changed
 
 
 def _normalize_added_decoder(tokenizer: dict, config: dict) -> bool:

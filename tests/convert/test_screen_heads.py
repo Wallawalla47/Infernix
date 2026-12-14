@@ -70,6 +70,38 @@ def test_screens_follow_every_other_parameter_and_leave_its_objects(tmp_path) ->
     assert torch.equal(model.parameters[OUTPUT_HEAD].source.values().reshape(VOCAB, HIDDEN), head)
 
 
+def _replacement(head: torch.Tensor):
+    return array_source(head.float().neg().to(torch.bfloat16), "replacement"), head.float().neg().to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_screens_follow_a_replaced_head_source(tmp_path, late) -> None:
+    # Recipe-first: the head's source is replaced before the screens are added; late (--override): after.
+    model, recipe, head = _model(tmp_path, proposal=True)
+    source, other = _replacement(head)
+    if not late:
+        recipe.assign("text/output_head", source=source)
+        recipe.assign("proposal/head", source=array_source(other[:4], "proposal replacement"))
+    add_screen_heads(recipe)
+    if late:
+        recipe.assign("text/output_head", source=source)
+        recipe.assign("proposal/head", source=array_source(other[:4], "proposal replacement"))
+    recipe.prepare(device="cpu")
+    assert torch.equal(model.parameters[OUTPUT_HEAD].source.values().reshape(VOCAB, HIDDEN), other)
+    assert torch.equal(model.parameters[PROPOSAL_HEAD].source.values().reshape(4, HIDDEN), other[:4])
+
+
+def test_screens_follow_a_head_whose_source_is_split_by_rows(tmp_path) -> None:
+    model, recipe, head = _model(tmp_path, proposal=False)
+    source, other = _replacement(head)
+    add_screen_heads(recipe)
+    recipe.assign("text/output_head", rows=(0, 3), source=source)
+    expected = torch.cat((other[:3], head[3:]))
+    mirrored = model.parameters[OUTPUT_HEAD].source
+    assert torch.equal(mirrored.values().reshape(VOCAB, HIDDEN), expected)
+    assert torch.equal(mirrored.values(2 * HIDDEN, 4 * HIDDEN).reshape(2, HIDDEN), expected[2:4])
+
+
 def test_screens_without_a_proposal_screen_the_lm_head_only(tmp_path) -> None:
     model, recipe, _ = _model(tmp_path, proposal=False)
     add_screen_heads(recipe)

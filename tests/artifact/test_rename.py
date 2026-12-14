@@ -111,6 +111,44 @@ def test_existing_target_leaves_the_set_unchanged(tmp_path, blocker):
     assert (tmp_path / blocker).read_bytes() == b"keep"
 
 
+def test_unreadable_report_refuses_before_anything_moves(tmp_path):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    (tmp_path / "model.ninfer.conversion.json").write_text('{"output": ')
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ArtifactError, match="conversion report"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_report_changes_only_the_moved_output_files(tmp_path):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    report_path = tmp_path / "model.ninfer.conversion.json"
+    parts = [str(old)] + [str(tmp_path / f"model.ninfer.part-{i:04d}") for i in (1, 2, 3)]
+    report_path.write_text(
+        json.dumps(
+            {
+                "output": str(old),
+                "files": [{"path": p, "payload_bytes": 1} for p in parts],
+                "provenance": {"draft": str(tmp_path / "draft-model.ninfer"), "note": "model.ninfer"},
+            }
+        )
+    )
+
+    rename(old, "model.infernix")
+
+    report = json.loads((tmp_path / "model.infernix.conversion.json").read_text())
+    new_parts = [str(tmp_path / "model.infernix")] + [
+        str(tmp_path / f"model.infernix.part-{i:04d}") for i in (1, 2, 3)
+    ]
+    assert report["output"] == new_parts[0]
+    assert [f["path"] for f in report["files"]] == new_parts
+    assert report["provenance"] == {"draft": str(tmp_path / "draft-model.ninfer"), "note": "model.ninfer"}
+
+
 def test_rejects_a_path_as_the_new_name(tmp_path):
     old = tmp_path / "model.ninfer"
     _sharded(old)

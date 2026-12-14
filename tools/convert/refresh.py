@@ -28,6 +28,7 @@ from tools.artifact.tensor_output import TensorOutput
 from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
 
 from .model import Model
+from .pipeline import publish_report, stage_report
 from .recipe import Recipe, WeightJob
 
 
@@ -98,7 +99,9 @@ def refresh(
     old_uses = sorted((u for u in old.uses if _in(u["parameter"], components)), key=json.dumps)
     if new_uses != old_uses:
         raise ValueError("the refreshed parameters' Uses differ from the artifact's")
-    auxiliary_ids = {ref["object"] for use in new_uses for ref in (use.get("auxiliaries") or {}).values()}
+    auxiliary_ids = {
+        object_id for use in new_uses for ref in (use.get("auxiliaries") or {}).values() for object_id in _object_ids(ref)
+    }
     auxiliaries = {spec.id: (spec, data) for spec, data in prepared.auxiliaries if spec.id in auxiliary_ids}
     if set(auxiliaries) != auxiliary_ids:
         raise ValueError("a refreshed Use names an auxiliary the recipe does not prepare")
@@ -114,6 +117,15 @@ def refresh(
     for name, binding in old.bindings.items():
         if name not in names and changed.intersection(_object_ids(binding)):
             raise ValueError(f"{name}: shares a refreshed object but is not refreshed")
+    # Nor may a kept Use's auxiliary (an activation divisor shared with a refreshed Use): rewriting it would
+    # change what the kept parameter computes while its binding and Use records stay the same.
+    for use in old.uses:
+        if _in(use["parameter"], components):
+            continue
+        for role, ref in (use.get("auxiliaries") or {}).items():
+            if changed.intersection(_object_ids(ref)):
+                raise ValueError(f"{use['parameter']}@{use['input']}/{role}: shares a refreshed auxiliary but is not "
+                                 "refreshed")
     preparation_seconds = time.perf_counter() - start
 
     specs = [
@@ -130,6 +142,24 @@ def refresh(
     }
     provenance = dict(old.provenance)
     provenance["refreshed"] = [*provenance.get("refreshed", []), record]
+    # The existing report, when present, carries the full conversion's record; the refresh adds its own.
+    old_report_path = Path(str(existing.path) + ".conversion.json")
+    report = json.loads(old_report_path.read_text(encoding="utf-8")) if old_report_path.exists() else {}
+    methods = {
+        job.spec.id: {
+            "object": job.spec.id,
+            "parameters": job.parameters,
+            "sources": job.sources,
+            "method": job.method_name,
+            "method_parameters": job.method_parameters,
+            "format": job.spec.format,
+            "layout": job.spec.layout,
+            "shape": job.spec.shape,
+        }
+        for job in jobs
+    }
+    if "methods" in report:
+        report["methods"] = [methods.get(m["object"], m) for m in report["methods"]]
     with ArtifactWriter(
         path,
         specs,
@@ -164,41 +194,21 @@ def refresh(
             {"path": str(path if i == 0 else path.parent / file.path), "payload_bytes": file.payload_bytes}
             for i, file in enumerate(writer.directory.files)
         ]
-        payload_bytes = writer.directory.payload_bytes
-
-    # The existing report, when present, carries the full conversion's record; the refresh adds its own.
-    old_report_path = Path(str(existing.path) + ".conversion.json")
-    report = json.loads(old_report_path.read_text(encoding="utf-8")) if old_report_path.exists() else {}
-    methods = {
-        job.spec.id: {
-            "object": job.spec.id,
-            "parameters": job.parameters,
-            "sources": job.sources,
-            "method": job.method_name,
-            "method_parameters": job.method_parameters,
-            "format": job.spec.format,
-            "layout": job.spec.layout,
-            "shape": job.spec.shape,
-        }
-        for job in jobs
-    }
-    if "methods" in report:
-        report["methods"] = [methods.get(m["object"], m) for m in report["methods"]]
-    report.update(
-        output=str(path),
-        provenance=provenance,
-        artifact_id=artifact_id,
-        files=files,
-        payload_bytes=payload_bytes,
-        refresh={**record, "device": str(device), "torch_version": torch.__version__,
-                 "preparation_seconds": preparation_seconds, "seconds": time.perf_counter() - start},
-    )
-    temporary = Path(str(report_path) + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            json.dump(report, stream, ensure_ascii=False, allow_nan=False, default=_json_default, indent=2)
-            stream.write("\n")
-        temporary.replace(report_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+        report.update(
+            output=str(path),
+            provenance=provenance,
+            artifact_id=artifact_id,
+            files=files,
+            payload_bytes=writer.directory.payload_bytes,
+            refresh={**record, "device": str(device), "torch_version": torch.__version__,
+                     "preparation_seconds": preparation_seconds, "seconds": time.perf_counter() - start},
+        )
+        # Staged before the writer publishes the artifact on leaving this block (see pipeline.stage_report).
+        staged = stage_report(report_path, report, _json_default)
+        try:
+            writer.finish()
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    publish_report(staged, report_path, path)
     return report

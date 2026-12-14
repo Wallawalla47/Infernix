@@ -6,6 +6,13 @@ the index, then each needed shard's safetensors header, and HTTP range-reads exa
 tensors into one local ``model.safetensors`` (bytes unchanged, SHA256 per tensor recorded), plus
 the small frontend files. The revision is pinned: every request names the commit.
 
+``--out`` must not exist (or be an empty directory): the whole set is staged in a fresh directory
+beside it and moved to ``--out`` only after every file is complete, so the result never mixes two
+revisions or a failed run's leftovers. Memory stays bounded whatever a tensor's size: a range is
+requested in pieces of at most REQUEST_BYTES and its body is read in blocks of BLOCK_BYTES, each
+written to its place in the file and hashed as it arrives. Every ranged response must be a 206 whose
+Content-Range is exactly the range asked for and whose body has exactly the requested length.
+
     python -m tools.convert.fetch_tensors --repo Qwen/Qwen3.8-Flash-Next-FP8 --revision SHA \
         --out DIR --pattern "mtp.*"
 """
@@ -17,7 +24,12 @@ from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import Path
+import re
+import shutil
 import struct
+import tempfile
+from typing import Iterator
+import urllib.error
 import urllib.request
 
 FRONTEND_FILES = (
@@ -25,24 +37,66 @@ FRONTEND_FILES = (
     "vocab.json", "merges.txt", "preprocessor_config.json", "video_preprocessor_config.json",
 )
 
+REQUEST_BYTES = 256 << 20  # the most one ranged request asks for
+BLOCK_BYTES = 1 << 20  # the most one read of a response body takes
+GAP_BYTES = 1 << 20  # tensors closer than this share a request
+
 
 def _url(repo: str, revision: str, name: str) -> str:
     return f"https://huggingface.co/{repo}/resolve/{revision}/{name}"
 
 
-def _get(url: str, first: int | None = None, last: int | None = None) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": "infernix-fetch"})
-    if first is not None:
-        request.add_header("Range", f"bytes={first}-{last}")
+def _ranged(url: str, first: int, last: int) -> Iterator[bytes]:
+    """The bytes ``first``..``last`` (inclusive) of ``url`` in blocks of at most BLOCK_BYTES.
+
+    Refuses a response that is not the 206 for exactly this range, or whose body is shorter or longer."""
+    request = urllib.request.Request(url, headers={"User-Agent": "infernix-fetch", "Range": f"bytes={first}-{last}"})
     with urllib.request.urlopen(request, timeout=120) as response:
-        data = response.read()
-    if first is not None and len(data) != last - first + 1:
-        raise IOError(f"{url}: range {first}-{last} returned {len(data)} bytes")
-    return data
+        status = getattr(response, "status", None)
+        if status != 206:
+            raise IOError(f"{url}: range {first}-{last} was answered with status {status}, not 206")
+        header = (response.headers.get("Content-Range") or "").strip()
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(?:\d+|\*)", header)
+        if match is None or (int(match.group(1)), int(match.group(2))) != (first, last):
+            raise IOError(f"{url}: range {first}-{last} was answered with Content-Range {header!r}")
+        remaining = last - first + 1
+        while remaining:
+            block = response.read(min(BLOCK_BYTES, remaining))
+            if not block:
+                raise IOError(f"{url}: range {first}-{last} ended {remaining} bytes short")
+            remaining -= len(block)
+            yield block
+        if response.read(1):
+            raise IOError(f"{url}: range {first}-{last} returned more bytes than requested")
+
+
+def _get(url: str, first: int | None = None, last: int | None = None) -> bytes:
+    """A whole small file, or (``first``, ``last``) a small range held in memory."""
+    if first is not None:
+        return b"".join(_ranged(url, first, last))
+    request = urllib.request.Request(url, headers={"User-Agent": "infernix-fetch"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return response.read()
 
 
 def fetch(repo: str, revision: str, out: Path, patterns: list[str], files: tuple[str, ...] = FRONTEND_FILES) -> dict:
-    out.mkdir(parents=True, exist_ok=True)
+    out = Path(out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise FileExistsError(f"{out} already exists and is not empty: fetch into a fresh directory")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=out.name + ".fetch-", dir=out.parent))
+    try:
+        manifest = _fetch_into(stage, repo, revision, patterns, files)
+        if out.exists():
+            out.rmdir()  # empty, checked above
+        stage.rename(out)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    return manifest
+
+
+def _fetch_into(stage: Path, repo: str, revision: str, patterns: list[str], files: tuple[str, ...]) -> dict:
     for name in files:
         try:
             data = _get(_url(repo, revision, name))
@@ -50,7 +104,7 @@ def fetch(repo: str, revision: str, out: Path, patterns: list[str], files: tuple
             if error.code == 404:
                 continue
             raise
-        (out / name).write_bytes(data)
+        (stage / name).write_bytes(data)
     index = json.loads(_get(_url(repo, revision, "model.safetensors.index.json")))
     wanted = sorted(name for name in index["weight_map"] if any(fnmatchcase(name, p) for p in patterns))
     if not wanted:
@@ -59,20 +113,19 @@ def fetch(repo: str, revision: str, out: Path, patterns: list[str], files: tuple
     for name in wanted:
         by_shard.setdefault(index["weight_map"][name], []).append(name)
     # Every tensor's place in the local file follows from the shards' headers, so the header is written
-    # first and each tensor's bytes stream into place: memory stays bounded by one request (256 MiB),
-    # whatever the selection's size (a 102 GB n-gram table).
+    # first and each tensor's bytes stream into place in order.
     header: dict = {}
-    plan: list[tuple[str, int, list[list[tuple[int, int, str]]]]] = []  # shard url, data base, groups
+    plan: list[tuple[str, int, list[list[tuple[int, int, str]]]]] = []  # shard, data base, groups
     offset = 0
     for shard, names in sorted(by_shard.items()):
         url = _url(repo, revision, shard)
         length = struct.unpack("<Q", _get(url, 0, 7))[0]
         info = json.loads(_get(url, 8, 8 + length - 1))
-        # Adjacent ranges are merged into one request.
+        # Nearby ranges share a request group.
         spans = sorted((info[n]["data_offsets"][0], info[n]["data_offsets"][1], n) for n in names)
         groups: list[list[tuple[int, int, str]]] = []
         for span in spans:
-            if groups and span[0] - groups[-1][-1][1] <= 1 << 20 and span[1] - groups[-1][0][0] <= 256 << 20:
+            if groups and span[0] - groups[-1][-1][1] <= GAP_BYTES and span[1] - groups[-1][0][0] <= REQUEST_BYTES:
                 groups[-1].append(span)
             else:
                 groups.append([span])
@@ -85,30 +138,51 @@ def fetch(repo: str, revision: str, out: Path, patterns: list[str], files: tuple
     encoded = json.dumps(header, separators=(",", ":")).encode()
     encoded += b" " * (-len(encoded) % 8)
     manifest = {"repo": repo, "revision": revision, "tensors": {}}
-    temporary = out / "model.safetensors.tmp"
-    with temporary.open("wb") as stream:
+    with (stage / "model.safetensors").open("wb") as stream:
         stream.write(struct.pack("<Q", len(encoded)))
         stream.write(encoded)
         for shard, base, groups in plan:
             url = _url(repo, revision, shard)
             for group in groups:
-                start, end = group[0][0], max(s[1] for s in group)
-                data = _get(url, base + start, base + end - 1)
-                for begin, finish, name in group:  # in local order: spans are sorted within a shard
-                    blob = data[begin - start : finish - start]
-                    manifest["tensors"][name] = {"shard": shard, "sha256": hashlib.sha256(blob).hexdigest()}
-                    stream.write(blob)
+                hashers = {name: hashlib.sha256() for _, _, name in group}
+                _stream_group(url, base, group, stream, hashers)
+                for name, hasher in hashers.items():
+                    manifest["tensors"][name] = {"shard": shard, "sha256": hasher.hexdigest()}
             print(f"{shard}: {sum(len(g) for g in groups)} tensors", flush=True)
-    temporary.replace(out / "model.safetensors")
-    (out / "fetch_manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        if stream.tell() != 8 + len(encoded) + offset:
+            raise IOError(f"model.safetensors is {stream.tell()} bytes, its header says {8 + len(encoded) + offset}")
+    (stage / "fetch_manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     return manifest
+
+
+def _stream_group(url: str, base: int, group: list[tuple[int, int, str]], stream, hashers: dict) -> None:
+    """Write each tensor of ``group`` (sorted spans of one shard's data) to ``stream`` in order, hashing it.
+
+    The covered range is requested in pieces of at most REQUEST_BYTES; bytes between tensors are dropped."""
+    start, end = group[0][0], max(span[1] for span in group)
+    first_open = 0  # tensors before it ended before the current block
+    for piece in range(start, end, REQUEST_BYTES):
+        piece_end = min(piece + REQUEST_BYTES, end)
+        position = piece
+        for block in _ranged(url, base + piece, base + piece_end - 1):
+            block_start, position = position, position + len(block)
+            while first_open < len(group) and group[first_open][1] <= block_start:
+                first_open += 1
+            for begin, finish, name in group[first_open:]:
+                if begin >= position:
+                    break
+                low, high = max(begin, block_start), min(finish, position)
+                if low < high:
+                    part = block[low - block_start : high - block_start]
+                    hashers[name].update(part)
+                    stream.write(part)
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", required=True)
     parser.add_argument("--revision", required=True, help="a commit SHA (pinned)")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True, help="a directory that does not exist yet")
     parser.add_argument("--pattern", action="append", default=[], help="fnmatch pattern of tensor names")
     args = parser.parse_args(argv)
     manifest = fetch(args.repo, args.revision, args.out, args.pattern or ["mtp.*"])

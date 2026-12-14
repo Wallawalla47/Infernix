@@ -8,6 +8,8 @@ from fnmatch import fnmatchcase
 from math import prod
 from typing import Sequence
 
+import torch
+
 from tools.artifact.layouts import encoded_size
 from tools.artifact.formats import (
     DirectFormat,
@@ -141,6 +143,29 @@ class Recipe:
         ]
         for input_name in parameter.inputs:
             self.policies[(name, input_name)] = "A16Only"
+
+    def effective_source(self, name: str) -> LogicalSource:
+        """The values ``name`` converts from under the recipe as it stands: the parameter's source, or the
+        sources the recipe's selections replaced it with (row ranges included), in logical order."""
+        selections = sorted(self.selections[name], key=lambda s: s.begin)
+        slices = [_slice_source(s.source, s.begin, s.end) for s in selections]
+        if len(slices) == 1:
+            return slices[0]
+        shape = self.model.parameters[name].shape
+
+        def read(begin: int, end: int) -> torch.Tensor:
+            parts, cursor = [], 0
+            for part in slices:
+                size = prod(part.shape)
+                low, high = max(begin, cursor), min(end, cursor + size)
+                if low < high:
+                    parts.append(part.values(low - cursor, high - cursor))
+                cursor += size
+            if not parts:
+                return slices[0].values(0, 0)
+            return torch.cat(parts) if len(parts) != 1 else parts[0]
+
+        return LogicalSource(shape, f"{name}(recipe sources: {', '.join(p.label for p in slices)})", read)
 
     def match(self, selectors: str | Sequence[str]) -> tuple[str, ...]:
         if isinstance(selectors, str):

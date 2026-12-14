@@ -53,11 +53,20 @@ class Graft:
             if not use["input"].startswith(prefix):
                 raise ValueError(f"{use['parameter']}@{use['input']}: a grafted drafter reads only its own inputs")
         objects = {object_id for binding in bindings.values() for object_id in _object_ids(binding)}
-        objects |= {ref["object"] for use in uses for ref in (use.get("auxiliaries") or {}).values()}
-        # Objects shared with the source's other parameters cannot move without them.
+        objects |= {
+            object_id for use in uses for ref in (use.get("auxiliaries") or {}).values() for object_id in _object_ids(ref)
+        }
+        # Objects shared with the source's other parameters or Uses cannot move without them.
         for name, binding in directory.bindings.items():
             if not name.startswith(prefix) and objects.intersection(_object_ids(binding)):
                 raise ValueError(f"{component}: shares an object with {name}; it cannot be grafted alone")
+        for use in directory.uses:
+            if use["parameter"].startswith(prefix):
+                continue
+            for ref in (use.get("auxiliaries") or {}).values():
+                if objects.intersection(_object_ids(ref)):
+                    raise ValueError(f"{component}: shares an object with the Use of {use['parameter']}; it cannot "
+                                     "be grafted alone")
         for object_id in objects:
             if not isinstance(artifact.object(object_id), TensorObject):
                 raise ValueError(f"{component}: {object_id} is not a tensor object")
@@ -92,20 +101,22 @@ class Graft:
         for old, new in ids.items():
             obj = self.artifact.object(old)
             specs.append(TensorSpec(new, tuple(obj.shape), obj.format, obj.layout))
-        bindings = {}
-        for name, binding in self.bindings.items():
+        def remap(binding: dict) -> dict:
+            # Whole-object and sliced (parts with ranges) bindings alike; each range is kept.
             binding = deepcopy(binding)
             if "object" in binding:
                 binding["object"] = ids[binding["object"]]
             else:
                 for part in binding["parts"]:
                     part["object"] = ids[part["object"]]
-            bindings[name] = binding
+            return binding
+
+        bindings = {name: remap(binding) for name, binding in self.bindings.items()}
         uses = []
         for use in self.uses:
             use = deepcopy(use)
-            for ref in (use.get("auxiliaries") or {}).values():
-                ref["object"] = ids[ref["object"]]
+            if use.get("auxiliaries"):
+                use["auxiliaries"] = {role: remap(ref) for role, ref in use["auxiliaries"].items()}
             uses.append(use)
         return specs, bindings, uses, [(new, old) for old, new in ids.items()]
 

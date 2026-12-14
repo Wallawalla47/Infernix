@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Callable, Sequence
 
@@ -29,6 +31,38 @@ def _json_default(value):
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"conversion report cannot serialize {type(value).__name__}")
+
+
+def stage_report(report_path: Path, report: dict, default=_json_default) -> Path:
+    """Write ``report`` to a new file this invocation owns beside ``report_path`` and return it.
+
+    The name is unique, so a file already there (a peer's staging file, an earlier run's leftover) is
+    neither opened nor removed. The file is removed again if writing it fails."""
+    descriptor, name = tempfile.mkstemp(prefix=report_path.name + ".", suffix=".tmp", dir=report_path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, ensure_ascii=False, allow_nan=False, default=default, indent=2)
+            stream.write("\n")
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def publish_report(staged: Path, report_path: Path, artifact: Path) -> None:
+    """Give the staged report its name (never replacing a file already there) and remove the staging file.
+
+    Called after the artifact is published; if the name has been taken meanwhile the staged report is kept
+    and named in the error, since the artifact itself is complete."""
+    try:
+        os.link(staged, report_path)
+    except OSError as error:
+        raise OSError(
+            f"{artifact} was written, but its report could not be published as {report_path} ({error}); "
+            f"the report is kept at {staged}"
+        ) from error
+    staged.unlink(missing_ok=True)
 
 
 class _BufferedObjectWriter:
@@ -104,9 +138,12 @@ def convert(
     max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
     progress: Callable[[int, int, WeightJob], None] | None = None,
     grafts: Sequence[Graft] = (),
+    before_publish: Callable[[], None] | None = None,
 ) -> dict:
     """``grafts``: components copied byte for byte from other artifacts (tools/convert/graft.py), after
-    the prepared objects."""
+    the prepared objects. ``before_publish``: called once every object is written and the report is staged, just
+    before the artifact's files are published; if it raises, nothing is published (a Qwen4 artifact's n-gram
+    volume, which the artifact names by id, is written there)."""
     path = Path(output)
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
@@ -275,20 +312,16 @@ def convert(
             for i, file in enumerate(writer.directory.files)
         ]
         report["payload_bytes"] = writer.directory.payload_bytes
-    report["seconds"] = time.perf_counter() - start
-    temporary = Path(str(report_path) + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            json.dump(
-                report,
-                stream,
-                ensure_ascii=False,
-                allow_nan=False,
-                default=_json_default,
-                indent=2,
-            )
-            stream.write("\n")
-        temporary.replace(report_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+        report["seconds"] = time.perf_counter() - start
+        # Staged before the writer publishes the model on leaving this block, so a report that cannot be
+        # written never leaves a published model behind.
+        staged = stage_report(report_path, report, _json_default)
+        try:
+            if before_publish is not None:
+                before_publish()
+            writer.finish()
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    publish_report(staged, report_path, path)
     return report

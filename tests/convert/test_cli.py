@@ -234,6 +234,27 @@ def test_cli_refresh_reconverts_one_component_and_copies_the_rest(tmp_path):
     assert not refused.exists()
 
 
+def test_cli_conversion_leaves_a_foreign_report_staging_file_alone(tmp_path):
+    source = _tiny_qwen3_5_source(tmp_path)
+    (source / "chat_template.jinja").write_text("{{ messages }}")
+    recipe = tmp_path / "recipe.py"
+    recipe.write_text(_VALUES_RECIPE, encoding="utf-8")
+    out = tmp_path / "model.infernix"
+    foreign = tmp_path / "model.infernix.conversion.json.tmp"
+    foreign.write_text("someone else's")
+
+    result = _convert(["--model", str(source), "--recipe", str(recipe), "--device", "cpu", "--out", str(out)])
+
+    assert result.returncode == 0, result.stderr
+    assert foreign.read_text() == "someone else's"
+    assert json.loads(Path(str(out) + ".conversion.json").read_text(encoding="utf-8"))["output"] == str(out)
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("model.")) == [
+        "model.infernix",
+        "model.infernix.conversion.json",
+        "model.infernix.conversion.json.tmp",
+    ]
+
+
 def _convert(arguments: list[str]) -> subprocess.CompletedProcess:
     root = Path(__file__).resolve().parents[2]
     return subprocess.run(
