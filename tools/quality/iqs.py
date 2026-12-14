@@ -337,22 +337,37 @@ def budgets(policy: Policy, floor: dict[str, float] | None) -> dict[str, float]:
         return fixed
     out = {m: max(fixed[m], policy.kappa * max(floor[m], 0.0)) for m in fixed}
     out["clipped_kl"] = policy.kappa * max(floor["clipped_kl"], 0.0)
+    if not all(math.isfinite(v) for v in out.values()):
+        raise Unusable(f"a budget that is not finite: {out}")
     return out
+
+
+def nonfinite_positions(arm: Arm) -> int:
+    """C0's count: the positions an arm scored with a nonfinite KL or NLL difference, or the count its run declares,
+    whichever is larger."""
+    counted = int(np.sum(~(np.isfinite(arm.kl) & np.isfinite(arm.dnll))))
+    return max(int(arm.meta.get("nonfinite", 0)), counted)
 
 
 def decide(arm: Arm, policy: Policy = POLICY, floor: dict[str, float] | None = None) -> dict:
     """Every criterion of one arm: estimate, bound, budget, verdict."""
     criteria = []
-    counted   = int(np.sum(~(np.isfinite(arm.kl) & np.isfinite(arm.dnll))))
-    nonfinite = max(int(arm.meta.get("nonfinite", 0)), counted)
+    nonfinite = nonfinite_positions(arm)
     criteria.append({"name": "C0 finite", "estimate": nonfinite, "bound": nonfinite, "budget": 0, "passed": nonfinite == 0})
     finite = np.isfinite(arm.kl) & np.isfinite(arm.dnll)
+    budget = budgets(policy, floor)
+    if not finite.any():
+        # Nothing finite to estimate (candidates RX-185): the failed C0 is the whole decision.
+        return {"arm": str(arm.prefix), "route": arm.meta.get("route"), "kv_dtype": arm.meta.get("kv_dtype"),
+                "fast_paths": arm.meta.get("load", {}).get("fast_paths", []), "positions": 0, "windows": 0,
+                "reference_top_mass": None, "noise_floor": floor, "estimate": {}, "bound": {}, "budget": budget,
+                "perplexity": None, "domains": {}, "criteria": criteria, "passed": False,
+                "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored}}
     arm_f = replace(arm, window=arm.window[finite], kl=arm.kl[finite], top_mass=arm.top_mass[finite],
                     flip=arm.flip[finite], dnll=arm.dnll[finite], position=arm.position[finite],
                     unit=arm.unit[finite])
     estimate = point(arm_f.kl, arm_f.flip, arm_f.dnll, policy.clip_kl)
     bound = bootstrap_bounds(arm_f, policy)
-    budget = budgets(policy, floor)
     for m in CERTIFIED:
         if m in budget:
             criteria.append({"name": LABELS[m], "estimate": estimate[m], "bound": bound[m], "budget": budget[m],
@@ -402,7 +417,15 @@ def floor_of(twin: Path | Sequence[Path] | None, scored: Path | None = None,
     arm = load_arm(twin, scored)
     if arm.meta.get("route") != "noise_twin":
         raise Unusable(f"{twin} is not a noise-twin run")
-    return point(arm.kl, arm.flip, arm.dnll, policy.clip_kl)
+    # The twin's measurement must be valid as an arm's (C0): an infinite KL in it would raise every budget it sets
+    # without bound and clip C4's to a permissive floor (candidates RX-184).
+    nonfinite = nonfinite_positions(arm)
+    if nonfinite:
+        raise Unusable(f"{twin}: the noise twin has {nonfinite} nonfinite positions, so it sets no floor")
+    floor = point(arm.kl, arm.flip, arm.dnll, policy.clip_kl)
+    if not all(math.isfinite(v) for v in floor.values()):
+        raise Unusable(f"{twin}: the noise twin's floor is not finite: {floor}")
+    return floor
 
 
 def print_decision(decision: dict) -> None:
@@ -422,9 +445,10 @@ def render_html(certificate: dict) -> str:
         rows.append(
             f"<tr><td>{html.escape(d.get('label', d['arm']))}</td><td>{html.escape(str(d.get('route')))}</td>"
             f"<td>{html.escape(str(d.get('kv_dtype')))}</td>"
-            + "".join(f"<td class=n>{d['bound'][m]:.3g} / {d['budget'][m]:.3g}</td>" if m in d["budget"]
-                      else "<td class=n>-</td>" for m in CERTIFIED)
-            + f"<td class=n>{d['perplexity']['ratio']:.5f} (&le; {d['perplexity']['ratio_bound']:.5f})</td>"
+            + "".join(f"<td class=n>{d['bound'][m]:.3g} / {d['budget'][m]:.3g}</td>"
+                      if m in d["budget"] and m in d["bound"] else "<td class=n>-</td>" for m in CERTIFIED)
+            + (f"<td class=n>{d['perplexity']['ratio']:.5f} (&le; {d['perplexity']['ratio_bound']:.5f})</td>"
+               if d["perplexity"] else "<td class=n>-</td>")
             + f"<td>{html.escape(worst['name']) if worst else ''}</td>"
             f"<td class={'p' if d['passed'] else 'f'}>{'PASS' if d['passed'] else 'FAIL'}</td></tr>")
     disclosures = "".join(

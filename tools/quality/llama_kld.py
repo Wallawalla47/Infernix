@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -71,7 +72,20 @@ def load(prefix: Path) -> Arm:
     declared = meta.get("rows")
     if declared is not None and int(declared) != data.shape[0]:
         raise ValueError(f"{path}: {data.shape[0]} position rows, the metadata declares {declared}")
+    # Coordinates and agreement as infernix-certify writes them (RX-181): finite nonnegative integers, one row per
+    # (chunk, position), same_top 0 or 1. The casts below would otherwise collapse fractional coordinates into one
+    # position and read NaN or 2 as an agreement.
+    for column, label in ((0, "chunk"), (1, "position")):
+        values = data[:, column]
+        if not (np.all(np.isfinite(values)) and np.all(values >= 0) and np.all(values == np.floor(values))
+                and np.all(values < 2.0 ** 31)):
+            raise ValueError(f"{path}: a {label} that is not a nonnegative integer")
+    if not np.all((data[:, 4] == 0) | (data[:, 4] == 1)):
+        raise ValueError(f"{path}: a same_top value other than 0 or 1")
     chunk = data[:, 0].astype(np.int64)
+    keys = chunk * (1 << 32) + data[:, 1].astype(np.int64)
+    if np.unique(keys).size != keys.size:
+        raise ValueError(f"{path}: a (chunk, position) pair appears in more than one row")
     digests = meta.get("chunk_digests")
     if digests is not None:
         chunks = np.unique(chunk)
@@ -95,7 +109,7 @@ def write_positions(prefix: Path, chunk, position, kld, p_diff, same_top, nll, n
 def point(arm: Arm) -> dict[str, float]:
     """The statistics as llama-perplexity prints them (its 99.9 % interpolates between order statistics)."""
     out = {"ppl": float(np.exp(arm.nll.mean())), "ln_ppl_ratio": float((arm.nll - arm.nll_base).mean()),
-           "mean_kld": float(arm.kld.mean()), "p999_kld": float(np.quantile(arm.kld, 0.999)),
+           "mean_kld": float(arm.kld.mean()), "p999_kld": _quantile(arm.kld, 0.999),
            "same_top": float(arm.same_top.mean())}
     if not np.isnan(arm.kld_top).any():
         out["mean_kld_top"] = float(arm.kld_top.mean())
@@ -111,9 +125,31 @@ def _weights(chunk: np.ndarray, resamples: int, seed: int) -> tuple[np.ndarray, 
 
 def _lerp(a: np.ndarray, b: np.ndarray, t: np.ndarray) -> np.ndarray:
     """NumPy's linear interpolation (numpy.lib._function_base_impl._lerp), so a draw's value is the point estimate's
-    arithmetic on the same neighbours."""
-    diff = b - a
-    return np.where(t >= 0.5, b - diff * (1 - t), a + diff * t)
+    arithmetic on the same neighbours; on finite neighbours the same bits. On the extended reals (an infinite KL, from a
+    masked token the reference gives mass: candidates RX-182) equal neighbours are their value, a neighbour of weight 0
+    does not take part, and an infinite neighbour of positive weight is the result (NumPy's arithmetic gives NaN for
+    inf - inf and inf * 0)."""
+    a, b, t = np.broadcast_arrays(np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64),
+                                  np.asarray(t, dtype=np.float64))
+    with np.errstate(invalid="ignore"):
+        diff = b - a
+        out = np.where(t >= 0.5, b - diff * (1 - t), a + diff * t)
+    out = np.where(t == 0, a, np.where(t == 1, b, out))
+    out = np.where(np.isinf(b) & np.isfinite(a) & (t > 0), b, out)
+    out = np.where(np.isinf(a) & np.isfinite(b) & (t < 1), a, out)
+    return np.where(a == b, a, out)
+
+
+def _quantile(values: np.ndarray, q: float) -> float:
+    """np.quantile's linear method (rank q (N - 1) between its two neighbours) through _lerp, so a point estimate,
+    its draws and their interval share one arithmetic; NaN when any value is NaN, as np.quantile."""
+    values = np.asarray(values, dtype=np.float64)
+    if np.isnan(values).any():
+        return float("nan")
+    ordered = np.sort(values)
+    rank = (ordered.size - 1) * q
+    low = np.floor(rank)
+    return float(_lerp(ordered[int(low)], ordered[int(np.ceil(rank))], rank - low))
 
 
 def _weighted_quantiles(values: np.ndarray, inverse: np.ndarray, weights: np.ndarray, q: float,
@@ -144,7 +180,15 @@ def resampled(arm: Arm, weights: np.ndarray, inverse: np.ndarray) -> dict[str, n
     counts = weights @ np.bincount(inverse, minlength=n).astype(np.float64)
 
     def mean(x):
-        return (weights @ np.bincount(inverse, weights=x, minlength=n)) / counts
+        # Per chunk sums, weighted by each draw: a chunk a draw did not take contributes nothing, even when its sum is
+        # not finite (0 * inf is NaN in the product: candidates RX-182); one it took contributes its whole sum.
+        sums = np.bincount(inverse, weights=x, minlength=n)
+        finite = np.isfinite(sums)
+        total = weights @ np.where(finite, sums, 0.0)
+        for unit in np.flatnonzero(~finite):
+            drawn = weights[:, unit] > 0
+            total[drawn] = total[drawn] + sums[unit]
+        return total / counts
 
     out = {"ppl": np.exp(mean(arm.nll)), "ln_ppl_ratio": mean(arm.nll - arm.nll_base), "mean_kld": mean(arm.kld),
            "p999_kld": _weighted_quantiles(arm.kld, inverse, weights, 0.999),
@@ -155,7 +199,7 @@ def resampled(arm: Arm, weights: np.ndarray, inverse: np.ndarray) -> dict[str, n
 
 
 def _interval(estimate: float, draws: np.ndarray) -> dict[str, float]:
-    return {"value": estimate, "low": float(np.quantile(draws, 0.025)), "high": float(np.quantile(draws, 0.975))}
+    return {"value": estimate, "low": _quantile(draws, 0.025), "high": _quantile(draws, 0.975)}
 
 
 def table(arm: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict[str, dict[str, float]]:
@@ -263,8 +307,22 @@ def printout_diff(ours: str, theirs: str) -> list[tuple[str, tuple | None, tuple
 
 
 def head(base: Path, chunks: int, out: Path) -> None:
-    """A base file of the first `chunks` chunks (llama-perplexity's KL mode scores every chunk its base holds)."""
-    with Path(base).open("rb") as f:
+    """A base file of the first `chunks` chunks (llama-perplexity's KL mode scores every chunk its base holds). OUT
+    must not be BASE under any name (candidates RX-183: opening it for writing truncated the input); it is written
+    beside itself and replaces OUT only once every requested row has been copied."""
+    base, out = Path(base), Path(out)
+    if out.exists() and os.path.samefile(base, out):
+        raise ValueError(f"{out} is the input {base}: write the head to another file")
+    partial = out.with_name(f"{out.name}.partial-{os.getpid()}")
+    try:
+        _write_head(base, chunks, partial)
+        os.replace(partial, out)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _write_head(base: Path, chunks: int, out: Path) -> None:
+    with base.open("rb") as f:
         magic = f.read(8)
         if magic != b"_logits_":
             raise ValueError(f"{base} is not a llama.cpp _logits_ file")
@@ -274,7 +332,7 @@ def head(base: Path, chunks: int, out: Path) -> None:
         tokens = f.read(4 * int(context) * int(total))
         row_bytes = 2 * (2 * ((int(vocab) + 1) // 2) + 4)
         rows = int(context) - 1 - int(context) // 2
-        with Path(out).open("wb") as g:
+        with out.open("wb") as g:
             g.write(magic + np.array([context, vocab, chunks], dtype="<i4").tobytes())
             g.write(tokens[: 4 * int(context) * chunks])
             remaining = rows * row_bytes * chunks

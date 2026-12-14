@@ -4,6 +4,7 @@ chunks, the weighted quantile, paired differences, and llama-perplexity's printo
 from __future__ import annotations
 
 import json
+import os
 
 import numpy as np
 import pytest
@@ -235,3 +236,87 @@ def test_a_printout_stands_for_an_engine_without_positions():
     assert p["mean_kld"]["value"] == 0.001 and p["mean_kld"]["high"] == pytest.approx(0.001 + 1.96e-4)
     assert p["same_top"]["value"] == pytest.approx(0.99) and np.isnan(p["p999_kld"]["low"])
     assert p["ln_ppl_ratio"]["value"] == pytest.approx(0.00123)
+
+
+def _hand_csv(tmp_path, name, rows, meta):
+    prefix = tmp_path / name
+    lines = [",".join(llama_kld.COLUMNS)] + [",".join(str(v) for v in row) for row in rows]
+    (tmp_path / f"{name}.positions.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (tmp_path / f"{name}.json").write_text(json.dumps(meta), encoding="utf-8")
+    return prefix
+
+
+@pytest.mark.parametrize("rows, match", [
+    # RX-181: a row count and a digest count that match, with coordinates or agreement the casts would mend.
+    ([(0, 0.2, 0.01, 0, 1, 2, 2, 0.01), (0, 0.7, 0.01, 0, 1, 2, 2, 0.01)], "position"),
+    ([(0, 0, 0.01, 0, 1, 2, 2, 0.01), (0, 0, 0.02, 0, 1, 2, 2, 0.02)], "more than one row"),
+    ([(0, 0, 0.01, 0, "nan", 2, 2, 0.01), (0, 1, 0.01, 0, 1, 2, 2, 0.01)], "same_top"),
+    ([(0, 0, 0.01, 0, 2, 2, 2, 0.01), (0, 1, 0.01, 0, 1, 2, 2, 0.01)], "same_top"),
+    ([(-1, 0, 0.01, 0, 1, 2, 2, 0.01), (-1, 1, 0.01, 0, 1, 2, 2, 0.01)], "chunk"),
+    ([(0, "nan", 0.01, 0, 1, 2, 2, 0.01), (0, 1, 0.01, 0, 1, 2, 2, 0.01)], "position"),
+])
+def test_malformed_coordinates_and_agreement_are_refused(tmp_path, rows, match):
+    prefix = _hand_csv(tmp_path, "bad", rows, {"rows": 2, "chunk_digests": ["a"]})
+    with pytest.raises(ValueError, match=match):
+        llama_kld.load(prefix)
+    good = [(0, 0, 0.01, 0, 1, 2, 2, 0.01), (0, 1, 0.01, 0, 0, 2, 2, 0.01)]
+    assert llama_kld.point(llama_kld.load(_hand_csv(tmp_path, "good", good, {"rows": 2, "chunk_digests": ["a"]})))[
+        "same_top"] == 0.5
+
+
+def test_quantile_is_numpys_on_finite_values():
+    # The one quantile the points, draws and intervals share gives np.quantile's bits on finite values.
+    rng = np.random.default_rng(7)
+    for n in (1, 2, 7, 1000):
+        values = rng.standard_normal(n) * 10.0 ** rng.integers(-6, 6, n)
+        for q in (0.0, 0.025, 0.5, 0.975, 0.999, 1.0):
+            assert llama_kld._quantile(values, q) == np.quantile(values, q)
+
+
+def test_an_infinite_kl_reaches_only_the_draws_that_take_it(tmp_path):
+    # RX-182: a masked token the reference gives mass has an infinite KL; a draw without its chunk stays finite, one
+    # with it is infinite, and no statistic becomes NaN.
+    arm = _arm(tmp_path, "masked", np.array([0.1, 0.3, 0.2, np.inf]), np.ones(4, dtype=bool), chunks=2)
+    weights = np.array([[2.0, 0.0], [0.0, 2.0], [1.0, 1.0]])
+    draws = llama_kld.resampled(arm, weights, arm.chunk)
+    assert draws["mean_kld"][0] == pytest.approx(0.2) and np.isinf(draws["mean_kld"][1:]).all()
+    assert np.isfinite(draws["p999_kld"][0]) and np.isinf(draws["p999_kld"][1:]).all()
+    assert np.isfinite(draws["ppl"]).all() and np.isfinite(draws["same_top"]).all()
+    assert np.isinf(llama_kld.point(arm)["p999_kld"]) and np.isinf(llama_kld.point(arm)["mean_kld"])
+    table = llama_kld.table(arm, resamples=64)
+    for metric in ("mean_kld", "p999_kld"):
+        assert not any(np.isnan(v) for v in table[metric].values()), (metric, table[metric])
+        assert np.isinf(table[metric]["value"]) and np.isinf(table[metric]["high"])
+
+
+def _base_file(path, context=8, vocab=5, chunks=3):
+    words = 2 * ((vocab + 1) // 2) + 4
+    rows = context - 1 - context // 2
+    path.write_bytes(b"_logits_" + np.array([context, vocab, chunks], "<i4").tobytes()
+                     + np.arange(context * chunks, dtype="<i4").tobytes()
+                     + np.arange(chunks * rows * words, dtype="<u2").tobytes())
+    return path.read_bytes()
+
+
+def test_head_never_truncates_its_input(tmp_path):
+    # RX-183: the input under its own name, a relative alias and a hard link are all refused before anything is
+    # written, and a head that cannot be completed publishes nothing.
+    base = tmp_path / "base.kld"
+    original = _base_file(base)
+    aliases = [base, tmp_path / "sub" / ".." / "base.kld"]
+    (tmp_path / "sub").mkdir()
+    link = tmp_path / "link.kld"
+    try:
+        os.link(base, link)
+        aliases.append(link)
+    except OSError:
+        pass
+    for alias in aliases:
+        with pytest.raises(ValueError, match="input"):
+            llama_kld.head(base, 2, alias)
+        assert base.read_bytes() == original
+    cut = tmp_path / "cut.kld"
+    cut.write_bytes(original[:-10])
+    with pytest.raises(ValueError, match="truncated"):
+        llama_kld.head(cut, 3, tmp_path / "out.kld")
+    assert not (tmp_path / "out.kld").exists() and sorted(p.name for p in tmp_path.iterdir() if "partial" in p.name) == []

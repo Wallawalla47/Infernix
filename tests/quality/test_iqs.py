@@ -370,3 +370,46 @@ def test_a_position_past_the_scored_list_is_unusable(tmp_path: Path) -> None:
     assert iqs.load_arm(arm, write_scored(tmp_path / "ok.json", {w: (10, [[1, 10]]) for w in range(8)})).kl.size == 80
     with pytest.raises(iqs.Unusable, match="past the 8 positions"):
         iqs.load_arm(arm, write_scored(tmp_path / "short.json", {w: (8, [[1, 8]]) for w in range(8)}))
+
+def test_a_nonfinite_noise_twin_sets_no_floor(tmp_path: Path) -> None:
+    # RX-184: a finite fast path that fails against a finite twin must not pass against a twin whose KL is infinite
+    # or which declares nonfinite rows.
+    rng = np.random.default_rng(21)
+    path = write_arm(tmp_path, "fast", *synthetic(rng, 32, 200, 5e-2, 0.002), windows=32)
+    finite_twin = write_arm(tmp_path / "t1", "twin", *synthetic(rng, 8, 200, 1e-4, 0.002), windows=8,
+                            route="noise_twin")
+    assert not iqs.decide(iqs.load_arm(path), FAST, iqs.floor_of(finite_twin))["passed"]
+    kl, flip, dnll = synthetic(rng, 8, 200, 1e-4, 0.002)
+    kl[[3, 900]] = np.inf
+    for twin in (write_arm(tmp_path / "t2", "twin", kl, flip, dnll, windows=8, route="noise_twin", nonfinite=2),
+                 write_arm(tmp_path / "t3", "twin", kl, flip, dnll, windows=8, route="noise_twin")):
+        with pytest.raises(iqs.Unusable, match="nonfinite"):
+            iqs.floor_of(twin)
+    declared = write_arm(tmp_path / "t4", "twin", *synthetic(rng, 8, 200, 1e-4, 0.002), windows=8,
+                         route="noise_twin", nonfinite=1)
+    with pytest.raises(iqs.Unusable, match="nonfinite"):
+        iqs.floor_of(declared)
+    with pytest.raises(iqs.Unusable, match="not finite"):
+        iqs.budgets(iqs.POLICY, {"mean_kl": np.inf, "flip_rate": 0.0, "p999_kl": 0.0, "clipped_kl": 0.0,
+                                 "mean_dnll": 0.0})
+
+
+def test_an_arm_with_nothing_finite_fails_c0_and_reports(tmp_path: Path) -> None:
+    # RX-185: every position nonfinite gives the failed C0 decision, not an IndexError; a partly nonfinite arm still
+    # fails C0 with its statistics; both render in a certificate.
+    rng = np.random.default_rng(22)
+    kl, flip, dnll = synthetic(rng, 16, 20, 1e-4, 0.001)
+    write_arm(tmp_path, "none", np.full(kl.size, np.inf), flip, dnll, windows=16, nonfinite=int(kl.size))
+    part = kl.copy()
+    part[:5] = np.nan
+    write_arm(tmp_path, "part", part, flip, dnll, windows=16, nonfinite=5)
+    none = iqs.decide(iqs.load_arm(tmp_path / "none"), FAST)
+    assert not none["passed"] and none["criteria"][0]["name"] == "C0 finite"
+    assert none["criteria"][0]["estimate"] == kl.size and len(none["criteria"]) == 1 and none["positions"] == 0
+    partly = iqs.decide(iqs.load_arm(tmp_path / "part"), FAST)
+    assert not partly["passed"] and partly["criteria"][0]["estimate"] == 5 and len(partly["criteria"]) > 1
+    plan = {"decisions": [{"label": "none", "arm": "none"}, {"label": "part", "arm": "part"}]}
+    (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    assert iqs.run_certificate(tmp_path / "plan.json", tmp_path / "cert", FAST) == 1
+    certificate = json.loads((tmp_path / "cert" / "certificate.json").read_text(encoding="utf-8"))
+    assert [d["label"] for d in certificate["decisions"]] == ["none", "part"] and not certificate["unusable"]
