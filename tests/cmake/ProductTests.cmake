@@ -146,7 +146,8 @@ set_tests_properties(infernix_launcher_option_coverage_test PROPERTIES TIMEOUT 6
 
 # A stand-in infernix-serve for the launcher's watchdog and web UI checks (docs/launcher.md).
 add_executable(infernix_launcher_fake_serve "${CMAKE_CURRENT_LIST_DIR}/../launcher_fake_serve.cpp")
-target_link_libraries(infernix_launcher_fake_serve PRIVATE infernix::json infernix::httplib Threads::Threads)
+target_link_libraries(infernix_launcher_fake_serve PRIVATE infernix_option_table infernix::json infernix::httplib
+                      Threads::Threads)
 if(WIN32)
   target_compile_definitions(infernix_launcher_fake_serve PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(infernix_launcher_fake_serve PRIVATE ws2_32)
