@@ -331,7 +331,9 @@ rounded. **A scoring fix, 2026-12-14 (RX-109, under the owner's rule of 2026-12-
 sum kept the winner's own unit beside terms below half its ulp, so a near-certain token reported 0 for -2.3e-8; it is
 now log1p of the sum without one occurrence of the maximum. Every reported log-probability may change in its last
 bits, and the change is systematic (the old sum dropped tail mass): on the 35B Dense8's default route over a 5K-word
-text at context 2,048, the mean NLL moved 1.96573096 -> 1.96573338 (+1.2e-6 relative).
+text at context 2,048, the mean NLL moved 1.96573096 -> 1.96573338 (+1.2e-6 relative). A change like this one raises
+`SCORING` in `tools/quality/certify.py` (2 since this fix), so a certification run makes its stored references, noise
+twins and design references again instead of reading ones scored the old way.
 
 Generation (`infernix --lossless`, `infernix-serve --lossless`; text requests, `--kv-dtype bf16`, no
 speculation; decode rounds as CUDA Graphs) runs the same layers in their cache form
