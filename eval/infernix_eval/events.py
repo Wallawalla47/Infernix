@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from .secrets import redact_text
+
 EVENT_SCHEMA_VERSION = 1
 
 
@@ -80,6 +82,10 @@ class EventSink:
         with self._lock:
             self._renderer.close()
             self._file.close()
+
+    def redact_text(self, text: str) -> str:
+        """Redact known secret values from text before it reaches any artifact."""
+        return redact_text(text, self._secrets)
 
     def _redact_event(self, event: RunEvent) -> RunEvent:
         data = event.to_dict()

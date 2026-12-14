@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from infernix_eval.backends.base import BackendRun, RunContext, WorkPlan
-from infernix_eval.backends.evalscope import EvalScopeBackend
+from infernix_eval.backends.evalscope import _DATASET_COUNTS, EvalScopeBackend
 from infernix_eval.config import JobConfig
 
 
@@ -174,6 +174,9 @@ class EvalScopeBackendTest(unittest.TestCase):
                 "run", job, job_dir, None, 1, threading.Event(), False, WorkPlan(5106)
             )
             subsets = [
+                {"name": name, "score": 0.5, "num": count}
+                for name, count in _DATASET_COUNTS["bfcl_v4"].items()
+            ] + [
                 {"name": "AGENTIC", "score": 0.4, "num": 1},
                 {"name": "MULTI_TURN", "score": 0.5, "num": 1},
                 {"name": "OVERALL", "score": 0.45, "num": 1},
@@ -271,11 +274,20 @@ class EvalScopeBackendTest(unittest.TestCase):
                 "run", job, job_dir, None, 1, threading.Event(), False, WorkPlan(1)
             )
             raw = {"bfcl_v4": {"score": 0.0, "num": 1, "metrics": []}}
+            failures = backend._prediction_failures(job_dir)
+            self.assertEqual(failures, [{"file": "predictions/model/bfcl.jsonl", "line": 1}])
             result = backend.normalize(
-                context, BackendRun(time.monotonic(), time.monotonic(), raw)
+                context,
+                BackendRun(
+                    time.monotonic(),
+                    time.monotonic(),
+                    raw,
+                    prediction_failures=len(failures),
+                ),
             )
             self.assertEqual(result.counts.completed, 1)
             self.assertEqual(result.counts.failed, 1)
+            self.assertEqual(result.status, "failed")
 
     def test_bfcl_task_snapshot_does_not_contain_serpapi_secret(self):
         backend = EvalScopeBackend()

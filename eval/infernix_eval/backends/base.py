@@ -44,6 +44,10 @@ class BackendRun:
     finished_monotonic: float
     raw_result: Any
     artifacts: list[Path] = field(default_factory=list)
+    # Wall-clock start of this attempt: a report file older than it was not produced by it.
+    started_wall: float = 0.0
+    # Failed requests audited from the backend's own records before any retention pruning.
+    prediction_failures: int = 0
 
     @property
     def duration_seconds(self) -> float:
@@ -59,3 +63,6 @@ class EvaluationBackend(Protocol):
     def plan(self, job: JobConfig, target: ResolvedTarget | None) -> WorkPlan: ...
     def run(self, context: RunContext, events: EventSink) -> BackendRun: ...
     def normalize(self, context: RunContext, run: BackendRun) -> DatasetResult: ...
+    def identify(self, job: JobConfig, target: ResolvedTarget | None) -> str | None:
+        """Live identity of the model behind the target, or None when it cannot be verified."""
+        ...

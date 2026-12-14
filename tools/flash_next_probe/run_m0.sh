@@ -34,10 +34,25 @@ nvcc -O3 -std=c++17 -arch=sm_120a tools/flash_next_probe/gpu_probe.cu -o "$build
 "$python" -m tools.flash_next.inspect_checkpoint "$checkpoint" --json "$out/source_facts.json" | tee "$out/source_facts.txt"
 "$python" -m tools.flash_next.a4_reference --json "$out/a4_vs_modelopt.json" | tee "$out/a4_vs_modelopt.txt"
 "$build/flash_next_gpu_probe" | tee "$out/gpu_probe.txt"
-# The link trains down at idle; sample it while the probe's copies run.
-( "$build/flash_next_gpu_probe" copy >/dev/null & sleep 1;
-  nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current,clocks.mem --format=csv; wait ) \
-  > "$out/pcie_under_load.txt"
+# The link trains down at idle; sample it while the probe's copies run. The sample is published
+# only if the load worker was still running when it was taken and then exited successfully.
+"$build/flash_next_gpu_probe" copy >/dev/null &
+load_pid=$!
+sleep 1
+if ! kill -0 "$load_pid" 2>/dev/null; then
+  load_status=0
+  wait "$load_pid" || load_status=$?
+  echo "PCIe load worker exited (status $load_status) before the link was sampled" >&2
+  exit 1
+fi
+nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current,clocks.mem --format=csv \
+  > "$out/pcie_under_load.txt.partial"
+if ! wait "$load_pid"; then
+  rm -f "$out/pcie_under_load.txt.partial"
+  echo "PCIe load worker failed; pcie_under_load.txt not written" >&2
+  exit 1
+fi
+mv "$out/pcie_under_load.txt.partial" "$out/pcie_under_load.txt"
 "$build/tests/infernix_flash_next_host_probe" | tee "$out/host_probe.txt"
 "$build/flash_next_nvme_probe" "$nvme_file" | tee "$out/nvme_probe.txt"
 echo "M0 outputs in $out"

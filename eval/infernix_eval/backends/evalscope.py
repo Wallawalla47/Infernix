@@ -6,6 +6,7 @@ import os
 import shutil
 import threading
 import time
+import urllib.request
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -212,6 +213,35 @@ class EvalScopeBackend:
             warnings=tuple(warnings),
         )
 
+    def identify(self, job: JobConfig, target: ResolvedTarget | None) -> str | None:
+        """Identity of the served model from the target's own ``/models`` listing.
+
+        The entry for the configured alias is returned as canonical JSON, including
+        any build facts the server reports (for Infernix: ``meta`` with the weight
+        size, parameter count, format and context). A server that reports nothing
+        beyond the alias, or cannot be reached, gives None: its provenance is then
+        unverified, never assumed from the alias alone.
+        """
+        del job
+        if target is None:
+            return None
+        request = urllib.request.Request(f"{target.config.base_url}/models")
+        if target.api_key:
+            request.add_header("Authorization", f"Bearer {target.api_key}")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                listing = json.loads(response.read().decode("utf-8"))
+            entries = listing.get("data") or []
+        except (OSError, ValueError, AttributeError):
+            return None
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("id") == target.config.model:
+                facts = {k: v for k, v in entry.items() if k not in {"created"}}
+                if set(facts) <= {"id", "object", "owned_by"}:
+                    return None  # an alias alone does not identify a build
+                return json.dumps(facts, sort_keys=True, ensure_ascii=False)
+        return None
+
     def run(self, context: RunContext, events: EventSink) -> BackendRun:
         if importlib.util.find_spec("evalscope") is None:
             raise RuntimeError("EvalScope is not installed")
@@ -240,7 +270,12 @@ class EvalScopeBackend:
             )
         )
         stop_poll = threading.Event()
-        run_started_wall = time.time()
+        # The attempt's start on the file system's own clock (a marker's modification time): reports and progress
+        # files older than it are an earlier attempt's. time.time() can run ahead of the coarser file timestamps, so a
+        # report this attempt writes at once could otherwise look older than its start.
+        marker = context.job_dir / "attempt-started"
+        marker.write_text(f"{time.time()}\n", encoding="utf-8")
+        run_started_wall = marker.stat().st_mtime
         poller = threading.Thread(
             target=self._poll_progress,
             args=(context, events, stop_poll, run_started_wall),
@@ -262,9 +297,19 @@ class EvalScopeBackend:
             encoding="utf-8",
         )
         artifacts = [task_path, raw_path]
-        report = self._find_report_file(context.job_dir, context.job.dataset)
+        report = self._find_report_file(
+            context.job_dir, context.job.dataset, run_started_wall
+        )
         if report:
             artifacts.append(report)
+        # Count and save the failed requests before retention can prune the records.
+        failures = self._prediction_failures(context.job_dir)
+        if failures:
+            failures_path = context.job_dir / "prediction-failures.json"
+            failures_path.write_text(
+                json.dumps(failures, indent=2) + "\n", encoding="utf-8"
+            )
+            artifacts.append(failures_path)
         self._apply_sample_retention(context.job_dir, context.sample_retention)
         events.emit(
             RunEvent(
@@ -278,7 +323,14 @@ class EvalScopeBackend:
                 message="normalizing EvalScope report",
             )
         )
-        return BackendRun(start, finish, raw, artifacts)
+        return BackendRun(
+            start,
+            finish,
+            raw,
+            artifacts,
+            started_wall=run_started_wall,
+            prediction_failures=len(failures),
+        )
 
     def _task_dict(self, context: RunContext) -> dict[str, Any]:
         assert context.target is not None
@@ -378,11 +430,15 @@ class EvalScopeBackend:
                 continue
 
     def normalize(self, context: RunContext, run: BackendRun) -> DatasetResult:
-        report = self._report_dict(context, run.raw_result)
+        report = self._report_dict(context, run.raw_result, run.started_wall)
         score = report.get("score")
         num = int(report.get("num") or 0)
         metrics: dict[str, Any] = {}
         primary = "accuracy"
+        problems: list[str] = []
+        failed = run.prediction_failures
+        if failed:
+            problems.append(f"{failed} prediction request failure(s)")
         if context.job.dataset == "needle_haystack":
             score, num, needle_metrics = self._needle_haystack_metrics(report)
             metrics.update(needle_metrics)
@@ -397,19 +453,26 @@ class EvalScopeBackend:
                 and context.job.limit is None
                 and context.job.repeats == 1
             )
-            if is_formal_full:
-                if "overall" not in metrics:
-                    raise RuntimeError(
-                        "full BFCL-v4 run did not produce the official OVERALL score"
-                    )
+            gap = self._bfcl_coverage_gap(report, num) if is_formal_full else None
+            if is_formal_full and gap is None and "overall" not in metrics:
+                raise RuntimeError(
+                    "full BFCL-v4 run did not produce the official OVERALL score"
+                )
+            if is_formal_full and gap is None and not failed:
                 score = metrics["overall"]
                 primary = "overall"
             else:
                 # BFCL still emits an OVERALL aggregate for partial subset runs, but
                 # its fixed category weighting includes categories absent from the
                 # run. Use the report's selected-sample accuracy for smoke/custom
-                # subsets and reserve official OVERALL for the complete benchmark.
-                metrics.pop("overall", None)
+                # subsets and reserve official OVERALL for the complete benchmark
+                # with every row valid. A full job that falls short keeps the
+                # reported value only as an explicit partial diagnostic.
+                partial = metrics.pop("overall", None)
+                if is_formal_full and partial is not None:
+                    metrics["overall_partial_unofficial"] = partial
+            if gap is not None:
+                problems.append(f"BFCL-v4 coverage incomplete: {gap}")
         elif context.job.dataset == "ifbench":
             metrics.update(self._named_metrics(report, _IFBENCH_METRICS))
             primary = "prompt_level_strict"
@@ -421,7 +484,13 @@ class EvalScopeBackend:
             metrics["accuracy"] = (
                 float(score) if isinstance(score, (int, float)) else 0.0
             )
-        report_path = self._find_report_file(context.job_dir, context.job.dataset)
+        if context.job.dataset != "bfcl_v4":
+            shortfall = self._coverage_shortfall(context, num)
+            if shortfall:
+                problems.append(shortfall)
+        report_path = self._find_report_file(
+            context.job_dir, context.job.dataset, run.started_wall
+        )
         artifacts = [
             str(path.relative_to(context.job_dir.parent.parent))
             for path in run.artifacts
@@ -435,12 +504,11 @@ class EvalScopeBackend:
             artifacts.append(
                 str(report_path.relative_to(context.job_dir.parent.parent))
             )
-        failed = self._prediction_failures(context.job_dir)
         return DatasetResult(
             job_id=context.job.id,
             backend=self.name,
             dataset=context.job.dataset,
-            status="completed",
+            status="failed" if problems else "completed",
             primary_metric=primary,
             metrics=metrics,
             counts=ResultCounts(
@@ -451,7 +519,48 @@ class EvalScopeBackend:
             ),
             duration_seconds=run.duration_seconds,
             artifacts=artifacts,
+            error="; ".join(problems) or None,
         )
+
+    @staticmethod
+    def _coverage_shortfall(context: RunContext, num: int) -> str | None:
+        """Report scored samples short of the plan when the plan is a complete dataset."""
+        planned = context.plan.total
+        if num == 0:
+            return "the report scored no samples"
+        if (
+            planned is not None
+            and context.job.limit is None
+            and context.job.repeats == 1
+            and num < planned
+        ):
+            return f"the report scored {num} of {planned} planned samples"
+        return None
+
+    @staticmethod
+    def _bfcl_coverage_gap(report: dict[str, Any], num: int) -> str | None:
+        """Describe missing BFCL-v4 rows, or None when every subset is fully scored.
+
+        The per-subset entries of the report are authoritative; a report that carries
+        none is judged by its total sample count.
+        """
+        expected = _DATASET_COUNTS["bfcl_v4"]
+        seen: dict[str, int] = {}
+        for metric in report.get("metrics", []):
+            for category in metric.get("categories", []):
+                for subset in category.get("subsets", []):
+                    name = str(subset.get("name", "")).lower()
+                    if name in expected:
+                        seen[name] = seen.get(name, 0) + int(subset.get("num") or 0)
+        if seen:
+            short = [
+                f"{name} {seen.get(name, 0)}/{count}"
+                for name, count in expected.items()
+                if seen.get(name, 0) < count
+            ]
+            return ", ".join(short) or None
+        total = sum(expected.values())
+        return None if num >= total else f"{num} of {total} rows scored"
 
     @staticmethod
     def _named_metrics(
@@ -507,22 +616,27 @@ class EvalScopeBackend:
         return weighted_score / total, total, breakdown
 
     @staticmethod
-    def _prediction_failures(job_dir: Path) -> int:
-        """Count EvalScope records that wrapped an inference exception as output.
+    def _prediction_failures(job_dir: Path) -> list[dict[str, Any]]:
+        """Locate EvalScope records that wrapped an inference exception as output.
 
         BFCL catches provider errors and serializes them into an assistant message,
         so its report still counts the sample and the outer task still succeeds.
-        Audit the retained predictions to keep those infrastructure failures visible
-        in the normalized result instead of silently treating them as model mistakes.
+        Audit the predictions to keep those infrastructure failures visible in the
+        normalized result instead of silently treating them as model mistakes. This
+        runs before sample retention prunes the records, so the count does not depend
+        on the storage policy.
         """
-        failures = 0
-        for path in (job_dir / "predictions").glob("**/*.jsonl"):
-            for line in path.read_text(encoding="utf-8").splitlines():
+        failures: list[dict[str, Any]] = []
+        for path in sorted((job_dir / "predictions").glob("**/*.jsonl")):
+            where = {"file": path.relative_to(job_dir).as_posix()}
+            for number, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), start=1
+            ):
                 try:
                     record = json.loads(line)
                     output = record.get("model_output") or {}
                     if output.get("error") is not None:
-                        failures += 1
+                        failures.append({**where, "line": number})
                         continue
                     choices = output.get("choices") or []
                     content = choices[0]["message"]["content"] if choices else None
@@ -535,12 +649,14 @@ class EvalScopeBackend:
                         }
                         <= wrapped.keys()
                     ):
-                        failures += 1
+                        failures.append({**where, "line": number})
                 except (json.JSONDecodeError, KeyError, TypeError, OSError):
                     continue
         return failures
 
-    def _report_dict(self, context: RunContext, raw: Any) -> dict[str, Any]:
+    def _report_dict(
+        self, context: RunContext, raw: Any, since: float
+    ) -> dict[str, Any]:
         if isinstance(raw, dict):
             candidate = raw.get(context.job.dataset)
             if isinstance(candidate, dict) and (
@@ -549,16 +665,24 @@ class EvalScopeBackend:
                 return candidate
             if raw.get("dataset_name") == context.job.dataset:
                 return raw
-        report_path = self._find_report_file(context.job_dir, context.job.dataset)
+        report_path = self._find_report_file(
+            context.job_dir, context.job.dataset, since
+        )
         if report_path is None:
             raise RuntimeError(
-                f"EvalScope did not produce a report for {context.job.dataset}"
+                f"EvalScope did not produce a report for {context.job.dataset} "
+                "in this attempt (an older report in the job directory is not reused)"
             )
         return json.loads(report_path.read_text(encoding="utf-8"))
 
     @staticmethod
-    def _find_report_file(root: Path, dataset: str) -> Path | None:
-        candidates = sorted(root.glob(f"reports/**/{dataset}.json"))
+    def _find_report_file(root: Path, dataset: str, since: float) -> Path | None:
+        """The report this attempt wrote: files older than its start are stale."""
+        candidates = sorted(
+            path
+            for path in root.glob(f"reports/**/{dataset}.json")
+            if path.stat().st_mtime >= since
+        )
         return candidates[0] if candidates else None
 
     @staticmethod

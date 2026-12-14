@@ -29,6 +29,8 @@ class DatasetResult:
     duration_seconds: float
     artifacts: list[str] = field(default_factory=list)
     error: str | None = None
+    # Live model identity captured when the job started; None when the backend cannot report one.
+    identity: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -47,10 +49,17 @@ def write_summary(
         "schema_version": RESULT_SCHEMA_VERSION,
         "run_id": run_id,
         "status": status,
+        "provenance": run_provenance(results),
         "results": [result.to_dict() for result in results],
     }
     _atomic_json(run_dir / "summary.json", payload)
-    lines = [f"# Evaluation Summary: {run_id}", "", f"Status: `{status}`", ""]
+    lines = [
+        f"# Evaluation Summary: {run_id}",
+        "",
+        f"Status: `{status}`",
+        f"Provenance: `{payload['provenance']['status']}`",
+        "",
+    ]
     lines.extend(
         [
             "| Job | Backend | Dataset | Status | Primary metric | Score | Completed | Failed | Duration |",
@@ -70,6 +79,25 @@ def write_summary(
     lines.append("")
     (run_dir / "summary.md").write_text("\n".join(lines), encoding="utf-8")
     return payload
+
+
+def run_provenance(results: list[DatasetResult]) -> dict[str, Any]:
+    """Say whether the completed results came from one verified model identity.
+
+    verified: every completed job recorded the same live identity.
+    mixed: completed jobs recorded different identities (for example a resume after the
+    model behind the alias changed).
+    unverified: some completed job has no identity because its backend cannot report one.
+    """
+    completed = [result for result in results if result.status == "completed"]
+    identities = sorted({result.identity for result in completed if result.identity})
+    if len(identities) > 1:
+        status = "mixed"
+    elif not completed or any(result.identity is None for result in completed):
+        status = "unverified"
+    else:
+        status = "verified"
+    return {"status": status, "identities": identities}
 
 
 def load_summary(run_dir: Path) -> dict[str, Any]:

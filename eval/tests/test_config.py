@@ -55,6 +55,16 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError, "unknown field.*api_key"):
                 load_config(self.write(text.format(runs_dir=root / "runs"), root))
 
+    def test_nonfinite_limit_is_a_configuration_error(self):
+        for literal in (".nan", "-.nan", ".inf", "-.inf"):
+            with self.subTest(limit=literal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                text = BASE.replace(
+                    "target: api", f"target: api\n        limit: {literal}"
+                )
+                with self.assertRaisesRegex(ConfigError, r"jobs\[0\]\.limit"):
+                    load_config(self.write(text.format(runs_dir=root / "runs"), root))
+
     def test_optional_key_is_resolved_only_from_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

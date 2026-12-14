@@ -4,6 +4,7 @@ import argparse
 import json
 import signal
 import threading
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
 from rich.console import Console
@@ -138,6 +139,9 @@ def _run(config, suite: str, console: Console, resume_dir: Path | None = None) -
     console.print(f"run directory: {run_dir}")
     summary = load_summary(run_dir)
     console.print(f"status: {summary['status']}")
+    provenance = summary.get("provenance", {}).get("status")
+    if provenance and provenance != "verified":
+        console.print(f"provenance: {provenance}")
     return _status_exit(summary.get("status"))
 
 

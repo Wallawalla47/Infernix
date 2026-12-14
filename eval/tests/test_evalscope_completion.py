@@ -1,0 +1,244 @@
+"""Completion, failure accounting and report binding of the EvalScope backend.
+
+EvalScope itself is not installed here: a stub module stands in for ``run_task`` so the
+production ``run`` and ``normalize`` code paths execute against files it writes.
+"""
+
+import importlib.machinery
+import json
+import logging
+import os
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+from infernix_eval.backends.base import RunContext
+from infernix_eval.backends.evalscope import _DATASET_COUNTS, EvalScopeBackend
+from infernix_eval.config import JobConfig, RequestConfig, TargetConfig
+from infernix_eval.events import EventSink
+from infernix_eval.secrets import ResolvedTarget
+
+TARGET = ResolvedTarget(
+    TargetConfig("api", "openai_chat", "http://localhost/v1", "m", None, 1, RequestConfig()),
+    None,
+)
+
+
+@contextmanager
+def stub_evalscope(run_task):
+    module = types.ModuleType("evalscope")
+    module.__spec__ = importlib.machinery.ModuleSpec("evalscope", None)
+    module.TaskConfig = lambda **kwargs: kwargs
+    module.run_task = run_task
+    previous = sys.modules.get("evalscope")
+    sys.modules["evalscope"] = module
+    try:
+        yield
+    finally:
+        if previous is None:
+            sys.modules.pop("evalscope", None)
+        else:
+            sys.modules["evalscope"] = previous
+
+
+def write_predictions(job_dir: Path, records: list[dict]) -> None:
+    directory = job_dir / "predictions" / "model"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "data.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+
+GOOD = {"model_output": {"error": None, "choices": [{"message": {"content": "ok"}}]}}
+BAD = {"model_output": {"error": "connection refused", "choices": []}}
+
+
+def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False):
+    """Execute backend.run and backend.normalize the way the coordinator does."""
+    job_dir = root / "backends" / job.id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    backend = EvalScopeBackend()
+    plan = backend.plan(job, TARGET)
+    context = RunContext(
+        "run", job, job_dir, TARGET, 1, threading.Event(), resume, plan,
+        sample_retention=retention,
+    )
+    sink = EventSink(root / "events.jsonl", logging.getLogger("test-evalscope"))
+    try:
+        with stub_evalscope(run_task):
+            run = backend.run(context, sink)
+        return backend.normalize(context, run)
+    finally:
+        sink.close()
+
+
+def bfcl_report(counts: dict[str, int], overall=0.91, top_num=None) -> dict:
+    subsets = [{"name": name, "score": 0.9, "num": num} for name, num in counts.items()]
+    subsets.append({"name": "OVERALL", "score": overall, "num": sum(counts.values())})
+    return {
+        "bfcl_v4": {
+            "score": overall,
+            "num": sum(counts.values()) if top_num is None else top_num,
+            "metrics": [{"categories": [{"subsets": subsets}]}],
+        }
+    }
+
+
+class BfclCoverageTest(unittest.TestCase):
+    def bfcl_job(self, **kwargs):
+        return JobConfig("bfcl", "evalscope", "bfcl_v4", "api", 1, None, 1, {}, kwargs)
+
+    def test_one_row_report_for_a_full_job_is_not_an_official_overall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = bfcl_report({"simple_python": 1}, top_num=1)
+            result = run_job(Path(tmp), self.bfcl_job(), 5106, lambda cfg: report)
+        self.assertNotEqual(result.status, "completed")
+        self.assertNotIn("overall", result.metrics)
+        self.assertEqual(result.primary_metric, "accuracy")
+        self.assertIn("coverage", result.error)
+
+    def test_full_coverage_publishes_official_overall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = bfcl_report(dict(_DATASET_COUNTS["bfcl_v4"]))
+            result = run_job(Path(tmp), self.bfcl_job(), 5106, lambda cfg: report)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.primary_metric, "overall")
+        self.assertEqual(result.metrics["overall"], 0.91)
+
+    def test_one_short_subset_withholds_overall(self):
+        counts = dict(_DATASET_COUNTS["bfcl_v4"])
+        counts["live_multiple"] -= 1
+        with tempfile.TemporaryDirectory() as tmp:
+            report = bfcl_report(counts, top_num=sum(_DATASET_COUNTS["bfcl_v4"].values()))
+            result = run_job(Path(tmp), self.bfcl_job(), 5106, lambda cfg: report)
+        self.assertNotEqual(result.status, "completed")
+        self.assertNotIn("overall", result.metrics)
+
+    def test_invalid_rows_withhold_overall(self):
+        def task(cfg):
+            write_predictions(Path(cfg["work_dir"]), [GOOD, BAD])
+            return bfcl_report(dict(_DATASET_COUNTS["bfcl_v4"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_job(Path(tmp), self.bfcl_job(), 5106, task)
+        self.assertNotEqual(result.status, "completed")
+        self.assertNotIn("overall", result.metrics)
+
+
+class PredictionFailureTest(unittest.TestCase):
+    def job(self):
+        return JobConfig("gpqa", "evalscope", "gpqa_diamond", "api", 1, None, 1, {}, {})
+
+    def task(self, records):
+        def run_task(cfg):
+            write_predictions(Path(cfg["work_dir"]), records)
+            return {"gpqa_diamond": {"score": 0.5, "num": 198, "metrics": []}}
+
+        return run_task
+
+    def test_detected_request_failure_does_not_complete_the_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_job(Path(tmp), self.job(), 198, self.task([GOOD, BAD]))
+        self.assertEqual(result.counts.failed, 1)
+        self.assertNotEqual(result.status, "completed")
+        self.assertIn("failure", result.error)
+
+    def test_failure_count_does_not_depend_on_sample_retention(self):
+        counts = {}
+        for retention in ("all", "errors", "none"):
+            with self.subTest(retention=retention), tempfile.TemporaryDirectory() as tmp:
+                result = run_job(
+                    Path(tmp), self.job(), 198, self.task([GOOD, BAD]), retention=retention
+                )
+                counts[retention] = result.counts.failed
+                self.assertEqual(result.status, "failed")
+                if retention != "none":
+                    continue
+                self.assertFalse((Path(tmp) / "backends" / "gpqa" / "predictions").exists())
+        self.assertEqual(counts, {"all": 1, "errors": 1, "none": 1})
+
+    def test_failed_positions_are_saved_before_pruning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_job(
+                Path(tmp), self.job(), 198, self.task([GOOD, BAD]), retention="none"
+            )
+            saved = Path(tmp) / "backends" / "gpqa" / "prediction-failures.json"
+            self.assertTrue(saved.exists())
+            self.assertEqual(len(json.loads(saved.read_text(encoding="utf-8"))), 1)
+        self.assertTrue(any(name.endswith("prediction-failures.json") for name in result.artifacts))
+
+
+class ReportBindingTest(unittest.TestCase):
+    def job(self):
+        return JobConfig("aime", "evalscope", "aime25", "api", 1, None, 1, {}, {})
+
+    def old_report(self, job_dir: Path) -> Path:
+        path = job_dir / "reports" / "model" / "aime25.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"dataset_name": "aime25", "score": 1.0, "num": 30, "metrics": []}),
+            encoding="utf-8",
+        )
+        os.utime(path, (1_000_000, 1_000_000))
+        return path
+
+    def test_stale_report_is_not_reused_when_the_attempt_produced_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.old_report(root / "backends" / "aime")
+            with self.assertRaisesRegex(RuntimeError, "did not produce a report"):
+                run_job(root, self.job(), 30, lambda cfg: {}, resume=True)
+
+    def test_report_written_by_this_attempt_is_used(self):
+        def run_task(cfg):
+            path = Path(cfg["work_dir"]) / "reports" / "model" / "aime25.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"dataset_name": "aime25", "score": 0.5, "num": 30, "metrics": []}),
+                encoding="utf-8",
+            )
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.old_report(root / "backends" / "aime")
+            result = run_job(root, self.job(), 30, run_task, resume=True)
+        self.assertEqual(result.metrics["accuracy"], 0.5)
+
+
+class IdentityTest(unittest.TestCase):
+    """RX-218: identity comes from the server's own listing, never from the alias."""
+
+    def identify(self, listing):
+        body = json.dumps(listing).encode("utf-8")
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = body
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            return EvalScopeBackend().identify(
+                JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {}), TARGET
+            )
+
+    def test_reported_build_facts_form_the_identity(self):
+        entry = {"id": "m", "object": "model", "max_model_len": 4096,
+                 "meta": {"size": 123, "n_params": 7}}
+        first = self.identify({"data": [entry]})
+        changed = dict(entry, meta={"size": 124, "n_params": 7})
+        self.assertIsNotNone(first)
+        self.assertNotEqual(first, self.identify({"data": [changed]}))
+
+    def test_alias_only_listing_is_unverified(self):
+        self.assertIsNone(self.identify({"data": [{"id": "m", "object": "model"}]}))
+
+    def test_unreachable_server_is_unverified(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("refused")):
+            job = JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {})
+            self.assertIsNone(EvalScopeBackend().identify(job, TARGET))
+
+
+if __name__ == "__main__":
+    unittest.main()

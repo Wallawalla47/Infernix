@@ -244,10 +244,13 @@ class Coordinator:
         for job in self.suite.jobs:
             saved = state.data["jobs"].get(job.id, {})
             result_path = jobs_dir / job.id / "job-result.json"
+            reused = None
             if saved.get("status") == "completed" and result_path.exists():
-                results_by_id[job.id] = DatasetResult.from_dict(
+                reused = DatasetResult.from_dict(
                     json.loads(result_path.read_text(encoding="utf-8"))
                 )
+            if reused is not None and reused.status == "completed":
+                results_by_id[job.id] = reused
                 events.emit(
                     RunEvent(
                         kind="job_skipped",
@@ -284,11 +287,11 @@ class Coordinator:
                     except InterruptedError as exc:
                         self.cancel_event.set()
                         results_by_id[job.id] = self._failed_result(
-                            job, "cancelled", str(exc)
+                            job, "cancelled", events.redact_text(str(exc))
                         )
                     except Exception as exc:
                         results_by_id[job.id] = self._failed_result(
-                            job, "failed", str(exc)
+                            job, "failed", events.redact_text(str(exc))
                         )
             ordered = [results_by_id[job.id] for job in self.suite.jobs]
             if self.cancel_event.is_set():
@@ -335,60 +338,73 @@ class Coordinator:
         requested = job.max_concurrency or (
             target_cfg.max_concurrency if target_cfg else 1
         )
-        granted = reservations.acquire(job.target, requested, self.cancel_event)
         job_dir = jobs_dir / job.id
-        job_dir.mkdir(parents=True, exist_ok=True)
-        context = RunContext(
-            run_id=run_id,
-            job=job,
-            job_dir=job_dir,
-            target=target,
-            granted_concurrency=granted,
-            cancel_event=self.cancel_event,
-            resume=resume,
-            plan=plan,
-            sample_retention=self.config.runtime.sample_retention,
-        )
-        state.update_job(
-            job.id,
-            status="running",
-            error=None,
-            granted_concurrency=granted,
-            started_at=datetime.now(timezone.utc).isoformat(),
-        )
-        events.emit(
-            RunEvent(
-                kind="job_start",
-                run_id=run_id,
-                job_id=job.id,
-                phase="planning",
-                completed=0,
-                total=plan.total,
-                unit=plan.unit,
-                message=f"backend={job.backend} dataset={job.dataset} concurrency={granted}",
-            )
-        )
+        granted: int | None = None
         started = time.monotonic()
         try:
+            # Everything after the acquisition is inside the release guard.
+            granted = reservations.acquire(job.target, requested, self.cancel_event)
+            if self.cancel_event.is_set():
+                raise InterruptedError("run cancelled before the job was dispatched")
+            job_dir.mkdir(parents=True, exist_ok=True)
+            context = RunContext(
+                run_id=run_id,
+                job=job,
+                job_dir=job_dir,
+                target=target,
+                granted_concurrency=granted,
+                cancel_event=self.cancel_event,
+                resume=resume,
+                plan=plan,
+                sample_retention=self.config.runtime.sample_retention,
+            )
+            state.update_job(
+                job.id,
+                status="running",
+                error=None,
+                granted_concurrency=granted,
+                started_at=datetime.now(timezone.utc).isoformat(),
+            )
+            events.emit(
+                RunEvent(
+                    kind="job_start",
+                    run_id=run_id,
+                    job_id=job.id,
+                    phase="planning",
+                    completed=0,
+                    total=plan.total,
+                    unit=plan.unit,
+                    message=f"backend={job.backend} dataset={job.dataset} concurrency={granted}",
+                )
+            )
+            started = time.monotonic()
+            identity = self._identity(backend, job, target)
             backend_run = backend.run(context, events)
             result = backend.normalize(context, backend_run)
+            result.identity = identity
+            if result.error:
+                result.error = events.redact_text(result.error)
             _atomic_json(job_dir / "job-result.json", result.to_dict())
             state.update_job(
                 job.id,
-                status="completed",
+                status=result.status,
+                error=result.error,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 result=str((job_dir / "job-result.json").relative_to(jobs_dir.parent)),
             )
             events.emit(
                 RunEvent(
-                    kind="job_end",
+                    kind="job_end" if result.status == "completed" else "job_failed",
                     run_id=run_id,
                     job_id=job.id,
                     phase="reporting",
                     completed=result.counts.completed,
                     total=plan.total,
                     unit=plan.unit,
-                    message="completed",
+                    message=result.status
+                    if result.status == "completed"
+                    else f"{result.status}: {result.error}",
+                    level="info" if result.status == "completed" else "error",
                 )
             )
             return result
@@ -417,14 +433,15 @@ class Coordinator:
             )
             return result
         except Exception as exc:
+            error = events.redact_text(str(exc))
             result = self._failed_result(
-                job, "failed", str(exc), plan.total, time.monotonic() - started
+                job, "failed", error, plan.total, time.monotonic() - started
             )
             _atomic_json(job_dir / "job-result.json", result.to_dict())
             state.update_job(
                 job.id,
                 status="failed",
-                error=str(exc),
+                error=error,
                 finished_at=datetime.now(timezone.utc).isoformat(),
             )
             events.emit(
@@ -432,13 +449,24 @@ class Coordinator:
                     kind="job_failed",
                     run_id=run_id,
                     job_id=job.id,
-                    message=str(exc),
+                    message=error,
                     level="error",
                 )
             )
             return result
         finally:
-            reservations.release(job.target, granted)
+            if granted is not None:
+                reservations.release(job.target, granted)
+
+    @staticmethod
+    def _identity(
+        backend: Any, job: JobConfig, target: ResolvedTarget | None
+    ) -> str | None:
+        """Live model identity for provenance; None whenever it cannot be verified."""
+        try:
+            return backend.identify(job, target)
+        except Exception:
+            return None
 
     def _failed_result(
         self,

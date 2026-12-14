@@ -77,17 +77,20 @@ run_tier() {
         >"${server_log}" 2>&1 &
     server_pid=$!
 
+    # A 2xx on /health only counts while the child this script started is alive: a
+    # dead child with some other listener on the port must not look ready.
     local ready=0
     for ((attempt = 1; attempt <= 180; ++attempt)); do
-        if curl --fail --silent --show-error --max-time 2 \
-            http://127.0.0.1:18080/health >/dev/null 2>&1; then
-            ready=1
-            break
-        fi
         if ! kill -0 "${server_pid}" 2>/dev/null; then
             wait "${server_pid}" || true
             echo "infernix-serve exited before becoming ready; see ${server_log}" >&2
             exit 1
+        fi
+        if curl --fail --silent --show-error --max-time 2 \
+            http://127.0.0.1:18080/health >/dev/null 2>&1 &&
+            kill -0 "${server_pid}" 2>/dev/null; then
+            ready=1
+            break
         fi
         sleep 1
     done

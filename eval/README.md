@@ -225,8 +225,23 @@ eval/.venv/bin/python -m infernix_eval resume --run eval/runs/<run-id>
 eval/.venv/bin/python -m infernix_eval summarize --run eval/runs/<run-id>
 ```
 
-Resume rejects a changed effective configuration or backend version. Completed jobs are skipped;
-an incomplete EvalScope job reuses its own prediction cache when available.
+Resume rejects a changed effective configuration or backend version. Jobs whose stored result is
+`completed` are skipped; a failed, cancelled or unfinished job runs again, and an incomplete
+EvalScope job reuses its own prediction cache when available. A report left in a job directory by
+an earlier attempt is never reused: the attempt must have written it.
+
+A job is `completed` only when EvalScope returned its report, every prediction request succeeded
+and, for a full dataset run, every planned sample was scored. Failed requests make the job `failed`
+with their count in `counts.failed` and their positions in `prediction-failures.json`; that count is
+taken before the sample-retention policy prunes any record, so it does not depend on the policy.
+A cancelled run dispatches no further jobs to the backend.
+
+Each completed job records the live identity of the served model, read from the target's
+`GET /models` listing (for `infernix-serve`, the `meta` build facts beside the alias). `summary.json`
+and `summary.md` carry a run-level `provenance`: `verified` (one identity throughout), `mixed`
+(results from different identities, for example a resume after the model behind the alias
+changed) or `unverified` (a backend or server that reports no identity; the alias alone is never
+treated as one). Treat `mixed` and `unverified` results as not coming from one unchanged model.
 
 ## Progress And Logs
 
@@ -248,7 +263,12 @@ Every run is stored below `eval/runs/<timestamp>-<config-hash>/`:
 | `summary.md` | compact human-readable score table |
 
 The sample-retention policy is recorded in the manifest. API keys and known secret values are
-redacted from coordinator events and task snapshots.
+redacted from coordinator events and task snapshots, and from the error text stored in
+`state.json`, `job-result.json` and `summary.json`.
+
+The server wrappers (`eval/run_qwen3_8_27b_*.sh`) treat `/health` as ready only while the server
+process they started is alive, and stop when it has exited. They still use the configured port
+18080, so another healthy listener there before the start is refused.
 
 ## Historical Qwen3.6-27B reasoning profile
 
@@ -291,7 +311,10 @@ BFCL into an invented cross-benchmark score.
   `overall` values when the full score-bearing suite is complete.
 
 A partial or failed job makes the run `partial` or `failed`; an incomplete BFCL run is never labeled
-as the official full BFCL score.
+as the official full BFCL score. The official `overall` is published only when every BFCL-v4 subset
+is fully scored (judged by the report's per-subset sample counts, or its total when it has none)
+and no prediction request failed; otherwise the job is `failed`, the primary metric is the
+selected-sample `accuracy`, and the reported value appears only as `overall_partial_unofficial`.
 
 ## Adding Evaluations
 
@@ -308,7 +331,7 @@ An ordinary EvalScope dataset needs only another configured job:
     subset_list: [subset_name]
 ```
 
-An evaluator that does not use EvalScope implements the four-method backend protocol in
+An evaluator that does not use EvalScope implements the backend protocol (`validate`, `plan`, `run`, `normalize` and `identify`) in
 `infernix_eval/backends/base.py`, registers one stable name in `backends/registry.py`, retains its raw
 artifacts, and returns the normalized `DatasetResult`. The coordinator and summary writer do not
 need benchmark-specific changes.

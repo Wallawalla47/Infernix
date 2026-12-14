@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -184,6 +185,7 @@ class JobConfig:
             if (
                 isinstance(limit, bool)
                 or not isinstance(limit, (int, float))
+                or not math.isfinite(limit)
                 or limit <= 0
             ):
                 raise ConfigError(
