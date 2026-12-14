@@ -3370,11 +3370,16 @@ void Forward::run_mtp(const MtpCall& call) {
         call.block_start_rope.ne[0] != call.batch || call.block_start_rope.ne[1] != 3) {
         throw std::invalid_argument("Qwen4 forward: MTP call geometry is invalid");
     }
+    if (call.residuals.dtype != DType::BF16 || !call.residuals.is_contiguous()) {
+        throw std::invalid_argument("Qwen4 forward: MTP residuals must be contiguous BF16");
+    }
     eager_chunk_ = false;
     work_.reset();
-    const std::int32_t W = dim(config_.residual_width()), T = call.batch * call.width;
-    Tensor rows = work_.alloc(DType::BF16, {W, T});
-    CUDA_CHECK(cudaMemcpyAsync(rows.data, call.residuals.data, rows.bytes(), cudaMemcpyDeviceToDevice, device_.stream));
+    const std::int32_t T = call.batch * call.width;
+    // The chain is read in place (candidates RX-193): only the hidden RMSNorm reads it, so a copy into scratch bought
+    // nothing. The step's result reaches residual_out (often the same chain) by a copy after the last kernel that
+    // reads it, in stream order.
+    Tensor rows = call.residuals;
     mtp_block_impl(work_, &call, T, call.kv_only, rows);
 }
 
