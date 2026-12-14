@@ -156,6 +156,12 @@ inline std::atomic<void (*)()>& shutdown_cleanup_hook() noexcept {
     static std::atomic<void (*)()> hook{nullptr};
     return hook;
 }
+// Called on the worker just before a fresh request's binding is attempted (after the cycle's expiry sweep), for a test
+// of a deadline that passes in between. Null: none. Process-wide.
+inline std::atomic<void (*)()>& fresh_binding_hook() noexcept {
+    static std::atomic<void (*)()> hook{nullptr};
+    return hook;
+}
 } // namespace testing
 
 // Borrowed for one synchronous Program call. Engine maps compact rows to request-owned matchers.

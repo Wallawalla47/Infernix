@@ -317,6 +317,39 @@ void record_answered_at_cleanup() {
     g_answered_at_cleanup.store(g_clients_answered.load());
 }
 
+// RX-135: a fresh request whose queue deadline passes after the worker's expiry sweep and before its binding fails with
+// QueueTimeout rather than binding. The binding hook holds the worker past the deadline once; an in-time request then
+// runs.
+std::atomic<bool> g_hold_binding{false};
+
+void hold_past_deadline() {
+    if (g_hold_binding.exchange(false)) { std::this_thread::sleep_for(std::chrono::milliseconds(900)); }
+}
+
+void late_binding(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
+    auto options               = engine_options(artifact, selected);
+    options.pending_timeout_ms = 500;
+    infernix::Engine engine    = infernix::test::start_engine(options);
+    infernix::runtime::testing::fresh_binding_hook().store(&hold_past_deadline);
+    const infernix::test::ScopeExit clear([] { infernix::runtime::testing::fresh_binding_hook().store(nullptr); });
+    const auto submit = [&] {
+        std::vector<infernix::TokenId> tokens(kPromptTokens, 198);
+        return engine.submit(engine.prepare_tokens(std::move(tokens)), request(4), infernix::OutputConsumerMode::Aggregate);
+    };
+    g_hold_binding = true;
+    bool timed_out = false;
+    try {
+        (void)submit().wait();
+    } catch (const infernix::RequestError& error) {
+        timed_out = error.kind() == infernix::RequestErrorKind::QueueTimeout;
+    }
+    require(!g_hold_binding.load(), "the binding hook was not reached");
+    require(timed_out, "a request whose queue deadline passed before its binding was bound");
+    const auto result = submit().wait();
+    require(!result.generated_token_ids.empty(), "an in-time request did not run after the timed-out one");
+    std::cout << "late binding: timed out before its binding; the next request ran\n";
+}
+
 void shutdown_paused(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
     std::cout << "shutdown with a paused request\n";
     auto engine = std::make_unique<infernix::Engine>(infernix::test::start_engine(engine_options(artifact, selected)));
@@ -820,10 +853,12 @@ INFERNIX_REAL_TEST(preemption) {
         const auto scenario     = setting("INFERNIX_PREEMPTION_REAL_SCENARIO", "all");
         require(scenario == "all" || scenario == "replay" || scenario == "cancel-paused" ||
                     scenario == "cancel-replay" || scenario == "cache-replay" || scenario == "fairness" ||
-                    scenario == "cache-fairness" || scenario == "conversations" || scenario == "shutdown-paused",
+                    scenario == "cache-fairness" || scenario == "conversations" || scenario == "shutdown-paused" ||
+                    scenario == "late-binding",
                 "INFERNIX_PREEMPTION_REAL_SCENARIO must be all, replay, cancel-paused, "
-                "cancel-replay, cache-replay, fairness, cache-fairness, conversations or shutdown-paused");
+                "cancel-replay, cache-replay, fairness, cache-fairness, conversations, shutdown-paused or late-binding");
         if (scenario == "all" || scenario == "shutdown-paused") { shutdown_paused(artifact, selected); }
+        if (scenario == "all" || scenario == "late-binding") { late_binding(artifact, selected); }
         if (scenario == "all" || scenario == "replay") { exercise(artifact, selected, backend_name); }
         if (scenario == "all" || scenario == "cancel-paused") {
             exercise(artifact, selected, backend_name, CancelStage::Paused);

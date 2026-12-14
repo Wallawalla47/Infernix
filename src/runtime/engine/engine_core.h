@@ -2370,8 +2370,33 @@ private:
             ContextResourceUsage shortage;
             bool deferred = false;
             while (decision.current < decision.sources.size()) {
+                if (!restoring) {
+                    if (const auto hook = testing::fresh_binding_hook().load()) { hook(); }
+                }
                 const SourceCandidate& source = decision.sources[decision.current];
                 const auto binding_started    = Clock::now();
+                // The cycle's expiry sweep sampled the clock before this cycle's other work: a fresh request whose
+                // queue deadline passed since then gets the timeout it was promised rather than a binding (candidates
+                // RX-135). A restore keeps its admitted request's place whatever the initial deadline.
+                if (!restoring && binding_started >= request->deadline) {
+                    trace_admission(*request, decision, "expired before its binding");
+                    admission_decision_.reset();
+                    {
+                        std::lock_guard lock(queue_mutex_);
+                        std::erase(pending_, request);
+                    }
+                    const std::exception_ptr error = std::make_exception_ptr(RequestError(
+                        RequestErrorKind::QueueTimeout, "inference request expired while waiting for admission"));
+                    try {
+                        complete_error(request, error);
+                    } catch (...) {
+                        answer_error(request, error);
+                        throw;
+                    }
+                    request_admission_check();
+                    publish_runtime_stats();
+                    return true;
+                }
                 auto reservation           = instance_.program->start_binding(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,

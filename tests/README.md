@@ -852,7 +852,9 @@ submitted under pressure keeps its queue deadline), or `conversations` (two gree
 conversations that do not fit the 4,096-token pool together: the turns must pause each other at least
 once, every later turn must resume from its previous turn's whole context less one block, and on `none`
 and `mtp` Replay may recompute at most one prefill chunk per pause; skipped by `all` under a test
-constraint). Native transaction tests cover pause and
+constraint), `shutdown-paused` (an orderly stop answers a paused client before the Program's shutdown
+cleanup) or `late-binding` (a request whose queue deadline passes after the worker's expiry sweep and
+before its binding gets the queue timeout, and the next request runs). Native transaction tests cover pause and
 Replay with the exact ledger splits, grammar-row failure and replayed sampling counts; their
 positional backend is `none`, `mtp`, `dflash` or `dflash2`. Each backend requires an artifact containing that component.
 Public-HTTP latency and output gaps are measured separately by the
