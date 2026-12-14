@@ -270,7 +270,9 @@ The server wrappers (`eval/run_qwen3_8_27b_*.sh`, helpers in `eval/serve_child.s
 server on a free port of its own and run the evaluation with a copy of the config whose
 `127.0.0.1:18080` endpoint points there (kept beside the server log). The server counts as ready
 only while the process they started is alive, its own log says it is listening on that port and
-`/health` answers there; they stop when it exits first.
+`/health` answers there; they stop when it exits first. A run's `effective-config.yaml` keeps that
+private port, so `python -m infernix_eval resume --run DIR` needs the server started again on the
+port its `base_url` names.
 
 ## Historical Qwen3.6-27B reasoning profile
 
