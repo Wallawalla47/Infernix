@@ -2001,6 +2001,24 @@ int main() {
                                   overridden.max_context == 4096 && overridden.greedy,
                               "the command line did not override --config");
         }
+        // A configured spec = "auto" implies no draft length of its own: --spec off overrides it as it does
+        // alone, a fixed length still fails, and --draft-tokens 0 means none in either order with --spec auto.
+        {
+            const std::string auto_config = write_config("spec = \"auto\"\n");
+            const ServeOptions off_over_auto = parse({"infernix-serve", "model.ninfer", "--config", auto_config, "--spec", "off"});
+            failures += check(!off_over_auto.speculative.backend_auto && !off_over_auto.speculative.draft_tokens_auto &&
+                                  off_over_auto.speculative.backend == infernix::SpeculativeBackend::None,
+                              "--spec off did not override a configured --spec auto");
+            failures += check(parse({"infernix-serve", "model.ninfer", "--config", auto_config})
+                                  .speculative.draft_tokens_auto &&
+                                  !parse_error({"infernix-serve", "model.ninfer", "--config", auto_config, "--draft-tokens", "3"}).empty(),
+                              "a configured --spec auto lost its automatic draft length or accepted a fixed one");
+            failures += check(parse({"infernix-serve", "model.ninfer", "--draft-tokens", "0", "--spec", "auto"})
+                                      .speculative.draft_tokens_auto &&
+                                  parse({"infernix-serve", "model.ninfer", "--spec", "auto", "--draft-tokens", "0"})
+                                      .speculative.draft_tokens_auto,
+                              "--draft-tokens 0 with --spec auto depends on the option order");
+        }
         // A secret-bearing value reaches the option but is redacted in the recorded provenance.
         const ServeOptions secret = parse(
             {"infernix-serve", "model.ninfer", "--config", write_config("api-key = \"from-file\"\nport = 9001\n")});

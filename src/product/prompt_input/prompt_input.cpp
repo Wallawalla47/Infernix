@@ -1,11 +1,14 @@
 #include "product/prompt_input/prompt_input.h"
 
 #include "product/media_acquire/acquire.h"
+#include "product/tool_result_order.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -109,27 +112,51 @@ std::vector<MessagePart> parse_content(const Json& content, std::size_t message_
             throw std::invalid_argument("message " + std::to_string(message_index) +
                                         " content parts must be objects");
         }
-        const std::string type = item.value("type", "");
+        const std::string where =
+            "message " + std::to_string(message_index) + " content part " + std::to_string(i);
+        std::string type;
+        if (item.contains("type")) {
+            if (!item.at("type").is_string()) {
+                throw std::invalid_argument(where + " type must be a string");
+            }
+            type = item.at("type").get<std::string>();
+        }
+        // The fields present name the part's kind; an explicit type must agree with them, and a part
+        // that carries the fields of two kinds (a caption beside an image) is refused, not half sent.
+        const bool has_text  = item.contains("text");
+        const bool has_image = item.contains("image") || item.contains("image_url");
+        const bool has_video = item.contains("video") || item.contains("video_url");
+        if (int(has_text) + int(has_image) + int(has_video) > 1) {
+            throw std::invalid_argument(where + " mixes text, image and video fields");
+        }
+        enum class Kind { None, Text, Image, Video } from_fields = Kind::None, from_type = Kind::None;
+        if (has_text) { from_fields = Kind::Text; }
+        if (has_image) { from_fields = Kind::Image; }
+        if (has_video) { from_fields = Kind::Video; }
+        if (type == "text") { from_type = Kind::Text; }
+        if (type == "image" || type == "image_url") { from_type = Kind::Image; }
+        if (type == "video" || type == "video_url") { from_type = Kind::Video; }
+        if (!type.empty() && from_type == Kind::None) {
+            throw std::invalid_argument("message " + std::to_string(message_index) +
+                                        " has unsupported content part type: " + type);
+        }
+        if (from_type != Kind::None && from_fields != Kind::None && from_type != from_fields) {
+            throw std::invalid_argument(where + " has fields that do not match its type " + type);
+        }
+        const Kind kind = from_type != Kind::None ? from_type : from_fields;
         MessagePart part;
-        if (type == "text" || item.contains("text")) {
-            if (!item.contains("text") || !item.at("text").is_string()) {
+        if (kind == Kind::Text) {
+            if (!has_text || !item.at("text").is_string()) {
                 throw std::invalid_argument("text content part must contain string text");
             }
             part.text = item.at("text").get<std::string>();
-        } else if (type == "image" || type == "image_url" || item.contains("image") ||
-                   item.contains("image_url")) {
+        } else if (kind == Kind::Image || kind == Kind::Video) {
             if (!vision_enabled) {
                 throw std::invalid_argument("Vision is disabled for this Engine");
             }
             part.kind  = MessagePartKind::Media;
-            part.media = acquire_media(item, MediaKind::Image, message_index, i);
-        } else if (type == "video" || type == "video_url" || item.contains("video") ||
-                   item.contains("video_url")) {
-            if (!vision_enabled) {
-                throw std::invalid_argument("Vision is disabled for this Engine");
-            }
-            part.kind  = MessagePartKind::Media;
-            part.media = acquire_media(item, MediaKind::Video, message_index, i);
+            part.media = acquire_media(item, kind == Kind::Image ? MediaKind::Image : MediaKind::Video,
+                                       message_index, i);
         } else {
             throw std::invalid_argument("message " + std::to_string(message_index) +
                                         " has unsupported content part type: " + type);
@@ -214,10 +241,42 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
         }
         message.tool_call_id = item.at("tool_call_id").get<std::string>();
     }
+    if (message.role == ChatRole::Tool && message.tool_call_id.empty()) {
+        throw std::invalid_argument("message " + std::to_string(index) +
+                                    " is a tool result without a tool_call_id");
+    }
     if (message.parts.empty() && message.tool_calls.empty()) {
         throw std::invalid_argument("message " + std::to_string(index) + " has empty content");
     }
     return message;
+}
+
+// Each run of tool results answers the calls of the assistant message before it: every result names
+// one of those calls, once. A result that names no call would read as an answer to the wrong one.
+void validate_tool_results(const std::vector<ChatMessage>& messages) {
+    for (std::size_t index = 0; index < messages.size(); ++index) {
+        if (messages[index].role != ChatRole::Tool) { continue; }
+        std::size_t first = index;
+        while (first > 0 && messages[first - 1].role == ChatRole::Tool) { --first; }
+        if (first == 0 || messages[first - 1].role != ChatRole::Assistant ||
+            messages[first - 1].tool_calls.empty()) {
+            throw std::invalid_argument("message " + std::to_string(index) +
+                                        " is a tool result that does not follow an assistant message with tool_calls");
+        }
+        const std::vector<ToolCall>& calls = messages[first - 1].tool_calls;
+        const std::string& id              = messages[index].tool_call_id;
+        if (std::none_of(calls.begin(), calls.end(),
+                         [&](const ToolCall& call) { return call.id == id; })) {
+            throw std::invalid_argument("message " + std::to_string(index) + " answers tool_call_id \"" +
+                                        id + "\", which the preceding assistant message did not call");
+        }
+        for (std::size_t other = first; other < index; ++other) {
+            if (messages[other].tool_call_id == id) {
+                throw std::invalid_argument("message " + std::to_string(index) +
+                                            " repeats the result of tool_call_id \"" + id + "\"");
+            }
+        }
+    }
 }
 
 } // namespace
@@ -237,12 +296,14 @@ PromptInput prompt_from_text(std::string text, std::optional<bool> enable_thinki
 
 PromptInput prompt_from_messages(const std::filesystem::path& path,
                                  std::optional<bool> enable_thinking, bool vision_enabled) {
-    std::ifstream stream(path);
+    std::ifstream stream(path, std::ios::binary);
     if (!stream) { throw std::runtime_error("failed to open messages JSON: " + path.string()); }
+    const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
 
+    // The whole file is one JSON value: a second value or trailing text is an error, not ignored.
     Json root;
     try {
-        stream >> root;
+        root = Json::parse(text);
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument(std::string("failed to parse messages JSON: ") + error.what());
     }
@@ -270,6 +331,8 @@ PromptInput prompt_from_messages(const std::filesystem::path& path,
     for (std::size_t i = 0; i < root.size(); ++i) {
         input.messages.push_back(parse_message(root.at(i), i, vision_enabled));
     }
+    validate_tool_results(input.messages);
+    order_tool_results(input.messages);
     return input;
 }
 

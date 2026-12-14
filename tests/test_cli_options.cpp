@@ -629,6 +629,26 @@ int run_tests() {
         failures += check(overridden.artifact_path == "cmd.infernix" && overridden.max_context == 1024 &&
                               overridden.stop_strings.size() == 3,
                           "the CLI command line did not override --config, or its repeated values replaced the file's");
+        // A configured spec = "auto" implies no draft length of its own: --spec off overrides it as it does
+        // alone, a fixed length still fails, and --draft-tokens 0 means none in either order with --spec auto.
+        const std::string auto_config = write_config("model = \"m.infernix\"\nprompt = \"x\"\nspec = \"auto\"\n");
+        const auto off_over_auto = parse({"infernix", "--config", auto_config, "--spec", "off"});
+        failures += check(!off_over_auto.speculative.backend_auto && !off_over_auto.speculative.draft_tokens_auto &&
+                              off_over_auto.speculative.backend == infernix::SpeculativeBackend::None,
+                          "--spec off did not override a configured --spec auto");
+        failures += check(parse({"infernix", "--config", auto_config}).speculative.draft_tokens_auto &&
+                              rejects([&] { (void)parse({"infernix", "--config", auto_config, "--draft-tokens", "3"}); }),
+                          "a configured --spec auto lost its automatic draft length or accepted a fixed one");
+        failures += check(parse({"infernix", "m.infernix", "--prompt", "x", "--draft-tokens", "0", "--spec", "auto"})
+                                  .speculative.draft_tokens_auto &&
+                              parse({"infernix", "m.infernix", "--prompt", "x", "--spec", "auto", "--draft-tokens", "0"})
+                                  .speculative.draft_tokens_auto,
+                          "--draft-tokens 0 with --spec auto depends on the option order");
+        failures += check(rejects([&] {
+                              (void)parse({"infernix", "--config", auto_config, "--draft-tokens", "auto", "--spec",
+                                           "off"});
+                          }),
+                          "an explicit --draft-tokens auto was accepted with --spec off");
         for (const auto& [text, expected] : std::vector<std::pair<std::string, std::string>>{
                  {"prompt = \"x\"\nport = 9000", "unknown option 'port'"},
                  {"prompt = \"x\"\nmax-new = [1, 2]", "'max-new' takes one value, not an array"},

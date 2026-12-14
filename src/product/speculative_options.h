@@ -24,12 +24,11 @@ namespace infernix::product {
 }
 
 // Applies a --spec value: "auto" lets the Engine choose the drafter from the artifact (backend None
-// until it resolves it), "off" decodes plain, anything else names one. --spec auto implies --draft-tokens
-// auto, the only length it takes: a fixed --draft-tokens, before or after it, still fails validation.
+// until it resolves it), "off" decodes plain, anything else names one. The value only records the choice:
+// finalize_speculation settles what --spec auto implies once every option and override has been applied.
 inline void apply_speculative_backend(SpeculativeOptions& options, std::string_view value) {
     options.backend_auto = value == "auto";
     options.backend      = options.backend_auto ? SpeculativeBackend::None : parse_speculative_backend(value);
-    if (options.backend_auto && options.draft_tokens == 0) { options.draft_tokens_auto = true; }
 }
 
 // The CLI's and the server's speculation without --spec: as --spec auto --draft-tokens auto, the drafter
@@ -46,6 +45,18 @@ inline void apply_default_speculation(SpeculativeOptions& options) {
     }
     options.backend_auto      = true;
     options.draft_tokens_auto = true;
+}
+
+// Settles the speculation options after the command line and its --config have been applied. With --spec
+// auto the draft length is automatic, the only length it takes: no fixed --draft-tokens count (0, given or
+// not, is none), in either order with --spec; a fixed count still fails validation. The implication is made
+// here, from the final backend, so a --spec off that overrides a configured auto leaves nothing behind.
+inline void finalize_speculation(SpeculativeOptions& options, bool spec_explicit) {
+    if (!spec_explicit) {
+        apply_default_speculation(options);
+    } else if (options.backend_auto && options.draft_tokens == 0) {
+        options.draft_tokens_auto = true;
+    }
 }
 
 // A drafter is requested: a named backend, or --spec auto's.

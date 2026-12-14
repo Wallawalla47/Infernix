@@ -215,9 +215,15 @@ Message content may be a string or an ordered array containing:
 | image / image_url | `image` or `image_url` | local path, HTTP(S) URL, or base64 data URI |
 | video / video_url | `video` or `video_url` | local path, HTTP(S) URL, or base64 data URI |
 
-`image_url` and `video_url` may be strings or objects containing a string `url`. Assistant
-history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool` and
-`tool_call_id`.
+`image_url` and `video_url` may be strings or objects containing a string `url`. A part's `type`,
+when given, must match its source field, and a part carrying the fields of two kinds (a `text`
+caption beside an `image`) is refused rather than sent without its media. The file is one JSON
+value: a second value or trailing text after it is an error.
+
+Assistant history may include `reasoning_content` and `tool_calls`. A tool result uses role `tool`
+and a non-empty `tool_call_id` naming one of the calls of the assistant message before it (each
+call at most once). The results of one assistant message's parallel calls are put in the calls'
+order, as `infernix-serve` does, when they answer exactly those calls; other runs keep their order.
 
 See [`examples/cli/`](../examples/cli/) for committed text, image, video, mixed-media, thinking,
 long-decode, and long-context inputs.

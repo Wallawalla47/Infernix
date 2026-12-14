@@ -1711,7 +1711,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("--prefill-split-workspace-mib must be in [0,16384]");
     }
-    if (!spec_explicit) { product::apply_default_speculation(options.speculative); }
+    product::finalize_speculation(options.speculative, spec_explicit);
     product::validate_speculative_cli_options(options.speculative);
     if (options.vision_offload == VisionOffload::On && !options.enable_vision) {
         throw std::invalid_argument("--vision-offload on requires --vision");
