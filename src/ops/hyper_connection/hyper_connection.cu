@@ -164,6 +164,29 @@ __global__ void inject_kernel(const bf16* __restrict__ y, const float* __restric
     }
 }
 
+// inject_kernel at four streams (RX-115, 2026-12-14): a column's four coefficients as one aligned float4 and the four
+// residual words loaded before the arithmetic (the loop over a runtime stream count loaded each after the previous
+// store), each the same FMA and BF16 rounding. inject 16-byte aligned (the launcher checks it).
+__global__ void inject4_kernel(const bf16* __restrict__ y, const float4* __restrict__ inject, int hidden, int columns,
+                               bf16* __restrict__ residual) {
+    pdl::enter();
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden) { return; }
+    const std::size_t width = 4 * static_cast<std::size_t>(hidden);
+    for (int t = blockIdx.y; t < columns; t += gridDim.y) {
+        const float v  = __bfloat162float(y[static_cast<std::size_t>(t) * hidden + d]);
+        const float4 c = inject[t];
+        bf16* r        = residual + static_cast<std::size_t>(t) * width + d;
+        const float r0 = __bfloat162float(r[0]), r1 = __bfloat162float(r[hidden]);
+        const float r2 = __bfloat162float(r[2 * static_cast<std::size_t>(hidden)]);
+        const float r3 = __bfloat162float(r[3 * static_cast<std::size_t>(hidden)]);
+        r[0]                                   = __float2bfloat16_rn(__fmaf_rn(c.x, v, r0));
+        r[hidden]                              = __float2bfloat16_rn(__fmaf_rn(c.y, v, r1));
+        r[2 * static_cast<std::size_t>(hidden)] = __float2bfloat16_rn(__fmaf_rn(c.z, v, r2));
+        r[3 * static_cast<std::size_t>(hidden)] = __float2bfloat16_rn(__fmaf_rn(c.w, v, r3));
+    }
+}
+
 __global__ void expand_kernel(const bf16* __restrict__ x, int hidden, int streams, int columns,
                               bf16* __restrict__ residual) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -667,9 +690,18 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& resi
     require(inject.ne[1] == columns && residual.ne[0] == streams * hidden && residual.ne[1] == columns &&
                 columns > 0,
             "inject shapes disagree");
-    if (pdl::launch_consumer({dim3((hidden + kThreads - 1) / kThreads, grid_rows(columns)), dim3(kThreads), 0, stream},
-                             inject_kernel, static_cast<const bf16*>(y.data), static_cast<const float*>(inject.data),
-                             hidden, streams, columns, static_cast<bf16*>(residual.data)) != cudaSuccess) {
+    const dim3 grid((hidden + kThreads - 1) / kThreads, grid_rows(columns));
+    if (streams == 4 && reinterpret_cast<std::uintptr_t>(inject.data) % 16 == 0) {
+        if (pdl::launch_consumer({grid, dim3(kThreads), 0, stream}, inject4_kernel, static_cast<const bf16*>(y.data),
+                                 static_cast<const float4*>(inject.data), hidden, columns,
+                                 static_cast<bf16*>(residual.data)) != cudaSuccess) {
+            check_launch("inject");
+        }
+        return;
+    }
+    if (pdl::launch_consumer({grid, dim3(kThreads), 0, stream}, inject_kernel, static_cast<const bf16*>(y.data),
+                             static_cast<const float*>(inject.data), hidden, streams, columns,
+                             static_cast<bf16*>(residual.data)) != cudaSuccess) {
         check_launch("inject");
     }
 }
