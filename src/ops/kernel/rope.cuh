@@ -8,6 +8,7 @@
 #include "ops/launcher/rope.h"
 
 #include "ops/common/dflash_rope.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "core/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -27,16 +28,6 @@ enum class RopeKernelMode : std::int32_t {
 
 inline constexpr int kRopeMaxHalf = 128;
 
-static __device__ __constant__ float kTextRopeInvFrequency[32] = {
-    1.000000000e+00F, 6.042963902e-01F, 3.651741273e-01F, 2.206734069e-01F, 1.333521432e-01F,
-    8.058421878e-02F, 4.869675252e-02F, 2.942727176e-02F, 1.778279410e-02F, 1.074607828e-02F,
-    6.493816316e-03F, 3.924189758e-03F, 2.371373706e-03F, 1.433012570e-03F, 8.659643234e-04F,
-    5.232991147e-04F, 3.162277660e-04F, 1.910952975e-04F, 1.154781985e-04F, 6.978305849e-05F,
-    4.216965034e-05F, 2.548296748e-05F, 1.539926526e-05F, 9.305720409e-06F, 5.623413252e-06F,
-    3.398208329e-06F, 2.053525026e-06F, 1.240937761e-06F, 7.498942093e-07F, 4.531583638e-07F,
-    2.738419634e-07F, 1.654817100e-07F,
-};
-
 static __device__ __constant__ float kVisionRopeInvFrequency[18] = {
     1.000000000e+00F, 5.994842503e-01F, 3.593813664e-01F, 2.154434690e-01F, 1.291549665e-01F,
     7.742636827e-02F, 4.641588834e-02F, 2.782559402e-02F, 1.668100537e-02F, 1.000000000e-02F,
@@ -44,30 +35,23 @@ static __device__ __constant__ float kVisionRopeInvFrequency[18] = {
     4.641588834e-04F, 2.782559402e-04F, 1.668100537e-04F,
 };
 
-template <RopeKernelMode Mode>
-__device__ __forceinline__ void fixed_axis_frequency(int pair, int* axis, float* frequency) {
-    if constexpr (Mode == RopeKernelMode::Vision2D) {
-        *axis      = pair / 18;
-        *frequency = kVisionRopeInvFrequency[pair % 18];
-    } else {
-        *axis      = Mode == RopeKernelMode::TextMrope ? pair % 3 : 0;
-        *frequency = kTextRopeInvFrequency[pair];
-    }
-}
-
+// Text (theta 1e7): the FP64 angle reduced by whole turns (rope_angle.cuh), the R64 pair i's inverse frequency the
+// D128 table's entry 2i. Vision keeps FP32 angles (its positions are image coordinates, below 2^11).
 template <RopeKernelMode Mode>
 __device__ __forceinline__ void fixed_sincos(const std::int32_t* positions, int tokens, int token,
                                              int pair, float* sine, float* cosine) {
     if constexpr (Mode == RopeKernelMode::DflashText1D) {
         dflash_rope_sincos(positions, token, pair, sine, cosine);
-    } else {
-        int axis = 0;
-        float frequency;
-        fixed_axis_frequency<Mode>(pair, &axis, &frequency);
+    } else if constexpr (Mode == RopeKernelMode::Vision2D) {
         const float angle =
-            static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
-            frequency;
+            static_cast<float>(positions[static_cast<std::int64_t>(pair / 18) * tokens + token]) *
+            kVisionRopeInvFrequency[pair % 18];
         sincosf(angle, sine, cosine);
+    } else {
+        const int axis = Mode == RopeKernelMode::TextMrope ? pair % 3 : 0;
+        reduced_sincos(static_cast<double>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
+                           __ldg(&kDflashRopeInvFrequency[2 * pair]),
+                       sine, cosine);
     }
 }
 
@@ -87,8 +71,9 @@ __device__ __forceinline__ void apply_rope_head(__nv_bfloat16* data, std::int64_
         __floats2bfloat162_rn(second.x * c0 + first.x * s0, second.y * c1 + first.y * s1);
 }
 
-// Empty native provider preserves the original coefficient arithmetic. Prepared values
-// occupy only kernel argument storage and specialize the same packed schedules.
+// The native provider reads the fixed geometries' constant tables; prepared values (any theta, YaRN or unscaled)
+// occupy only kernel argument storage and specialize the same packed schedules. Both reduce the FP64 angle the same
+// way, so a prepared unscaled theta-1e7 rotation (prepare_rope copies the table) gives the native bits.
 struct NativeRopeCoefficients {
     template <RopeKernelMode Mode>
     __device__ __forceinline__ void sincos(const std::int32_t* positions, int tokens,
@@ -101,14 +86,9 @@ struct PreparedRopeCoefficients {
     PreparedRope prepared;
     __device__ __forceinline__ void sincos_axis(const std::int32_t* positions, int tokens,
         int token, int pair, int axis, float* sine, float* cosine) const {
-        // Same multiply-by-reciprocal reduction as dflash_rope_sincos: no double divide.
-        constexpr double kInvTwoPi = 1.59154943091895336e-01;
-        constexpr double kTwoPi    = 6.28318530717958648e+00;
-        const double angle = static_cast<double>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
-                             prepared.inverse[pair];
-        const double turns   = angle * kInvTwoPi;
-        const float reduced  = static_cast<float>(angle - nearbyint(turns) * kTwoPi);
-        sincosf(reduced, sine, cosine);
+        reduced_sincos(static_cast<double>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
+                           prepared.inverse[pair],
+                       sine, cosine);
         *sine   *= prepared.attention_scale;
         *cosine *= prepared.attention_scale;
     }
@@ -205,18 +185,6 @@ __global__ void rope_fixed_split_kernel(const std::int32_t* positions, __nv_bflo
     }
 }
 
-__device__ __forceinline__ void generic_axis_frequency(int axes, int head_dim, int rotary_dim,
-                                                       int pair, int* axis, float* exponent) {
-    if (axes == 2 && head_dim == 72 && rotary_dim == 72) {
-        *axis           = pair / 18;
-        const int local = pair % 18;
-        *exponent       = -2.0F * static_cast<float>(local) / 36.0F;
-    } else {
-        *axis     = axes == 3 ? pair % 3 : 0;
-        *exponent = -2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
-    }
-}
-
 template <class Coefficients = NativeRopeCoefficients>
 __global__ void rope_generic_kernel(const std::int32_t* positions, std::int32_t axes,
                                            __nv_bfloat16* q, __nv_bfloat16* k,
@@ -235,16 +203,11 @@ __global__ void rope_generic_kernel(const std::int32_t* positions, std::int32_t 
         if constexpr (std::is_same_v<Coefficients, PreparedRopeCoefficients>) {
             coefficients.sincos_axis(positions, tokens, token, pair, axes == 3 ? pair % 3 : 0,
                                      &sin_cache[pair], &cos_cache[pair]);
-        } else if (axes == 1 && head_dim == 128 && rotary_dim == 128 && theta == 1.0e7F) {
-            fixed_sincos<RopeKernelMode::DflashText1D>(positions, tokens, token, pair,
-                                                       &sin_cache[pair], &cos_cache[pair]);
         } else {
-            int axis       = 0;
-            float exponent = 0.0F;
-            generic_axis_frequency(axes, head_dim, rotary_dim, pair, &axis, &exponent);
-            const float frequency = powf(theta, exponent);
+            // Native coefficients: 2-D Vision only (D=R=72; the launcher gives every text call prepared ones).
+            const float frequency = powf(theta, -2.0F * static_cast<float>(pair % 18) / 36.0F);
             const float angle =
-                static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
+                static_cast<float>(positions[static_cast<std::int64_t>(pair / 18) * tokens + token]) *
                 frequency;
             sincosf(angle, &sin_cache[pair], &cos_cache[pair]);
         }

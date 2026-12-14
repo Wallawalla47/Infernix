@@ -611,6 +611,13 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
     }
     failures += run_text_case(16, 2, 4, 0, 0x3101U, true);
     failures += run_text_case(24, 4, 16, 262'000, 0x4101U, true);
+    // Long positions (candidates RX-94: FP32 angles failed the criterion from ~218K): 512 tokens below 256K and 1M,
+    // against the FP64 oracle and bit for bit against the split route.
+    for (const int end : {262144, 1048576}) {
+        failures += run_text_case(16, 2, 512, end - 512, 0x3200U);
+        failures += run_text_case(24, 4, 512, end - 512, 0x4200U);
+        failures += run_text_case(32, 2, 512, end - 512, 0x6200U);
+    }
     // Past the widths the FP64 oracle can afford, and past any ceiling of our own: a prefill
     // chunk is only required to be a positive multiple of 128.
     failures += run_text_wide_case(16, 2, 8320, 0x5001U);

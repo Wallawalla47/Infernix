@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/dflash_rope_table.h"
+#include "ops/common/rope_angle.cuh"
 
 #include <cuda_runtime.h>
 
@@ -9,18 +10,14 @@
 
 namespace infernix::ops {
 
-// D128 full-head 1-D RoPE frequencies for theta=1e7.
-static __device__ __constant__ double kDflashRopeInvFrequency[64] = {
-    INFERNIX_DFLASH_ROPE_1E7_INV_FREQUENCY};
+// theta=1e7 inverse frequencies 1e7^(-j/64), correctly rounded: the D128 rotation's pair j, and the R64 text
+// rotation's pair i at j = 2i. Global memory read through the read-only path (__ldg): a warp's lanes read distinct
+// words, which a constant-bank read would serialize.
+static __device__ const double kDflashRopeInvFrequency[64] = {INFERNIX_DFLASH_ROPE_1E7_INV_FREQUENCY};
 
 __device__ __forceinline__ void dflash_rope_sincos(const std::int32_t* positions, int token,
                                                    int pair, float* sine, float* cosine) {
-    constexpr double kInvTwoPi = 1.59154943091895336e-01;
-    constexpr double kTwoPi    = 6.28318530717958648e+00;
-    const double angle  = static_cast<double>(positions[token]) * kDflashRopeInvFrequency[pair];
-    const double turns  = angle * kInvTwoPi;
-    const float reduced = static_cast<float>(angle - nearbyint(turns) * kTwoPi);
-    sincosf(reduced, sine, cosine);
+    reduced_sincos(static_cast<double>(positions[token]) * __ldg(&kDflashRopeInvFrequency[pair]), sine, cosine);
 }
 
 } // namespace infernix::ops

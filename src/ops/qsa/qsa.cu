@@ -12,6 +12,7 @@
 #include "core/pdl.cuh"
 #include "ops/common/fp_codec.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache/bf16p_codec.cuh"
@@ -79,26 +80,15 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
     return total;
 }
 
-// Half-split RoPE angle of pair i (i < rotary/2) at the token whose axis a of its RoPE position is
-// rope[a * stride], in FP32 like the reference. Interleaved M-RoPE: pair i takes axis i % 3, so a
-// text token (three equal axes) rotates exactly as by its 1-D position.
-__device__ __forceinline__ void rope_angle(const std::int32_t* rope, std::int64_t stride, int i, int rotary,
-                                           float theta, const PreparedRope& yarn, float& c, float& s) {
-    if (yarn.factor == 1.0F) {
-        const float inv   = 1.0F / powf(theta, static_cast<float>(2 * i) / static_cast<float>(rotary));
-        const float angle = static_cast<float>(rope[(i % 3) * stride]) * inv;
-        sincosf(angle, &s, &c);
-        return;
-    }
-    // YaRN: the attention rotation's coefficients (ops/kernel/rope.cuh PreparedRopeCoefficients): the
-    // angle in FP64, reduced to one turn, FP32 sincos, both scaled by the attention scale.
-    constexpr double kInvTwoPi = 1.59154943091895336e-01;
-    constexpr double kTwoPi    = 6.28318530717958648e+00;
-    const double angle   = static_cast<double>(rope[(i % 3) * stride]) * yarn.inverse[i];
-    const float reduced  = static_cast<float>(angle - nearbyint(angle * kInvTwoPi) * kTwoPi);
-    sincosf(reduced, &s, &c);
-    s *= yarn.attention_scale;
-    c *= yarn.attention_scale;
+// Half-split RoPE coefficients of pair i (i < rotary/2) at the token whose axis a of its RoPE position is
+// rope[a * stride]. Interleaved M-RoPE: pair i takes axis i % 3, so a text token (three equal axes) rotates exactly as
+// by its 1-D position. The attention rotation's arithmetic (ops/kernel/rope.cuh PreparedRopeCoefficients): the FP64
+// angle reduced by whole turns, FP32 sincos, both scaled by the attention scale (one when unscaled).
+__device__ __forceinline__ void rope_angle(const std::int32_t* rope, std::int64_t stride, int i,
+                                           const PreparedRope& prepared, float& c, float& s) {
+    reduced_sincos(static_cast<double>(rope[(i % 3) * stride]) * prepared.inverse[i], &s, &c);
+    s *= prepared.attention_scale;
+    c *= prepared.attention_scale;
 }
 
 // ------------------------------------------------------------------------------- index query
@@ -107,7 +97,7 @@ __device__ __forceinline__ void rope_angle(const std::int32_t* rope, std::int64_
 // (core/grid_rows.h).
 __global__ void index_query_kernel(bf16* __restrict__ q, const bf16* __restrict__ weight,
                                    const std::int32_t* __restrict__ rope, int heads, int columns, int rotary,
-                                   float theta, PreparedRope yarn, float eps) {
+                                   PreparedRope prepared, float eps) {
     __shared__ float scratch[4];
     __shared__ float normed[kIndexDim];
     pdl::enter(); // launched as a programmatic dependent
@@ -122,7 +112,7 @@ __global__ void index_query_kernel(bf16* __restrict__ q, const bf16* __restrict_
         if (d < rotary) {
             const int half = rotary / 2, i = d % half;
             float c, s;
-            rope_angle(rope + t, columns, i, rotary, theta, yarn, c, s);
+            rope_angle(rope + t, columns, i, prepared, c, s);
             out = d < half ? normed[d] * c - normed[d + half] * s : normed[d] * c + normed[d - half] * s;
         }
         row[d] = __float2bfloat16_rn(out); // the next column's block_sum barriers precede its normed writes
@@ -147,7 +137,7 @@ __global__ void pool_kernel(const bf16* __restrict__ raw, const bf16* __restrict
                             const std::int32_t* __restrict__ positions,
                             const std::int32_t* __restrict__ tail_slots,
                             const std::int32_t* __restrict__ rope, const std::int32_t* __restrict__ block_rope,
-                            int batch, int width, int ratio, int rotary, float theta, PreparedRope yarn, float eps,
+                            int batch, int width, int ratio, int rotary, PreparedRope prepared, float eps,
                             bf16* __restrict__ pooled, QsaPageSpaces spaces) {
     __shared__ float scratch[4];
     __shared__ float normed[kIndexDim];
@@ -175,9 +165,9 @@ __global__ void pool_kernel(const bf16* __restrict__ raw, const bf16* __restrict
         float c, s;
         // The block's first token: a column of this call, or the sequence's block start before it.
         if (first >= start) {
-            rope_angle(rope + (t - (p - first)), gridDim.x, i, rotary, theta, yarn, c, s);
+            rope_angle(rope + (t - (p - first)), gridDim.x, i, prepared, c, s);
         } else {
-            rope_angle(block_rope + sequence, batch, i, rotary, theta, yarn, c, s);
+            rope_angle(block_rope + sequence, batch, i, prepared, c, s);
         }
         out = d < half ? normed[d] * c - normed[d + half] * s : normed[d] * c + normed[d - half] * s;
     }
@@ -1126,9 +1116,9 @@ void require_geometry(const QsaGeometry& g) {
             "YaRN needs a factor in [1,4], original positions and theta above 1");
 }
 
-// The index rotation's YaRN preparation (factor 1: the plain rotation).
+// The index rotation's coefficients: the attention rotation's (YaRN, or unscaled FP64 inverse frequencies).
 PreparedRope index_rope(const QsaGeometry& g) {
-    if (g.yarn_factor == 1.0F) { return PreparedRope{}; }
+    if (g.yarn_factor == 1.0F) { return prepare_rope(g.rotary_dim, g.theta); }
     return prepare_rope(g.rotary_dim, g.theta,
                         {g.yarn_factor, static_cast<std::uint32_t>(g.original_positions)});
 }
@@ -1157,7 +1147,7 @@ void qsa_index_query(Tensor& q, const Tensor& norm_weight, const Tensor& rope_po
     require(pdl::launch_consumer({dim3(geometry.index_heads, grid_rows(columns)), dim3(kIndexDim), 0, stream},
                                  index_query_kernel, static_cast<bf16*>(q.data), static_cast<const bf16*>(norm_weight.data),
                                  static_cast<const std::int32_t*>(rope_positions.data), geometry.index_heads, columns,
-                                 geometry.rotary_dim, geometry.theta, index_rope(geometry), geometry.eps) == cudaSuccess,
+                                 geometry.rotary_dim, index_rope(geometry), geometry.eps) == cudaSuccess,
             "index query launch failed");
     check_launch("index query");
 }
@@ -1185,7 +1175,7 @@ void qsa_pool_keys(const Tensor& raw_keys, const Tensor& norm_weight, Tensor& ta
         static_cast<const std::int32_t*>(batch.positions.data), static_cast<const std::int32_t*>(batch.tail_slots.data),
         static_cast<const std::int32_t*>(batch.rope_positions.data),
         static_cast<const std::int32_t*>(batch.block_start_rope.data), batch.batch, batch.width, geometry.ratio,
-        geometry.rotary_dim, geometry.theta, index_rope(geometry), geometry.eps,
+        geometry.rotary_dim, index_rope(geometry), geometry.eps,
         static_cast<bf16*>(layer.pooled_pages.data), layer.spaces) == cudaSuccess,
             "pool launch failed");
     check_launch("pool");

@@ -154,6 +154,13 @@ y = output(a * sigmoid(gate))
 
 Q and gate have one D-dimensional vector per query head. K and V have one per KV head, with each
 KV head serving a consecutive group of query heads. The gate is neither normalized nor rotated.
+
+Every RoPE rotation but the lossless route's forms its angle as the FP64 position times the pair's FP64 inverse
+frequency (theta 1e7: the correctly rounded table), less its nearest whole turn, then FP32 sine and cosine
+(`ops/common/rope_angle.cuh`): the split Op, the fused norm forms and the QSA rotations share that arithmetic and its
+bits. Before 2026-12-14 an unscaled rotation multiplied FP32 position and frequency; the angle erred by up to about
+0.06 rad near 1M positions, and the Op failed its FP64 criterion from about 218K (candidates RX-94/95). That fix changed
+the default and reproducible routes' bits on every Qwen artifact; the lossless route keeps its own kernels and bits.
 The logical cached values are normalized/rotated K and projected V. Prefill appends a chunk and
 uses causal attention; decode appends one column and attends over the visible prefix.
 

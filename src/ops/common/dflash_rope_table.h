@@ -1,7 +1,8 @@
 #pragma once
 
-// D128 full-head 1-D RoPE inverse frequencies for theta=1e7: the words of dflash_rope.cuh's device
-// table, for host code that passes a table (context_kv_materialize).
+// theta=1e7 RoPE inverse frequencies 1e7^(-j/64), correctly rounded: the D128 rotation's pair j and the R64 text
+// rotation's pair i at j = 2i. The words of dflash_rope.cuh's device table, for host code (context_kv_materialize,
+// prepare_rope's unscaled coefficients).
 #define INFERNIX_DFLASH_ROPE_1E7_INV_FREQUENCY                                                     \
     1.00000000000000000e+00, 7.77365030238775789e-01, 6.04296390238132863e-01,                     \
         4.69758881670649164e-01, 3.65174127254837722e-01, 2.83873596475875456e-01,                 \

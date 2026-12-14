@@ -1757,15 +1757,20 @@ std::vector<std::uint16_t> projection_rows(std::uint32_t seed, Rows kind, int se
     return random_bf16(rng, kCount[k], kScale[k]);
 }
 
-// Position q's RoPE position in a sequence with one image (rope_map's assignment).
+// Added to every axis of rope_at's positions: the fused prepare at long RoPE positions over small physical pages
+// (candidates RX-95).
+int g_rope_offset = 0;
+
+// Position q's RoPE position in a sequence with one image (rope_map's assignment), plus g_rope_offset.
 Rope rope_at(int q, const Image& image) {
     const int end = image.start + image.rows * image.cols;
-    if (image.rows == 0 || q < image.start) { return {q, q, q}; }
+    const int o   = g_rope_offset;
+    if (image.rows == 0 || q < image.start) { return {q + o, q + o, q + o}; }
     if (q < end) {
         const int k = q - image.start;
-        return {image.start, image.start + k / image.cols, image.start + k % image.cols};
+        return {image.start + o, image.start + k / image.cols + o, image.start + k % image.cols + o};
     }
-    const int v = image.start + std::max(image.rows, image.cols) + (q - end);
+    const int v = image.start + std::max(image.rows, image.cols) + (q - end) + o;
     return {v, v, v};
 }
 
@@ -2299,7 +2304,8 @@ private:
 
 void test_prepare(KvCacheStorage storage, std::uint32_t seed) {
     const std::string name = std::string("qsa_prepare ") + storage_name(storage) +
-                             (g_index_geometry.yarn_factor > 1.0F ? " yarn" : "");
+                             (g_index_geometry.yarn_factor > 1.0F ? " yarn" : "") +
+                             (g_rope_offset != 0 ? " rope+" + std::to_string(g_rope_offset) : std::string());
     // Four sequences whose first positions fall on every residue mod 4 (a block carried into the
     // call from the tails, or none), one at a page's end; images give the blocks distinct axes.
     const std::vector<int> first        = {2049, 3006, 4093, 126};
@@ -2418,6 +2424,8 @@ void test_prepare(KvCacheStorage storage, std::uint32_t seed) {
 void run_index_part() {
     // 70,000 columns: a call wider than a grid's 65,535 rows (core/grid_rows.h).
     for (const int columns : {1, 5, 64, 1024, 70000}) { test_index_query(columns, 100U + columns); }
+    // Unscaled at long positions (candidates RX-95: FP32 angles failed from 524,287).
+    for (const int last : {262143, 524287, 1048575}) { test_index_query(1024, 1100U + last % 97, last); }
     test_pool(7);
     // Under YaRN (factor 4 over an original span of 4096, so the ramp falls inside the rotary
     // pairs and positions reach past the span).
@@ -2432,6 +2440,11 @@ void run_index_part() {
     expect(!ops::qsa_prepare_supports(KvCacheStorage::Vq2) &&
                !ops::qsa_prepare_supports(KvCacheStorage::Q4KeyVq2Value),
            "qsa_prepare: the vector-quantized storages keep the composed prepare");
+    // The fused prepare's four rotations at RoPE positions past 1M, unscaled (candidates RX-95: they failed from
+    // 516,096; physical positions unchanged).
+    g_rope_offset = 1'040'384;
+    test_prepare(KvCacheStorage::Int8Group64, 602);
+    g_rope_offset = 0;
     g_index_geometry.yarn_factor        = 4.0F;
     g_index_geometry.original_positions = 4096;
     test_prepare(KvCacheStorage::Int8Group64, 601);

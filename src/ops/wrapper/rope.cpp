@@ -1,5 +1,6 @@
 #include "infernix/ops/rope.h"
 
+#include "ops/common/dflash_rope_table.h"
 #include "ops/launcher/rope.h"
 
 #include <algorithm>
@@ -217,8 +218,14 @@ PreparedRope prepare_rope(int rotary_dim, float theta, const RopeScaling& scalin
     prepared.theta = theta;
     prepared.factor = scaling.factor;
     if (scaling.factor == 1.0F) {
-        // Unscaled coefficients, for the consumers that read them (rmsnorm_rope's prepared forms
-        // at a theta other than 1e7; rope() itself delegates an unscaled call to its own formula).
+        // Unscaled coefficients (the text routes without a fixed instance, rmsnorm_rope's prepared forms and QSA).
+        // theta 1e7 at R64 or R128 copies the correctly rounded table the fixed instances read, so a prepared and a
+        // native rotation give the same bits on every host library.
+        if (theta == 1.0e7F && (rotary_dim == 64 || rotary_dim == 128)) {
+            static constexpr double kTable[64] = {INFERNIX_DFLASH_ROPE_1E7_INV_FREQUENCY};
+            for (int pair = 0; pair < rotary_dim / 2; ++pair) { prepared.inverse[pair] = kTable[pair * (128 / rotary_dim)]; }
+            return prepared;
+        }
         for (int pair = 0; pair < rotary_dim / 2; ++pair) {
             prepared.inverse[pair] = std::pow(static_cast<double>(theta), -2.0 * pair / rotary_dim);
         }

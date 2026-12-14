@@ -539,6 +539,10 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   depend on the call's width, and decode, verification and calls of up to 96 columns keep their routes. Prompts
   (INT8 KV, DFlash2 auto, RTX 5090, before → after, two runs an arm): Dense8 pp4096 22,037-22,043 → 22,074-22,204 tok/s (+0.5 %) and pp16384 21,122-21,179 → 21,310-21,319 (+0.8 %); the bit-exact artifact pp4096
   20,531-20,560 → 20,758-20,771 tok/s (+1.1 %) and pp16384 19,835-19,884 → 20,058-20,061 (+1.0 %).
+- The unscaled RoPE rotations (attention, index queries, stored and pooled keys) form their angles in FP64, reduced by
+  whole turns, as the YaRN route always did (since 2026-12-14, candidates RX-94/95). The FP32 angles they replace
+  failed the FP64 Op criterion beyond about 218K positions of the 1M native context. The default and reproducible routes'
+  bits change; the lossless route's do not.
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.

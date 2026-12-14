@@ -48,6 +48,7 @@ struct Options {
     int warmup   = 20;
     int repeat   = 200;
     bool profile = false;
+    int first_position = 262'000; // the first token's position (later tokens count up from it)
     Route route  = Route::Fused;
 };
 
@@ -57,7 +58,7 @@ struct Options {
                  "usage: infernix_rmsnorm_rope_bench --form pair|single|text "
                  "[--route split|fused] "
                  "[--widths W,...] [--batches B,...] [--tokens T,...] [--execution eager|graph] "
-                 "[--warmup N] [--repeat N] [--profile]\n",
+                 "[--warmup N] [--repeat N] [--first-position P] [--profile]\n",
                  message);
     std::exit(2);
 }
@@ -131,6 +132,9 @@ Options parse_options(int argc, char** argv) {
             options.warmup = parse_i32(next("--warmup requires a value"), 0, 10000, "--warmup");
         } else if (argument == "--repeat") {
             options.repeat = parse_i32(next("--repeat requires a value"), 1, 10000, "--repeat");
+        } else if (argument == "--first-position") {
+            options.first_position =
+                parse_i32(next("--first-position requires a value"), 0, 1 << 30, "--first-position");
         } else if (argument == "--profile") {
             options.profile = true;
         } else {
@@ -150,10 +154,10 @@ Options parse_options(int argc, char** argv) {
     return options;
 }
 
-std::vector<std::int32_t> host_positions(int tokens) {
+std::vector<std::int32_t> host_positions(const Options& options, int tokens) {
     std::vector<std::int32_t> values(static_cast<std::size_t>(tokens));
     for (int token = 0; token < tokens; ++token)
-        values[static_cast<std::size_t>(token)] = 262'000 + token;
+        values[static_cast<std::size_t>(token)] = options.first_position + token;
     return values;
 }
 
@@ -177,7 +181,7 @@ bench::Result measure(const Options& options, const bench::launch_fn& restore,
 
 void run_pair(const Options& options, int width, int batch, cudaStream_t stream) {
     const int tokens          = width * batch;
-    const auto positions_host = host_positions(tokens);
+    const auto positions_host = host_positions(options, tokens);
     DeviceBuffer positions(positions_host.size() * sizeof(std::int32_t));
     positions.copy_from_host(positions_host.data(), positions.bytes);
     DeviceBuffer q =
@@ -224,7 +228,7 @@ void run_pair(const Options& options, int width, int batch, cudaStream_t stream)
 }
 
 void run_single(const Options& options, int tokens, cudaStream_t stream) {
-    const auto positions_host = host_positions(tokens);
+    const auto positions_host = host_positions(options, tokens);
     DeviceBuffer positions(positions_host.size() * sizeof(std::int32_t));
     positions.copy_from_host(positions_host.data(), positions.bytes);
     DeviceBuffer x =
@@ -279,7 +283,7 @@ DeviceExecutionView execution_on(cudaStream_t stream) {
 // issues today: normalize q, normalize k, rotate both. `fused` is the Op that replaces the three.
 void run_text(const Options& options, int query_heads, int key_heads, int tokens,
               cudaStream_t stream) {
-    const auto positions_host = host_positions(tokens);
+    const auto positions_host = host_positions(options, tokens);
     DeviceBuffer positions(positions_host.size() * sizeof(std::int32_t));
     positions.copy_from_host(positions_host.data(), positions.bytes);
     const std::size_t q_elements = static_cast<std::size_t>(kTextHeadDim) * query_heads * tokens;
@@ -351,6 +355,9 @@ int main(int argc, char** argv) {
             for (int tokens : options.tokens) {
                 run_text(options, 16, 2, tokens, stream);
                 run_text(options, 24, 4, tokens, stream);
+                run_text(options, 32, 2, tokens, stream);
+                // Qwen4's 24/2 geometry has no fused form: the split route's generic launch.
+                if (options.route == Route::Split) { run_text(options, 24, 2, tokens, stream); }
             }
         }
         CUDA_CHECK(cudaStreamDestroy(stream));

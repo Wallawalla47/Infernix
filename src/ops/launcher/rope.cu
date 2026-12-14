@@ -232,10 +232,17 @@ void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor
 
 } // namespace
 
+// A text call without a fixed instance takes prepared unscaled coefficients (FP64 inverse frequencies, the angle
+// reduced by whole turns); the native generic kernel serves 2-D Vision alone.
 void rope_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
                  DeviceExecutionView execution) {
     if (!launch_fixed_pair(positions, rotary_dim, theta, q, k, execution)) {
-        launch_generic(positions, rotary_dim, theta, &q, &k, execution.stream);
+        if (positions.ne[1] == 2) {
+            launch_generic(positions, rotary_dim, theta, &q, &k, execution.stream);
+        } else {
+            launch_generic(positions, rotary_dim, theta, &q, &k, execution.stream,
+                           PreparedRopeCoefficients{prepare_rope(rotary_dim, theta)});
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -243,7 +250,12 @@ void rope_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& q
 void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
                         DeviceExecutionView execution) {
     if (!launch_fixed_single_dispatch(positions, rotary_dim, theta, x, execution)) {
-        launch_generic(positions, rotary_dim, theta, &x, nullptr, execution.stream);
+        if (positions.ne[1] == 2) {
+            launch_generic(positions, rotary_dim, theta, &x, nullptr, execution.stream);
+        } else {
+            launch_generic(positions, rotary_dim, theta, &x, nullptr, execution.stream,
+                           PreparedRopeCoefficients{prepare_rope(rotary_dim, theta)});
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

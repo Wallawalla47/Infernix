@@ -15,6 +15,7 @@
 #include "core/dtype.h"
 #include "core/paged_kv_storage.h"
 #include "core/pdl.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
@@ -88,49 +89,23 @@ struct PrepareArgs {
     std::int32_t ratio;
     std::int32_t first_task; // 0, or the first index-free task of a K/V-only call
     std::int32_t groups;     // CTAs per column
-    float theta;
     float eps;
-    float attention_scale;   // YaRN's cosine/sine scale
-    bool yarn;
+    float attention_scale;   // YaRN's cosine/sine scale (one when unscaled)
     bool update_tails;
-    double inverse[kPairs];  // YaRN inverse frequencies (prepare_rope)
+    double inverse[kPairs];  // FP64 inverse frequencies, YaRN or unscaled (prepare_rope)
 };
 
 // ------------------------------------------------------------------------------- rotation
 
-// YaRN pair `pair` at coordinate `position`: the angle in FP64, reduced to one turn, FP32 sincos,
-// both scaled by the attention scale (ops/kernel/rope.cuh PreparedRopeCoefficients::sincos_axis and
-// qsa.cu's rope_angle, the same coefficients for the attention and the index rotation).
-__device__ __forceinline__ void yarn_sincos(const PrepareArgs& a, int pair, int position, float& c, float& s) {
-    constexpr double kInvTwoPi = 1.59154943091895336e-01;
-    constexpr double kTwoPi    = 6.28318530717958648e+00;
-    const double angle  = static_cast<double>(position) * a.inverse[pair];
-    const float reduced = static_cast<float>(angle - nearbyint(angle * kInvTwoPi) * kTwoPi);
-    sincosf(reduced, &s, &c);
+// Pair `pair` at coordinate `position`: the FP64 angle reduced by whole turns, FP32 sincos, both scaled by the
+// attention scale (ops/kernel/rope.cuh PreparedRopeCoefficients::sincos_axis and qsa.cu's rope_angle: the split
+// rotation's and the index Ops' bits). The attention and the index rotation share these coefficients.
+__device__ __forceinline__ void rotation_sincos(const PrepareArgs& a, int pair, int position, float& c, float& s) {
+    reduced_sincos(static_cast<double>(position) * a.inverse[pair], &s, &c);
     s *= a.attention_scale;
     c *= a.attention_scale;
 }
 
-// The attention rotation's coefficients: ops::rope's (the generic kernel's frequency theta^(-2i/R) in
-// FP32 for the Qwen4 24/2-head geometry), or YaRN's.
-__device__ __forceinline__ void attention_sincos(const PrepareArgs& a, int pair, int position, float& c, float& s) {
-    if (a.yarn) {
-        yarn_sincos(a, pair, position, c, s);
-        return;
-    }
-    const float frequency = powf(a.theta, -2.0F * static_cast<float>(pair) / static_cast<float>(kRotary));
-    sincosf(static_cast<float>(position) * frequency, &s, &c);
-}
-
-// The index rotation's coefficients: qsa_index_query's and qsa_pool_keys's (qsa.cu rope_angle).
-__device__ __forceinline__ void index_sincos(const PrepareArgs& a, int pair, int position, float& c, float& s) {
-    if (a.yarn) {
-        yarn_sincos(a, pair, position, c, s);
-        return;
-    }
-    const float inverse = 1.0F / powf(a.theta, static_cast<float>(2 * pair) / static_cast<float>(kRotary));
-    sincosf(static_cast<float>(position) * inverse, &s, &c);
-}
 
 // Axis lane % 3 (the axis of pair `lane`) of column `column`'s RoPE position.
 __device__ __forceinline__ int column_coordinate(const PrepareArgs& a, int column, int lane) {
@@ -236,9 +211,9 @@ __device__ __forceinline__ void prepare_query(const PrepareArgs& a, int column, 
     normalize_row(x, Index ? a.index_query_norm : a.query_norm, a.eps, lane);
     float c, s;
     if constexpr (Index) {
-        index_sincos(a, lane, column_coordinate(a, column, lane), c, s);
+        rotation_sincos(a, lane, column_coordinate(a, column, lane), c, s);
     } else {
-        attention_sincos(a, lane, column_coordinate(a, column, lane), c, s);
+        rotation_sincos(a, lane, column_coordinate(a, column, lane), c, s);
     }
     rotate_pair(x, c, s);
     store_row((Index ? a.index_q_out : a.q_out) + row, x, lane); // every load preceded the warp sum
@@ -257,7 +232,7 @@ __device__ __forceinline__ void prepare_kv(const PrepareArgs& a, int column, int
     load_row(a.k + row, key, lane);
     normalize_row(key, a.key_norm, a.eps, lane);
     float c, s;
-    attention_sincos(a, lane, column_coordinate(a, column, lane), c, s);
+    rotation_sincos(a, lane, column_coordinate(a, column, lane), c, s);
     rotate_pair(key, c, s);
     if constexpr (Storage == KvCacheStorage::BFloat16) {
         // K stored as BF16 (its one rounding); V as FP16_RNE(BF16 v), kv_cache_append's conversion.
@@ -343,7 +318,7 @@ __device__ __forceinline__ void pool_block(const PrepareArgs& a, int sequence, i
     const int coordinate = first >= start ? column_coordinate(a, sequence * a.width + (first - start), lane)
                                           : a.block_rope[(lane % 3) * a.batch + sequence];
     float c, s;
-    index_sincos(a, lane, coordinate, c, s);
+    rotation_sincos(a, lane, coordinate, c, s);
     rotate_pair(x, c, s);
     const std::int32_t* table = a.tables + static_cast<std::int64_t>(a.table_rows[sequence]) * a.table_stride;
     const int slot_width      = kIndexDim / ratio;
@@ -613,17 +588,17 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
     args.heads            = heads;
     args.index_heads      = index_heads;
     args.ratio            = geometry.ratio;
-    args.theta            = geometry.theta;
     args.eps              = geometry.eps;
     args.update_tails     = batch.update_tails;
-    args.yarn             = geometry.yarn_factor != 1.0F;
-    if (args.yarn) {
-        const PreparedRope prepared = prepare_rope(
-            kRotary, geometry.theta, {geometry.yarn_factor, static_cast<std::uint32_t>(geometry.original_positions)});
+    {
+        // The split rotation's coefficients (ops::rope with the model's prepared operand; the theta-1e7 table).
+        const PreparedRope prepared =
+            geometry.yarn_factor == 1.0F
+                ? prepare_rope(kRotary, geometry.theta)
+                : prepare_rope(kRotary, geometry.theta,
+                               {geometry.yarn_factor, static_cast<std::uint32_t>(geometry.original_positions)});
         args.attention_scale = prepared.attention_scale;
         for (int i = 0; i < kPairs; ++i) { args.inverse[i] = prepared.inverse[i]; }
-    } else {
-        args.attention_scale = 1.0F;
     }
     // A K/V-only call skips the query and index-query tasks.
     const int tasks  = heads + index_heads + kv_heads + 1;

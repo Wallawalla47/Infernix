@@ -632,8 +632,6 @@ INFERNIX_OP_TEST(rope) {
     for (float factor : {1.0F, 1.5F, 2.0F, 4.0F}) {
         for (int axes : {1, 3}) {
             for (int position : {0, 262143, 524288, 1048575}) {
-                // The unchanged FP32 default route is qualified at its original native context.
-                if (factor == 1.0F && position != 0) { continue; }
                 failures += run_pair_case(
                     execution,
                     {"yarn text", 256, 64, axes, 8, kTextTheta, {factor, 262144}, true}, 24, 4,
@@ -692,10 +690,28 @@ INFERNIX_OP_TEST(rope) {
                                   {"flash-next yarn", 256, 64, 3, tokens, 1.0e7F, {4.0F, 262144}, true},
                                   24, 2, tokens == 4096 ? 258048 : 1048570, 0, 0, 0, tokens == 5);
     }
-    // Factor 1 through the prepared API is the unchanged FP32 route (qualified near position 0, as the
-    // YaRN loop above), bit for bit.
-    failures += run_pair_case(execution, {"flash-next factor1", 256, 64, 3, 7, 1.0e7F, {1.0F, 262144}, true},
-                              24, 2, 0);
+    // Factor 1 through the prepared API: the unscaled rotation (Qwen4-35B-A3B's 1M native context).
+    for (const int position : {0, 1048570}) {
+        failures += run_pair_case(execution, {"flash-next factor1", 256, 64, 3, 7, 1.0e7F, {1.0F, 262144}, true},
+                                  24, 2, position);
+    }
+
+    // Unscaled text at long positions (candidates RX-94: FP32 angles failed the criterion from ~218K): 512 tokens
+    // below each span's end through both public forms, the fixed instances (24/4, 16/2, 32/2, single 2) and the
+    // generic launch (24/2, single 3), 1-D and MRoPE.
+    for (const int end : {262144, 524288, 1048576}) {
+        for (const int axes : {1, 3}) {
+            for (const bool prepared_api : {false, true}) {
+                const Geometry long_text{"unscaled long", 256, 64, axes, 512, kTextTheta, {1.0F, 262144}, prepared_api};
+                failures += run_pair_case(execution, long_text, 24, 4, end - 2750);
+                failures += run_pair_case(execution, long_text, 16, 2, end - 2750);
+                failures += run_pair_case(execution, long_text, 32, 2, end - 2750);
+                failures += run_pair_case(execution, long_text, 24, 2, end - 2750);
+                failures += run_single_case(execution, long_text, 2, end - 2750);
+                failures += run_single_case(execution, long_text, 3, end - 2750);
+            }
+        }
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " rope correctness\n";
     return failures == 0 ? 0 : 1;
