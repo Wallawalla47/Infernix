@@ -4,6 +4,7 @@
 #include "serve/openai_chat.h"
 #include "serve/request_validation.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -183,6 +184,36 @@ RequestJson make_score_response(const std::string& model, const ScoreOutcome& ou
     body["usage"]["prompt_tokens"]       = outcome.prompt_tokens;
     body["usage"]["continuation_tokens"] = outcome.positions.size();
     return body;
+}
+
+ScoreAdmission wait_for_score_turn(ScoreQueue& queue, std::chrono::steady_clock::time_point deadline,
+                                   const std::function<bool()>& is_cancelled) {
+    std::unique_lock lock(queue.mutex);
+    const std::uint64_t ticket = queue.next++;
+    queue.waiting.push_back(ticket);
+    for (;;) {
+        // Outside the queue's lock (the transport's cancellation check takes its own), then decided under it: the
+        // request leaves the queue if it is cancelled or past its deadline, wherever it stands, its turn included;
+        // otherwise it starts only from the front.
+        lock.unlock();
+        const bool cancelled = is_cancelled && is_cancelled();
+        const bool expired   = std::chrono::steady_clock::now() >= deadline;
+        lock.lock();
+        if (cancelled || expired) {
+            const bool front = queue.waiting.front() == ticket;
+            queue.waiting.erase(std::find(queue.waiting.begin(), queue.waiting.end(), ticket));
+            if (front) { queue.turn.notify_all(); }
+            return cancelled ? ScoreAdmission::Cancelled : ScoreAdmission::Expired;
+        }
+        if (queue.waiting.front() == ticket) { return ScoreAdmission::Admitted; }
+        queue.turn.wait_for(lock, std::chrono::milliseconds(10));
+    }
+}
+
+void finish_score_turn(ScoreQueue& queue) {
+    std::lock_guard lock(queue.mutex);
+    queue.waiting.pop_front();
+    queue.turn.notify_all();
 }
 
 } // namespace infernix::serve

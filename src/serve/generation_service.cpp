@@ -47,16 +47,6 @@ struct RequestLifetime {
     std::chrono::steady_clock::time_point deadline;
 };
 
-// POST /v1/score's turn (GenerationService::score): the scoring Engine runs one call at a time, so requests wait here
-// in arrival order, where one whose client disconnects or that outlives --pending-timeout-ms still gives up. A score
-// that has started runs to its end.
-struct ScoreQueue {
-    std::mutex mutex;
-    std::condition_variable turn;
-    std::deque<std::uint64_t> waiting; // tickets in arrival order; the front one scores
-    std::uint64_t next = 0;
-};
-
 std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept {
     if (outcome.merged_output_intervals) { return *outcome.merged_output_intervals; }
     return token_intervals(static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens)));
@@ -994,38 +984,21 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
         // The scoring Engine's turn, in arrival order (ScoreQueue): a request whose client disconnects, or that is
         // still waiting at its deadline, leaves the queue; one that has started scoring runs to its end.
         ScoreQueue& queue = *score_queue_;
-        std::unique_lock lock(queue.mutex);
-        const std::uint64_t ticket = queue.next++;
-        queue.waiting.push_back(ticket);
-        while (queue.waiting.front() != ticket) {
-            queue.turn.wait_for(lock, std::chrono::milliseconds(10));
-            if (queue.waiting.front() == ticket) { break; }
-            lock.unlock();
-            const bool cancelled = is_cancelled && is_cancelled();
-            const bool expired   = Clock::now() >= lifetime->deadline;
-            lock.lock();
-            if ((cancelled || expired) && queue.waiting.front() != ticket) {
-                queue.waiting.erase(std::find(queue.waiting.begin(), queue.waiting.end(), ticket));
-                lock.unlock();
-                if (cancelled) {
-                    throw ApiException(ApiError{.status  = 499,
-                                                .type    = "request_cancelled",
-                                                .message = "client disconnected while the score waited for its turn",
-                                                .code    = "client_disconnected"});
-                }
-                throw_request_error(infernix::RequestError(RequestErrorKind::QueueTimeout,
-                                                           "the score waited past --pending-timeout-ms for its turn"),
-                                    "structured_outputs.grammar", {}, queue_retry_after_seconds());
-            }
+        const ScoreAdmission admission = wait_for_score_turn(queue, lifetime->deadline, is_cancelled);
+        if (admission == ScoreAdmission::Cancelled) {
+            throw ApiException(ApiError{.status  = 499,
+                                        .type    = "request_cancelled",
+                                        .message = "client disconnected while the score waited for its turn",
+                                        .code    = "client_disconnected"});
         }
-        lock.unlock();
+        if (admission == ScoreAdmission::Expired) {
+            throw_request_error(infernix::RequestError(RequestErrorKind::QueueTimeout,
+                                                       "the score waited past --pending-timeout-ms for its turn"),
+                                "structured_outputs.grammar", {}, queue_retry_after_seconds());
+        }
         struct Turn {
             ScoreQueue& queue;
-            ~Turn() {
-                std::lock_guard done(queue.mutex);
-                queue.waiting.pop_front();
-                queue.turn.notify_all();
-            }
+            ~Turn() { finish_score_turn(queue); }
         } turn{queue};
         try {
             result = engine_->score_tokens(std::move(tokens), outcome.prompt_tokens, score_options);

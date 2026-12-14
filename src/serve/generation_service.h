@@ -27,7 +27,6 @@ namespace infernix::serve {
 
 struct RequestLifetime;
 struct RequestCapacity;
-struct ScoreQueue;
 class CitationRegistry;
 class PdfCache;
 

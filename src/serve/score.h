@@ -11,7 +11,12 @@
 #include "serve/request.h"
 #include "serve/request_json.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -70,5 +75,27 @@ struct ScoreOutcome {
 [[nodiscard]] ScoreRequest parse_score_request(const RequestJson& body);
 
 [[nodiscard]] RequestJson make_score_response(const std::string& model, const ScoreOutcome& outcome);
+
+// POST /v1/score's turn (GenerationService::score): the scoring Engine runs one call at a time, so requests wait here
+// in arrival order, where one whose client disconnects or that outlives --pending-timeout-ms still gives up. A score
+// that has started runs to its end.
+struct ScoreQueue {
+    std::mutex mutex;
+    std::condition_variable turn;
+    std::deque<std::uint64_t> waiting; // tickets in arrival order; the front one scores
+    std::uint64_t next = 0;
+};
+
+enum class ScoreAdmission { Admitted, Cancelled, Expired };
+
+// Joins the queue and waits for this request's turn. Cancellation (`is_cancelled`, may be empty) and `deadline` are
+// checked while it waits and once more at the moment it would start, so a request that expired or was abandoned
+// before it reached the front, or before it entered an empty queue, never starts (candidates RX-134). Admitted: the
+// request is at the front and the caller ends its turn with finish_score_turn. Otherwise it has left the queue and
+// the next waiter is woken.
+[[nodiscard]] ScoreAdmission wait_for_score_turn(ScoreQueue& queue, std::chrono::steady_clock::time_point deadline,
+                                                 const std::function<bool()>& is_cancelled);
+// Ends the front request's turn and wakes the next.
+void finish_score_turn(ScoreQueue& queue);
 
 } // namespace infernix::serve
