@@ -1969,6 +1969,13 @@ int test_image_detail_low_canvases() {
         {2560, 1440, 512, 512, 288, "a larger frame lands on the same capped canvas"},
         {640, 480, 512, 512, 384, "4:3 keeps its aspect"},
         {400, 300, 512, 384, 288, "an image under the cap keeps its native canvas"},
+        // Candidates RX-82: the cap bounds the final canvas. A short side that rounds to nothing takes the minimum
+        // area's upscaling, which took these past the cap (928 x 32, 1,280 x 32 and 1,024 x 32 before).
+        {1000, 10, 512, 512, 32, "a 100:1 strip capped at 512 stays within the cap"},
+        {10, 1000, 512, 32, 512, "...and its portrait transpose"},
+        {2000, 10, 512, 512, 32, "a 200:1 strip"},
+        {400, 2, 512, 512, 32, "an image under the cap that the minimum area would take past it"},
+        {4096, 32, 512, 512, 32, "a 128:1 strip over the cap"},
     };
     int failures = 0;
     for (const Case& c : cases) {
@@ -2369,13 +2376,100 @@ int test_video_resize_matches_reference() {
                               {101, 720, 1280, 352, 640},   {17, 2160, 3840, 864, 1568}, {7, 33, 4000, 32, 4000}};
     int failures = 0;
     for (const Case& c : cases) {
-        const auto [h, w] = infernix::models::qwen3_5::frontend::video_resize_target(c.frames, c.height, c.width, 4096,
-                                                                                     25165824);
+        const auto [h, w] = infernix::models::qwen3_5::frontend::video_resize_target(
+            c.frames, c.height, c.width, 4096, 25165824, infernix::models::qwen3_5::kMaximumVisionItemTokens);
         if (h != c.h || w != c.w) {
             std::cerr << "video " << c.frames << " x " << c.height << " x " << c.width << " resized to " << h << " x "
                       << w << ", reference " << c.h << " x " << c.w << '\n';
             ++failures;
         }
+    }
+    return failures;
+}
+
+// Candidates RX-84: --vision-max-merged bounds one item's merged tokens after the smart resize's rounding. A short
+// side saturating at one cell gave the long side the whole budget on top of it (at a 64-token limit: 6,400 x 32 took
+// 113 tokens, a 64-frame 64 x 640 video 128); a video of more temporal groups than the limit (129 or 768 frames at
+// 64 x 64 gave 65 and 384) is refused naming the tokens it needs. Controls keep their sizes: 640 x 480 takes 54 tokens
+// as a still and 60 at nine frames. Images go through prepare and count_tokens (the inspection path), videos through
+// the resize helper both paths share, with the item limit's pixel budgets (64 x 2,048 a video, 64 x 1,024 an image).
+int test_item_vision_limit() {
+    int failures = 0;
+    struct VideoCase {
+        int frames, height, width;
+        std::uint64_t limit, tokens; // tokens 0: refused
+        const char* why;
+    };
+    const VideoCase videos[] = {
+        {128, 64, 64, 64, 64, "64 groups of one cell: exactly the limit"},
+        {129, 64, 64, 64, 0, "65 groups: over the limit at any size"},
+        {129, 64, 64, 65, 65, "...within a limit of 65"},
+        {768, 64, 64, 64, 0, "384 groups"},
+        {64, 64, 640, 64, 64, "32 groups of 64 x 640: two cells each (was four)"},
+        {64, 640, 64, 64, 64, "...and its portrait transpose"},
+        {64, 64, 640, 65, 64, "a limit of 65 leaves two cells a group as well"},
+        {9, 480, 640, 64, 60, "control: 640 x 480 at nine frames keeps its 60"},
+    };
+    for (const VideoCase& c : videos) {
+        const auto resize = [&] {
+            return fi::video_resize_target(c.frames, c.height, c.width, 4096, c.limit * fi::merged_token_video_pixels(),
+                                           c.limit);
+        };
+        if (c.tokens == 0) {
+            bool named = false;
+            try {
+                (void)resize();
+            } catch (const fi::ProcessorError& error) {
+                named = error.kind() == fi::ProcessorErrorKind::BudgetExceeded &&
+                        std::string(error.what()).find("needs at least " + std::to_string((c.frames + 1) / 2)) !=
+                            std::string::npos;
+            }
+            failures += check(named, (std::string("video item limit: not refused with the tokens it needs: ") + c.why).c_str());
+            continue;
+        }
+        const auto [h, w]           = resize();
+        const std::uint64_t tokens  = static_cast<std::uint64_t>((c.frames + 1) / 2) * (h / 32) * (w / 32);
+        const bool within           = tokens == c.tokens && tokens <= c.limit;
+        if (!within) {
+            std::cerr << "video item limit: " << c.frames << " x " << c.height << " x " << c.width << " at " << c.limit
+                      << " took " << tokens << " tokens (" << h << " x " << w << "), expected " << c.tokens << " ("
+                      << c.why << ")\n";
+        }
+        failures += within ? 0 : 1;
+    }
+
+    FrontendResources owned = resources();
+    owned.preprocessor_config_json =
+        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":8192,"longest_edge":4194304}})";
+    struct ImageCase {
+        int width, height;
+        std::uint32_t limit;
+        std::uint64_t tokens;
+        const char* why;
+    };
+    const ImageCase images[] = {
+        {6400, 32, 64, 64, "a 200:1 strip: one cell high, 64 long (was 113)"},
+        {32, 6400, 64, 64, "...and its portrait transpose"},
+        {6400, 32, 65, 65, "a limit of 65"},
+        {640, 480, 64, 54, "control: 640 x 480 keeps its 54"},
+    };
+    for (const ImageCase& c : images) {
+        infernix::models::qwen3_5::FrontendOptions options;
+        options.max_context              = std::numeric_limits<std::uint32_t>::max();
+        options.vision_max_merged_tokens = c.limit;
+        const Frontend frontend          = make_frontend(owned, options);
+        auto input                = image_text_input(block_ppm(c.width, c.height, 127), {}, "item-limit.ppm");
+        const std::size_t counted = frontend.count_tokens(input);
+        const auto prepared       = frontend.prepare(std::move(input));
+        const auto& data          = FrontendFactory::inspect(prepared);
+        const bool matches = data.vision_items.size() == 1 && data.prepare.vision_tokens == c.tokens &&
+                             counted == data.token_ids.size();
+        if (!matches) {
+            std::cerr << "image item limit: " << c.width << " x " << c.height << " at " << c.limit << " took "
+                      << data.prepare.vision_tokens << " tokens, expected " << c.tokens << ", counted " << counted
+                      << " of " << data.token_ids.size() << " (" << c.why << ")\n";
+        }
+        failures += matches ? 0 : 1;
     }
     return failures;
 }
@@ -5183,6 +5277,7 @@ int main() try {
     failures += test_video_prepare(frontend);
     failures += test_video_keeps_wrapper_for_qwen4_processor();
     failures += test_video_resize_matches_reference();
+    failures += test_item_vision_limit();
     failures += test_prefix_block_keys(frontend);
     failures += test_cross_round_stop(frontend);
     failures += test_same_token_stop_priority(frontend);

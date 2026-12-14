@@ -674,6 +674,8 @@ public:
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches   = vision_tokens * kRawPatchesPerVisionToken;
         if (options.vision_max_merged_tokens != 0) {
+            processor.max_item_tokens =
+                std::min<std::uint64_t>(processor.max_item_tokens, options.vision_max_merged_tokens);
             processor.image_max_pixels = std::min(
                 processor.image_max_pixels,
                 std::uint64_t(options.vision_max_merged_tokens) * fi::merged_token_image_pixels());

@@ -71,7 +71,25 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view lab
 
 int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
 
-Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::uint64_t max_pixels) {
+// The smart resize floors each side to whole cells of the factor but keeps at least one, so an item thin enough that
+// its short side saturates at one cell gets the long side the whole pixel budget gives on top of it (candidates
+// RX-84: at a 64-token limit a 6,400 x 32 image took 113 tokens and a 64-frame 64 x 640 video 128). Bounded here: the
+// shorter side keeps its cells and the longer side takes what max_cells leaves it, at least one; an item the bound
+// cannot bring within the limit is refused by enforce_media_item_resource_limits.
+Size bound_cells(Size size, std::uint64_t max_cells) {
+    std::uint64_t cells_h = static_cast<std::uint64_t>(size.h / kFactor);
+    std::uint64_t cells_w = static_cast<std::uint64_t>(size.w / kFactor);
+    if (cells_h * cells_w <= max_cells) { return size; }
+    if (cells_h <= cells_w) {
+        cells_w = std::max<std::uint64_t>(1, max_cells / std::max<std::uint64_t>(cells_h, 1));
+    } else {
+        cells_h = std::max<std::uint64_t>(1, max_cells / std::max<std::uint64_t>(cells_w, 1));
+    }
+    return {static_cast<int>(cells_h) * kFactor, static_cast<int>(cells_w) * kFactor};
+}
+
+Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::uint64_t max_pixels,
+                        std::uint64_t max_cells) {
     if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
         throw std::invalid_argument("invalid image resize configuration");
     }
@@ -91,12 +109,17 @@ Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::ui
         h = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
         w = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
     }
-    return {h, w};
+    return bound_cells({h, w}, max_cells);
 }
 
 // An image whose longest side is over max_long_side (OpenAI's detail 'low' = 512; 0 = no cap) is read as
 // if it were that size, aspect kept: the capped area becomes the smart resize's maximum, so the canvas's
-// sides stay at or under the cap on the model's own grid, and the image takes fewer vision tokens.
+// sides stay at or under the cap on the model's own grid, and the image takes fewer vision tokens. The cap
+// bounds the canvas itself: a thin image whose short side rounds to nothing is scaled up to the minimum area
+// by the smart resize (an image shorter than the cap among them), and a canvas that comes out past the cap
+// takes the cap's long side (its largest multiple of the grid) and the short side the source aspect gives on
+// the grid, at least one cell: the cap wins over the minimum area (candidates RX-82: 1,000 x 10 at 512 was
+// 928 x 32, now 512 x 32).
 Size image_canvas(int height, int width, const ProcessorOptions& options, std::uint32_t max_long_side) {
     std::uint64_t max_pixels = options.image_max_pixels;
     const int long_side      = std::max(height, width);
@@ -108,7 +131,17 @@ Size image_canvas(int height, int width, const ProcessorOptions& options, std::u
             static_cast<std::uint64_t>(std::floor(width * scale));
         max_pixels = std::clamp(capped, options.image_min_pixels, max_pixels);
     }
-    return smart_resize_image(height, width, options.image_min_pixels, max_pixels);
+    Size size = smart_resize_image(height, width, options.image_min_pixels, max_pixels, options.max_item_tokens);
+    if (max_long_side >= static_cast<std::uint32_t>(kFactor) &&
+        static_cast<std::uint32_t>(std::max(size.h, size.w)) > max_long_side) {
+        const int cap = static_cast<int>(max_long_side / kFactor) * kFactor;
+        const auto short_side = [cap](int along, int across) {
+            const double side = static_cast<double>(cap) * across / along;
+            return std::max(kFactor, static_cast<int>(std::floor(side / kFactor)) * kFactor);
+        };
+        size = height >= width ? Size{cap, short_side(height, width)} : Size{short_side(width, height), cap};
+    }
+    return size;
 }
 
 // The media and prefix caches know an item by its digest: a capped image is another canvas, so the cap
@@ -127,9 +160,18 @@ Sha256Digest media_digest(const ChatPart& part, const PreparationControl& contro
 // factor scales the frame up first (truncated, as int() does); the volume and both scale factors count the frames
 // padded to the temporal factor.
 Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pixels,
-                        std::uint64_t max_pixels) {
+                        std::uint64_t max_pixels, std::uint64_t max_tokens) {
     if (frames <= 0 || height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
         throw std::invalid_argument("invalid video resize configuration");
+    }
+    // Each temporal group takes at least one token: a video of more groups than the limit cannot fit at any size
+    // (fewer sampled frames would, which is a sampling policy of its own).
+    const std::uint64_t groups = static_cast<std::uint64_t>((frames + kTemporal - 1) / kTemporal);
+    if (groups > max_tokens) {
+        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
+                             "a video of " + std::to_string(frames) + " sampled frames (" + std::to_string(groups) +
+                                 " temporal groups) needs at least " + std::to_string(groups) +
+                                 " vision tokens, over the item limit of " + std::to_string(max_tokens));
     }
     if (height < kFactor || width < kFactor) {
         const double scale = std::max(static_cast<double>(kFactor) / height, static_cast<double>(kFactor) / width);
@@ -156,7 +198,7 @@ Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pix
         h                 = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
         w                 = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
     }
-    return {h, w};
+    return bound_cells({h, w}, max_tokens / groups);
 }
 
 void resize_bicubic(media::decode::Image& input, Size size, const PreparationControl& control) {
@@ -209,7 +251,7 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
 }
 
 void add_budget(PreprocessStats& stats, const VisionItem& item);
-void enforce_media_item_resource_limits(const PreprocessStats& stats);
+void enforce_media_item_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 
 // Miss builders run concurrently. Claim their aggregate extent before allocating the retained
@@ -245,7 +287,7 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, std::uint32_t max_lo
     out.item.source = {image.width, image.height};
     PreprocessStats item_stats;
     add_budget(item_stats, out.item);
-    enforce_media_item_resource_limits(item_stats);
+    enforce_media_item_resource_limits(item_stats, options);
     request_budget.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
     out.payload                = cache.allocate_payload(elements, control);
@@ -290,7 +332,7 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
         bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
     const Size size =
         smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
-                           options.video_min_pixels, options.video_max_pixels);
+                           options.video_min_pixels, options.video_max_pixels, options.max_item_tokens);
     const bool pad_temporal = video.frames.size() % kTemporal != 0;
     const int gt            = static_cast<int>((video.frames.size() + kTemporal - 1) / kTemporal);
     const int gh            = size.h / kPatch;
@@ -301,7 +343,7 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     out.item.source = {video.width, video.height};
     PreprocessStats item_stats;
     add_budget(item_stats, out.item);
-    enforce_media_item_resource_limits(item_stats);
+    enforce_media_item_resource_limits(item_stats, options);
     request_budget.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * kPatchFeatures;
     out.payload                = cache.allocate_payload(elements, control);
@@ -403,7 +445,7 @@ VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const Process
     const media::decode::VideoInfo video = media::decode::inspect_video(
         bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
     const Size size = smart_resize_video(video.sampled_frames, video.height, video.width,
-                                         options.video_min_pixels, options.video_max_pixels);
+                                         options.video_min_pixels, options.video_max_pixels, options.max_item_tokens);
     const int gt    = (video.sampled_frames + kTemporal - 1) / kTemporal;
     VisionItem item;
     item.modality   = Modality::Video;
@@ -581,7 +623,9 @@ void add_budget(PreprocessStats& stats, const VisionItem& item) {
                                          "vision attention pairs");
 }
 
-void enforce_media_item_resource_limits(const PreprocessStats& stats) {
+// The item's own limits, after its geometry is known and before its patches are allocated (inspection, preparation
+// and a media-cache hit alike).
+void enforce_media_item_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options) {
     if (stats.raw_patches > kMaximumVisionItemRawPatches) {
         throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                              "single media item raw patches exceed Vision execution capacity");
@@ -589,6 +633,11 @@ void enforce_media_item_resource_limits(const PreprocessStats& stats) {
     if (stats.vision_tokens > kMaximumVisionItemTokens) {
         throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                              "single media item tokens exceed Vision execution capacity");
+    }
+    if (stats.vision_tokens > options.max_item_tokens) {
+        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
+                             "single media item takes " + std::to_string(stats.vision_tokens) +
+                                 " vision tokens, over the item limit of " + std::to_string(options.max_item_tokens));
     }
 }
 
@@ -699,8 +748,8 @@ int media_token_id(const text::Tokenizer& tokenizer, std::string_view text) {
 } // namespace
 
 std::pair<int, int> video_resize_target(int frames, int height, int width, std::uint64_t min_pixels,
-                                        std::uint64_t max_pixels) {
-    const Size size = smart_resize_video(frames, height, width, min_pixels, max_pixels);
+                                        std::uint64_t max_pixels, std::uint64_t max_tokens) {
+    const Size size = smart_resize_video(frames, height, width, min_pixels, max_pixels, max_tokens);
     return {size.h, size.w};
 }
 
@@ -906,7 +955,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
                                   : inspect_video_item(part->media.bytes, options_, policy);
             PreprocessStats item_stats;
             add_budget(item_stats, item);
-            enforce_media_item_resource_limits(item_stats);
+            enforce_media_item_resource_limits(item_stats, options_);
             add_budget(stats, item);
             enforce_media_resource_limits(stats, options_);
             items.push_back(std::move(item));
@@ -1076,7 +1125,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         try {
             PreprocessStats item_stats;
             add_budget(item_stats, item);
-            enforce_media_item_resource_limits(item_stats);
+            enforce_media_item_resource_limits(item_stats, options_);
             add_budget(stats, item);
             enforce_media_resource_limits(stats, options_);
         } catch (...) {

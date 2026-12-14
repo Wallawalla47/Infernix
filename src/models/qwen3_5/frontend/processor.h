@@ -122,9 +122,11 @@ struct PreprocessStats {
 [[nodiscard]] std::uint32_t merged_token_image_edge();
 [[nodiscard]] std::uint64_t merged_token_video_pixels();
 // The {height, width} a video of `frames` sampled frames of height x width is resized to: transformers'
-// Qwen3VLVideoProcessor smart_resize at the vision factor (32) between the volume budgets min_pixels and max_pixels.
+// Qwen3VLVideoProcessor smart_resize at the vision factor (32) between the volume budgets min_pixels and max_pixels,
+// its merged tokens then bounded by max_tokens (ProcessorOptions::max_item_tokens); a video whose temporal groups
+// alone exceed max_tokens throws ProcessorError (BudgetExceeded) naming the tokens it needs.
 [[nodiscard]] std::pair<int, int> video_resize_target(int frames, int height, int width, std::uint64_t min_pixels,
-                                                      std::uint64_t max_pixels);
+                                                      std::uint64_t max_pixels, std::uint64_t max_tokens);
 
 struct ProcessorOptions {
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
@@ -140,6 +142,10 @@ struct ProcessorOptions {
     double max_video_duration_seconds      = 600.0;
     std::uint64_t max_raw_patches          = kMaximumPromptVisionRawPatches;
     std::uint64_t max_vision_tokens        = kMaximumPromptVisionTokens;
+    // Merged tokens one image or video may take (EngineOptions::vision_max_merged_tokens, at most the compiled
+    // kMaximumVisionItemTokens): the smart resize's canvas is bounded by it after its rounding, and an item over it
+    // is refused (candidates RX-84).
+    std::uint64_t max_item_tokens          = kMaximumVisionItemTokens;
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;
