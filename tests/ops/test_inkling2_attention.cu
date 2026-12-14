@@ -1445,7 +1445,7 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
     std::snprintf(kind, sizeof kind, "%s%s%s%s%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
                   quantized ? codec_name(codec) : "", P0 != 1000 ? " deep" : "", int8_scores ? " int8 scores" : "", pv16 ? " pv16" : "",
                   segments);
-    char names[5][128];
+    char names[5][192]; // kind (up to 95) and the longest label fit
     std::snprintf(names[0], sizeof names[0], "%s prompt attention vs FP64", kind);
     std::snprintf(names[1], sizeof names[1], "  %s: repeated prompt call", kind);
     std::snprintf(names[2], sizeof names[2], "  %s: calls of 37, 64, 49 = one call", kind);

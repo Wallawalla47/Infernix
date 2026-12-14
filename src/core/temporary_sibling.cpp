@@ -45,24 +45,26 @@ bool process_runs(unsigned long pid) noexcept {
 #endif
 }
 
-// The process id of `name` when it is `<prefix><pid>-<n>.tmp`.
-bool parse_name(std::string_view name, std::string_view prefix, unsigned long& pid) noexcept {
-    constexpr std::string_view kSuffix = ".tmp";
-    if (name.size() <= prefix.size() + kSuffix.size() || name.substr(0, prefix.size()) != prefix ||
-        name.substr(name.size() - kSuffix.size()) != kSuffix) {
+// The process id of `name` when it is `<prefix><pid>-<n>.tmp`. Native names (wide on Windows): converting a name
+// outside the ANSI code page to a narrow string throws there, and any file may sit in the directory.
+using NativeView = std::basic_string_view<std::filesystem::path::value_type>;
+bool parse_name(NativeView name, NativeView prefix, unsigned long& pid) noexcept {
+    constexpr std::filesystem::path::value_type kSuffix[] = {'.', 't', 'm', 'p'};
+    constexpr std::size_t kSuffixSize                       = 4;
+    if (name.size() <= prefix.size() + kSuffixSize || name.substr(0, prefix.size()) != prefix ||
+        name.substr(name.size() - kSuffixSize) != NativeView(kSuffix, kSuffixSize)) {
         return false;
     }
-    const std::string_view middle = name.substr(prefix.size(), name.size() - prefix.size() - kSuffix.size());
-    const std::size_t dash        = middle.find('-');
-    if (dash == std::string_view::npos || dash == 0 || dash + 1 == middle.size()) { return false; }
-    const auto digits = [](std::string_view s) {
-        for (const char c : s) {
-            if (c < '0' || c > '9') { return false; }
-        }
-        return true;
-    };
-    if (!digits(middle.substr(0, dash)) || !digits(middle.substr(dash + 1))) { return false; }
-    const auto parsed = std::from_chars(middle.data(), middle.data() + dash, pid);
+    const NativeView middle = name.substr(prefix.size(), name.size() - prefix.size() - kSuffixSize);
+    const std::size_t dash  = middle.find('-');
+    if (dash == NativeView::npos || dash == 0 || dash + 1 == middle.size() || dash > 10) { return false; }
+    char digits[11] = {};
+    for (std::size_t i = 0; i < middle.size(); ++i) {
+        if (i == dash) { continue; }
+        if (middle[i] < '0' || middle[i] > '9') { return false; }
+        if (i < dash) { digits[i] = static_cast<char>(middle[i]); }
+    }
+    const auto parsed = std::from_chars(digits, digits + dash, pid);
     return parsed.ec == std::errc{};
 }
 
@@ -94,19 +96,21 @@ bool create_exclusive(const std::filesystem::path& path, [[maybe_unused]] unsign
 
 TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned mode) : target_(target) {
     const std::filesystem::path directory = target.has_parent_path() ? target.parent_path() : std::filesystem::path(".");
-    const std::string prefix              = target.filename().string() + ".";
+    std::filesystem::path::string_type prefix = target.filename().native();
+    prefix += static_cast<std::filesystem::path::value_type>('.');
     // Files earlier processes left in a save (they ended inside it).
     std::error_code error;
     for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
         unsigned long pid = 0;
-        if (parse_name(it->path().filename().string(), prefix, pid) && !process_runs(pid)) {
+        if (parse_name(it->path().filename().native(), prefix, pid) && !process_runs(pid)) {
             std::error_code ignored;
             std::filesystem::remove(it->path(), ignored);
         }
     }
-    const std::string stem = prefix + std::to_string(current_process()) + "-";
     for (std::uint32_t n = 0;; ++n) {
-        std::filesystem::path candidate = directory / (stem + std::to_string(n) + ".tmp");
+        std::filesystem::path name(prefix);
+        name += std::to_string(current_process()) + "-" + std::to_string(n) + ".tmp";
+        std::filesystem::path candidate = directory / name;
         if (create_exclusive(candidate, mode)) {
             path_  = std::move(candidate);
             owned_ = true;
