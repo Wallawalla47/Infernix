@@ -153,17 +153,6 @@ std::string HostMemoryLedger::summary() const {
     return line;
 }
 
-std::uint32_t graph_bound(std::uint32_t lanes, std::uint32_t max_width, std::uint32_t mtp_draft_tokens,
-                          bool sampled_drafts, std::uint32_t dflash2_draft_tokens) {
-    std::uint32_t graphs = lanes;
-    if (max_width > 1) { graphs += lanes * max_width; }
-    if (mtp_draft_tokens > 0) {
-        graphs += lanes * max_width + lanes * mtp_draft_tokens * (sampled_drafts ? 2 : 1);
-    }
-    if (dflash2_draft_tokens > 0) { graphs += lanes + lanes * max_width; }
-    return graphs;
-}
-
 std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional<std::uint64_t> requested) {
     if (requested) { return *requested; }
     if (display == DisplayState::Headless) { return 256 * kLedgerMiB; }

@@ -72,6 +72,73 @@ std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
     return "(unknown slot)";
 }
 
+std::vector<ProgramImpl::VerifiedShape> ProgramImpl::verified_shapes(const ProgramOptions& o, const DeviceLayout& d,
+                                                                       std::int32_t lanes) {
+    std::vector<VerifiedShape> out;
+    if (d.max_width <= 1) { return out; }
+    // neural_k(): the bound neural drafter's drafts (MTP's before DFlash2's), none with n-gram copies alone.
+    const std::int32_t drafts = d.mtp ? d.mtp_k : d.dflash_k;
+    // A one-row round's widths past its drafter's are n-gram copies', which copy_choice takes only where they beat the
+    // drafter's rounds: those are captured at their first use. Captured graphs cost every round (FP4-Local, DFlash2
+    // auto, copies enabled but never taken, the same 352 rounds: 49 graphs against 25, decode +1.2 %, prefill +1.0 %;
+    // 2026-11-07).
+    const std::int32_t drafter_width = drafts > 0 ? 1 + drafts : 1;
+    out.push_back({.rows   = 1,
+                   .widest = drafter_width > 1 ? std::min(d.max_width, drafter_width) : d.max_width,
+                   .drafts = d.mtp ? d.mtp_k : 0});
+    const std::int32_t pair_width = 1 + std::min(kPairMaxDrafts, drafts);
+    if (row_rounds(o, d, lanes)) {
+        for (std::int32_t rows = 2; rows <= d.verify_rows; ++rows) {
+            const std::int32_t ceiling = rows_drafts(drafts, rows);
+            if (ceiling > 0) { out.push_back({.rows = rows, .widest = 1 + ceiling, .drafts = ceiling}); }
+        }
+    } else if (o.pair_speculation && pair_width > 1 && lanes >= 2 && (d.mtp || d.dflash2)) {
+        out.push_back({.rows = 2, .widest = pair_width, .drafts = std::min(kPairMaxDrafts, d.mtp_k)});
+    }
+    return out;
+}
+
+std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) {
+    const bool screened            = o.screened_lm_head;
+    const std::int32_t screen_cols = ops::kScreenedHeadMaxColumns;
+    std::uint32_t n                = 0;
+    // Plain rounds: a decode graph per batch size (and the screened head's), and a drafter's one-column catch-up.
+    for (std::int32_t batch = 1; batch <= lanes; ++batch) {
+        n += 1U + (screened && batch <= screen_cols ? 1U : 0U) + (d.mtp || d.dflash2 ? 1U : 0U);
+    }
+    const std::vector<VerifiedShape> verified = verified_shapes(o, d, lanes);
+    // Verification rounds: the forward (and the screened one where it fits), the commit, MTP's catch-up, DFlash2's
+    // context beside MTP.
+    for (const VerifiedShape& v : verified) {
+        for (std::int32_t W = 2; W <= v.widest; ++W) {
+            n += 2U + (screened && v.rows * W <= screen_cols ? 1U : 0U) + (d.mtp ? 1U : 0U) +
+                 (d.mtp && d.dflash2 ? 1U : 0U);
+        }
+    }
+    // A tree option's forwards on resident experts.
+    if (d.tree_paths >= 2 && o.resident_experts) { n += tree_shapes(d.tree_paths, d.max_width, screened); }
+    // The drafters: MTP's draft steps per verifying row count (twice with sampled drafts), or DFlash2's proposal.
+    const bool sampled =
+        o.sampled_mtp_drafts && d.mtp && d.max_width > 1 && sparse_acceptance(d.token_domain, d.max_width, lanes);
+    for (const VerifiedShape& v : verified) {
+        if (d.mtp) {
+            n += static_cast<std::uint32_t>(v.drafts) * (sampled ? 2U : 1U);
+        } else if (d.dflash2) {
+            ++n;
+        }
+    }
+    if (!verified.empty() && verified.front().rows == 1) {
+        n += first_use_graphs({.drafter_width    = verified.front().widest,
+                               .chain_width      = d.chain_width,
+                               .max_width        = d.max_width,
+                               .screened         = screened,
+                               .screened_columns = screen_cols,
+                               .mtp              = d.mtp,
+                               .dflash2          = d.dflash2});
+    }
+    return n;
+}
+
 void ProgramImpl::capture_graph_set() {
     if (!testing::startup_capture().value_or(true)) { return; }
     // The lossless route runs its rounds eagerly (and takes no speculation); a scoring Program runs no rounds.
@@ -84,28 +151,8 @@ void ProgramImpl::capture_graph_set() {
     const VramSnapshot before = vram_->query();
 
     const std::int32_t lanes = plan_.lanes;
-    // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
-    // (its drafts, or a longer n-gram copy); with dflash2-rows or mtp-rows two to verify_rows rows at up to
-    // rows_ceiling drafts a row (the rounds pair speculation would otherwise take); else with pair speculation and a
-    // neural drafter two rows, at one shared draft length of at most kPairMaxDrafts (n-gram copies included). Every
-    // other round decodes plain.
-    std::vector<std::pair<std::int32_t, std::int32_t>> verified;
-    if (max_width_ > 1) {
-        // A one-row round's widths past its drafter's are n-gram copies', which copy_choice takes only where they beat
-        // the drafter's rounds: those are captured at their first use. Captured graphs cost every round (FP4-Local,
-        // DFlash2 auto, copies enabled but never taken, the same 352 rounds: 49 graphs against 25, decode +1.2 %,
-        // prefill +1.0 %; 2026-11-07).
-        const std::int32_t drafter_width = neural_k() > 0 ? 1 + neural_k() : 1;
-        verified.emplace_back(1, drafter_width > 1 ? std::min(max_width_, drafter_width) : max_width_);
-        const std::int32_t pair_width = 1 + std::min(kPairMaxDrafts, neural_k());
-        if (row_speculation_) {
-            for (std::int32_t rows = 2; rows <= plan_.verify_rows; ++rows) {
-                if (rows_ceiling(rows) > 0) { verified.emplace_back(rows, 1 + rows_ceiling(rows)); }
-            }
-        } else if (options_.pair_speculation && pair_width > 1 && lanes >= 2 && (mtp_ || dflash2_)) {
-            verified.emplace_back(2, pair_width);
-        }
-    }
+    // The rounds that verify, by rows, with their widest verification (decode()); every other round decodes plain.
+    const std::vector<VerifiedShape> verified = verified_shapes(options_, plan_, lanes);
 
     const DecodeGraph* current = nullptr;
     const auto take = [&](DecodeGraph& graph, const std::function<void()>& body) {
@@ -130,8 +177,8 @@ void ProgramImpl::capture_graph_set() {
         }
         // Verification rounds and their commits (commit_verified): the forward, the commit graph, the MTP
         // catch-up, and with both drafters bound DFlash2's context outside the commit graph.
-        for (const auto& shape : verified) {
-            const std::int32_t batch = shape.first, widest = shape.second;
+        for (const VerifiedShape& shape : verified) {
+            const std::int32_t batch = shape.rows, widest = shape.widest;
             for (std::int32_t W = 2; W <= widest; ++W) {
                 take(verify_graph(batch, W, false), [&] { verify_graph_body(batch, W, false); });
                 if (screened_head_ && batch * W <= ops::kScreenedHeadMaxColumns) {
@@ -158,13 +205,10 @@ void ProgramImpl::capture_graph_set() {
         }
         // The drafters: MTP's draft steps per verifying row count and length (a one-row argmax round's gated
         // chain, a sampled round's own graph), or DFlash2's proposal per verifying row count.
-        for (const auto& shape : verified) {
-            const std::int32_t batch = shape.first;
+        for (const VerifiedShape& shape : verified) {
+            const std::int32_t batch = shape.rows;
             if (mtp_) {
-                const std::int32_t longest = batch == 1          ? mtp_k_
-                                             : row_speculation_ ? rows_ceiling(batch)
-                                                                : std::min(kPairMaxDrafts, mtp_k_);
-                for (std::int32_t steps = 1; steps <= longest; ++steps) {
+                for (std::int32_t steps = 1; steps <= shape.drafts; ++steps) {
                     for (const bool sampled : {false, true}) {
                         if (sampled && !sampled_drafts_) { continue; }
                         current = &mtp_draft_graph(batch, steps, sampled);
@@ -189,14 +233,22 @@ void ProgramImpl::capture_graph_set() {
     // The graphs left to their first use: a one-row round's n-gram copy widths past its drafter's (above), up to the
     // chains' widest (graph_first_use.h).
     graph_set_.first_use = 0;
-    if (max_width_ > 1 && !verified.empty() && verified.front().first == 1) {
-        graph_set_.first_use = first_use_graphs({.drafter_width    = verified.front().second,
+    if (max_width_ > 1 && !verified.empty() && verified.front().rows == 1) {
+        graph_set_.first_use = first_use_graphs({.drafter_width    = verified.front().widest,
                                                  .chain_width      = chain_width_,
                                                  .max_width        = max_width_,
                                                  .screened         = screened_head_,
                                                  .screened_columns = ops::kScreenedHeadMaxColumns,
                                                  .mtp              = mtp_,
                                                  .dflash2          = dflash2_});
+    }
+    // The plan priced exactly these (reachable_graphs): a capture that took another set would leave its executables
+    // outside the fixed pool's reserve and the KV top-up's hold-back.
+    if (graph_set_.captured + graph_set_.first_use != plan_.bytes.graph_bound) {
+        throw std::logic_error("Qwen4: the startup capture took " + std::to_string(graph_set_.captured) +
+                               " CUDA graphs and left " + std::to_string(graph_set_.first_use) +
+                               " to their first use, where the plan counted " +
+                               std::to_string(plan_.bytes.graph_bound));
     }
     const VramSnapshot after          = vram_->query();
     const GraphMemoryReading reading  = graph_memory(before, after, options_.resident_experts);

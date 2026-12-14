@@ -32,7 +32,6 @@ using runtime::expert_offload::ExpertStore;
 using runtime::expert_offload::ExpertStream;
 using runtime::expert_offload::ExpertStripe;
 using runtime::expert_offload::ggml_format;
-using runtime::expert_offload::graph_bound;
 using runtime::expert_offload::GrowthLimit;
 using runtime::expert_offload::short_of_room_line;
 using runtime::expert_offload::HostExpertTier;

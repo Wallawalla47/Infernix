@@ -467,18 +467,9 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     b.expert_tier_stream_slots = o.prefill_stream && o.expert_cache ? kStreamReadSlots : 0;
     b.expert_frame_bytes   = o.resident_experts ? 0U : d.frame_bytes;
     b.max_frames           = o.resident_experts ? 0U : ExpertResidency::max_frames(expert_layout(c));
-    // Captured widths are the chains' (chain_width): a tree round's commit is its accepted path's one-row round,
-    // at most the chain's width, and its forward has graphs of its own (tree_graph, counted below).
-    const auto captured    = static_cast<std::uint32_t>(d.chain_width);
-    b.graph_bound          = graph_bound(o.max_concurrency, captured,
-                                         static_cast<std::uint32_t>(d.mtp_k), o.sampled_mtp_drafts && d.mtp,
-                                         static_cast<std::uint32_t>(d.dflash_k));
-    // screened-lm-head's rounds keep their own decode and verification graphs.
-    if (o.screened_lm_head) { b.graph_bound += o.max_concurrency * (captured + 1U); }
-    // A commit graph per batch size and width of the speculative rounds (commit_verified).
-    if (captured > 1) { b.graph_bound += o.max_concurrency * captured; }
-    // On resident experts a tree option's forwards by shape (tree_graph); offloaded experts run them eagerly.
-    if (d.tree_paths >= 2 && o.resident_experts) { b.graph_bound += tree_shapes(d.tree_paths, d.max_width, o.screened_lm_head); }
+    // The CUDA graphs the Program can instantiate (reachable_graphs); the lossless route and a scoring Program run
+    // their calls eagerly and capture none.
+    b.graph_bound = c.lossless || o.causal_scoring ? 0U : reachable_graphs(o, d, d.lanes);
     return d;
 }
 

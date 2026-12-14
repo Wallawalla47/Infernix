@@ -299,16 +299,6 @@ VramDemand demand(std::uint64_t fixed, std::uint32_t graphs) {
     return d;
 }
 
-void test_graph_bound() {
-    require(graph_bound(1, 1, 0) == 1, "plain C = 1: one decode graph");
-    require(graph_bound(1, 8, 3) == 1 + 8 + 8 + 3, "C = 1, W = 8 with MTP 3");
-    require(graph_bound(2, 16, 0) == 2 + 32, "n-gram only: decode and verification graphs");
-    require(graph_bound(8, 16, 7) == 320, "C = 8 with MTP 7 and n-gram 15");
-    require(graph_bound(8, 16, 7, true) == 320 + 56, "sampled drafts: a second draft graph per batch size and step");
-    require(graph_bound(2, 8, 0, false, 7) == 2 + 16 + 2 + 16,
-            "DFlash2: a proposal graph per batch size and a catch-up graph per batch size and width");
-}
-
 void test_display_headroom() {
     require(display_headroom(DisplayState::Headless, false, std::nullopt) == 256 * kMiB, "headless: 256 MiB");
     require(display_headroom(DisplayState::Attached, false, std::nullopt) == 1024 * kMiB,
@@ -1149,7 +1139,6 @@ int main() {
         test_expert_cap();
         test_auto_tier_beside_cap();
         test_pin_room();
-        test_graph_bound();
         test_display_headroom();
         test_internal_reserve();
         test_sizing();

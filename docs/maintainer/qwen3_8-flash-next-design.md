@@ -8363,7 +8363,9 @@ change at merge time.
   (32 MiB tolerance, a second reading before a spill is reported).
 - **Sizing** (`memory_plan`, pure, RT7): §3.2's function with P = 0 (no VMM pool yet); not elastic,
   so the automatic headroom is the warning-only value (1 GiB with a display or unknown, 256 MiB
-  headless) and the graph reserve counts every graph (`graph_bound`). g stays 4 MiB until RM0d.
+  headless) and the graph reserve counts every graph the Program can instantiate (`graph_bound`: since 2026-12-14
+  `reachable_graphs`, the startup capture's shapes and its first-use copy widths, which the capture checks;
+  candidates RX-186). g stays 4 MiB until RM0d.
   The 64 MiB chunk grid of §3.2 arrives with the VMM pool (R2); a single `cudaMalloc` needs none.
 - **Device plan** (`Program::plan_device`): one static function computes every fixed allocation of
   the Program, with the layouts in it (state pool, KV pool and tables, io, verification records and
