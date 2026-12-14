@@ -151,7 +151,7 @@ __device__ __forceinline__ void sampling_partial_topk_body(const Logit* logits, 
     const SamplingConfig cfg = cfg_ptr[col];
     if (partial == 0 && threadIdx.x == 0) { workspace.group_done[col] = 0; }
 
-    __shared__ typename SamplingPartialSort::TempStorage sort_storage;
+    __shared__ SamplingTileTopKStorage tile_storage;
     __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
     unsigned long long keys[kSamplerItemsPerThread];
 
@@ -206,16 +206,9 @@ __device__ __forceinline__ void sampling_partial_topk_body(const Logit* logits, 
         }
         return;
     }
-    SamplingPartialSort(sort_storage).Sort(keys, SamplingKeyGreater{});
-
-#pragma unroll
-    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-        const int rank = threadIdx.x * kSamplerItemsPerThread + item;
-        if (rank < cap) {
-            const int off               = sampling_partial_offset(workspace, col, partial, rank);
-            workspace.partial_keys[off] = keys[item];
-        }
-    }
+    // The tile's best cap keys in order: each warp sorts its 64 and publishes its best 20, warp 0 merges cap of them
+    // (RX-114, 2026-12-14; the verifier's tile route). A block sort of all 512 keys gave the same keys.
+    sampling_store_tile_topk(keys, cap, workspace, col, partial, tile_storage);
 }
 
 template <class Logit>

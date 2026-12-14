@@ -20,8 +20,6 @@
 
 namespace infernix::ops {
 
-using SamplingPartialSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerBlock, kSamplerItemsPerThread>;
 using SamplingGroupSort =
     cub::BlockMergeSort<unsigned long long, kSamplerGroupBlock, kSamplerGroupItemsPerThread>;
 inline constexpr int kSamplingTileWarps              = kSamplerBlock / 32;
