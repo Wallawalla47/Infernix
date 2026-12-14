@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -19,6 +20,10 @@ namespace {
 namespace canon = infernix::ops::canon;
 
 constexpr int kThreads = 256;
+// A launch's rows (grid y) are at most 65,535 (the device's maxGridSize[1]); longer calls launch in slices of rows, each
+// thread computing what it computes in one launch (candidates RX-83: a 5,120-square picture's 65,537 tower rows failed
+// the launch, which aborts).
+constexpr int kMaxRowsPerLaunch = 65535;
 
 __device__ __forceinline__ float2 load_pair(const std::uint16_t* p) {
     const std::uint32_t w = *reinterpret_cast<const std::uint32_t*>(p);
@@ -92,9 +97,14 @@ void vision_qkv_rotary(const VisionQkvArgs& a, cudaStream_t stream) {
         inverse.inv[i] = static_cast<float>(std::pow(static_cast<double>(a.theta), -static_cast<double>(i) / R));
     }
     const int pairs = 3 * width / 2;
-    const dim3 grid((pairs + kThreads - 1) / kThreads, a.tokens);
-    vision_qkv_rotary_kernel<<<grid, kThreads, 0, stream>>>(a.qkv, a.bias, a.positions, inverse, width, a.head_dim);
-    CUDA_CHECK(cudaGetLastError());
+    for (int first = 0; first < a.tokens; first += kMaxRowsPerLaunch) {
+        const int rows = std::min(kMaxRowsPerLaunch, a.tokens - first);
+        const dim3 grid((pairs + kThreads - 1) / kThreads, rows);
+        vision_qkv_rotary_kernel<<<grid, kThreads, 0, stream>>>(a.qkv + static_cast<std::int64_t>(first) * 3 * width,
+                                                                 a.bias, a.positions + static_cast<std::int64_t>(first) * 2,
+                                                                 inverse, width, a.head_dim);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void vision_scaled_residual(const VisionScaledResidualArgs& a, cudaStream_t stream) {
@@ -102,9 +112,13 @@ void vision_scaled_residual(const VisionScaledResidualArgs& a, cudaStream_t stre
         a.width <= 0 || a.width % 2 != 0) {
         throw std::invalid_argument("vision_scaled_residual: invalid arguments");
     }
-    const dim3 grid((a.width / 2 + kThreads - 1) / kThreads, a.tokens);
-    vision_scaled_residual_kernel<<<grid, kThreads, 0, stream>>>(a.x, a.y, a.bias, a.scale, a.width);
-    CUDA_CHECK(cudaGetLastError());
+    for (int first = 0; first < a.tokens; first += kMaxRowsPerLaunch) {
+        const int rows        = std::min(kMaxRowsPerLaunch, a.tokens - first);
+        const std::int64_t at = static_cast<std::int64_t>(first) * a.width;
+        const dim3 grid((a.width / 2 + kThreads - 1) / kThreads, rows);
+        vision_scaled_residual_kernel<<<grid, kThreads, 0, stream>>>(a.x + at, a.y + at, a.bias, a.scale, a.width);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace infernix::ops::inkling2

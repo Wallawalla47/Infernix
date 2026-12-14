@@ -77,7 +77,9 @@ void qkv_case(int tokens, std::uint32_t seed) {
     double worst = 0.0;
     for (int t = 0; t < tokens; ++t) {
         double zmax = 0.0;
-        for (int i = 0; i < 2 * W; ++i) { zmax = std::max(zmax, std::abs(f(qkv[t * 3 * W + i]) + f(bias[i]))); }
+        for (int i = 0; i < 2 * W; ++i) {
+            zmax = std::max(zmax, std::abs(f(qkv[static_cast<std::size_t>(t) * 3 * W + i]) + f(bias[i])));
+        }
         for (int i = 0; i < 3 * W; i += 2) {
             const std::size_t at = static_cast<std::size_t>(t) * 3 * W + i;
             const double z0 = f(qkv[at]) + f(bias[i]), z1 = f(qkv[at + 1]) + f(bias[i + 1]);
@@ -101,19 +103,22 @@ void qkv_case(int tokens, std::uint32_t seed) {
     check(exact, "vision_qkv_rotary: v or the class token is not bf16_rn(x + b)");
     check(within, "vision_qkv_rotary: a rotated q/k value is outside its bound");
 
-    // One row alone equals that row of the many-row call; a repeated call is bit for bit the first.
-    const int row = tokens / 2;
-    std::vector<std::uint16_t> one(qkv.begin() + row * 3 * W, qkv.begin() + (row + 1) * 3 * W);
-    std::uint16_t* d_one = upload(one);
-    const std::int32_t* d_one_pos = upload(std::vector<std::int32_t>{positions[2 * row], positions[2 * row + 1]});
-    ik::vision_qkv_rotary({d_one, d_bias, d_one_pos, 1, heads, D, theta}, nullptr);
-    check(download(d_one, one.size()) == std::vector<std::uint16_t>(got.begin() + row * 3 * W, got.begin() + (row + 1) * 3 * W),
-          "vision_qkv_rotary: a single-row call differs from its row in a many-row call");
+    // One row alone equals that row of the many-row call (the middle row, and the last, which past 65,535 rows lies in
+    // a later launch); a repeated call is bit for bit the first.
+    for (const int row : {tokens / 2, tokens - 1}) {
+        const std::size_t begin = static_cast<std::size_t>(row) * 3 * W, end = begin + 3 * W;
+        std::vector<std::uint16_t> one(qkv.begin() + begin, qkv.begin() + end);
+        std::uint16_t* d_one = upload(one);
+        const std::int32_t* d_one_pos = upload(std::vector<std::int32_t>{positions[2 * row], positions[2 * row + 1]});
+        ik::vision_qkv_rotary({d_one, d_bias, d_one_pos, 1, heads, D, theta}, nullptr);
+        check(download(d_one, one.size()) == std::vector<std::uint16_t>(got.begin() + begin, got.begin() + end),
+              "vision_qkv_rotary: a single-row call differs from its row in a many-row call");
+        cudaFree(d_one), cudaFree(const_cast<std::int32_t*>(d_one_pos));
+    }
     cuda_check(cudaMemcpy(d_qkv, qkv.data(), qkv.size() * 2, cudaMemcpyHostToDevice), "reset");
     ik::vision_qkv_rotary({d_qkv, d_bias, d_pos, tokens, heads, D, theta}, nullptr);
     check(download(d_qkv, qkv.size()) == got, "vision_qkv_rotary: a repeated call differs");
     cudaFree(d_qkv), cudaFree(const_cast<std::uint16_t*>(d_bias)), cudaFree(const_cast<std::int32_t*>(d_pos));
-    cudaFree(d_one), cudaFree(const_cast<std::int32_t*>(d_one_pos));
 }
 
 void residual_case(int tokens, int width, std::uint32_t seed) {
@@ -155,9 +160,13 @@ INFERNIX_OP_TEST(inkling2_vision) {
     qkv_case(1, 3);    // the class token alone
     qkv_case(49, 5);   // 3 x 4 cells
     qkv_case(4097, 7); // 32 x 32 cells
+    // A 5,120-square picture: 128 x 128 cells of four patches and the class token, 65,537 rows, past one launch's
+    // 65,535 (candidates RX-83: the launch failed, and CUDA_CHECK aborts).
+    qkv_case(65537, 19);
     residual_case(49, 1024, 11);
     residual_case(1, 1024, 13);
     residual_case(4097, 1024, 17);
+    residual_case(65537, 1024, 23);
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
