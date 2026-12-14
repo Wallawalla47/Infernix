@@ -113,9 +113,11 @@ void save_cpu_rate_reference(const std::filesystem::path& path, const std::strin
         kept.push_back(key + numbers + today());
         TemporarySibling temporary(file);
         {
+            // Closed and checked before the rename: a failed write keeps the previous rate table (RX-132).
             std::ofstream out(temporary.path(), std::ios::trunc);
             for (const std::string& line : kept) { out << line << '\n'; }
-            if (!out) { return; }
+            out.close();
+            if (out.fail()) { return; }
         }
         temporary.publish();
     } catch (...) {}

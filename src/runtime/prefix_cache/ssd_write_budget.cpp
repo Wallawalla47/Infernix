@@ -101,9 +101,12 @@ void SsdWriteBudget::save(Clock::time_point now) const noexcept {
         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
         TemporarySibling temporary(state_file_);
         {
+            // Closed and checked before the rename: a write or flush that failed keeps the last good state rather than
+            // replacing it with a short record (RX-132).
             std::ofstream out(temporary.path(), std::ios::trunc);
             out << kStateTag << ' ' << static_cast<long long>(level) << ' ' << static_cast<long long>(millis) << '\n';
-            if (!out) { return; }
+            out.close();
+            if (out.fail()) { return; }
         }
         // A rename that failed (the state file held open elsewhere, say) leaves no temporary file behind (the
         // destructor removes it); the budget then restarts from its next save, as it does without a file.
