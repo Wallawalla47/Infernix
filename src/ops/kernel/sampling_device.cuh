@@ -322,6 +322,11 @@ __device__ __forceinline__ int sampling_report_nonfinite(const SamplingConfig& c
     return 0;
 }
 
+// RX-09, RX-113: the magnitude of a scaled logit (v / T, or a whole-vocabulary key v / T + g) from which its float
+// step (2^-7 and up) no longer holds the arithmetic's precision; such a row's weights or keys are centred on its best
+// value (sampling_normalize_support, sampling_full_exceptional).
+constexpr float kSamplerExactBound = 65536.0f;
+
 __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, float* cand_val,
                                                   int* cand_idx, float* prob, int* n_support,
                                                   int n) {
@@ -334,16 +339,23 @@ __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, flo
             prob[0]     = 1.0f;
             *n_support  = 1;
         } else {
-            // The support's weights exp(v_j / T - v_0 / T). At a temperature so low that v_0 / T is not finite (or 1 / T
-            // overflows), the scaled terms are infinite and their difference NaN: the weights are then taken from the
-            // differences, exp((v_j - v_0) / T), where an exact tie weighs 1 at any positive T and every other entry 0
-            // once its quotient overflows (RX-09, 2026-12-13). A finite v_0 / T keeps the scaled arithmetic and its bits.
+            // The support's weights exp(v_j / T - v_0 / T), the product v_j / T contracted into the subtraction: every
+            // weight carries m's rounding error d = v_0 / T - m, a common factor exp(d) that the normalisation removes
+            // while |d| stays small. From |m| = 2^16 (kSamplerExactBound) d reaches 2^-8, and at a temperature so low
+            // that |m| passes 2^31 or so exp(d) underflows or overflows for every entry, the leading one included
+            // (RX-113, 2026-12-14: tied logits of 19 at T 1e-9 gave m's error -512, every weight 0, and the draws fell
+            // to the support's last entry under the CDF and its first under Gumbel-max); where v_0 / T is not finite
+            // (or 1 / T overflows) the scaled terms are infinite and their difference NaN (RX-09, 2026-12-13). Such rows
+            // take their weights from the differences, exp((v_j - v_0) / T): an exact tie weighs 1 at any positive T
+            // and every other entry keeps its difference (exact for a near neighbour, Sterbenz) or weighs 0 once the
+            // quotient overflows. Below the bound the scaled arithmetic and its bits are unchanged (|logit| / T under
+            // 2^16: every temperature of 0.001 or more with logits within +-65).
             // The quotient is (v_j - v_0) s times 1 / (T s), one reciprocal outside the loop (a division in it calls the
             // division's slow path and spills): s = 1 where 1 / T is finite, there every nonzero difference is at least
             // 2^-24 |v_0| > 2^-24 T FLT_MAX and weighs 0 either way; s = 2^24 where 1 / T overflows (T s is normal).
             const float inv_temp = 1.0f / cfg.temperature;
             const float m        = cand_val[0] * inv_temp;
-            const bool centred   = !isfinite(m);
+            const bool centred   = !(fabsf(m) < kSamplerExactBound);
             const float scale    = isfinite(inv_temp) ? 1.0f : 0x1p24f;
             const float inv_diff = centred && !isfinite(inv_temp) ? 1.0f / (cfg.temperature * scale) : inv_temp;
             float sum            = 0.0f;
@@ -510,11 +522,9 @@ __device__ __forceinline__ float sampling_full_score(float adjusted, const Sampl
 // flagged non-finite). Such a row is drawn again with keys centred on its largest adjusted value M,
 // (adjusted - M) / T + g, so a tied best token's key is its noise alone and a near one keeps its difference. A row
 // whose winning key stays below the bound (|adjusted| / T < 2^16: every temperature of 0.001 or more with logits within
-// +-65) keeps its keys and its bits; a NaN key keeps its non-finite report.
-constexpr float kSamplerFullExactBound = 65536.0f;
-
+// +-65) keeps its keys and its bits; a NaN key keeps its non-finite report. The bound is kSamplerExactBound.
 __device__ __forceinline__ bool sampling_full_exceptional(float key) {
-    return !isnan(key) && !(fabsf(key) < kSamplerFullExactBound);
+    return !isnan(key) && !(fabsf(key) < kSamplerExactBound);
 }
 
 __device__ __forceinline__ float sampling_full_centred_score(float adjusted, float maximum, const SamplingConfig& c,

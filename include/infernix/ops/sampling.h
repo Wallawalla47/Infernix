@@ -104,7 +104,10 @@ struct SamplingConfig {
  * positive-temperature row are sorted by adjusted_v descending with lower token id breaking
  * ties. Per-row top_k
  * in [1,19] keeps that many candidates; top_k<=0 or top_k>=20 keeps min(20,token_domain).
- * Candidate weights are exp(adjusted_v/temperature-max). min_p removes the suffix below
+ * Candidate weights are exp(adjusted_v/temperature-max), max the best candidate's adjusted_v/temperature; where
+ * that quotient reaches 2^16 in magnitude or is not finite (a tiny temperature), they are evaluated as
+ * exp((adjusted_v - adjusted_best)/temperature), the same weights with the best candidate's rounding left out, so
+ * tied best candidates weigh 1 each (RX-09, RX-113). min_p removes the suffix below
  * min_p*max_weight; top_p keeps the shortest remaining prefix whose cumulative weight reaches
  * top_p times the pre-truncation candidate weight. At least the best candidate remains, the
  * support is renormalized, and one id is drawn for that row.

@@ -644,28 +644,52 @@ int tied_boundary_distribution_contract() {
 // two tied best tokens still share the draws and nothing is flagged non-finite, on the CDF and the Gumbel routes of the
 // capped support. The scaled normalizer made every weight NaN there: the CDF fell to the last retained token (id 3)
 // and Gumbel-max to the first.
+// RX-113: the same at a finite scaled maximum whose float step is coarse. Tied logits of 19 or 23 (not a power of two,
+// so v / T rounds) at T 1e-9 left m's rounding error (-512 for 19) in every contracted weight, each then 0: the CDF
+// drew the third token (8 logits below the best) every time and Gumbel-max the first. 16 rounds exactly and passed.
+// BF16 and FP32 storage, a 24-row column (the one-tile route) and the real vocabulary (the multi-block route, the
+// padding rows past the domain at +100).
 int low_temperature_tie_contract() {
     int failures = 0;
-    std::vector<float> column(24, -8.0f);
-    column[1] = column[2] = 16.0f;
-    column[3]             = 8.0f;
-    for (const float temperature : {1.2e-38f, std::numeric_limits<float>::denorm_min()}) {
+    struct Case {
+        float best;
+        float temperature;
+        bool vocabulary;
+        DType dtype;
+        const char* name;
+    };
+    const Case cases[] = {
+        {16.0f, 1.2e-38f, false, DType::BF16, "T 1.2e-38"},
+        {16.0f, std::numeric_limits<float>::denorm_min(), false, DType::BF16, "subnormal T"},
+        {19.0f, 1e-9f, false, DType::BF16, "19, T 1e-9"},
+        {23.0f, 1e-9f, false, DType::BF16, "23, T 1e-9"},
+        {19.0f, 1.1e-9f, false, DType::FP32, "19, T 1.1e-9, FP32"},
+        {19.0f, 1e-9f, true, DType::BF16, "19, T 1e-9, real vocabulary"},
+        {23.0f, 1e-9f, true, DType::FP32, "23, T 1e-9, real vocabulary, FP32"},
+    };
+    for (const Case& c : cases) {
+        constexpr int kPhysicalRows = 248320;
+        constexpr int kTokenDomain  = 248077;
+        std::vector<float> column(c.vocabulary ? kPhysicalRows : 24, c.vocabulary ? -50.0f : -8.0f);
+        const int domain = c.vocabulary ? kTokenDomain : static_cast<int>(column.size());
+        for (std::size_t row = static_cast<std::size_t>(domain); row < column.size(); ++row) { column[row] = 100.0f; }
+        column[1] = column[2] = c.best;
+        column[3]             = c.best - 8.0f;
         for (const bool gumbel : {false, true}) {
             GuardedDeviceBuffer flag(sizeof(std::int32_t));
             const int zero = 0;
             flag.copy_from_host(&zero, sizeof(zero));
             ops::SamplingConfig config;
-            config.temperature = temperature;
+            config.temperature = c.temperature;
             config.top_k       = 3;
             config.top_p       = 1.0f;
             config.gumbel_max  = gumbel;
             config.seed        = 20261213;
             config.nonfinite   = static_cast<std::int32_t*>(flag.data());
-            const Distribution oracle = distribution_oracle(column, static_cast<int>(column.size()), config);
-            const std::string label   = std::string("low temperature tie, ") + (gumbel ? "Gumbel" : "CDF") +
-                                      (temperature < 1e-40f ? ", subnormal T" : ", T 1.2e-38");
-            const RunResult r = run_repeated(column, static_cast<int>(column.size()), 4096, 8, config, 700,
-                                              ops::kSamplePurposeDecode);
+            const Distribution oracle = distribution_oracle(column, domain, config);
+            const std::string label   = std::string("low temperature tie, ") + (gumbel ? "Gumbel, " : "CDF, ") + c.name;
+            const RunResult r =
+                run_repeated(column, domain, 4096, 8, config, 700, ops::kSamplePurposeDecode, c.dtype);
             failures += r.integrity_failures + verify_distribution(label.c_str(), r.tokens, oracle);
             failures += verify_exact((label + ": no flag").c_str(), from_device<int>(flag.data(), 1),
                                      std::vector<int>{0});

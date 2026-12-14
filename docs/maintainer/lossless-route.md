@@ -354,8 +354,11 @@ artifacts, whose templates keep Qwen3.5's framing, keep theirs. **A sampling fix
 the owner's rule of 2026-12-08 that a fix may change bits):** at a positive temperature so low that the top
 candidate's logit over it overflows (1.2e-38 and below for a logit of 16), the capped support's weights were NaN and
 every draw went to the first support entry (the last under the default route's CDF draw); they now come from the differences, so tied best tokens share the draws
-again. Only such temperatures change; at every temperature where that quotient is finite the arithmetic and the bits
-are unchanged. The whole-vocabulary draw (`full_vocabulary`) is not on this route: Inkling 2's lossless requests
+again. Only such temperatures changed then. **A second sampling fix, 2026-12-14 (RX-113, same rule):** a finite
+quotient can be coarse too: tied logits of 19 at T 1e-9 left the rounding of their quotient (-512) in every weight, all
+of them 0, and the draws again went to one end of the support. The weights now come from the differences wherever the
+best candidate's |logit| / T reaches 2^16, so such rows' draws change; below 2^16 (every temperature of 0.001 or more
+with logits within +-65, for instance) the arithmetic and the bits are unchanged. The whole-vocabulary draw (`full_vocabulary`) is not on this route: Inkling 2's lossless requests
 keep the 20-candidate cap (`samples_full_vocabulary`), so its own tiny-temperature fix (RX-09, 2026-12-13: keys centred
 on the row's largest value once the winning key reaches 2^16) changes no lossless bits. **One penalty rule, the owner's call of 2026-12-13 (CU-03):** the Qwen
 families counted forced tokens (a thinking budget's close, inserted control) toward the presence and frequency
