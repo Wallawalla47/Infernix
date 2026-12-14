@@ -543,6 +543,13 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   whole turns, as the YaRN route always did (since 2026-12-14, candidates RX-94/95). The FP32 angles they replace
   failed the FP64 Op criterion beyond about 218K positions of the 1M native context. The default and reproducible routes'
   bits change; the lossless route's do not.
+- The per-layer embedding gate takes its sign and size from an FP64 dot where its FP32 dot is within its own error of
+  zero (since 2026-12-14, candidates RX-119): a balanced dot gated 0.5078 where the exact gate is 0.5, and an exact zero
+  took sign +1. Elsewhere the FP32 dot and its bits stand. The default and reproducible routes' bits change only for the
+  gate values that take the FP64 path (none of 11,136 on a 2,784-token prompt); the lossless route keeps its own kernel.
+- A prompt call's MoE combine stays inside the next layer's hyper-connection mix when the DFlash2 drafter is bound
+  (since 2026-12-14, candidates RX-121; the drafter reads mixer inputs, formed after it): Dense8 prompts with DFlash2
+  +1.6-1.8 % at 2K-16K tokens. Same bits.
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.
