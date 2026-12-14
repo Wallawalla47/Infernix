@@ -25,24 +25,25 @@ constexpr ReductionCriterion layer_norm_bf16_criterion() {
 }
 
 std::vector<double> layer_norm_oracle(const std::vector<float>& x, const std::vector<float>& weight,
-                                      const std::vector<float>& bias, std::int32_t rows) {
+                                      const std::vector<float>& bias, std::int32_t rows,
+                                      std::int32_t width = kVisionWidth) {
     std::vector<double> output(x.size());
     for (std::int32_t row = 0; row < rows; ++row) {
-        const std::size_t base = static_cast<std::size_t>(row) * kVisionWidth;
+        const std::size_t base = static_cast<std::size_t>(row) * width;
         double mean            = 0.0;
-        for (std::int32_t column = 0; column < kVisionWidth; ++column) {
+        for (std::int32_t column = 0; column < width; ++column) {
             mean += static_cast<double>(x[base + column]);
         }
-        mean /= static_cast<double>(kVisionWidth);
+        mean /= static_cast<double>(width);
 
         double squared_deviation = 0.0;
-        for (std::int32_t column = 0; column < kVisionWidth; ++column) {
+        for (std::int32_t column = 0; column < width; ++column) {
             const double centered = static_cast<double>(x[base + column]) - mean;
             squared_deviation += centered * centered;
         }
         const double inverse =
-            1.0 / std::sqrt(squared_deviation / static_cast<double>(kVisionWidth) + kEps);
-        for (std::int32_t column = 0; column < kVisionWidth; ++column) {
+            1.0 / std::sqrt(squared_deviation / static_cast<double>(width) + kEps);
+        for (std::int32_t column = 0; column < width; ++column) {
             output[base + column] = (static_cast<double>(x[base + column]) - mean) * inverse *
                                         static_cast<double>(weight[column]) +
                                     static_cast<double>(bias[column]);
@@ -51,25 +52,32 @@ std::vector<double> layer_norm_oracle(const std::vector<float>& x, const std::ve
     return output;
 }
 
+// extreme: RX-112's boundary rows (alternating +-1e19 in BF16, unit weight, zero bias), whose FP32 moments overflow;
+// with more than one row, only the first is extreme (a row's retry is its own).
 int run_case(const char* label, std::int32_t rows, std::uint32_t seed, bool near_constant = false,
-             bool bf16x2_unaligned = false) {
-    const std::size_t n = static_cast<std::size_t>(kVisionWidth) * rows;
-    std::vector<float> x(n), weight(kVisionWidth), bias(kVisionWidth);
+             bool bf16x2_unaligned = false, std::int32_t width = kVisionWidth, bool extreme = false) {
+    const std::size_t n = static_cast<std::size_t>(width) * rows;
+    std::vector<float> x(n), weight(width), bias(width);
     fill_uniform(x, seed, -4.0F, 4.0F);
     fill_uniform(weight, seed + 1U, -1.5F, 1.5F);
     fill_uniform(bias, seed + 2U, -1.0F, 1.0F);
     if (near_constant) {
         for (std::int32_t row = 0; row < rows; ++row) {
-            const std::size_t base = static_cast<std::size_t>(row) * kVisionWidth;
-            for (std::int32_t column = 0; column < kVisionWidth; ++column) {
+            const std::size_t base = static_cast<std::size_t>(row) * width;
+            for (std::int32_t column = 0; column < width; ++column) {
                 x[base + column] = 1.0F + static_cast<float>((column % 5) - 2) / 128.0F;
             }
         }
     }
+    if (extreme) {
+        for (std::int32_t column = 0; column < width; ++column) { x[column] = column % 2 == 0 ? 1e19F : -1e19F; }
+        std::fill(weight.begin(), weight.end(), 1.0F);
+        std::fill(bias.begin(), bias.end(), 0.0F);
+    }
     round_to_bf16(x);
     round_to_bf16(weight);
     round_to_bf16(bias);
-    const std::vector<double> reference = layer_norm_oracle(x, weight, bias, rows);
+    const std::vector<double> reference = layer_norm_oracle(x, weight, bias, rows, width);
 
     norm::DeviceInput device_x      = norm::make_input(x, bf16x2_unaligned);
     norm::DeviceInput device_weight = norm::make_input(weight, bf16x2_unaligned);
@@ -79,10 +87,10 @@ int run_case(const char* label, std::int32_t rows, std::uint32_t seed, bool near
     output.fill(0xff);
     void* output_data = static_cast<std::uint8_t*>(output.data()) + leading;
 
-    Tensor tx(device_x.data, DType::BF16, {kVisionWidth, rows});
-    Tensor tw(device_weight.data, DType::BF16, {kVisionWidth});
-    Tensor tb(device_bias.data, DType::BF16, {kVisionWidth});
-    Tensor tout(output_data, DType::BF16, {kVisionWidth, rows});
+    Tensor tx(device_x.data, DType::BF16, {width, rows});
+    Tensor tw(device_weight.data, DType::BF16, {width});
+    Tensor tb(device_bias.data, DType::BF16, {width});
+    Tensor tout(output_data, DType::BF16, {width, rows});
     ops::layer_norm(tx, tw, tb, kEps, tout, nullptr);
     cuda_synchronize();
 
@@ -126,6 +134,16 @@ INFERNIX_OP_TEST(layer_norm) {
     failures += run_case("layer_norm vision [1152,256]", 256, 3102U);
     failures += run_case("layer_norm vision [1152,4096]", 4096, 3103U);
     failures += run_case("layer_norm near-constant [1152,4]", 4, 3201U, true);
+    // Inkling 2's vision tower (D 1024, chunks of 4096 rows): the generic kernel.
+    failures += run_case("layer_norm Inkling [1024,1]", 1, 3301U, false, false, 1024);
+    failures += run_case("layer_norm Inkling [1024,4096]", 4096, 3302U, false, false, 1024);
+    failures += run_case("layer_norm near-constant [1024,4]", 4, 3303U, true, false, 1024);
+    // RX-112: rows whose squared deviations overflow FP32 (the old kernels gave relative error 1), alone and beside
+    // ordinary rows, at both widths and on the unaligned fallback.
+    failures += run_case("layer_norm overflowing moments [1152,1]", 1, 3401U, false, false, 1152, true);
+    failures += run_case("layer_norm overflowing moments [1152,4]", 4, 3402U, false, false, 1152, true);
+    failures += run_case("layer_norm overflowing moments unaligned [1152,3]", 3, 3403U, false, true, 1152, true);
+    failures += run_case("layer_norm overflowing moments [1024,4]", 4, 3404U, false, false, 1024, true);
 
     // Alignment is not part of the public contract; this exercises the scalar fallback at the
     // registered width rather than adding a fictitious model shape.

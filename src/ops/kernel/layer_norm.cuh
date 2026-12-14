@@ -49,6 +49,15 @@ __device__ __forceinline__ void layer_norm_update(LayerNormMoments& moments, flo
     moments.m2 += delta * (value - moments.mean);
 }
 
+// A row whose FP32 moments overflow although its values are finite (squared deviations past FLT_MAX: alternating
+// +-1e19 at D 1024 or 1152, RX-112's boundary case, 2026-12-14) is normalized again from its values times a power of
+// two s putting its largest magnitude in [1, 2): (s x - mean_s) / sqrt(m2_s / D + eps s^2) is the same quotient. The
+// retry decision is the row's own (its moments), and a row with finite moments takes s = 1, its arithmetic and bits
+// unchanged. The scale for a row's largest magnitude `peak`, or 1 when there is nothing to rescale.
+__device__ __forceinline__ float layer_norm_rescale(float peak) {
+    return peak > 0.0f && isfinite(peak) ? ldexpf(1.0f, -ilogbf(peak)) : 1.0f;
+}
+
 template <int Block>
 __launch_bounds__(Block) __global__
     void layer_norm_d1152_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
@@ -120,16 +129,37 @@ __launch_bounds__(Block) __global__
     }
     local                   = layer_norm_warp_reduce(local);
     constexpr unsigned mask = 0xffffffffu;
-    const float mean        = __shfl_sync(mask, local.mean, 0);
-    const float m2          = __shfl_sync(mask, local.m2, 0);
-    const float inv         = rsqrtf(m2 / static_cast<float>(d) + eps);
+    float mean              = __shfl_sync(mask, local.mean, 0);
+    float m2                = __shfl_sync(mask, local.m2, 0);
+    float scale             = 1.0f;
+    if (!(isfinite(mean) && isfinite(m2))) { // the row's own moments: the warp takes one branch
+        float peak = 0.0f;
+        for (int pair = lane; pair < pairs; pair += 32) {
+            const float2 values = __bfloat1622float2(x[base + pair]);
+            peak                = fmaxf(peak, fmaxf(fabsf(values.x), fabsf(values.y)));
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) { peak = fmaxf(peak, __shfl_xor_sync(mask, peak, offset)); }
+        scale = layer_norm_rescale(peak);
+        if (scale != 1.0f) {
+            LayerNormMoments again{0.0f, 0.0f, 0};
+            for (int pair = lane; pair < pairs; pair += 32) {
+                const float2 values = __bfloat1622float2(x[base + pair]);
+                layer_norm_update(again, values.x * scale);
+                layer_norm_update(again, values.y * scale);
+            }
+            again = layer_norm_warp_reduce(again);
+            mean  = __shfl_sync(mask, again.mean, 0);
+            m2    = __shfl_sync(mask, again.m2, 0);
+        }
+    }
+    const float inv = rsqrtf(m2 / static_cast<float>(d) + eps * scale * scale);
 
     for (int pair = lane; pair < pairs; pair += 32) {
         const float2 values = __bfloat1622float2(x[base + pair]);
         const float2 scales = __bfloat1622float2(weight[pair]);
         const float2 shifts = __bfloat1622float2(bias[pair]);
-        out[base + pair]    = __floats2bfloat162_rn((values.x - mean) * inv * scales.x + shifts.x,
-                                                    (values.y - mean) * inv * scales.y + shifts.y);
+        out[base + pair]    = __floats2bfloat162_rn((values.x * scale - mean) * inv * scales.x + shifts.x,
+                                                    (values.y * scale - mean) * inv * scales.y + shifts.y);
     }
 }
 
@@ -171,10 +201,53 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* w
         __syncthreads();
     }
 
-    const float mean = means[0];
-    const float inv  = rsqrtf(m2s[0] / static_cast<float>(d) + eps);
+    float mean  = means[0];
+    float m2    = m2s[0];
+    float scale = 1.0f;
+    if (!(isfinite(mean) && isfinite(m2))) { // the row's own moments: the block takes one branch
+        __syncthreads();                     // every thread has read means[0] and m2s[0]
+        float peak = 0.0f;
+        for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < d; i += Block) {
+            peak = fmaxf(peak, fabsf(__bfloat162float(x[base + i])));
+        }
+        means[threadIdx.x] = peak;
+        __syncthreads();
+        for (int offset = Block / 2; offset > 0; offset >>= 1) {
+            if (static_cast<int>(threadIdx.x) < offset) {
+                means[threadIdx.x] = fmaxf(means[threadIdx.x], means[threadIdx.x + offset]);
+            }
+            __syncthreads();
+        }
+        scale = layer_norm_rescale(means[0]);
+        __syncthreads(); // every thread has read the peak
+        if (scale != 1.0f) {
+            LayerNormMoments again{0.0f, 0.0f, 0};
+            for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < d; i += Block) {
+                layer_norm_update(again, __bfloat162float(x[base + i]) * scale);
+            }
+            means[threadIdx.x]  = again.mean;
+            m2s[threadIdx.x]    = again.m2;
+            counts[threadIdx.x] = again.count;
+            __syncthreads();
+            for (int offset = Block / 2; offset > 0; offset >>= 1) {
+                if (static_cast<int>(threadIdx.x) < offset) {
+                    const LayerNormMoments a{means[threadIdx.x], m2s[threadIdx.x], counts[threadIdx.x]};
+                    const LayerNormMoments b{means[threadIdx.x + offset], m2s[threadIdx.x + offset],
+                                             counts[threadIdx.x + offset]};
+                    const LayerNormMoments merged = layer_norm_merge(a, b);
+                    means[threadIdx.x]            = merged.mean;
+                    m2s[threadIdx.x]              = merged.m2;
+                    counts[threadIdx.x]           = merged.count;
+                }
+                __syncthreads();
+            }
+            mean = means[0];
+            m2   = m2s[0];
+        }
+    }
+    const float inv = rsqrtf(m2 / static_cast<float>(d) + eps * scale * scale);
     for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < d; i += Block) {
-        const float value = (__bfloat162float(x[base + i]) - mean) * inv;
+        const float value = (__bfloat162float(x[base + i]) * scale - mean) * inv;
         out[base + i] =
             __float2bfloat16_rn(value * __bfloat162float(weight[i]) + __bfloat162float(bias[i]));
     }
