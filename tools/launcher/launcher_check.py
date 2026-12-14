@@ -1514,7 +1514,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         found = (s or {}).get("python", {}).get("found") or {}
         check("ablation: the Python chosen on the page is the one used",
               status == 200 and found.get("version", "").startswith(f"{sys.version_info[0]}.{sys.version_info[1]}."),
-              str(found))
+              f"{status} {found or (s or {}).get('python', {}).get('tried') or s}")
         status, body = start("early", 10)
         check("ablation: a run before Set up is refused", status == 400 and "packages" in json.dumps(body), str(body))
         call(port, "POST", f"{api}/setup", {})

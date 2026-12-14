@@ -428,7 +428,12 @@ void Ablation::choose_python(const std::string& executable) {
         if (task_running_) { throw std::invalid_argument("an installation or a download is running: choose the Python after it"); }
     }
     std::error_code error;
-    if (!path.empty() && !fs::exists(utf8_path(path), error)) { throw std::invalid_argument(path + " does not exist"); }
+    // The path itself, not what it leads to: a Microsoft Store Python's python.exe is an app execution alias, a
+    // reparse point std::filesystem cannot follow (exists() said no, and the page refused a Python that runs); the
+    // probe below judges whether it runs.
+    if (!path.empty() && !fs::exists(fs::symlink_status(utf8_path(path), error))) {
+        throw std::invalid_argument(path + " does not exist");
+    }
     fs::create_directories(root_, error);
     write_file_atomic(root_ / kPythonFile, Json{{"python", path}}.dump(1));
     detect_python();
