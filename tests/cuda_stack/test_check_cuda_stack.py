@@ -106,6 +106,27 @@ def main() -> int:
     # A template argument's digits before the namespace's length (`ILi2` then 47).
     templated = "_Z1fILi247_GLOBAL__N__36334fb8_14_qsa_prepare_cu_eb9e1a4a1AEEvv"
     assert tool.stable_name(templated) == "_Z1fILi2_GLOBAL__N__qsa_prepare_cu1AEEvv", tool.stable_name(templated)
+    # A function known to only one of the two listings has no measurement on the other side: it is incomplete
+    # coverage, not zero stack, local memory, stores or loads.
+    def usage(resources: dict, accesses: dict) -> dict:
+        real = tool.resource_usage, tool.code_accesses
+        tool.resource_usage, tool.code_accesses = (lambda *a: resources), (lambda *a: accesses)
+        try:
+            return tool.kernel_usage(Path("BINARY"), "cuobjdump")
+        finally:
+            tool.resource_usage, tool.code_accesses = real
+
+    one = {"k1": {"stack": 0, "local": 0}}
+    both = {"k1": {"stack": 0, "local": 0}, "k2": {"stack": 0, "local": 0}}
+    counts = {"stl": 0, "ldl": 0}
+    assert usage(one, {"k1": counts})["k1"] == {"stack": 0, "local": 0, "stl": 0, "ldl": 0}
+    for resources, accesses, name in ((one, {"k1": counts, "k2": counts}, "k2"), (both, {"k1": counts}, "k2")):
+        try:
+            usage(resources, accesses)
+        except SystemExit as exit_:
+            assert name in str(exit_.code), exit_.code
+        else:
+            raise AssertionError(f"{name} with a measurement on one side only must not pass")
     plain = "_Z6kernelPf"
     assert tool.stable_name(plain) == plain, "names without internal linkage stay as they are"
     print("check_cuda_stack checks passed")

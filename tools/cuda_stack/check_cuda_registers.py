@@ -11,7 +11,8 @@ The record holds the registers of the kernels that matter for speed: those an Ns
 included) of each model's default route ran, one and four requests, MTP and --reproducible on the 27B (313 kernels
 on 2026-12-13; op-development.md, rule 8). `check` compares each recorded kernel's REG (the largest over the binary's
 cubins) with the record, either way, and fails on a recorded kernel the binary no longer has (renamed, moved to
-another file or re-templated: record it again) and when the platform has no record. `update` rewrites the recorded
+another file or re-templated: record it again) and when the platform has no record or an empty one (it would check
+nothing; `update` refuses to write one). `update` rewrites the recorded
 kernels' counts from the binary after a reviewed change; with --add FILE it also records the kernels FILE lists (one
 key a line), and it refuses a recorded kernel the binary no longer has unless --drop removes it. Kernels are keyed
 as in check_cuda_stack.py.
@@ -101,9 +102,17 @@ def main() -> int:
                   "and pass --drop, or check the binary", file=sys.stderr)
             return 1
         updated = {name: kernels[name] for name in names if name in kernels}
+        if not updated:
+            print("no kernel to record: list the kernels to record with --add (an empty record checks nothing)",
+                  file=sys.stderr)
+            return 1
         args.record.write_text(format_record(updated), encoding="utf-8")
         print(f"recorded the registers of {len(updated)} kernels; wrote {args.record}")
         return 0
+    if not recorded:
+        print(f"register record {args.record} records no kernel: it checks nothing; record kernels with update --add",
+              file=sys.stderr)
+        return 1
     failures = check(kernels, recorded)
     for failure in failures:
         print(failure, file=sys.stderr)

@@ -2,7 +2,9 @@
 
 python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake <infernix_launcher_fake_serve>
     --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,ablation,attach]
-Runs on Windows and Linux. <dir> holds at least one supported artifact (only its header is read;
+Runs on Windows and Linux. An unknown or empty --groups is refused, the port must be free (the harness starts its own
+launcher and never tests one already listening), and a run in which no check ran (only `windowless` selected off
+Windows) fails. <dir> holds at least one supported artifact (only its header is read;
 nothing in it is changed). The groups configure its first Qwen3.8-27B, for which every check was written, else
 its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
 folder. Every folder a run makes is under one temporary folder (printed), removed at the end unless --keep; a
@@ -154,6 +156,9 @@ class Launcher:
         self.out = None
 
     def start(self) -> None:
+        # The tests change launcher settings: they must reach the launcher this starts, never one already listening.
+        if self._listening():
+            raise RuntimeError(f"port {self.port} is already in use: not starting (and not testing) another launcher")
         kwargs = {}
         if WINDOWS and self.windowless:
             kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
@@ -170,8 +175,17 @@ class Launcher:
         self.proc = subprocess.Popen([str(self.exe), "--port", str(self.port), "--data-dir", str(self.data),
                                       "--serve", str(self.fake), "--no-browser", *self.extra],
                                      stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
-        if not wait_for(lambda: self._healthy(), 20, 0.1):
+        # Healthy only counts while the child is alive: with the port free beforehand, its answer is the child's.
+        if not wait_for(lambda: self.proc.poll() is not None or self._healthy(), 20, 0.1):
             raise RuntimeError("the launcher did not start")
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"the launcher exited with {self.proc.returncode} before it served (see "
+                               f"{self.data / 'launcher-console.log'})")
+
+    def _listening(self) -> bool:
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            return probe.connect_ex(("127.0.0.1", self.port)) == 0
 
     def _healthy(self) -> bool:
         try:
@@ -1725,8 +1739,23 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         check("ablation: an orderly stop", code == 0, str(code))
 
 
-def run_groups(options: argparse.Namespace) -> None:
-    groups = [g.strip() for g in options.groups.split(",") if g.strip()]
+GROUPS = ("features", "watchdog", "windowless", "autoload", "cutoff", "ablation", "attach")
+
+
+def selected_groups(text: str) -> list[str]:
+    """The groups --groups names, or an argument error for an unknown name or an empty selection."""
+    groups = [g.strip() for g in text.split(",") if g.strip()]
+    unknown = [g for g in groups if g not in GROUPS]
+    if unknown:
+        raise SystemExit(f"launcher_check.py: unknown group(s) {', '.join(unknown)}; the groups are {', '.join(GROUPS)}")
+    if not groups:
+        raise SystemExit(f"launcher_check.py: no group selected; the groups are {', '.join(GROUPS)}")
+    return groups
+
+
+def run_groups(options: argparse.Namespace, groups: list[str]) -> None:
+    if "windowless" in groups and not WINDOWS:
+        skip("windowless", "runs on Windows only")
     if "features" in groups:
         run_group("features", options, {"load_timeout_s": 60, "drain_timeout_s": 5, "stop_timeout_s": 10}, features)
     if "watchdog" in groups:
@@ -1755,14 +1784,15 @@ def main() -> int:
     parser.add_argument("--fake", required=True)
     parser.add_argument("--models", required=True)
     parser.add_argument("--port", type=int, default=1238)
-    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation,attach")
+    parser.add_argument("--groups", default=",".join(GROUPS))
     parser.add_argument("--skip-ram", action="store_true")
     parser.add_argument("--keep", action="store_true", help="keep the run's temporary folder")
     options = parser.parse_args()
+    groups = selected_groups(options.groups)   # before anything is created or started
     run_root = Path(tempfile.mkdtemp(prefix="infernix-launcher-check-"))
     log(f"temporary folder {run_root}")
     try:
-        run_groups(options)
+        run_groups(options, groups)
     finally:
         if options.keep:
             log(f"kept {run_root}")
@@ -1775,6 +1805,9 @@ def main() -> int:
         log(f"  FAILED {name}: {detail}")
     for name, reason in skipped:
         log(f"  SKIPPED {name}: {reason}")
+    if not [r for r in results if not r[0].startswith("the run's temporary folder")]:
+        log(f"nothing ran for --groups {options.groups}: that is not a pass")
+        return 1
     return 1 if failed else 0
 
 

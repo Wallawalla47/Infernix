@@ -216,6 +216,9 @@ endif()
 add_test(NAME infernix_cuda_register_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_registers.py)
 set_property(TEST infernix_cuda_register_tool_test APPEND PROPERTY LABELS cpu)
+add_test(NAME infernix_sass_identity_tool_test
+  COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_sass_identity.py)
+set_property(TEST infernix_sass_identity_tool_test APPEND PROPERTY LABELS cpu)
 
 add_test(NAME infernix_pdl_wait_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_pdl_wait.py)

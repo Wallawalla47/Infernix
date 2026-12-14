@@ -2,7 +2,8 @@
 """Join stored infernix_bench JSON reports into one table, across PCIe links or across builds.
 
 A measurement run leaves a directory of reports: `<run>/report/<arm>.json` (what a run script writes)
-or one report per process beside its `summary.json` (what `abba.py --out` writes). This tool reads any
+or one report per process beside its `summary.json` (what `abba.py --out` writes; only the samples that
+summary accepted are joined, `--include-rejected` joins the rest). This tool reads any
 number of those directories and prints the same arm's metric beside itself in every group, so one
 table answers "what did the wider link buy?" (`--group-by link`, the default: each report joins on the
 PCIe gen/width its own probe recorded) or "what did this build change?" (`--group-by run`).
@@ -65,7 +66,8 @@ DEFAULT_METRICS = ("decode_output_tok_s", "output_tok_s", "prefill_tok_s", "load
 PROBE_METRICS = ("h2d_gbps", "ram_read_gbps")
 LOWER_IS_BETTER = frozenset({"load_seconds", "upload_seconds", "total_seconds", "prefill_seconds",
                              "decode_seconds", "prepare_seconds", "workspace_peak_bytes"})
-ABBA_TAG = re.compile(r"^b\d{2}-\d+-")  # abba.py's "<block>-<position>-<arm>" report tags
+# abba.py's sample_tag: "b<block, at least two digits>-<position>-<arm>"
+ABBA_TAG = re.compile(r"^b(\d{2,})-(\d+)-(?=.)")
 DEFAULT_EXCLUDES = ("warmup", "000_*")  # a discarded warm-up pass is not a measurement
 # Fields compared between runs for the comparability note. The expert-state path, the corpus offset
 # and the trace/constraint paths are excluded: they differ by construction (one state file per run
@@ -234,15 +236,39 @@ def resolve_runs(root: Path | None, run_args: Sequence[str]) -> list[tuple[str, 
     return runs
 
 
-def load_runs(runs: Sequence[tuple[str, Path]], metrics: Sequence[str],
-              excludes: Sequence[str]) -> tuple[list[Report], list[str]]:
-    """Read every report of every run, drop the arms that are not measurements, and say what was."""
+def rejected_by_abba(directory: Path, stem: str) -> bool:
+    """Whether the ABBA run that wrote `directory` did not accept the sample whose report is `<stem>.json`.
+
+    abba.py's summary.json lists every sample it ran with whether it was accepted (`samples`), and the ones it
+    excluded (`excluded`, by arm and block). A tagged report the inventory does not accept, or that the exclusion
+    list names, is not a measurement; the files of a directory without a summary (a run script's) all are."""
+    try:
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    tag = ABBA_TAG.match(stem)
+    if tag is None or not isinstance(summary, dict):
+        return False
+    if isinstance(summary.get("samples"), list):
+        return stem not in {s.get("tag") for s in summary["samples"] if s.get("accepted")}
+    block, arm = int(tag.group(1)), ABBA_TAG.sub("", stem)
+    return any(e.get("arm") == arm and e.get("block") == block for e in summary.get("excluded") or [])
+
+
+def load_runs(runs: Sequence[tuple[str, Path]], metrics: Sequence[str], excludes: Sequence[str],
+              include_rejected: bool = False) -> tuple[list[Report], list[str]]:
+    """Read every report of every run, drop the arms that are not measurements and the samples an ABBA run did
+    not accept (unless `include_rejected`), and say what was."""
     reports: list[Report] = []
     notes: list[str] = []
     excluded_arms: set[str] = set()
     for label, directory in runs:
         kept = 0
+        rejected: list[str] = []
         for path, payload in report_entries(directory):
+            if not include_rejected and rejected_by_abba(path.parent, path.stem):
+                rejected.append(path.stem)
+                continue
             report = read_report(path, label, payload, metrics)
             if not any(fnmatch.fnmatch(report.arm, pattern) for pattern in excludes):
                 reports.append(report)
@@ -250,6 +276,10 @@ def load_runs(runs: Sequence[tuple[str, Path]], metrics: Sequence[str],
                 continue
             if not any(fnmatch.fnmatch(label, pattern) for pattern in excludes):
                 excluded_arms.add(report.arm)
+        if rejected:
+            notes.append(f"run {label}: {len(rejected)} report(s) excluded by its ABBA run (not accepted in its "
+                         "summary.json; --include-rejected joins them): " + ", ".join(rejected[:5])
+                         + (" ..." if len(rejected) > 5 else ""))
         if not kept:
             notes.append(f"run {label} ({directory}) contributed no measurement")
     if excluded_arms:
@@ -565,6 +595,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                              + ", ".join(DEFAULT_EXCLUDES))
     parser.add_argument("--allow-mixed-link", action="store_true",
                         help="keep a run whose reports disagree on link width")
+    parser.add_argument("--include-rejected", action="store_true",
+                        help="also join the samples an abba.py run excluded or never accepted (its summary.json)")
     parser.add_argument("--no-probes", action="store_true",
                         help=f"omit the {', '.join(PROBE_METRICS)} section")
     parser.add_argument("--out", type=Path, default=None,
@@ -580,7 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     runs = resolve_runs(args.root, args.run)
     excludes = list(args.exclude) if args.exclude else list(DEFAULT_EXCLUDES)
-    reports, notes = load_runs(runs, loaded, excludes)
+    reports, notes = load_runs(runs, loaded, excludes, args.include_rejected)
     if not reports:
         raise SystemExit("; ".join(notes) or "no readable reports in those runs")
     if args.group_by == "link":

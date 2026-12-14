@@ -6,7 +6,8 @@ check (default): fails on any of
   - an include from one model family into another (src/models/<family>) that source_rules_allowlist.json does not
     list, or an allow-list entry that no longer occurs (the list only shrinks);
   - an INFERNIX_TMP_* string in src/ or include/ that src/core/temporary_switches.cpp does not register, a direct
-    environment read of one outside that file, or a registration without its date on main.
+    environment read of one outside that file, a registration without its date on main, or one name registered twice.
+An include written relative to its file ("../runtime/x.h") is judged by the file it names.
 switches: lists the registered temporary switches oldest first, with their age in days.
 
 Adding an edge to LAYERS changes the architecture (docs/maintainer/engine-architecture.md, "Source layering"); a new
@@ -19,6 +20,7 @@ import argparse
 import datetime
 import json
 import pathlib
+import posixpath
 import re
 import sys
 
@@ -55,6 +57,20 @@ def area_of(rel: str) -> str:
     return "include" if rel.startswith("include/") else rel.split("/")[1]
 
 
+def canonical_include(rel: str, include: str) -> str | None:
+    """The include as the layer rules spell it (relative to src/ or include/): a path written relative to the including
+    file ("../runtime/x.h", "./x.h") is resolved against that file's directory first, so a layer is judged by the file
+    it names, not by how it is spelled. None when it leaves src/ and include/."""
+    if include.split("/", 1)[0] not in (".", ".."):
+        return include
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel), include))
+    if resolved.startswith("src/"):
+        return resolved[len("src/"):]
+    if resolved.startswith("include/"):
+        return resolved[len("include/"):]
+    return None
+
+
 def target_area(include: str, areas: set[str]) -> str | None:
     head = include.split("/", 1)[0]
     if head == "infernix":
@@ -65,6 +81,21 @@ def target_area(include: str, areas: set[str]) -> str | None:
 def registrations(root: pathlib.Path) -> list[tuple[str, str | None]]:
     text = (root / REGISTRY).read_text(encoding="utf-8")
     return [(m.group(1), m.group(2)) for m in REGISTRATION.finditer(text)]
+
+
+def duplicate_registrations(root: pathlib.Path) -> list[str]:
+    """A switch registered twice: the runtime takes the first row (core/temporary_switches.cpp index_of), so the second
+    would be dead or conflicting."""
+    text = (root / REGISTRY).read_text(encoding="utf-8")
+    first: dict[str, int] = {}
+    errors = []
+    for m in REGISTRATION.finditer(text):
+        line = text.count("\n", 0, m.start()) + 1
+        if m.group(1) in first:
+            errors.append(f"{REGISTRY}: {m.group(1)} is registered twice (lines {first[m.group(1)]} and {line})")
+        else:
+            first[m.group(1)] = line
+    return errors
 
 
 def check(root: pathlib.Path, allowlist_path: pathlib.Path) -> list[str]:
@@ -81,7 +112,9 @@ def check(root: pathlib.Path, allowlist_path: pathlib.Path) -> list[str]:
     for rel, text in sources(root):
         area = area_of(rel)
         for m in INCLUDE.finditer(text):
-            include = m.group(1)
+            include = canonical_include(rel, m.group(1))
+            if include is None:
+                continue
             target = target_area(include, areas)
             if target is None or target == area:
                 if area == "models" and target == "models":
@@ -107,6 +140,7 @@ def check(root: pathlib.Path, allowlist_path: pathlib.Path) -> list[str]:
                 errors.append(f"{rel}: {name} is not registered in {REGISTRY}")
     for rel, include in sorted(allowed_cross - seen_cross):
         errors.append(f"source_rules_allowlist.json: {rel} no longer includes {include}; remove the entry")
+    errors += duplicate_registrations(root)
     for name, since in registrations(root):
         try:
             datetime.date.fromisoformat(since or "")

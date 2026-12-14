@@ -69,6 +69,28 @@ expect("direct environment read", tree({"src/ops/a.cpp": 'std::getenv("INFERNIX_
 expect("undated registration", tree({}, registry='{"INFERNIX_TMP_KNOWN", Scope::All, Kind::Flag},\n'),
        "has no date on main")
 
+expect("relative include of a forbidden layer", tree({"src/ops/consumer.cu": '#include "../runtime/engine.h"\n'}),
+       "may not include runtime")
+expect("dot-relative include of a forbidden layer", tree({"src/ops/consumer.cu": '#include "./../runtime/engine.h"\n'}),
+       "may not include runtime")
+expect("deep relative include of a forbidden layer", tree({"src/ops/sub/consumer.cu": '#include "../../runtime/e.h"\n'}),
+       "may not include runtime")
+expect("relative include of an allowed layer", tree({"src/ops/a.cu": '#include "../core/device.h"\n'
+                                                    '#include "../../include/infernix/types.h"\n'
+                                                    '#include "../ops/b.h"\n#include "sibling.h"\n'}), None)
+expect("relative cross-family include", tree({"src/models/alpha/a.cpp": '#include "../beta/b.h"\n'}),
+       "another model family")
+expect("relative include of a model header from runtime", tree({"src/runtime/prefix_cache/p.cpp":
+                                                               '#include "../../models/alpha/m.h"\n'}),
+       "only src/runtime/engine")
+expect("duplicate registration of one switch",
+       tree({}, registry='{"INFERNIX_TMP_KNOWN", Scope::All, Kind::Flag, "2026-12-01"},\n'
+                         '{"INFERNIX_TMP_KNOWN", Scope::Qwen4, Kind::Value, "2026-12-02"},\n'),
+       "registered twice")
+dup = tree({}, registry='{"INFERNIX_TMP_KNOWN", Scope::All, Kind::Flag, "2026-12-01"},\n'
+                        '{"INFERNIX_TMP_KNOWN", Scope::Qwen4, Kind::Value, "2026-12-02"},\n')
+expect("duplicate registration names both lines", dup, "lines 1 and 2")
+
 if failures:
     sys.exit(1)
 print("PASS check_source_rules")

@@ -27,14 +27,17 @@ candidates, options or binaries, one fresh process per sample, in interleaved bl
 rotation for more arms). It discards a warm-up process, adds a noise arm (the control again), varies
 the prompt per block with `--corpus-offset` when the arm file lists offsets, and drops any sample
 whose startup evidence is wrong: an arm's switch missing from the `temporary switches` record, a
-requested fast path absent from the report, a PCIe link probe below `--min-link-gbs`, a CPU expert
+requested fast path (an exact name in the report's list) or n-gram residency the report does not show, a PCIe link probe below `--min-link-gbs`, a CPU expert
 team rate off the run's median, or a report whose PCIe link width is not the one the run is guarded
 to. (The probe and the rate are read from the `[engine]` lines `infernix_bench` writes to stderr,
 which include the Engine's debug diagnostics; the width is read from the report's own machine probe.)
-Per metric and arm it reports pairs better than the control, the median and worst paired ratio, the
-ratio of pooled means and an exact Wilcoxon signed-rank p-value with Holm's correction; a resolved
-difference in the noise arm marks the whole run noisy. The arm file format is in the script's
-docstring.
+Per metric and arm it reports the pairs better, worse and tied, the mean paired difference, the median
+and worst paired ratio, the ratio of pooled means and an exact Wilcoxon signed-rank p-value with Holm's
+correction. The verdict's direction is the signed-rank test's, not the pooled mean's, and a ratio is `n/a`
+when a control is zero or negative in some pair (the signed replay metrics). A resolved difference in the
+noise arm marks the whole run noisy; a noise arm with no valid pair is reported as not measured. A run with
+no usable pair of any arm still writes its report and `summary.json` but exits 5. `summary.json` lists every
+sample and whether it was accepted. The arm file format is in the script's docstring.
 
 `--expect-width N` (or `"expect_width": N` in the arm file) guards the PCIe link *width*, which the
 bandwidth probe cannot see: a card in an x8 slot is a different experiment from the same card in x16
@@ -64,7 +67,8 @@ python3 tools/bench/abba.py arms.json --out profiles/bench/abba/<name> --expect-
 arm's metric beside itself in every group, so one table answers "what did the wider link buy?" or
 "what did this build change?". It reads a run script's `<run>/report/<arm>.json` layout and an
 `abba.py --out` directory (whose `b<block>-<position>-<arm>` tags fold back to the arm name, so the
-blocks of one arm pool). A positional ROOT makes its subdirectories the runs in sorted order; repeated
+blocks of one arm pool, at any block number; only the samples that directory's `summary.json` accepted are
+joined, `--include-rejected` joins the rest). A positional ROOT makes its subdirectories the runs in sorted order; repeated
 `--run LABEL=DIR` is the explicit form and wins. `--group-by link` (default) places every report on the
 PCIe gen/width its own probe recorded, narrowest first, so a ratio reads as the better link over the
 worse one; `--group-by run` groups by run and lists the link without enforcing it. `--metric`

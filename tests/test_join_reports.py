@@ -211,6 +211,67 @@ def test_join_reads_an_abba_out_directory_and_pairs_its_blocks(tmp_path, capsys)
     capsys.readouterr()
 
 
+def test_arm_names_lose_every_legal_block_tag_and_only_the_tag():
+    for stem, arm in (("b00-0-alt", "alt"), ("b05-1-alt", "alt"), ("b99-1-alt", "alt"), ("b100-1-alt", "alt"),
+                      ("b1234-3-base-again", "base-again"), ("warmup", "warmup"), ("010_plain", "010_plain"),
+                      ("b07-0-b12-3-x", "b12-3-x")):
+        assert join_reports.arm_name(Path(f"{stem}.json")) == arm, stem
+
+
+def abba_directory(root: Path, name: str, summary: dict, tags: dict[str, float], width=8) -> Path:
+    directory = root / name
+    directory.mkdir()
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    for tag, decode in tags.items():
+        (directory / f"{tag}.json").write_text(json.dumps(report(width=width, decode=decode)), encoding="utf-8")
+    return directory
+
+
+def decoded(payload: dict) -> dict[str, int]:
+    return {r["arm"]: r["reports"] for r in payload["rows"] if r["metric"] == "decode_output_tok_s"}
+
+
+def test_join_leaves_out_the_samples_an_abba_run_excluded(tmp_path, capsys):
+    tags = {"b00-0-base": 100.0, "b00-1-new": 104.0, "b01-0-new": 999.0, "b01-1-base": 101.0}
+    summary = {"noisy": False,
+               "excluded": [{"arm": "new", "block": 1, "problems": ["switch X=absent (expected 1)"]}],
+               "samples": [{"tag": t, "arm": t.split("-", 2)[2], "block": int(t[1:3]),
+                            "accepted": t != "b01-0-new"} for t in tags]}
+    first = abba_directory(tmp_path, "abba-x8", summary, tags)
+    other = tmp_path / "x16"
+    write_run(tmp_path, "x16", {"010_plain": report(width=16)})
+    out = tmp_path / "join"
+    assert join_reports.main(["--run", f"a={first}", "--run", f"b={other}", "--out", str(out)]) == 0
+    markdown, payload = read_out(out)
+    new = [r for r in payload["rows"] if r["metric"] == "decode_output_tok_s" and r["arm"] == "new"]
+    assert [(r["reports"], r["mean"]) for r in new] == [(1, 104.0)]  # the excluded 999 is not pooled back in
+    assert "excluded by its ABBA run" in markdown and "b01-0-new" in markdown
+
+    # --include-rejected joins everything the directory holds.
+    everything = tmp_path / "everything"
+    assert join_reports.main(["--run", f"a={first}", "--run", f"b={other}", "--include-rejected", "--out",
+                              str(everything)]) == 0
+    _, payload = read_out(everything)
+    new = [r for r in payload["rows"] if r["metric"] == "decode_output_tok_s" and r["arm"] == "new"]
+    assert [r["reports"] for r in new] == [2]
+    capsys.readouterr()
+
+
+def test_join_without_an_inventory_uses_the_summarys_excluded_list_and_ignores_stale_tags(tmp_path, capsys):
+    summary = {"excluded": [{"arm": "new", "block": 0, "problems": ["fast path x not in the report's"]}]}
+    first = abba_directory(tmp_path, "old-summary", summary, {"b00-0-new": 1.0, "b01-0-new": 104.0})
+    reports, notes = join_reports.load_runs([("a", first)], ["decode_output_tok_s"], ["warmup"])
+    assert [r.path.stem for r in reports] == ["b01-0-new"] and any("b00-0-new" in note for note in notes)
+
+    # With an inventory, a report on disk that the run never listed (left by an earlier, longer run) is not joined.
+    inventory = {"samples": [{"tag": "b00-0-new", "arm": "new", "block": 0, "accepted": True}]}
+    second = abba_directory(tmp_path, "with-inventory", inventory, {"b00-0-new": 100.0, "b07-0-new": 55.0},
+                            width=16)
+    reports, notes = join_reports.load_runs([("b", second)], ["decode_output_tok_s"], ["warmup"])
+    assert [r.path.stem for r in reports] == ["b00-0-new"] and any("b07-0-new" in note for note in notes)
+    capsys.readouterr()
+
+
 def test_join_drops_warm_up_arms_unless_asked(tmp_path, capsys):
     write_run(tmp_path, "x8", {"warmup": report(width=8, decode=42.0),
                                "000_warm": report(width=8, decode=43.0),

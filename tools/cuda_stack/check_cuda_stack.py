@@ -195,9 +195,15 @@ def kernel_usage(binary: Path, cuobjdump: str) -> dict[str, dict[str, int]]:
     accesses = code_accesses(binary, cuobjdump)
     if not accesses:
         raise SystemExit(f"no function code found in {binary}")
-    for name in set(kernels) | set(accesses):
-        entry = kernels.setdefault(name, {"stack": 0, "local": 0})
-        entry.update(accesses.get(name, {"stl": 0, "ldl": 0}))
+    # Neither side's numbers may stand in for the other's: a function listed by one and not the other is not measured.
+    unmatched = sorted(f"{name} ({'no code section' if name in kernels else 'no resource record'})"
+                       for name in set(kernels) ^ set(accesses))
+    if unmatched:
+        shown = ", ".join(unmatched[:5]) + (f" and {len(unmatched) - 5} more" if len(unmatched) > 5 else "")
+        raise SystemExit(f"incomplete coverage of {binary}: {len(unmatched)} function(s) are in only one of the "
+                         f"resource listing and the code sections: {shown}")
+    for name, entry in kernels.items():
+        entry.update(accesses[name])
     return kernels
 
 

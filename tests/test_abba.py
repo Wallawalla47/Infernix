@@ -276,3 +276,138 @@ def test_replay_bench_metrics_read_the_last_release_line():
                            None, 0.15)
     row = results["metrics"]["replay_ms_per_round"]["arms"][0]
     assert row["pairs"] == 5 and row["better"] == 5
+
+
+def paired(arm_values, control_values, higher=True, metric="decode_output_tok_s"):
+    """analyse() over one arm and its control, one pair per list position."""
+    arms = {"base": abba.Arm("base"), "new": abba.Arm("new")}
+    samples = []
+    for block, (new, base) in enumerate(zip(arm_values, control_values)):
+        for name, value in (("base", base), ("new", new)):
+            samples.append(abba.Sample(name, block, 0, {"tests": [{"label": "t", f"{metric}_mean": value}]},
+                                       "", 0, 1.0))
+    results = abba.analyse(samples, arms, "base", [{"name": metric, "higher_is_better": higher}], None, 0.15)
+    return results["metrics"][metric]["arms"][0]
+
+
+def test_the_verdict_follows_the_paired_test_not_the_pooled_mean():
+    # 19 pairs lose one unit and one gains a lot: the signed ranks are significantly against the arm, the pooled
+    # mean ratio (1.49) is carried by the one outlier. The verdict agrees with the test, the mean is shown apart.
+    row = paired([99.0] * 19 + [1101.0], [100.0] * 20)
+    assert row["p_holm"] < 0.05 and row["pooled_mean_ratio"] > 1.4 and row["median_ratio"] < 1.0
+    assert abba.verdict(row, True, 0.05) == "worse"
+    # The same shape for a lower-is-better metric favours the arm.
+    row = paired([99.0] * 19 + [1900.0], [100.0] * 20, higher=False)
+    assert row["p_holm"] < 0.05 and row["pooled_mean_ratio"] > 1.4
+    assert abba.verdict(row, False, 0.05) == "better"
+
+
+def test_pairs_that_tie_are_counted_and_never_called_worse():
+    row = paired([100.0] * 4, [100.0] * 4)
+    assert (row["pairs"], row["better"], row["worse"], row["ties"]) == (4, 0, 0, 4)
+    assert abba.verdict(row, True, 0.05) == "identical in every pair"
+    row = paired([100.0, 100.0, 99.0, 98.0], [100.0] * 4)
+    assert (row["better"], row["worse"], row["ties"]) == (0, 2, 2)
+    assert abba.verdict(row, True, 0.05) == "no resolved difference"  # two ties are not "worse in every pair"
+    row = paired([99.0] * 3, [100.0] * 3)
+    assert abba.verdict(row, True, 0.05) == "worse in every pair (not significant)"
+
+
+def test_signed_replay_measurements_with_a_zero_pooled_control_mean_use_differences():
+    # replay_less_waits_ms can be negative: controls -1 and +1 pool to a zero mean, so no ratio exists.
+    row = paired([0.0, 2.0], [-1.0, 1.0])
+    assert row["pairs"] == 2 and row["pooled_mean_ratio"] is None and row["median_ratio"] is None
+    assert row["mean_difference"] == 1.0 and row["better"] == 2
+    # A control that is zero in one pair still pairs: the difference is defined, the ratios are not.
+    row = paired([1.0, 3.0], [0.0, 2.0])
+    assert row["pairs"] == 2 and row["pooled_mean_ratio"] is None and row["better"] == 2
+
+
+def test_a_signed_zero_mean_metric_still_writes_its_report(tmp_path):
+    arms = {"base": abba.Arm("base"), "new": abba.Arm("new")}
+    samples = []
+    for block, (new, base) in enumerate([(0.0, -1.0), (2.0, 1.0)]):
+        for name, value in (("base", base), ("new", new)):
+            samples.append(abba.Sample(name, block, 0, {"tests": []},
+                                       f"replay bench: 1 rounds, 1.0 ms device time, 1.0 ms CPU waits, "
+                                       f"{value} ms less waits (1.0 ms a round)", 0, 1.0))
+    results = abba.analyse(samples, arms, "base", [{"name": "replay_less_waits_ms"}], None, 0.15)
+    abba.write_report(tmp_path, results, {"control": "base"}, None, 0.05)
+    assert "n/a" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_sample_must_show_the_requested_residency_and_exact_fast_path_names():
+    arm = abba.Arm("volume", args=["--fast-path", "dflash2-pairs", "--ngram-residency", "volume"])
+
+    def problems(config, common=()):
+        sample = abba.Sample("volume", 0, 0, {"config": {"temporary_switches": "", **config}}, "", 0, 1.0)
+        abba.check_sample(sample, arm, 0.0, common_args=list(common))
+        return sample.problems
+
+    assert problems({"fast_paths": "dflash2-pairs", "ngram_residency": "volume"}) == []
+    assert problems({"fast_paths": "a,dflash2-pairs,b", "ngram_residency": "volume"}) == []
+    assert any("ngram_residency" in p for p in problems({"fast_paths": "dflash2-pairs", "ngram_residency": "ram"}))
+    # A longer name containing the requested one is another path.
+    assert any("dflash2-pairs" in p for p in problems({"fast_paths": "dflash2-pairs-v2", "ngram_residency": "volume"}))
+    # The arm's own request wins over the common arguments; with none the default is auto.
+    assert problems({"fast_paths": "dflash2-pairs", "ngram_residency": "volume"}, ["--ngram-residency", "ram"]) == []
+    plain = abba.Arm("plain")
+    sample = abba.Sample("plain", 0, 0, {"config": {"temporary_switches": "", "ngram_residency": "ram"}}, "", 0, 1.0)
+    abba.check_sample(sample, plain, 0.0, common_args=["--ngram-residency", "ram"])
+    assert sample.problems == []
+    abba.check_sample(sample, plain, 0.0)
+    assert any("ngram_residency" in p for p in sample.problems)
+
+
+def test_a_process_that_writes_no_report_does_not_inherit_the_previous_one(tmp_path, monkeypatch):
+    stale = {"tests": [{"label": "t", "decode_output_tok_s_mean": 123.0}]}
+    (tmp_path / "b00-0-base.json").write_text(json.dumps(stale), encoding="utf-8")
+    monkeypatch.setattr(abba.subprocess, "run", lambda *a, **k: abba.subprocess.CompletedProcess(a, 0))
+    sample = abba.run_sample(abba.Arm("base"), {"bench": "bench"}, tmp_path, "b00-0-base", [], 10.0)
+    assert sample.report is None
+    abba.check_sample(sample, abba.Arm("base"), 0.0)
+    assert sample.problems  # excluded, not counted as a measurement
+
+    def writes(command, **kwargs):
+        (tmp_path / "b00-0-base.json").write_text(json.dumps({"tests": []}), encoding="utf-8")
+        return abba.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(abba.subprocess, "run", writes)
+    assert abba.run_sample(abba.Arm("base"), {"bench": "bench"}, tmp_path, "b00-0-base", [], 10.0).report == {
+        "tests": []}
+
+
+def test_a_run_whose_every_process_fails_keeps_its_diagnostics_and_exits_nonzero(tmp_path, monkeypatch, capsys):
+    arms_file = tmp_path / "arms.json"
+    arms_file.write_text(json.dumps({"bench": "infernix_bench", "control": "base",
+                                     "arms": [{"name": "base"}, {"name": "new"}],
+                                     "metrics": [{"name": "decode_output_tok_s"}]}), encoding="utf-8")
+    monkeypatch.setattr(abba, "run_sample", lambda arm, config, out, tag, extra, timeout: abba.Sample(
+        arm.name, -1, -1, None, "", 1, 1.0))
+    out = tmp_path / "out"
+    code = abba.main([str(arms_file), "--out", str(out), "--blocks", "2"])
+    assert code != 0 and code != 4
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "no valid pairs" in report and "Excluded samples" in report
+    # The noise control was never measured, which is not the same as measured quiet.
+    assert "not measured" in report and "no resolved difference" not in report
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["noise"] == {"arm": "base-again", "measured": False, "noisy": False}
+    capsys.readouterr()
+
+    # With comparisons the run still exits zero, and a measured quiet control says so.
+    monkeypatch.setattr(abba, "run_sample", lambda arm, config, out, tag, extra, timeout: abba.Sample(
+        arm.name, -1, -1, machine_report(decode=100.0), "", 0, 1.0))
+    assert abba.main([str(arms_file), "--out", str(tmp_path / "ok"), "--blocks", "2"]) == 0
+    assert "no resolved difference" in (tmp_path / "ok" / "report.md").read_text(encoding="utf-8")
+    capsys.readouterr()
+
+
+def test_the_summary_lists_every_sample_and_whether_it_was_accepted(tmp_path):
+    arms = {"base": abba.Arm("base"), "new": abba.Arm("new")}
+    samples = [abba.Sample("base", 0, 0, machine_report(decode=100.0), "", 0, 1.0),
+               abba.Sample("new", 0, 1, machine_report(decode=101.0), "", 0, 1.0)]
+    samples[1].problems.append("switch X absent")
+    results = abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], None, 0.15)
+    assert results["samples"] == [{"tag": "b00-0-base", "arm": "base", "block": 0, "accepted": True},
+                                  {"tag": "b00-1-new", "arm": "new", "block": 0, "accepted": False}]

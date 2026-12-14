@@ -46,6 +46,12 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[str]]:
             body = body.split("/*", 1)[0].strip()
             if body:
                 current.append(body)
+    # A function header alone is no parsed kernel: a listing in another format, or a truncated one, would otherwise
+    # compare equal with nothing decoded.
+    empty = sorted(f"{name} ({arch})" for (arch, name), lines in out.items() if not lines)
+    if empty:
+        shown = ", ".join(empty[:5]) + (f" and {len(empty) - 5} more" if len(empty) > 5 else "")
+        raise SystemExit(f"{binary}: {len(empty)} function(s) with no decoded instruction: {shown}")
     return out
 
 
@@ -69,8 +75,10 @@ def main() -> int:
     removed = sorted(set(before) - set(after))
     added = sorted(set(after) - set(before))
     changed = sorted(k for k in set(before) & set(after) if digest(before[k]) != digest(after[k]))
-    same = len(set(before) & set(after)) - len(changed)
-    print(f"{same} kernels identical, {len(changed)} changed, {len(added)} added, {len(removed)} removed")
+    unchanged = sorted(k for k in set(before) & set(after) if k not in set(changed))
+    instructions = sum(len(after[k]) for k in unchanged)
+    print(f"{len(unchanged)} kernels identical ({instructions} instructions compared), {len(changed)} changed, "
+          f"{len(added)} added, {len(removed)} removed")
     for arch, name in removed:
         print(f"  removed  {arch}  {name}")
     for arch, name in added:

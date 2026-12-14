@@ -20,9 +20,11 @@ and/or arguments (--fast-path, options); the bench binary may differ per arm too
   match it -- or, with no explicit width, match the width the run's other reports show;
 * varies the prompt per block when the arm file lists corpus offsets (a repeated prompt flatters a
   warm expert cache);
-* reports, per metric and arm against the control: pairs where the arm was better, the median paired
-  ratio, the ratio of pooled means, and a two-sided exact Wilcoxon signed-rank p-value with Holm's
-  correction over the arms, so one run decides several arms honestly.
+* reports, per metric and arm against the control: pairs where the arm was better, worse and tied, the
+  mean paired difference, the median paired ratio, the ratio of pooled means (descriptive: the verdict's
+  direction is the signed-rank test's, and a ratio is "n/a" for a zero or signed control), and a two-sided
+  exact Wilcoxon signed-rank p-value with Holm's correction over the arms, so one run decides several
+  arms honestly.
 
 Arm file (JSON):
 
@@ -55,7 +57,9 @@ Several runs of the same arm file, kept in separate --out directories, are compa
 `join_reports.py`, which joins stored reports across link widths and builds.
 
 Usage: abba.py ARMS.json --out DIR [--blocks 6] [--timeout 1800] [--expect-width 16]
-Writes DIR/report.md and DIR/summary.json, and keeps every process's JSON report and logs.
+Writes DIR/report.md and DIR/summary.json (with the inventory of samples and which were accepted), and keeps
+every process's JSON report and logs. Exit status: 0 with at least one arm compared against the control, 4
+when the link guard refuses to start, 5 when no pair was usable (the outputs are still written).
 """
 
 from __future__ import annotations
@@ -158,15 +162,10 @@ class Sample:
 # Statistics
 
 
-def wilcoxon_signed_rank(differences: list[float]) -> float:
-    """Two-sided p-value of the Wilcoxon signed-rank test (zeros dropped, average ranks for ties).
-
-    Exact by enumeration up to 20 non-zero differences, the normal approximation with a tie
-    correction above that."""
+def signed_ranks(differences: list[float]) -> tuple[list[float], list[float]]:
+    """The non-zero differences and the rank of each by absolute size (the average rank for ties)."""
     d = [x for x in differences if x != 0.0]
     n = len(d)
-    if n == 0:
-        return 1.0
     order = sorted(range(n), key=lambda i: abs(d[i]))
     ranks = [0.0] * n
     i = 0
@@ -178,6 +177,26 @@ def wilcoxon_signed_rank(differences: list[float]) -> float:
         for k in range(i, j + 1):
             ranks[order[k]] = average
         i = j + 1
+    return d, ranks
+
+
+def signed_rank_balance(differences: list[float]) -> float:
+    """The signed-rank statistic's direction: the positive differences' rank sum less its mean under no
+    difference. Positive when the positive differences carry the larger ranks, which is the side a
+    significant signed-rank p-value then favours."""
+    d, ranks = signed_ranks(differences)
+    return sum(r for r, x in zip(ranks, d) if x > 0) - len(d) * (len(d) + 1) / 4.0
+
+
+def wilcoxon_signed_rank(differences: list[float]) -> float:
+    """Two-sided p-value of the Wilcoxon signed-rank test (zeros dropped, average ranks for ties).
+
+    Exact by enumeration up to 20 non-zero differences, the normal approximation with a tie
+    correction above that."""
+    d, ranks = signed_ranks(differences)
+    n = len(d)
+    if n == 0:
+        return 1.0
     w_plus = sum(r for r, x in zip(ranks, d) if x > 0)
     total = n * (n + 1) / 2.0
     if n <= 20:
@@ -235,6 +254,11 @@ def schedule(arm_names: list[str], blocks: int) -> list[list[str]]:
     return out
 
 
+def sample_tag(block: int, position: int, arm: str) -> str:
+    """A sample's file stem: its report is `<tag>.json` and its log `<tag>.log` (join_reports.py reads the tag back)."""
+    return f"b{block:02d}-{position}-{arm}"
+
+
 def parse_switches(record: str) -> dict[str, str]:
     """`NAME=value | NAME=value | ...` (the startup log's temporary switches record) as a dict."""
     out: dict[str, str] = {}
@@ -246,8 +270,17 @@ def parse_switches(record: str) -> dict[str, str]:
     return out
 
 
+def option_value(args: list[str], option: str) -> str | None:
+    """The last `option VALUE` in an argument list (the bench takes the last of a repeated option)."""
+    found = None
+    for i, arg in enumerate(args[:-1]):
+        if arg == option:
+            found = args[i + 1]
+    return found
+
+
 def check_sample(sample: Sample, arm: Arm, min_link_gbs: float,
-                 expect_width: int | None = None) -> None:
+                 expect_width: int | None = None, common_args: list[str] | None = None) -> None:
     if sample.returncode != 0 or sample.report is None:
         sample.problems.append(f"exit {sample.returncode} or no report")
         return
@@ -260,11 +293,20 @@ def check_sample(sample: Sample, arm: Arm, min_link_gbs: float,
     for name, value in expected.items():
         if switches.get(name) != value:
             sample.problems.append(f"switch {name}={switches.get(name, 'absent')} (expected {value})")
-    wanted = [a for i, a in enumerate(arm.args) if i > 0 and arm.args[i - 1] == "--fast-path"]
+    # The report's fast_paths is the comma-separated list of the paths the run had (or "none" / "off"): compare names.
+    arguments = [*(common_args or []), *arm.args]
+    wanted = [a for i, a in enumerate(arguments) if i > 0 and arguments[i - 1] == "--fast-path"]
     configured = config.get("fast_paths", "")
+    have = {name.strip() for name in configured.split(",")}
     for path in wanted:
-        if path not in configured:
+        if path not in have:
             sample.problems.append(f"fast path {path} not in the report's fast_paths ({configured})")
+    # The n-gram residency the bench was asked for (the last request; auto when none) is what its report records.
+    requested = option_value(arguments, "--ngram-residency")
+    observed = config.get("ngram_residency")
+    if observed is not None or requested is not None:
+        if observed != (requested or "auto"):
+            sample.problems.append(f"ngram_residency {observed or 'absent'} (requested {requested or 'auto'})")
     link = LINK_RE.findall(sample.log_text)
     if link and float(link[-1]) < min_link_gbs:
         sample.problems.append(f"link probe {link[-1]} GB/s below {min_link_gbs}")
@@ -345,6 +387,8 @@ def run_sample(arm: Arm, config: dict[str, Any], out: Path, tag: str, extra: lis
     env = dict(os.environ)
     env.update(config.get("env", {}))
     env.update(arm.env)
+    # A report on disk afterwards must be this process's: a file left by an earlier run of the same tag is removed.
+    report_path.unlink(missing_ok=True)
     start = time.time()
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
         log.write(" ".join(command) + "\n")
@@ -381,7 +425,10 @@ def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: 
     for s in valid:
         by_block.setdefault(s.block, {})[s.arm] = s
     results: dict[str, Any] = {"link": link, "metrics": {}, "excluded": [
-        {"arm": s.arm, "block": s.block, "problems": s.problems} for s in samples if s.problems]}
+        {"arm": s.arm, "block": s.block, "problems": s.problems} for s in samples if s.problems],
+        # Every sample run and whether its report may be used: join_reports.py joins only the accepted ones.
+        "samples": [{"tag": sample_tag(s.block, s.order, s.arm), "arm": s.arm, "block": s.block,
+                     "accepted": not s.problems} for s in samples]}
     for metric in metrics:
         name = metric["name"]
         higher = bool(metric.get("higher_is_better", True))
@@ -396,25 +443,34 @@ def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: 
                 if arm in group and control in group:
                     a = sample_value(group[arm], test, name)
                     c = sample_value(group[control], test, name)
-                    if a is not None and c is not None and c != 0:
+                    if a is not None and c is not None:
                         pairs.append((a, c))
             if not pairs:
                 rows.append({"arm": arm, "pairs": 0})
                 p_values.append(1.0)
                 continue
-            ratios = [a / c for a, c in pairs]
-            better = sum(1 for a, c in pairs if (a > c if higher else a < c))
-            p = wilcoxon_signed_rank([a - c for a, c in pairs])
+            differences = [a - c for a, c in pairs]
+            better = sum(1 for d in differences if (d > 0 if higher else d < 0))
+            worse = sum(1 for d in differences if (d < 0 if higher else d > 0))
+            p = wilcoxon_signed_rank(differences)
             p_values.append(p)
+            # The paired differences are the evidence and always exist. Ratios need a positive control in every pair
+            # (a zero or signed control, as the replay metrics can give, has none), else they are unavailable.
+            ratios = [a / c for a, c in pairs] if all(c > 0 for _, c in pairs) else None
+            control_mean = statistics.fmean(c for _, c in pairs)
             rows.append({
                 "arm": arm,
                 "pairs": len(pairs),
                 "better": better,
-                "median_ratio": statistics.median(ratios),
-                "worst_ratio": min(ratios) if higher else max(ratios),
-                "pooled_mean_ratio": statistics.fmean(a for a, _ in pairs) / statistics.fmean(c for _, c in pairs),
+                "worse": worse,
+                "ties": len(pairs) - better - worse,
+                "rank_balance": signed_rank_balance(differences),
+                "mean_difference": statistics.fmean(differences),
+                "median_ratio": statistics.median(ratios) if ratios else None,
+                "worst_ratio": (min(ratios) if higher else max(ratios)) if ratios else None,
+                "pooled_mean_ratio": statistics.fmean(a for a, _ in pairs) / control_mean if ratios else None,
                 "arm_mean": statistics.fmean(a for a, _ in pairs),
-                "control_mean": statistics.fmean(c for _, c in pairs),
+                "control_mean": control_mean,
                 "p": p,
             })
         for row, adjusted in zip(rows, holm(p_values)):
@@ -426,14 +482,20 @@ def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: 
 def verdict(row: dict[str, Any], higher: bool, alpha: float) -> str:
     if not row.get("pairs"):
         return "no valid pairs"
-    gain = row["pooled_mean_ratio"] - 1.0 if higher else 1.0 - row["pooled_mean_ratio"]
     if row["p_holm"] < alpha:
-        return "better" if gain > 0 else "worse"
+        # The direction is the signed-rank test's own, never the pooled mean's (an outlier can carry that one).
+        return "better" if (row["rank_balance"] > 0) == higher else "worse"
+    if row["ties"] == row["pairs"]:
+        return "identical in every pair"
     if row["better"] == row["pairs"]:
         return "better in every pair (not significant)"
-    if row["better"] == 0:
+    if row["worse"] == row["pairs"]:
         return "worse in every pair (not significant)"
     return "no resolved difference"
+
+
+def ratio_text(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
 
 
 def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noise: str | None,
@@ -456,34 +518,48 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
             note += f"; {link['without_probe']} report(s) carried no probe"
         lines += [note, ""]
     noisy = False
+    noise_measured = False
     for name, metric in results["metrics"].items():
         higher = metric["higher_is_better"]
         lines += [f"## {name} ({'higher' if higher else 'lower'} is better)", "",
-                  "| Arm | Pairs | Better | Median ratio | Worst ratio | Pooled-mean ratio | p | p (Holm) | Verdict |",
-                  "|---|---|---|---|---|---|---|---|---|"]
+                  "The verdict follows the paired signed-rank test; the pooled-mean ratio is shown beside it, "
+                  "not decisive. A ratio is `n/a` when a control is zero or negative in some pair.", "",
+                  "| Arm | Pairs | Better | Worse | Ties | Mean paired diff | Median ratio | Worst ratio | "
+                  "Pooled-mean ratio | p | p (Holm) | Verdict |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for row in metric["arms"]:
             if not row.get("pairs"):
-                lines.append(f"| {row['arm']} | 0 | | | | | | | no valid pairs |")
+                lines.append(f"| {row['arm']} | 0 | | | | | | | | | | no valid pairs |")
                 continue
             v = verdict(row, higher, alpha)
-            if row["arm"] == noise and v in ("better", "worse"):
-                noisy = True
+            if row["arm"] == noise:
+                noise_measured = True
+                if v in ("better", "worse"):
+                    noisy = True
             lines.append(
-                f"| {row['arm']} | {row['pairs']} | {row['better']} | {row['median_ratio']:.4f} | "
-                f"{row['worst_ratio']:.4f} | {row['pooled_mean_ratio']:.4f} | {row['p']:.3g} | "
+                f"| {row['arm']} | {row['pairs']} | {row['better']} | {row['worse']} | {row['ties']} | "
+                f"{row['mean_difference']:.4g} | {ratio_text(row['median_ratio'])} | "
+                f"{ratio_text(row['worst_ratio'])} | {ratio_text(row['pooled_mean_ratio'])} | {row['p']:.3g} | "
                 f"{row['p_holm']:.3g} | {v} |")
         lines.append("")
     if noise:
-        lines += [f"Noise arm `{noise}` (the control again): "
-                  + ("**a resolved difference: this run is noisy, do not trust its verdicts.**" if noisy
-                     else "no resolved difference."), ""]
+        if not noise_measured:
+            lines += [f"Noise arm `{noise}` (the control again): **not measured (no valid pairs), so this run "
+                      "cannot show that it is quiet.**", ""]
+        else:
+            lines += [f"Noise arm `{noise}` (the control again): "
+                      + ("**a resolved difference: this run is noisy, do not trust its verdicts.**" if noisy
+                         else "no resolved difference."), ""]
     if results["excluded"]:
         lines += ["## Excluded samples", ""]
         for item in results["excluded"]:
             lines.append(f"- {item['arm']} block {item['block']}: {'; '.join(item['problems'])}")
         lines.append("")
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
-    (out / "summary.json").write_text(json.dumps({"noisy": noisy, **results}, indent=2), encoding="utf-8")
+    summary = {"noisy": noisy, **results}
+    if noise:
+        summary["noise"] = {"arm": noise, "measured": noise_measured, "noisy": noisy}
+    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -531,10 +607,10 @@ def main(argv: list[str] | None = None) -> int:
     for block, order in enumerate(schedule(list(arms), args.blocks)):
         extra = ["--corpus-offset", str(offsets[block % len(offsets)])] if offsets else []
         for position, name in enumerate(order):
-            tag = f"b{block:02d}-{position}-{name}"
+            tag = sample_tag(block, position, name)
             sample = run_sample(arms[name], config, args.out, tag, extra, args.timeout)
             sample.block, sample.order = block, position
-            check_sample(sample, arms[name], args.min_link_gbs, expect_width)
+            check_sample(sample, arms[name], args.min_link_gbs, expect_width, config.get("common_args", []))
             samples.append(sample)
             status = "ok" if not sample.problems else "; ".join(sample.problems)
             print(f"block {block} {name}: {sample.seconds:.0f} s, {status}", flush=True)
@@ -543,6 +619,11 @@ def main(argv: list[str] | None = None) -> int:
                       config.get("test"), args.cpu_rate_tolerance, expect_width)
     write_report(args.out, results, config, noise, args.alpha)
     print((args.out / "report.md").read_text(encoding="utf-8"))
+    # The outputs above are the diagnostics; a run that compared no arm with its control is not a result.
+    if not any(row.get("pairs") for metric in results["metrics"].values() for row in metric["arms"]
+               if row["arm"] != noise):
+        print("abba.py: no valid pair of any arm with the control: the run is inconclusive", file=sys.stderr)
+        return 5
     return 0
 
 
