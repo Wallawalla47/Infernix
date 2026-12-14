@@ -28,6 +28,9 @@
 #include "runtime/prefix_cache/persist_file.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <cstdio>
 #include <system_error>
 #include <string>
 #include <filesystem>
@@ -284,6 +287,18 @@ prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& mo
 
 } // namespace
 
+namespace {
+
+// A float by its bits (std::to_string keeps six decimals, so 1.25 and the next float named one setting: candidates
+// RX-90, where they rotate long-context rows differently).
+std::string float_bits(float value) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "0x%08x", static_cast<unsigned>(std::bit_cast<std::uint32_t>(value)));
+    return text;
+}
+
+} // namespace
+
 // The exact artifact, its execution signature, the KV and speculative formats, RoPE scaling, the
 // prefill chunk, the options that change the numbers cached state holds (fast paths, routes, tail skip) and the product
 // binary's build identity. Any difference makes the saved state meaningless, so the file is ignored.
@@ -298,7 +313,7 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";signature=" + signature;
     out += ";kv=" + std::to_string(static_cast<int>(options.kv_cache));
     out += ";speculative=" + std::to_string(static_cast<int>(options.speculative.backend));
-    out += ";yarn=" + std::to_string(options.rope_yarn_factor);
+    out += ";yarn_bits=" + float_bits(options.rope_yarn_factor);
     // Qwen3.5's exact-route prefill bits follow the chunk grid, so a state prefilled at another
     // chunk would not be the one this engine computes.
     out += ";chunk=" + std::to_string(options.prefill_chunk);
@@ -331,7 +346,7 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     if (!options.loop_adapter_path.empty()) {
         const models::qwen3_5::LoopAdapterFiles files = models::qwen3_5::loop_adapter_files(options.loop_adapter_path);
         out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|" + std::to_string(options.loop_passes) +
-               "|cd=" + std::to_string(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
+               "|cd_bits=" + float_bits(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
     }
     // An ablation sidecar changes the residual writes of every layer it cuts: its one file names it the same way.
     if (!options.ablate_sidecar_path.empty()) { out += ";ablate=" + stamp(options.ablate_sidecar_path); }

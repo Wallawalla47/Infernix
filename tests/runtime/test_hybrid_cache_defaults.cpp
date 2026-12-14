@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -535,6 +536,25 @@ int main() {
         const std::string dynamic = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
         failures += check(dynamic != recut, "--dynamic-ablation left the saved prefix cache's fingerprint unchanged");
         std::filesystem::remove_all(dir);
+    }
+    // Neighbouring YaRN factors rotate long-context rows differently (candidates RX-90: 107 of 4,096 rows at 1.25 and
+    // the next float), so a cache saved under one is not the other's; the same factor names the same file.
+    {
+        EngineOptions options;
+        options.artifact_path = "model.infernix";
+        const cudaDeviceProp device{};
+        for (const float factor : {1.0F, 1.25F, 2.0F, 3.0F}) {
+            options.rope_yarn_factor  = factor;
+            const std::string at      = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+            options.rope_yarn_factor  = std::nextafter(factor, 4.0F);
+            const std::string next    = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+            options.rope_yarn_factor  = factor;
+            const std::string again   = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+            failures += check(at != next, ("YaRN factor " + std::to_string(factor) +
+                                           " and the next float share a saved prefix cache's fingerprint")
+                                              .c_str());
+            failures += check(at == again, "one YaRN factor gave two fingerprints");
+        }
     }
     // --no-cuda-graph: Qwen3.8-Flash-Next's Program reads no use_cuda_graph, so its generation start refuses the flag
     // instead of ignoring it; its lossless route (eager already), a scoring start (no rounds) and Qwen3.5 accept it.
