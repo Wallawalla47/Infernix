@@ -131,7 +131,7 @@ HostExpertTier::Options HostExpertTier::normalized(Options options) {
     if (options.slots_per_chunk == 0) { throw std::invalid_argument("SSD tier: slots per chunk must be positive"); }
     if (options.min_slots == 0) { options.min_slots = options.ring + options.prefetch + options.demotion + 1; }
     if (options.copy_threads == 0) {
-        options.copy_threads = std::clamp(std::thread::hardware_concurrency() / 3, 2U, 8U);
+        options.copy_threads = cpu_share(3, 2, 8);
     }
     // Two halves, at least one slot each: unpinned records promote through them, and the bounced
     // promotion loop advances by a half (ExpertResidency, zero would never advance).
@@ -656,14 +656,15 @@ HostExpertTier::HostExpertTier(const ExpertStore& store, Options options)
         for (const std::uint32_t s : tier_.ring()) { ring_.push_back({s, tier_.serial(s)}); }
     }
     // Copy threads: the unpinned records' copies, and the CSF compressions of the fill and the refills.
-    // A thread that fails to start leaves the destructor unrun: the ones started are stopped and joined first.
+    // A thread that fails to start leaves the destructor unrun: a copier's start stops and joins the copiers started
+    // (ScopedThreads), and the agent's the copiers here.
     try {
         if (unpinned_count_ > 0 || options_.csf) {
             for (std::uint32_t i = 0; i < std::max<std::uint32_t>(1, options_.copy_threads); ++i) {
-                copiers_.emplace_back([this] { copier_main(); });
+                copiers_.start([this] { copier_main(); });
             }
         }
-        agent_ = std::thread([this] { agent_main(); });
+        agent_.start([this] { agent_main(); });
     } catch (...) {
         stop_threads();
         throw;
@@ -671,20 +672,8 @@ HostExpertTier::HostExpertTier(const ExpertStore& store, Options options)
 }
 
 void HostExpertTier::stop_threads() noexcept {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stop_ = true;
-    }
-    wake_.notify_all();
-    if (agent_.joinable()) { agent_.join(); }
-    {
-        std::lock_guard<std::mutex> lock(copy_mutex_);
-        copy_stop_ = true;
-    }
-    copy_wake_.notify_all();
-    for (auto& copier : copiers_) {
-        if (copier.joinable()) { copier.join(); }
-    }
+    agent_.join(); // the agent first: it hands the copiers their work
+    copiers_.join();
 }
 
 HostExpertTier::~HostExpertTier() {

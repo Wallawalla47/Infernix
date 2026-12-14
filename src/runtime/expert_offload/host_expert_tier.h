@@ -38,6 +38,7 @@
 #include "core/direct_read_queue.h"
 #include "core/host_memory.h"
 #include "core/host_memory_worker.h"
+#include "core/scoped_threads.h"
 #include "runtime/expert_offload/expert_store.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 #include "runtime/expert_offload/host_tier.h"
@@ -650,7 +651,13 @@ private:
     std::vector<std::uint64_t> copied_; // tags of finished copies
     std::vector<std::uint64_t> compressed_; // tags of finished compressions
     bool copy_stop_ = false;
-    std::vector<std::thread> copiers_;
+    ScopedThreads copiers_{[this] {
+        {
+            std::lock_guard<std::mutex> lock(copy_mutex_);
+            copy_stop_ = true;
+        }
+        copy_wake_.notify_all();
+    }};
     // CSF (Options::csf): per controller slot, 1 while it holds a compressed record (its table in its tail; set by
     // a compression, cleared by every other writer before it writes); the table words and the slots' pitch.
     std::unique_ptr<std::atomic<std::uint8_t>[]> slot_csf_;
@@ -730,7 +737,13 @@ private:
     std::atomic<std::uint64_t> agent_run_reads_{0}, agent_run_records_{0}, agent_fill_retries_{0};
     std::atomic<std::uint64_t> unpinned_served_{0}, unpinned_copies_{0};
     std::uint32_t prefill_failures_ = 0; // published to prefill() by prefill_done_
-    std::thread agent_;
+    ScopedThreads agent_{[this] {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+    }};
 };
 
 } // namespace infernix::runtime::expert_offload

@@ -1,6 +1,7 @@
 #include "runtime/expert_offload/expert_bank.h"
 
 #include "core/device.h"
+#include "core/scoped_threads.h"
 
 #include <cuda_runtime.h>
 
@@ -103,17 +104,13 @@ CsfTables compress_banks(std::span<ExpertBank> banks) {
         }
         compressed += own;
     };
-    const unsigned threads = std::max(1U, std::min(32U, std::thread::hardware_concurrency()));
-    std::vector<std::thread> pool;
-    try {
-        for (unsigned i = 1; i < threads; ++i) { pool.emplace_back(work); }
-    } catch (...) {
-        next = records; // the started threads take no further record
-        for (auto& thread : pool) { thread.join(); }
-        throw;
-    }
+    const unsigned threads = cpu_share(1, 1, 32);
+    // A loader that fails to start: the ones started take no further record and are joined (ScopedThreads).
+    ScopedThreads pool([&] { next = records; });
+    pool.reserve(threads - 1);
+    for (unsigned i = 1; i < threads; ++i) { pool.start(work); }
     work();
-    for (auto& thread : pool) { thread.join(); }
+    pool.join();
     if (failure) { std::rethrow_exception(failure); }
     tables.set_compressed_bytes(compressed.load());
     for (std::size_t b = 0; b < chosen.size(); ++b) {

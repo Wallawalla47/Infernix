@@ -1,5 +1,7 @@
 #include "models/qwen4/program/ngram_volume.h"
 
+#include "core/scoped_threads.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -224,25 +226,22 @@ void NgramVolume::read_parallel(std::span<const std::uint64_t> offsets,
     // In the given (sorted) order, each thread one contiguous range: a scattered order (candidates BX-04)
     // measured flat (removed 2026-10-28).
     std::vector<std::exception_ptr> errors(kReadThreads);
-    std::vector<std::thread> threads;
+    // A reader that fails to start: the ones started finish their reads, which use this frame's rings and consumer,
+    // and are joined before the exception leaves (ScopedThreads).
+    ScopedThreads threads;
     threads.reserve(kReadThreads);
-    try {
-        for (std::size_t t = 0; t < kReadThreads; ++t) {
-            const std::size_t lo = blocks * t / kReadThreads, hi = blocks * (t + 1) / kReadThreads;
-            if (lo == hi) { continue; }
-            threads.emplace_back([&, t, lo, hi] {
-                try {
-                    file_.read_direct_blocks(offsets.subspan(lo, hi - lo), table_.block_bytes,
-                                             std::span<std::byte>(rings + t * ring_bytes, ring_bytes),
-                                             [&](std::size_t b, std::span<const std::byte> block) { consume(lo + b, block); });
-                } catch (...) { errors[t] = std::current_exception(); }
-            });
-        }
-    } catch (...) {
-        for (auto& thread : threads) { thread.join(); } // their reads use this frame's rings and consumer
-        throw;
+    for (std::size_t t = 0; t < kReadThreads; ++t) {
+        const std::size_t lo = blocks * t / kReadThreads, hi = blocks * (t + 1) / kReadThreads;
+        if (lo == hi) { continue; }
+        threads.start([&, t, lo, hi] {
+            try {
+                file_.read_direct_blocks(offsets.subspan(lo, hi - lo), table_.block_bytes,
+                                         std::span<std::byte>(rings + t * ring_bytes, ring_bytes),
+                                         [&](std::size_t b, std::span<const std::byte> block) { consume(lo + b, block); });
+            } catch (...) { errors[t] = std::current_exception(); }
+        });
     }
-    for (auto& thread : threads) { thread.join(); }
+    threads.join();
     for (const auto& error : errors) {
         if (error) { std::rethrow_exception(error); }
     }

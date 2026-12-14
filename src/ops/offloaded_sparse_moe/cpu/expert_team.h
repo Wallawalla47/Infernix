@@ -30,6 +30,8 @@
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a8_expert.h"
 
+#include "core/scoped_threads.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -126,8 +128,6 @@ private:
     void flow(int w, int x_per_job, int units_per_job, int down_per_job, XItem&& x_item, UnitItem&& unit_item,
               HJob&& h_job, DownItem&& down_item);
     void barrier();
-    // Stops and joins the workers (the destructor; also a constructor whose later worker failed to start).
-    void stop_workers() noexcept;
     // Worker 0's beat after an item.
     void beat(int w) const {
         if (w == 0 && heartbeat_.word != nullptr) { *heartbeat_.word = ++*heartbeat_.count; }
@@ -182,7 +182,12 @@ private:
     alignas(64) std::atomic<int> next_encode_h_{0};
     alignas(64) std::atomic<int> next_rows_{0};
     alignas(64) std::atomic<bool> stop_{false};
-    std::vector<std::thread> threads_;
+    // Last: destroyed first, after it has stopped and joined the workers (also when a later worker failed to start).
+    ScopedThreads threads_{[this] {
+        stop_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_release);
+        epoch_.notify_all();
+    }};
 };
 
 } // namespace infernix::ops::offloaded_moe

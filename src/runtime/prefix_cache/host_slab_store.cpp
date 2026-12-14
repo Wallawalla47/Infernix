@@ -1,5 +1,7 @@
 #include "runtime/prefix_cache/host_slab_store.h"
 
+#include "core/scoped_threads.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -33,7 +35,7 @@ HostSlabStore::HostSlabStore(std::size_t slab_bytes, std::uint32_t slabs, std::u
     // touch, the bulk of the time, which cudaMallocHost spent on one thread in its serial call), then registered one
     // after another by this thread while the next batch's pages are touched, so the driver calls add nothing to the
     // time the touching takes.
-    const std::uint32_t threads = std::clamp(std::thread::hardware_concurrency() / 2U, 1U, 8U);
+    const std::uint32_t threads = cpu_share(2, 1, 8);
     const auto register_chunks  = [&](std::vector<Chunk>& touched) {
         for (Chunk& chunk : touched) {
             chunk->pin();

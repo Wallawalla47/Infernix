@@ -128,32 +128,16 @@ CpuExpertTeam::CpuExpertTeam(Options options)
     round_columns_.reserve(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
     a4_x_columns_.reserve(static_cast<std::size_t>(max_jobs_) * kMaxColumns * 2);
     threads_.reserve(static_cast<std::size_t>(workers_ - 1));
-    try {
-        for (int w = 1; w < workers_; ++w) {
-            const std::uint64_t cpus =
-                w < static_cast<int>(options.cpus.size()) ? options.cpus[static_cast<std::size_t>(w)] : 0;
-            threads_.emplace_back([this, w, cpus] {
-                if (cpus != 0) { pin_current_thread(cpus); }
-                worker_main(w);
-            });
-        }
-    } catch (...) {
-        stop_workers();
-        throw;
+    for (int w = 1; w < workers_; ++w) {
+        const std::uint64_t cpus = w < static_cast<int>(options.cpus.size()) ? options.cpus[static_cast<std::size_t>(w)] : 0;
+        threads_.start([this, w, cpus] {
+            if (cpus != 0) { pin_current_thread(cpus); }
+            worker_main(w);
+        });
     }
 }
 
-CpuExpertTeam::~CpuExpertTeam() { stop_workers(); }
-
-void CpuExpertTeam::stop_workers() noexcept {
-    stop_.store(true, std::memory_order_release);
-    epoch_.fetch_add(1, std::memory_order_release);
-    epoch_.notify_all();
-    for (auto& t : threads_) {
-        if (t.joinable()) { t.join(); }
-    }
-    threads_.clear();
-}
+CpuExpertTeam::~CpuExpertTeam() { threads_.join(); }
 
 void CpuExpertTeam::barrier() {
     if (workers_ == 1) { return; }

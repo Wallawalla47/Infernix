@@ -1,6 +1,7 @@
 #include "core/direct_scratch_file.h"
 
 #include "core/content_hash.h"
+#include "core/scoped_threads.h"
 
 #ifdef _WIN32
 #    ifndef NOMINMAX
@@ -99,7 +100,14 @@ struct DirectScratchFile::Impl {
     bool stopping                  = false;
     std::mutex waker_mutex; // `waker` and its calls
     std::function<void()> waker;
-    std::vector<std::thread> threads;
+    // Last: destroyed first, after it has stopped and joined them.
+    ScopedThreads threads{[this] {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        work_ready.notify_all();
+    }};
 
     Impl(const std::filesystem::path& directory, std::uint64_t bytes, const Options& o) : options(o), file_bytes(bytes) {
         if (bytes == 0 || bytes % kAlignment != 0) {
@@ -121,30 +129,18 @@ struct DirectScratchFile::Impl {
                               : unique_name(std::filesystem::absolute(directory));
         open_file();
         const std::uint32_t count = options.read_depth + options.write_depth;
+        threads.reserve(count);
         try {
-            for (std::uint32_t i = 0; i < count; ++i) { threads.emplace_back([this] { work(); }); }
+            for (std::uint32_t i = 0; i < count; ++i) { threads.start([this] { work(); }); }
         } catch (...) {
-            stop();
-            close_file();
+            close_file(); // the threads started are stopped and joined already (ScopedThreads)
             throw;
         }
     }
 
     ~Impl() {
-        stop();
+        threads.join();
         close_file();
-    }
-
-    void stop() noexcept {
-        {
-            std::lock_guard lock(mutex);
-            stopping = true;
-        }
-        work_ready.notify_all();
-        for (auto& thread : threads) {
-            if (thread.joinable()) { thread.join(); }
-        }
-        threads.clear();
     }
 
     // ---- platform -------------------------------------------------------------------------------

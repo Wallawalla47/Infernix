@@ -1,5 +1,7 @@
 #include "core/host_worker_pool.h"
 
+#include "core/scoped_threads.h"
+
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -20,34 +22,10 @@ struct HostWorkerPool::Impl {
             throw std::invalid_argument("host worker queue capacity must be nonzero");
         }
         workers.reserve(threads_count);
-        try {
-            for (std::uint32_t index = 0; index < threads_count; ++index) {
-                workers.emplace_back([this] { worker_loop(); });
-            }
-        } catch (...) {
-            {
-                std::lock_guard lock(mutex);
-                stopping = true;
-            }
-            work_available.notify_all();
-            for (std::thread& worker : workers) {
-                if (worker.joinable()) { worker.join(); }
-            }
-            throw;
-        }
+        for (std::uint32_t index = 0; index < threads_count; ++index) { workers.start([this] { worker_loop(); }); }
     }
 
-    ~Impl() {
-        {
-            std::lock_guard lock(mutex);
-            stopping = true;
-        }
-        work_available.notify_all();
-        queue_space.notify_all();
-        for (std::thread& worker : workers) {
-            if (worker.joinable()) { worker.join(); }
-        }
-    }
+    ~Impl() { workers.join(); }
 
     void worker_loop() noexcept {
         for (;;) {
@@ -82,9 +60,17 @@ struct HostWorkerPool::Impl {
     std::condition_variable work_available;
     std::condition_variable queue_space;
     std::deque<std::function<void()>> queue;
-    std::vector<std::thread> workers;
     std::size_t active = 0;
     bool stopping      = false;
+    // Last: destroyed first, after it has stopped and joined them.
+    ScopedThreads workers{[this] {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        work_available.notify_all();
+        queue_space.notify_all();
+    }};
 };
 
 HostWorkerPool::HostWorkerPool(std::uint32_t threads, std::size_t queue_capacity)

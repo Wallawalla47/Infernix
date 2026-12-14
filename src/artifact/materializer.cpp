@@ -3,6 +3,7 @@
 #include "artifact/framing.h"
 #include "artifact/reader.h"
 #include "core/host_memory.h"
+#include "core/scoped_threads.h"
 #include "core/startup.h"
 
 #include <cuda_runtime.h>
@@ -97,23 +98,19 @@ class Prefault {
 public:
     Prefault(const RegisteredHostBuffer& block, unsigned workers)
         : block_(block), chunks_((block.size() + kChunk - 1) / kChunk), done_(chunks_) {
-        // A thread that fails to start leaves the destructor unrun: the workers already started are stopped and
-        // joined here, while the state they read lives (a joinable std::thread destroyed would end the process).
-        try {
-            for (unsigned w = 0; w < workers; ++w) {
-                threads_.emplace_back([this] {
-                    for (std::size_t c = next_.fetch_add(1); c < chunks_ && !stop_.load(); c = next_.fetch_add(1)) {
-                        block_.prefault(c * kChunk, (c + 1) * kChunk);
-                        done_[c].store(true, std::memory_order_release);
-                    }
-                });
-            }
-        } catch (...) {
-            stop();
-            throw;
+        // A worker that fails to start stops and joins the ones started (ScopedThreads), while the state they read
+        // lives.
+        threads_.reserve(workers);
+        for (unsigned w = 0; w < workers; ++w) {
+            threads_.start([this] {
+                for (std::size_t c = next_.fetch_add(1); c < chunks_ && !stop_.load(); c = next_.fetch_add(1)) {
+                    block_.prefault(c * kChunk, (c + 1) * kChunk);
+                    done_[c].store(true, std::memory_order_release);
+                }
+            });
         }
     }
-    ~Prefault() { stop(); }
+    ~Prefault() { threads_.join(); }
     Prefault(const Prefault&)            = delete;
     Prefault& operator=(const Prefault&) = delete;
 
@@ -130,14 +127,6 @@ public:
     }
 
 private:
-    void stop() noexcept {
-        stop_.store(true);
-        for (auto& t : threads_) {
-            if (t.joinable()) { t.join(); }
-        }
-        threads_.clear();
-    }
-
     static constexpr std::size_t kChunk = std::size_t{64} << 20;
     const RegisteredHostBuffer& block_;
     std::size_t chunks_;
@@ -145,7 +134,7 @@ private:
     std::atomic<std::size_t> next_{0};
     std::atomic<bool> stop_{false};
     std::size_t ready_ = 0; // chunks [0, ready_) are done (the reader's view)
-    std::vector<std::thread> threads_;
+    ScopedThreads threads_{[this] { stop_.store(true); }}; // last: destroyed first
 };
 
 void check_cuda(cudaError_t status, const char* operation) {
@@ -512,7 +501,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
     // Its pages are zeroed by these workers while the reads fill it, and pinned once full.
     std::optional<Prefault> prefault;
-    if (out.pinned_) { prefault.emplace(*out.pinned_, std::clamp(std::thread::hardware_concurrency() / 4, 1U, 8U)); }
+    if (out.pinned_) { prefault.emplace(*out.pinned_, cpu_share(4, 1, 8)); }
     const auto bounce =
         plan.pinned_objects.empty() ? nullptr : std::make_unique<DirectBounce>();
     out.bind_host_objects(reader, plan.host_objects);

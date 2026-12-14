@@ -1,6 +1,7 @@
 #include "runtime/prefix_cache/ssd_tier.h"
 
 #include "runtime/prefix_cache/fp32_row_codec.h"
+#include "core/scoped_threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -46,19 +47,13 @@ void testing::refuse_ssd_codec_posts(std::uint32_t count) noexcept { g_refused_c
 // The codec's worker threads: a FIFO of tasks, and a wait for all of them.
 class SsdTier::Workers {
 public:
-    // A thread that fails to start leaves the destructor unrun: the threads already started are stopped and joined
-    // here, while the queue and the condition variables they wait on live.
+    // A thread that fails to start stops and joins the ones started (ScopedThreads), while the queue and the condition
+    // variables they wait on live.
     explicit Workers(unsigned count) {
-        try {
-            for (unsigned i = 0; i < count; ++i) {
-                threads_.emplace_back([this] { run(); });
-            }
-        } catch (...) {
-            stop();
-            throw;
-        }
+        threads_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) { threads_.start([this] { run(); }); }
     }
-    ~Workers() { stop(); }
+    ~Workers() { threads_.join(); }
     Workers(const Workers&)            = delete;
     Workers& operator=(const Workers&) = delete;
 
@@ -99,24 +94,18 @@ private:
         }
     }
 
-    void stop() noexcept {
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        wake_.notify_all();
-        for (std::thread& thread : threads_) {
-            if (thread.joinable()) { thread.join(); }
-        }
-        threads_.clear();
-    }
-
     std::mutex mutex_;
     std::condition_variable wake_, idle_;
     std::deque<std::function<void()>> tasks_;
     unsigned running_ = 0;
     bool stop_        = false;
-    std::vector<std::thread> threads_; // last: destroyed first, after stop() has joined them
+    ScopedThreads threads_{[this] { // last: destroyed first, after it has stopped and joined them
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+    }};
 };
 
 void SsdTier::AlignedFree::operator()(std::byte* p) const noexcept {
@@ -177,8 +166,7 @@ SsdTier::SsdTier(const std::filesystem::path& directory, std::uint32_t slabs, st
     }
     if (codec) {
         // Decoding is on a promotion's path: enough threads to keep up with a fast drive's reads.
-        const unsigned hardware = std::max(1U, std::thread::hardware_concurrency());
-        workers_ = std::make_unique<Workers>(std::clamp(hardware / 4U, 2U, 8U));
+        workers_ = std::make_unique<Workers>(cpu_share(4, 2, 8));
     }
 }
 

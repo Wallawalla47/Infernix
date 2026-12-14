@@ -194,38 +194,51 @@ void remove_partial(const std::filesystem::path& final_path) {
 
 Downloads::Downloads(Hooks hooks) : hooks_(std::move(hooks)) {
     load();
-    worker_   = std::thread([this] { run(); });
-    reporter_ = std::thread([this] {
-        std::uint64_t previous = 0;
-        std::string previous_id;
-        auto last = std::chrono::steady_clock::now();
-        int ticks = 0;
-        std::unique_lock lock(mutex_);
-        while (!stopping_) {
-            cv_.wait_for(lock, std::chrono::seconds(1));
-            if (stopping_) { break; }
-            DownloadJob* job = running_id_.empty() ? nullptr : find_locked(running_id_);
-            if (job == nullptr) {
-                previous_id.clear();
-                continue;
+    worker_ = std::thread([this] { run(); });
+    // A reporter that fails to start leaves this constructor by its exception: the worker is stopped and
+    // joined first (a joinable std::thread destroyed would end the launcher; the class of CU-07 / RX-18).
+    try {
+        reporter_ = std::thread([this] {
+            std::uint64_t previous = 0;
+            std::string previous_id;
+            auto last = std::chrono::steady_clock::now();
+            int ticks = 0;
+            std::unique_lock lock(mutex_);
+            while (!stopping_) {
+                cv_.wait_for(lock, std::chrono::seconds(1));
+                if (stopping_) { break; }
+                DownloadJob* job = running_id_.empty() ? nullptr : find_locked(running_id_);
+                if (job == nullptr) {
+                    previous_id.clear();
+                    continue;
+                }
+                std::uint64_t done = 0;
+                for (const auto& file : job->files) { done += file->done.load(); }
+                const auto now       = std::chrono::steady_clock::now();
+                const double elapsed = std::chrono::duration<double>(now - last).count();
+                last                 = now;
+                if (previous_id == job->id && elapsed > 0.0 && done >= previous) {
+                    const double instant = static_cast<double>(done - previous) / elapsed;
+                    job->speed_bps       = job->speed_bps == 0.0 ? instant : 0.7 * job->speed_bps + 0.3 * instant;
+                }
+                previous    = done;
+                previous_id = job->id;
+                if (++ticks % 10 == 0) { save_locked(); }
+                lock.unlock();
+                notify();
+                lock.lock();
             }
-            std::uint64_t done = 0;
-            for (const auto& file : job->files) { done += file->done.load(); }
-            const auto now       = std::chrono::steady_clock::now();
-            const double elapsed = std::chrono::duration<double>(now - last).count();
-            last                 = now;
-            if (previous_id == job->id && elapsed > 0.0 && done >= previous) {
-                const double instant = static_cast<double>(done - previous) / elapsed;
-                job->speed_bps       = job->speed_bps == 0.0 ? instant : 0.7 * job->speed_bps + 0.3 * instant;
-            }
-            previous    = done;
-            previous_id = job->id;
-            if (++ticks % 10 == 0) { save_locked(); }
-            lock.unlock();
-            notify();
-            lock.lock();
+        });
+    } catch (...) {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
         }
-    });
+        interrupt_ = true;
+        cv_.notify_all();
+        worker_.join();
+        throw;
+    }
 }
 
 Downloads::~Downloads() { shutdown(); }

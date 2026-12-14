@@ -19,6 +19,11 @@ infernix_add_test(infernix_direct_read_queue_test CPU SOURCES "${CMAKE_CURRENT_L
 infernix_add_test(infernix_direct_scratch_file_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_direct_scratch_file.cpp"
   LIBRARIES infernix_core)
 
+# Threads started and joined through core/scoped_threads.h (CU-07, RX-18): a refused start under the fault seam stops
+# and joins the started ones (the helper, HostWorkerPool, DirectScratchFile). CPU and disk only.
+infernix_add_test(infernix_scoped_threads_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_scoped_threads.cpp"
+  LIBRARIES infernix_core)
+
 # Unbuffered block reads through a ring (CPU and disk only).
 infernix_add_test(infernix_read_only_file_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES infernix_core)

@@ -1,6 +1,7 @@
 #include "models/qwen3_5/frontend/media_cache.h"
 
 #include "core/host_worker_pool.h"
+#include "core/scoped_threads.h"
 
 #include <algorithm>
 #include <chrono>
@@ -70,9 +71,7 @@ std::size_t payload_bytes(const PreparedMedia& media) {
 }
 
 std::uint32_t resolve_threads(std::uint32_t requested) {
-    if (requested != 0) { return requested; }
-    const unsigned detected = std::thread::hardware_concurrency();
-    return std::min<std::uint32_t>(detected == 0 ? 1U : detected, 16U);
+    return requested != 0 ? requested : cpu_share(1, 1, 16);
 }
 
 } // namespace

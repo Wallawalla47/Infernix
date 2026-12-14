@@ -1,4 +1,5 @@
 #include "core/direct_read_queue.h"
+#include "core/scoped_threads.h"
 #include "core/temporary_switches.h"
 
 #ifdef _WIN32
@@ -171,7 +172,13 @@ struct DirectReadQueue::Impl {
     std::deque<Job> jobs;
     std::deque<Finished> done;
     bool stopping = false;
-    std::vector<std::thread> workers;
+    ScopedThreads workers{[this] {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        work_ready.notify_all();
+    }};
 #endif
 
     explicit Impl(const Options& o) : options(o) {
@@ -187,17 +194,8 @@ struct DirectReadQueue::Impl {
         }
 #else
         const std::uint32_t n = std::max<std::uint32_t>(1, options.posix_workers);
-        try {
-            for (std::uint32_t i = 0; i < n; ++i) { workers.emplace_back([this] { work(); }); }
-        } catch (...) {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                stopping = true;
-            }
-            work_ready.notify_all();
-            for (auto& w : workers) { w.join(); }
-            throw;
-        }
+        workers.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) { workers.start([this] { work(); }); }
 #endif
     }
 
@@ -208,12 +206,7 @@ struct DirectReadQueue::Impl {
         }
         if (port != nullptr) { ::CloseHandle(port); }
 #else
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            stopping = true;
-        }
-        work_ready.notify_all();
-        for (auto& w : workers) { w.join(); }
+        workers.join();
         for (auto& f : files) {
             if (f.fd >= 0) { ::close(f.fd); }
         }
