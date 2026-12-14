@@ -376,6 +376,11 @@ __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, flo
                 if (top_p_active && cum >= top_p_target) { break; }
             }
             if (support < 1) { support = 1; }
+            // A weight that underflowed to 0 ends the support (weights do not increase along the sorted entries): the
+            // normalised mass can sum to just below 1, and a draw above that sum falls through the inverse CDF to the
+            // last entry, which must have mass (candidates RX-176: 12 tied logits and one far below drew the zero-weight
+            // tail at u = 1 - 2^-24). Rows without such a tail keep their support and bits.
+            while (support > 1 && !(prob[support - 1] > 0.0f)) { --support; }
             float ssum = 0.0f;
             for (int j = 0; j < support; ++j) { ssum += prob[j]; }
             const float inv = 1.0f / ssum;

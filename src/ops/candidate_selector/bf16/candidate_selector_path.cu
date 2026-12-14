@@ -130,8 +130,13 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
         const float previous = __shfl_up_sync(kFullWarpMask, cumulative, offset);
         if (lane >= offset) cumulative += previous;
     }
-    const unsigned hits = __ballot_sync(kFullWarpMask, lane < kCandidates && uniform < cumulative);
-    return hits ? __ffs(hits) - 1 : kCandidates - 1;
+    // The parallel scan associates adjacent lanes' sums differently, so a rank whose q is 0 can still raise its
+    // prefix past the uniform: only ranks with mass may be drawn, and a uniform past every rounded prefix takes the
+    // last rank with mass, never a zero-mass tail (candidates RX-191; the verifier requires q > 0 for a draft).
+    const bool massive    = lane < kCandidates && probability > 0.0F;
+    const unsigned hits   = __ballot_sync(kFullWarpMask, massive && uniform < cumulative);
+    const unsigned masses = __ballot_sync(kFullWarpMask, massive);
+    return hits ? __ffs(hits) - 1 : masses ? 31 - __clz(static_cast<int>(masses)) : 0;
 }
 
 // The rank of the best edge (the lowest attaining the maximum, as a greedy draw takes; a warp-wide call).

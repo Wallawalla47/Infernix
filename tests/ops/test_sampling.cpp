@@ -792,6 +792,41 @@ int fp32_distribution_contract() {
     return failures;
 }
 
+// Candidates RX-176: twelve tied logits and one far below them (its weight exp(-200) underflows to 0) with top_k 13,
+// top_p 1 and min_p 0: the normalised twelve sum to 0.999999881 in FP32, and the top 24-bit draw (0.99999994, seed
+// 9230397 at decode position 700) fell through the inverse CDF to the support's last entry, the zero-weight token 12.
+// A zero-weight entry is never drawn, on the one-tile and the real-vocabulary routes, BF16 and FP32.
+int zero_weight_tail_contract() {
+    int failures = 0;
+    for (const bool vocabulary : {false, true}) {
+        for (const DType dtype : {DType::BF16, DType::FP32}) {
+            constexpr int kPhysicalRows = 248320;
+            constexpr int kTokenDomain  = 248077;
+            std::vector<float> column(vocabulary ? kPhysicalRows : 24, -300.0f);
+            const int domain = vocabulary ? kTokenDomain : static_cast<int>(column.size());
+            for (std::size_t row = static_cast<std::size_t>(domain); row < column.size(); ++row) { column[row] = 100.0f; }
+            for (int token = 0; token < 12; ++token) { column[static_cast<std::size_t>(token)] = 0.0f; }
+            column[12] = -200.0f;
+            ops::SamplingConfig config;
+            config.temperature = 1.0f;
+            config.top_k       = 13;
+            config.top_p       = 1.0f;
+            config.min_p       = 0.0f;
+            config.seed        = 9230397;
+            const RunResult r  = run_repeated(column, domain, 1, 1, config, 700, ops::kSamplePurposeDecode, dtype);
+            const std::string label = std::string("zero-weight tail, ") + (vocabulary ? "real vocabulary, " : "24 rows, ") +
+                                      (dtype == DType::FP32 ? "FP32" : "BF16");
+            failures += r.integrity_failures;
+            if (r.tokens.size() != 1 || r.tokens[0] < 0 || r.tokens[0] >= 12) {
+                std::cerr << label << ": the top draw took token " << (r.tokens.empty() ? -1 : r.tokens[0])
+                          << ", not one of the twelve with mass\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int rng_key_contract() {
     std::vector<float> column = {0.0f, 0.0f};
     round_to_bf16(column);
@@ -1376,6 +1411,7 @@ INFERNIX_OP_TEST(sampling) {
     failures += capped_distribution_contract();
     failures += tied_boundary_distribution_contract();
     failures += low_temperature_tie_contract();
+    failures += zero_weight_tail_contract();
     failures += real_shape_distribution_contract();
     failures += fp32_greedy_contract();
     failures += fp32_distribution_contract();

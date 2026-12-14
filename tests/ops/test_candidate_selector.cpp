@@ -660,6 +660,88 @@ int run(bool ties = false, bool dependent = false) {
     return failures;
 }
 
+// Candidates RX-191 (RTX 5090 witness): the warp scan associates adjacent ranks' sums differently, so an interior rank
+// with q = 0 (an edge 128 below the best underflows) could raise its prefix past the uniform and be drawn, though a
+// later rank has mass. Step 0 of one row: ranks {0, 1, 2, 3, 4, 8, 10} at edge 0, the rest at -128 (q = 1/7 or 0);
+// temperature 1, base 512. Three adjacent uniforms (14380470, 14380471, 14380472 over 2^24): 8, then 10 (the FP64
+// normalized prefix 6/7 lies below the middle uniform; rank 9 has no mass), then 10. Every drawn rank has mass.
+int zero_mass_interior() {
+    constexpr std::array<std::uint64_t, 3> kSeeds{5586481205401212222ULL, 1211430690977112178ULL,
+                                                  16994264229234711492ULL};
+    constexpr std::array<std::uint32_t, 3> kNumerators{14380470U, 14380471U, 14380472U};
+    constexpr std::array<std::int32_t, 3> kExpected{8, 10, 10};
+    constexpr std::array<bool, kCandidates> kMass{true, true, true, true, true, false, false, false,
+                                                   true, false, true, false, false, false, false, false};
+    const int saved_steps = kSteps;
+    int failures          = 0;
+    for (std::size_t s = 0; s < kSeeds.size(); ++s) {
+        if (static_cast<std::uint32_t>(oracle_uniform(kSeeds[s], 512, 0) * 16777216.0F) != kNumerators[s]) {
+            std::cerr << "zero-mass fixture: seed " << kSeeds[s] << " does not draw its uniform\n";
+            return 1;
+        }
+    }
+    for (const int steps : {1, 4, 5, 7}) {
+        kSteps = steps;
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(kCandidates) * steps);
+        std::vector<float> unary(ids.size());
+        for (int step = 0; step < steps; ++step) {
+            for (int c = 0; c < kCandidates; ++c) {
+                const std::size_t at = static_cast<std::size_t>(step) * kCandidates + c;
+                ids[at]              = c;
+                unary[at]            = step == 0 ? (kMass[c] ? 0.0F : -128.0F) : (c == 0 ? 0.0F : -1000.0F);
+            }
+        }
+        const std::vector<std::uint16_t> hidden(static_cast<std::size_t>(kRank) * steps, 0);
+        const std::vector<std::int32_t> anchors{0}, positions{512};
+        DeviceBuffer ids_d = to_device(ids), unary_d = to_device(unary), hidden_d = to_device(hidden);
+        DeviceBuffer anchor_d = to_device(anchors), position_d = to_device(positions);
+        DeviceBuffer predecessor_d(static_cast<std::size_t>(kRank) * g_codebook_rows * sizeof(std::uint16_t));
+        DeviceBuffer successor_d(static_cast<std::size_t>(kRank) * g_codebook_rows * sizeof(std::uint16_t));
+        predecessor_d.fill();
+        successor_d.fill();
+        for (std::size_t s = 0; s < kSeeds.size(); ++s) {
+            std::vector<ops::SamplingConfig> config(1);
+            config[0].temperature = 1.0F;
+            config[0].seed        = kSeeds[s];
+            DeviceBuffer config_d = to_device(config);
+            GuardedDeviceBuffer drafts_d(static_cast<std::size_t>(steps) * sizeof(std::int32_t));
+            GuardedDeviceBuffer q_d(static_cast<std::size_t>(steps) * kCandidates * sizeof(float));
+            GuardedDeviceBuffer confidence_d(static_cast<std::size_t>(steps) * sizeof(float));
+            const auto capacity = ops::candidate_selector_path_workspace_capacity_bytes(steps, steps, 1, 1);
+            GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+            WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
+            Tensor id_t(ids_d.p, DType::I32, {kCandidates, steps, 1});
+            Tensor unary_t(unary_d.p, DType::FP32, {kCandidates, steps, 1});
+            Tensor hidden_t(hidden_d.p, DType::BF16, {kRank, steps, 1});
+            Tensor anchor_t(anchor_d.p, DType::I32, {1});
+            Tensor position_t(position_d.p, DType::I32, {1});
+            Tensor predecessor(predecessor_d.p, DType::BF16, {kRank, g_codebook_rows});
+            Tensor successor(successor_d.p, DType::BF16, {kRank, g_codebook_rows});
+            Tensor drafts(drafts_d.data(), DType::I32, {steps, 1});
+            Tensor q(q_d.data(), DType::FP32, {kCandidates, steps, 1});
+            Tensor confidence(confidence_d.data(), DType::FP32, {steps, 1});
+            ops::candidate_selector_path(id_t, unary_t, hidden_t, anchor_t, predecessor, successor, position_t,
+                                         static_cast<const ops::SamplingConfig*>(config_d.p), drafts, q, &confidence,
+                                         workspace, nullptr, 0.0F);
+            cuda_synchronize();
+            const auto drawn = from_device<std::int32_t>(drafts_d.data(), static_cast<std::size_t>(steps));
+            const auto q_out = from_device<float>(q_d.data(), static_cast<std::size_t>(steps) * kCandidates);
+            const std::int32_t first = drawn[0];
+            const bool has_mass      = first >= 0 && first < kCandidates && q_out[static_cast<std::size_t>(first)] > 0.0F;
+            if (first != kExpected[s] || !has_mass) {
+                std::cerr << "zero-mass interior rank K=" << steps << " uniform " << kNumerators[s] << "/2^24: drew "
+                          << first << " (q " << (first >= 0 && first < kCandidates ? q_out[first] : -1.0F)
+                          << "), expected " << kExpected[s] << '\n';
+                ++failures;
+            }
+            failures += drafts_d.verify_guards("zero-mass drafts") + q_d.verify_guards("zero-mass q");
+        }
+    }
+    kSteps = saved_steps;
+    if (failures == 0) { std::cout << "OK zero-mass interior ranks are never drawn\n"; }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(candidate_selector) {
@@ -668,7 +750,7 @@ INFERNIX_OP_TEST(candidate_selector) {
             std::cout << "SKIP: no usable CUDA device\n";
             return 77;
         }
-        int failures = 0;
+        int failures = zero_mass_interior();
         for (kSteps = 1; kSteps <= 15; ++kSteps) failures += run();
         {
             kSteps = 1;
