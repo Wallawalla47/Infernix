@@ -323,6 +323,9 @@ NVIDIA's quantization-aware distillation of the model, bit-exactly
   and every format below it (FP8, NVFP4, K8V4, VQ2, K4V2; decode +7.5 % plain, +3.7 % at MTP 3 on INT8; with
   `--expert-a4-activations` +6.6 % plain; not yet quality-gated) and otherwise `--fast-path screened-lm-head`
   ([design §19.3.30](maintainer/qwen3_8-flash-next-design.md#19330-screened-heads-a-2-bit-screen-of-the-draft-and-lm-heads-2026-10-23-measured-2026-10-25)).
+  NVIDIA's NVFP4 Dense8, converted without the screens, gets the LM head's screen fitted at load from its 8-bit head
+  (178.8 MB, only where the path runs) and the path on by default with the same KV formats since 2026-12-14 (decode
+  0.1-3.6 % faster over plain and DFlash2 runs; not yet quality-gated).
 
 ```text
 python -m tools.convert --model <dir>/Qwen3.8-Flash-Next-FP4-Local --recipe qwen3_8_flash_next_fp4_local \

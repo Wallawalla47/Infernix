@@ -132,17 +132,22 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
 inline constexpr std::int32_t kScreenedTopkHidden     = 5120;
 inline constexpr std::int32_t kScreenedTopkCandidates = 16;
 
+// The widths screened_head_fit fits: the screened top sixteen's (5,120) and screened_head_top's (2,560, 2,048).
+[[nodiscard]] constexpr bool screened_head_fit_width(std::int32_t width) noexcept {
+    return width == kScreenedTopkHidden || screened_head_width(width);
+}
+
 /**
- * Device bytes of a 5,120-wide screen of `rows` rows (a positive multiple of 16): its row-split q2_g64_fp16 codes
- * (rows x 1,280 bytes), then, 256-aligned, its binary16 scales (rows x 80).
+ * Device bytes of a screen of `rows` rows (a positive multiple of 16) and `width` columns (screened_head_fit_width):
+ * its row-split q2_g64_fp16 codes (rows x width / 4 bytes), then, 256-aligned, its binary16 scales (rows x width / 64).
  */
-[[nodiscard]] std::size_t screened_head_wide_screen_bytes(std::int32_t rows);
+[[nodiscard]] std::size_t screened_head_screen_bytes(std::int32_t rows, std::int32_t width);
 
-// The screen [rows, 5120] over `storage` (screened_head_wide_screen_bytes(rows) bytes, 16-byte aligned).
-[[nodiscard]] Weight screened_head_wide_screen(void* storage, std::int32_t rows);
+// The screen [rows, width] over `storage` (screened_head_screen_bytes(rows, width) bytes, 16-byte aligned).
+[[nodiscard]] Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width);
 
 /**
- * Op: Screened head fit (5,120 wide)
+ * Op: Screened head fit
  *
  * Math:
  *   For each row r and 64-weight group g of `head` (dequantized: FP8 codes times the row scale, q8 codes times
@@ -156,13 +161,16 @@ inline constexpr std::int32_t kScreenedTopkCandidates = 16;
  *
  * Domain:
  *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32 [R, 5120], row-split Q8_G32_FP16 [R, 5120], or NVFP4
- *   block_scale_k16_m128x4 [R, 5120] (R a multiple of 128); screen: screened_head_wide_screen over storage of the
+ *   block_scale_k16_m128x4 [R, 5120] (R a multiple of 128); screen: screened_head_screen over storage of the
  *   head's R rows (a multiple of 16).
  *
  * Effects:
  *   Writes every code and scale of `screen`; preserves the head. One launch; deterministic.
  */
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream);
+// (Domain, at every width: head [R, K] and screen [R, K] with K = 5,120, 2,560 or 2,048 (screened_head_fit_width);
+// an NVFP4 head's K a multiple of 64. A 2,560- or 2,048-wide screen is the one screened_head_top and
+// screened_head_logits read: a load-time fit of a head the artifact stores no screen/output_head for.)
 
 /**
  * Caller-owned transient capacity of screened_head_topk for every column count in [1, max_columns]
@@ -188,7 +196,7 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
  *
  * Supported domain:
  *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, or NVFP4 block_scale_k16_m128x4, [R, 5120];
- *   screen: its screened_head_wide_screen. Tensors and planes 16-byte aligned. x finite.
+ *   screen: its screened_head_screen. Tensors and planes 16-byte aligned. x finite.
  *   The sixteen candidates are distinct rows only when P_t holds at least sixteen rows. Each screen CTA keeps at most
  *   8 rows a column from the 16-row items it streams, so a small valid_rows can give fewer (valid_rows = 16 is one
  *   item, one CTA, 8 rows): the column's last candidate then repeats with a score of minus infinity. A model's

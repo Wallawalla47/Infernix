@@ -12234,6 +12234,12 @@ They are the artifact's last objects; the loader binds a copy only for the path 
   softmax over every row (and top-p / min-p cuts near its tail) would read the screen's error (rms
   about half a logit), which no cheap certified bound limits; Basalt's approximate tail cost KLD
   +0.0017.
+- **A screen fitted at load** (2026-12-14). An artifact whose row-split q8_g32_fp16 head has no
+  `screen/output_head` (NVIDIA's NVFP4 Dense8, converted without `--screen-heads`) gets one from
+  `ops::screened_head_fit` (the converter's `grouped_mse_norm` with fewer scale candidates, from the stored
+  8-bit head's values rather than the source's BF16), 178.8 MB beside the weights, only where
+  `screened-lm-head` will run (asked for, or qualified in the configuration). The path is registered there
+  since 2026-12-14, measured faster against the exact head on 2026-12-14 (RTX 5090, INT8 KV, `decode_quality_gen` 16 x (512 + 256) greedy, two rounds in reversed order, decode-phase seconds): plain one lane -1.1 % and -0.8 %, DFlash2 one lane -1.7 % and -0.1 %, two lanes -3.6 % and -3.0 %, with the screen's 178.8 MB taken from the expert cache; its greedy ids differ from the exact head's in 4 (plain) to 14 (DFlash2) of 16 segments, as the stored screen's do on NVFP4-QAD Dense8 (5 of 16) and as the exact head's own plain and DFlash2 routes do (15-16 of 16), and judged against the lossless route the mean regret moved 0.053 -> 0.062 plain, 0.087 -> 0.083 and 0.066 -> 0.037 with DFlash2 (NVFP4-QAD Dense8's stored screen: 0.0286 -> 0.0290 plain). The fit's own load time was not measured apart from the start.
 
 **Measured (ABBA, RTX 5090, NVIDIA FP4-Local, INT8 KV, 2026-10-25).** The screened draft head, MTP 3 with
 `--lm-head-draft`: decode +1.6 % (4 of 4 blocks, worst +1.2 %); with automatic draft lengths +6.3 % pooled,

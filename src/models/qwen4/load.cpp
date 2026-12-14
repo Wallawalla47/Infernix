@@ -569,6 +569,7 @@ struct LoadPlan::Impl {
     // LoadOptions::lora: the adapter, bound to the stored layers at planning so a refused one fails before the weights
     // load.
     std::optional<LoraBinding> lora;
+    bool fit_head_screen = false; // fits_head_screen: Parameters fit the LM head's screen at load
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -596,7 +597,23 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
     return bytes;
 }
 
-bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_head_screen.valid(); }
+bool LoadPlan::has_output_head_screen() const {
+    return impl_->weights.output_head_screen.valid() || impl_->fit_head_screen;
+}
+
+std::uint64_t LoadPlan::fitted_head_screen_bytes() const {
+    if (!impl_->fit_head_screen) { return 0; }
+    return ops::screened_head_screen_bytes(static_cast<std::int32_t>(impl_->config.text.vocab_size),
+                                           static_cast<std::int32_t>(impl_->config.text.hidden_size));
+}
+
+bool fits_head_screen(const LoadOptions& options, bool stored_screen, QType head, QuantLayout layout,
+                      std::uint32_t vocab, std::uint32_t hidden) noexcept {
+    return options.fit_lm_head_screen && options.head_screens && options.purpose == EnginePurpose::Generation &&
+           !stored_screen && head == QType::Q8_G32_FP16 && layout == QuantLayout::RowSplit &&
+           ops::screened_head_width(static_cast<std::int32_t>(hidden)) &&
+           ops::screened_head_fit_width(static_cast<std::int32_t>(hidden)) && vocab > 0 && vocab % 16 == 0;
+}
 
 bool LoadPlan::packed_embedding() const { return !impl_->packed_host_objects.empty(); }
 
@@ -852,9 +869,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if ((options.lm_head_screen || options.screened_lm_head) && options.purpose == EnginePurpose::Generation) {
         // The exact rescore covers a BF16 head (recipe A, FP8, FP4-Local) and a row-split q8_g32_fp16 one
         // (Dense8, recipe C); with another head the screen stays unbound (the candidate is refused).
-        bool rescored = binder.contains("screen/output_head");
+        const bool stored = binder.contains("screen/output_head");
+        bool rescored     = stored;
         std::string head_format;
-        for (const auto& part : bindings.weights.at(out->weights.output_head.index).reference.binding.parts) {
+        const auto& head_parts = bindings.weights.at(out->weights.output_head.index).reference.binding.parts;
+        for (const auto& part : head_parts) {
             const auto& tensor     = reader.directory().tensor(part.object);
             const QType format     = artifact::parse_format(tensor.format);
             const QuantLayout kind = artifact::parse_layout(tensor.layout);
@@ -863,9 +882,18 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 head_format = tensor.format;
             }
         }
-        if (options.screened_lm_head && !binder.contains("screen/output_head")) {
-            throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen (screen/output_head): "
-                                "convert the artifact with --screen-heads");
+        // Without a stored screen, one row-split q8_g32_fp16 head gets one fitted at load (fits_head_screen).
+        if (head_parts.size() == 1) {
+            const auto& tensor = reader.directory().tensor(head_parts.front().object);
+            out->fit_head_screen =
+                fits_head_screen(options, stored, artifact::parse_format(tensor.format),
+                                 artifact::parse_layout(tensor.layout), out->config.text.vocab_size,
+                                 out->config.text.hidden_size);
+        }
+        if (options.screened_lm_head && !stored && !out->fit_head_screen) {
+            throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen: an artifact converted "
+                                "with --screen-heads (screen/output_head), or a row-split q8_g32_fp16 head the load fits "
+                                "it for");
         }
         if (options.screened_lm_head && !head_format.empty()) {
             throw ArtifactError("--fast-path screened-lm-head rescores a BF16 or row-split q8_g32_fp16 LM head; "

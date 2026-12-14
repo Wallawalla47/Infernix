@@ -468,13 +468,13 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
         if (model.config().draft && (model.config().draft->dflash2 || model.config().draft->dspine) &&
             options.proposal_head == ProposalHead::Full && !options.lossless && options.head_screens && screened_head) {
             if (model.weights_resident()) {
-                draft_screen      = DeviceBuffer(ops::screened_head_wide_screen_bytes(head.n));
-                draft_head_screen = ops::screened_head_wide_screen(draft_screen.p, head.n);
+                draft_screen      = DeviceBuffer(ops::screened_head_screen_bytes(head.n, head.k));
+                draft_head_screen = ops::screened_head_screen(draft_screen.p, head.n, head.k);
                 ops::screened_head_fit(head, *draft_head_screen, nullptr);
                 CUDA_CHECK(cudaStreamSynchronize(nullptr));
             } else {
                 // A plan-only model (Engine::plan) fits nothing; its plan counts the screen's bytes.
-                planned_draft_screen_bytes = ops::screened_head_wide_screen_bytes(head.n);
+                planned_draft_screen_bytes = ops::screened_head_screen_bytes(head.n, head.k);
             }
         }
     }

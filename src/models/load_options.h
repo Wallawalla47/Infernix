@@ -70,6 +70,10 @@ struct LoadOptions {
     bool proposal_head_screen = false;
     bool lm_head_screen       = false;
     bool screened_lm_head     = false;
+    // Qwen4: the LM head's screen is fitted at load (ops::screened_head_fit) where the artifact stores none and the head
+    // is a row-split q8_g32_fp16 one (models::qwen4::fits_head_screen): set by the Qwen4 instance only where
+    // screened-lm-head will run (asked for, or qualified in the configuration), so no unused screen takes VRAM.
+    bool fit_lm_head_screen = false;
     // EngineOptions::head_screens: false binds and fits no head screen (Qwen4's above, and the Qwen3.5 drafter's
     // screened full head).
     bool head_screens = true;

@@ -533,6 +533,23 @@ constexpr std::array kQualified{
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    // NVIDIA NVFP4 Dense8 (Q8 dense, its row-split q8_g32_fp16 head stored without a screen: the load fits one,
+    // ops::screened_head_fit, 178.8 MB): screened-lm-head measured faster against the exact head (RTX 5090,
+    // 2026-12-14, INT8 KV, decode_quality_gen 16 x (512 + 256) greedy, the BF16 P12 n-gram volume, two rounds in
+    // reversed order, decode-phase seconds): plain one lane 33.26 / 33.12 -> 32.88 / 32.85 (-1.1 %, -0.8 %), DFlash2
+    // auto one lane 27.40 / 26.81 -> 26.94 / 26.78 (-1.7 %, -0.1 %), two lanes 46.71 / 46.10 -> 45.03 / 44.72 (-3.6 %,
+    // -3.0 %), with the screen's 178.8 MB taken from the expert cache (65 fewer frames). The greedy ids differ from the
+    // exact head's in 4 (plain) to 14 (DFlash2) of 16 segments, as the stored screen's do on NVIDIA's NVFP4-QAD Dense8
+    // (5 of 16, plain) and as the exact head's own plain and DFlash2 routes do (15-16 of 16); judged against the
+    // lossless route (infernix_decode_quality_judge, 4,096 tokens a run) the mean regret is 0.053 -> 0.062 plain,
+    // 0.087 -> 0.083 and 0.066 -> 0.037 with DFlash2 at one and two lanes. The formats below INT8's precision by the
+    // owner's rule of 2026-11-01.
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}},
     // Qwen4-35B-A3B Dense8 (row-split q8_g32_fp16 head and its 2-bit screen at 2,048): screened-lm-head measured faster
     // against the exact head (RTX 5090, 2026-12-05, INT8 KV, DFlash2 auto with the proposal head, decode_quality_gen
     // 16 x (512 + 256), two rounds in reversed order; decode-phase seconds summed over requests): one lane greedy

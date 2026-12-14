@@ -5,6 +5,8 @@
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/lossless_lora.h"
 #include "infernix/ops/q8_g32.h"
+#include "infernix/ops/screened_head.h"
+#include "models/qwen4/load.h"
 
 #include <cuda_runtime.h>
 
@@ -346,7 +348,20 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
     } else {
         output_head = prepare.tensor(w.output_head);
     }
-    if (w.output_head_screen.valid()) { output_head_screen = prepare.linear({w.output_head_screen}).weight; }
+    if (w.output_head_screen.valid()) {
+        output_head_screen = prepare.linear({w.output_head_screen}).weight;
+    } else if (output_head_weight &&
+               fits_head_screen(source.options(), false, output_head_weight->weight.qtype,
+                                output_head_weight->weight.layout, static_cast<std::uint32_t>(output_head_weight->weight.n),
+                                static_cast<std::uint32_t>(output_head_weight->weight.k))) {
+        // Fitted once from the stored head (as the converter's --screen-heads fits it from the checkpoint's BF16 head,
+        // with fewer scale candidates): Flash-Next Dense8's 248,320 x 2,560 q8 head in a few ms.
+        const Weight& head = output_head_weight->weight;
+        head_screen_       = DeviceBuffer(ops::screened_head_screen_bytes(head.n, head.k));
+        output_head_screen = ops::screened_head_screen(head_screen_.p, head.n, head.k);
+        ops::screened_head_fit(head, *output_head_screen, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
     final_mixer     = prepare.hc(w.final_mixer);
 
     const auto banks = source.expert_banks();

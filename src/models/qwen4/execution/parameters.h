@@ -245,7 +245,7 @@ public:
     // logits from ops::ggml_linear) or a BF16 head packed at load (bf16_p12 [V, H], FP32 logits from
     // ops::projection_fp32); output_head is then empty.
     std::optional<LinearParameters> output_head_weight;
-    // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound (the screened-lm-head fast path).
+    // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound or fitted at load (the screened-lm-head fast path).
     std::optional<Weight> output_head_screen;
     HyperConnectionParameters final_mixer;
     std::vector<BlockParameters> layers;
@@ -281,6 +281,7 @@ private:
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
     DeviceBuffer parent_q8_; // the parent_q8 copies' codes and scales, one allocation (kParentQ8Alignment)
+    DeviceBuffer head_screen_; // the LM head's screen fitted at load (fits_head_screen; LoadPlan::fitted_head_screen_bytes)
     DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
     DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
     // --lora: the adapter's factors (LoraBinding::device_bytes' layout: the sites' BF16 factors, or the lossless route's

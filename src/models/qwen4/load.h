@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5/execution/vision_tower.h"
+#include "core/weight.h"
 #include "models/qwen4/model.h"
 
 #include <filesystem>
@@ -39,8 +40,11 @@ public:
     // parent_q8 on an artifact with Q8 GDN projections: execution::Parameters' parent_q8), so a plan counts them.
     [[nodiscard]] std::uint64_t parent_q8_bytes() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
-    // Whether the LM head's 2-bit screen is bound (LoadOptions::lm_head_screen, screened_lm_head).
+    // Whether the LM head has its 2-bit screen: bound from the artifact (LoadOptions::lm_head_screen, screened_lm_head)
+    // or fitted at load (fits_head_screen).
     [[nodiscard]] bool has_output_head_screen() const;
+    // Device bytes of the screen the load fits (execution::Parameters, beside the weights' arena); 0 when none.
+    [[nodiscard]] std::uint64_t fitted_head_screen_bytes() const;
     // Whether the load packs the token embedding to bf16_p12 rows in pinned host memory (LoadOptions::pack_bf16 on a
     // BF16 embedding; a GGUF import's or q8_g32_fp16 rows stay as stored).
     [[nodiscard]] bool packed_embedding() const;
@@ -71,6 +75,14 @@ private:
 
 // True when the artifact's text component is Qwen4.
 [[nodiscard]] bool is_qwen4(const artifact::Reader& reader);
+
+// The load fits the LM head's 2-bit screen (ops::screened_head_fit, 2.25 bits a weight: 178.8 MB on Flash-Next's
+// 248,320 x 2,560 head) for the screened-lm-head fast path: LoadOptions::fit_lm_head_screen, Generation, no stored
+// screen/output_head, and a row-split q8_g32_fp16 head [vocab, hidden] at a width the screen kernels are built for
+// with vocab a multiple of 16 (Flash-Next Dense8, recipe C). A BF16 head (recipe A, the FP8 import, FP4-Local) is not
+// in the fit's domain: those need a converted screen (--screen-heads).
+[[nodiscard]] bool fits_head_screen(const LoadOptions& options, bool stored_screen, QType head, QuantLayout layout,
+                                    std::uint32_t vocab, std::uint32_t hidden) noexcept;
 
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
 [[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,

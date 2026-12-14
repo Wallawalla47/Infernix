@@ -449,9 +449,19 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         // keeps the head from being packed (its exact rescore reads BF16 rows), so at BF16 KV, where the path is never
         // selected, FP4-Local's head packs instead (candidates IP-01). The registry is keyed by geometry too: at a
         // hidden width with no screened-lm-head entry (Qwen4-35B-A3B's 2048) the screen stays unbound unless asked for.
-        if (load.lm_head_screen) {
-            const std::uint32_t hidden = models::qwen4::parse_config(reader.directory(), load).text.hidden_size;
-            load.lm_head_screen = models::qwen4::screened_lm_head_qualified_with(options.kv_cache, hidden);
+        if (load.lm_head_screen || load.screened_lm_head) {
+            const models::qwen4::Config config = models::qwen4::parse_config(reader.directory(), load);
+            if (load.lm_head_screen) {
+                load.lm_head_screen =
+                    models::qwen4::screened_lm_head_qualified_with(options.kv_cache, config.text.hidden_size);
+            }
+            // A head stored without its screen gets one fitted at load only where screened-lm-head will run: asked for,
+            // or qualified in this configuration (its 178.8 MB on Flash-Next would otherwise sit unused).
+            load.fit_lm_head_screen =
+                load.screened_lm_head ||
+                (load.lm_head_screen &&
+                 models::qwen4::fast_path_qualified(FastPath::ScreenedLmHead,
+                                                    models::qwen4::fast_path_configuration(config, options)));
         }
         return load;
     };
@@ -578,7 +588,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (plan_only) {
         planned->architecture = plan.config().text.architecture_name;
         plan_readings(*planned, device.props.name, vram->query(), host_memory_snapshot(), options);
-        planned->vram.weights_bytes = plan.device_bytes() + plan.parent_q8_bytes();
+        planned->vram.weights_bytes = plan.device_bytes() + plan.parent_q8_bytes() + plan.fitted_head_screen_bytes();
         planned->vram.planned_bytes = planned->vram.weights_bytes;
     }
     // --host-context-mib auto (the size unset, the default): the prefix cache's Host tier is sized after the experts
@@ -792,7 +802,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // The dense weights, with the attention parents' 8-bit copies the Parameters make beside them (Dense8 under
     // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
     const std::uint64_t parent_q8 = plan.parent_q8_bytes();
-    const std::uint64_t dense     = plan.device_bytes() + parent_q8;
+    // The LM head's screen the Parameters fit at load (178.8 MB on Flash-Next Dense8), beside the weights.
+    const std::uint64_t fitted_screen = plan.fitted_head_screen_bytes();
+    const std::uint64_t dense         = plan.device_bytes() + parent_q8 + fitted_screen;
     // --ablate: the sidecar's direction; --lora: the adapter's FP32 factors; --loop-adapter: the loop's FP32 operands; all
     // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
@@ -803,6 +815,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // its shared expert's planes.
     std::vector<std::uint64_t> beside = plan.device_allocations();
     beside.push_back(parent_q8);
+    if (fitted_screen != 0) { beside.push_back(fitted_screen); }
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
     if (plan.lora() != nullptr) { beside.push_back(plan.lora()->device_bytes()); }
     if (const auto* loop = plan.loop()) {

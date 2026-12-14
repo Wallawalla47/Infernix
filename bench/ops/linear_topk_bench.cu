@@ -77,10 +77,10 @@ void run(Profile profile, std::int32_t width, std::int32_t columns, int warmup, 
     }
 
     // The screened profiles' 2-bit screen, fitted once (its bytes count beside the head's in the rate).
-    DeviceBuffer screen_storage(screened(profile) ? ops::screened_head_wide_screen_bytes(rows) : 1);
+    DeviceBuffer screen_storage(screened(profile) ? ops::screened_head_screen_bytes(rows, ops::kScreenedTopkHidden) : 1);
     Weight screen;
     if (screened(profile)) {
-        screen = ops::screened_head_wide_screen(screen_storage.p, rows);
+        screen = ops::screened_head_screen(screen_storage.p, rows, ops::kScreenedTopkHidden);
         ops::screened_head_fit(packed.weight, screen, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
     }

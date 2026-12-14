@@ -4,7 +4,9 @@
 // 8,176.
 //
 // Fit: the screen's bytes against a host replay of the documented fit (every step an explicitly rounded FP32
-// operation, binary16 by round to nearest even), for every 13th row and the planted rows, all 80 groups.
+// operation, binary16 by round to nearest even), for every 13th row and the planted rows, all 80 groups; and at
+// screened_head_top's widths (2,560 and 2,048, a load-time fit of a head stored without its screen), every row and
+// group of 512-row FP8 row-scaled, row-split q8_g32_fp16 and NVFP4 heads.
 //
 // Top sixteen, over 120 columns (eight requests of 15 drafts), each column alone (T = 1 at its own offset) and in calls
 // of T = 16, 5, 8, 9, 17, 24, 25, 32, 33, 56 and 120 (every screen tile width of a pass, one pass and several, full
@@ -147,7 +149,7 @@ void plant(qw::PackedWeight& head, const std::vector<std::uint16_t>& x) {
 
 // The head's dequantized FP32 values of one row, as the Op decodes them (FP8 code times the BF16 row scale, or the
 // q8 code times its group's binary16 scale, each one rounded FP32 product).
-std::vector<float> row_values(const qw::PackedWeight& head, int row) {
+std::vector<float> row_values(const qw::PackedWeight& head, int row, int kK = ::kK) {
     std::vector<float> w(kK);
     if (head.weight.qtype == QType::NVFP4) {
         // The documented decode: the E2M1 code (low nibble first) times its block's E4M3 scale (the stored
@@ -296,6 +298,34 @@ void check_fit(const std::string& label, const qw::PackedWeight& head, const Wei
     }
 }
 
+// The fit at a narrower width: every row and group of a `rows` x `k` head.
+void check_fit_width(const std::string& label, qw::PackedWeight packed, int rows, int k) {
+    DevicePackedWeight head_buffer(std::move(packed));
+    const Weight head = head_buffer.view();
+    DeviceBuffer storage(ops::screened_head_screen_bytes(rows, k));
+    const Weight screen = ops::screened_head_screen(storage.p, rows, k);
+    ops::screened_head_fit(head, screen, nullptr);
+    cuda_synchronize();
+    const int groups  = k / 64;
+    const auto codes  = from_device<std::uint8_t>(screen.qdata, static_cast<std::size_t>(rows) * (k / 4));
+    const auto scales = from_device<std::uint16_t>(screen.scales, static_cast<std::size_t>(rows) * groups);
+    for (int row = 0; row < rows; ++row) {
+        const std::vector<float> w = row_values(head_buffer.host, row, k);
+        for (int group = 0; group < groups; ++group) {
+            std::uint8_t want[16];
+            std::uint16_t want_scale = 0;
+            fit_group(w.data() + group * 64, want, want_scale);
+            const std::size_t at = static_cast<std::size_t>(row) * (k / 4) + group * 16;
+            if (!std::equal(want, want + 16, codes.begin() + static_cast<std::ptrdiff_t>(at)) ||
+                scales[static_cast<std::size_t>(row) * groups + group] != want_scale) {
+                fail(label + ": fit row " + std::to_string(row) + " group " + std::to_string(group));
+                return;
+            }
+        }
+    }
+    failures += head_buffer.verify_preserved(label + " head");
+}
+
 // ---- The top sixteen
 
 struct Exact {
@@ -361,8 +391,8 @@ void check_head(const std::string& label, qw::PackedWeight packed, const std::ve
     plant(packed, x_bits);
     DevicePackedWeight head_buffer(std::move(packed));
     const Weight head = head_buffer.view();
-    DeviceBuffer screen_storage(ops::screened_head_wide_screen_bytes(kRows));
-    const Weight screen = ops::screened_head_wide_screen(screen_storage.p, kRows);
+    DeviceBuffer screen_storage(ops::screened_head_screen_bytes(kRows, kK));
+    const Weight screen = ops::screened_head_screen(screen_storage.p, kRows, kK);
     ops::screened_head_fit(head, screen, nullptr);
     cuda_synchronize();
     check_fit(label, head_buffer.host, screen);
@@ -486,6 +516,13 @@ INFERNIX_OP_TEST(screened_head_topk) {
         nvfp4_divisor.weight_scale_divisor = 81.0F;
         nvfp4_divisor.input_scale_divisor  = 1.0F;
         check_head("nvfp4 divisor head", qw::make_patterned_weight(QType::NVFP4, kRows, kK, 0x44U, nvfp4_divisor), x);
+        // A load-time fit at screened_head_top's widths (Flash-Next's 2,560, Qwen4-35B-A3B's 2,048).
+        for (const int k : {2560, 2048}) {
+            const std::string at = " at " + std::to_string(k);
+            check_fit_width("fp8 row head" + at, qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, 512, k, 0x51U), 512, k);
+            check_fit_width("q8 head" + at, qw::make_patterned_weight(QType::Q8_G32_FP16, 512, k, 0x52U, q8), 512, k);
+            check_fit_width("nvfp4 head" + at, qw::make_patterned_weight(QType::NVFP4, 512, k, 0x53U, nvfp4), 512, k);
+        }
     } catch (const std::exception& error) {
         std::cerr << "screened_head_topk: " << error.what() << '\n';
         return 1;

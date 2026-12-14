@@ -293,6 +293,7 @@ struct HeadView {
     HeadRows kind;
     std::int32_t pitch; // a row's code bytes (q8: its padded K; NVFP4: K / 2)
     float alpha = 1.0f; // NVFP4: the matrix coefficient (nvfp4_a16_alpha)
+    std::int32_t k = kK; // the head's width (NVFP4: its block scales' row stride)
 };
 
 __device__ __forceinline__ float fp8_value(std::uint8_t code) {
@@ -311,7 +312,7 @@ __device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int
     if (h.kind == HeadRows::Nvfp4) {
         const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint32_t*>(h.codes + row * h.pitch + k / 2));
         const float scale          = detail::decode_nvfp4_e4m3(static_cast<const std::uint8_t*>(
-            h.scales)[detail::nvfp4_scale_byte_offset(static_cast<int>(row), k / 16, kK)]);
+            h.scales)[detail::nvfp4_scale_byte_offset(static_cast<int>(row), k / 16, h.k)]);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float2 pair = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed >> (8 * j)));
@@ -433,8 +434,9 @@ __global__ void __launch_bounds__(kSelectThreads) wide_topk_kernel(TopkParams p)
 struct FitParams {
     HeadView head;
     std::int32_t rows;
-    std::uint8_t* codes; // [R, 1,280]
-    __half* scales;      // [R, 80]
+    std::int32_t groups;  // K / 64 (80, 40 or 32)
+    std::uint8_t* codes;  // [R, K / 4]
+    __half* scales;       // [R, K / 64]
 };
 
 constexpr int kSweep = 29; // the group's max-abs times 0.300, 0.325, ..., 1.000
@@ -463,9 +465,9 @@ __device__ __forceinline__ float q2_error(const float (&w)[64], float scale) {
 
 __global__ void __launch_bounds__(128) wide_fit_kernel(FitParams p) {
     const std::int64_t task = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (task >= static_cast<std::int64_t>(p.rows) * kKGroups) { return; }
-    const std::int64_t row = task / kKGroups;
-    const int group        = static_cast<int>(task % kKGroups);
+    if (task >= static_cast<std::int64_t>(p.rows) * p.groups) { return; }
+    const std::int64_t row = task / p.groups;
+    const int group        = static_cast<int>(task % p.groups);
     float w[64];
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
@@ -515,7 +517,7 @@ __global__ void __launch_bounds__(128) wide_fit_kernel(FitParams p) {
     }
     // The codes at the chosen scale, and the scale stretched by sqrt(|w|^2 / <w, w_hat>) (w_hat = codes * scale).
     const float reciprocal = q2_reciprocal(scale);
-    std::uint8_t* out = p.codes + row * kScreenCodeBytes + group * 16;
+    std::uint8_t* out = p.codes + row * (p.groups * 16) + group * 16;
     float overlap     = 0.0f;
 #pragma unroll
     for (int b = 0; b < 16; ++b) {
@@ -533,46 +535,49 @@ __global__ void __launch_bounds__(128) wide_fit_kernel(FitParams p) {
         const float candidate = __fmul_rn(scale, __fsqrt_rn(__fdiv_rn(energy, overlap)));
         if (isfinite(__half2float(__float2half_rn(candidate)))) { stretched = candidate; }
     }
-    p.scales[row * kKGroups + group] = __float2half_rn(stretched);
+    p.scales[row * p.groups + group] = __float2half_rn(stretched);
 }
 
 // ---- Host side
 
 void require(bool condition, const std::string& message) {
-    if (!condition) { throw std::invalid_argument("screened_head (5,120-wide): " + message); }
+    if (!condition) { throw std::invalid_argument("screened_head (fit, top sixteen): " + message); }
 }
 
 bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
 
 std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-HeadView head_view(const Weight& head) {
+// The head [R, k]: the top sixteen's at 5,120, the fit's at any screened_head_fit_width.
+HeadView head_view(const Weight& head, std::int32_t k) {
+    const std::string shape = "[R, " + std::to_string(k) + "]";
     if (head.qtype == QType::NVFP4) {
-        require(head.layout == QuantLayout::BlockScaleK16M128x4 && head.k == kK,
-                "an NVFP4 head must be block_scale_k16_m128x4 [R, 5120]");
-        (void)detail::validate_nvfp4_weight(head, "screened_head (5,120-wide) NVFP4 head");
-        return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Nvfp4, kK / 2,
-                detail::nvfp4_a16_alpha(head)};
+        require(head.layout == QuantLayout::BlockScaleK16M128x4 && head.k == k && k % 64 == 0,
+                "an NVFP4 head must be block_scale_k16_m128x4 " + shape);
+        (void)detail::validate_nvfp4_weight(head, "screened_head NVFP4 head");
+        return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Nvfp4, k / 2,
+                detail::nvfp4_a16_alpha(head), k};
     }
     if ((head.qtype == QType::FP8_E4M3FN_ROW_BF16 || head.qtype == QType::FP8_E4M3FN_ROW_F32) &&
-        head.layout == QuantLayout::RowScale && head.k == kK && head.padded_shape[1] == kK && head.qdata != nullptr &&
+        head.layout == QuantLayout::RowScale && head.k == k && head.padded_shape[1] == k && head.qdata != nullptr &&
         head.scales != nullptr && aligned16(head.qdata)) {
         return {static_cast<const std::uint8_t*>(head.qdata), head.scales,
-                head.qtype == QType::FP8_E4M3FN_ROW_BF16 ? HeadRows::Fp8Bf16 : HeadRows::Fp8F32, kK};
+                head.qtype == QType::FP8_E4M3FN_ROW_BF16 ? HeadRows::Fp8Bf16 : HeadRows::Fp8F32, k, 1.0f, k};
     }
-    require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.k == kK &&
-                head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= kK && head.qhigh == nullptr &&
+    require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.k == k &&
+                head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= k && head.qhigh == nullptr &&
                 head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-            "the head must be an FP8 row-scaled, row-split q8_g32_fp16 or NVFP4 [R, 5120]");
-    return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Q8, head.padded_shape[1]};
+            "the head must be an FP8 row-scaled, row-split q8_g32_fp16 or NVFP4 " + shape);
+    return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Q8, head.padded_shape[1], 1.0f, k};
 }
 
-void validate_wide_screen(const Weight& screen, std::int32_t rows) {
-    require(screen.qtype == QType::Q2_G64_FP16 && screen.layout == QuantLayout::RowSplit && screen.k == kK &&
-                screen.padded_shape[1] == kK && screen.n == rows && rows > 0 && rows % kItemRows == 0 &&
+void validate_screen(const Weight& screen, std::int32_t rows, std::int32_t k) {
+    require(screen.qtype == QType::Q2_G64_FP16 && screen.layout == QuantLayout::RowSplit && screen.k == k &&
+                screen.padded_shape[1] == k && screen.n == rows && rows > 0 && rows % kItemRows == 0 &&
                 screen.qdata != nullptr && screen.scales != nullptr && aligned16(screen.qdata) &&
                 aligned16(screen.scales),
-            "the screen must be a row-split q2_g64_fp16 [R, 5120] of the head's rows, R a multiple of 16");
+            "the screen must be a row-split q2_g64_fp16 [R, " + std::to_string(k) +
+                "] of the head's rows, R a multiple of 16");
 }
 
 // One CTA per SM, at most kMaxGrid: fixed per device, so a column's lists do not depend on the call.
@@ -614,33 +619,36 @@ void validate_topk_policy(const ScreenedHeadPolicy& policy) {
 
 } // namespace
 
-std::size_t screened_head_wide_screen_bytes(std::int32_t rows) {
-    if (rows <= 0 || rows % kItemRows != 0) {
-        throw std::invalid_argument("screened_head_wide_screen_bytes: rows must be a positive multiple of 16");
+std::size_t screened_head_screen_bytes(std::int32_t rows, std::int32_t width) {
+    if (rows <= 0 || rows % kItemRows != 0 || !screened_head_fit_width(width)) {
+        throw std::invalid_argument("screened_head_screen_bytes: rows a positive multiple of 16 and a screened width "
+                                    "(5,120, 2,560 or 2,048)");
     }
-    return align256(static_cast<std::size_t>(rows) * kScreenCodeBytes) +
-           align256(static_cast<std::size_t>(rows) * kScaleRowBytes);
+    return align256(static_cast<std::size_t>(rows) * (width / 4)) +
+           align256(static_cast<std::size_t>(rows) * (width / 64) * 2);
 }
 
-Weight screened_head_wide_screen(void* storage, std::int32_t rows) {
-    const std::size_t code_bytes = align256(static_cast<std::size_t>(rows) * kScreenCodeBytes);
-    if (storage == nullptr || !aligned16(storage) || rows <= 0 || rows % kItemRows != 0) {
-        throw std::invalid_argument("screened_head_wide_screen: aligned storage and rows a positive multiple of 16");
+Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width) {
+    if (storage == nullptr || !aligned16(storage) || rows <= 0 || rows % kItemRows != 0 ||
+        !screened_head_fit_width(width)) {
+        throw std::invalid_argument("screened_head_screen: aligned storage, rows a positive multiple of 16 and a "
+                                    "screened width (5,120, 2,560 or 2,048)");
     }
+    const std::size_t code_bytes = align256(static_cast<std::size_t>(rows) * (width / 4));
     Weight w;
     w.payload         = storage;
-    w.payload_bytes   = screened_head_wide_screen_bytes(rows);
+    w.payload_bytes   = screened_head_screen_bytes(rows, width);
     w.qtype           = QType::Q2_G64_FP16;
     w.group_size      = 64;
     w.ndim            = 2;
     w.shape[0]        = rows;
-    w.shape[1]        = kK;
+    w.shape[1]        = width;
     w.padded_shape[0] = rows;
-    w.padded_shape[1] = kK;
+    w.padded_shape[1] = width;
     w.qdata           = storage;
     w.scales          = static_cast<const std::uint8_t*>(storage) + code_bytes;
     w.n               = rows;
-    w.k               = kK;
+    w.k               = width;
     w.group           = 64;
     w.layout          = QuantLayout::RowSplit;
     w.scale_dtype     = DType::FP16;
@@ -648,13 +656,15 @@ Weight screened_head_wide_screen(void* storage, std::int32_t rows) {
 }
 
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream) {
-    const HeadView view = head_view(head);
-    validate_wide_screen(screen, head.n);
+    require(screened_head_fit_width(head.k), "the head's width must be 5,120, 2,560 or 2,048");
+    const HeadView view = head_view(head, head.k);
+    validate_screen(screen, head.n, head.k);
     const FitParams p{.head   = view,
                       .rows   = head.n,
+                      .groups = head.k / 64,
                       .codes  = static_cast<std::uint8_t*>(const_cast<void*>(screen.qdata)),
                       .scales = static_cast<__half*>(const_cast<void*>(screen.scales))};
-    const std::int64_t tasks = static_cast<std::int64_t>(head.n) * kKGroups;
+    const std::int64_t tasks = static_cast<std::int64_t>(head.n) * p.groups;
     wide_fit_kernel<<<static_cast<unsigned>((tasks + 127) / 128), 128, 0, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -671,9 +681,9 @@ void screened_head_topk(const Tensor& x, const Weight& head, const Weight& scree
                         const ScreenedHeadPolicy& policy, Tensor& candidate_ids, Tensor& candidate_scores,
                         WorkspaceArena& workspace, cudaStream_t stream) {
     validate_topk_policy(policy);
-    const HeadView view = head_view(head);
+    const HeadView view = head_view(head, kK);
     const std::int32_t R = head.n;
-    validate_wide_screen(screen, R);
+    validate_screen(screen, R, kK);
     require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == kK && x.ne[2] == 1 &&
                 x.ne[3] == 1 && x.ne[1] >= 1 && aligned16(x.data),
             "x must be contiguous, aligned BF16 [5120, T] with T >= 1");

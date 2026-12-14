@@ -497,10 +497,12 @@ int main() {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
                                   KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                                   KvCacheStorage::Q4KeyVq2Value}) {
-                const bool measured = dense == DenseKernels::Mxfp8 && kv != KvCacheStorage::BFloat16;
+                // NVIDIA NVFP4 Dense8 (Q8 dense, 4-bit expert activations, its screen fitted at load) since 2026-12-14.
+                const bool measured = (dense == DenseKernels::Mxfp8 || (dense == DenseKernels::Q8 && a4)) &&
+                                      kv != KvCacheStorage::BFloat16;
                 failures += check(q::fast_path_qualified(FastPath::ScreenedLmHead, {dense, a4, kv}) == measured,
-                                  "screened-lm-head is qualified on FP4-Local (16- and 4-bit expert activations) with "
-                                  "INT8 KV and below only");
+                                  "screened-lm-head is qualified on FP4-Local (16- and 4-bit expert activations) and "
+                                  "NVIDIA NVFP4 Dense8 with INT8 KV and below only");
             }
         }
     }
