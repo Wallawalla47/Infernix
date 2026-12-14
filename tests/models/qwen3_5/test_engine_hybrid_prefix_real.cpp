@@ -1951,6 +1951,52 @@ int exercise_admission_cutoff(const char* artifact) {
     return failures;
 }
 
+// Candidates RX-290 and RX-292, the Engine API's own rules. A prompt is bound to the Engine that prepared it: another
+// Engine of the same artifact refuses it before use (the payload's family matched, so it was once accepted, and an
+// Engine of another tokenizer or template would have run it silently). await_admission is valid on a stream-consumed
+// handle only, also on a zero-output request the facade answers without queueing it (once accepted on an aggregate
+// one).
+int exercise_api_contract(const char* artifact) {
+    infernix::EngineOptions options =
+        hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    int failures    = 0;
+    const auto fail = [&](const std::string& message) {
+        std::cerr << "api-contract: " << message << '\n';
+        ++failures;
+    };
+    infernix::PreparedPrompt foreign;
+    {
+        infernix::Engine first = infernix::test::start_engine(options);
+        foreign                = first.prepare_tokens(synthetic_tokens(64, 61));
+        first.stop();
+    }
+    infernix::Engine engine = infernix::test::start_engine(options);
+    try {
+        (void)engine.submit(std::move(foreign), greedy(4));
+        fail("a prompt another Engine prepared was accepted");
+    } catch (const std::invalid_argument&) {}
+    DiscardOutput sink;
+    infernix::GenerationHandle aggregate = engine.submit(engine.prepare_tokens(synthetic_tokens(64, 62)), greedy(0));
+    try {
+        (void)aggregate.await_admission({}, std::chrono::steady_clock::now());
+        fail("await_admission was accepted on an aggregate zero-output handle");
+    } catch (const std::invalid_argument&) {}
+    if (aggregate.wait().finish_reason != infernix::FinishReason::OutputLimit) {
+        fail("the aggregate zero-output request did not end at its output limit");
+    }
+    infernix::GenerationHandle streaming = engine.submit(engine.prepare_tokens(synthetic_tokens(64, 63)), greedy(0),
+                                                         infernix::OutputConsumerMode::Streaming);
+    if (!streaming.await_admission({}, std::chrono::steady_clock::now())) {
+        fail("a streaming zero-output request did not settle at once");
+    }
+    (void)streaming.wait(&sink);
+    if (failures == 0) {
+        std::cout << "api-contract: a foreign prompt and an aggregate handle's await_admission were refused\n";
+    }
+    return failures;
+}
+
 // Candidates EA-06: a host allocation failure in the queue expiry sweep (testing::EngineFaultSite::ExpirySweep) once
 // took requests out of the queue before failing, so their clients waited for ever. Two queued requests that expire
 // together, the fault armed: every client (the running one too) is answered, within seconds.
@@ -2222,7 +2268,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
     }
     const char* selected            = std::getenv("INFERNIX_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 32> kScenarios{"all",
+    constexpr std::array<std::string_view, 33> kScenarios{"all",
                                                           "decision-lanes",
                                                           "pair-window",
                                                           "pair-window-restore",
@@ -2235,6 +2281,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
                                                           "next-turn-reproducible",
                                                           "next-turn-fault",
                                                           "admission-cutoff",
+                                                          "api-contract",
                                                           "expiry-fault",
                                                           "completion-monitor",
                                                           "issue29",
@@ -2313,6 +2360,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
         if (all || scenario == "next-turn-reproducible") { failures += exercise_next_turn(artifact, true); }
         if (all || scenario == "next-turn-fault") { failures += exercise_next_turn_fault(artifact); }
         if (all || scenario == "admission-cutoff") { failures += exercise_admission_cutoff(artifact); }
+        if (all || scenario == "api-contract") { failures += exercise_api_contract(artifact); }
         if (all || scenario == "completion-monitor") { failures += exercise_completion_monitor(artifact); }
         // The fault fails its own Engine (as any host allocation failure on the worker does).
         if (all || scenario == "expiry-fault") { failures += exercise_expiry_fault(artifact); }

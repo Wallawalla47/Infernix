@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -237,6 +238,9 @@ public:
     // Rendered by the chat template (Engine::prepare), not raw tokens (prepare_tokens): --dynamic-ablation's gate
     // reads it (ResolvedExecutionOptions::templated_thinking).
     bool templated = false;
+    // The Engine that prepared it (Engine::Impl::identity): its token ids, positions and media come from that Engine's
+    // tokenizer, template and frontend, which another Engine of the same family need not share (candidates RX-290).
+    std::uint64_t origin = 0;
     Value value;
 };
 
@@ -366,6 +370,78 @@ bool GenerationHandle::await_admission(const CancellationView& cancellation,
     return impl_->await_admission(cancellation, until);
 }
 
+namespace {
+
+// Each Engine's identity, which its prepared prompts carry (PreparedPrompt::Impl::origin).
+std::atomic<std::uint64_t> g_engine_identities{0};
+
+// The lossless ops' noise seed and scale are __constant__ symbols, one copy per device context (ops/lossless/noise.cuh),
+// which every lossless kernel launched on the device reads. A lossless Engine claims its device's setting before it
+// writes it; while one holds a claim, another whose setting differs is refused before it changes anything, so it
+// cannot alter a running Engine's arithmetic, even when its own load fails later (candidates RX-291). Engines of the
+// same setting share the claim; the last to end releases it.
+class LosslessNoiseClaim {
+public:
+    LosslessNoiseClaim() = default;
+
+    explicit LosslessNoiseClaim(const EngineOptions& options) {
+        if (!options.lossless) { return; }
+        // With no seed every unit rounds to nearest: the units and the scale then change nothing.
+        const Setting setting = options.lossless_noise_seed == 0
+                                    ? Setting{}
+                                    : Setting{options.lossless_noise_seed, options.lossless_noise_units,
+                                              options.lossless_noise_scale};
+        std::lock_guard lock(mutex());
+        auto& [held, holders] = claims()[options.device];
+        if (holders != 0 && !(held == setting)) {
+            throw std::invalid_argument(
+                "another lossless Engine on device " + std::to_string(options.device) +
+                " runs a different noise setting (--lossless-noise-*): the lossless ops' noise is set per device, "
+                "so stop that Engine first or use the same setting");
+        }
+        if (holders == 0) {
+            ops::lossless_set_noise(setting.seed, setting.units, setting.scale);
+            held = setting;
+        }
+        ++holders;
+        device_ = options.device;
+    }
+
+    LosslessNoiseClaim(const LosslessNoiseClaim&)            = delete;
+    LosslessNoiseClaim& operator=(const LosslessNoiseClaim&) = delete;
+
+    ~LosslessNoiseClaim() {
+        if (!device_) { return; }
+        std::lock_guard lock(mutex());
+        if (const auto found = claims().find(*device_); found != claims().end() && --found->second.holders == 0) {
+            claims().erase(found);
+        }
+    }
+
+private:
+    struct Setting {
+        std::uint64_t seed  = 0;
+        std::uint32_t units = 0;
+        float scale         = 1.0F;
+        bool operator==(const Setting&) const = default;
+    };
+    struct Claim {
+        Setting setting;
+        std::uint32_t holders = 0;
+    };
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::map<int, Claim>& claims() {
+        static std::map<int, Claim> c;
+        return c;
+    }
+    std::optional<int> device_;
+};
+
+} // namespace
+
 class Engine::Impl {
 public:
     using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
@@ -384,12 +460,19 @@ public:
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
 
+    const std::uint64_t identity = g_engine_identities.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    // A prompt this Engine prepared; another Engine's, even of the same family, is refused before it is used.
+    void check_origin(const PreparedPrompt::Impl& prompt) const {
+        if (prompt.origin != identity) { throw std::invalid_argument("PreparedPrompt was prepared by another Engine"); }
+    }
+
     // The core's prepared prompt, taken from the facade's variant.
     template <class CoreState>
     static auto take_prompt(PreparedPrompt::Impl::Value& value) {
         using Prompt = typename CoreState::element_type::PreparedPrompt;
         if (!std::holds_alternative<Prompt>(value)) {
-            throw std::invalid_argument("PreparedPrompt was prepared by another model family's Engine");
+            throw std::logic_error("PreparedPrompt of another model family passed its origin check");
         }
         return std::move(std::get<Prompt>(value));
     }
@@ -398,14 +481,8 @@ public:
                   std::shared_ptr<runtime::expert_offload::HostSlotPool> slot_pool = nullptr,
                   const std::shared_ptr<runtime::ModelShelf>& shelf                = nullptr)
         : options(normalize(std::move(engine_options))),
-          device(initialize_device(options)) {
+          device(initialize_device(options)), noise_claim(options) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        // The lossless ops' rounding mode is process-wide device state: every lossless Engine sets it, so
-        // a noise twin never leaks into a later lossless run.
-        if (options.lossless) {
-            ops::lossless_set_noise(options.lossless_noise_seed, options.lossless_noise_units,
-                                    options.lossless_noise_scale);
-        }
         if (architecture == models::Architecture::Inkling2Loop) {
             auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
             options             = std::move(constructed.options);
@@ -558,6 +635,8 @@ public:
     models::Architecture architecture = models::Architecture::Qwen3_5; // set by normalize
     EngineOptions options;
     DeviceContext device;
+    // Before the instances and the core, so it is released after their last kernel.
+    LosslessNoiseClaim noise_claim;
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4Instance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
@@ -712,6 +791,7 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
         const PromptPreparationStats preparation = prepared.preparation_stats();
         auto impl       = std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode, std::move(prepared));
         impl->templated = true;
+        impl->origin    = impl_->identity;
         return PreparedPrompt(std::move(impl));
     });
 }
@@ -733,8 +813,9 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
             throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
         }
         const PromptPreparationStats preparation = prepared.preparation_stats();
-        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-            info, preparation, SamplingMode::Thinking, std::move(prepared)));
+        auto impl   = std::make_unique<PreparedPrompt::Impl>(info, preparation, SamplingMode::Thinking, std::move(prepared));
+        impl->origin = impl_->identity;
+        return PreparedPrompt(std::move(impl));
     });
 }
 
@@ -868,6 +949,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw std::logic_error("submit requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
+    impl_->check_origin(*prompt.impl_);
     if (observation.live_timings) { observation.phase_timings = true; }
     if (consumer_mode != OutputConsumerMode::Streaming &&
         (observation.live_timings || observation.prompt_progress)) {
@@ -922,8 +1004,12 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                 return std::move(result);
             }
 
-            // Answered on submit: no queue, so no admission to wait for.
-            bool await_admission(const CancellationView&, std::chrono::steady_clock::time_point) const noexcept {
+            // Answered on submit: no queue, so no admission to wait for; valid on a stream-consumed handle only, as on
+            // a queued one (candidates RX-292).
+            bool await_admission(const CancellationView&, std::chrono::steady_clock::time_point) const {
+                if (consumer_mode != OutputConsumerMode::Streaming) {
+                    throw std::invalid_argument("await_admission requires a stream-consumed submission");
+                }
                 return true;
             }
         } immediate{.consumer_mode = consumer_mode};

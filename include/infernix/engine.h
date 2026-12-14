@@ -180,6 +180,8 @@ public:
            OutputConsumerMode consumer_mode                       = OutputConsumerMode::Aggregate,
            GenerationObservationOptions observation               = {},
            std::chrono::steady_clock::time_point pending_deadline = {});
+    // (submit and generate take a prompt this Engine prepared: another Engine's, even of the same artifact, is
+    // refused with std::invalid_argument.)
 
     GenerationResult generate(PreparedPrompt prompt, RequestOptions options,
                               OutputSink* sink                     = nullptr,

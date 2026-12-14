@@ -533,7 +533,9 @@ dtypes, off by at most one unit in the last place at every rounding and by nothi
 from the route is the model's own sensitivity to rounding, the noise floor of every route measured against it.
 `infernix_lossless_linear_test` checks it against the exact oracle: every output one of its exact
 value's two neighbours, as often away from zero as the discarded fractions predict, the same bits for
-one seed. Inkling 2's operations (2026-11-29, `LosslessNoiseUnit::Inkling2`) take it at every rounding of
+one seed. The setting is device state shared by the process's lossless Engines on that device: while one holds it,
+an Engine of another setting is refused before it changes anything (certify runs each capture in its own process).
+Inkling 2's operations (2026-11-29, `LosslessNoiseUnit::Inkling2`) take it at every rounding of
 `lossless_inkling2.cu` (its binary32 and BF16 roundings through `noise_scalar.cuh`): a product's, a sum's and a
 BF16 rounding's residual exact in binary64, a quotient's the exact remainder over the divisor, a root's and a
 function's from their binary64 or double-double values (`cr_tanh`'s two short cuts, below 2^-13 and beyond 9.1,

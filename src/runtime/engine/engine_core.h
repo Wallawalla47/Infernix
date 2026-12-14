@@ -2442,6 +2442,21 @@ private:
                     publish_runtime_stats();
                     return true;
                 }
+                // Likewise a fresh request its client cancelled since the sweep (while this cycle planned and inspected
+                // sources): it leaves the queue now, before a reservation is charged or its GenerationStart published,
+                // as the sweep would have taken it (candidates RX-293).
+                if (!restoring && request->cancelled.load(std::memory_order_acquire)) {
+                    trace_admission(*request, decision, "cancelled before its binding");
+                    admission_decision_.reset();
+                    {
+                        std::lock_guard lock(queue_mutex_);
+                        std::erase(pending_, request);
+                    }
+                    complete_detached_cancelled(request);
+                    request_admission_check();
+                    publish_runtime_stats();
+                    return true;
+                }
                 auto reservation           = instance_.program->start_binding(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,

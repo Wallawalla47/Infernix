@@ -350,6 +350,50 @@ void late_binding(const std::filesystem::path& artifact, infernix::SpeculativeBa
     std::cout << "late binding: timed out before its binding; the next request ran\n";
 }
 
+// RX-293: a fresh request its client cancels after the worker's sweep and before its binding leaves the queue without
+// binding: no reservation and no GenerationStart. The binding hook cancels it once (the client's cancellation view)
+// and holds the worker until the client has marked it; an ordinary request then runs.
+std::atomic<bool> g_cancel_at_binding{false};
+std::atomic<bool> g_client_cancelled{false};
+
+void cancel_at_binding() {
+    if (g_cancel_at_binding.exchange(false)) {
+        g_client_cancelled = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+}
+
+struct StartRecorder final : infernix::OutputSink {
+    bool started = false;
+    void start(infernix::GenerationStart) override { started = true; }
+    void progress(infernix::PromptProgress) override {}
+    void timing(infernix::GenerationTimingObservation) override {}
+    void publish(infernix::OutputDelta) override {}
+    void tool_call(infernix::ToolCallDelta) override {}
+};
+
+void late_cancel(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
+    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, selected));
+    infernix::runtime::testing::fresh_binding_hook().store(&cancel_at_binding);
+    const infernix::test::ScopeExit clear([] { infernix::runtime::testing::fresh_binding_hook().store(nullptr); });
+    const auto prompt = [&] {
+        std::vector<infernix::TokenId> tokens(kPromptTokens, 198);
+        return engine.prepare_tokens(std::move(tokens));
+    };
+    g_client_cancelled = false;
+    g_cancel_at_binding = true;
+    StartRecorder recorder;
+    auto handle = engine.submit(prompt(), request(4), infernix::OutputConsumerMode::Streaming);
+    const auto result =
+        handle.wait(&recorder, infernix::CancellationView([] { return g_client_cancelled.load(); }));
+    require(!g_cancel_at_binding.load(), "the binding hook was not reached");
+    require(result.finish_reason == infernix::FinishReason::Cancelled, "a request cancelled before its binding did not end cancelled");
+    require(!recorder.started, "a request cancelled before its binding was bound and published its GenerationStart");
+    const auto next = engine.submit(prompt(), request(4)).wait();
+    require(!next.generated_token_ids.empty(), "a request did not run after the cancelled one");
+    std::cout << "late cancel: cancelled before its binding without a GenerationStart; the next request ran\n";
+}
+
 void shutdown_paused(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
     std::cout << "shutdown with a paused request\n";
     auto engine = std::make_unique<infernix::Engine>(infernix::test::start_engine(engine_options(artifact, selected)));
@@ -854,11 +898,12 @@ INFERNIX_REAL_TEST(preemption) {
         require(scenario == "all" || scenario == "replay" || scenario == "cancel-paused" ||
                     scenario == "cancel-replay" || scenario == "cache-replay" || scenario == "fairness" ||
                     scenario == "cache-fairness" || scenario == "conversations" || scenario == "shutdown-paused" ||
-                    scenario == "late-binding",
+                    scenario == "late-binding" || scenario == "late-cancel",
                 "INFERNIX_PREEMPTION_REAL_SCENARIO must be all, replay, cancel-paused, "
                 "cancel-replay, cache-replay, fairness, cache-fairness, conversations, shutdown-paused or late-binding");
         if (scenario == "all" || scenario == "shutdown-paused") { shutdown_paused(artifact, selected); }
         if (scenario == "all" || scenario == "late-binding") { late_binding(artifact, selected); }
+        if (scenario == "all" || scenario == "late-cancel") { late_cancel(artifact, selected); }
         if (scenario == "all" || scenario == "replay") { exercise(artifact, selected, backend_name); }
         if (scenario == "all" || scenario == "cancel-paused") {
             exercise(artifact, selected, backend_name, CancelStage::Paused);

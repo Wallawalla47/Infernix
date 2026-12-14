@@ -922,8 +922,10 @@ struct EngineOptions {
     // The noise twin (IQS-2's noise floor, docs/maintainer/model-quality.md §6): nonzero makes every
     // rounding of the lossless route (or the design reference) a stochastic rounding of the same exact value,
     // seeded by this value: an ideal BF16 implementation off by at most one unit in the last place at each
-    // rounding. CausalScoring with `lossless` only; 0 (the default) is the lossless route itself. The rounding
-    // mode is process-wide device state, so one process runs one seed.
+    // rounding. CausalScoring with `lossless` only; 0 (the default) is the lossless route itself. The seed,
+    // groups and scale are device state shared by the process's lossless Engines on that device: while one
+    // holds a setting (until it and every handle of it ends), a lossless Engine with another is refused with
+    // std::invalid_argument before it changes anything; Engines of the same setting share it.
     std::uint64_t lossless_noise_seed  = 0;
     // The attribution of the noise (ops::LosslessNoiseUnit): the bit mask of the operation groups the noise
     // applies to (default all) and its strength in (0, 1] (default full), both with a nonzero seed only.

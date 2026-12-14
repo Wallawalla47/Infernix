@@ -11,7 +11,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 INFERNIX_REAL_TEST(lossless) {
@@ -55,6 +57,32 @@ INFERNIX_REAL_TEST(lossless) {
         std::cerr << "FAIL a repeated lossless score differs\n";
         return 1;
     }
+    // Candidates RX-291: the lossless noise is set per device, so a second lossless Engine on this device with
+    // another setting (a noise twin) is refused before it changes it, and this Engine's scores keep their bits.
+    // Whatever ends the twin's start (on the old code a second 27B could run out of memory after writing the
+    // noise), this Engine's bits are compared.
+    infernix::EngineOptions twin = options;
+    twin.lossless_noise_seed     = 7;
+    {
+        bool refused = false;
+        try {
+            (void)infernix::test::start_engine(twin);
+        } catch (const std::invalid_argument& error) {
+            refused = std::string(error.what()).find("noise") != std::string::npos;
+            if (!refused) { std::cerr << "the twin's start failed: " << error.what() << "\n"; }
+        } catch (const std::exception& error) {
+            std::cerr << "the twin's start failed: " << error.what() << "\n";
+        }
+        const infernix::ScoreResult after = engine.score_tokens(tokens, 1, {.top_k = kTop});
+        if (after.logprobs != full.logprobs || after.top_ids != full.top_ids) {
+            std::cerr << "FAIL a noise twin's start changed this Engine's lossless scores\n";
+            return 1;
+        }
+        if (!refused) {
+            std::cerr << "FAIL a lossless Engine of another noise setting was not refused beside this one\n";
+            return 1;
+        }
+    }
     for (const float v : full.logprobs) {
         if (!std::isfinite(v) || v > 0.0F) {
             std::cerr << "FAIL lossless scoring returned an invalid log-probability\n";
@@ -89,6 +117,32 @@ INFERNIX_REAL_TEST(lossless) {
         std::cerr << "FAIL the repeated text is predicted poorly (mean log-probability " << mean << ")\n";
         return 1;
     }
+    // One after another the settings take turns: once this Engine ends the twin starts and scores, and once the
+    // twin ends a new lossless Engine gives this one's bits again (the claim ends with its Engine and the next
+    // holder writes its own setting).
+    engine.stop();
+    { const infernix::Engine ended = std::move(engine); }
+    std::vector<float> twin_logprobs;
+    {
+        infernix::Engine noisy = infernix::test::start_engine(twin);
+        twin_logprobs          = noisy.score_tokens(tokens, 1, {.top_k = kTop}).logprobs;
+        noisy.stop();
+    }
+    std::size_t moved = 0;
+    for (std::size_t i = 0; i < twin_logprobs.size() && i < full.logprobs.size(); ++i) {
+        moved += twin_logprobs[i] != full.logprobs[i] ? 1U : 0U;
+    }
+    {
+        infernix::Engine again = infernix::test::start_engine(options);
+        const infernix::ScoreResult back = again.score_tokens(tokens, 1, {.top_k = kTop});
+        if (back.logprobs != full.logprobs || back.top_ids != full.top_ids) {
+            std::cerr << "FAIL a lossless Engine after a noise twin does not give the route's bits\n";
+            return 1;
+        }
+        again.stop();
+    }
+    std::cout << "lossless: the twin (seed 7) ran after the reference ended, " << moved << " of "
+              << full.logprobs.size() << " log-probabilities moved; the route's bits returned after it\n";
     std::cout << "lossless: deterministic and width-invariant over " << tokens.size() << " tokens\n";
     return 0;
 }
