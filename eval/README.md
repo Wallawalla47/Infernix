@@ -266,9 +266,11 @@ The sample-retention policy is recorded in the manifest. API keys and known secr
 redacted from coordinator events and task snapshots, and from the error text stored in
 `state.json`, `job-result.json` and `summary.json`.
 
-The server wrappers (`eval/run_qwen3_8_27b_*.sh`) treat `/health` as ready only while the server
-process they started is alive, and stop when it has exited. They still use the configured port
-18080, so another healthy listener there before the start is refused.
+The server wrappers (`eval/run_qwen3_8_27b_*.sh`, helpers in `eval/serve_child.sh`) start each
+server on a free port of its own and run the evaluation with a copy of the config whose
+`127.0.0.1:18080` endpoint points there (kept beside the server log). The server counts as ready
+only while the process they started is alive, its own log says it is listening on that port and
+`/health` answers there; they stop when it exits first.
 
 ## Historical Qwen3.6-27B reasoning profile
 

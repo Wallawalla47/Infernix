@@ -50,7 +50,7 @@ def bash_command(stubs: Path, script: Path, args: list[str]) -> list[str]:
 
 @unittest.skipIf(BASH is None, "bash is not available")
 class ServerWrapperTest(unittest.TestCase):
-    """RX-214: a dead server child must never be reported ready by another listener."""
+    """RX-214: only the server child the wrapper started, listening on its own port, counts as ready."""
 
     WRAPPERS = (
         ("run_qwen3_8_27b_nvfp4_reasoning.sh", "qwen3_8_27b_nvfp4.ninfer",
@@ -61,21 +61,36 @@ class ServerWrapperTest(unittest.TestCase):
          "qwen3_8_27b_nvfp4_gpqa_budgets.yaml", ["8k"]),
     )
 
-    def run_wrapper(self, script, artifact, config, args):
+    DEAD = "#!/usr/bin/env bash\nsleep 0.3\nexit 17\n"
+    # Alive for a while but never listening, then gone.
+    UNBOUND = "#!/usr/bin/env bash\nsleep 3\nexit 17\n"
+    # Listens on the port it is given until the wrapper stops it.
+    LISTENING = """#!/usr/bin/env bash
+port=""
+while [ $# -gt 0 ]; do if [ "$1" = "--port" ]; then port="$2"; fi; shift; done
+echo "listening on http://127.0.0.1:${port} | model qwen3.8-27b | auth disabled"
+exec sleep 30
+"""
+
+    def run_wrapper(self, script, artifact, config, args, server=DEAD):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             stubs = root / "stubs"
             marker = root / "eval-ran"
             copy_script(REPO / "eval" / script, repo / "eval" / script)
-            write_executable(repo / "build" / "apps" / "infernix-serve",
-                             "#!/usr/bin/env bash\nsleep 0.3\nexit 17\n")
+            write_executable(repo / "build" / "apps" / "infernix-serve", server)
+            copy_script(REPO / "eval" / "serve_child.sh", repo / "eval" / "serve_child.sh")
             (repo / "out").mkdir()
             (repo / "out" / artifact).write_text("x")
             (repo / "eval" / "configs").mkdir()
-            (repo / "eval" / "configs" / config).write_text("x")
-            write_executable(repo / "eval" / ".venv" / "bin" / "python",
-                             f'#!/usr/bin/env bash\necho ran >> "{posix(marker)}"\n')
+            (repo / "eval" / "configs" / config).write_text(
+                "endpoint:\n    base_url: http://127.0.0.1:18080/v1\n")
+            # The evaluation records the config it was given.
+            write_executable(repo / "eval" / ".venv" / "bin" / "python", f"""#!/usr/bin/env bash
+while [ $# -gt 0 ]; do if [ "$1" = "--config" ]; then cat "$2" >> "{posix(marker)}"; fi; shift; done
+echo ran >> "{posix(marker)}"
+""")
             # curl: nothing listens at the pre-start check; afterwards "another
             # listener" answers /health 2xx, slowly enough for the child to have died.
             write_executable(stubs / "curl", f"""#!/usr/bin/env bash
@@ -90,15 +105,32 @@ exit 0
                 bash_command(stubs, repo / "eval" / script, args),
                 capture_output=True, text=True, timeout=60,
             )
-            return done, marker.exists()
+            return done, marker.read_text() if marker.exists() else None
 
     def test_exited_server_with_foreign_healthy_listener_is_not_ready(self):
         for script, artifact, config, args in self.WRAPPERS:
             with self.subTest(script=script):
                 done, ran = self.run_wrapper(script, artifact, config, args)
-                self.assertFalse(ran, "evaluation ran against a listener that is not our server")
+                self.assertIsNone(ran, "evaluation ran against a listener that is not our server")
                 self.assertNotEqual(done.returncode, 0, done.stderr)
                 self.assertIn("exited before becoming ready", done.stderr)
+
+    def test_live_server_that_never_listens_is_not_ready(self):
+        for script, artifact, config, args in self.WRAPPERS:
+            with self.subTest(script=script):
+                done, ran = self.run_wrapper(script, artifact, config, args, server=self.UNBOUND)
+                self.assertIsNone(ran, "evaluation ran while our server was not listening")
+                self.assertNotEqual(done.returncode, 0, done.stderr)
+                self.assertIn("exited before becoming ready", done.stderr)
+
+    def test_evaluation_targets_the_servers_own_port(self):
+        for script, artifact, config, args in self.WRAPPERS:
+            with self.subTest(script=script):
+                done, ran = self.run_wrapper(script, artifact, config, args, server=self.LISTENING)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIsNotNone(ran, done.stderr)
+                self.assertNotIn(":18080", ran)
+                self.assertRegex(ran, r"base_url: http://127\.0\.0\.1:\d+/v1")
 
 
 @unittest.skipIf(BASH is None, "bash is not available")

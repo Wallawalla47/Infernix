@@ -2,6 +2,8 @@
 set -euo pipefail
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=serve_child.sh
+source "${repo_dir}/eval/serve_child.sh"
 server_bin="${repo_dir}/build/apps/infernix-serve"
 artifact="${repo_dir}/out/qwen3_8_27b_nvfp4.ninfer"
 config="${repo_dir}/eval/configs/qwen3_8_27b_nvfp4_gpqa_budgets.yaml"
@@ -23,12 +25,6 @@ if ! command -v curl >/dev/null 2>&1; then
     echo "curl is required for the server health check" >&2
     exit 1
 fi
-if curl --fail --silent --show-error --max-time 2 \
-    http://127.0.0.1:18080/health >/dev/null 2>&1; then
-    echo "port 18080 already has a healthy service; stop it before running this campaign" >&2
-    exit 1
-fi
-
 mkdir -p -- "${output_root}"
 echo "campaign output: ${output_root}"
 
@@ -54,13 +50,17 @@ run_tier() {
     local tier_dir="${output_root}/${tier}"
     local server_log="${tier_dir}/server.log"
     local request_log="${tier_dir}/server.requests.jsonl"
+    local run_config="${tier_dir}/config.yaml"
+    local port
 
     mkdir -p -- "${tier_dir}"
+    port="$(pick_private_port)"
+    private_config "${config}" "${port}" "${run_config}"
     echo "starting tier=${tier} budget=${budget} context=${max_context} kv=${kv_capacity} concurrency=${concurrency}"
 
     "${server_bin}" "${artifact}" \
         --host 127.0.0.1 \
-        --port 18080 \
+        --port "${port}" \
         --model-id qwen3.8-27b \
         --max-context "${max_context}" \
         --kv-capacity "${kv_capacity}" \
@@ -77,31 +77,11 @@ run_tier() {
         >"${server_log}" 2>&1 &
     server_pid=$!
 
-    # A 2xx on /health only counts while the child this script started is alive: a
-    # dead child with some other listener on the port must not look ready.
-    local ready=0
-    for ((attempt = 1; attempt <= 180; ++attempt)); do
-        if ! kill -0 "${server_pid}" 2>/dev/null; then
-            wait "${server_pid}" || true
-            echo "infernix-serve exited before becoming ready; see ${server_log}" >&2
-            exit 1
-        fi
-        if curl --fail --silent --show-error --max-time 2 \
-            http://127.0.0.1:18080/health >/dev/null 2>&1 &&
-            kill -0 "${server_pid}" 2>/dev/null; then
-            ready=1
-            break
-        fi
-        sleep 1
-    done
-    if [[ "${ready}" -ne 1 ]]; then
-        echo "infernix-serve did not become ready within 180 seconds; see ${server_log}" >&2
-        exit 1
-    fi
+    wait_server_ready "${server_pid}" "${server_log}" "${port}" 180
 
     echo "running suite=${suite}; server_log=${server_log}; request_log=${request_log}"
     PYTHONPATH="${repo_dir}/eval" "${eval_python}" -m infernix_eval run \
-        --config "${config}" \
+        --config "${run_config}" \
         --suite "${suite}"
 
     cleanup_server
