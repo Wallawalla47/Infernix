@@ -160,6 +160,18 @@ void Router::request_load(const std::string& key, bool force) {
     queue_load(key, force, std::nullopt);
 }
 
+bool Router::request_load_if_idle(const std::string& key) {
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || !epochs_.empty() || !loading_key_.empty() || !ready_key_.empty()) { return false; }
+        holds_.erase(key);
+        (void)push_epoch_locked(key);
+    }
+    cv_.notify_all();
+    if (hooks_.changed) { hooks_.changed(); }
+    return true;
+}
+
 bool Router::restart(const std::string& key, std::uint32_t instance) {
     return queue_load(key, false, instance);
 }

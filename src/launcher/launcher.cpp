@@ -934,9 +934,20 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
         attach_specs_[spec.model_key]   = spec;
         attach_entries_[spec.model_key] = entry;
     }
+    // The probes above take seconds, without a lock: a request or the dashboard may have loaded a model of the
+    // launcher's own meanwhile. The router queues the attach only if it is still idle, deciding that with the queueing,
+    // so an attach never stops a model it was not admitted beside (candidates RX-129).
+    if (!router_->request_load_if_idle(spec.model_key)) {
+        {
+            std::lock_guard lock(attach_mutex_);
+            attach_specs_.erase(spec.model_key);
+            attach_entries_.erase(spec.model_key);
+        }
+        throw std::invalid_argument("a model was loaded while the launcher probed " + where +
+                                    ": unload it first; the launcher attaches only while it runs no model of its own");
+    }
     event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
           {{"model_key", spec.model_key}, {"port", port}});
-    router_->request_load(spec.model_key, false);
     return spec.model_key;
 }
 

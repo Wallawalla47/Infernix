@@ -114,6 +114,11 @@ public:
     // The UI's Load (and the watchdog's restart): queues `key` like a request; `force` cancels running
     // requests at once. It ends the hold of a failed load of `key`.
     void request_load(const std::string& key, bool force);
+    // Attach's load: queues `key` as request_load(key, false) does, but only while the router is idle (no model
+    // ready, loading or queued), decided under the router's lock with the queueing. False: refused, nothing queued.
+    // Attach checks the launcher's state, then probes the server for seconds; a request or the dashboard can load a
+    // model meanwhile, which the attach must not then stop (candidates RX-129).
+    [[nodiscard]] bool request_load_if_idle(const std::string& key);
     // The watchdog's restart of `key` after its instance `instance` crashed: request_load, unless
     // that instance was unloaded (from the launcher, idle or replaced), before its end was seen or
     // after; false then.

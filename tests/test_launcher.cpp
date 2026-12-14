@@ -1144,6 +1144,32 @@ void test_router() {
     router.instance_ended(h);
     check(h > g && !router.unloaded(h) && router.restart("h", h), "a crash with no Unload restarts its model");
     check(instance_of("h") > h, "...as a new instance");
+
+    // Attach's admission (RX-129): the attach is queued only while the router is idle, decided with the queueing, so
+    // a model loaded during attach's probes is neither replaced nor stopped by it.
+    {
+        auto lease_h = router.acquire("h", nullptr, refusal);
+        check(lease_h && !router.request_load_if_idle("attached:9") && !router.pending_model(),
+              "an attach is refused beside a ready model, and nothing is queued");
+        std::shared_ptr<Router::Lease> k;
+        std::thread wants_k([&] { k = router.acquire("k", nullptr, refusal); });
+        check(settle([&] { return router.pending_model() == "k"; }), "a switch to k waits for h's request");
+        check(!router.request_load_if_idle("attached:9") && router.pending_model() == "k",
+              "an attach is refused while a load is queued, and the queued load stands");
+        lease_h.reset();
+        wants_k.join();
+        check(k != nullptr, "the queued load then runs");
+        k.reset();
+        const auto stops = [&] {
+            const auto all = snapshot();
+            return std::count(all.begin(), all.end(), std::string("stop"));
+        };
+        const auto stopped = stops();
+        router.request_unload();
+        check(settle([&] { return stops() > stopped; }), "the model unloads");
+        check(router.request_load_if_idle("attached:9"), "an idle router admits the attach");
+        check(settle([&] { return snapshot().back() == "load:attached:9"; }), "...and loads it");
+    }
     router.shutdown();
 }
 
