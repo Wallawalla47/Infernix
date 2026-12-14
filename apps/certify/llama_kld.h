@@ -162,6 +162,20 @@ private:
     std::vector<float> kld_, p_diff_;
 };
 
+// A digest of outputs as an arm produced them, before any display rounding (--round-logits): FNV-1a over the bytes
+// taken as little-endian 64-bit words (a short tail zero-padded), the byte count folded in last. A row's digest is
+// over its values; a chunk's is the same over its rows' digests in order (tools/quality/llama_kld.py's same_outputs).
+// Equal digests mean the same outputs; equal per-position statistics do not (candidates RX-77: against the reference
+// row [3, 2, 2, 0], the rows [3, 4, 2, 0] and [3, 2, 4, 0] pick different winners and give one CSV row). One differing
+// word always changes the digest (each step is a bijection of the state).
+[[nodiscard]] std::uint64_t output_digest(const void* bytes, std::size_t count) noexcept;
+template <class T>
+[[nodiscard]] std::uint64_t output_digest(std::span<const T> values) noexcept {
+    return output_digest(values.data(), values.size_bytes());
+}
+// Sixteen lowercase hex digits.
+[[nodiscard]] std::string digest_hex(std::uint64_t digest);
+
 // One row per position for the paired statistics (tools/quality/llama_kld.py): chunk, position, and
 // Position's fields (kld, p_diff, same_top, nll, nll_base, kld_top).
 class PositionWriter {

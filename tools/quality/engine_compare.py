@@ -6,9 +6,17 @@ routes and fast paths and for other engines on the same weights.
   python -m tools.quality.engine_compare report CONFIG.json
 
 One CONFIG describes one weight set at one context: the artifact holding those exact weights, the text, and what
-to measure. `run` executes the steps not yet done, in order (a step is done when its PREFIX.json exists), logging
-each to WORK/logs; the fast-path steps appear once the default arms have reported which paths they run. `report`
-writes WORK/report.md and WORK/report.json.
+to measure. `run` executes the steps not yet done, in order (a step is done when its PREFIX.json and its rows exist and
+its identity matches), logging each to WORK/logs; the fast-path steps appear once the default arms have reported which
+paths they run. `report` writes WORK/report.md and WORK/report.json.
+
+A work directory belongs to the inputs that produced it: its first run writes WORK/manifest.json (the artifact's files
+by path, size and modification time, the text's SHA-256, infernix-certify's file, the context, chunks, logits, KV
+format, companions and twin seeds), and each finished step WORK/identity/STEP.json (the manifest's digest, the step's
+arguments and the files they name). A later run or report under a CONFIG that differs refuses with the reason and leaves
+the run as it is (use another work directory); a step whose own arguments or files changed is refused the same way.
+The budget and the bootstrap's resamples are the report's and may change. A run whose reference base file was removed
+is archived: it still reports, but does not resume (candidates RX-78).
 
 The reference is Infernix's lossless route (every operation correctly rounded, FP32 logits, BF16 KV) written as
 llama.cpp's `_logits_` base file, which llama-perplexity --kl-divergence-base, Basalt's ppl_gate and every arm
@@ -57,8 +65,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -148,8 +158,110 @@ def _base(config: dict) -> Path:
     return _work(config) / "reference.kld"
 
 
+def _file_identity(path: str | Path) -> dict:
+    """A file by its resolved path, size and modification time (cheap for a 20 GB artifact; a same-name replacement
+    changes the size or the time)."""
+    p = Path(path)
+    if not p.is_file():
+        return {"path": str(p), "missing": True}
+    stat = p.stat()
+    return {"path": str(p.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _artifact_files(artifact: str) -> list[Path]:
+    """The artifact's files: every part of a numbered multi-part artifact, else the one file."""
+    path = Path(artifact)
+    match = re.search(r"-(\d{5})-of-(\d{5})(\.[^.]+)$", path.name)
+    if not match:
+        return [path]
+    stem = path.name[:match.start()]
+    count = int(match.group(2))
+    return [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
+
+
+def _named_files(argv: list[str]) -> list[dict]:
+    """The files an argument list names (companions: a draft model, an n-gram volume, an engine's binary and model)."""
+    return [_file_identity(a) for a in argv if isinstance(a, str) and len(a) > 2 and Path(a).is_file()]
+
+
+def manifest(config: dict) -> dict:
+    """What a work directory's measurements were made from (the module docstring)."""
+    text = Path(config["text"])
+    text_hash = hashlib.sha256(text.read_bytes()).hexdigest() if text.is_file() else None
+    return {"artifact": [_file_identity(p) for p in _artifact_files(config["artifact"])],
+            "text": {"path": str(text), "sha256": text_hash}, "certify": _file_identity(config["certify"]),
+            "context": config["context"], "chunks": config["chunks"], "logits": config["logits"], "kv": config["kv"],
+            "route_args": config["route_args"], "route_files": _named_files(config["route_args"]),
+            "twin_seeds": config["twin_seeds"], "decode_cuda_graph": config["decode_cuda_graph"]}
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def step_identity(config: dict, step: Step) -> dict:
+    """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
+    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": _named_files(step.argv),
+            "engine": step.engine}
+
+
+def _identity_path(config: dict, step: Step) -> Path:
+    return _work(config) / "identity" / f"{step.id}.json"
+
+
+def _payload(config: dict, step: Step) -> bool:
+    """A finished step's outputs: its metadata and, for an arm, its rows."""
+    if step.role == "reference":
+        return Path(str(_base(config)) + ".json").exists()
+    meta = _read(config, step.id)
+    if meta is None:
+        return False
+    if step.role == "engine":
+        return True
+    return Path(str(_work(config) / step.id) + ".positions.csv").exists()
+
+
 def _done(config: dict, step: Step) -> bool:
-    return (_work(config) / f"{step.id}.json").exists() or (step.role == "reference" and Path(str(_base(config)) + ".json").exists())
+    if not _payload(config, step):
+        return False
+    path = _identity_path(config, step)
+    return path.exists() and json.loads(path.read_text(encoding="utf-8")) == step_identity(config, step)
+
+
+def _differences(old: dict, new: dict) -> list[str]:
+    return [key for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)]
+
+
+def resume_problems(config: dict, steps: list[Step], resuming: bool) -> list[str]:
+    """Why this work directory's measurements cannot stand for this CONFIG (empty: they can). A run that finds none
+    writes the manifest; one that finds any refuses before it runs a step, and so does a report."""
+    work = _work(config)
+    path = work / "manifest.json"
+    finished = [s for s in steps if _payload(config, s)]
+    if not path.exists():
+        if finished:
+            return [f"{work} holds measurements ({', '.join(s.id for s in finished)}) without a manifest.json: a run "
+                    f"from before run identities, which cannot be tied to its inputs; use another work directory"]
+        return []
+    recorded = json.loads(path.read_text(encoding="utf-8"))
+    current = manifest(config)
+    changed = _differences(recorded, current)
+    if changed:
+        return [f"{work} was measured from other inputs: {', '.join(changed)} differ (manifest.json); use another "
+                f"work directory"]
+    problems = []
+    for step in finished:
+        identity = _identity_path(config, step)
+        if not identity.exists():
+            problems.append(f"{step.id}: finished without an identity (identity/{step.id}.json)")
+            continue
+        old = json.loads(identity.read_text(encoding="utf-8"))
+        if old != step_identity(config, step):
+            problems.append(f"{step.id}: measured with other {', '.join(_differences(old, step_identity(config, step)))}")
+    if resuming and not _base(config).exists() and Path(str(_base(config)) + ".json").exists():
+        problems.append(f"the reference base {_base(config)} was removed: the run is archived (it reports) and does not "
+                        f"resume")
+    return problems
 
 
 def _read(config: dict, arm_id: str) -> dict | None:
@@ -409,9 +521,17 @@ def _run_engine(config: dict, step: Step, log) -> int:
 def run(config: dict, dry_run: bool = False, only: set[str] | None = None) -> int:
     work = _work(config)
     (work / "logs").mkdir(parents=True, exist_ok=True)
+    (work / "identity").mkdir(exist_ok=True)
     failed: set[str] = set()
     while True:
         steps, notes = plan(config)
+        problems = resume_problems(config, steps, resuming=True)
+        if problems:
+            for problem in problems:
+                print(f"refused: {problem}", file=sys.stderr)
+            return 2
+        if not (work / "manifest.json").exists() and not dry_run:
+            (work / "manifest.json").write_text(json.dumps(manifest(config), indent=2) + "\n", encoding="utf-8")
         pending = [s for s in steps if not _done(config, s) and s.id not in failed and (only is None or s.id in only)]
         if dry_run:
             for note in notes:
@@ -441,6 +561,9 @@ def run(config: dict, dry_run: bool = False, only: set[str] | None = None) -> in
             except subprocess.TimeoutExpired:
                 code = 124
         _log(config, {"step": step.id, "event": "end", "code": code, "seconds": round(time.monotonic() - started, 1)})
+        if code == 0:
+            _identity_path(config, step).write_text(json.dumps(step_identity(config, step), indent=2) + "\n",
+                                                    encoding="utf-8")
         if code != 0:
             print(f"  {step.id} failed ({code}); see {work / 'logs' / (step.id + '.log')}", file=sys.stderr)
             failed.add(step.id)
@@ -467,6 +590,8 @@ def _arm_stats(config: dict, arm_id: str, resamples: int) -> tuple[llama_kld.Arm
             return None, llama_kld.printout_point(Path(meta["printout"]).read_text(encoding="utf-8"))
         arm = llama_kld.load(Path(meta["positions"]))
         return arm, llama_kld.table(arm, resamples)
+    if not Path(str(_work(config) / arm_id) + ".positions.csv").exists():
+        return None, None  # an unfinished step (its rows missing): run measures it again
     arm = llama_kld.load(_work(config) / arm_id)
     return arm, llama_kld.table(arm, resamples)
 
@@ -478,10 +603,15 @@ def _floor(twins: list[dict]) -> dict[str, float]:
             "disagreement": float(np.mean([1 - t["same_top"]["value"] for t in twins]))}
 
 
-def verdict(increment: dict, floor: dict[str, float], budget: float, identical: bool) -> dict:
-    """The decision rule on a path's paired increment (llama_kld.paired of the path's arm against its base)."""
-    if identical:
+def verdict(increment: dict, floor: dict[str, float], budget: float, outputs: bool | None,
+            statistics: bool) -> dict:
+    """The decision rule on a path's paired increment (llama_kld.paired of the path's arm against its base). "no
+    effect" needs the same outputs (llama_kld.same_outputs); equal statistics alone, where the arms record no outputs,
+    are only that (candidates RX-77)."""
+    if outputs:
         return {"label": "no effect", "ratios": {}}
+    if outputs is None and statistics:
+        return {"label": "same statistics (outputs not recorded)", "ratios": {}}
     upper = {"mean_kld": increment["mean_kld"]["high"], "p999_kld": increment["p999_kld"]["high"],
              # Disagreement rises when agreement falls: its upper bound is the agreement's lower bound, negated.
              "disagreement": -increment["same_top"]["low"], "ln_ppl_ratio": increment["ln_ppl_ratio"]["high"]}
@@ -490,6 +620,16 @@ def verdict(increment: dict, floor: dict[str, float], budget: float, identical: 
     ratios = {m: (upper[m] / (limits[m] / budget) if limits[m] > 0 else float("inf")) for m in upper}
     within = all(upper[m] <= limits[m] for m in upper)
     return {"label": "rounding-level" if within else "changes outputs", "upper": upper, "limits": limits, "ratios": ratios}
+
+
+def _identity(outputs: bool | None, statistics: bool) -> str:
+    """A check's result: bit identity only from the outputs' digests (candidates RX-77)."""
+    if outputs is True:
+        return "bit-identical outputs (every chunk's digest)"
+    if outputs is False:
+        return "DIFFERENT outputs" + (" (the same statistics)" if statistics else "")
+    return ("the same measured statistics (outputs not recorded, so not shown identical)" if statistics
+            else "DIFFERENT statistics")
 
 
 def _cell(metric: str, row: dict | None) -> str:
@@ -535,6 +675,9 @@ def _describe(step: Step, config: dict) -> str:
 
 def report(config: dict, resamples: int = llama_kld.RESAMPLES) -> dict:
     steps, notes = plan(config)
+    problems = resume_problems(config, steps, resuming=False)
+    if problems:
+        raise ValueError("the work directory does not hold this CONFIG's measurements: " + "; ".join(problems))
     ref = _read(config, "reference.kld") or {}
     stats: dict[str, dict] = {}
     arms: dict[str, llama_kld.Arm] = {}
@@ -607,9 +750,10 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES) -> dict:
                       "| Path | Path of | Δ Mean KLD | Δ KLD 99.9% | Δ Top-1 agreement (pt) | Δ ln PPL | Worst ratio to floor | Verdict |",
                       "|---|---|---|---|---|---|---|---|"]
             for step in path_steps:
-                same = llama_kld.identical(arms[step.id], arms[step.base])
+                outputs = llama_kld.same_outputs(arms[step.id], arms[step.base])
+                statistics = llama_kld.same_statistics(arms[step.id], arms[step.base])
                 inc = llama_kld.paired(arms[step.id], arms[step.base], resamples)
-                v = verdict(inc, floor, config["budget"], same)
+                v = verdict(inc, floor, config["budget"], outputs, statistics)
                 worst = max(v["ratios"].values()) if v["ratios"] else 0.0
                 out["paths"].append({"path": step.path, "protocol": step.protocol, "arm": step.id, "base": step.base,
                                      "increment": inc, "verdict": v})
@@ -651,17 +795,24 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES) -> dict:
         if step.role == "invariance" and step.id in arms and step.base in arms:
             a, b = arms[step.id], arms[step.base]
             n = a.kld.size
-            same = bool(np.array_equal(a.kld, b.kld[:n]) and np.array_equal(a.nll, b.nll[:n]) and
-                        np.array_equal(a.same_top, b.same_top[:n]))
-            out["checks"].append({"check": "request invariance", "arms": [step.id, step.base], "passed": same})
+            statistics = bool(np.array_equal(a.chunk, b.chunk[:n]) and np.array_equal(a.position, b.position[:n]) and
+                              np.array_equal(a.kld, b.kld[:n]) and np.array_equal(a.nll, b.nll[:n]) and
+                              np.array_equal(a.same_top, b.same_top[:n]))
+            outputs = llama_kld.same_outputs(a, b, prefix=True)
+            out["checks"].append({"check": "request invariance", "arms": [step.id, step.base],
+                                  "passed": bool(outputs) if outputs is not None else statistics,
+                                  "compared": "outputs" if outputs is not None else "statistics"})
             lines.append(f"- Request invariance (fast paths off, one request against {step.base.rsplit('-c', 1)[1]} at "
-                         f"once, first {np.unique(a.chunk).size} chunks): {'bit-identical' if same else 'DIFFERENT'}.")
+                         f"once, first {np.unique(a.chunk).size} chunks): {_identity(outputs, statistics)}.")
         if step.role == "graphs" and step.base is not None and step.id in arms and step.base in arms:
-            same = llama_kld.identical(arms[step.id], arms[step.base])
-            out["checks"].append({"check": "cuda graphs", "arms": [step.id, step.base], "passed": same})
+            statistics = llama_kld.same_statistics(arms[step.id], arms[step.base])
+            outputs = llama_kld.same_outputs(arms[step.id], arms[step.base])
+            out["checks"].append({"check": "cuda graphs", "arms": [step.id, step.base],
+                                  "passed": bool(outputs) if outputs is not None else statistics,
+                                  "compared": "outputs" if outputs is not None else "statistics"})
             lines.append(f"- CUDA graphs (the decode arms capture rows on eager rounds): the default route's observed "
                          f"form with graphs and without, first {np.unique(arms[step.id].chunk).size} chunks: "
-                         f"{'bit-identical' if same else 'DIFFERENT'}.")
+                         f"{_identity(outputs, statistics)}.")
     for step in steps:
         meta = _read(config, step.id) if step.role == "engine" else None
         if meta is not None and meta.get("logits") != config["logits"]:

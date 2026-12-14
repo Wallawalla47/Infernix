@@ -142,9 +142,46 @@ def test_intervals_cover_and_paired_differences_cancel(tmp_path):
     assert d["mean_kld"]["low"] > 0 and d["same_top"]["value"] == 0
     same_arm = llama_kld.paired(a, a, resamples=500)
     assert all(v["low"] == v["high"] == 0 for v in same_arm.values())
-    assert llama_kld.identical(a, _arm(tmp_path, "a2", kld, same, 40)) and not llama_kld.identical(a, b)
+    assert llama_kld.same_statistics(a, _arm(tmp_path, "a2", kld, same, 40)) and not llama_kld.same_statistics(a, b)
     with pytest.raises(ValueError):
         llama_kld.paired(a, _arm(tmp_path, "c", kld[:2000], same[:2000], 20))
+
+
+def _digested(tmp_path, name, digests, digest_of="each scored row's FP32 logits", chunks=4):
+    """An arm of the same statistics as every other this makes, with the given chunk digests."""
+    prefix = tmp_path / name
+    n = 8 * chunks
+    llama_kld.write_positions(prefix, np.repeat(np.arange(chunks), 8), np.arange(n), np.full(n, 1e-3), np.zeros(n),
+                              np.ones(n, dtype=bool), np.full(n, 2.0), np.full(n, 2.0), np.full(n, 1e-3))
+    meta = {"arm": "llama_prefill", "route": "default", "digest_of": digest_of}
+    if digests is not None:
+        meta["chunk_digests"] = digests
+    (tmp_path / f"{name}.json").write_text(json.dumps(meta), encoding="utf-8")
+    return llama_kld.load(prefix)
+
+
+def test_outputs_are_compared_by_their_digests_not_their_statistics(tmp_path):
+    # Candidates RX-77: swapped winners give one row of statistics; only the outputs' digests tell them apart.
+    base = _digested(tmp_path, "base", ["a", "b", "c", "d"])
+    replay = _digested(tmp_path, "replay", ["a", "b", "c", "d"])
+    swapped = _digested(tmp_path, "swapped", ["a", "b", "x", "d"])  # one chunk's winners swapped (or one bit changed)
+    assert llama_kld.same_statistics(base, swapped)
+    assert llama_kld.same_outputs(base, replay) is True
+    assert llama_kld.same_outputs(base, swapped) is False
+    # A run of fewer chunks against a longer one: its chunks against the first ones.
+    first = _digested(tmp_path, "first", ["a", "b"], chunks=2)
+    assert llama_kld.same_outputs(first, base, prefix=True) is True
+    assert llama_kld.same_outputs(_digested(tmp_path, "first-x", ["a", "x"], chunks=2), base, prefix=True) is False
+    assert llama_kld.same_outputs(base, first, prefix=True) is False  # the longer one is not a prefix of the shorter
+    # A missing final chunk is not the same outputs.
+    assert llama_kld.same_outputs(_digested(tmp_path, "short", ["a", "b", "c"], chunks=3), base) is False
+    # No digests, or digests of other outputs (a full row against an observed list): not compared.
+    assert llama_kld.same_outputs(_digested(tmp_path, "none", None), base) is None
+    observed = _digested(tmp_path, "observed", ["a", "b", "c", "d"], digest_of="each step's observed ids")
+    assert llama_kld.same_outputs(observed, base) is None
+    # Digests must cover the arm's chunks.
+    with pytest.raises(ValueError, match="chunk digests"):
+        _digested(tmp_path, "bad", ["a", "b", "c"])
 
 
 def test_printout_is_read_line_by_line():

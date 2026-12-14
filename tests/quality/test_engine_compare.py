@@ -4,8 +4,10 @@ the fast-path arms follow the default arms' selection, and the decision rule's l
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
+import pytest
 
 from tools.quality import engine_compare, llama_kld
 
@@ -25,6 +27,18 @@ def _meta(tmp_path, arm_id, **meta):
 
 def _ids(steps):
     return [s.id for s in steps]
+
+
+def _sealed(config):
+    """What run writes as its steps finish: the work directory's manifest and every finished step's identity."""
+    work = Path(config["work"])
+    (work / "manifest.json").write_text(json.dumps(engine_compare.manifest(config)), encoding="utf-8")
+    (work / "identity").mkdir(exist_ok=True)
+    for step in engine_compare.plan(config)[0]:
+        if engine_compare._payload(config, step):
+            (work / "identity" / f"{step.id}.json").write_text(
+                json.dumps(engine_compare.step_identity(config, step)), encoding="utf-8")
+    return config
 
 
 def test_the_static_arms_and_the_reference(tmp_path):
@@ -118,7 +132,7 @@ def test_the_report_divides_the_defaults_by_the_floor(tmp_path):
     for seed in (1, 2):
         _arm(tmp_path, f"P-twin-s{seed}", rng.permutation(floor), rng.random(n) > 0.01)
     _arm(tmp_path, "P-default-int8", 3.0 * floor, rng.random(n) > 0.02)
-    result = engine_compare.report(config, resamples=200)
+    result = engine_compare.report(_sealed(config), resamples=200)
     ratios = result["default_ratios"]["P-default-int8"]
     assert abs(ratios["mean_kld"][0] - 3.0) < 1e-6 and ratios["mean_kld"][1] < 3.0 < ratios["mean_kld"][2]
     assert 1.5 < ratios["disagreement"][0] < 2.5 and ratios["disagreement"][1] <= ratios["disagreement"][2]
@@ -129,11 +143,16 @@ def test_the_report_divides_the_defaults_by_the_floor(tmp_path):
     assert "## Checks" not in result["markdown"]  # no checks ran, no empty heading
 
 
-def _arm(tmp_path, arm_id, kld, same_top, chunks=40, nll_shift=0.0, **meta):
+def _arm(tmp_path, arm_id, kld, same_top, chunks=40, nll_shift=0.0, digests="values", **meta):
+    """An arm; its chunk digests (infernix-certify's) stand for its values ("values"), are given, or absent (None)."""
     n = len(kld)
     chunk = np.repeat(np.arange(chunks), n // chunks)
     llama_kld.write_positions(tmp_path / arm_id, chunk, np.arange(n), kld, np.zeros(n), same_top, 2.0 + nll_shift + kld,
                               np.full(n, 2.0), 0.95 * kld)
+    if digests == "values":
+        digests = [str(hash((tuple(kld[chunk == c]), tuple(same_top[chunk == c])))) for c in range(chunks)]
+    if digests is not None:
+        meta |= {"chunk_digests": digests, "digest_of": "each scored row's FP32 logits"}
     _meta(tmp_path, arm_id, arm="llama_prefill", seconds=1.0, **meta)
 
 
@@ -149,14 +168,22 @@ def test_the_report_labels_each_path(tmp_path):
     same = rng.random(n) > 0.005
     for arm_id in ("P-reproducible-bf16", "P-reproducible-int8", "P-default-int8"):
         _arm(tmp_path, arm_id, base, same)
-    _arm(tmp_path, "P-path-prompt-pv8", base, same)                       # bit-identical: no effect
+    _arm(tmp_path, "P-path-prompt-pv8", base, same)                       # the same outputs: no effect
     _arm(tmp_path, "P-path-fp16-gdn-state", base * 1.01, same)            # +1 % of 1e-3: within 0.25 x 2e-3
     flipped = same.copy()
     flipped[: n // 20] = False
     _arm(tmp_path, "P-path-router-mma", base * 3.0, flipped)              # far beyond
-    result = engine_compare.report(config, resamples=400)
+    result = engine_compare.report(_sealed(config), resamples=400)
     labels = {p["path"]: p["verdict"]["label"] for p in result["paths"]}
     assert labels == {"prompt-pv8": "no effect", "fp16-gdn-state": "rounding-level", "router-mma": "changes outputs"}
+    # Candidates RX-77: the same statistics with other outputs (swapped winners) are not "no effect", and without
+    # recorded outputs they are reported as the same statistics only.
+    _arm(tmp_path, "P-path-prompt-pv8", base, same, digests=["swapped"] * 40)
+    swapped = {p["path"]: p["verdict"]["label"] for p in engine_compare.report(_sealed(config), resamples=400)["paths"]}
+    assert swapped["prompt-pv8"] == "rounding-level"
+    _arm(tmp_path, "P-path-prompt-pv8", base, same, digests=None)
+    unrecorded = {p["path"]: p["verdict"]["label"] for p in engine_compare.report(_sealed(config), resamples=400)["paths"]}
+    assert unrecorded["prompt-pv8"] == "same statistics (outputs not recorded)"
     assert result["floor"]["mean_kld"] > 1.5e-3
     md = result["markdown"]
     assert "Rounding floor (noise twin, seed 1)" in md and "Infernix default (int8 KV)" in md
@@ -191,7 +218,7 @@ def test_a_strided_engine_compares_on_its_own_positions(tmp_path):
     printout = tmp_path / "llama.txt"
     printout.write_text("====== KL divergence statistics ======\nMean    KLD:   9.000000 ± 0.1\n", encoding="utf-8")
     _meta(tmp_path, llama.id, arm="engine", engine="llama.cpp b12844", printout=str(printout), positions=str(tmp_path / llama.id))
-    result = engine_compare.report(config, resamples=50)
+    result = engine_compare.report(_sealed(config), resamples=50)
     assert abs(result["arms"][llama.id]["stats"]["mean_kld"]["value"] - 1.5 * floor.mean()) < 1e-9  # not the printout's 9
     subset = result["subsets"][basalt.id]
     assert abs(subset[basalt.id]["mean_kld"]["value"] - 2.0 * floor[keep].mean()) < 1e-9
@@ -219,7 +246,7 @@ def test_an_engine_printout_joins_the_table(tmp_path):
                         "Same top p: 99.000 ± 0.500 %\n", encoding="utf-8")
     _meta(tmp_path, engine.id, arm="engine", engine="llama.cpp b10221", printout=str(printout))
     _meta(tmp_path, "reference.kld", chunks=40)
-    result = engine_compare.report(config, resamples=50)
+    result = engine_compare.report(_sealed(config), resamples=50)
     assert "llama.cpp b10221 (-b 512)" in result["markdown"]
     assert result["arms"][engine.id]["stats"]["mean_kld"]["value"] == 0.001
 
@@ -242,3 +269,73 @@ def test_infernix_on_another_artifact_is_an_engine(tmp_path):
     prompt = dict(config, engines=[{"name": "Infernix Dense8 prompt", "kind": "infernix", "protocol": "P",
                                     "artifact": "dense8.infernix"}])
     assert engine_compare.plan(prompt)[0][-1].argv[1] == "prefill"
+
+
+# Candidates RX-78: a work directory's measurements stand only for the inputs that produced them.
+def _measured(tmp_path, **extra):
+    """A sealed run of the reference, one twin and the default prompt arm on a real (small) artifact and text."""
+    (tmp_path / "model.infernix").write_bytes(b"weights")
+    (tmp_path / "wiki.test.raw").write_text("text", encoding="utf-8")
+    config = _config(tmp_path, artifact=str(tmp_path / "model.infernix"), text=str(tmp_path / "wiki.test.raw"),
+                     twin_seeds=[1], **({"decode": False} | extra))
+    _meta(tmp_path, "reference.kld", chunks=40)
+    rng = np.random.default_rng(9)
+    _arm(tmp_path, "P-twin-s1", rng.exponential(2e-3, 800), rng.random(800) > 0.01)
+    _arm(tmp_path, "P-default-int8", rng.exponential(1e-3, 800), np.ones(800, dtype=bool))
+    return _sealed(config)
+
+
+def test_a_same_name_artifact_replacement_is_refused(tmp_path):
+    config = _measured(tmp_path)
+    assert engine_compare.report(config, resamples=50)["arms"]
+    (tmp_path / "model.infernix").write_bytes(b"other weights")
+    with pytest.raises(ValueError, match="artifact differ"):
+        engine_compare.report(config, resamples=50)
+    assert engine_compare.run(config) == 2  # refused before any step runs; the earlier run stays
+    assert (tmp_path / "P-default-int8.json").exists()
+
+
+def test_a_different_context_is_refused_and_a_different_budget_is_not(tmp_path):
+    _measured(tmp_path)
+    assert engine_compare.report(_config(tmp_path, artifact=str(tmp_path / "model.infernix"),
+                                         text=str(tmp_path / "wiki.test.raw"), twin_seeds=[1], decode=False,
+                                         budget=0.5), resamples=50)["budget"] == 0.5
+    with pytest.raises(ValueError, match="context differ"):
+        engine_compare.report(_config(tmp_path, artifact=str(tmp_path / "model.infernix"),
+                                      text=str(tmp_path / "wiki.test.raw"), twin_seeds=[1], decode=False,
+                                      context=4096), resamples=50)
+
+
+def test_a_step_measured_with_other_arguments_is_refused(tmp_path):
+    # Changed draft options: the steps that take them were measured with other arguments.
+    config = _measured(tmp_path, arms="default", spec=["--spec", "mtp", "--draft-tokens", "auto"], decode=True,
+                       concurrency=1)
+    _arm(tmp_path, "D-default-int8-spec-c1", np.full(800, 1e-3), np.ones(800, dtype=bool))
+    config = _sealed(config)
+    changed = _config(tmp_path, artifact=config["artifact"], text=config["text"], twin_seeds=[1], arms="default",
+                      decode=True, concurrency=1, spec=["--spec", "mtp", "--draft-tokens", "3"])
+    with pytest.raises(ValueError, match="D-default-int8-spec-c1: measured with other argv"):
+        engine_compare.report(changed, resamples=50)
+
+
+def test_a_missing_payload_is_measured_again(tmp_path):
+    config = _measured(tmp_path)
+    (tmp_path / "P-default-int8.positions.csv").unlink()
+    steps = engine_compare.plan(config)[0]
+    assert not engine_compare._done(config, next(s for s in steps if s.id == "P-default-int8"))
+    assert "P-default-int8" not in engine_compare.report(config, resamples=50)["arms"]
+
+
+def test_a_run_from_before_run_identities_is_refused(tmp_path):
+    config = _measured(tmp_path)
+    (tmp_path / "manifest.json").unlink()
+    with pytest.raises(ValueError, match="without a manifest.json"):
+        engine_compare.report(config, resamples=50)
+
+
+def test_an_archived_run_reports_but_does_not_resume(tmp_path):
+    config = _measured(tmp_path)  # its reference base file (reference.kld) was never written: removed
+    assert engine_compare.report(config, resamples=50)["arms"]
+    assert engine_compare.resume_problems(config, engine_compare.plan(config)[0], resuming=True) == [
+        f"the reference base {tmp_path / 'reference.kld'} was removed: the run is archived (it reports) and does not "
+        f"resume"]

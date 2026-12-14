@@ -529,6 +529,28 @@ void BaseReader::read_row(std::ifstream& in, const BaseHeader& header, std::size
     if (!in) { throw std::runtime_error("truncated llama base row (chunk " + std::to_string(chunk) + ")"); }
 }
 
+std::uint64_t output_digest(const void* bytes, std::size_t count) noexcept {
+    constexpr std::uint64_t kPrime = 0x100000001b3ULL;
+    std::uint64_t state            = 0xcbf29ce484222325ULL;
+    const auto* data               = static_cast<const unsigned char*>(bytes);
+    std::size_t at                 = 0;
+    for (; at + 8 <= count; at += 8) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, data + at, 8);
+        state = (state ^ word) * kPrime;
+    }
+    std::uint64_t tail = 0;
+    if (at < count) { std::memcpy(&tail, data + at, count - at); }
+    state = (state ^ tail) * kPrime;
+    return (state ^ static_cast<std::uint64_t>(count)) * kPrime;
+}
+
+std::string digest_hex(std::uint64_t digest) {
+    char text[17];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(digest));
+    return text;
+}
+
 PositionWriter::PositionWriter(const std::filesystem::path& path) : out_(path) {
     if (!out_) { throw std::runtime_error("cannot write " + path.string()); }
     out_ << "chunk,position,kld,p_diff,same_top,nll,nll_base,kld_top\n";

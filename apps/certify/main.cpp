@@ -61,6 +61,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -1047,8 +1048,9 @@ infernix::ScoreResult score_llama_chunk(infernix::Engine& engine, const std::spa
 }
 
 // An arm's outputs: PREFIX.positions.csv (written as it goes), PREFIX.summary.txt (llama.cpp's summary, also
-// printed) and PREFIX.json.
-void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows) {
+// printed) and PREFIX.json, which records each chunk's output digest (llama::output_digest) and what it digests.
+void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows,
+                      const std::vector<std::uint64_t>& chunk_digests, std::string_view digest_of) {
     const std::string text = summary.text();
     std::ofstream out(std::filesystem::path(options.out.string() + ".summary.txt"), std::ios::binary);
     out << text;
@@ -1056,6 +1058,9 @@ void finish_llama_arm(const Options& options, json meta, const llama::Summary& s
     std::cout << text;
     meta["rows"]    = rows.rows();
     meta["summary"] = summary.to_json();
+    meta["digest_of"]     = digest_of;
+    meta["chunk_digests"] = json::array();
+    for (const std::uint64_t digest : chunk_digests) { meta["chunk_digests"].push_back(llama::digest_hex(digest)); }
     write_json(std::filesystem::path(options.out.string() + ".json"), meta);
 }
 
@@ -1193,6 +1198,7 @@ int run_llama_prefill(const Options& options) {
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     const std::int32_t chunks = arm_chunks(options, header);
+    std::vector<std::uint64_t> chunk_digests;
     for (std::int32_t c = 0; c < chunks; ++c) {
         const std::vector<std::uint16_t> base_rows = base.next_chunk();
         const std::span<const TokenId> chunk       = header.chunk(static_cast<std::size_t>(c));
@@ -1202,8 +1208,10 @@ int run_llama_prefill(const Options& options) {
         }
         const auto vocab = static_cast<std::size_t>(header.vocab);
         std::vector<llama::Position> scored_rows(positions.size());
+        std::vector<std::uint64_t> row_digests(positions.size());
         parallel_for(positions.size(), options.threads, [&](std::size_t k) {
             const std::span<float> row(scored.logits.data() + k * vocab, vocab);
+            row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);
             scored_rows[k] = llama::compare_logits(row,
                                                    std::span<const std::uint16_t>(base_rows.data() + k * words, words),
@@ -1213,6 +1221,7 @@ int run_llama_prefill(const Options& options) {
             summary.add(scored_rows[k]);
             rows.add(static_cast<std::uint32_t>(c), positions[k], scored_rows[k]);
         }
+        chunk_digests.push_back(llama::output_digest(std::span<const std::uint64_t>(row_digests)));
         if ((c + 1) % 20 == 0 || c + 1 == chunks) { std::cerr << "llama-kld prefill chunk " << c + 1 << "/" << chunks << '\n'; }
     }
     if (chunks == header.chunks) { base.finish(); }
@@ -1234,7 +1243,7 @@ int run_llama_prefill(const Options& options) {
     llama_base_json(meta, options, header);
     meta["load"]    = load_json(engine);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests, "each scored row's FP32 logits");
     return 0;
 }
 
@@ -1288,6 +1297,7 @@ int run_llama_decode(const Options& options) {
     struct ChunkResult {
         std::vector<llama::Position> positions;
         double prefill_seconds = 0, decode_seconds = 0;
+        std::uint64_t digest   = 0; // llama::output_digest over its steps' outputs
     };
     std::vector<ChunkResult> results(static_cast<std::size_t>(arm_chunks(options, header)));
     // Each lane reads its chunk's rows in blocks and selects their observed tokens on its share of the threads.
@@ -1343,6 +1353,7 @@ int run_llama_decode(const Options& options) {
                     }
                     ChunkResult& out = results[c];
                     out.positions.resize(rows_per_chunk);
+                    std::vector<std::uint64_t> step_digests(rows_per_chunk);
                     if (!options.observed_only) {
                         // Each step's captured row against its base row (step k + 1 forces token half + 1 + k: row k).
                         parallel_for(rows_per_chunk, lane_threads, [&](std::size_t k) {
@@ -1351,6 +1362,7 @@ int run_llama_decode(const Options& options) {
                                 throw std::runtime_error("a decode step captured " + std::to_string(row.size()) +
                                                          " logits; the base has " + std::to_string(header.vocab));
                             }
+                            step_digests[k] = llama::output_digest(std::span<const float>(row));
                             round_row(options, row);
                             out.positions[k] = llama::compare_logits(
                                 row, std::span<const std::uint16_t>(base_rows.data() + k * words, words), chunk[half + 1 + k]);
@@ -1367,7 +1379,15 @@ int run_llama_decode(const Options& options) {
                         if (row.tokens[top] != row.top) { throw std::logic_error("the observed tokens do not lead with the base's top"); }
                         const bool same_top = std::memcmp(&draw.observed_logprobs[top], &draw.top_logprob, sizeof(float)) == 0;
                         out.positions[k]    = llama::compare_bucket(row, draw.observed_logprobs, same_top);
+                        // The step's observed ids, their log-probabilities' bits and its top log-probability's: the
+                        // winner's id is not reported, its log-probability is.
+                        const std::array<std::uint64_t, 3> parts{
+                            llama::output_digest(std::span<const TokenId>(row.tokens)),
+                            llama::output_digest(std::span<const float>(draw.observed_logprobs)),
+                            llama::output_digest(&draw.top_logprob, sizeof(float))};
+                        step_digests[k] = llama::output_digest(std::span<const std::uint64_t>(parts));
                     }
+                    out.digest          = llama::output_digest(std::span<const std::uint64_t>(step_digests));
                     out.prefill_seconds = result.timings.prefill_seconds;
                     out.decode_seconds  = result.timings.decode_share_seconds;
                     const std::size_t total = ++finished;
@@ -1388,7 +1408,9 @@ int run_llama_decode(const Options& options) {
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     double prefill_seconds = 0, decode_seconds = 0;
+    std::vector<std::uint64_t> chunk_digests;
     for (std::size_t c = 0; c < results.size(); ++c) {
+        chunk_digests.push_back(results[c].digest);
         for (std::uint32_t k = 0; k < rows_per_chunk; ++k) {
             summary.add(results[c].positions[k]);
             rows.add(static_cast<std::uint32_t>(c), half + k, results[c].positions[k]);
@@ -1420,7 +1442,9 @@ int run_llama_decode(const Options& options) {
     llama_base_json(meta, options, header);
     meta["load"]    = load_json(engine);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests,
+                     options.observed_only ? "each step's observed ids, their log-probabilities' bits and the step's top log-probability's"
+                                           : "each step's captured FP32 logits");
     return 0;
 }
 
@@ -1448,6 +1472,7 @@ int run_llama_compare(const Options& options) {
     const std::size_t words = header.row_words();
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
+    std::vector<std::uint64_t> chunk_digests;
     for (std::int32_t c = 0; c < header.chunks; ++c) {
         const std::vector<std::uint16_t> base_rows  = base.next_chunk();
         const std::vector<std::uint16_t> other_rows = other.next_chunk();
@@ -1468,6 +1493,11 @@ int run_llama_compare(const Options& options) {
             summary.add(positions[k]);
             rows.add(static_cast<std::uint32_t>(c), header.first_row() + k, positions[k]);
         }
+        std::vector<std::uint64_t> row_digests(header.rows_per_chunk());
+        for (std::uint32_t k = 0; k < header.rows_per_chunk(); ++k) {
+            row_digests[k] = llama::output_digest(std::span<const std::uint16_t>(other_rows.data() + k * words, words));
+        }
+        chunk_digests.push_back(llama::output_digest(std::span<const std::uint64_t>(row_digests)));
     }
     base.finish();
     other.finish();
@@ -1476,7 +1506,7 @@ int run_llama_compare(const Options& options) {
     meta["logits"] = std::filesystem::absolute(options.logits_file).string();
     llama_base_json(meta, options, header);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests, "each row's 16-bit codes in the other base file");
     return 0;
 }
 
@@ -1517,17 +1547,20 @@ int run_llama_rows(const Options& options) {
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     std::vector<float> logits(positions.size() * vocab);
+    std::vector<std::uint64_t> chunk_digests;
     for (std::int32_t c = 0; c < chunks; ++c) {
         const std::vector<std::uint16_t> base_rows = base.next_chunk();
         const std::span<const TokenId> chunk       = header.chunk(static_cast<std::size_t>(c));
         in->read(reinterpret_cast<char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
         if (!*in) { throw std::runtime_error("the rows end in chunk " + std::to_string(c) + " of " + std::to_string(chunks)); }
         std::vector<llama::Position> scored(positions.size());
+        std::vector<std::uint64_t> row_digests(positions.size());
         parallel_for(positions.size(), options.threads, [&](std::size_t k) {
             const std::span<float> row(logits.data() + k * vocab, vocab);
             if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value) || value == -INFINITY; })) {
                 throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) + " holds a NaN or +inf logit");
             }
+            row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);
             scored[k] = llama::compare_logits(
                 row, std::span<const std::uint16_t>(base_rows.data() + base_index[k] * words, words),
@@ -1537,6 +1570,7 @@ int run_llama_rows(const Options& options) {
             summary.add(scored[k]);
             rows.add(static_cast<std::uint32_t>(c), positions[k], scored[k]);
         }
+        chunk_digests.push_back(llama::output_digest(std::span<const std::uint64_t>(row_digests)));
     }
     if (in->peek() != std::char_traits<char>::eof()) { throw std::runtime_error("the rows hold more than the base's chunks"); }
     if (chunks == header.chunks) { base.finish(); }
@@ -1550,7 +1584,7 @@ int run_llama_rows(const Options& options) {
     meta["stride"]        = options.stride;
     llama_base_json(meta, options, header);
     meta["seconds"] = seconds_since(started);
-    finish_llama_arm(options, std::move(meta), summary, rows);
+    finish_llama_arm(options, std::move(meta), summary, rows, chunk_digests, "each row's FP32 logits as the rows file holds them");
     return 0;
 }
 

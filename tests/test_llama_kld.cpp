@@ -7,11 +7,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -312,6 +315,36 @@ void check_bf16_rounding_under_softcap() {
             "saturated and non-finite logits stay");
 }
 
+// Candidates RX-77: equal statistics are not equal outputs. Against the reference row [3, 2, 2, 0] with target 0, the
+// rows [3, 4, 2, 0] (winner 1) and [3, 2, 4, 0] (winner 2) give one Position; their digests differ, a one-bit change
+// changes a digest, and a replay of the same row gives the same one.
+void check_output_digests() {
+    const std::vector<std::uint16_t> base = encoded({3.0F, 2.0F, 2.0F, 0.0F});
+    const std::vector<float> one          = {3.0F, 4.0F, 2.0F, 0.0F};
+    const std::vector<float> two          = {3.0F, 2.0F, 4.0F, 0.0F};
+    const llama::Position a = llama::compare_logits(one, base, 0);
+    const llama::Position b = llama::compare_logits(two, base, 0);
+    require(a.kld == b.kld && a.p_diff == b.p_diff && a.same_top == b.same_top && a.nll == b.nll &&
+                a.nll_base == b.nll_base && a.kld_top == b.kld_top,
+            "the swapped winners give one row of statistics");
+    const auto digest = [](const std::vector<float>& row) { return llama::output_digest(std::span<const float>(row)); };
+    require(digest(one) != digest(two), "the swapped winners' digests differ");
+    std::vector<float> flipped = one;
+    std::uint32_t bits         = 0;
+    std::memcpy(&bits, &flipped[3], sizeof(bits));
+    bits ^= 1U;
+    std::memcpy(&flipped[3], &bits, sizeof(bits));
+    require(digest(flipped) != digest(one), "a one-bit change changes the digest");
+    require(digest(std::vector<float>(one)) == digest(one), "a replay gives the same digest");
+    // A chunk's digest is over its rows' in order: a missing final row or two rows swapped change it.
+    const std::vector<std::uint64_t> rows    = {digest(one), digest(two)};
+    const std::vector<std::uint64_t> swapped = {digest(two), digest(one)};
+    const std::vector<std::uint64_t> short_  = {digest(one)};
+    const auto chunk = [](const std::vector<std::uint64_t>& r) { return llama::output_digest(std::span<const std::uint64_t>(r)); };
+    require(chunk(rows) != chunk(swapped) && chunk(rows) != chunk(short_), "a chunk's digest follows its rows in order");
+    require(llama::digest_hex(0x0123456789abcdefULL) == "0123456789abcdef", "digests print as sixteen hex digits");
+}
+
 void check_summary() {
     llama::Summary few;
     for (int i = 0; i < 99; ++i) { few.add(llama::Position{.kld = 0.01, .p_diff = 0, .same_top = true, .nll = 1, .nll_base = 1}); }
@@ -354,6 +387,7 @@ int main() {
         check_bf16_rounding();
         check_bf16_rounding_under_softcap();
         check_summary();
+        check_output_digests();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

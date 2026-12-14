@@ -46,6 +46,9 @@ class Arm:
     nll: np.ndarray
     nll_base: np.ndarray
     kld_top: np.ndarray  # NaN where the source has no observed form (a full-vocabulary engine tool)
+    # Per chunk in chunk order, a digest of the chunk's outputs as produced (infernix-certify's chunk_digests; what
+    # they digest is the metadata's digest_of), or None where the arm records none.
+    digests: tuple[str, ...] | None = None
 
     @property
     def name(self) -> str:
@@ -63,8 +66,16 @@ def load(prefix: Path) -> Arm:
     data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
     if data.size == 0:
         raise ValueError(f"{prefix}: no positions")
-    return Arm(prefix, meta, data[:, 0].astype(np.int64), data[:, 1].astype(np.int64), data[:, 2], data[:, 3],
-               data[:, 4].astype(bool), data[:, 5], data[:, 6], data[:, 7])
+    chunk = data[:, 0].astype(np.int64)
+    digests = meta.get("chunk_digests")
+    if digests is not None:
+        chunks = np.unique(chunk)
+        if len(digests) != chunks.size or not np.array_equal(chunks, np.arange(chunks.size)):
+            raise ValueError(f"{prefix}: {len(digests)} chunk digests for chunks {chunks.min()}..{chunks.max()} "
+                             f"({chunks.size} of them)")
+        digests = tuple(str(d) for d in digests)
+    return Arm(prefix, meta, chunk, data[:, 1].astype(np.int64), data[:, 2], data[:, 3],
+               data[:, 4].astype(bool), data[:, 5], data[:, 6], data[:, 7], digests)
 
 
 def write_positions(prefix: Path, chunk, position, kld, p_diff, same_top, nll, nll_base, kld_top=None) -> None:
@@ -171,13 +182,25 @@ def restrict(arm: Arm, to: Arm) -> Arm:
     if np.any(index >= keys.size) or not np.array_equal(keys[np.minimum(index, keys.size - 1)], wanted):
         raise ValueError(f"{arm.name} does not hold every position of {to.name}")
     return Arm(arm.prefix, arm.meta, arm.chunk[index], arm.position[index], arm.kld[index], arm.p_diff[index],
-               arm.same_top[index], arm.nll[index], arm.nll_base[index], arm.kld_top[index])
+               arm.same_top[index], arm.nll[index], arm.nll_base[index], arm.kld_top[index], None)
 
 
-def identical(a: Arm, b: Arm) -> bool:
-    """Whether two arms scored every position to the same values (a path that changed nothing there)."""
+def same_statistics(a: Arm, b: Arm) -> bool:
+    """Whether two arms scored every position to the same values. Equal statistics are not the same outputs: two rows
+    that pick different winners the reference weighs alike give one row of values (candidates RX-77)."""
     return same_positions(a, b) and all(np.array_equal(x, y, equal_nan=True) for x, y in
                                         ((a.kld, b.kld), (a.nll, b.nll), (a.same_top, b.same_top), (a.kld_top, b.kld_top)))
+
+
+def same_outputs(a: Arm, b: Arm, prefix: bool = False) -> bool | None:
+    """Whether two arms produced the same outputs, by their chunk digests: every chunk's (with prefix, A's chunks
+    against B's first ones, as a run of fewer chunks is compared with a longer one). None where either arm records no
+    digests or the two digest different outputs (a full row against an observed list)."""
+    if a.digests is None or b.digests is None or a.meta.get("digest_of") != b.meta.get("digest_of"):
+        return None
+    if prefix:
+        return len(a.digests) <= len(b.digests) and a.digests == b.digests[:len(a.digests)]
+    return a.digests == b.digests
 
 
 # ------------------------------------------------------------------------- llama-perplexity's printout
