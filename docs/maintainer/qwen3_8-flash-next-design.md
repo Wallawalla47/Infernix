@@ -9769,6 +9769,18 @@ from run to run. The 122B's gated stream takes the same path (`qwen3_5/execution
 logs `prefill copy-ahead:` (debug) with the guess's precision (copied ahead and routed) and recall (heavy experts
 copied ahead).
 
+Since 2026-12-14 (candidates RX-99) Qwen4's guess routes to each expert's column count alone
+(`ops::moe_route_counts`: the route's own top-k selection, counted into 32 striped histograms and merged), not to
+a full routing and dispatch; the host reads E counts instead of E + 1 offsets. The guess and so the copied experts
+are unchanged (Flash-Next Dense8: 6,737 experts ahead, precision 0.999, in every arm). Measured with
+`infernix_bench -p 4096,16384 -n 1 -r 3 --spec off`, two runs an arm, C K E F F E K C, Flash-Next NVIDIA NVFP4
+Dense8 on its volume: pp4096 2,376-2,381 → 2,405-2,411 tok/s (+1.25 % by median), pp16384 8,235-8,236 →
+8,229-8,244 (+0.01 %); a later single run of the committed form gave 2,389 and 8,241. Recording the split's event
+before the guess (RX-100, so the host prices the split while the guess runs) did not resolve: +0.74 % alone, −0.4 %
+beside the counts; not kept. The 35B FP8 run of the same arms gated no call (its experts fit VRAM and RAM at these
+lengths), so its arms ran one path: 5,004-5,126 tok/s at pp4096, the harness's spread, within which the counts' gain
+lies; the guess's work is smaller either way. The 122B (Qwen3.5) keeps the routing-and-dispatch guess (no local artifact to measure it).
+
 The guess input (since 2026-11-09, candidates YH-02, after imp #3052): the call's residual streams as this layer's
 MoE input was mixed from them, each normed with the next layer's own MLP hyper-connection norm weights and averaged
 over the streams without the mixer's gates (`ops::hyper_connection_normed_stream_mean`, one memory-bound kernel that

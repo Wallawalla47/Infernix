@@ -654,6 +654,12 @@ infernix_add_family_op_test(infernix_offloaded_moe_plan_test FAMILY offloaded_mo
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_plan.cu"
   LIBRARIES infernix_ops)
 
+# The routing's per-expert counts (a gated prefill's forecast, candidates RX-99) against the dispatch's offsets and a
+# host top-k.
+infernix_add_family_op_test(infernix_moe_route_counts_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_route_counts.cu"
+  LIBRARIES infernix_ops)
+
 # The wide route (experts with more than eight columns) against its FP64 W4A4 oracle.
 infernix_add_family_op_test(infernix_offloaded_moe_wide_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"

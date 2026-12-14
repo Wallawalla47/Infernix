@@ -870,9 +870,9 @@ private:
     const std::uint8_t* lane_cut_host_   = nullptr;
     CutCall cut_call_                    = CutCall::Always;
     // A gated call's layer routing on the host: the dispatch offsets (pinned I32 [2 (E + 1)]: the
-    // layer's, then the copy-ahead's guess of the next layer's), the event that lands them, the
-    // per-expert columns and CPU marks derived from them, the columns the CPU split prices (those
-    // copied ahead masked) and the guessed columns.
+    // layer's, then the copy-ahead's guessed columns of the next layer's experts), the event that lands them, the
+    // per-expert columns and CPU marks derived from them, the columns the CPU split prices (those copied ahead
+    // masked) and the guessed columns.
     PinnedHostBuffer split_offsets_{1};
     cudaEvent_t split_ready_ = nullptr;
     std::vector<std::int32_t> split_columns_;

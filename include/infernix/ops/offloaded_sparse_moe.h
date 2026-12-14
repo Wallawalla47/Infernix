@@ -77,6 +77,14 @@ enum class RouterLogits : std::uint8_t { kFp32, kBf16 };
 void moe_route(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, cudaStream_t stream,
                RouterLogits precision = RouterLogits::kFp32);
 
+/// The per-expert counts of moe_route's selection (the same keys, order and ties, with the same `precision`), without
+/// its weights, shared gate or a dispatch: counts[e] (device I32 [E]) = the number of columns whose top_k selects e.
+/// A forecast that reads only these multiplicities (gated prefill's guess of the next layer) needs nothing else.
+/// `workspace` holds moe_route_counts_workspace_bytes(E) bytes of transient device storage, cleared by the call.
+[[nodiscard]] std::size_t moe_route_counts_workspace_bytes(std::int32_t experts);
+void moe_route_counts(const Tensor& logits, std::int32_t top_k, std::int32_t* counts, void* workspace,
+                      cudaStream_t stream, RouterLogits precision = RouterLogits::kFp32);
+
 /// The drafter pool (candidates §22 VM-01 variant B): moe_route over a pool of device
 /// slots. `slot_of` (device I32 [E]) maps each expert to its slot, or -1 when it has none; each column's
 /// top-k is taken among the experts with a slot, by moe_route's selection and weights arithmetic, and

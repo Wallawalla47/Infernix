@@ -378,11 +378,13 @@ __device__ __forceinline__ float route_value(unsigned key) {
 // which loses to any lane holding a candidate: top_k <= experts leaves one): the 16-step compare chain it
 // replaced took ~7,400 of the fused route kernel's ~24,000 cycles at decode widths (2026-10-29). Each
 // lane computes its own softmax term once; the sum still adds the terms in selection order.
-__device__ __forceinline__ int route_column(const float* __restrict__ logits, int experts, int top_k, int t,
-                                            bool bf16_logits, std::int32_t* __restrict__ ids,
-                                            float* __restrict__ weights, float* __restrict__ shared_gate) {
-    const int lane      = threadIdx.x % 32;
-    const float* column = logits + static_cast<std::size_t>(t) * (experts + 1);
+// The selection of one column (the comment above): lane k < top_k receives the k-th winner's id in `chosen` and its
+// logit in `selected`; every other lane keeps -inf and 0. With `score`, lane 0 also loads the shared gate's logit
+// beside the experts' (route_column's load order). route_column and route_counts_kernel share it, so a count is the
+// routing's own winner.
+__device__ __forceinline__ void route_select(const float* __restrict__ column, int experts, int top_k,
+                                             bool bf16_logits, float& selected, int& chosen, float* score = nullptr) {
+    const int lane = threadIdx.x % 32;
     // 512 experts: 16 per lane.
     constexpr int kPerLane = 16;
     float values[kPerLane];
@@ -391,7 +393,7 @@ __device__ __forceinline__ int route_column(const float* __restrict__ logits, in
         const int e = lane + 32 * i;
         values[i]   = e < experts ? router_logit(column[e], bf16_logits) : -INFINITY;
     }
-    const float score = lane == 0 ? router_logit(column[experts], bf16_logits) : 0.0F;
+    if (score != nullptr) { *score = lane == 0 ? router_logit(column[experts], bf16_logits) : 0.0F; }
     constexpr unsigned kNegInfKey = 0x007FFFFFU; // route_key(-INFINITY)
     unsigned key[kPerLane];
     // The keys once every logit is loaded, one select each: a NaN logit (and e >= experts, loaded as -inf) ranks as
@@ -401,8 +403,8 @@ __device__ __forceinline__ int route_column(const float* __restrict__ logits, in
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) { key[i] = isnan(values[i]) ? kNegInfKey : route_key(values[i]); }
     // Lane k keeps the k-th selection.
-    float selected = -INFINITY;
-    int chosen     = 0;
+    selected = -INFINITY;
+    chosen   = 0;
     for (int k = 0; k < top_k; ++k) {
         unsigned bk[kPerLane / 2];
         int bi[kPerLane / 2];
@@ -435,6 +437,17 @@ __device__ __forceinline__ int route_column(const float* __restrict__ logits, in
             if (lane + 32 * i == best_id) { key[i] = 0U; }
         }
     }
+}
+
+__device__ __forceinline__ int route_column(const float* __restrict__ logits, int experts, int top_k, int t,
+                                            bool bf16_logits, std::int32_t* __restrict__ ids,
+                                            float* __restrict__ weights, float* __restrict__ shared_gate) {
+    const int lane      = threadIdx.x % 32;
+    const float* column = logits + static_cast<std::size_t>(t) * (experts + 1);
+    float score         = 0.0F;
+    float selected      = -INFINITY;
+    int chosen          = 0;
+    route_select(column, experts, top_k, bf16_logits, selected, chosen, &score);
     // softmax over all experts then renormalized over the selected ones equals the softmax of the
     // selected logits. Every lane sums them in selection order.
     const float top  = __shfl_sync(0xFFFFFFFFU, selected, 0);
@@ -455,6 +468,35 @@ __global__ void route_kernel(const float* __restrict__ logits, int experts, int 
     pdl::enter(); // launched as a programmatic dependent of the router projection
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (warp < columns) { route_column(logits, experts, top_k, warp, bf16_logits, ids, weights, shared_gate); }
+}
+
+// moe_route_counts: each warp selects one column's winners (route_select) and adds them into stripe blockIdx.x % 32 of
+// the counters; stripes keep the atomics of different CTAs on different words (one shared array regressed the
+// 4,096-column first-K case 2x, candidates RX-99).
+constexpr int kRouteCountStripes = 32;
+__global__ void route_counts_kernel(const float* __restrict__ logits, int experts, int columns, int top_k,
+                                    bool bf16_logits, std::int32_t* __restrict__ stripes) {
+    pdl::enter(); // launched as a programmatic dependent of the router projection
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp >= columns) { return; }
+    float selected = -INFINITY;
+    int chosen     = 0;
+    route_select(logits + static_cast<std::size_t>(warp) * (experts + 1), experts, top_k, bf16_logits, selected,
+                 chosen);
+    if (static_cast<int>(threadIdx.x % 32) < top_k) {
+        atomicAdd(stripes + (blockIdx.x % kRouteCountStripes) * experts + chosen, 1);
+    }
+}
+
+// Expert e's count: the sum of its stripe words, in stripe order.
+__global__ void route_counts_merge_kernel(const std::int32_t* __restrict__ stripes, int experts,
+                                          std::int32_t* __restrict__ counts) {
+    pdl::enter();
+    const int e = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= experts) { return; }
+    std::int32_t sum = 0;
+    for (int s = 0; s < kRouteCountStripes; ++s) { sum += stripes[s * experts + e]; }
+    counts[e] = sum;
 }
 
 // The drafter pool (candidates §22 VM-01): one warp routes column t over the experts with a
@@ -1690,6 +1732,29 @@ void moe_route(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, cu
                                     static_cast<std::int32_t*>(routing.ids.data),
                                     static_cast<float*>(routing.weights.data),
                                     static_cast<float*>(routing.shared_gate.data)));
+}
+
+std::size_t moe_route_counts_workspace_bytes(std::int32_t experts) {
+    return static_cast<std::size_t>(kRouteCountStripes) * static_cast<std::size_t>(experts) * sizeof(std::int32_t);
+}
+
+void moe_route_counts(const Tensor& logits, std::int32_t top_k, std::int32_t* counts, void* workspace,
+                      cudaStream_t stream, RouterLogits precision) {
+    require(contiguous(logits, DType::FP32) && counts != nullptr && workspace != nullptr,
+            "route counts require contiguous FP32 logits, counts and workspace");
+    const int experts = logits.ne[0] - 1, columns = logits.ne[1];
+    require(experts > 0 && experts <= 512 && top_k > 0 && top_k <= 16 && top_k <= experts && columns > 0,
+            "route supports up to 512 experts and top-16");
+    auto* stripes = static_cast<std::int32_t*>(workspace);
+    require(cudaMemsetAsync(stripes, 0, moe_route_counts_workspace_bytes(experts), stream) == cudaSuccess,
+            "route counts could not clear their stripes");
+    const int warps_per_block = kThreads / 32;
+    CUDA_CHECK(pdl::launch_consumer({dim3((columns + warps_per_block - 1) / warps_per_block), dim3(kThreads), 0, stream},
+                                    route_counts_kernel, static_cast<const float*>(logits.data), experts, columns,
+                                    static_cast<int>(top_k), precision == RouterLogits::kBf16, stripes));
+    CUDA_CHECK(pdl::launch_consumer({dim3((experts + kThreads - 1) / kThreads), dim3(kThreads), 0, stream},
+                                    route_counts_merge_kernel, static_cast<const std::int32_t*>(stripes), experts,
+                                    counts));
 }
 
 void moe_route_pooled(const Tensor& logits, std::int32_t top_k, const Tensor& slot_of, std::int32_t* demand,

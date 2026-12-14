@@ -522,9 +522,8 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A shared expert bank is the call's last job: one more expert and T more entries and outputs.
     const std::size_t sj = c.moe.shared_bank ? 1 : 0;
     bytes += ops::moe_dispatch_bytes(dim(c.moe.experts + sj), dim((k + sj) * t));
-    // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
-    const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
-    bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
+    // A gated call's copy-ahead guess: each expert's guessed column count and the count's stripes (candidates RX-99).
+    bytes += c.moe.experts * 4 + ops::moe_route_counts_workspace_bytes(dim(c.moe.experts));
     // The bank's arithmetic, and with W4A4 prompt calls or W4A16 decode calls (MoeConfig::a4_prompts, a16_decode) the
     // larger of both.
     const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
@@ -3022,9 +3021,8 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             low_rank(a, x, targets, s);
         }
         if (shape.may_gate && layer + 1 < config_.num_hidden_layers) {
-            ops::MoeRouting guess{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
-            (void)guess;
-            (void)a.alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
+            (void)a.alloc(DType::I32, {E});
+            (void)a.alloc_bytes(ops::moe_route_counts_workspace_bytes(E));
         }
     } else {
     (void)shape;
@@ -3120,11 +3118,12 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             ops::hyper_connection_normed_stream_mean(*streams, parameters_.layers[layer + 1].mlp_hc.norm,
                                                      dim(config_.hc.streams), config_.rms_norm_eps, guess_input, s);
             ops::projection_fp32_router_mma(guess_input, next_rows, logits, s);
-            ops::MoeRouting guess{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
-            const DeviceSpan guess_bytes = a.alloc_bytes(ops::moe_dispatch_bytes(E, K * T));
-            ops::MoeDispatch guessed     = ops::carve_moe_dispatch(guess_bytes.data, E, K * T);
-            ops::moe_route_dispatch(logits, K, guess, guessed, nullptr, s);
-            CUDA_CHECK(cudaMemcpyAsync(offsets + E + 1, guessed.offsets, (static_cast<std::size_t>(E) + 1) * sizeof(std::int32_t),
+            // The copy-ahead reads only each expert's guessed columns: the routing's counts, without its weights, gate
+            // or job lists (candidates RX-99).
+            const Tensor counts         = a.alloc(DType::I32, {E});
+            const DeviceSpan count_work = a.alloc_bytes(ops::moe_route_counts_workspace_bytes(E));
+            ops::moe_route_counts(logits, K, static_cast<std::int32_t*>(counts.data), count_work.data, s);
+            CUDA_CHECK(cudaMemcpyAsync(offsets + E + 1, counts.data, static_cast<std::size_t>(E) * sizeof(std::int32_t),
                                        cudaMemcpyDeviceToHost, s));
         }
         // A trimmed call following its reference's routes (R > 0, which copies nothing ahead): the reference's
@@ -3252,9 +3251,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
                      /*x_prepared=*/early);
     if (streaming != nullptr && batch->release_stream) { streaming->after_experts(layer, s); }
     if (ahead) {
-        // The next layer's guessed experts follow this layer's copies on the link.
+        // The next layer's guessed experts follow this layer's copies on the link (their counts landed with the split).
         const auto* guessed = static_cast<const std::int32_t*>(split_offsets_.data()) + E + 1;
-        for (std::int32_t e = 0; e < E; ++e) { guess_columns_[static_cast<std::size_t>(e)] = guessed[e + 1] - guessed[e]; }
+        std::copy(guessed, guessed + E, guess_columns_.begin());
         // Copied ahead: the guessed experts of more than ExpertStream::ahead_rows(T) columns (T / 64, at least 8;
         // design §19.3.12).
         (void)streaming->plan_ahead(layer + 1, guess_columns_, runtime::expert_offload::ExpertStream::ahead_rows(T), 0);
