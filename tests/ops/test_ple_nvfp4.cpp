@@ -141,7 +141,7 @@ void gate_oracle(const std::vector<std::uint16_t>& key, const std::vector<std::u
                        (1.0 + wq[ch]);
             }
             double g = dot / std::sqrt(static_cast<double>(H));
-            g        = std::copysign(std::sqrt(std::max(std::fabs(g), 1e-6)), g);
+            g        = g == 0.0 ? 0.0 : std::copysign(std::sqrt(std::max(std::fabs(g), 1e-6)), g); // sign(0) = 0 (ple.h)
             const double gate = 1.0 / (1.0 + std::exp(-g));
             double vv         = 0;
             for (int d = 0; d < H; ++d) {

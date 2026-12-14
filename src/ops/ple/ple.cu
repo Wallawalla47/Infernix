@@ -45,6 +45,39 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
     return total;
 }
 
+// Two sums behind one pair of barriers; each takes block_sum's operations in block_sum's order (the same bits).
+// scratch holds 2 * (blockDim.x / 32) floats.
+__device__ __forceinline__ float2 block_sum2(float a, float b, float* scratch) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a += __shfl_xor_sync(0xFFFFFFFFU, a, offset);
+        b += __shfl_xor_sync(0xFFFFFFFFU, b, offset);
+    }
+    const int warps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (lane == 0) {
+        scratch[warp]         = a;
+        scratch[warps + warp] = b;
+    }
+    __syncthreads();
+    float2 total{0.0F, 0.0F};
+    for (int w = 0; w < warps; ++w) {
+        total.x += scratch[w];
+        total.y += scratch[warps + w];
+    }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ double block_sum_double(double value, double* scratch) {
+    for (int offset = 16; offset > 0; offset >>= 1) { value += __shfl_xor_sync(0xFFFFFFFFU, value, offset); }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (lane == 0) { scratch[warp] = value; }
+    __syncthreads();
+    double total = 0.0;
+    for (int w = 0; w < blockDim.x / 32; ++w) { total += scratch[w]; }
+    __syncthreads();
+    return total;
+}
+
 // Every kernel that gives a column a row of blocks loops over the call's columns (core/grid_rows.h).
 __global__ void embed_kernel(const std::uint8_t* __restrict__ rows, const bf16* __restrict__ scale,
                              int elements, int columns, bf16* __restrict__ out) {
@@ -131,13 +164,24 @@ __device__ __forceinline__ float norm_value(bf16 w) { return __bfloat162float(w)
 __device__ __forceinline__ float norm_value(float w) { return w; }
 
 // One CTA per (stream, column). The norm weights are BF16, or FP32 (NVIDIA FP4-Local's).
+//
+// The score g = <k, q> / sqrt(H) enters the gate through sign(g) sqrt(max(|g|, 1e-6)), whose slope 1 / (2 sqrt|g|)
+// magnifies an absolute error of the dot near zero (RX-119, 2026-12-14: keys of 1,024 ones then 1,024 minus ones and
+// unit-offset norms of 31, an exactly zero dot, left an FP32 remainder that gated 0.5078125 for 0.5). The FP32 dot's
+// error is at most 27 roundings (three in each operand, 21 down the reduction) of A = sum |k_d q_d|, within
+// e = 2^-19 A, so dg = e / sqrt(H) bounds g's. Where |g| >= max(2 dg, 2^17 dg^2) the root moves at most 2^-9 (the
+// gate, relative, as much; the check allows 2^-7) and the FP32 result stands, bits unchanged. A column-stream below it
+// recomputes the dot in FP64 from the represented inputs (each product exact, the sum's error ~2^-42 A): a test on its
+// own values only, so the route stays request-invariant. sign(0) is 0 (ple.h; lossless_flash.cu): an exactly zero dot
+// gates 1/2 (the old copysign gave sqrt(1e-6) of the zero's sign).
 template <class Norm>
 __global__ void __launch_bounds__(kThreads)
     gate_kernel(const bf16* __restrict__ key, const bf16* __restrict__ value,
                 const bf16* __restrict__ residual, const Norm* __restrict__ key_norm,
                 const Norm* __restrict__ query_norm, const Norm* __restrict__ conv_norm, int hidden,
                 int width, int columns, float eps, bf16* __restrict__ gated, bf16* __restrict__ normalized) {
-    __shared__ float scratch[kThreads / 32];
+    __shared__ float scratch[2 * (kThreads / 32)];
+    __shared__ double scratch64[kThreads / 32];
     const int s = blockIdx.x;
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
         const std::size_t base = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden;
@@ -150,15 +194,34 @@ __global__ void __launch_bounds__(kThreads)
         }
         const float key_inv   = rsqrtf(block_sum(key_sq, scratch) / static_cast<float>(hidden) + eps);
         const float query_inv = rsqrtf(block_sum(query_sq, scratch) / static_cast<float>(hidden) + eps);
-        float dot = 0.0F;
+        float dot = 0.0F, magnitude = 0.0F;
         for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
             const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
             const float k = __bfloat162float(key[base + d]) * key_inv * (1.0F + norm_value(key_norm[c]));
             const float q = __bfloat162float(residual[base + d]) * query_inv * (1.0F + norm_value(query_norm[c]));
-            dot += k * q;
+            dot       = __fmaf_rn(k, q, dot);
+            magnitude = __fadd_rn(magnitude, fabsf(__fmul_rn(k, q)));
         }
-        float g = block_sum(dot, scratch) / sqrtf(static_cast<float>(hidden));
-        g       = copysignf(sqrtf(fmaxf(fabsf(g), 1.0e-6F)), g);
+        const float2 sums   = block_sum2(dot, magnitude, scratch);
+        const float root_h  = sqrtf(static_cast<float>(hidden));
+        float g             = sums.x / root_h;
+        const float dg      = sums.y / root_h * 0x1p-19F;
+        const float trusted = fmaxf(2.0F * dg, 0x1p17F * dg * dg);
+        if (fabsf(g) < trusted) { // the CTA's common sums: every thread takes the same branch
+            double exact = 0.0;
+            for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+                const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
+                const double k = static_cast<double>(__bfloat162float(key[base + d])) *
+                                 (1.0 + static_cast<double>(norm_value(key_norm[c])));
+                const double q = static_cast<double>(__bfloat162float(residual[base + d])) *
+                                 (1.0 + static_cast<double>(norm_value(query_norm[c])));
+                exact = fma(k, q, exact);
+            }
+            exact = block_sum_double(exact, scratch64);
+            g     = static_cast<float>(exact * static_cast<double>(key_inv) * static_cast<double>(query_inv) /
+                                       sqrt(static_cast<double>(hidden)));
+        }
+        g = g == 0.0F ? 0.0F : copysignf(sqrtf(fmaxf(fabsf(g), 1.0e-6F)), g);
         const float gate = sigmoidf(g);
         float gated_sq   = 0.0F;
         for (int d = threadIdx.x; d < hidden; d += blockDim.x) {

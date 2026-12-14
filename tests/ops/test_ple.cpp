@@ -232,14 +232,21 @@ GateReference gate_reference(const std::vector<std::uint16_t>& key, const std::v
             }
             const double key_inv   = 1.0 / std::sqrt(key_sq / hidden + eps);
             const double query_inv = 1.0 / std::sqrt(query_sq / hidden + eps);
-            double dot = 0;
+            // The dot with the common scales outside and a compensated (Neumaier) sum: each product of BF16 values
+            // and unit-offset weights is exact in FP64, so an exactly cancelling dot is 0 here (a plain FP64 sum left
+            // a remainder of either sign there, RX-119).
+            double dot = 0, compensation = 0;
             for (int d = 0; d < hidden; ++d) {
                 const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
-                dot += bf16_value(key[base + d]) * key_inv * (1.0 + bf16_value(key_norm[c])) *
-                       bf16_value(residual[base + d]) * query_inv * (1.0 + bf16_value(query_norm[c]));
+                const double term   = bf16_value(key[base + d]) * (1.0 + bf16_value(key_norm[c])) *
+                                    (bf16_value(residual[base + d]) * (1.0 + bf16_value(query_norm[c])));
+                const double sum = dot + term;
+                compensation += std::abs(dot) >= std::abs(term) ? (dot - sum) + term : (term - sum) + dot;
+                dot = sum;
             }
+            dot = (dot + compensation) * key_inv * query_inv;
             double g = dot / std::sqrt(static_cast<double>(hidden));
-            g        = std::copysign(std::sqrt(std::max(std::abs(g), 1.0e-6)), g);
+            g        = g == 0.0 ? 0.0 : std::copysign(std::sqrt(std::max(std::abs(g), 1.0e-6)), g); // sign(0) = 0 (ple.h)
             const double gate = 1.0 / (1.0 + std::exp(-g));
             double gated_sq   = 0;
             for (int d = 0; d < hidden; ++d) {
@@ -302,6 +309,93 @@ void test_gate(int streams, int hidden, int columns, std::uint32_t seed) {
     // The inputs are read only.
     g_failures += verify_exact((label + " residual preserved").c_str(),
                                from_device<std::uint16_t>(d_residual, residual.size()), residual);
+}
+
+// RX-119: cancelling dots under large unit-offset norms (the gate's signed root magnifies a remainder near zero), at
+// the 35B's geometry (four streams of 2,048), values all ones, the conv norm zero. Column by column, every stream alike:
+//   0, 1  the witness: keys of 1,024 ones then 1,024 minus ones (a pair within a thread), queries of ones, norms 31 and
+//         16: an exactly zero dot, the gate exactly 1/2 (the old kernel gated 0.5078125 at 31);
+//   2     the same with the signs shuffled, so the pairs cancel across threads and warps;
+//   3     keys +m and -m paired across warps (a random pairing of [0, 1024) with [1024, 2048)), m and the shared query
+//         on 1/128 grids in [1, 2): an exact zero again;
+//   4     column 3 with one pair's magnitudes 2^-10 (1 + 2^-7) against 2^-10: a nonzero dot 2^-17 q times the norms,
+//         tiny beside the terms (the FP32 remainder alone exceeds it);
+//   5     the same against norms of 0 (the FP32 sum is accurate there: a control).
+// Columns 0-3 must gate BF16 1/2 exactly; all six against the oracle.
+void test_gate_cancellation() {
+    constexpr int S = 4, H = 2048, T = 6;
+    const std::size_t width = static_cast<std::size_t>(S) * H;
+    std::vector<std::uint16_t> key(width * T), residual(width * T), value(static_cast<std::size_t>(H) * T, bf16_of(1.0));
+    std::mt19937 rng(20261214);
+    std::vector<int> signs(H);
+    for (int d = 0; d < H; ++d) { signs[d] = d < H / 2 ? 1 : -1; }
+    std::vector<int> shuffled = signs;
+    std::shuffle(shuffled.begin(), shuffled.end(), rng);
+    std::vector<int> partner(H / 2);
+    for (int i = 0; i < H / 2; ++i) { partner[i] = H / 2 + i; }
+    std::shuffle(partner.begin(), partner.end(), rng);
+    for (int t = 0; t < T; ++t) {
+        for (int s = 0; s < S; ++s) {
+            const std::size_t base = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * H;
+            for (int d = 0; d < H; ++d) {
+                key[base + d]      = bf16_of(t == 2 ? shuffled[d] : signs[d]);
+                residual[base + d] = bf16_of(1.0);
+            }
+            if (t >= 3) {
+                for (int i = 0; i < H / 2; ++i) {
+                    const double m = (128 + (7 * i + 13 * s) % 128) / 128.0, q = (128 + (3 * i + 5 * s) % 128) / 128.0;
+                    key[base + i]               = bf16_of(m);
+                    key[base + partner[i]]      = bf16_of(-m);
+                    residual[base + i]          = bf16_of(q);
+                    residual[base + partner[i]] = bf16_of(q);
+                }
+                if (t >= 4) {
+                    key[base + 5]          = bf16_of(std::ldexp(1.0 + 1.0 / 128.0, -10));
+                    key[base + partner[5]] = bf16_of(-std::ldexp(1.0, -10));
+                }
+            }
+        }
+    }
+    // Norms: per column through the streams' channels (one norm tensor serves every column, so the columns needing
+    // different norms run as separate calls).
+    const auto run = [&](int first, int count, double norm, const char* what) {
+        const std::size_t columns_width = width * count;
+        std::vector<std::uint16_t> k(key.begin() + static_cast<std::ptrdiff_t>(first * width),
+                                     key.begin() + static_cast<std::ptrdiff_t>(first * width + columns_width));
+        std::vector<std::uint16_t> r(residual.begin() + static_cast<std::ptrdiff_t>(first * width),
+                                     residual.begin() + static_cast<std::ptrdiff_t>(first * width + columns_width));
+        std::vector<std::uint16_t> v(value.begin(), value.begin() + static_cast<std::ptrdiff_t>(H) * count);
+        const std::vector<std::uint16_t> nk(width, bf16_of(norm)), nq(width, bf16_of(norm)), nc(width, bf16_of(0.0));
+        DeviceBuffer d_key = to_device(k), d_value = to_device(v), d_residual = to_device(r);
+        DeviceBuffer d_nk = to_device(nk), d_nq = to_device(nq), d_nc = to_device(nc);
+        GuardedDeviceBuffer d_gated(columns_width * 2), d_normalized(columns_width * 2);
+        const auto W = static_cast<std::int32_t>(width);
+        Tensor t_key(d_key.p, DType::BF16, {W, count}), t_value(d_value.p, DType::BF16, {H, count});
+        Tensor t_residual(d_residual.p, DType::BF16, {W, count});
+        Tensor t_nk(d_nk.p, DType::BF16, {W}), t_nq(d_nq.p, DType::BF16, {W}), t_nc(d_nc.p, DType::BF16, {W});
+        Tensor t_gated(d_gated.data(), DType::BF16, {W, count}), t_normalized(d_normalized.data(), DType::BF16, {W, count});
+        ops::ple_gate(t_key, t_value, t_residual, t_nk, t_nq, t_nc, S, 1.0e-6F, t_gated, t_normalized, nullptr);
+        cuda_synchronize();
+        const GateReference ref = gate_reference(k, v, r, nk, nq, nc, S, H, count, 1.0e-6);
+        const auto gated        = from_device_bf16(d_gated.data(), columns_width);
+        const std::string label = std::string("ple_gate cancellation ") + what;
+        g_failures += verify_pointwise(label + " gated", gated, ref.gated, kOneRounding);
+        g_failures += verify_pointwise(label + " normalized", from_device_bf16(d_normalized.data(), columns_width),
+                                       ref.normalized, kOneRounding);
+        return from_device<std::uint16_t>(d_gated.data(), columns_width);
+    };
+    const auto half = bf16_of(0.5);
+    const auto all_half = [&](const std::vector<std::uint16_t>& g, const char* what) {
+        expect(std::all_of(g.begin(), g.end(), [&](std::uint16_t w) { return w == half; }),
+               std::string("ple_gate cancellation ") + what + ": an exactly zero dot gates 1/2");
+    };
+    all_half(run(0, 1, 31.0, "within threads, norms 31"), "within threads, norms 31");
+    all_half(run(0, 1, 16.0, "within threads, norms 16"), "within threads, norms 16");
+    all_half(run(2, 1, 31.0, "shuffled signs, norms 31"), "shuffled signs, norms 31");
+    all_half(run(3, 1, 31.0, "pairs across warps, norms 31"), "pairs across warps, norms 31");
+    run(4, 1, 31.0, "near zero across warps, norms 31");
+    run(4, 1, 0.0, "near zero across warps, norms 0");
+    run(3, 3, 31.0, "three columns, norms 31"); // the columns of one call keep their own branch
 }
 
 // sequences x width columns over `slots` state slots; sequence i reads source[i] and, when
@@ -414,6 +508,7 @@ INFERNIX_OP_TEST(ple) {
         for (const int columns : {1, 4, 33}) { test_gate(4, 2048, columns, 100U + columns); }
         test_gate(2, 300, 5, 150);
         test_gate(3, 1000, 2, 151);
+        test_gate_cancellation();
         // Dilation is the n-gram size (3); widths shorter and longer than the span, a sequence per
         // row, the in-place, moved and verification (no destination) state updates.
         for (const bool distinct : {false, true}) {
