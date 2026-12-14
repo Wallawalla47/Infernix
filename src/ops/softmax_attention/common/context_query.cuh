@@ -158,6 +158,11 @@ __device__ __forceinline__ void context_query_split_partial_body(
     constexpr int QKKs          = D / 16;
     constexpr int PVNt          = D / 8;
     constexpr int PVKs          = KeyBlock / 16;
+    // The query tile's keys are the call's own columns, at most Tokens of them: its QK n-tiles and PV steps past
+    // them hold only masked keys (score -inf, probability 0 either way), so it skips them (candidates RX-190;
+    // the same bits).
+    constexpr int QueryQKNt     = (Tokens + 7) / 8 < QKNt ? (Tokens + 7) / 8 : QKNt;
+    constexpr int QueryPVKs     = (Tokens + 15) / 16 < PVKs ? (Tokens + 15) / 16 : PVKs;
     constexpr int RowBytes      = D * static_cast<int>(sizeof(__half));
     constexpr float Log2E       = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
@@ -324,6 +329,7 @@ __device__ __forceinline__ void context_query_split_partial_body(
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
             score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
+            if (current_is_query && nt >= QueryQKNt) { continue; } // masked below
 #pragma unroll
             for (int ks = 0; ks < QKKs; ++ks) {
                 unsigned bf[2];
@@ -442,16 +448,19 @@ __device__ __forceinline__ void context_query_split_partial_body(
 
         constexpr int PVTilePairs = (PVNt + 1) / 2;
         constexpr int PVLoads     = PVKs * PVTilePairs;
+        // The query tile's PV steps past its keys multiply probabilities that are all 0.
+        const int pv_loads = current_is_query ? QueryPVKs * PVTilePairs : PVLoads;
         unsigned vf[2][4];
         ldmatrix_x4_t(vf[0][0], vf[0][1], vf[0][2], vf[0][3],
                       context_query_swz_addr(v_lane_base, 0u, v_as, v_r));
 #pragma unroll
         for (int load = 0; load < PVLoads; ++load) {
+            if (load >= pv_loads) { break; }
             const int pk   = load / PVTilePairs;
             const int n2   = (load % PVTilePairs) * 2;
             const int cur  = load & 1;
             const int next = cur ^ 1;
-            if (load + 1 < PVLoads) {
+            if (load + 1 < pv_loads) {
                 const int next_pk = (load + 1) / PVTilePairs;
                 const int next_n2 = ((load + 1) % PVTilePairs) * 2;
                 ldmatrix_x4_t(vf[next][0], vf[next][1], vf[next][2], vf[next][3],
