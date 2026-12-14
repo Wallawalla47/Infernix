@@ -90,10 +90,14 @@ void plan_refuse(EnginePlan& plan, std::string refusal);
 // beside it and the reserve.
 void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept;
 
-// The largest context in [1, upper] that `fits`, which must hold for every smaller context once it
-// holds for one; a context the options cannot take may throw std::invalid_argument (not fitting).
-// The search starts at `hint` (the context asked for), so a smallest context the planner refuses for
-// other reasons does not hide the answer. Empty when none fits.
+// The largest context in [1, upper] that `fits`, by bisection from `hint`; a context the options cannot
+// take may throw std::invalid_argument (not fitting). Exact when `fits` holds for every smaller context
+// once it holds for one. Qwen4's resident starts are not quite so: a topped-up pool's startup floor maps
+// whole KV chunks of planes laid out back to back, so its bytes rise and fall over a few pages and a few
+// hundred tokens around the edge alternate; the result is then an edge, which depends on `hint` (one
+// search's answer is reused rather than searched again from another hint, as Engine::plan does for
+// --max-context auto). The search starts at `hint` (the context asked for), so a smallest context the
+// planner refuses for other reasons does not hide the answer. Empty when none fits.
 [[nodiscard]] std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::uint32_t hint,
                                                                    const std::function<bool(std::uint32_t)>& fits);
 

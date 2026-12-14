@@ -225,6 +225,14 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
     if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
+    // --max-context auto: the start's own answer, which program_options already carries. A second search from that
+    // answer could stop at another edge: whether a context fits is not monotone over a few pages, because a topped-up
+    // pool's startup floor maps whole KV chunks of planes laid out back to back (kv_chunks), so its bytes rise and fall
+    // with the page count, and --plan reported up to 576 tokens more than the start took (2026-12-14).
+    if (options.max_context_auto) {
+        plan.max_context = program_options.max_context;
+        return;
+    }
     // An automatic capacity with resident experts takes what the VRAM holds, which a context fits while one lane's
     // whole context does: the trial's pool is that context.
     const bool kv_follows = (program_options.resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic) ||
