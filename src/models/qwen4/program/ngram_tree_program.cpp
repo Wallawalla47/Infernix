@@ -22,6 +22,7 @@
 #include "infernix/ops/speculative_tree.h"
 
 #include <algorithm>
+#include <span>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -131,10 +132,12 @@ bool differ(const std::byte* a, const std::byte* b, std::size_t bytes, DType dty
 }
 
 // The first largest of a column's values over [0, domain) (NaN never largest).
-std::int32_t host_argmax(const std::byte* column, std::int32_t domain, DType dtype) {
+std::int32_t host_argmax(const std::byte* column, std::int32_t domain, DType dtype,
+                         std::span<const std::int32_t> excluded = {}) {
     std::int32_t best = 0;
     double value      = -HUGE_VAL;
     for (std::int32_t v = 0; v < domain; ++v) {
+        if (std::find(excluded.begin(), excluded.end(), v) != excluded.end()) { continue; }
         const double x = host_value(column, static_cast<std::size_t>(v), dtype);
         if (x > value) {
             value = x;
@@ -607,17 +610,29 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         if (row.path_length[r] > A && row.path_columns[r][A] == last) { taken = r; }
     }
     if (taken < 0) { throw std::logic_error("Qwen4: tree acceptance returned a path of no verification row"); }
-    const ops::SamplingConfig& sampling = lane.sampling;
+    // The acceptance's own sampler: the lane's with the reasoning ban applied (configs[0] above).
+    const ops::SamplingConfig& sampling = configs[0];
     if (row_check && sampling.temperature <= 0.0F && sampling.presence_penalty == 0.0F &&
         sampling.frequency_penalty == 0.0F) {
         // A greedy walk of the tree over the call's own logits (each node's from the first row holding it): the
-        // child carrying the node's argmax, until none does; its tokens and drafts must be the acceptance's.
+        // child carrying the node's argmax, until none does; its tokens and drafts must be the acceptance's. Under the
+        // reasoning ban the turn ends and the withheld token take no probability until the walked prefix holds the
+        // close token, as the acceptance applies it (candidates RX-108: an unrestricted maximum flagged a correct
+        // round as a mismatch).
+        std::vector<std::int32_t> banned;
+        if (sampling.reasoning_close >= 0) {
+            for (const std::int32_t id : {sampling.reasoning_ends[0], sampling.reasoning_ends[1], sampling.reasoning_withheld}) {
+                if (id >= 0) { banned.push_back(id); }
+            }
+        }
         std::vector<std::int32_t> walked;
         std::int32_t node_row = 0, depth = 0, accepted = 0;
         for (;;) {
             const std::int32_t node   = row.path_columns[node_row][depth];
             const std::byte* node_logits = tree_host.data() + column_size * static_cast<std::size_t>(source[node]);
-            const std::int32_t target = host_argmax(node_logits, token_domain_, logits_dtype);
+            const bool closed = std::find(walked.begin(), walked.end(), sampling.reasoning_close) != walked.end();
+            const std::int32_t target = host_argmax(node_logits, token_domain_, logits_dtype,
+                                                    closed ? std::span<const std::int32_t>{} : std::span<const std::int32_t>(banned));
             walked.push_back(target);
             std::int32_t next = -1;
             for (std::int32_t r = 0; r < R && next < 0; ++r) {
