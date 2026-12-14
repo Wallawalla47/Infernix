@@ -105,12 +105,18 @@ std::optional<std::uint32_t> thinking_answer_room_budget(const ServeOptions& ser
 // first, with no answer) or one that leaves fewer than close_tokens (PromptSummary::
 // thinking_close_tokens) before it, where thinking could not close; any other budget of the
 // request's own stands. Where the answer room is empty, the budget is the request's own, else the
-// server default, else none. At most --max-thinking-budget when that is set. The result is never
-// one the request cannot close: a budget that would leave fewer than close_tokens comes down to
-// output_limit - close_tokens.
+// server default, else none. At most --max-thinking-budget when that is set. A budget that would
+// leave fewer than close_tokens comes down to output_limit - close_tokens; where output_limit is
+// not above close_tokens no budget can close, so it stays (never above the client's or the
+// ceiling) and thinking_output_cap stops the output there.
 std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
                                                     std::optional<std::uint32_t> request_budget,
                                                     std::uint32_t output_limit, std::uint32_t close_tokens);
+
+// The output limit a settled budget needs when thinking cannot close before output_limit: the budget itself (the
+// request then ends at it, still thinking); none where it can close or the limit ends thinking first.
+std::optional<std::uint32_t> thinking_output_cap(std::optional<std::uint32_t> budget, std::uint32_t output_limit,
+                                                 std::uint32_t close_tokens);
 
 // The thinking controls a thinking request runs with (before its budget is settled): the request's budget or the
 // server's default, the reasoning-loop guard (not under a token constraint) and --end-in-thinking.
@@ -125,6 +131,9 @@ struct SettledThinking {
     bool enabled = false; // the request may think (the request logs' thinking)
     infernix::ThinkingControlOptions controls;
     std::optional<infernix::ReasoningEffort> effort; // the effort it runs at, when known
+    // An output limit too short to close thinking at any budget: the output stops at the budget instead, so thinking
+    // stays within it (thinking_output_cap).
+    std::optional<std::uint32_t> output_cap;
 };
 SettledThinking settle_thinking(const GenerationRequest& req, const ServeOptions& server,
                                 const ResolvedPromptSemantics& semantics, const infernix::PromptSummary& prompt,

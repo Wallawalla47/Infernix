@@ -689,6 +689,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                             request_options.execution.requested_output_tokens, engine_->options().max_context);
         prepared.enable_thinking            = thinking.enabled;
         request_options.execution.thinking  = thinking.controls;
+        if (thinking.output_cap) {
+            request_options.execution.requested_output_tokens =
+                std::min(request_options.execution.requested_output_tokens, *thinking.output_cap);
+        }
         prepared.thinking_budget            = thinking.controls.budget;
         prepared.reasoning_effort           = thinking.effort;
         prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);

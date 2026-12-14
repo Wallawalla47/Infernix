@@ -39,6 +39,24 @@ std::uint64_t random_seed() {
 
 infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& request,
                                                      const ServeOptions& server) {
+    // The client's numbers against the wire contract before they are narrowed to the sampler's floats (candidates
+    // RX-172: a value just outside a range rounded onto its endpoint and was accepted, and a positive temperature
+    // below FP32's range became 0, greedy decoding).
+    const auto wire = [](const std::optional<double>& value, double low, double high, const char* message,
+                         const char* param) {
+        if (!value) { return; }
+        if (!std::isfinite(*value)) { invalid_sampling("sampling parameters must be finite", "sampling"); }
+        if (*value < low || *value > high) { invalid_sampling(message, param); }
+    };
+    wire(request.temperature, 0.0, 2.0, "temperature must be in [0,2]", "temperature");
+    wire(request.top_p, 0.0, 1.0, "top_p must be in [0,1]", "top_p");
+    wire(request.min_p, 0.0, 1.0, "min_p must be in [0,1]", "min_p");
+    wire(request.presence_penalty, -2.0, 2.0, "presence_penalty must be in [-2,2]", "presence_penalty");
+    wire(request.frequency_penalty, -2.0, 2.0, "frequency_penalty must be in [-2,2]", "frequency_penalty");
+    if (request.temperature && *request.temperature > 0.0 && static_cast<float>(*request.temperature) == 0.0F) {
+        invalid_sampling("temperature must be 0 (greedy) or at least 1.4e-45, the smallest the sampler represents",
+                         "temperature");
+    }
     infernix::SamplingOverrides sampling = server.sampling_overrides;
     if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
@@ -467,12 +485,16 @@ std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
     }
     // Where no answer room took its place (--no-thinking-answer-room, an output limit below its threshold) or a ceiling
     // or default landed there, a budget that cannot close comes down to the last one that can: never up, past what the
-    // client or the ceiling allowed. A limit too short for any close leaves the budget at the limit, which ends
-    // thinking first.
-    if (budget && cannot_close(*budget)) {
-        budget = output_limit > close_tokens ? output_limit - close_tokens : output_limit;
-    }
+    // client or the ceiling allowed. A limit too short for any close keeps the budget, and the request's output stops
+    // there (thinking_output_cap): raising it to the limit lifted the ceiling (candidates RX-173).
+    if (budget && cannot_close(*budget) && output_limit > close_tokens) { budget = output_limit - close_tokens; }
     return budget;
+}
+
+std::optional<std::uint32_t> thinking_output_cap(std::optional<std::uint32_t> budget, std::uint32_t output_limit,
+                                                 std::uint32_t close_tokens) {
+    if (budget && *budget < output_limit && output_limit - *budget < close_tokens) { return budget; }
+    return std::nullopt;
 }
 
 infernix::ThinkingControlOptions thinking_controls(const GenerationRequest& request, const ServeOptions& server) {
@@ -507,10 +529,9 @@ SettledThinking settle_thinking(const GenerationRequest& request, const ServeOpt
     }
     // The answer room follows the limit the request actually has: a prompt that leaves less context than max_tokens
     // would otherwise think to the end of the context.
-    out.controls.budget = settle_thinking_budget(
-        server, request.thinking_budget,
-        effective_output_limit(requested_output_tokens, max_context, prompt.prompt_tokens),
-        prompt.thinking_close_tokens);
+    const std::uint32_t limit = effective_output_limit(requested_output_tokens, max_context, prompt.prompt_tokens);
+    out.controls.budget = settle_thinking_budget(server, request.thinking_budget, limit, prompt.thinking_close_tokens);
+    out.output_cap      = thinking_output_cap(out.controls.budget, limit, prompt.thinking_close_tokens);
     return out;
 }
 

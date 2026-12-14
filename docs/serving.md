@@ -419,7 +419,9 @@ The endpoint supports:
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
   processing without generation. As an extension (OpenAI rejects it), `-1` means no explicit limit:
   the field is treated as omitted, so the other spelling or `--default-max-tokens` applies;
-- `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
+- `temperature` (`0..2`), `top_p` (`0..1`), presence/frequency penalties (`-2..2`), and signed integer `seed`. A
+  value outside its range is refused as sent, before it is rounded to the sampler's FP32, and so is a positive
+  `temperature` below FP32's smallest (1.4e-45), which would otherwise run as 0 (greedy);
 - the compatible `top_k` (0 or -1 is no limit: the whole vocabulary on Inkling 2 with `top_p` 1 and `min_p` 0
   ([Inkling 2 Mini](inkling2-mini.md)), the 20-candidate cap otherwise and on the other models; a value above 20
   samples with 20, which the server's log says the first time) and `min_p` (`0..1`) sampler extensions;
@@ -968,7 +970,8 @@ for the answer, 1,024 leaves 256. It applies to:
 Any other budget of a request's own below its output limit stands as sent. Where there is no answer
 room (below 1,024, or with `--no-thinking-answer-room`), a budget the thinking could not close in
 time, the request's, `--default-thinking-budget` or `--max-thinking-budget`, comes down to the last
-one that can. The output limit is `max_tokens`,
+one that can; an output limit too short for any close (three tokens with Inkling 2's four-position close) keeps the
+budget and stops the output at it, so thinking never runs past the client's budget or the ceiling. The output limit is `max_tokens`,
 or the room the prompt leaves in `--max-context` when that is less: a client that sends
 `max_tokens` 32,000 with a 250,000-token prompt at 262,144 context can emit 12,145 tokens, so
 thinking closes after 9,109 rather than running to the end of the context. Below 1,024 the budget

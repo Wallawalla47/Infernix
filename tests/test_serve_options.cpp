@@ -1456,6 +1456,37 @@ int main() {
     failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
                               .execution.sampling.temperature == 1.1F,
                       "request sampling override did not win over the server override");
+    // The client's own numbers against the wire contract, before narrowing (candidates RX-172): a value just past an
+    // endpoint is refused, not rounded onto it, and so is a positive temperature FP32 cannot hold; the endpoints and
+    // FP32's smallest positive temperature stand.
+    {
+        const auto refused = [&](auto set) {
+            GenerationRequest bad = request;
+            set(bad.sampling);
+            try {
+                (void)to_request_options(bad, defaults, semantics, true);
+            } catch (const ApiException&) { return true; }
+            return false;
+        };
+        failures += check(refused([](SamplingParams& p) { p.temperature = 2.00000001; }) &&
+                              refused([](SamplingParams& p) { p.top_p = 1.00000001; }) &&
+                              refused([](SamplingParams& p) { p.min_p = -1e-50; }) &&
+                              refused([](SamplingParams& p) { p.top_p = -1e-50; }) &&
+                              refused([](SamplingParams& p) { p.presence_penalty = 2.0000000001; }) &&
+                              refused([](SamplingParams& p) { p.frequency_penalty = -2.0000000001; }) &&
+                              refused([](SamplingParams& p) { p.temperature = 1e-50; }),
+                          "a sampling value outside its wire range was accepted after rounding");
+        GenerationRequest edge = request;
+        edge.sampling.temperature = 2.0;
+        edge.sampling.top_p       = 1.0;
+        edge.sampling.min_p       = 0.0;
+        const auto at_edges       = to_request_options(edge, defaults, semantics, true).execution.sampling;
+        edge.sampling.temperature = 1.5e-45;
+        const auto tiny           = to_request_options(edge, defaults, semantics, true).execution.sampling;
+        failures += check(at_edges.temperature == 2.0F && at_edges.top_p == 1.0F && at_edges.min_p == 0.0F &&
+                              tiny.temperature && *tiny.temperature > 0.0F,
+                          "a sampling value at its range's edge was refused or changed");
+    }
     failures += check(
         to_request_options(request, thinking_budget, semantics, thinking_budget.allow_prefix_reuse)
                 .execution.thinking.budget == 37,
@@ -1561,8 +1592,21 @@ int main() {
                               settle_thinking_budget(low_ceiling, std::nullopt, 1022, kClose) == 1022U - kClose &&
                               settle_thinking_budget(low_ceiling, std::nullopt, 1023, kClose) == 1019U &&
                               settle_thinking_budget(low_ceiling, std::nullopt, 1024, kClose) == 768U &&
-                              settle_thinking_budget(no_room, 2U, 3, kClose) == 3U,
+                              settle_thinking_budget(no_room, 2U, 6, kClose) == 2U &&
+                              settle_thinking_budget(no_room, 2U, 5, kClose) == 1U,
                           "a budget that cannot close was not lowered to the last one that can");
+        // An output limit no close fits in (candidates RX-173): the budget never rises to the limit, past the client's
+        // budget or the server's ceiling; the output stops at it instead. At the exact fit (limit = budget + close) the
+        // budget stands and the output keeps its limit.
+        const auto tiny_ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "2"});
+        failures += check(settle_thinking_budget(no_room, 2U, 3, kClose) == 2U &&
+                              settle_thinking_budget(tiny_ceiling, std::nullopt, 3, kClose) == 2U &&
+                              settle_thinking_budget(tiny_ceiling, 3U, 3, kClose) == 2U &&
+                              settle_thinking_budget(no_room, 2U, 4, kClose) == 2U &&
+                              thinking_output_cap(2U, 3, kClose) == 2U && thinking_output_cap(2U, 4, kClose) == 2U &&
+                              !thinking_output_cap(2U, 6, kClose) && !thinking_output_cap(1U, 5, kClose) &&
+                              !thinking_output_cap(3U, 3, kClose) && !thinking_output_cap(std::nullopt, 3, kClose),
+                          "an output limit too short to close thinking lifted its budget");
         // Once the prompt is prepared (settle_thinking): a Qwen prompt that does not start in reasoning runs without a
         // budget and one that does settles it, as before; an Inkling 2 prompt opens reasoning in the output, so every
         // request settles one, thinking off included (it runs at effort none with a thinking request's controls).
@@ -1576,6 +1620,21 @@ int main() {
                                    to_request_options(req, server, semantics, true).execution.thinking,
                                    static_cast<std::uint32_t>(req.max_tokens), 262144);
         };
+        {
+            // The settled request: a ceiling of 2 with room for 3 outputs and a 4-position close thinks for 2 and
+            // stops there (RX-173), and a limit that closes keeps its output.
+            const auto tiny_ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "2"});
+            infernix::PromptSummary short_close = inkling;
+            short_close.thinking_close_tokens   = kClose;
+            GenerationRequest tiny;
+            tiny.max_tokens       = 3;
+            const auto capped     = settle(tiny, tiny_ceiling, short_close);
+            tiny.max_tokens       = 64;
+            const auto uncapped   = settle(tiny, tiny_ceiling, short_close);
+            failures += check(capped.controls.budget == 2U && capped.output_cap == 2U &&
+                                  uncapped.controls.budget == 2U && !uncapped.output_cap,
+                              "a settled request too short to close thinking was not stopped at its budget");
+        }
         GenerationRequest turn;
         turn.max_tokens = 8192;
         GenerationRequest off = turn;
