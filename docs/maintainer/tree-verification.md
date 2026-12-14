@@ -499,7 +499,8 @@ pages and table rows.
    column's target is the logits column of the first path holding it, gathered into a [vocab, N]
    workspace buffer; `speculative_accept_sparse_tree` verifies the tree as above.
 3. The row of the first path through the accepted path's last column becomes row 0 of an ordinary
-   one-row round of width W: its GDN records re-laid layer by layer into the one-row view, its PLE
+   one-row round of width W: its GDN records moved into the one-row view (every layer and plane in one launch,
+   core::promote_gdn_replay_row; nothing when the layout is already the commit's), its PLE
    and QSA records, MTP residual columns and DFlash2 features copied into place, and for a side row
    its pages (K/V of every attention layer, MTP cells, pooled keys) copied over the lane's. The
    commit, the MTP catch-up and the DFlash2 context are a one-row round's, unchanged.

@@ -3,6 +3,8 @@
 #include "core/layout.h"
 #include "core/tensor.h"
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -68,5 +70,15 @@ struct GdnReplayRecords {
      */
     [[nodiscard]] GdnReplayRecords narrowed(std::int32_t width, std::int32_t rows) const;
 };
+
+/**
+ * In stream order, row `row` of every layer of the records viewed as narrowed(width, rows) becomes row 0 of the same
+ * layer of the one-row view narrowed(width, record_capacity): in every plane, layer l's block l * rows + row (a row
+ * of `width` columns) is moved onto block l * record_capacity, in one launch (a tree round's accepted path promoted to
+ * a one-row round). Every other byte is unchanged. Nothing is done when row is 0 and rows is the capacity. The
+ * planes' bases and blocks are 16-byte aligned; row is in [0, rows).
+ */
+void promote_gdn_replay_row(const GdnReplayRecords& records, std::int32_t width, std::int32_t rows, std::int32_t row,
+                            cudaStream_t stream);
 
 } // namespace infernix

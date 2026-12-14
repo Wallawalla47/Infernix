@@ -221,27 +221,9 @@ void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int
     }
     // GDN replay records: the verification recorded `rows` rows of W columns a layer (layer l's row r at outer index
     // l * rows + r, verify_paths); the commit folds the one-row round's view of the storage (l * capacity). Row
-    // `row` of each layer moves to its place, one block (a row of W columns) at a time. With rows >= capacity every
-    // block moves down, onto storage no later layer still reads: increasing layers. With rows < capacity (more record
-    // rows than the tree's paths: rows rounds of more lanes) every block moves up, above every earlier layer's source
-    // (row < rows): decreasing layers.
-    const auto capacity = static_cast<std::size_t>(records_.spec.record_capacity);
-    if (row != 0 || static_cast<std::size_t>(rows) != capacity) {
-        const GdnReplayRecords view = records_.narrowed(W, rows);
-        const auto gdn_layers       = static_cast<std::size_t>(records_.spec.layers);
-        const auto verified         = static_cast<std::size_t>(rows);
-        const bool upward           = capacity > verified;
-        for (const Tensor* plane : {&view.conv, &view.key, &view.value, &view.gate}) {
-            const std::size_t run = plane->bytes() / (verified * gdn_layers);
-            auto* base            = static_cast<std::byte*>(plane->data);
-            for (std::size_t k = 0; k < gdn_layers; ++k) {
-                const std::size_t l  = upward ? gdn_layers - 1U - k : k;
-                std::byte* to        = base + run * l * capacity;
-                const std::byte* src = base + run * (l * verified + static_cast<std::size_t>(row));
-                if (to != src) { CUDA_CHECK(cudaMemcpyAsync(to, src, run, cudaMemcpyDeviceToDevice, s)); }
-            }
-        }
-    }
+    // `row` of each layer moves to its place in one launch (candidates RX-106: a device copy a layer and plane cost the
+    // host ~0.7 ms a tree round).
+    promote_gdn_replay_row(records_, W, rows, row, s);
     if (row == 0) { return; }
     // PLE convolution inputs [width, W, rows]: row `row` onto row 0.
     {
