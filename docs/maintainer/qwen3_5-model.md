@@ -483,7 +483,9 @@ The prepared prompt stores axis-major `[3,T]` positions in temporal, height, wid
 - Text tokens advance all three axes together.
 - Media placeholders use their merged grid coordinates; following text resumes after the maximum
   multimodal coordinate.
-- Video timestamps are rendered into prompt text. Position construction uses the prepared media
+- Video timestamps are rendered into prompt text: for each two-frame group the mean of the two sampled frames'
+  presentation times (`media::decode::Video::timestamps`; index over the nominal rate only without container
+  times). Position construction uses the prepared media
   grids and token runs.
 - `rope_delta = next_multimodal_position - token_count` supplies the offset for subsequent decode.
 

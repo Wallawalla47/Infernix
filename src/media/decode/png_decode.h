@@ -14,7 +14,7 @@ bool is_png(std::span<const std::uint8_t> bytes);
 // budget and throws std::invalid_argument for a non-PNG or truncated header.
 ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels);
 
-// Decode a non-interlaced PNG into 24-bit RGB. Supports color types 0,2,3,4,6
+// Decode a PNG (non-interlaced or Adam7) into 24-bit RGB. Supports color types 0,2,3,4,6
 // (gray, RGB, palette, gray+alpha, RGBA) at bit depths 1,2,4,8,16. Alpha is
 // dropped (the color samples stay as stored), as the FFmpeg image path and
 // Pillow's convert("RGB") (transformers' load_image) drop it; with keep_alpha a

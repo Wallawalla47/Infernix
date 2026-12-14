@@ -10,6 +10,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/unicode.h"
+#include "fixtures/media/video_png.h"
 
 #include <nlohmann/json.hpp>
 
@@ -2578,6 +2579,49 @@ int test_video_prepare(const Frontend& frontend) {
             prepared_data.prepare.media_cache_hits == 0 && prepared_data.identity.reusable,
         "video frontend did not duplicate the odd temporal frame correctly");
     return failures;
+}
+
+// RX-266: a variable-frame-rate clip's prompt timestamps are the mean of each frame pair's presentation times, not
+// frame indices over one average rate. Five 16x16 pictures presented at 0, 0.2, 3.2, 3.4 and 3.6 s (an MP4;
+// tests/fixtures/media/make_video_png.py) make three groups: (0, 0.2), (3.2, 3.4) and the last frame twice. The
+// default video sampling keeps all five frames.
+int test_video_variable_frame_rate_timestamps(const Frontend& frontend) {
+    std::vector<std::uint8_t> bytes;
+    {
+        unsigned accumulator = 0;
+        int bits             = 0;
+        for (const char c : video_png_fixtures::vfr_mp4) {
+            const std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const std::size_t value         = alphabet.find(c);
+            if (value == std::string_view::npos) { continue; }
+            accumulator = (accumulator << 6U) | static_cast<unsigned>(value);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                bytes.push_back(static_cast<std::uint8_t>(accumulator >> bits));
+                accumulator &= (1U << bits) - 1U;
+            }
+        }
+    }
+    infernix::MessagePart video;
+    video.kind              = infernix::MessagePartKind::Media;
+    video.media.kind        = infernix::MediaKind::Video;
+    video.media.bytes       = std::move(bytes);
+    video.media.media_type  = "video/mp4";
+    video.media.source_name = "vfr.mp4";
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(std::move(video));
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    const auto prepared      = frontend.prepare(std::move(input));
+    const auto& prepared_data = FrontendFactory::inspect(prepared);
+    if (prepared_data.vision_items.size() != 1) { return check(false, "variable-rate video: not one vision item"); }
+    const std::vector<double>& stamps = prepared_data.vision_items.front().timestamps;
+    const std::array<double, 3> expected = {0.1, 3.3, 3.6};
+    bool equal = stamps.size() == expected.size();
+    for (std::size_t i = 0; equal && i < expected.size(); ++i) { equal = std::abs(stamps[i] - expected[i]) < 1e-6; }
+    return check(equal, "variable-rate video timestamps are not the frame pairs' presentation times");
 }
 
 // Preparation publishes the hybrid prefix cache's lookup keys, which the Program's quote and
@@ -5291,6 +5335,7 @@ int main() try {
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);
+    failures += test_video_variable_frame_rate_timestamps(frontend);
     failures += test_video_keeps_wrapper_for_qwen4_processor();
     failures += test_video_resize_matches_reference();
     failures += test_item_vision_limit();

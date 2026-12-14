@@ -1237,6 +1237,15 @@ OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs. A `file`
 user or tool message is a PDF document, read as described in
 [Documents, PDFs and citations](#documents-pdfs-and-citations); `file_id` needs a Files API and is refused.
 
+Decoded media is shown as a viewer shows it. A video's pictures take the display matrix's rotation and
+reflection (a horizontally mirrored MP4 is mirrored, not turned 180 degrees), are stretched to the sample aspect
+ratio (an anamorphic 2:1 clip is twice as wide as it is coded), and convert from YUV with the matrix and range the
+stream is tagged with (BT.709, SMPTE 170M and so on; untagged is BT.601 as FFmpeg's converter does). A video's
+timestamps in the prompt are the sampled frames' presentation times from the container (a variable-rate clip keeps
+its gaps), counted from its first frame, with frame index over the nominal rate only where the container has no
+usable time. A Matroska or WebM clip that stores no frame count is sampled on the frames the decoder delivers, not
+on its duration times its nominal rate. PNG images may be interlaced (Adam7).
+
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The current Vision runtime also
 has a 32,768 merged-token envelope (131,072 raw patches); the effective Vision limit is therefore

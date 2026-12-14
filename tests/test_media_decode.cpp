@@ -1,5 +1,6 @@
 #include "media/decode/decode.h"
 #include "fixtures/media/jpeg.h"
+#include "fixtures/media/video_png.h"
 #include "fixtures/media/webp_gif.h"
 
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
@@ -20,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -494,6 +497,160 @@ void test_library_log_routing() {
     }
 }
 
+// ---- video timing, geometry and colour (candidates RX-266..269, RX-287, RX-288; fixtures/media/make_video_png.py) ----
+
+void expect_near(double actual, double expected, const std::string& what) {
+    if (!(std::abs(actual - expected) < 1e-6)) {
+        throw std::runtime_error(what + ": " + std::to_string(actual) + ", expected " + std::to_string(expected));
+    }
+}
+
+// Five 16x16 pictures presented at 0, 0.2, 3.2, 3.4 and 3.6 s (the MP4 stores five frames; the Matroska copy no count).
+constexpr std::array<double, 5> kVfrTimes = {0.0, 0.2, 3.2, 3.4, 3.6};
+
+// RX-266: the sampled frames' times are the container's presentation times, not index / one average frame rate
+// (which put the third frame at 2.576 s).
+void test_vfr_presentation_times() {
+    namespace md = infernix::media::decode;
+    const auto mp4        = decode_base64(video_png_fixtures::vfr_mp4);
+    const md::Video video = md::decode_video(mp4, {}, 100.0, 2, 16);
+    const md::VideoInfo info = md::inspect_video(mp4, {}, 100.0, 2, 16);
+    if (video.indices != std::vector<int>{0, 1, 2, 3, 4} || info.indices != video.indices ||
+        video.timestamps.size() != 5 || info.timestamps.size() != 5) {
+        throw std::runtime_error("vfr mp4: the five frames were not all sampled");
+    }
+    for (std::size_t i = 0; i < kVfrTimes.size(); ++i) {
+        expect_near(video.timestamps[i], kVfrTimes[i], "vfr mp4 decode timestamp " + std::to_string(i));
+        expect_near(info.timestamps[i], kVfrTimes[i], "vfr mp4 inspect timestamp " + std::to_string(i));
+    }
+    // A subset keeps its own frames' times.
+    const md::VideoInfo two = md::inspect_video(mp4, {}, 0.1, 2, 2);
+    if (two.indices != std::vector<int>{0, 4}) { throw std::runtime_error("vfr mp4: two samples are not the ends"); }
+    expect_near(two.timestamps[0], 0.0, "vfr mp4 first of two");
+    expect_near(two.timestamps[1], 3.6, "vfr mp4 last of two");
+}
+
+// RX-267: the same five frames in Matroska, which stores no frame count. Duration x frame rate estimates more frames
+// than there are (default Qwen sampling 2 fps, 4-768 frames); the clip is sampled on the frames the decoder delivers,
+// as the MP4 is, and the frame limit applies to those, not to the estimate.
+void test_estimated_frame_count() {
+    namespace md = infernix::media::decode;
+    const auto mkv = decode_base64(video_png_fixtures::vfr_mkv);
+    const md::Video video = md::decode_video(mkv, {}, 2.0, 4, 768);
+    const md::VideoInfo info = md::inspect_video(mkv, {}, 2.0, 4, 768);
+    if (video.total_frames != 5 || video.frames.size() < 4 || video.indices != info.indices ||
+        video.timestamps != info.timestamps || video.indices.empty() || video.indices.back() != 4 ||
+        video.timestamps.size() != video.indices.size()) {
+        throw std::runtime_error("vfr mkv: sampled " + std::to_string(video.frames.size()) + " of " +
+                                 std::to_string(video.total_frames) + " frames");
+    }
+    for (std::size_t i = 0; i < video.indices.size(); ++i) {
+        expect_near(video.timestamps[i], kVfrTimes[static_cast<std::size_t>(video.indices[i])],
+                    "vfr mkv timestamp " + std::to_string(i));
+    }
+    // The estimate (91 frames at a nominal 25 fps, or whatever the container implies) is not held to the source-frame
+    // limit; the five real frames are.
+    md::Policy small;
+    small.max_video_source_frames = 10;
+    if (md::decode_video(mkv, small, 2.0, 4, 768).frames.size() < 4) { throw std::runtime_error("vfr mkv: small limit"); }
+    small.max_video_source_frames = 4;
+    try {
+        (void)md::decode_video(mkv, small, 2.0, 4, 768);
+        throw std::runtime_error("vfr mkv: five frames passed a four-frame limit");
+    } catch (const md::Error& error) {
+        if (error.kind() != md::ErrorKind::BudgetExceeded) { throw; }
+    }
+}
+
+// RX-269: 16x16 coded pictures with a 2:1 sample aspect ratio display 32x16, in inspect and decode alike.
+void test_anamorphic_geometry() {
+    namespace md = infernix::media::decode;
+    const auto mp4 = decode_base64(video_png_fixtures::anamorphic_mp4);
+    const md::VideoInfo info = md::inspect_video(mp4, {}, 2.0, 2, 4);
+    const md::Video video    = md::decode_video(mp4, {}, 2.0, 2, 4);
+    if (info.width != 32 || info.height != 16 || video.width != 32 || video.height != 16 || video.frames.empty()) {
+        throw std::runtime_error("anamorphic: displayed " + std::to_string(video.width) + "x" +
+                                 std::to_string(video.height) + ", inspected " + std::to_string(info.width) + "x" +
+                                 std::to_string(info.height) + ", expected 32x16");
+    }
+    for (const md::Image& frame : video.frames) {
+        if (frame.width != 32 || frame.height != 16 || frame.rgb.size() != 32U * 16U * 3U) {
+            throw std::runtime_error("anamorphic: a decoded frame is not 32x16");
+        }
+    }
+}
+
+// RX-287: the same encoded samples tagged BT.709 and SMPTE 170M convert to the RGB FFmpeg gives each tag.
+void test_yuv_matrix_tags() {
+    namespace md = infernix::media::decode;
+    const std::array<std::pair<std::string_view, const std::array<std::array<int, 3>, 4>*>, 2> clips = {{
+        {video_png_fixtures::colour_709_mkv, &video_png_fixtures::colour_709_expected},
+        {video_png_fixtures::colour_601_mkv, &video_png_fixtures::colour_601_expected}}};
+    const std::array<std::array<int, 2>, 4> points = {{{4, 4}, {12, 4}, {4, 12}, {12, 12}}};
+    for (const auto& [encoded, expected] : clips) {
+        const auto bytes = decode_base64(encoded);
+        const md::Video video = md::decode_video(bytes, {}, 2.0, 1, 4);
+        if (video.frames.size() != 1) { throw std::runtime_error("colour clip: not one frame"); }
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            expect_pixel(video.frames[0], points[i][0], points[i][1], (*expected)[i], 2);
+        }
+    }
+}
+
+// Orientation pictures: the 16x8 asymmetric picture of make_video_png.py with each of the eight display matrices
+// patched into its tkhd box. The oracle applies the matrix to pixel coordinates (x' = a x + c y, y' = b x + d y,
+// shifted to the origin), which is what ffmpeg's display transform produced for all eight.
+std::array<int, 3> orient_pixel(int x, int y) { return {x * 16 + 5, y * 30 + 7, (x * 7 + y * 13) * 3 % 256}; }
+
+void test_display_matrix_orientations() {
+    namespace md = infernix::media::decode;
+    constexpr int kW = 16, kH = 8;
+    const auto base = decode_base64(video_png_fixtures::orient_mp4);
+    const std::string_view tag = "tkhd";
+    const auto at = std::search(base.begin(), base.end(), tag.begin(), tag.end(),
+                                [](std::uint8_t byte, char c) { return byte == static_cast<std::uint8_t>(c); });
+    if (at == base.end() || base[static_cast<std::size_t>(at - base.begin()) + 4] != 0) {
+        throw std::runtime_error("orientation fixture: no version-0 tkhd box");
+    }
+    const std::size_t matrix_at = static_cast<std::size_t>(at - base.begin()) + 4 + 40;
+    struct Case { const char* name; int a, b, c, d; };
+    const Case cases[] = {{"identity", 1, 0, 0, 1},   {"horizontal flip", -1, 0, 0, 1}, {"rotate 180", -1, 0, 0, -1},
+                          {"vertical flip", 1, 0, 0, -1}, {"transpose", 0, 1, 1, 0},      {"rotate 90 cw", 0, 1, -1, 0},
+                          {"transverse", 0, -1, -1, 0}, {"rotate 90 ccw", 0, -1, 1, 0}};
+    const auto put = [](std::vector<std::uint8_t>& bytes, std::size_t offset, std::int32_t value) {
+        for (int i = 0; i < 4; ++i) {
+            bytes[offset + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> (24 - 8 * i));
+        }
+    };
+    for (const Case& c : cases) {
+        std::vector<std::uint8_t> bytes = base;
+        // [a b u; c d v; x y w] in 16.16 (w 2.30), row-major.
+        const std::int32_t values[9] = {c.a << 16, c.b << 16, 0, c.c << 16, c.d << 16, 0, 0, 0, 0x40000000};
+        for (int i = 0; i < 9; ++i) { put(bytes, matrix_at + 4U * static_cast<std::size_t>(i), values[i]); }
+        int min_x = 1 << 30, min_y = 1 << 30, max_x = -(1 << 30), max_y = -(1 << 30);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                min_x = std::min(min_x, c.a * x + c.c * y);
+                max_x = std::max(max_x, c.a * x + c.c * y);
+                min_y = std::min(min_y, c.b * x + c.d * y);
+                max_y = std::max(max_y, c.b * x + c.d * y);
+            }
+        }
+        const int out_w = max_x - min_x + 1, out_h = max_y - min_y + 1;
+        const md::Video video    = md::decode_video(bytes, {}, 2.0, 1, 1);
+        const md::VideoInfo info = md::inspect_video(bytes, {}, 2.0, 1, 1);
+        if (video.frames.size() != 1 || video.width != out_w || video.height != out_h || info.width != out_w ||
+            info.height != out_h) {
+            throw std::runtime_error(std::string("orientation ") + c.name + ": wrong displayed size");
+        }
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                expect_pixel(video.frames[0], c.a * x + c.c * y - min_x, c.b * x + c.d * y - min_y, orient_pixel(x, y), 0);
+            }
+        }
+    }
+}
+
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
 
 // span over a generated C array fixture.
@@ -749,6 +906,31 @@ void test_png_illegal_bit_depth() {
     }
 }
 
+// RX-268: Adam7 PNGs (every pass, including the passes a small image leaves empty) decode to the pixels of their
+// non-interlaced twins, which FFmpeg's decoder also reads identically (make_video_png.py checks that).
+void test_png_adam7() {
+    using namespace infernix::media::decode;
+    for (const auto& fixture : video_png_fixtures::png_cases) {
+        const auto adam7 = decode_base64(fixture.adam7);
+        const auto plain = decode_base64(fixture.plain);
+        const ImageInfo info = inspect_image(adam7, {});
+        if (info.width != fixture.width || info.height != fixture.height) {
+            throw std::runtime_error(std::string("adam7 ") + std::string(fixture.name) + ": wrong dimensions");
+        }
+        for (const bool keep_alpha : {false, true}) {
+            Policy policy;
+            policy.keep_alpha = keep_alpha;
+            const Image a = decode_image(adam7, policy);
+            const Image b = decode_image(plain, policy);
+            if (a.width != b.width || a.height != b.height || a.rgb != b.rgb || a.alpha != b.alpha ||
+                a.rgb.size() != static_cast<std::size_t>(fixture.width) * fixture.height * 3U) {
+                throw std::runtime_error(std::string("adam7 ") + std::string(fixture.name) +
+                                         " differs from its non-interlaced twin");
+            }
+        }
+    }
+}
+
 #endif // INFERNIX_MEDIA_NATIVE_PNG
 
 } // namespace
@@ -768,6 +950,25 @@ int main() {
         test_png_row_width_guard();
         test_png_illegal_bit_depth();
 #endif
+        // Independent defects: each runs and reports on its own.
+        int failures = 0;
+        const auto attempt = [&](const char* name, void (*test)()) {
+            try {
+                test();
+            } catch (const std::exception& error) {
+                std::cerr << "FAIL " << name << ": " << error.what() << '\n';
+                ++failures;
+            }
+        };
+        attempt("vfr_presentation_times", test_vfr_presentation_times);
+        attempt("estimated_frame_count", test_estimated_frame_count);
+        attempt("anamorphic_geometry", test_anamorphic_geometry);
+        attempt("yuv_matrix_tags", test_yuv_matrix_tags);
+        attempt("display_matrix_orientations", test_display_matrix_orientations);
+#ifdef INFERNIX_MEDIA_NATIVE_PNG
+        attempt("png_adam7", test_png_adam7);
+#endif
+        if (failures != 0) { return 1; }
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

@@ -328,18 +328,19 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, std::uint32_t max_lo
     return out;
 }
 
-std::vector<double> video_timestamps(std::span<const int> indices, int temporal_groups,
-                                     double fps) {
-    std::vector<int> padded(indices.begin(), indices.end());
+// The prompt's per-group times: the mean of the two sampled frames' presentation times (the decoder's own, so a
+// variable-rate clip keeps its gaps; the last frame stands for a missing partner).
+std::vector<double> video_timestamps(std::span<const double> times, int temporal_groups) {
+    std::vector<double> padded(times.begin(), times.end());
     if (padded.size() % kTemporal != 0) { padded.push_back(padded.back()); }
     if (temporal_groups < 0 ||
         static_cast<std::size_t>(temporal_groups) > padded.size() / kTemporal) {
-        throw std::logic_error("sampled video indices do not cover the temporal grid");
+        throw std::logic_error("sampled video timestamps do not cover the temporal grid");
     }
     std::vector<double> timestamps;
     timestamps.reserve(static_cast<std::size_t>(temporal_groups));
     for (int t = 0; t < temporal_groups; ++t) {
-        timestamps.push_back(static_cast<double>(padded[2 * t] + padded[2 * t + 1]) / (2.0 * fps));
+        timestamps.push_back((padded[2 * t] + padded[2 * t + 1]) / 2.0);
     }
     return timestamps;
 }
@@ -368,7 +369,7 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     out.payload                = cache.allocate_payload(elements, control);
     for (media::decode::Image& frame : video.frames) { resize_bicubic(frame, size, control); }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
-    out.item.timestamps = video_timestamps(video.indices, gt, video.fps);
+    out.item.timestamps = video_timestamps(video.timestamps, gt);
     std::size_t cursor  = 0;
     for (int t = 0; t < gt; ++t) {
         check_preparation_control(control);
@@ -470,7 +471,7 @@ VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const Process
     item.modality   = Modality::Video;
     item.grid       = {gt, size.h / kPatch, size.w / kPatch};
     item.source     = {video.width, video.height};
-    item.timestamps = video_timestamps(video.indices, gt, video.fps);
+    item.timestamps = video_timestamps(video.timestamps, gt);
     return item;
 }
 

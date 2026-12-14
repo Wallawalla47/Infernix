@@ -61,6 +61,9 @@ struct Video {
     double fps       = 0.0;
     double duration  = 0.0;
     std::vector<int> indices;
+    // Presentation time in seconds of each sampled frame, counted from the first decoded frame (the stream's own
+    // times, so a variable-rate clip's gaps are kept); index / fps where the container has no usable times.
+    std::vector<double> timestamps;
     std::vector<Image> frames;
 };
 
@@ -72,9 +75,11 @@ struct VideoInfo {
     double fps         = 0.0;
     double duration    = 0.0;
     std::vector<int> indices;
+    std::vector<double> timestamps;
 };
 
-// Exact display geometry without RGB conversion. Image probing decodes the first displayed frame
+// Exact display geometry without RGB conversion; width and height are the displayed size: oriented by the stream's
+// display matrix (rotation and reflection) and stretched by its sample aspect ratio. Image probing decodes the first displayed frame
 // so codec crop and orientation match decode_image(). Video probing walks the selected frame
 // sequence so frame-count, truncation, pixel-budget, crop, and sampling semantics match
 // decode_video(), but it does not materialize RGB frames.

@@ -30,7 +30,16 @@ struct Header {
     int height = 0;
     int bit_depth = 0;
     int color_type = 0;
+    bool interlaced = false;
 };
+
+// One Adam7 pass: its first column and row in the image and their steps (PNG specification, 8.2).
+struct Adam7Pass {
+    int x0, y0, dx, dy;
+};
+constexpr std::array<Adam7Pass, 7> kAdam7 = {{{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4},
+                                              {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}}};
+constexpr Adam7Pass kNoPass{0, 0, 1, 1};
 
 struct Palette {
     std::vector<std::array<std::uint8_t, 3>> rgb;
@@ -86,11 +95,12 @@ void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out) {
             out.header.height     = static_cast<int>(be32(data + 4));
             out.header.bit_depth  = data[8];
             out.header.color_type = data[9];
-            // compression=0, filter=0, interlace=0 are the only supported methods.
-            if (data[10] != 0 || data[11] != 0 || data[12] != 0) {
+            // compression=0 and filter=0 are the only methods; interlace is none (0) or Adam7 (1).
+            if (data[10] != 0 || data[11] != 0 || data[12] > 1) {
                 throw std::invalid_argument(
                     "png uses an unsupported compression, filter, or interlace method");
             }
+            out.header.interlaced = data[12] == 1;
             if (out.header.width <= 0 || out.header.height <= 0) {
                 throw std::invalid_argument("png dimensions are invalid");
             }
@@ -304,86 +314,98 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
     out.width  = width;
     out.height = height;
     out.rgb.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
-    std::uint8_t* px = out.rgb.data();
     // The alpha plane (keep_alpha and a transparent source): colour types 4 and 6 their alpha sample (8 bits as the
     // colour samples), tRNS a palette entry's alpha or 0 where the full-precision sample equals the key.
     const bool alpha = keep_alpha && (color_type == 4 || color_type == 6 || parse.transparency.present);
     if (alpha) { out.alpha.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), 255); }
-    std::uint8_t* ap = out.alpha.data();
     // The previous scanline (zeros above the first) and this one, and this one's filter byte and filtered bytes.
     std::vector<std::uint8_t> previous(static_cast<std::size_t>(row_bytes), 0), current(static_cast<std::size_t>(row_bytes));
     std::vector<std::uint8_t> filtered(static_cast<std::size_t>(row_bytes) + 1);
     ScanlineInflater stream(parse.idat);
-    for (int y = 0; y < height; ++y) {
-        stream.read(filtered.data(), filtered.size());
-        unfilter_row(filtered[0], filtered.data() + 1, previous.data(), current.data(), row_bytes, bpp);
-        const std::uint8_t* row = current.data();
-        for (int x = 0; x < width; ++x) {
-            std::uint8_t r = 0, g = 0, b = 0;
-            switch (color_type) {
-                case 0: {
-                    const std::uint8_t v = to8(raw_value(row, x, 0), bit_depth);
-                    r = g = b = v;
-                    break;
-                }
-                case 2:
-                    r = to8(raw_value(row, x, 0), bit_depth);
-                    g = to8(raw_value(row, x, 1), bit_depth);
-                    b = to8(raw_value(row, x, 2), bit_depth);
-                    break;
-                case 3: {
-                    const std::uint32_t idx = raw_value(row, x, 0);
-                    if (idx >= parse.palette.rgb.size()) {
-                        throw std::invalid_argument("png palette index is out of range");
-                    }
-                    r = parse.palette.rgb[idx][0];
-                    g = parse.palette.rgb[idx][1];
-                    b = parse.palette.rgb[idx][2];
-                    break;
-                }
-                case 4: { // gray + alpha: the gray sample
-                    const std::uint8_t v = to8(raw_value(row, x, 0), bit_depth);
-                    r = g = b = v;
-                    break;
-                }
-                case 6: // RGBA: the color samples
-                    r = to8(raw_value(row, x, 0), bit_depth);
-                    g = to8(raw_value(row, x, 1), bit_depth);
-                    b = to8(raw_value(row, x, 2), bit_depth);
-                    break;
-            }
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-            px += 3;
-            if (alpha) {
-                const Transparency& t = parse.transparency;
+    // Adam7 stores seven reduced images, each filtered on its own (the first scanline of a pass has nothing above it).
+    const std::size_t pass_count = parse.header.interlaced ? kAdam7.size() : 1;
+    for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+        const Adam7Pass pass = parse.header.interlaced ? kAdam7[pass_index] : kNoPass;
+        const int pass_width  = (width - pass.x0 + pass.dx - 1) / pass.dx;
+        const int pass_height = (height - pass.y0 + pass.dy - 1) / pass.dy;
+        if (pass_width <= 0 || pass_height <= 0) { continue; }
+        const int pass_row_bytes =
+            static_cast<int>((static_cast<std::uint64_t>(pass_width) * samples * bit_depth + 7) / 8);
+        std::fill(previous.begin(), previous.end(), std::uint8_t{0});
+        for (int pass_y = 0; pass_y < pass_height; ++pass_y) {
+            const int y = pass.y0 + pass_y * pass.dy;
+            stream.read(filtered.data(), static_cast<std::size_t>(pass_row_bytes) + 1);
+            unfilter_row(filtered[0], filtered.data() + 1, previous.data(), current.data(), pass_row_bytes, bpp);
+            const std::uint8_t* row = current.data();
+            for (int pass_x = 0; pass_x < pass_width; ++pass_x) {
+                const int x = pass_x;
+                const std::size_t pixel = static_cast<std::size_t>(y) * width + static_cast<std::size_t>(pass.x0 + pass_x * pass.dx);
+                std::uint8_t* px = out.rgb.data() + pixel * 3;
+                std::uint8_t* ap = alpha ? out.alpha.data() + pixel : nullptr;
+                std::uint8_t r = 0, g = 0, b = 0;
                 switch (color_type) {
-                case 0:
-                    *ap = raw_value(row, x, 0) == t.key[0] ? 0 : 255;
-                    break;
-                case 2:
-                    *ap = raw_value(row, x, 0) == t.key[0] && raw_value(row, x, 1) == t.key[1] &&
-                                  raw_value(row, x, 2) == t.key[2]
-                              ? 0
-                              : 255;
-                    break;
-                case 3: {
-                    const std::uint32_t idx = raw_value(row, x, 0);
-                    *ap = idx < t.palette_alpha.size() ? t.palette_alpha[idx] : 255;
-                    break;
+                    case 0: {
+                        const std::uint8_t v = to8(raw_value(row, x, 0), bit_depth);
+                        r = g = b = v;
+                        break;
+                    }
+                    case 2:
+                        r = to8(raw_value(row, x, 0), bit_depth);
+                        g = to8(raw_value(row, x, 1), bit_depth);
+                        b = to8(raw_value(row, x, 2), bit_depth);
+                        break;
+                    case 3: {
+                        const std::uint32_t idx = raw_value(row, x, 0);
+                        if (idx >= parse.palette.rgb.size()) {
+                            throw std::invalid_argument("png palette index is out of range");
+                        }
+                        r = parse.palette.rgb[idx][0];
+                        g = parse.palette.rgb[idx][1];
+                        b = parse.palette.rgb[idx][2];
+                        break;
+                    }
+                    case 4: { // gray + alpha: the gray sample
+                        const std::uint8_t v = to8(raw_value(row, x, 0), bit_depth);
+                        r = g = b = v;
+                        break;
+                    }
+                    case 6: // RGBA: the color samples
+                        r = to8(raw_value(row, x, 0), bit_depth);
+                        g = to8(raw_value(row, x, 1), bit_depth);
+                        b = to8(raw_value(row, x, 2), bit_depth);
+                        break;
                 }
-                case 4:
-                    *ap = to8(raw_value(row, x, 1), bit_depth);
-                    break;
-                case 6:
-                    *ap = to8(raw_value(row, x, 3), bit_depth);
-                    break;
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                if (alpha) {
+                    const Transparency& t = parse.transparency;
+                    switch (color_type) {
+                    case 0:
+                        *ap = raw_value(row, x, 0) == t.key[0] ? 0 : 255;
+                        break;
+                    case 2:
+                        *ap = raw_value(row, x, 0) == t.key[0] && raw_value(row, x, 1) == t.key[1] &&
+                                      raw_value(row, x, 2) == t.key[2]
+                                  ? 0
+                                  : 255;
+                        break;
+                    case 3: {
+                        const std::uint32_t idx = raw_value(row, x, 0);
+                        *ap = idx < t.palette_alpha.size() ? t.palette_alpha[idx] : 255;
+                        break;
+                    }
+                    case 4:
+                        *ap = to8(raw_value(row, x, 1), bit_depth);
+                        break;
+                    case 6:
+                        *ap = to8(raw_value(row, x, 3), bit_depth);
+                        break;
+                    }
                 }
-                ++ap;
             }
+            previous.swap(current);
         }
-        previous.swap(current);
     }
     stream.finish();
     return out;
