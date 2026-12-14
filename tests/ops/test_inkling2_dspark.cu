@@ -806,6 +806,16 @@ void markov_case(bool q8, bool list) {
     ik::dspark_markov(a, kSteps, nullptr);
     cuda_check(cudaDeviceSynchronize(), "markov");
     const bool repeat = download(a.tokens, kSteps) == tokens && download(a.probabilities, kSteps) == probs;
+    // RX-118: a call starts its own completion counters. Scratch whose every byte is 0x01 (each counter 16,843,009,
+    // past any grid) and sentinel outputs give the clean-start drafts and probabilities; the old Op elected no last CTA
+    // and left the sentinels.
+    cuda_check(cudaMemset(a.scratch, 0x01, ik::dspark_markov_scratch_bytes(V)), "poison scratch");
+    cuda_check(cudaMemset(a.tokens, 0xcd, kSteps * sizeof(std::int32_t)), "sentinel tokens");
+    cuda_check(cudaMemset(a.probabilities, 0xcd, kSteps * sizeof(float)), "sentinel probabilities");
+    ik::dspark_markov(a, kSteps, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "markov poisoned");
+    const bool poisoned = download(a.tokens, kSteps) == tokens && download(a.probabilities, kSteps) == probs;
+    check(poisoned, "dspark_markov on scratch it did not clear differs from the clean start");
     // The oracle.
     const std::uint16_t* f = ring.data() + static_cast<std::size_t>((first - 1) % kRing) * H;
     std::vector<double> s(kRank, 0.0);
@@ -1038,10 +1048,20 @@ void blocks_case() {
         for (int b = 0; b < kBlocks; ++b) {
             ik::dspark_markov(args(b, 1, t_one + b * B, p_one + b * B, sc), kSteps, nullptr);
         }
+        // RX-118: the launch over blocks runs on scratch of 0x01 bytes in every slice, outputs on sentinels; each
+        // block writes its first kSteps entries of B, which are compared.
+        cuda_check(cudaMemset(sc, 0x01, kBlocks * scratch * sizeof(float)), "poison block scratch");
+        cuda_check(cudaMemset(t_all, 0xcd, kBlocks * B * sizeof(std::int32_t)), "sentinel block tokens");
+        cuda_check(cudaMemset(p_all, 0xcd, kBlocks * B * sizeof(float)), "sentinel block probabilities");
         ik::dspark_markov(args(0, kBlocks, t_all, p_all, sc), kSteps, nullptr);
         cuda_check(cudaDeviceSynchronize(), "markov blocks");
-        markov_ok = download(t_one, kBlocks * B) == download(t_all, kBlocks * B) &&
-                    download(p_one, kBlocks * B) == download(p_all, kBlocks * B);
+        const auto written = [&](const auto& all) {
+            std::decay_t<decltype(all)> out;
+            for (int b = 0; b < kBlocks; ++b) { out.insert(out.end(), all.begin() + b * B, all.begin() + b * B + kSteps); }
+            return out;
+        };
+        markov_ok = written(download(t_one, kBlocks * B)) == written(download(t_all, kBlocks * B)) &&
+                    written(download(p_one, kBlocks * B)) == written(download(p_all, kBlocks * B));
     }
     std::printf("DSpark blocks (3 rounds in one launch = each alone): rotate %s, attention (sliding, full) %s, markov %s\n",
                 rotate_ok ? "bit for bit" : "DIFFER", attention_ok ? "bit for bit" : "DIFFER", markov_ok ? "bit for bit" : "DIFFER");

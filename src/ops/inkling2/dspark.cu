@@ -625,6 +625,13 @@ __global__ void __launch_bounds__(32 * kMarkovWarps) markov_invariant_kernel(con
     pdl::enter();
     if (blockIdx.x == 0) {
         for (int i = static_cast<int>(threadIdx.x); i < kMarkovRank; i += 32 * kMarkovWarps) { sc.s[i] = 0; }
+        // The step grids elect their last CTA by these counters, which only that CTA clears: a call starts them at zero
+        // itself rather than relying on the arena's first clearing (RX-118: scratch of 0x01 bytes left no CTA last, and
+        // the token and its probability unwritten).
+        if (threadIdx.x == 0) {
+            sc.gate_done   = 0U;
+            sc.logits_done = 0U;
+        }
     }
     const int first = a.round->first;
     const std::uint16_t* f = a.f_ring + static_cast<std::size_t>(a.round->lane) * a.f_lane_stride +
