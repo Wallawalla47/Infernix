@@ -8,7 +8,8 @@ shadow) evaluates the same tokens with the artifact's weights decoded exactly, e
 publisher's model code correctly rounded to its dtype, and every logit must equal the engine's bit for bit.
 
 The publisher's code is pinned per architecture (docs/maintainer/lossless-route.md): Qwen3.5/3.6 on
-transformers 5.5.0 (run with that release first on PYTHONPATH), Qwen3.8-Flash-Next on main 3bb8b727.
+transformers 5.5.0 (run with that release first on PYTHONPATH), Qwen3.8-Flash-Next on main 3bb8b727, Qwen4-35B-A3B on
+main e5f7ee3.
 RESULT.json: {"passed", "detail", "rows", "elements", "mismatched_rows", "mismatched_elements", ...}, the form
 tools/quality/iqs.py's certificate reads. Exit status 0 when every logit is equal, 1 otherwise.
 """
@@ -69,7 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sequences", type=int, help="compare only the first N sequences")
-    parser.add_argument("--ngram-volume", help="Qwen3.8-Flash-Next: the artifact's n-gram volume")
+    parser.add_argument("--ngram-volume", help="Qwen4 (Qwen3.8-Flash-Next, Qwen4-35B-A3B): the artifact's n-gram "
+                                               "volume (BF16 rows)")
     parser.add_argument("--threads", type=int)
     args = parser.parse_args(argv)
     if args.threads:
@@ -89,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
         from . import qwen3_5
         logits = qwen3_5.run(weights, tokens, positions, log)
-    elif model_type.startswith("qwen4_exp"):  # Qwen3.8-Flash-Next's stored text model type
+    elif model_type.startswith("qwen4_exp") or model_type == "qwen4_moe_text":  # Flash-Next, the 35B
         from . import qwen4
         logits = qwen4.run(weights, tokens, positions, log, ngram_volume=args.ngram_volume)
     else:

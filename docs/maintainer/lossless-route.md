@@ -119,6 +119,13 @@ implementation: a Python scalar meets a BF16 or FP32 tensor as a binary32 value 
 operation on BF16 tensors returns the BF16 rounding of its exact value (a `.mean` or `.sum` included).
 H is hidden_size, C = hc_count (4) streams, R the C·H-wide residual stream (BF16).
 
+Qwen4-35B-A3B (`Qwen4MoeForCausalLM`, stored model type `qwen4_moe_text`) runs these operations unchanged. Its
+authority is Transformers' `modeling_qwen4_moe.py` at main e5f7ee3 (PR #51678, 2026-12-03, installed as
+5.26.0.dev0), the file generated from `modular_qwen4_moe.py`, which inherits every text module and the text
+configuration from `qwen4_exp` as it stood at that commit (only indexer defaults differ, and the artifact stores those
+fields). Its n-gram rows are FP8 E4M3FN with a per-tensor BF16 scale, decoded as below. `tools/quality/shadow` runs
+each model on its own commit and module.
+
 **Embedding and streams.** The token's row decoded exactly and rounded to BF16; R = C copies of it.
 Rotary cos and sin as in §2 (the text positions, interleaved MRoPE).
 

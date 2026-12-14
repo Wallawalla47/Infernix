@@ -123,6 +123,13 @@ def fla_gated_delta_rule(query, key, value_, g, beta, initial_state=None, output
     if initial_state is not None:
         raise NotImplementedError("shadow: the gated delta rule starts from a zero state")
     initial_dtype = query.dtype
+    # Grouped value attention: transformers e5f7ee3 (Qwen4-35B-A3B's authority) passes num_k_heads query/key heads and
+    # leaves each to serve num_v_heads // num_k_heads consecutive value heads, as FLA's kernel does; earlier callers
+    # repeat them before the call. A copy, no arithmetic.
+    k_heads, v_heads = key.shape[2], value_.shape[2]
+    if k_heads != v_heads:
+        query = query.repeat_interleave(v_heads // k_heads, dim=2)
+        key = key.repeat_interleave(v_heads // k_heads, dim=2)
     q, k, v, b, decay = (t.transpose(1, 2).to(torch.float32) for t in (query, key, value_, beta, g))
     if use_qk_l2norm_in_kernel:
         q, k = _l2norm(q), _l2norm(k)

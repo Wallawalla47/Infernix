@@ -36,6 +36,17 @@ def test_every_input_is_made_before_it_is_read(tmp_path: Path) -> None:
         assert all(p + ".json" in made for p in d["arm"]), d["label"]
 
 
+def test_the_35b_is_certified_with_its_conformance_capture(tmp_path: Path) -> None:
+    """Qwen4-35B-A3B (candidates QV-01): its Dense8 design is judged against its design reference, and its lossless
+    capture is planned for the shadow's G1 comparison."""
+    steps, decisions = plan(tmp_path, ("q4m",), mode="release")
+    names = [s["name"] for s in steps]
+    assert "capture-q4m" in names and "ref-q4m-lossless" in names
+    assert any(c["name"] == "B q4m reference conformance (G1)" for c in decisions["checks"])
+    default = next(s for s in steps if s["name"] == "arm-q4m-main-bf16-prefill-default")
+    assert any(a.endswith("main-design-bf16.ref") or "main-design-bf16" in a for a in default["argv"])
+
+
 def test_declared_designs_use_their_design_reference(tmp_path: Path) -> None:
     steps, _ = plan(tmp_path, ("q27", "q27gw", "fp4l"))
     by_name = {s["name"]: s["argv"] for s in steps}

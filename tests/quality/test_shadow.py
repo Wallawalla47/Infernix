@@ -132,6 +132,98 @@ def test_the_gate_refuses_a_capture_that_compares_nothing():
     assert compare_capture([one], shadow_rows, np.concatenate([rows, rows]), vocab, whole=False)[0]["rows"] == 2
 
 
+@pytest.mark.parametrize("model_type", ["qwen4_exp_text", "qwen4_moe_text"])
+def test_both_qwen4_models_reach_the_qwen4_shadow(tmp_path, monkeypatch, model_type):
+    """Qwen4-35B-A3B stores qwen4_moe_text; its capture reaches the qwen4 shadow like Flash-Next's (candidates
+    QV-01: the dispatch took only the qwen4_exp prefix and exited "no shadow" on the 35B)."""
+    import json
+    import sys
+    import types
+
+    from tools.quality.shadow import __main__ as main_module
+    from tools.quality.shadow import qwen4
+
+    vocab = 4
+    rows = np.arange(2 * vocab, dtype="<f4")
+    capture = tmp_path / "capture"
+    (tmp_path / "capture.json").write_text(json.dumps(
+        {"vocab": vocab, "sequences": [{"index": 0, "id": "a", "tokens": [1, 2, 3], "positions": [1, 2]}]}),
+        encoding="utf-8")
+    rows.tofile(tmp_path / "capture.f32")
+    reached = []
+
+    class FakeWeights:
+        def __init__(self, path):
+            self.config = {"model_type": model_type}
+
+    def run(weights, tokens, positions, log, ngram_volume=None):
+        reached.append((weights.config["model_type"], ngram_volume))
+        return [torch.tensor(rows.reshape(2, vocab), dtype=torch.float64)]
+
+    monkeypatch.setattr(main_module, "Weights", FakeWeights)
+    monkeypatch.setattr(qwen4, "run", run)
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(__version__="test"))
+    out = tmp_path / "result.json"
+    assert main_module.main([str(capture), "--artifact", "x.infernix", "--out", str(out),
+                             "--ngram-volume", "x.ngram"]) == 0
+    assert reached == [(model_type, "x.ngram")]
+    assert json.loads(out.read_text(encoding="utf-8"))["passed"]
+
+
+def test_an_fp8_ngram_volume_reads_as_the_route_decodes_it(tmp_path):
+    """Qwen4-35B-A3B's n-gram table is FP8 E4M3FN with a per-tensor BF16 scale; the shadow's row is the route's
+    bf16(e4m3(code) x scale) (ple_embed). Oracle: each code decoded from its bits, the product in Fractions, then
+    rounded to BF16 (nearest-even on the binary32 bits, exact here). Every code but the two NaNs is read."""
+    from tools.quality.shadow import qwen4
+    from tools.quality.shadow.tensor import value
+
+    def e4m3(code: int) -> Fraction:
+        sign = -1 if code & 0x80 else 1
+        e, m = (code >> 3) & 0xF, code & 7
+        return sign * (Fraction(m, 8) * Fraction(1, 64) if e == 0 else (1 + Fraction(m, 8)) * Fraction(2) ** (e - 7))
+
+    def bf16(x: Fraction) -> float:
+        bits = int(np.array([float(x)], dtype=np.float32).view(np.uint32)[0])  # exact: at most 12 significant bits
+        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16 << 16
+        return float(np.array([bits], dtype=np.uint32).view(np.float32)[0])
+
+    codes = [c for c in range(256) if c not in (0x7F, 0xFF)]
+    dim, rows_per_block, header = 8, 3, 64
+    codes += [0] * (-len(codes) % dim)
+    rows = [codes[i:i + dim] for i in range(0, len(codes), dim)]
+    block = rows_per_block * dim + 5  # padded blocks: rows never straddle one
+    data = bytearray(header + block * -(-len(rows) // rows_per_block))
+    for r, row in enumerate(rows):
+        at = header + (r // rows_per_block) * block + (r % rows_per_block) * dim
+        data[at:at + dim] = bytes(row)
+    path = tmp_path / "table.ngram"
+    path.write_bytes(bytes(data))
+    table = {"format": "fp8_e4m3fn", "rows": len(rows), "row_bytes": dim, "rows_per_block": rows_per_block,
+             "block_bytes": block, "header_bytes": header}
+    scale = Fraction(0.005126953125)  # a BF16 value
+    embedding = qwen4.VolumeEmbedding(str(path), table, dim, float(scale))
+    ids = torch.tensor([[len(rows) - 1 - r for r in range(len(rows))]])  # reversed, so unique() reorders them
+    out = value(embedding(ids))
+    for k, r in enumerate(ids[0].tolist()):
+        assert out[0, k].tolist() == [bf16(e4m3(c) * scale) for c in rows[r]]
+    with pytest.raises(ValueError):
+        qwen4.VolumeEmbedding(str(path), table, dim)  # an FP8 volume without its scale
+
+
+def test_each_qwen4_model_names_its_own_authority():
+    """The 35B is checked against its own generated modeling file at the commit that adds it (e5f7ee3), Flash-Next
+    against qwen4_exp at 3bb8b727."""
+    from tools.quality.shadow import qwen4
+
+    fn, moe = qwen4.authority("qwen4_exp_text"), qwen4.authority("qwen4_moe_text")
+    assert (fn.version, fn.package, fn.prefix) == (qwen4.AUTHORITY, "qwen4_exp", "Qwen4ExpText") \
+        and qwen4.AUTHORITY == "5.21.0.dev0"
+    assert (moe.version, moe.commit, moe.package, moe.prefix) == ("5.26.0.dev0", "main e5f7ee3 (PR #51678)",
+                                                                  "qwen4_moe", "Qwen4MoeText")
+    with pytest.raises(SystemExit):
+        qwen4.authority("qwen3_5_text")
+
+
 def test_topk_breaks_ties_toward_the_lower_index():
     x = shadow(torch.tensor([[0.25, 0.5, 0.5, 0.125]]), torch.float32)
     values, indices = torch.topk(x, 2, dim=-1)

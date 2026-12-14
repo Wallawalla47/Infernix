@@ -1,5 +1,6 @@
-"""A tiny random Qwen3.8-Flash-Next through the shadow (tools/quality/shadow/qwen4.py) on its authority,
-transformers main 3bb8b727: GatedDeltaNet with PLE (n-gram rows from a real volume file), QSA attention whose
+"""A tiny random Qwen4 model through the shadow (tools/quality/shadow/qwen4.py) on the authority installed: Qwen3.8-
+Flash-Next's (transformers main 3bb8b727) or Qwen4-35B-A3B's (main e5f7ee3, its own modeling_qwen4_moe.py), each
+model type running its own module: GatedDeltaNet with PLE (n-gram rows from a real volume file), QSA attention whose
 indexer selects a subset of the keys, hyper-connections and lazily read experts. The forward runs end to
 end, is deterministic, and stays close to the same modules in plain binary64 (eager attention, the torch
 fallbacks, the whole n-gram table and expert banks as module weights)."""
@@ -18,8 +19,9 @@ from tools.quality.shadow.overrides import set_parameter  # noqa: E402
 from tools.quality.shadow.weights import qwen4_layer  # noqa: E402
 
 F64 = torch.float64
-pytestmark = pytest.mark.skipif(transformers.__version__ != qwen4.AUTHORITY,
-                                reason="Flash-Next's authority is transformers main 3bb8b727")
+INSTALLED = {a.version: t for t, a in qwen4.AUTHORITIES.items()}.get(transformers.__version__)
+pytestmark = pytest.mark.skipif(INSTALLED is None, reason="a Qwen4 authority: transformers main 3bb8b727 (Flash-Next) "
+                                                          "or e5f7ee3 (Qwen4-35B-A3B)")
 
 CONFIG = {"model_type": "qwen4_exp_text", "hidden_size": 32, "vocab_size": 61, "num_hidden_layers": 2,
           "layer_types": ["linear_attention", "full_attention"], "max_position_embeddings": 64,
@@ -78,27 +80,27 @@ def write_volume(path: Path, table: torch.Tensor) -> None:
 
 
 def plain(w: FakeWeights, table: torch.Tensor, sequences, positions):
-    config_module, m = qwen4._transformers()
-    saved = {name: getattr(m, name) for name in qwen4.ORIGINALS}
-    for name, original in qwen4.ORIGINALS.items():
+    config_class, m, a = qwen4._transformers(w.config["model_type"])
+    saved = {name: getattr(m, name) for name in qwen4.REBOUND}
+    for name, original in qwen4.ORIGINALS[m.__name__].items():
         setattr(m, name, original)
     try:
         c = {k: v for k, v in w.config.items() if k not in ("ngram_table", "model_type")}
         c["rope_parameters"] = {"rope_type": "default", **c["rope_parameters"]}
-        cfg = config_module.Qwen4ExpTextConfig(**c)
+        cfg = config_class(**c)
         cfg._attn_implementation = "eager"
         cfg._experts_implementation = "eager"
         tokens = torch.tensor(sequences)
         length = tokens.shape[1]
         hidden = w.logical("text/token_embedding", (c["vocab_size"], c["hidden_size"]))[tokens]
-        rotary = m.Qwen4ExpTextRotaryEmbedding(cfg).to(F64)
+        rotary = getattr(m, a.prefix + "RotaryEmbedding")(cfg).to(F64)
         position_ids = torch.arange(length)[None].expand(*tokens.shape)
         cos, sin = rotary(hidden, position_ids)
         hidden = hidden.repeat(1, 1, c["hc_count"])
         mask = torch.full((length, length), torch.finfo(F64).min, dtype=F64).triu(1)[None, None].expand(
             tokens.shape[0], 1, length, length)
         for i in range(c["num_hidden_layers"]):
-            layer = m.Qwen4ExpTextDecoderLayer(cfg, i).to(F64)
+            layer = getattr(m, a.prefix + "DecoderLayer")(cfg, i).to(F64)
             for name, (values, _) in qwen4_layer(w, i).items():
                 set_parameter(layer, name, torch.nn.Parameter(values, requires_grad=False))
             banks = [w.expert_bank(f"text/layers/{i}/moe/experts", e) for e in range(c["num_experts"])]
@@ -109,8 +111,8 @@ def plain(w: FakeWeights, table: torch.Tensor, sequences, positions):
                 emb.weight.data = table[: emb.weight.shape[0]].to(F64)
             with torch.no_grad():
                 hidden = layer(hidden, position_embeddings=(cos, sin), attention_mask=mask, conv_mask=None,
-                               past_key_values=None, ple_input_ids=tokens)
-        mixer = m.Qwen4ExpTextGatedResidual(cfg, use_combine=False).to(F64)
+                               ple_input_ids=tokens)
+        mixer = getattr(m, a.prefix + "GatedResidual")(cfg, use_combine=False).to(F64)
         width, rank = c["hc_count"] * c["hidden_size"], c["hc_lowrank"]
         mixer.hc_norm.weight.data = w.logical("text/final_mixer/norm", (width,))
         mixer.input_mix_weight_down.weight.data = w.logical("text/final_mixer/down", (rank, width))
@@ -124,14 +126,14 @@ def plain(w: FakeWeights, table: torch.Tensor, sequences, positions):
             setattr(m, name, function)
 
 
-def test_tiny_flash_next_through_the_shadow(tmp_path: Path):
+def test_tiny_qwen4_through_the_shadow(tmp_path: Path):
     g = torch.Generator().manual_seed(9)
     table = exact.round_to(torch.randn(512, 8, generator=g, dtype=F64) * 0.5, torch.bfloat16)
     volume = tmp_path / "tiny.ngram"
     write_volume(volume, table)
     sequences = [[(5 * i + 11 * s) % 61 for i in range(24)] for s in range(2)]
     positions = [[3, 23], [0, 15, 23]]
-    w = FakeWeights(CONFIG, len(table), 1)
+    w = FakeWeights(dict(CONFIG, model_type=INSTALLED), len(table), 1)
     a = qwen4.run(w, sequences, positions, log=lambda m: None, ngram_volume=str(volume))
     b = qwen4.run(w, sequences, positions, log=lambda m: None, ngram_volume=str(volume))
     assert all(torch.equal(x, y) for x, y in zip(a, b))

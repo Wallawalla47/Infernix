@@ -19,7 +19,8 @@ reference, bit for bit); a missing reference is made in either mode.
 LOCAL.json maps each artifact key to this machine's files:
   {"q27": {"path": "E:/.../qwen3_8_27b_nvfp4-official.ninfer"},
    "rc": {"path": ".../Uncensored-NVFP4-Infernix-00001-of-00003.infernix", "ngram_volume": ".../x.ngram"},
-   "d8": {..., "draft_model": ".../Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"}, ...}
+   "d8": {..., "draft_model": ".../Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"},
+   "q4m": {"path": ".../Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix", "ngram_volume": ".../x.ngram"}, ...}
 Keys absent from LOCAL.json (or excluded by --only) are left out of the plan, and the certificate says so.
 
 G1 (block B): the run captures the lossless route's logits (STORE/<artifact>/conformance); the CPU comparison
@@ -51,7 +52,7 @@ CORPUS = ROOT / "eval" / "corpora" / "iqs-1" / "manifest.json"
 KV_FORMATS = ("int8", "fp8", "nvfp4", "k8v4", "vq2", "k4v2")
 KV_REPRESENTATIVES = ("q27gw", "rc")          # one per attention family (Qwen3.5, Qwen3.8-Flash-Next)
 LONG_REPRESENTATIVES = ("q27gw", "q35", "rc")  # dense Qwen3.5, MoE Qwen3.5, Flash-Next
-CONFORMANCE = ("q27gw", "q35", "fp8")          # G1: one artifact per architecture (Flash-Next: the official FP8)
+CONFORMANCE = ("q27gw", "q35", "fp8", "q4m")   # G1: one artifact per architecture (Flash-Next: the official FP8)
 CAPTURE = ("--windows", "0,8,16,24", "--tokens", "512", "--every", "16")  # 4 sequences, 31 positions each
 LAYER = 32  # main-set windows per corpus layer (tools/quality/iqs_corpus.py)
 TWIN_SEED = 20261022
@@ -98,6 +99,9 @@ CONFIGS = (
     Config("d8", "d8", "qwen4", True,
            ("--spec", "dflash2", "--draft-model", "{draft_model}", "--draft-tokens", "auto"), specdist=True),
     Config("ra", "ra", "qwen4", True, FN_MTP),
+    # Qwen4-35B-A3B, its recommended Dense8 artifact (8-bit prompt activations by default: a declared design).
+    Config("q4m", "q4m", "qwen4", True,
+           ("--spec", "dflash2", "--draft-tokens", "auto", "--lm-head-draft")),
 )
 
 
