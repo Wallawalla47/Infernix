@@ -1591,6 +1591,13 @@ int run_llama_rows(const Options& options) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // The build this binary is (tools/quality/engine_compare.py binds a run to it).
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+#ifdef INFERNIX_BUILD_ID
+        std::cout << INFERNIX_BUILD_ID << '\n';
+#endif
+        return 0;
+    }
     try {
         const Options options = parse(argc, argv);
         const bool llama_format = options.format == "llama-kld";

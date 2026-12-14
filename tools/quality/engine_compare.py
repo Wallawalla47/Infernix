@@ -11,12 +11,14 @@ its identity matches), logging each to WORK/logs; the fast-path steps appear onc
 paths they run. `report` writes WORK/report.md and WORK/report.json.
 
 A work directory belongs to the inputs that produced it: its first run writes WORK/manifest.json (the artifact's files
-by path, size and modification time, the text's SHA-256, infernix-certify's file, the context, chunks, logits, KV
-format, companions and twin seeds), and each finished step WORK/identity/STEP.json (the manifest's digest, the step's
-arguments and the files they name). A later run or report under a CONFIG that differs refuses with the reason and leaves
-the run as it is (use another work directory); a step whose own arguments or files changed is refused the same way.
-The budget and the bootstrap's resamples are the report's and may change. A run whose reference base file was removed
-is archived: it still reports, but does not resume (candidates RX-78).
+by path, size and modification time, the text's SHA-256, infernix-certify's build id from `--version`, or its file
+where that id is `-dirty` or absent, the context, chunks, logits, KV format, companions and twin seeds), and each
+finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments and the files they name outside
+WORK). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
+another work directory); a step whose own arguments or files changed is refused the same way. The budget and the
+bootstrap's resamples are the report's and may change. A run whose reference base file was removed is archived: it
+still reports, but does not resume. A directory from before run identities reports only with `report --unverified`,
+which says so in the report (candidates RX-78).
 
 The reference is Infernix's lossless route (every operation correctly rounded, FP32 logits, BF16 KV) written as
 llama.cpp's `_logits_` base file, which llama-perplexity --kl-divergence-base, Basalt's ppl_gate and every arm
@@ -179,9 +181,30 @@ def _artifact_files(artifact: str) -> list[Path]:
     return [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
 
 
-def _named_files(argv: list[str]) -> list[dict]:
-    """The files an argument list names (companions: a draft model, an n-gram volume, an engine's binary and model)."""
-    return [_file_identity(a) for a in argv if isinstance(a, str) and len(a) > 2 and Path(a).is_file()]
+def _named_files(argv: list[str], work: Path | None = None) -> list[dict]:
+    """The files an argument list names (companions: a draft model, an n-gram volume, an engine's binary and model),
+    outside WORK: the run's own outputs there (the reference base an archived run removes) are bound by their steps."""
+    inside = Path(work).resolve() if work is not None else None
+    out = []
+    for a in argv:
+        if not isinstance(a, str) or len(a) <= 2 or not Path(a).is_file():
+            continue
+        if inside is not None and Path(a).resolve().is_relative_to(inside):
+            continue
+        out.append(_file_identity(a))
+    return out
+
+
+def _certify_identity(certify: str) -> dict:
+    """infernix-certify by its build id (git describe of a clean tree: a rebuild of the same commit is the same tool),
+    or by its file where the id is -dirty (uncommitted sources) or not reported."""
+    try:
+        build = subprocess.run([certify, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        build = ""
+    if build and not build.endswith("-dirty"):
+        return {"build": build}
+    return _file_identity(certify) | ({"build": build} if build else {})
 
 
 def manifest(config: dict) -> dict:
@@ -189,7 +212,7 @@ def manifest(config: dict) -> dict:
     text = Path(config["text"])
     text_hash = hashlib.sha256(text.read_bytes()).hexdigest() if text.is_file() else None
     return {"artifact": [_file_identity(p) for p in _artifact_files(config["artifact"])],
-            "text": {"path": str(text), "sha256": text_hash}, "certify": _file_identity(config["certify"]),
+            "text": {"path": str(text), "sha256": text_hash}, "certify": _certify_identity(config["certify"]),
             "context": config["context"], "chunks": config["chunks"], "logits": config["logits"], "kv": config["kv"],
             "route_args": config["route_args"], "route_files": _named_files(config["route_args"]),
             "twin_seeds": config["twin_seeds"], "decode_cuda_graph": config["decode_cuda_graph"]}
@@ -201,8 +224,9 @@ def _digest(value) -> str:
 
 def step_identity(config: dict, step: Step) -> dict:
     """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
-    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": _named_files(step.argv),
-            "engine": step.engine}
+    certify = config["certify"]
+    return {"manifest": _digest(manifest(config)), "argv": step.argv,
+            "files": _named_files([a for a in step.argv if a != certify], _work(config)), "engine": step.engine}
 
 
 def _identity_path(config: dict, step: Step) -> Path:
@@ -232,14 +256,15 @@ def _differences(old: dict, new: dict) -> list[str]:
     return [key for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)]
 
 
-def resume_problems(config: dict, steps: list[Step], resuming: bool) -> list[str]:
+def resume_problems(config: dict, steps: list[Step], resuming: bool, unverified: bool = False) -> list[str]:
     """Why this work directory's measurements cannot stand for this CONFIG (empty: they can). A run that finds none
-    writes the manifest; one that finds any refuses before it runs a step, and so does a report."""
+    writes the manifest; one that finds any refuses before it runs a step, and so does a report (unless `unverified`,
+    for a report of a directory from before run identities)."""
     work = _work(config)
     path = work / "manifest.json"
     finished = [s for s in steps if _payload(config, s)]
     if not path.exists():
-        if finished:
+        if finished and not unverified:
             return [f"{work} holds measurements ({', '.join(s.id for s in finished)}) without a manifest.json: a run "
                     f"from before run identities, which cannot be tied to its inputs; use another work directory"]
         return []
@@ -673,11 +698,14 @@ def _describe(step: Step, config: dict) -> str:
     return ROW_NAMES[step.role].format(kv=kv, extra=extra)
 
 
-def report(config: dict, resamples: int = llama_kld.RESAMPLES) -> dict:
+def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool = False) -> dict:
     steps, notes = plan(config)
-    problems = resume_problems(config, steps, resuming=False)
+    problems = resume_problems(config, steps, resuming=False, unverified=unverified)
     if problems:
         raise ValueError("the work directory does not hold this CONFIG's measurements: " + "; ".join(problems))
+    if unverified and not (_work(config) / "manifest.json").exists():
+        notes.append("unverified: this work directory predates run identities (no manifest.json), so its measurements "
+                     "are not shown to come from this CONFIG's artifact, text and context")
     ref = _read(config, "reference.kld") or {}
     stats: dict[str, dict] = {}
     arms: dict[str, llama_kld.Arm] = {}
@@ -836,13 +864,15 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--only", help="comma-separated step ids")
         if name == "report":
             p.add_argument("--resamples", type=int, default=llama_kld.RESAMPLES)
+            p.add_argument("--unverified", action="store_true",
+                           help="report a work directory from before run identities (no manifest.json), saying so")
     args = parser.parse_args(argv)
     config = _load_config(args.config)
     if args.command == "plan":
         return run(config, dry_run=True)
     if args.command == "run":
         return run(config, only=set(args.only.split(",")) if args.only else None)
-    result = report(config, args.resamples)
+    result = report(config, args.resamples, args.unverified)
     work = _work(config)
     (work / "report.md").write_text(result["markdown"], encoding="utf-8")
     (work / "report.json").write_text(json.dumps({k: v for k, v in result.items() if k != "markdown"}, indent=2) + "\n",

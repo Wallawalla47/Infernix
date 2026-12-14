@@ -435,7 +435,12 @@ once. An embedding row's output is BF16 in the model, so this is the same model 
 
    `plan` lists the steps; `run` executes the ones not yet done (`--only ID,...` selects some) and
    logs each to `WORK/logs`; `report` writes `WORK/report.md` and `report.json`. A test run on a
-   few chunks: set `"chunks"` (and a separate `"work"`) in a copy of the configuration.
+   few chunks: set `"chunks"` (and a separate `"work"`) in a copy of the configuration. A work
+   directory belongs to the inputs that produced it (`WORK/manifest.json`: the artifact's files, the
+   text's digest, `infernix-certify --version`'s build id, the settings; and each finished step's
+   arguments and the files they name outside `WORK`): a run or report under inputs that differ is
+   refused with the reason (use another work directory). A directory from before these identities
+   reports only with `report --unverified`, which says so in the report.
    On this machine, with the references and honest-rounding twins of the previous round reused (the same
    artifacts and chunks; the lossless route's bits are fixed by contract), the 27B took 3.7 GPU hours (vLLM's
    eager decode 1.8 of them), IQ3_S 2.8 and FP4-Local's 200 chunks 1.0 (`qwen3.8-flash-next-fp4-local.json`:

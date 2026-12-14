@@ -331,10 +331,17 @@ def test_a_run_from_before_run_identities_is_refused(tmp_path):
     (tmp_path / "manifest.json").unlink()
     with pytest.raises(ValueError, match="without a manifest.json"):
         engine_compare.report(config, resamples=50)
+    # ... unless asked to report it unverified, which the report says.
+    unverified = engine_compare.report(config, resamples=50, unverified=True)
+    assert unverified["arms"] and any(n.startswith("unverified:") for n in unverified["notes"])
+    assert engine_compare.run(config) == 2  # and it never resumes
 
 
 def test_an_archived_run_reports_but_does_not_resume(tmp_path):
-    config = _measured(tmp_path)  # its reference base file (reference.kld) was never written: removed
+    # Measured with its reference base, then the base removed to save space: the arms still report.
+    (tmp_path / "reference.kld").write_bytes(b"base")
+    config = _measured(tmp_path)
+    (tmp_path / "reference.kld").unlink()
     assert engine_compare.report(config, resamples=50)["arms"]
     assert engine_compare.resume_problems(config, engine_compare.plan(config)[0], resuming=True) == [
         f"the reference base {tmp_path / 'reference.kld'} was removed: the run is archived (it reports) and does not "
