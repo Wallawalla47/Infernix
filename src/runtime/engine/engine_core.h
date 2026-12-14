@@ -2187,23 +2187,32 @@ private:
     void hold_queued_sources() {
         // Tool-call holds share the queue holds' ranks, after every queued request.
         if (!queue_holds_ && tool_call_hold_.count() == 0) { return; }
-        std::vector<std::shared_ptr<Request>> queue(paused_.begin(), paused_.end());
+        // The worker's scratch, kept across cycles (candidates EA-14: four fresh vectors every active cycle, even when
+        // the manager then finds the queue unchanged). Cleared on every exit, so no owner outlives the call.
+        HoldScratch& scratch = hold_scratch_;
+        struct Clear {
+            HoldScratch& scratch;
+            ~Clear() {
+                scratch.queue.clear();
+                scratch.ids.clear();
+                scratch.bases.clear();
+                scratch.resumes.clear();
+            }
+        } const clear{scratch};
+        scratch.queue.assign(paused_.begin(), paused_.end());
         {
             std::lock_guard lock(queue_mutex_);
-            queue.insert(queue.end(), pending_.begin(), pending_.end());
+            scratch.queue.insert(scratch.queue.end(), pending_.begin(), pending_.end());
         }
-        std::vector<std::uint64_t> ids;
-        std::vector<const typename ModelContract::RequestBasePlan*> bases;
-        std::vector<const typename ModelContract::ResumeState*> resumes;
-        for (const auto& request : queue) {
+        for (const auto& request : scratch.queue) {
             if (!request->base_plan || request->cancelled.load(std::memory_order_acquire)) {
                 continue;
             }
-            ids.push_back(request->id);
-            bases.push_back(&*request->base_plan);
-            resumes.push_back(request->suspended ? &*request->suspended : nullptr);
+            scratch.ids.push_back(request->id);
+            scratch.bases.push_back(&*request->base_plan);
+            scratch.resumes.push_back(request->suspended ? &*request->suspended : nullptr);
         }
-        resources_.hold_queue(*instance_.program, ids, bases, resumes);
+        resources_.hold_queue(*instance_.program, scratch.ids, scratch.bases, scratch.resumes);
     }
 
     // The prefix cache's SSD tier (hybrid-prefix-cache-spec §5.7): landed transfers are applied and
@@ -3799,6 +3808,15 @@ private:
     RuntimeStats cumulative_stats_;
     RuntimeStats published_stats_;
     RequestMonitor published_monitor_;
+    RequestMonitor monitor_spare_; // the worker's: the next publication is built here (publish_runtime_stats)
+    // hold_queued_sources' vectors, the worker's alone, empty between calls.
+    struct HoldScratch {
+        std::vector<std::shared_ptr<Request>> queue;
+        std::vector<std::uint64_t> ids;
+        std::vector<const typename ModelContract::RequestBasePlan*> bases;
+        std::vector<const typename ModelContract::ResumeState*> resumes;
+    };
+    HoldScratch hold_scratch_;
     bool stopping_ = false;
     bool maintenance_requested_ = false; // guarded by queue_mutex_
     bool failed_   = false;

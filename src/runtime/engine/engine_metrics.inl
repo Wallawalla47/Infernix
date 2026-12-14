@@ -190,7 +190,12 @@ void EngineCore<Instance>::publish_runtime_stats() {
     }
 
     const Clock::time_point now = Clock::now();
-    RequestMonitor live;
+    // The worker's spare monitor, refilled in place and swapped with the published one (candidates EA-09): both keep
+    // their capacity, so a steady publication allocates nothing.
+    RequestMonitor& live = monitor_spare_;
+    live.requests.clear();
+    live.queued_not_listed         = 0;
+    live.no_progress_seconds       = 0.0;
     live.progress_owner_request_id = scheduler_.progress_owner().value_or(0U);
     const auto describe = [&](const Request& request, RequestMonitorPhase phase, std::optional<std::uint32_t> lane) {
         RequestMonitorEntry out;
@@ -295,7 +300,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
     live.no_progress_seconds = snapshot.no_progress_seconds;
     std::lock_guard lock(stats_mutex_);
     published_stats_ = snapshot;
-    published_monitor_  = std::move(live);
+    std::swap(published_monitor_, monitor_spare_);
 }
 
 template <class Instance>
