@@ -50,6 +50,7 @@ const KINDS: Record<IncidentKind, KindInfo> = {
   vram: { title: "The model did not fit in GPU memory", short: "Did not fit in GPU memory", icon: Gpu, tone: "destructive" },
   ram: { title: "The model ran out of system RAM", short: "Ran out of system RAM", icon: MemoryStick, tone: "destructive" },
   port: { title: "infernix-serve could not use its port", short: "Port in use", icon: Unplug, tone: "destructive" },
+  detached: { title: "The attached infernix-serve stopped answering", short: "Attached server lost", icon: Unplug, tone: "warning" },
 };
 
 const UNKNOWN_KIND: KindInfo = { title: "infernix-serve failed", short: "Server failed", icon: TriangleAlert, tone: "destructive" };

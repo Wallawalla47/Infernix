@@ -136,6 +136,7 @@ export const api = {
   load: (id: string, force = false) => request<unknown>("POST", `models/${enc(id)}/load`, { force }),
   unload: (force = false) => request<unknown>("POST", "unload", { force }),
   restart: () => request<unknown>("POST", "restart"),
+  attach: (port: number, logFile: string) => request<unknown>("POST", "attach", { port, log_file: logFile }),
 
   instance: () => request<InstanceInfo>("GET", "instance"),
   logs: (options: { after?: number; limit?: number } = {}) => request<LogPage>("GET", `logs${pageQuery(options)}`),

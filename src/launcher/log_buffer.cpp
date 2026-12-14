@@ -46,6 +46,20 @@ Json to_json(const LogRecord& record) {
 }
 
 std::optional<ParsedRecord> parse_serve_record(std::string_view line) {
+    // Its --log-file's form, "[2026-10-30 11:55:04.605] [info] message" (an attached server's log file): read as the
+    // console's form below.
+    if (line.size() > 28 && line[0] == '[' && line[24] == ']' && line[25] == ' ' && line[26] == '[') {
+        const std::size_t close = line.find(']', 27);
+        if (close == std::string_view::npos || close == 27) { return std::nullopt; }
+        std::string console(line.substr(1, 23));
+        console += "  ";
+        console += line.substr(27, close - 27);
+        console += "  ";
+        std::size_t text = close + 1;
+        while (text < line.size() && line[text] == ' ') { ++text; }
+        console += line.substr(text);
+        return parse_serve_record(console);
+    }
     // 2026-10-30 11:55:04.605  INFO  message
     if (line.size() < 25 || line[4] != '-' || line[7] != '-' || line[10] != ' ' || line[13] != ':' ||
         line[16] != ':' || line[19] != '.') {

@@ -1,7 +1,7 @@
 """The launcher against the stand-in server (no GPU): its features and its watchdog.
 
 python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake <infernix_launcher_fake_serve>
-    --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,ablation]
+    --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,ablation,attach]
 Runs on Windows and Linux. <dir> holds at least one supported artifact (only its header is read;
 nothing in it is changed). The groups configure its first Qwen3.8-27B, for which every check was written, else
 its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
@@ -24,6 +24,10 @@ cutoff: a server that crashes in the middle of a stream: the client's stream end
 ablation: the Ablation page's runs with ablate_stub.py in place of tools/ablate (pip installs a local wheel,
           no network): the GPU taken and given back, stop, resume, End now, a restart, a killed launcher
           (about two minutes).
+attach: a stand-in server the launcher did not start, attached read-only: its refusals (the launcher's own port,
+          nothing listening, a model of its own loaded), its requests, model list, metrics and log file, other
+          models' loads, restarts and ablation runs refused while it is attached, Unload detaching it (the server
+          keeps running), a lock-up detaching it with no restart (about 40 s).
 """
 
 from __future__ import annotations
@@ -1271,6 +1275,114 @@ def autoload(launcher: Launcher, port: int, data: Path) -> None:
 # Ablation (the Ablation page's runs of tools/ablate, with ablate_stub.py in its place)
 
 
+def attach(launcher: Launcher, port: int, data: Path) -> None:
+    """An infernix-serve the launcher did not start, attached read-only (docs/launcher.md, "Attach to a running
+    server")."""
+    model = first_model(port)
+    key, alias = model["key"], model["config"]["alias"]
+    call(port, "PUT", f"/launcher/api/models/{key}/config",
+         {"args": list(model["config"]["default_args"]) + ["--fake-load-ms", "300"]})
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))
+    free = holder.getsockname()[1]
+    holder.close()
+    outside_log = data / "outside-serve.log"
+    outside_out = open(outside_log, "ab")
+    outside = subprocess.Popen([str(launcher.fake), "artifact.infernix", "--host", "127.0.0.1", "--port", str(free),
+                                "--model-id", "outside-model"],
+                               stdin=subprocess.DEVNULL, stdout=outside_out, stderr=subprocess.STDOUT)
+    api = "/launcher/api"
+    try:
+        up = wait_for(lambda: _answers(free), 30, 0.2)
+        check("attach: the outside server starts", bool(up))
+        with section("attach: refusals"):
+            status, body = call(port, "POST", f"{api}/attach", {"port": port})
+            check("attach: the launcher's own port is refused", status == 400 and "own port" in str(body), str(body))
+            holder = socket.socket()
+            holder.bind(("127.0.0.1", 0))
+            silent = holder.getsockname()[1]
+            holder.close()
+            status, body = call(port, "POST", f"{api}/attach", {"port": silent})
+            check("attach: a port nothing answers on is refused", status == 400 and "nothing answers" in str(body),
+                  str(body))
+            status, _ = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
+            status, body = call(port, "POST", f"{api}/attach", {"port": free})
+            check("attach: refused while a model of its own runs", status == 400 and "unload" in str(body), str(body))
+            call(port, "POST", f"{api}/unload", {})
+            wait_for(lambda: instance(port)["state"] in ("idle", "failed"), 30)
+        with section("attach: attached"):
+            status, body = call(port, "POST", f"{api}/attach", {"port": free, "log_file": str(outside_log)})
+            now = wait_for(lambda: (lambda i: i if i["state"] == "ready" else None)(instance(port)), 40, 0.2) or {}
+            check("attach: the outside server is attached and ready",
+                  status == 200 and now.get("attached") is True and now.get("alias") == "outside-model" and
+                  now.get("pid") is None and now.get("port") == free, json.dumps(now)[:300])
+            first = now.get("instance")
+            _, models = call(port, "GET", "/v1/models")
+            ids = [m.get("id") for m in (models or {}).get("data", [])]
+            check("attach: /v1/models lists the attached model first", ids[:1] == ["outside-model"], str(ids[:4]))
+            status, _ = call(port, "POST", "/v1/chat/completions", chat("outside-model", 8))
+            check("attach: a request naming its model is served", status == 200, str(status))
+            body = chat("", 8)
+            del body["model"]
+            status, _ = call(port, "POST", "/v1/chat/completions", body)
+            routed = [a.get("routed_by") for a in activity(port)]
+            check("attach: a request naming no model is served by it", status == 200 and "attached" in routed,
+                  f"{status} {routed[:4]}")
+            metrics = wait_for(lambda: (lambda m: m if isinstance(m, dict) and m.get("live") else None)(
+                call(port, "GET", f"{api}/metrics")[1]), 10, 0.3)
+            check("attach: its metrics reach the dashboard", bool(metrics))
+            log_text = wait_for(lambda: (lambda t: t if "listening on" in t else None)(serve_log(port)), 10, 0.3)
+            check("attach: its log file is followed", bool(log_text))
+            status, body = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
+            check("attach: a request for another model is refused (409), not loaded",
+                  status == 409 and "attached" in json.dumps(body), f"{status} {str(body)[:200]}")
+            status, body = call(port, "POST", f"{api}/models/{key}/load", {})
+            check("attach: a load of another model is refused", status == 400 and "attached" in str(body), str(body))
+            status, body = call(port, "POST", f"{api}/restart", {})
+            check("attach: a restart is refused", status == 400 and "did not start" in str(body), str(body))
+            status, body = call(port, "POST", f"{api}/ablation/runs", {"config": key, "preset": "default"})
+            check("attach: an ablation run is refused", status == 400 and "attached" in str(body), str(body))
+            time.sleep(1.0)
+            after = instance(port)
+            check("attach: still attached, the same instance",
+                  after.get("state") == "ready" and after.get("attached") and after.get("instance") == first,
+                  json.dumps(after)[:200])
+        with section("attach: detach"):
+            call(port, "POST", f"{api}/unload", {})
+            idle = wait_for(lambda: instance(port)["state"] == "idle", 20, 0.2)
+            check("attach: Unload detaches it, and the server keeps running", bool(idle) and outside.poll() is None and
+                  _answers(free), f"idle {bool(idle)}, exit {outside.poll()}")
+        with section("attach: a lock-up detaches it"):
+            status, _ = call(port, "POST", f"{api}/attach", {"port": free})
+            wait_for(lambda: instance(port)["state"] == "ready", 40, 0.2)
+            try:
+                call(free, "POST", "/fake/hang", {}, timeout=3)
+            except OSError:
+                pass
+            failed = wait_for(lambda: (lambda i: i if i["state"] == "failed" else None)(instance(port)), 40, 0.5) or {}
+            time.sleep(3.0)
+            later = instance(port)
+            messages = [e["message"] for e in events(port)]
+            check("attach: a server that stops answering is detached, not restarted",
+                  failed.get("incident", {}) is not None and later.get("state") == "failed" and
+                  outside.poll() is None and any("does not restart a server it did not start" in m for m in messages),
+                  json.dumps(later)[:300])
+    finally:
+        if outside.poll() is None:
+            outside.kill()
+            outside.wait(30)
+        outside_out.close()
+    code = launcher.stop()
+    check("attach: an orderly stop", code == 0, str(code))
+
+
+def _answers(port: int) -> bool:
+    try:
+        return call(port, "GET", "/health", timeout=2)[0] == 200
+    except OSError:
+        return False
+
+
 def make_stub_tool(root: Path) -> Path:
     """A tool folder: ablate_stub.py as ablate.py, and a requirements.txt naming a local wheel (Set up runs pip on it
     with no network)."""
@@ -1627,6 +1739,8 @@ def run_groups(options: argparse.Namespace) -> None:
         run_group("autoload", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, autoload)
     if "cutoff" in groups:
         run_group("cutoff", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, cutoff)
+    if "attach" in groups:
+        run_group("attach", options, {"load_timeout_s": 60, "stop_timeout_s": 10, "hang_timeout_s": 10}, attach)
     if "ablation" in groups:
         tool = make_stub_tool(scratch("ablate-tool-"))
         run_group("ablation", options, {"load_timeout_s": 60, "stop_timeout_s": 10},
@@ -1641,7 +1755,7 @@ def main() -> int:
     parser.add_argument("--fake", required=True)
     parser.add_argument("--models", required=True)
     parser.add_argument("--port", type=int, default=1238)
-    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation")
+    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation,attach")
     parser.add_argument("--skip-ram", action="store_true")
     parser.add_argument("--keep", action="store_true", help="keep the run's temporary folder")
     options = parser.parse_args()

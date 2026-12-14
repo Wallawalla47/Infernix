@@ -492,6 +492,9 @@ void Launcher::register_config_routes(const std::string& api) {
                          key   = ref.id;
                          alias = effective_alias(ref.id, *ref.model, scan);
                      });
+                     if (const std::optional<std::string> conflict = attached_conflict(key)) {
+                         throw std::invalid_argument(*conflict);
+                     }
                      event("info", "model", "load of " + alias + " requested from the launcher" + (force ? " (now)" : ""));
                      router_->request_load(key, force);
                      send_json(s, instance_json());
@@ -501,9 +504,24 @@ void Launcher::register_config_routes(const std::string& api) {
                      router_->request_unload();
                      send_json(s, instance_json());
                  }));
+    // Attach to an infernix-serve the launcher did not start (read-only; Unload detaches it).
+    server_.Post(api + "/attach", admin([this](const Request& q, Response& s) {
+                     const Json body = body_json(q);
+                     const Json port = body.value("port", Json(nullptr));
+                     if (!port.is_number_integer()) {
+                         throw std::invalid_argument("give the port of the infernix-serve to attach to");
+                     }
+                     const std::string log_file = trim(json_or<std::string>(body, "log_file", ""));
+                     (void)attach_server(port.get<int>(), log_file.empty() ? std::filesystem::path()
+                                                                           : std::filesystem::path(utf8_path(log_file)));
+                     send_json(s, instance_json());
+                 }));
     server_.Post(api + "/restart", admin([this](const Request&, Response& s) {
                      const InstanceSnapshot instance = supervisor_->snapshot();
                      if (instance.model_key.empty()) { throw std::invalid_argument("no model is loaded"); }
+                     if (instance.attached) {
+                         throw std::invalid_argument("the launcher does not restart a server it did not start (attached)");
+                     }
                      event("info", "model", "restart of " + instance.alias + " requested from the launcher");
                      router_->request_unload();
                      router_->request_load(instance.model_key, true);
@@ -977,6 +995,13 @@ void Launcher::register_ablation_routes(const std::string& api) {
                      run.trials      = json_or<int>(body, "trials", 300);
                      run.name        = trim(json_or<std::string>(body, "name", ""));
                      run.gate        = json_or<bool>(body, "gate", true);
+                     if (const InstanceSnapshot instance = supervisor_->snapshot();
+                         instance.attached &&
+                         (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
+                         throw std::invalid_argument("the launcher is attached to " + instance.alias +
+                                                     ", which keeps its GPU memory: detach it (Unload) and stop that "
+                                                     "server before an ablation run");
+                     }
                      ablation_->start(run);
                      send_json(s, ablation_->state());
                  }));

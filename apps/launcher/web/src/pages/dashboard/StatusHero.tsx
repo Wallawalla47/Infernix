@@ -11,12 +11,14 @@ import {
   ScrollText,
   SlidersHorizontal,
   TriangleAlert,
+  Unplug,
 } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/common";
 import { CopyButton } from "@/components/CopyButton";
 import { IncidentBanner, useActiveIncident } from "@/components/IncidentBanner";
 import { StateBadge } from "@/components/StateBadge";
+import { AttachDialog } from "@/pages/dashboard/AttachDialog";
 import { useLoadModel } from "@/components/useModelActions";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -62,6 +64,7 @@ export function StatusHero() {
   const navigate = useNavigate();
   const { load, dialog, pending: loading } = useLoadModel();
   const [confirmUnload, setConfirmUnload] = useState(false);
+  const [attaching, setAttaching] = useState(false);
 
   const unload = useMutation({ mutationFn: (force: boolean) => api.unload(force) });
   const restart = useMutation({ mutationFn: () => api.restart() });
@@ -103,8 +106,10 @@ export function StatusHero() {
     incident.model_key === instance.model_key &&
     (instance.started_at === null || incident.t >= instance.started_at);
 
+  const attached = instance?.attached === true;
   const requestUnload = () => {
-    if ((instance?.in_flight ?? 0) > 0) setConfirmUnload(true);
+    // Detaching cancels nothing: the server keeps running.
+    if ((instance?.in_flight ?? 0) > 0 && !attached) setConfirmUnload(true);
     else unload.mutate(false);
   };
 
@@ -119,6 +124,14 @@ export function StatusHero() {
               {title ?? "No model loaded"}
             </div>
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              {active && attached ? (
+                <Hint label="A server the launcher did not start: it shows its stats and log and routes requests to it, and never stops or restarts it">
+                  <Badge variant="accent" className="cursor-default">
+                    <Unplug />
+                    Attached · port {instance?.port}
+                  </Badge>
+                </Hint>
+              ) : null}
               {active && instance?.pinned ? (
                 <Hint label="Every request goes to this model, whatever it names (Settings, Model routing)">
                   <Badge variant="accent" className="cursor-default">
@@ -138,7 +151,7 @@ export function StatusHero() {
                   {model.quantization ? <Badge variant="muted">{quantizationLabel(model.quantization)}</Badge> : null}
                   {model.name !== title ? <span className="truncate">{model.name}</span> : null}
                 </>
-              ) : (
+              ) : attached ? null : (
                 <span>Load a model here, or send a request: the launcher loads whichever model a tool asks for.</span>
               )}
             </div>
@@ -146,7 +159,13 @@ export function StatusHero() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {active ? (
+          {active && attached ? (
+            <Button variant="outline" size="sm" disabled={unload.isPending} onClick={requestUnload}>
+              <Unplug />
+              Detach
+            </Button>
+          ) : null}
+          {active && !attached ? (
             <>
               {model ? (
                 <Button variant="outline" size="sm" onClick={() => navigate(`/models/${model.key}`)}>
@@ -164,7 +183,7 @@ export function StatusHero() {
               </Button>
             </>
           ) : null}
-          {state === "failed" && instance?.model_key ? (
+          {state === "failed" && instance?.model_key && !attached ? (
             <Button size="sm" disabled={loading} onClick={() => load(instance.model_key ?? "", title ?? "the model")}>
               <RotateCw />
               Retry
@@ -174,6 +193,12 @@ export function StatusHero() {
             <Button size="sm" disabled={loading} onClick={() => load(defaultConfig.config.id, defaultConfig.config.alias)}>
               <Play />
               Load {defaultConfig.config.alias}
+            </Button>
+          ) : null}
+          {state === "idle" || state === "failed" ? (
+            <Button variant="outline" size="sm" onClick={() => setAttaching(true)}>
+              <Unplug />
+              Attach…
             </Button>
           ) : null}
           {state === "idle" || state === "failed" ? (
@@ -295,6 +320,7 @@ export function StatusHero() {
       </div>
 
       {dialog}
+      <AttachDialog open={attaching} onOpenChange={setAttaching} />
       <ConfirmDialog
         open={confirmUnload}
         onOpenChange={setConfirmUnload}

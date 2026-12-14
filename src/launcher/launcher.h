@@ -41,6 +41,9 @@
 
 namespace infernix::launcher {
 
+// The router key of an attached server (Launcher::attach_server): "attached:<port>".
+[[nodiscard]] inline bool is_attach_key(std::string_view key) noexcept { return key.starts_with("attached:"); }
+
 struct LauncherOptions {
     std::filesystem::path data_dir;
     std::optional<std::string> host;
@@ -150,6 +153,18 @@ private:
 
     // Model lifecycle and the watchdog's incidents.
     Router::Loaded load_model(const std::string& key);
+    // An infernix-serve the launcher did not start, attached read-only (candidates ML-05, issue #113). attach_server
+    // checks that an infernix-serve answers on 127.0.0.1:port, with nothing else loaded, and queues it as a load under
+    // the router key "attached:<port>" (returned); load_model then attaches it (attach_model) instead of starting a
+    // process. While it is attached, requests that name its model or none, or that the routes or the pin send to the
+    // loaded model, go to it, and everything that would load another model is refused (attached_conflict): that
+    // server keeps its GPU memory, and the launcher never stops or restarts it. Unload detaches it.
+    [[nodiscard]] std::string attach_server(int port, const std::filesystem::path& log_file);
+    Router::Loaded attach_model(const std::string& key);
+    // Why `key` cannot be loaded now (an attached server is in use and `key` is not it), or nothing.
+    [[nodiscard]] std::optional<std::string> attached_conflict(const std::string& key) const;
+    // The attached server's /v1/models entry (its own, marked loaded) while one is attached and ready.
+    [[nodiscard]] std::optional<Json> attached_entry() const;
     // The Ablation page's run holds the GPU: no model loads (load_model refuses, without holding the model off as a
     // failed load) until it ends. take_gpu_for_ablation unloads the model and returns once no server runs (false,
     // with the GPU released again, when `abort` or the launcher's exit came first).
@@ -354,6 +369,11 @@ private:
     // The writer: touches only its queue and stdout.
     static void console_loop(const std::shared_ptr<ConsoleQueue>& queue);
     std::shared_ptr<ConsoleQueue> console_ = std::make_shared<ConsoleQueue>();
+
+    // The servers attach_server was asked to attach, by their router key, and each one's own /v1/models entry.
+    mutable std::mutex attach_mutex_;
+    std::map<std::string, AttachSpec> attach_specs_;
+    std::map<std::string, Json> attach_entries_;
 
     // The instance transitions already reported, the latest incident and the recent restarts.
     mutable std::mutex incident_mutex_;

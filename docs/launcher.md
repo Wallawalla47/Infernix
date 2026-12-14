@@ -163,6 +163,30 @@ One page, top to bottom:
 - **Console**, at the bottom: the server's log, live, in a resizable box with level filters, search,
   follow and download (the last server's log stays after it stops). **Logs** shows it full height.
 
+### Attach to a running server
+
+An `infernix-serve` you started yourself (from a script, say) can be shown here without the launcher
+running it: **Attach…** (with no model loaded) asks for its port on 127.0.0.1 and, optionally, its log
+file (start it with `--log-file`; without one its log stays in its own console). The launcher checks
+that an `infernix-serve` answers there (`/health` and `/metrics?format=json`), takes its model id from its
+`/v1/models`, and then:
+
+- shows its status, gauges, memory, statistics and requests, as for a model it runs, and follows its log
+  file from its last 256 KiB (the server process's memory and CPU are not shown: the launcher has no handle
+  on the process);
+- routes requests that name its model, or none, to it, as do model routes to the loaded model and the
+  pin, and lists it first in `/v1/models`;
+- refuses everything that would load another model while it is attached (requests that name another
+  model, with `409 model_attached`, which coding tools do not retry; Load, the llama.cpp `/models/load`,
+  an Ablation run): the attached server keeps its GPU memory, and the launcher never stops or restarts
+  it. Restart is refused, the idle unload does not apply, and the watchdog's restarts do not either.
+
+**Detach** (the Unload button) ends the attachment; the server keeps running. A server that stops
+answering for the watchdog's hang timeout (Settings) is detached the same way, with an incident on the
+dashboard (**The attached infernix-serve stopped answering**), and not restarted. Attaching is refused
+on the launcher's own port, while a model of its own is loaded or loading, and while an ablation run has
+the GPU.
+
 ## Model folders and detection
 
 Add folders under **Settings → Model folders** (or **Models → Add folder**). Each is scanned two
@@ -805,7 +829,7 @@ instead, so the form shows every control.
 [`tools/launcher/launcher_check.py`](../tools/launcher/launcher_check.py) runs a launcher against it
 and checks the features (configurations, model ids, environment, the memory breakdown, script export
 and import, the fit plan, keep-alive streams, routes and the pin, prompt progress, usage, API keys
-and sign-in, chats, idle unload) and the watchdog, the event log and the request log, and, on Windows, that a launcher
+and sign-in, chats, idle unload), attaching to a server it did not start (`attach`) and the watchdog, the event log and the request log, and, on Windows, that a launcher
 started on a console without a window still stops its server in order. Its `ablation` group runs the
 [Ablation](#ablation) page's backend with `tools/launcher/ablate_stub.py` in place of the fitter (Set up installs a
 local wheel, so no network): the GPU taken from a loaded model and given back, a refused configuration, another

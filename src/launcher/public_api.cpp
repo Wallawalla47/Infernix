@@ -139,6 +139,26 @@ Json Launcher::model_entry(const std::string& config_id, const ScannedModel& mod
               {"size", model.bytes}}}};
 }
 
+std::optional<Json> Launcher::attached_entry() const {
+    const InstanceSnapshot instance = supervisor_->snapshot();
+    if (!instance.attached || instance.state != InstanceState::Ready) { return std::nullopt; }
+    Json entry;
+    {
+        std::lock_guard lock(attach_mutex_);
+        const auto found = attach_entries_.find(instance.model_key);
+        if (found != attach_entries_.end() && found->second.is_object()) { entry = found->second; }
+    }
+    if (!entry.is_object()) { entry = {{"id", instance.alias}, {"object", "model"}, {"owned_by", "infernix"}}; }
+    entry["type"]         = "model";
+    entry["name"]         = instance.alias;
+    entry["display_name"] = instance.alias;
+    entry["description"]  = instance.name + ", loaded";
+    entry["state"]        = "loaded";
+    entry["status"]       = {{"value", "loaded"}};
+    entry["attached"]     = true;
+    return entry;
+}
+
 void Launcher::handle_models(const Request& request, Response& response, ApiCall& call) {
     call.quiet           = true;
     const bool anthropic = request.has_header("anthropic-version");
@@ -149,6 +169,11 @@ void Launcher::handle_models(const Request& request, Response& response, ApiCall
         const std::string requested = request.matches[1].str();
         const std::optional<std::string> base = strip_claude_code(requested);
         for (const std::string& id : base ? std::vector{requested, *base} : std::vector{requested}) {
+            if (std::optional<Json> attached = attached_entry(); attached && iequals(attached->value("id", ""), id)) {
+                if (base) { (*attached)["id"] = requested; }
+                send_json(response, *attached);
+                return;
+            }
             for (const ScannedModel& model : library_.models) {
                 for (const std::string& config_id : config_ids(model)) {
                     if (iequals(effective_alias(config_id, model, library_), id) || iequals(config_id, id)) {
@@ -170,6 +195,7 @@ void Launcher::handle_models(const Request& request, Response& response, ApiCall
         return;
     }
     Json data = Json::array();
+    if (std::optional<Json> attached = attached_entry()) { data.push_back(std::move(*attached)); }
     for (const ScannedModel& model : library_.models) {
         // Incomplete and unsupported artifacts (no Infernix model family) are not offered, nor
         // hidden configurations; each other configuration is a model of its own.
@@ -341,7 +367,11 @@ void Launcher::handle_models_load(const Request& request, Response& response, Ap
         llamacpp_error(response, 404, "not_found_error", "model is not found");
         return;
     }
-    call.key                        = key;
+    call.key = key;
+    if (const std::optional<std::string> conflict = attached_conflict(*key)) {
+        llamacpp_error(response, 409, "invalid_request_error", *conflict);
+        return;
+    }
     const InstanceSnapshot instance = supervisor_->snapshot();
     if ((instance.model_key == *key &&
          (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) ||
@@ -444,18 +474,33 @@ void Launcher::handle_generation(const Request& request, Response& response, Api
         }
         return;
     }
-    call.key          = key;
-    std::string alias = *key;
-    {
+    if (const std::optional<std::string> conflict = attached_conflict(*key)) {
+        // Not retried by clients (a 4xx): it lasts until the server is detached.
+        call.error = *conflict;
+        if (anthropic) {
+            anthropic_error(response, 409, "invalid_request_error", *conflict);
+        } else {
+            openai_error(response, 409, "invalid_request_error", "model_attached", *conflict);
+        }
+        return;
+    }
+    call.key            = key;
+    std::string alias   = *key;
+    const bool attached = is_attach_key(*key);
+    if (attached) {
+        // An attached server's requests name its own model (its /v1/models).
+        alias = supervisor_->snapshot().alias;
+    } else {
         std::lock_guard lock(library_mutex_);
         if (const std::optional<ConfigRef> ref = find_config_locked(*key)) {
             alias = effective_alias(ref->id, *ref->model, library_);
         }
     }
     // infernix-serve requires a model (the web UI's chat sends none for "the loaded model"): a request
-    // that names none goes out naming the configuration it was routed to.
+    // that names none goes out naming the configuration it was routed to. A request the routes or the pin send to an
+    // attached server names its model too (the launcher did not start it with --any-model-name).
     std::optional<Request> named;
-    if (name.empty()) {
+    if (name.empty() || (attached && name != alias)) {
         named.emplace(request);
         named->body = body_with_model(request.body, alias);
     }
@@ -515,6 +560,15 @@ void Launcher::handle_generation(const Request& request, Response& response, Api
 std::optional<std::string> Launcher::route_request(const std::string& name, std::string& routed_by) const {
     const Settings settings         = store_.settings();
     const InstanceSnapshot instance = supervisor_->snapshot();
+    // An attached server (read-only, Launcher::attach_server) takes the requests that name its model or none.
+    if (is_attach_key(instance.model_key) &&
+        (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
+        const std::optional<std::string> base = strip_claude_code(name);
+        if (name.empty() || iequals(name, instance.alias) || (base && iequals(*base, instance.alias))) {
+            routed_by = "attached";
+            return instance.model_key;
+        }
+    }
     // The loaded (or loading) model, else the default model.
     const auto loaded = [&]() -> std::optional<std::string> {
         if (!instance.model_key.empty() &&

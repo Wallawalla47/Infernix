@@ -6,6 +6,7 @@
 
 #include <csignal>
 #include <cstdio>
+#include <fstream>
 
 namespace infernix::launcher {
 namespace {
@@ -185,6 +186,51 @@ void Supervisor::start(const LaunchSpec& spec) {
     notify();
 }
 
+void Supervisor::attach(const AttachSpec& spec) {
+    {
+        std::lock_guard lock(mutex_);
+        if (shutting_down_) { throw std::runtime_error("the launcher is shutting down"); }
+        if (state_.state == InstanceState::Starting || state_.state == InstanceState::Ready ||
+            state_.state == InstanceState::Stopping) {
+            throw std::logic_error("an instance is already running");
+        }
+    }
+    if (monitor_.joinable()) { monitor_.join(); }
+    std::uint32_t instance = 0;
+    {
+        std::lock_guard lock(mutex_);
+        if (shutting_down_) { throw std::runtime_error("the launcher is shutting down"); }
+        instance            = next_instance_++;
+        state_              = {};
+        state_.state        = InstanceState::Starting;
+        state_.attached     = true;
+        state_.instance     = instance;
+        state_.model_key    = spec.model_key;
+        state_.alias        = spec.alias;
+        state_.name         = spec.name;
+        state_.port         = spec.port;
+        state_.started_at   = now_ms();
+        state_.phase        = "attaching to the infernix-serve on 127.0.0.1:" + std::to_string(spec.port);
+        load_verdict_.reset();
+        stop_requested_     = false;
+        stop_forced_        = false;
+        listening_          = true; // the server answering is the one named
+        metrics_            = nullptr;
+    }
+    child_.reset();
+    logs_.begin_instance(instance, spec.alias);
+    logs_.add(instance, "info", "launcher",
+              "attaching to the infernix-serve on 127.0.0.1:" + std::to_string(spec.port) +
+                  " (read-only: the launcher reads its state and routes requests to it, and never stops or restarts it)");
+    logs_.add(instance, "info", "launcher",
+              spec.log_file.empty()
+                  ? std::string("its log stays in its own console (start it with --log-file and give that file here to "
+                                "follow it)")
+                  : "following its log file " + path_utf8(spec.log_file));
+    monitor_ = std::thread([this, instance, port = spec.port, log = spec.log_file] { attach_monitor(instance, port, log); });
+    notify();
+}
+
 bool Supervisor::wait_ready(std::chrono::steady_clock::time_point deadline) {
     std::unique_lock lock(mutex_);
     cv_.wait_until(lock, deadline, [this] { return state_.state != InstanceState::Starting || shutting_down_; });
@@ -218,7 +264,12 @@ void Supervisor::stop(std::chrono::seconds timeout) {
         alias     = state_.alias;
         was_ready = state_.state == InstanceState::Ready && child_ && !child_->exit_code();
         port      = state_.port;
-        if (!child_ || state_.state == InstanceState::Idle || state_.state == InstanceState::Failed) {
+        if (state_.attached && (state_.state == InstanceState::Starting || state_.state == InstanceState::Ready)) {
+            // Detached, never signalled: its monitor ends at once and the server keeps running.
+            stop_requested_ = true;
+            state_.state    = InstanceState::Stopping;
+            state_.phase    = "detaching (the server keeps running)";
+        } else if (!child_ || state_.state == InstanceState::Idle || state_.state == InstanceState::Failed) {
             // Nothing running; still reap a finished monitor below.
         } else if (child_->exit_code()) {
             // It ended by itself (a crash the monitor has yet to see): the monitor reports it as one.
@@ -262,8 +313,141 @@ void Supervisor::stop(std::chrono::seconds timeout) {
             child_->wait_for(std::chrono::seconds(10));
         }
     }
+    cv_.notify_all(); // an attached server's monitor waits on it between polls
     if (monitor_.joinable()) { monitor_.join(); }
     child_.reset();
+}
+
+void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file) {
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(std::chrono::seconds(2));
+    client.set_read_timeout(std::chrono::seconds(5));
+    client.set_keep_alive(true);
+    const std::string where = "127.0.0.1:" + std::to_string(port);
+    using Clock = std::chrono::steady_clock;
+
+    // Its log file from its last 256 KiB on (whole lines), then what it appends; a truncated or rotated file is read
+    // again from its start.
+    constexpr std::uint64_t kLogBackfill = 256 << 10;
+    std::uint64_t log_offset             = 0;
+    bool log_started                     = false;
+    bool log_reported                    = false;
+    const auto follow_log = [&] {
+        if (log_file.empty()) { return; }
+        std::error_code error;
+        const std::uint64_t size = std::filesystem::file_size(log_file, error);
+        if (error) {
+            if (!log_reported) {
+                log_reported = true;
+                logs_.add(instance, "warn", "launcher", "cannot read " + path_utf8(log_file) + ": " + error.message());
+            }
+            return;
+        }
+        bool skip_partial = false;
+        if (!log_started) {
+            log_started  = true;
+            log_offset   = size > kLogBackfill ? size - kLogBackfill : 0;
+            skip_partial = log_offset > 0;
+        }
+        if (size < log_offset) { log_offset = 0; }
+        if (size == log_offset) { return; }
+        std::ifstream in(log_file, std::ios::binary);
+        if (!in) { return; }
+        in.seekg(static_cast<std::streamoff>(log_offset));
+        std::string chunk(static_cast<std::size_t>(std::min<std::uint64_t>(size - log_offset, 1 << 20)), '\0');
+        in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        chunk.resize(static_cast<std::size_t>(in.gcount()));
+        log_offset += chunk.size();
+        std::string_view text = chunk;
+        if (skip_partial) {
+            const std::size_t line_end = text.find('\n');
+            text = line_end == std::string_view::npos ? std::string_view() : text.substr(line_end + 1);
+        }
+        if (!text.empty()) { logs_.append_output(instance, text); }
+    };
+
+    bool ready = false;
+    std::optional<Clock::time_point> unanswered_since;
+    for (;;) {
+        {
+            std::unique_lock lock(mutex_);
+            if (cv_.wait_for(lock, ready ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(250),
+                             [this] { return stop_requested_ || shutting_down_; })) {
+                break;
+            }
+        }
+        follow_log();
+        const auto now    = Clock::now();
+        const auto health = client.Get("/health");
+        if (health && health->status == 200) {
+            unanswered_since.reset();
+            if (!ready) {
+                ready = true;
+                {
+                    std::lock_guard lock(mutex_);
+                    state_.state    = InstanceState::Ready;
+                    state_.ready_at = now_ms();
+                    state_.phase    = "attached (read-only)";
+                }
+                logs_.add(instance, "info", "launcher", "the infernix-serve on " + where + " answers: attached");
+                notify();
+            }
+            const httplib::Headers headers = {{"Accept", "application/json"}};
+            if (const auto response = client.Get("/metrics?format=json", headers); response && response->status == 200) {
+                Json snapshot;
+                try {
+                    snapshot = Json::parse(response->body);
+                } catch (const Json::exception&) {}
+                if (snapshot.is_object()) {
+                    {
+                        std::lock_guard lock(mutex_);
+                        metrics_ = snapshot;
+                    }
+                    if (callbacks_.metrics) {
+                        try {
+                            callbacks_.metrics(snapshot);
+                        } catch (const std::exception&) {}
+                    }
+                }
+            }
+            continue;
+        }
+        // Not answering: within 30 s of attaching the attach fails; once attached, after the watchdog's hang timeout
+        // the launcher detaches (it never ends a server it did not start).
+        if (!unanswered_since) { unanswered_since = now; }
+        const WatchdogConfig watch = callbacks_.watchdog ? callbacks_.watchdog() : WatchdogConfig{};
+        const int limit            = ready ? std::max(5, watch.hang_timeout_s) : 30;
+        if (now - *unanswered_since < std::chrono::seconds(limit)) { continue; }
+        const std::string why   = health ? "HTTP " + std::to_string(health->status) : httplib::to_string(health.error());
+        const std::string error = ready ? "the attached infernix-serve on " + where + " stopped answering for " +
+                                              std::to_string(limit) + " s (" + why + "): the launcher detached"
+                                        : "nothing answered /health on " + where + " within " + std::to_string(limit) +
+                                              " s (" + why + ")";
+        {
+            std::lock_guard lock(mutex_);
+            state_.state = InstanceState::Failed;
+            state_.error = error;
+            if (ready) { state_.incident = "detached"; }
+            state_.phase = ready ? "detached" : "attach failed";
+            metrics_     = nullptr;
+        }
+        logs_.add(instance, "error", "launcher", error);
+        logs_.end_instance();
+        notify();
+        if (callbacks_.metrics) { callbacks_.metrics(Json(nullptr)); }
+        return;
+    }
+    // Detached (stop) or the launcher exits: the server keeps running.
+    {
+        std::lock_guard lock(mutex_);
+        state_.state = InstanceState::Idle;
+        state_.phase = "detached (the server keeps running)";
+        metrics_     = nullptr;
+    }
+    logs_.add(instance, "info", "launcher", "detached from the infernix-serve on " + where + "; it keeps running");
+    logs_.end_instance();
+    notify();
+    if (callbacks_.metrics) { callbacks_.metrics(Json(nullptr)); }
 }
 
 void Supervisor::monitor(std::uint32_t instance) {
@@ -511,7 +695,8 @@ void Supervisor::observe(const LogRecord& record) {
         if (record.instance != state_.instance) { return; }
         if (!serve_build_ && record.text.starts_with("build ")) { serve_build_ = record.text.substr(6); }
         if (record.text.starts_with("listening on ")) { listening_ = true; } // OperationalLog::server_ready
-        if (state_.state == InstanceState::Starting && record.level == "info") {
+        // An attached server's log file starts with its earlier records: they are not this attach's phase.
+        if (state_.state == InstanceState::Starting && record.level == "info" && !state_.attached) {
             std::string phase = record.text;
             if (phase.starts_with("engine | ")) { phase.erase(0, 9); }
             if (phase.size() > 200) { phase = phase.substr(0, 197) + "..."; }

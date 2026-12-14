@@ -227,7 +227,9 @@ Launcher::Launcher(LauncherOptions options)
         .load_timeout_s  = [this] { return store_.settings().load_timeout_s; },
         .idle_unload_min =
             [this](const std::string& key) {
-                // The configuration's own limit, else the global one.
+                // An attached server is never unloaded for idleness; else the configuration's own limit, else
+                // the global one.
+                if (is_attach_key(key)) { return 0; }
                 const std::optional<StoredModelConfig> stored = store_.model_config(key);
                 if (stored && stored->idle_unload_min) { return *stored->idle_unload_min; }
                 return store_.settings().idle_unload_min;
@@ -846,8 +848,168 @@ AblationRun Launcher::ablation_run_for(const std::string& config_id) {
     return run;
 }
 
-Router::Loaded Launcher::load_model(const std::string& key) {
+std::optional<std::string> Launcher::attached_conflict(const std::string& key) const {
+    const InstanceSnapshot instance = supervisor_->snapshot();
+    std::string attached;
+    if (instance.attached && (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
+        attached = instance.model_key;
+    } else if (const std::optional<std::string> loading = router_ ? router_->loading_model() : std::nullopt;
+               loading && is_attach_key(*loading)) {
+        attached = *loading;
+    }
+    if (attached.empty() || key == attached) { return std::nullopt; }
+    const std::string who = instance.attached && !instance.alias.empty() ? instance.alias : std::string("a server");
+    return "the launcher is attached to " + who + " on 127.0.0.1:" + attached.substr(9) +
+           " (a server it did not start, which keeps its GPU memory): it loads no other model until it detaches "
+           "(Unload on the dashboard)";
+}
+
+std::string Launcher::attach_server(int port, const std::filesystem::path& log_file) {
+    if (port <= 0 || port > 65535) {
+        throw std::invalid_argument("give the port (1-65535) of the infernix-serve to attach to");
+    }
+    const std::string where = "127.0.0.1:" + std::to_string(port);
+    if (port == bound_port_) {
+        throw std::invalid_argument(where + " is the launcher's own port: give the port infernix-serve listens on");
+    }
+    if (ablation_holds_gpu()) {
+        throw std::invalid_argument("an ablation run has the GPU (the Ablation page): let it end, then attach");
+    }
+    const InstanceSnapshot current = supervisor_->snapshot();
+    if (current.state == InstanceState::Ready || current.state == InstanceState::Starting ||
+        current.state == InstanceState::Stopping || (router_ && (router_->loading_model() || router_->pending_model()))) {
+        throw std::invalid_argument(
+            current.attached ? "the launcher is attached to " + current.alias + " already: detach it first (Unload)"
+                             : "unload " + (current.alias.empty() ? std::string("the model") : current.alias) +
+                                   " first: the launcher attaches only while it runs no model of its own");
+    }
+    std::error_code error;
+    if (!log_file.empty() && !std::filesystem::is_regular_file(log_file, error)) {
+        throw std::invalid_argument("the log file " + path_utf8(log_file) + " does not exist (infernix-serve's --log-file)");
+    }
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(std::chrono::seconds(2));
+    client.set_read_timeout(std::chrono::seconds(5));
+    const auto health = client.Get("/health");
+    if (!health || health->status != 200) {
+        throw std::invalid_argument("nothing answers /health on " + where + " (" +
+                                    (health ? "HTTP " + std::to_string(health->status) : httplib::to_string(health.error())) +
+                                    "): start infernix-serve there first, and wait until it is ready");
+    }
+    // What the dashboard shows comes from its /metrics: a server without infernix-serve's is refused.
+    const httplib::Headers accept = {{"Accept", "application/json"}};
+    const auto metrics            = client.Get("/metrics?format=json", accept);
+    bool serve_metrics            = false;
+    if (metrics && metrics->status == 200) {
+        try {
+            const Json snapshot = Json::parse(metrics->body);
+            serve_metrics       = snapshot.is_object() && snapshot.contains("live");
+        } catch (const Json::exception&) {}
+    }
+    if (!serve_metrics) {
+        throw std::invalid_argument("the server on " + where + " answers /health but gives no infernix-serve metrics "
+                                    "(/metrics?format=json): is it infernix-serve?");
+    }
+    std::string alias = "infernix-serve";
+    Json entry        = nullptr;
+    if (const auto models = client.Get("/v1/models", accept); models && models->status == 200) {
+        try {
+            const Json list = Json::parse(models->body);
+            if (list.contains("data") && list.at("data").is_array() && !list.at("data").empty() &&
+                list.at("data").front().is_object() && list.at("data").front().contains("id") &&
+                list.at("data").front().at("id").is_string()) {
+                entry = list.at("data").front();
+                alias = entry.at("id").get<std::string>();
+            }
+        } catch (const Json::exception&) {}
+    }
+    AttachSpec spec;
+    spec.model_key = "attached:" + std::to_string(port);
+    spec.alias     = alias;
+    spec.name      = "infernix-serve on " + where + " (attached)";
+    spec.port      = port;
+    spec.log_file  = log_file;
+    {
+        std::lock_guard lock(attach_mutex_);
+        attach_specs_[spec.model_key]   = spec;
+        attach_entries_[spec.model_key] = entry;
+    }
+    event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
+          {{"model_key", spec.model_key}, {"port", port}});
+    router_->request_load(spec.model_key, false);
+    return spec.model_key;
+}
+
+Router::Loaded Launcher::attach_model(const std::string& key) {
     Router::Loaded result;
+    AttachSpec spec;
+    {
+        std::lock_guard lock(attach_mutex_);
+        const auto found = attach_specs_.find(key);
+        if (found == attach_specs_.end()) {
+            result.error = key + " is not attached: attach to the server again from the dashboard";
+            return result;
+        }
+        spec = found->second;
+    }
+    const Settings settings         = store_.settings();
+    const InstanceSnapshot previous = supervisor_->snapshot();
+    const bool replacing = previous.state == InstanceState::Ready || previous.state == InstanceState::Starting ||
+                           previous.state == InstanceState::Stopping;
+    const auto stop_began = std::chrono::steady_clock::now();
+    supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s));
+    const double stop_seconds =
+        replacing ? std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_began).count() : 0.0;
+    const auto cancelled = [&] {
+        result.error     = spec.alias + ": the attach was cancelled from the launcher";
+        result.cancelled = true;
+        return result;
+    };
+    if (router_ && router_->load_cancelled()) { return cancelled(); }
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        // Under the gate's lock, as a start is: an ablation run that takes the GPU waits for it.
+        std::lock_guard gate(gpu_gate_mutex_);
+        if (gpu_gate_) {
+            result.error     = kAblationHoldsGpu;
+            result.cancelled = true;
+            return result;
+        }
+        supervisor_->attach(spec);
+    } catch (const std::exception& failure) {
+        result.error = failure.what();
+        return result;
+    }
+    const bool ready                = supervisor_->wait_ready(started + std::chrono::seconds(35));
+    const InstanceSnapshot snapshot = supervisor_->snapshot();
+    if (!ready) {
+        if (snapshot.state == InstanceState::Starting) { supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s)); }
+        if (router_ && router_->load_cancelled()) { return cancelled(); }
+        result.error = snapshot.error.value_or(spec.alias + ": the attach did not complete");
+        return result;
+    }
+    toast("success", "attached to " + spec.alias + " on 127.0.0.1:" + std::to_string(spec.port) + " (read-only)");
+    result.port          = spec.port;
+    result.instance      = snapshot.instance;
+    result.alias         = spec.alias;
+    result.replaced      = replacing ? previous.alias : std::string();
+    result.stop_seconds  = stop_seconds;
+    result.start_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return result;
+}
+
+Router::Loaded Launcher::load_model(const std::string& key) {
+    // An attached server starts no process (attach_server).
+    if (is_attach_key(key)) { return attach_model(key); }
+    Router::Loaded result;
+    // Refused where loads are asked for (attached_conflict); this catches one that raced an attach. Not a failure of
+    // the model: it is not held off.
+    if (const InstanceSnapshot now = supervisor_->snapshot();
+        now.attached && (now.state == InstanceState::Ready || now.state == InstanceState::Starting)) {
+        result.error     = "the launcher is attached to " + now.alias + ": it loads no other model until it detaches";
+        result.cancelled = true;
+        return result;
+    }
     if (ablation_holds_gpu()) {
         // Not a failure of the model: it is not held off once the run ends.
         result.error     = kAblationHoldsGpu;
@@ -1028,6 +1190,7 @@ Json Launcher::instance_json() const {
         if (minutes > 0) { idle_unload_at = last_request + static_cast<std::int64_t>(minutes) * 60000; }
     }
     return {{"state", state_name(s.state)},
+            {"attached", s.attached},
             {"instance", s.instance},
             {"model_key", s.model_key.empty() ? Json(nullptr) : Json(s.model_key)},
             {"alias", s.alias.empty() ? Json(nullptr) : Json(s.alias)},
@@ -1269,7 +1432,9 @@ void Launcher::handle_incident(const InstanceSnapshot& snapshot) {
     const std::optional<std::string> next = router_ ? router_->pending_model() : std::nullopt;
     std::string action;
     bool restart = false;
-    if (!settings.watchdog || !settings.restart_on_failure) {
+    if (snapshot.attached) {
+        action = "not restarted: the launcher does not restart a server it did not start";
+    } else if (!settings.watchdog || !settings.restart_on_failure) {
         action = "not restarted (automatic restarts are off); the next request loads it again";
     } else if (next && *next != snapshot.model_key) {
         action = "not restarted: another model is loading next";
@@ -1310,8 +1475,10 @@ void Launcher::handle_incident(const InstanceSnapshot& snapshot) {
           {{"kind", kind},
            {"model_key", snapshot.model_key},
            {"exit_code", snapshot.exit_code ? Json(*snapshot.exit_code) : Json(nullptr)}});
-    const char* title = kind == "crash" ? "infernix-serve crashed" : kind == "hang" ? "infernix-serve stopped responding"
-                                                                                      : "Requests stopped progressing";
+    const char* title = kind == "crash"      ? "infernix-serve crashed"
+                        : kind == "hang"     ? "infernix-serve stopped responding"
+                        : kind == "detached" ? "The attached infernix-serve stopped answering"
+                                             : "Requests stopped progressing";
     toast("error", std::string(title) + " (" + snapshot.alias + "); " + action);
 }
 

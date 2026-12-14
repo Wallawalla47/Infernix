@@ -201,6 +201,15 @@ void test_records() {
     const auto debug = parse_serve_record("2026-10-30 11:55:04.637  DEBUG initializing CUDA");
     check(debug && debug->level == "debug" && debug->message == "initializing CUDA", "DEBUG record (one space)");
     check(!parse_serve_record("E:\\x.cpp:688: CUDA_CHECK(cudaMemcpyAsync) failed"), "a crash line is not a record");
+    // infernix-serve's --log-file writes "[stamp] [level] text" (an attached server's log is read from it).
+    const auto filed = parse_serve_record("[2026-10-30 11:55:07.233] [warning] engine | n-gram volume reads are slow");
+    check(filed && filed->level == "warn" && filed->message == "engine | n-gram volume reads are slow" &&
+              warn && filed->t == warn->t,
+          "a --log-file record reads as its console form");
+    const auto filed_info = parse_serve_record("[2026-10-30 11:55:04.605] [info] build windows-2026.10.18");
+    check(filed_info && filed_info->level == "info" && filed_info->message == "build windows-2026.10.18",
+          "a --log-file Info record");
+    check(!parse_serve_record("[2026-10-30 11:55:04.605] [nonsense] x"), "an unknown level in a --log-file line");
     check(strip_ansi("\x1b[1mbold\x1b[0m\r") == "bold", "ANSI sequences are stripped");
 }
 

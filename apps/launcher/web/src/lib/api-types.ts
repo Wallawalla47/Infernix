@@ -492,6 +492,9 @@ export type InstanceState = "idle" | "starting" | "ready" | "stopping" | "failed
 
 export interface InstanceInfo {
   state: InstanceState;
+  /** An infernix-serve the launcher did not start, attached read-only (POST attach): no pid, no restart; Unload
+   * detaches it and it keeps running. model_key is then "attached:<port>". */
+  attached: boolean;
   /** Increments on every start; log lines carry it. */
   instance: number;
   model_key: string | null;
@@ -529,7 +532,7 @@ export interface InstanceInfo {
 /** crash/hang/stall: a ready server failed; vram/ram: a load did not fit (the server's own sizing
  * error, or the launcher stopped it at the RAM floor). */
 /** `port`: infernix-serve could not bind its port (another program holds it); advice only. */
-export type IncidentKind = "crash" | "hang" | "stall" | "vram" | "ram" | "port";
+export type IncidentKind = "crash" | "hang" | "stall" | "vram" | "ram" | "port" | "detached";
 
 export interface Incident {
   t: UnixMs;

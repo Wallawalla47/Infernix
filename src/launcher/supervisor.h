@@ -51,8 +51,19 @@ struct LaunchSpec {
     bool port_retry = false;
 };
 
+// An infernix-serve the launcher did not start, attached read-only (candidates ML-05, issue #113): the launcher reads
+// its /health and /metrics and follows its log file, routes requests to it, and never signals it; stop() detaches.
+struct AttachSpec {
+    std::string model_key;           // the launcher's key for it (Launcher: "attached:PORT")
+    std::string alias;               // the model its requests name (its /v1/models)
+    std::string name;                // what the dashboard shows
+    int port = 0;                    // on 127.0.0.1
+    std::filesystem::path log_file;  // its --log-file, followed into the log view (empty: none)
+};
+
 struct InstanceSnapshot {
     InstanceState state      = InstanceState::Idle;
+    bool attached            = false; // a server the launcher did not start (AttachSpec)
     std::uint32_t instance   = 0;
     std::string model_key; // the configuration id
     std::string artifact_key;
@@ -98,6 +109,10 @@ public:
 
     // Starts `spec`; the previous instance must be stopped. Throws when the process cannot start.
     void start(const LaunchSpec& spec);
+    // Attaches to the server `spec` names; the previous instance must be stopped. It is ready once its /health answers
+    // (within 30 s, else Failed); one that stops answering for the hang timeout is detached (Failed, incident
+    // "detached"). stop() detaches without signalling it.
+    void attach(const AttachSpec& spec);
     // Waits until the instance is ready (true), or failed, stopped or past `deadline` (false).
     bool wait_ready(std::chrono::steady_clock::time_point deadline);
     // Orderly stop, killed after `timeout`; returns once the process has ended. No-op when idle.
@@ -117,6 +132,7 @@ public:
 
 private:
     void monitor(std::uint32_t instance);
+    void attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file);
     void notify();
 
     LogBuffer& logs_;
