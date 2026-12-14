@@ -65,7 +65,10 @@ public:
     [[nodiscard]] const ReferenceHeader& header() const noexcept { return header_; }
     // The next window; throws when the reference has no more windows.
     [[nodiscard]] ReferenceWindow next();
-    // The next window, or nothing at the end of the reference (which then needs no finish()).
+    // The next window, or nothing at the end of the reference (which then needs no finish()). Every row is checked
+    // before it is returned: a finite target log-probability, finite top scores most probable first (equal scores
+    // kept in their stored order), and distinct non-negative ids; a bad row throws naming the file, window and
+    // position (candidates RX-74). Token ids are not checked against a vocabulary, which the file does not record.
     [[nodiscard]] std::optional<ReferenceWindow> try_next();
     // Throws unless every window has been read.
     void finish();
@@ -74,6 +77,7 @@ private:
     std::filesystem::path path_;
     std::ifstream in_;
     ReferenceHeader header_;
+    std::vector<TokenId> row_ids_; // one row's ids, sorted to find a repeat (reused across rows)
 };
 
 // One position's comparison with its reference.

@@ -145,6 +145,41 @@ ReferenceReader::ReferenceReader(const std::filesystem::path& path)
     }
 }
 
+namespace {
+
+// Candidates RX-74: a NaN target gave a null mean change in NLL beside zero KL and full agreement, and a repeated id
+// counted its probability twice, with nothing refused. Rows are checked here, the one reader every consumer
+// (perplexity's --kl-reference, certify's --reference) goes through.
+void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::filesystem::path& path,
+                std::vector<TokenId>& ids) {
+    const std::size_t positions = window.target_logprobs.size();
+    for (std::size_t row = 0; row < positions; ++row) {
+        const auto refuse = [&](const std::string& what) {
+            throw std::runtime_error("invalid top-token reference row: " + path.string() + " window " +
+                                     std::to_string(window.stream_index) + " position " +
+                                     std::to_string(window.target_begin + row) + ": " + what);
+        };
+        if (!std::isfinite(window.target_logprobs[row])) { refuse("the target log-probability is not finite"); }
+        const float* scores = window.top_logprobs.data() + row * top_k;
+        const TokenId* top  = window.top_ids.data() + row * top_k;
+        for (std::uint32_t i = 0; i < top_k; ++i) {
+            if (!std::isfinite(scores[i])) { refuse("top score " + std::to_string(i) + " is not finite"); }
+            if (i > 0 && scores[i] > scores[i - 1]) {
+                refuse("top score " + std::to_string(i) + " is above the one before it (scores are stored most "
+                       "probable first)");
+            }
+            if (top[i] < 0) { refuse("top id " + std::to_string(i) + " is negative"); }
+        }
+        ids.assign(top, top + top_k);
+        std::sort(ids.begin(), ids.end());
+        if (const auto repeat = std::adjacent_find(ids.begin(), ids.end()); repeat != ids.end()) {
+            refuse("token " + std::to_string(*repeat) + " is listed twice");
+        }
+    }
+}
+
+} // namespace
+
 ReferenceWindow ReferenceReader::next() {
     std::optional<ReferenceWindow> window = try_next();
     if (!window) {
@@ -169,6 +204,7 @@ std::optional<ReferenceWindow> ReferenceReader::try_next() {
     window.target_logprobs      = read_array<float>(in_, positions, path_);
     window.top_ids              = read_array<TokenId>(in_, positions * header_.top_k, path_);
     window.top_logprobs         = read_array<float>(in_, positions * header_.top_k, path_);
+    check_rows(window, header_.top_k, path_, row_ids_);
     return window;
 }
 

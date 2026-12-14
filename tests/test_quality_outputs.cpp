@@ -6,6 +6,9 @@
 //    is refused before the output exists; distinct files open both, and the saved one round-trips.
 // 2. refuse_output_collisions: certify's derived outputs (OUT.json against a reference part's metadata), two outputs
 //    naming one file, and unrelated files.
+// 3. ReferenceReader's row checks (candidates RX-74): close ties read unchanged; a NaN target, a repeated id, an
+//    inverted score order, a negative id and a bad row late in a later window are refused naming the window and
+//    position.
 
 #include "output_paths.h"
 
@@ -15,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -127,6 +131,73 @@ void reference_files() {
     saved.finish();
 }
 
+// A reference of `windows` windows of `positions` rows each, three top tokens a row (ids 10, 11, 12 at -0.25, -0.25,
+// -2: a tie kept in its stored order), with `spoil` applied to the window it names.
+fs::path rows_reference(const fs::path& dir, const std::string& name, std::uint32_t windows, std::uint64_t positions,
+                        std::uint32_t spoiled, const std::function<void(ReferenceWindow&)>& spoil) {
+    ReferenceHeader header = kHeader;
+    header.top_k           = 3;
+    const fs::path path    = dir / name;
+    ReferenceWriter writer(path, header);
+    for (std::uint32_t w = 0; w < windows; ++w) {
+        ReferenceWindow row{.stream_index = w, .target_begin = 1, .target_end = 1 + positions, .input_hash = 7};
+        for (std::uint64_t p = 0; p < positions; ++p) {
+            row.target_logprobs.push_back(-1.0F);
+            row.top_ids.insert(row.top_ids.end(), {10, 11, 12});
+            row.top_logprobs.insert(row.top_logprobs.end(), {-0.25F, -0.25F, -2.0F});
+        }
+        if (w == spoiled && spoil) { spoil(row); }
+        writer.write(row);
+    }
+    writer.finish();
+    return path;
+}
+
+// Reads every window of the reference; the last must be refused with `needle` in the message.
+void refused_late(const fs::path& path, std::uint32_t windows, const std::string& needle, const std::string& label) {
+    ReferenceReader reader(path);
+    for (std::uint32_t w = 0; w + 1 < windows; ++w) { (void)reader.next(); }
+    refused([&] { (void)reader.next(); }, needle, label);
+}
+
+void reference_rows() {
+    TempDir dir;
+    // Close ties: read back unchanged and in order.
+    {
+        const fs::path path = rows_reference(dir.path, "ties.ref", 2, 4, 0, nullptr);
+        ReferenceReader reader(path);
+        for (int w = 0; w < 2; ++w) {
+            const ReferenceWindow read = reader.next();
+            require(read.top_ids == std::vector<infernix::TokenId>({10, 11, 12, 10, 11, 12, 10, 11, 12, 10, 11, 12}) &&
+                        read.top_logprobs.size() == 12 && read.top_logprobs[1] == -0.25F,
+                    "tied scores read back unchanged and in their stored order");
+        }
+        reader.finish();
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    // The two isolated errors of the review: a NaN target, and a token listed twice.
+    refused_late(rows_reference(dir.path, "nan.ref", 1, 1, 0, [&](ReferenceWindow& w) { w.target_logprobs[0] = nan; }),
+                 1, "window 0 position 1: the target log-probability is not finite", "a NaN target");
+    refused_late(rows_reference(dir.path, "twice.ref", 1, 1, 0,
+                                [](ReferenceWindow& w) {
+                                    w.top_ids      = {4, 4, 12};
+                                    w.top_logprobs = {-1.0F, -1.0F, -2.0F};
+                                }),
+                 1, "token 4 is listed twice", "a repeated id");
+    refused_late(rows_reference(dir.path, "order.ref", 1, 1, 0,
+                                [](ReferenceWindow& w) { w.top_logprobs = {-2.0F, -0.3F, -3.0F}; }),
+                 1, "top score 1 is above the one before it", "an inverted order");
+    refused_late(rows_reference(dir.path, "negative.ref", 1, 1, 0, [](ReferenceWindow& w) { w.top_ids[2] = -1; }), 1,
+                 "top id 2 is negative", "a negative id");
+    refused_late(rows_reference(dir.path, "inf.ref", 1, 1, 0,
+                                [](ReferenceWindow& w) { w.top_logprobs[2] = -std::numeric_limits<float>::infinity(); }),
+                 1, "top score 2 is not finite", "an infinite top score");
+    // A bad row late in a later window: the windows before it read, then the third window is refused at its last row.
+    refused_late(rows_reference(dir.path, "late.ref", 3, 64, 2,
+                                [&](ReferenceWindow& w) { w.top_logprobs[63 * 3 + 2] = nan; }),
+                 3, "window 2 position 64: top score 2 is not finite", "a late bad row");
+}
+
 void collisions() {
     TempDir dir;
     const fs::path part = dir.path / "ref.part0";
@@ -161,6 +232,7 @@ int main() {
     try {
         reference_files();
         collisions();
+        reference_rows();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "quality outputs test: %s\n", error.what());
         return 1;
