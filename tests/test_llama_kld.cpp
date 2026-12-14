@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -216,6 +217,30 @@ void check_masked_rows() {
     require(std::isfinite(p.nll) && std::isfinite(p.nll_base), "a partly masked row keeps finite NLLs");
     require(std::isinf(p.kld) && p.kld > 0, "a masked token in the reference's support makes the divergence +inf");
     require(p.same_top, "a partly masked row keeps its top token");
+}
+
+// Rows FP32 cannot score as llama.cpp does (RX-179, RX-180): a finite FP32 logit BF16 rounding carries to +inf, and a
+// uniform row whose common offset (1e8) swallows its log-sum, are refused instead of scored as NaN or as a negative KL;
+// the same uniform row near zero, or at an offset FP32 holds, scores as the definition.
+void check_unscorable_rows() {
+    const std::vector<std::uint16_t> uniform = encoded({0.0F, 0.0F});
+    const auto refused = [&](std::vector<float> row) {
+        try {
+            (void)llama::compare_logits(row, uniform, 0);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    std::vector<float> large{std::numeric_limits<float>::max(), 0.0F};
+    require(!refused(large), "a row of finite FP32 logits is scored");
+    llama::round_to_bf16(large);
+    require(std::isinf(large[0]) && refused(large), "a logit BF16 rounding carried to +inf is refused");
+    require(refused({std::numeric_limits<float>::quiet_NaN(), 0.0F}), "a NaN logit is refused");
+    require(refused({1.0e8F, 1.0e8F}), "a row whose offset leaves no room for its normalization is refused");
+    const llama::Position at_zero = llama::compare_logits(std::vector<float>{0.0F, 0.0F}, uniform, 0);
+    const llama::Position offset  = llama::compare_logits(std::vector<float>{30.0F, 30.0F}, uniform, 0);
+    require(std::abs(at_zero.nll - std::log(2.0)) < 1e-6 && std::abs(at_zero.kld) < 1e-6 &&
+                std::abs(offset.nll - std::log(2.0)) < 1e-5 && std::abs(offset.kld) < 1e-5,
+            "a uniform row scores log 2 and no divergence at zero and at an offset FP32 holds");
 }
 
 // The positions CSV (RX-131): close() leaves the header and every counted row on disk, and a row the stream cannot
@@ -426,6 +451,7 @@ int main() {
         check_file(infernix::test::unique_temp_path("llama-base.kld"));
         check_positions();
         check_masked_rows();
+        check_unscorable_rows();
         check_position_writer(infernix::test::unique_temp_path("llama-positions.csv"));
         check_bucket();
         check_bf16_rounding();

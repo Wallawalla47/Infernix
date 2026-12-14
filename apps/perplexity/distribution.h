@@ -22,6 +22,12 @@ namespace infernix::perplexity {
 // so the KL lower bound resolves as much of the distribution as scoring can.
 inline constexpr std::uint32_t kReferenceTopTokens = kMaximumScoreTopTokens;
 
+// FP32 rounding can put a log-probability a little above 0 and a row's top mass a little above 1 (a few units in the
+// last place); more than these is no distribution (candidates RX-178): the reader refuses such a reference row and the
+// divergence such a pair of rows.
+inline constexpr double kLogProbabilityOvershoot = 1.0e-3;
+inline constexpr double kTopMassOvershoot        = 1.0e-3;
+
 // The scoring a reference describes; a comparison must repeat it exactly.
 struct ReferenceHeader {
     std::string corpus_id;

@@ -154,6 +154,11 @@ if(TARGET infernix-certify)
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_certify_capture_args.py"
             $<TARGET_FILE:infernix-certify>)
   set_tests_properties(infernix_certify_capture_args_test PROPERTIES TIMEOUT 120 LABELS cpu)
+  # verify refuses mixed reference parts, an incomplete noisy reference and windows outside the set before loading.
+  add_test(NAME infernix_certify_reference_args_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_certify_reference_args.py"
+            $<TARGET_FILE:infernix-certify>)
+  set_tests_properties(infernix_certify_reference_args_test PROPERTIES TIMEOUT 120 LABELS cpu)
 endif()
 
 # A stand-in infernix-serve for the launcher's watchdog and web UI checks (docs/launcher.md).

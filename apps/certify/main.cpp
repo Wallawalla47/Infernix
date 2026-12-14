@@ -76,6 +76,7 @@
 #include <iterator>
 #include <optional>
 #include <span>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -121,6 +122,7 @@ struct Options {
     std::uint64_t noise_seed   = 0;
     std::uint32_t noise_units  = 0x1FFU; // the operation groups the noise applies to (ops::LosslessNoiseUnit): all
     float noise_scale          = 1.0F;  // its strength
+    bool noise_named           = false; // --noise-units or --noise-scale given (verify of a reference that lacks them)
     std::string kv             = "bf16";
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
     bool reproducible          = false;
@@ -239,8 +241,10 @@ Options parse(int argc, char** argv) {
             out.noise_seed = parse_integer<std::uint64_t>(value(), "noise seed");
         } else if (option == "--noise-units") {
             out.noise_units = parse_noise_units(value());
+            out.noise_named = true;
         } else if (option == "--noise-scale") {
             out.noise_scale = std::stof(std::string(value()));
+            out.noise_named = true;
         } else if (option == "--kv-dtype") {
             out.kv = value();
         } else if (option == "--logits-dtype") {
@@ -425,6 +429,18 @@ json provenance(const Options& options, const certify::Corpus* corpus) {
     return out;
 }
 
+// llama::compare_logits, its refusals naming the row (candidates RX-179, RX-180: a row rounded past BF16's largest,
+// or one whose offset leaves FP32 no room for its normalization).
+llama::Position compare_row(std::span<const float> row, std::span<const std::uint16_t> base, TokenId target,
+                            std::size_t chunk, std::size_t row_index) {
+    try {
+        return llama::compare_logits(row, base, target);
+    } catch (const std::invalid_argument& error) {
+        throw std::runtime_error("chunk " + std::to_string(chunk) + " row " + std::to_string(row_index) + ": " +
+                                 error.what());
+    }
+}
+
 // An evaluated row at the comparison's logits precision (--round-logits, --softcap), and the record of it.
 void round_row(const Options& options, std::span<float> row) noexcept {
     if (!options.round_logits) { return; }
@@ -461,6 +477,91 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
 
 bool selected(const Options& options, std::uint32_t window);
 
+// The files of an artifact: every part of a numbered one (NAME-00001-of-00003.EXT), else the one file.
+std::vector<std::filesystem::path> artifact_files(const std::string& artifact) {
+    const std::filesystem::path path(artifact_path(artifact));
+    static const std::regex numbered(R"(^(.*)-(\d{5})-of-(\d{5})(\.[^.]+)$)");
+    std::smatch match;
+    const std::string name = path.filename().string();
+    if (!std::regex_match(name, match, numbered)) { return {path}; }
+    std::vector<std::filesystem::path> out;
+    const int count = std::stoi(match[3].str());
+    for (int i = 1; i <= count; ++i) {
+        std::ostringstream part;
+        part << match[1].str() << '-' << std::setw(5) << std::setfill('0') << i << "-of-" << match[3].str()
+             << match[4].str();
+        out.push_back(path.parent_path() / part.str());
+    }
+    return out;
+}
+
+// What a reference was computed from and how (candidates RX-174, RX-175): the artifact's files by path, size and
+// modification time (a file replaced under its name is another model) and every setting of the reference Engine
+// that changes its bits. Every part of a reference records it, and a reference's parts must agree on it.
+json reference_identity(const Options& options, const infernix::Engine& engine) {
+    json files = json::array();
+    for (const std::filesystem::path& file : artifact_files(options.artifact)) {
+        files.push_back({{"path", file.string()},
+                         {"bytes", std::filesystem::file_size(file)},
+                         {"modified", std::filesystem::last_write_time(file).time_since_epoch().count()}});
+    }
+    return json{{"artifact", files},
+                {"route", options.design ? "design" : "lossless"},
+                {"kv_dtype", options.design ? options.kv : std::string("bf16")},
+                {"logits_dtype", options.logits},
+                {"noise_seed", options.noise_seed},
+                {"noise_units", options.noise_units},
+                {"noise_scale", options.noise_scale},
+                {"expert_a4_activations", options.expert_a4_activations},
+                {"prefill_signature", engine.load_summary().prefill_signature}};
+}
+
+// The fields every reference's metadata has recorded, also those written before the identity was.
+json recorded_settings(const json& meta) {
+    return json{{"artifact", meta.value("artifact", std::string())},
+                {"route", meta.at("route")},
+                {"kv_dtype", meta.at("kv_dtype")},
+                {"logits_dtype", meta.value("logits_dtype", std::string("fp32"))},
+                {"noise_seed", meta.at("noise_seed")},
+                {"expert_a4_activations", meta.value("expert_a4_activations", false)},
+                {"prefill_signature", meta.contains("load") ? meta.at("load").value("prefill_signature", std::string())
+                                                             : std::string()}};
+}
+
+// Every part's metadata, checked to describe one reference: the recorded settings agree, and so do the identities
+// where every part has one. Parts written before identities were recorded are checked on their settings alone, and
+// that is said.
+std::vector<json> reference_metadata(const Options& options) {
+    std::vector<json> metas;
+    for (const std::filesystem::path& path : options.references) {
+        metas.push_back(read_json(std::filesystem::path(path.string() + ".json")));
+    }
+    bool identified = true;
+    for (std::size_t i = 0; i < metas.size(); ++i) {
+        identified = identified && metas[i].contains("identity");
+        if (recorded_settings(metas[i]) != recorded_settings(metas.front())) {
+            throw std::runtime_error("reference parts " + options.references.front().string() + " and " +
+                                     options.references[i].string() + " were written from different artifacts or "
+                                     "settings: " + recorded_settings(metas.front()).dump() + " against " +
+                                     recorded_settings(metas[i]).dump());
+        }
+    }
+    for (std::size_t i = 1; identified && i < metas.size(); ++i) {
+        if (metas[i].at("identity") != metas.front().at("identity")) {
+            throw std::runtime_error("reference parts " + options.references.front().string() + " and " +
+                                     options.references[i].string() + " were written from different artifact files "
+                                     "or settings: " + metas.front().at("identity").dump() + " against " +
+                                     metas[i].at("identity").dump());
+        }
+    }
+    if (!identified && metas.size() > 1) {
+        std::cerr << "note: reference parts without a recorded identity (written before 2026-12-14): their parts "
+                     "agree on artifact path, route, KV and logits types, noise seed and prefill signature; artifact "
+                     "file sizes and noise units and scale are not recorded (provenance incomplete)\n";
+    }
+    return metas;
+}
+
 // The stored windows of a reference, which may be in parts (each file holds the windows it was written with,
 // e.g. a corpus layer added later): indexed like `windows`, filled for the windows this run selects. Every
 // stored window must carry the tokens this corpus gives it, and every selected window must be in one part.
@@ -468,6 +569,7 @@ std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, 
                                                         const std::vector<certify::Window>& windows) {
     std::vector<perplexity::ReferenceWindow> out(windows.size());
     std::vector<bool> found(windows.size(), false);
+    (void)reference_metadata(options);
     for (const std::filesystem::path& path : options.references) {
         perplexity::ReferenceReader reader(path);
         const perplexity::ReferenceHeader& header = reader.header();
@@ -653,7 +755,10 @@ int run_reference(const Options& options) {
     meta["kv_dtype"]   = options.design ? options.kv : "bf16";
     meta["logits_dtype"] = options.logits;
     meta["noise_seed"] = options.noise_seed;
+    meta["noise_units"] = options.noise_units;
+    meta["noise_scale"] = options.noise_scale;
     meta["expert_a4_activations"] = options.expert_a4_activations;
+    meta["identity"]   = reference_identity(options, engine);
     meta["windows"]    = window_list;
     meta["load"]       = load_json(engine);
     meta["seconds"]    = seconds_since(started);
@@ -665,8 +770,9 @@ int run_reference(const Options& options) {
 // fails (the lossless route and the design reference never change their bits).
 int run_verify(Options options) {
     if (options.references.empty()) { throw std::invalid_argument("verify needs --reference"); }
-    // Every part of a reference was written with the same settings; the first part's metadata gives them.
-    const json meta = read_json(std::filesystem::path(options.references.front().string() + ".json"));
+    // Every part of a reference was written with the same settings (reference_metadata checks them); the first
+    // part's metadata gives them.
+    const json meta = reference_metadata(options).front();
     options.corpus     = meta.at("corpus").at("manifest").get<std::string>();
     options.set        = meta.at("corpus").at("set").get<std::string>();
     options.design     = meta.at("route") == "design";
@@ -674,13 +780,33 @@ int run_verify(Options options) {
     options.logits     = meta.value("logits_dtype", std::string("fp32"));
     options.noise_seed = meta.at("noise_seed").get<std::uint64_t>();
     options.expert_a4_activations = meta.value("expert_a4_activations", false);
+    // The noise's groups and strength (candidates RX-174): a reference records them since 2026-12-14. A noisy one
+    // written before cannot say which it used, so the invocation must name them.
+    if (meta.contains("noise_units") && meta.contains("noise_scale")) {
+        options.noise_units = meta.at("noise_units").get<std::uint32_t>();
+        options.noise_scale = meta.at("noise_scale").get<float>();
+    } else if (options.noise_seed != 0 && !options.noise_named) {
+        throw std::invalid_argument("the reference records noise seed " + std::to_string(options.noise_seed) +
+                                    " but not its noise units or scale (provenance incomplete): pass the "
+                                    "--noise-units and --noise-scale it was written with");
+    }
     if (options.windows.empty()) { options.windows = {0}; }
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
+    // Every requested window must be one of the set's (candidates RX-177: a window past the set compared nothing and
+    // passed), checked before the Engine loads.
+    for (const std::uint32_t index : options.windows) {
+        if (index >= corpus.set.documents.size()) {
+            throw std::invalid_argument("--windows " + std::to_string(index) + " is not a window of set " +
+                                        corpus.set.name + " (" + std::to_string(corpus.set.documents.size()) +
+                                        " windows)");
+        }
+    }
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     // A stored window whose text or tokenizer changed fails here, before any scoring.
     const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows);
     bool identical = true;
+    std::size_t compared = 0;
     for (const certify::Window& window : windows) {
         if (!selected(options, window.index)) { continue; }
         const perplexity::ReferenceWindow& stored = references[window.index];
@@ -692,7 +818,9 @@ int run_verify(Options options) {
                            same(stored.top_ids, fresh.top_ids) && same(stored.top_logprobs, fresh.top_logprobs);
         std::cout << (equal ? "IDENTICAL" : "DIFFERENT") << " window " << window.index << " (" << window.id << ")\n";
         identical = identical && equal;
+        ++compared;
     }
+    if (compared == 0) { throw std::runtime_error("verify compared no window"); }
     return identical ? 0 : 1;
 }
 
@@ -1238,9 +1366,8 @@ int run_llama_prefill(const Options& options) {
             const std::span<float> row(scored.logits.data() + k * vocab, vocab);
             row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);
-            scored_rows[k] = llama::compare_logits(row,
-                                                   std::span<const std::uint16_t>(base_rows.data() + k * words, words),
-                                                   chunk[positions[k] + 1]);
+            scored_rows[k] = compare_row(row, std::span<const std::uint16_t>(base_rows.data() + k * words, words),
+                                         chunk[positions[k] + 1], static_cast<std::size_t>(c), k);
         });
         for (std::size_t k = 0; k < positions.size(); ++k) {
             summary.add(scored_rows[k]);
@@ -1389,8 +1516,9 @@ int run_llama_decode(const Options& options) {
                             }
                             step_digests[k] = llama::output_digest(std::span<const float>(row));
                             round_row(options, row);
-                            out.positions[k] = llama::compare_logits(
-                                row, std::span<const std::uint16_t>(base_rows.data() + k * words, words), chunk[half + 1 + k]);
+                            out.positions[k] = compare_row(
+                                row, std::span<const std::uint16_t>(base_rows.data() + k * words, words), chunk[half + 1 + k],
+                                static_cast<std::size_t>(c), k);
                         });
                     }
                     for (std::uint32_t k = 0; options.observed_only && k < rows_per_chunk; ++k) {
@@ -1591,9 +1719,8 @@ int run_llama_rows(const Options& options) {
             }
             row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);
-            scored[k] = llama::compare_logits(
-                row, std::span<const std::uint16_t>(base_rows.data() + base_index[k] * words, words),
-                chunk[positions[k] + 1]);
+            scored[k] = compare_row(row, std::span<const std::uint16_t>(base_rows.data() + base_index[k] * words, words),
+                                    chunk[positions[k] + 1], static_cast<std::size_t>(c), k);
         });
         for (std::size_t k = 0; k < positions.size(); ++k) {
             summary.add(scored[k]);

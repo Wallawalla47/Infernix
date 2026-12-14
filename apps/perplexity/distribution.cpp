@@ -160,15 +160,26 @@ void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::f
                                      std::to_string(window.target_begin + row) + ": " + what);
         };
         if (!std::isfinite(window.target_logprobs[row])) { refuse("the target log-probability is not finite"); }
+        if (window.target_logprobs[row] > kLogProbabilityOvershoot) {
+            refuse("the target log-probability " + std::to_string(window.target_logprobs[row]) + " is above 0");
+        }
         const float* scores = window.top_logprobs.data() + row * top_k;
         const TokenId* top  = window.top_ids.data() + row * top_k;
+        double mass         = 0.0;
         for (std::uint32_t i = 0; i < top_k; ++i) {
             if (!std::isfinite(scores[i])) { refuse("top score " + std::to_string(i) + " is not finite"); }
+            if (scores[i] > kLogProbabilityOvershoot) {
+                refuse("top score " + std::to_string(i) + " (" + std::to_string(scores[i]) + ") is above 0");
+            }
+            mass += std::exp(static_cast<double>(scores[i]));
             if (i > 0 && scores[i] > scores[i - 1]) {
                 refuse("top score " + std::to_string(i) + " is above the one before it (scores are stored most "
                        "probable first)");
             }
             if (top[i] < 0) { refuse("top id " + std::to_string(i) + " is negative"); }
+        }
+        if (mass > 1.0 + kTopMassOvershoot) {
+            refuse("the top tokens' probabilities sum to " + std::to_string(mass) + ", above 1");
         }
         ids.assign(top, top + top_k);
         std::sort(ids.begin(), ids.end());
@@ -230,10 +241,17 @@ PositionDivergence position_divergence(std::span<const float> reference_logprobs
         if (!std::isfinite(reference) || !std::isfinite(evaluated)) {
             throw std::runtime_error("divergence received a non-finite log-probability");
         }
+        if (reference > kLogProbabilityOvershoot || evaluated > kLogProbabilityOvershoot) {
+            throw std::runtime_error("divergence received a log-probability above 0");
+        }
         const double probability = std::exp(reference);
         kl += probability * (reference - evaluated);
         reference_mass += probability;
         evaluated_mass += std::exp(evaluated);
+    }
+    if (reference_mass > 1.0 + kTopMassOvershoot || evaluated_mass > 1.0 + kTopMassOvershoot) {
+        throw std::runtime_error("divergence received top probabilities summing above 1 (reference " +
+                                 std::to_string(reference_mass) + ", evaluated " + std::to_string(evaluated_mass) + ")");
     }
     // The remaining tokens form one bucket. FP32 log-probabilities can put either top mass a
     // rounding step above one; the reference's remainder then carries no weight, and the

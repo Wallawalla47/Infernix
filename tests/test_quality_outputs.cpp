@@ -12,6 +12,7 @@
 
 #include "output_paths.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -59,7 +60,7 @@ ReferenceWindow window() {
                            .input_hash      = 7,
                            .target_logprobs = {-0.5F},
                            .top_ids         = {11, 12},
-                           .top_logprobs    = {-0.25F, -1.5F}};
+                           .top_logprobs    = {-0.3F, -1.5F}};
 }
 
 void write_reference(const fs::path& path) {
@@ -131,7 +132,7 @@ void reference_files() {
     saved.finish();
 }
 
-// A reference of `windows` windows of `positions` rows each, three top tokens a row (ids 10, 11, 12 at -0.25, -0.25,
+// A reference of `windows` windows of `positions` rows each, three top tokens a row (ids 10, 11, 12 at -1.25, -1.25,
 // -2: a tie kept in its stored order), with `spoil` applied to the window it names.
 fs::path rows_reference(const fs::path& dir, const std::string& name, std::uint32_t windows, std::uint64_t positions,
                         std::uint32_t spoiled, const std::function<void(ReferenceWindow&)>& spoil) {
@@ -144,7 +145,7 @@ fs::path rows_reference(const fs::path& dir, const std::string& name, std::uint3
         for (std::uint64_t p = 0; p < positions; ++p) {
             row.target_logprobs.push_back(-1.0F);
             row.top_ids.insert(row.top_ids.end(), {10, 11, 12});
-            row.top_logprobs.insert(row.top_logprobs.end(), {-0.25F, -0.25F, -2.0F});
+            row.top_logprobs.insert(row.top_logprobs.end(), {-1.25F, -1.25F, -2.0F});
         }
         if (w == spoiled && spoil) { spoil(row); }
         writer.write(row);
@@ -169,7 +170,7 @@ void reference_rows() {
         for (int w = 0; w < 2; ++w) {
             const ReferenceWindow read = reader.next();
             require(read.top_ids == std::vector<infernix::TokenId>({10, 11, 12, 10, 11, 12, 10, 11, 12, 10, 11, 12}) &&
-                        read.top_logprobs.size() == 12 && read.top_logprobs[1] == -0.25F,
+                        read.top_logprobs.size() == 12 && read.top_logprobs[1] == -1.25F,
                     "tied scores read back unchanged and in their stored order");
         }
         reader.finish();
@@ -192,6 +193,34 @@ void reference_rows() {
     refused_late(rows_reference(dir.path, "inf.ref", 1, 1, 0,
                                 [](ReferenceWindow& w) { w.top_logprobs[2] = -std::numeric_limits<float>::infinity(); }),
                  1, "top score 2 is not finite", "an infinite top score");
+    // Rows no distribution gives (RX-178): a positive target log-probability, a positive top score, and top tokens
+    // whose probabilities sum to 1.69; FP32 rounding's few units in the last place above 0 and 1 still read.
+    refused_late(rows_reference(dir.path, "positive.ref", 1, 1, 0, [](ReferenceWindow& w) { w.target_logprobs[0] = 0.5F; }),
+                 1, "the target log-probability 0.500000 is above 0", "a positive target log-probability");
+    refused_late(rows_reference(dir.path, "score.ref", 1, 1, 0,
+                                [](ReferenceWindow& w) { w.top_logprobs = {0.25F, -1.25F, -2.0F}; }),
+                 1, "top score 0 (0.250000) is above 0", "a positive top score");
+    refused_late(rows_reference(dir.path, "mass.ref", 1, 1, 0,
+                                [](ReferenceWindow& w) { w.top_logprobs = {-0.25F, -0.25F, -2.0F}; }),
+                 1, "the top tokens' probabilities sum to 1.69", "top probabilities summing above 1");
+    {
+        const fs::path path = rows_reference(dir.path, "rounding.ref", 1, 1, 0, [](ReferenceWindow& w) {
+            w.target_logprobs[0] = 1.0e-7F;
+            w.top_logprobs       = {1.0e-7F, -20.0F, -21.0F};
+        });
+        ReferenceReader reader(path);
+        require(reader.next().top_logprobs[0] == 1.0e-7F, "a row FP32 rounding puts just above 0 and 1 reads");
+        reader.finish();
+    }
+    {
+        bool divergence_refused = false;
+        try {
+            const std::array<float, 2> impossible{-0.25F, -0.3F};
+            const std::array<float, 2> fine{-1.0F, -2.0F};
+            (void)position_divergence(impossible, fine, true, -0.25F, -1.0F);
+        } catch (const std::runtime_error&) { divergence_refused = true; }
+        require(divergence_refused, "the divergence of top probabilities summing above 1 is refused");
+    }
     // A bad row late in a later window: the windows before it read, then the third window is refused at its last row.
     refused_late(rows_reference(dir.path, "late.ref", 3, 64, 2,
                                 [&](ReferenceWindow& w) { w.top_logprobs[63 * 3 + 2] = nan; }),

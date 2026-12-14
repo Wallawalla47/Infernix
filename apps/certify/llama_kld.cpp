@@ -163,6 +163,9 @@ Position compare_logits(std::span<const float> logits, std::span<const std::uint
     require_row(base, logits.size());
     if (target < 0 || static_cast<std::size_t>(target) >= logits.size()) { throw std::invalid_argument("target outside the vocabulary"); }
     if (!has_finite_logit(logits)) { throw std::invalid_argument("a logits row with no finite value (every token masked)"); }
+    if (std::any_of(logits.begin(), logits.end(), [](float value) { return std::isnan(value) || value == INFINITY; })) {
+        throw std::invalid_argument("a logits row holding NaN or +inf (a finite logit rounded past BF16's largest?)");
+    }
     const std::size_t n_vocab = logits.size();
     float max_logit           = logits[0];
     std::size_t imax          = 0;
@@ -177,7 +180,14 @@ Position compare_logits(std::span<const float> logits, std::span<const std::uint
     const float log_sum_exp = static_cast<float>(std::log(sum_exp));
     const float nll         = max_logit + log_sum_exp - logits[static_cast<std::size_t>(target)];
     const float nll_base    = -row_log_prob(base, target);
-    max_logit += log_sum_exp;
+    const float shifted     = max_logit + log_sum_exp;
+    if (std::fabs(static_cast<double>(shifted) - static_cast<double>(max_logit) - static_cast<double>(log_sum_exp)) >
+        kNormalizationLoss) {
+        throw std::invalid_argument("a logits row whose common offset (largest logit " + std::to_string(max_logit) +
+                                    ") leaves FP32 no room for its normalization (log-sum " +
+                                    std::to_string(log_sum_exp) + ")");
+    }
+    max_logit = shifted;
     double sum               = 0;
     std::size_t imax_base    = 0;
     float p_log_base_max     = 0;
