@@ -127,9 +127,9 @@ def test_kv_disclosure_uses_its_class(tmp_path: Path) -> None:
     assert not iqs.disclose(arm, "int8", FAST)["passed"]
 
 
-def test_weighted_quantile_matches_the_cumulative_definition() -> None:
-    """The batched p99.9 equals the first ascending value whose cumulative weight reaches 99.9 %, including
-    resamples that weight the top values nearly out (the whole-column fallback)."""
+def test_weighted_quantile_matches_the_point_estimate_s_definition() -> None:
+    """The batched p99.9 equals np.quantile(..., method="higher") of each resample's explicitly expanded sample,
+    including resamples that weight the top values nearly out (the whole-column fallback; candidates RX-76)."""
     rng = np.random.default_rng(3)
     windows, per = 16, 400
     values = rng.exponential(1e-3, windows * per)
@@ -139,11 +139,23 @@ def test_weighted_quantile_matches_the_cumulative_definition() -> None:
     weights[:20, 0] = 0.0
     total = weights @ np.bincount(window, minlength=windows).astype(np.float64)
     got = iqs.weighted_upper_quantile(values, window, weights, total, 0.999, chunk=64)
-    order = np.argsort(values, kind="stable")
     for b in range(len(weights)):
-        cumulative = np.cumsum(weights[b][window[order]])
-        index = min(np.searchsorted(cumulative, 0.999 * cumulative[-1]), len(values) - 1)
-        assert got[b] == values[order][index]
+        sample = np.repeat(values, weights[b][window].astype(np.int64))
+        assert got[b] == np.quantile(sample, 0.999, method="higher")
+
+
+def test_identical_windows_bound_their_own_p999(tmp_path: Path) -> None:
+    # Candidates RX-76: eight identical windows, one KL of 0.1 in each, every draw the same multiset: the C3 bound is
+    # the estimate (0.1, 0.1 and 0 for 999, 1,000 and 1,001 positions a window; the draws gave 0 at 1,000, a pass).
+    for per, expected in ((999, 0.1), (1000, 0.1), (1001, 0.0)):
+        one = np.zeros(per)
+        one[0] = 0.1
+        arm = write_arm(tmp_path / str(per), "arm", np.tile(one, 8), np.zeros(8 * per), np.zeros(8 * per), windows=8)
+        decision = iqs.decide(iqs.load_arm(arm), iqs.POLICY, {m: 0.0 for m in iqs.METRICS})
+        assert decision["estimate"]["p999_kl"] == expected
+        assert decision["bound"]["p999_kl"] == expected
+        c3 = next(c for c in decision["criteria"] if c["name"] == "C3 p99.9 KL")
+        assert c3["passed"] == (expected <= iqs.POLICY.p999_kl)
 
 
 def test_certificate_collects_decisions_disclosures_and_checks(tmp_path: Path) -> None:

@@ -99,16 +99,34 @@ def test_columns_are_checked(tmp_path):
 
 
 def test_weighted_quantile_matches_the_resampled_sample():
+    # Every draw equals np.quantile (linear, the point estimate's method) of its explicitly expanded sample, bit for
+    # bit: ties, chunks drawn zero times, chunks of different lengths, the median and p99.9 (candidates RX-76).
     rng = np.random.default_rng(2)
-    values = rng.random(60)
-    inverse = np.repeat(np.arange(6), 10)
-    weights = rng.multinomial(6, np.full(6, 1 / 6), size=50).astype(float)
-    got = llama_kld._weighted_quantiles(values, inverse, weights, 0.5)
-    for row, w in zip(got, weights):
-        sample = np.concatenate([np.repeat(values[inverse == u], int(c)) for u, c in enumerate(w)])
-        ordered = np.sort(sample)
-        # The lower middle value of an even sample.
-        assert row == ordered[(len(ordered) - 1) // 2]
+    lengths = [10, 3, 17, 10, 1, 25]
+    inverse = np.concatenate([np.full(n, u) for u, n in enumerate(lengths)])
+    values = np.round(rng.random(inverse.size), 1)  # many ties
+    weights = rng.multinomial(6, np.full(6, 1 / 6), size=200).astype(float)
+    weights[:10, 2] = 0.0
+    for q in (0.5, 0.999):
+        got = llama_kld._weighted_quantiles(values, inverse, weights, q, block=64)
+        for row, w in zip(got, weights):
+            sample = np.concatenate([np.repeat(values[inverse == u], int(c)) for u, c in enumerate(w)])
+            assert row == np.quantile(sample, q)
+
+
+def test_identical_chunks_bound_their_own_p999():
+    # Candidates RX-76: eight identical chunks, one KL of 0.1 in each, every draw the same multiset. The interval is
+    # the point (0.0009, 0.0001 and 0 for 999, 1,000 and 1,001 rows a chunk), where the draws took 0.1, 0 and 0.
+    for rows, expected in ((999, 0.0009), (1000, 0.0001), (1001, 0.0)):
+        one = np.zeros(rows)
+        one[0] = 0.1
+        kld = np.tile(one, 8)
+        inverse = np.repeat(np.arange(8), rows)
+        estimate = float(np.quantile(kld, 0.999))
+        assert estimate == pytest.approx(expected, abs=1e-12)
+        weights = np.random.default_rng(rows).multinomial(8, np.full(8, 1 / 8), size=128).astype(float)
+        draws = llama_kld._weighted_quantiles(kld, inverse, weights, 0.999)
+        assert np.all(draws == estimate)
 
 
 def test_intervals_cover_and_paired_differences_cancel(tmp_path):

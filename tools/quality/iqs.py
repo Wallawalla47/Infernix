@@ -301,10 +301,13 @@ def bootstrap_bounds(arm: Arm, policy: Policy) -> dict[str, float]:
 
 def weighted_upper_quantile(values: np.ndarray, window: np.ndarray, weights: np.ndarray, total: np.ndarray,
                             q: float, chunk: int = 1000) -> np.ndarray:
-    """Per resample (a row of window weights), the smallest value whose cumulative weight in ascending order
-    reaches q of the total: equivalently the value at the deepest descending rank j whose top-j weight is at most
-    (1 - q) of the total. The top 1 % of values is enough unless a resample weights them nearly out; those
-    resamples take the whole column."""
+    """Per resample (a row of window weights), the q-quantile the point estimate takes (np.quantile's "higher"
+    method) of the sample in which each position appears as often as its window is drawn: the value at the
+    zero-based ascending rank ceil(q (N - 1)) of the N values, which counted from the top is the entry
+    N - 1 - ceil(q (N - 1)), held by the deepest descending position j whose top-j weight is at most that entry
+    (candidates RX-76: the draws took the first value reaching q of the weight, so eight identical windows of 1,000
+    positions bounded a p99.9 of 0.1 at 0). The top 1 % of values is enough unless a resample weights them nearly
+    out; those resamples take the whole column."""
     order = np.argsort(-values, kind="stable")
     descending, owner = values[order], window[order]
     n_windows = weights.shape[1]
@@ -313,7 +316,7 @@ def weighted_upper_quantile(values: np.ndarray, window: np.ndarray, weights: np.
     head[np.arange(1, m + 1), owner[:m]] = 1.0
     head = np.cumsum(head, axis=0)  # head[j, w]: positions of window w among the top j
     out = np.empty(len(weights))
-    limit = (1.0 - q) * total
+    limit = (total - 1) - np.ceil((total - 1) * q)
     for start in range(0, len(weights), chunk):
         block = slice(start, start + chunk)
         tails = weights[block] @ head.T
