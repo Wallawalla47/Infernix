@@ -286,9 +286,10 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
         if (role != ChatRole::User) { bad_request("input_file is only supported on user messages", "input"); }
         ContentPart part = parse_openai_file_input(value, "input", true);
         part.type_raw    = type;
+        apply_shared_breakpoint(part, value, breakpoint_count);
         parsed.turn.content.push_back(std::move(part));
         Json canonical{{"type", "input_file"}};
-        for (const char* key : {"filename", "file_data", "file_url"}) {
+        for (const char* key : {"filename", "file_data", "file_url", "prompt_cache_breakpoint"}) {
             if (value.contains(key) && !value.at(key).is_null()) { canonical[key] = value.at(key); }
         }
         content.push_back(std::move(canonical));
@@ -565,6 +566,7 @@ ChatTurn parse_function_call_output_item(
             } else if (type == "input_file") {
                 ContentPart part = parse_openai_file_input(value, "input", true);
                 part.type_raw    = type;
+                apply_shared_breakpoint(part, value, breakpoint_count);
                 turn.content.push_back(std::move(part));
             } else {
                 bad_request("unsupported " + kind + " content type: " + type, "input",
@@ -682,25 +684,32 @@ parse_loaded_tools(const Json& tools,
     static const std::unordered_set<std::string> namespace_members = {"type", "name", "description",
                                                                       "tools"};
     std::vector<ToolDefinition> loaded;
-    const auto add = [&](ParsedFunctionTool parsed) {
-        if (std::any_of(loaded.begin(), loaded.end(), [&](const ToolDefinition& tool) {
-                return tool.name == parsed.definition.name;
-            })) {
-            return;
-        }
+    std::vector<std::string> locations;
+    const auto add = [&](ParsedFunctionTool parsed, const std::string& location) {
         parsed.definition.deferred     = false;
         parsed.definition.schema_param = "input";
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            if (loaded[i].name != parsed.definition.name) { continue; }
+            // A repeated definition is the same tool once; a different one is a conflict.
+            if (same_loaded_tool_definition(loaded[i], parsed.definition)) { return; }
+            bad_request("loaded tool '" + parsed.definition.name + "' is defined differently at " +
+                            locations[i] + " and " + location,
+                        "input", "tool_definition_conflict");
+        }
+        locations.push_back(location);
         loaded.push_back(std::move(parsed.definition));
     };
+    std::size_t tool_index = 0;
     for (const Json& tool : tools) {
+        const std::string location = "tools[" + std::to_string(tool_index++) + "]";
         if (!tool.is_object() || !tool.contains("type") || !tool.at("type").is_string()) {
             bad_request("loaded tools must be objects with a string type", "input");
         }
         const std::string type = tool.at("type").get<std::string>();
         if (type == "function") {
-            add(parse_function_tool(tool, std::nullopt, {}, identities, "input"));
+            add(parse_function_tool(tool, std::nullopt, {}, identities, "input"), location);
         } else if (type == "custom") {
-            add(parse_custom_tool(tool, std::nullopt, {}, identities));
+            add(parse_custom_tool(tool, std::nullopt, {}, identities), location);
         } else if (type == "namespace") {
             reject_nonnull_unknown_members(tool, namespace_members, "input");
             const std::string name = require_namespace_tool_name(tool);
@@ -716,15 +725,19 @@ parse_loaded_tools(const Json& tools,
             if (!tool.contains("tools") || !tool.at("tools").is_array()) {
                 bad_request("namespace tools must contain a tools array", "input");
             }
-            for (const Json& nested : tool.at("tools")) {
+
+            for (std::size_t nested_index = 0; nested_index < tool.at("tools").size(); ++nested_index) {
+                const Json& nested = tool.at("tools")[nested_index];
                 const std::string nested_type =
                     nested.is_object() && nested.contains("type") && nested.at("type").is_string()
                         ? nested.at("type").get<std::string>()
                         : std::string();
                 if (nested_type == "function") {
-                    add(parse_function_tool(nested, name, description, identities, "input"));
+                    add(parse_function_tool(nested, name, description, identities, "input"),
+                        location + ".tools[" + std::to_string(nested_index) + "]");
                 } else if (nested_type == "custom") {
-                    add(parse_custom_tool(nested, name, description, identities));
+                    add(parse_custom_tool(nested, name, description, identities),
+                        location + ".tools[" + std::to_string(nested_index) + "]");
                 } else {
                     bad_request("a loaded namespace may contain only function and custom tools",
                                 "input", "tool_type_not_supported");
@@ -1780,6 +1793,13 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     }
     parse_structured_outputs(body, out.prompt.generation);
     return out;
+}
+
+bool same_loaded_tool_definition(const ToolDefinition& a, const ToolDefinition& b) {
+    return a.name == b.name && a.description == b.description &&
+           a.input_schema_json == b.input_schema_json && a.strict == b.strict &&
+           a.strict_given == b.strict_given && a.prompt_json == b.prompt_json &&
+           a.input_examples_json == b.input_examples_json;
 }
 
 ChatTurn lower_openai_tool_search_output(

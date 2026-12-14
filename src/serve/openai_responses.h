@@ -115,6 +115,10 @@ struct BuiltOpenAIResponse {
 OpenAIResponsesCreateRequest parse_openai_responses_create_request(const RequestJson& body,
                                                                    const RequestLimits& limits);
 
+// Whether two loaded declarations of one tool name are the same definition: what the model sees
+// (description, schema, strictness, rendered tool object) and what constrains its calls.
+bool same_loaded_tool_definition(const ToolDefinition& a, const ToolDefinition& b);
+
 // The result turn of a tool_search_output: the `tools` it carries are loaded (rendered after the
 // turn's content) and parsed as request tools would be, registering their identities. History
 // replay and a hosted search build it the same way, so both render the same tokens.

@@ -321,6 +321,13 @@ int test_schema_number_precision() {
          "tools/0/tools/0/parameters/properties/x/minimum"},
         {R"({"tools":[{"name":"x","strict":true,"input_schema":{"type":"object","properties":{"x":{"minimum":0.10000000000000001}}}}]})",
          "tools/0/input_schema/properties/x/minimum"},
+        // Definitions a Responses Item loads are checked as the tools array is.
+        {R"({"input":[{"type":"tool_search_output","tools":[{"type":"function","name":"x","strict":true,"parameters":{"type":"object","properties":{"x":{"maximum":0.1234567890123456789}}}}]}]})",
+         "input/0/tools/0/parameters/properties/x/maximum"},
+        {R"({"input":[{"type":"message","role":"user","content":"q"},{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"x","strict":true,"parameters":{"type":"object","properties":{"x":{"minimum":0.10000000000000001}}}}]}]}]})",
+         "input/1/tools/0/tools/0/parameters/properties/x/minimum"},
+        {R"({"input":[{"type":"tool_search_output","tools":[{"type":"function","name":"x","strict":false,"parameters":{"type":"object","properties":{"x":{"maximum":0.1234567890123456789}}}}]}]})",
+         ""},
         {R"({"temperature":0.10000000000000001,"tools":[{"name":"x","strict":false,"input_schema":{"minimum":0.10000000000000001}}]})",
          ""},
         {R"({"response_format":{"json_schema":{"schema":{"type":"number","default":0.10000000000000001,"minimum":0.1}}}})",

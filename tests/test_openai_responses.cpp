@@ -2331,8 +2331,79 @@ int test_constrained_decoding() {
 
 } // namespace
 
+Json typed_function(const std::string& name, const std::string& type) {
+    return Json{{"type", "function"},
+                {"name", name},
+                {"description", "Takes one value."},
+                {"strict", true},
+                {"parameters", Json{{"type", "object"},
+                                    {"properties", Json{{"v", Json{{"type", type}}}}},
+                                    {"required", Json::array({"v"})},
+                                    {"additionalProperties", false}}}};
+}
+
+int test_loaded_tool_redefinition_and_pdf_result_breakpoint() {
+    int failures = 0;
+    const Json user = Json{{"type", "message"}, {"role", "user"}, {"content", "go"}};
+    const auto search_item = [](Json tools) {
+        return Json{{"type", "tool_search_output"}, {"execution", "client"}, {"call_id", "s1"},
+                    {"status", "completed"}, {"tools", std::move(tools)}};
+    };
+    const Json search_call = Json{{"type", "tool_search_call"}, {"execution", "client"}, {"call_id", "s1"},
+                                  {"status", "completed"}, {"arguments", Json::object()}};
+    const auto create = [&](Json items) {
+        Json input = Json::array({user});
+        for (Json& item : items) { input.push_back(std::move(item)); }
+        return parse_openai_responses_create_request(Json{{"model", "m"}, {"input", std::move(input)}}, limits());
+    };
+
+    // One Item loading two different definitions of a tool is refused, naming both locations; a repeat of the
+    // same definition is that tool once.
+    const ApiError conflict = api_error([&] {
+        (void)create({search_call, search_item(Json::array({typed_function("f", "string"), typed_function("f", "integer")}))});
+    });
+    failures += check(conflict.code == "tool_definition_conflict" && conflict.message.find("tools[0]") != std::string::npos &&
+                          conflict.message.find("tools[1]") != std::string::npos,
+                      "conflicting loaded definitions in one Item were accepted");
+    const auto repeated = create(
+        {search_call, search_item(Json::array({typed_function("f", "string"), typed_function("f", "string")}))});
+    failures += check(repeated.prompt.input_turns.at(2).loaded_tools.size() == 1,
+                      "a repeated identical loaded definition was not one tool");
+
+    // Two Items declaring one tool differently are refused where the history resolves; identical ones are not.
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    const auto additional = [](const std::string& type) {
+        return Json{{"type", "additional_tools"}, {"role", "developer"},
+                    {"tools", Json::array({typed_function("f", type)})}};
+    };
+    failures += check(api_code([&] {
+                          (void)resolve_openai_responses_prompt(
+                              create({additional("string"), additional("integer")}).prompt, store);
+                      }) == "invalid_tool_history",
+                      "a later different loaded declaration of a tool was accepted");
+    const auto same = resolve_openai_responses_prompt(create({additional("string"), additional("string")}).prompt, store);
+    failures += check(same.generation.tools.size() == 1 && same.generation.tools[0].name == "f",
+                      "an identical redeclaration across Items was refused");
+
+    // A PDF tool result takes the explicit cache boundary as text and images do.
+    const std::string pdf = "data:application/pdf;base64,JVBERi0xLjQK";
+    const Json call       = Json{{"type", "function_call"}, {"call_id", "c1"}, {"name", "read"}, {"arguments", "{}"}};
+    const Json output     = Json{{"type", "function_call_output"},
+                                 {"call_id", "c1"},
+                                 {"output", Json::array({Json{{"type", "input_file"},
+                                                              {"file_data", pdf},
+                                                              {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}}})}};
+    const auto with_pdf = create({call, output});
+    const ChatTurn& result = with_pdf.prompt.input_turns.at(2);
+    failures += check(result.content.size() == 1 && result.content[0].kind == ContentKind::Document &&
+                          result.content[0].cache_boundary_after.has_value(),
+                      "a PDF tool result lost its explicit cache breakpoint");
+    return failures;
+}
+
 int main() try {
     int failures = 0;
+    failures += test_loaded_tool_redefinition_and_pdf_result_breakpoint();
     failures += test_constrained_decoding();
     failures += test_basic_request_and_resolution();
     failures += test_budgets_and_nonsemantic_hints();

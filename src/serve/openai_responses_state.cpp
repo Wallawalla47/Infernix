@@ -181,11 +181,22 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     // A tool that a tool_search_output or additional_tools Item loaded stays callable in later
     // turns: it is declared for parsing and constraints without a place in the tool list.
     std::vector<ToolDefinition>& tools = resolved.generation.tools;
+    std::unordered_set<std::string> loaded_names;
     for (const ChatTurn& turn : resolved.generation.messages) {
         for (const ToolDefinition& loaded : turn.loaded_tools) {
-            if (std::none_of(tools.begin(), tools.end(), [&](const ToolDefinition& tool) {
-                    return tool.name == loaded.name;
-                })) {
+            const auto declared = std::find_if(
+                tools.begin(), tools.end(),
+                [&](const ToolDefinition& tool) { return tool.name == loaded.name; });
+            if (declared != tools.end()) {
+                // Every loaded block stays in the prompt, so a later different declaration of
+                // the name would show the model a schema the constraint does not enforce.
+                if (loaded_names.contains(loaded.name) &&
+                    !same_loaded_tool_definition(*declared, loaded)) {
+                    invalid_tool_history("tool '" + loaded.name +
+                                         "' is loaded with different definitions in the input");
+                }
+            } else {
+                loaded_names.insert(loaded.name);
                 ToolDefinition declaration = loaded;
                 declaration.deferred       = true;
                 declaration.cache_boundary_after.reset();

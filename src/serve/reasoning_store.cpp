@@ -129,6 +129,7 @@ void ConversationDigest::add(const ChatTurn& turn) {
         absorb(part.source.media_type);
         absorb(std::string_view(reinterpret_cast<const char*>(part.source.bytes.data()), part.source.bytes.size()));
         absorb(static_cast<std::uint64_t>(part.image_resize_policy));
+        absorb(static_cast<std::uint64_t>(part.image_max_long_side));
     }
     absorb(static_cast<std::uint64_t>(turn.tool_calls.size()));
     for (const ToolCall& call : turn.tool_calls) {

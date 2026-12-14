@@ -279,6 +279,29 @@ int main() {
               "restore returns the digest of the whole request");
         check(direct.answer_key("x") != direct.answer_key("y"), "different answers have different keys");
     }
+    {
+        // An image's detail cap changes what the model sees, so an answer to a low-detail picture is not the
+        // answer to the same picture at full detail.
+        const auto image_turn = [](std::uint32_t long_side) {
+            ChatTurn turn = text_turn(ChatRole::User, "describe");
+            ContentPart image;
+            image.kind                = ContentKind::Image;
+            image.source.value        = "https://example.test/a.png";
+            image.image_max_long_side = long_side;
+            turn.content.push_back(std::move(image));
+            return turn;
+        };
+        ReasoningStore store(16, 1 << 20, true);
+        answer_request(store, {image_turn(512)}, "a cat", "low-detail thinking");
+        GenerationRequest same = request_of({image_turn(512), answer("a cat"), user("next")});
+        (void)restore(store, same);
+        check(same.messages[1].reasoning_content == "low-detail thinking",
+              "the same image detail restores the reasoning");
+        GenerationRequest other = request_of({image_turn(0), answer("a cat"), user("next")});
+        (void)restore(store, other);
+        check(other.messages[1].reasoning_content.empty(),
+              "another image detail restores nothing");
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " reasoning_store (" << failures << " failures)\n";
     return failures == 0 ? 0 : 1;
 }

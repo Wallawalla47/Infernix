@@ -52,6 +52,19 @@ void validate_schema_number_input(const text::ParsedJsonNumbers& parsed) {
         }
     };
     if (body.contains("tools")) tools(tools, body["tools"], "/tools");
+    // A Responses Item that loads tool definitions (tool_search_output, additional_tools) carries
+    // strict schemas the same way the tools array does.
+    if (body.contains("input") && body["input"].is_array()) {
+        const auto& input = body["input"];
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            const auto& item = input[i];
+            if (!item.is_object() || !item.contains("type") || !item["type"].is_string()) continue;
+            const auto& type = item["type"].get_ref<const std::string&>();
+            if ((type == "tool_search_output" || type == "additional_tools") &&
+                item.contains("tools"))
+                tools(tools, item["tools"], "/input/" + std::to_string(i) + "/tools");
+        }
+    }
 }
 
 void parse_json_output_format(const RequestJson& format, GenerationRequest& request,

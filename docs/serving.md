@@ -1089,7 +1089,8 @@ differs from the tokens the model generated, and the next turn re-prefills from 
 `--restore-reasoning` puts it back. The server remembers the reasoning of its last 4,096 Chat
 Completions responses that had some (at most 64 MiB): a tool-calling response's by tool-call id, an
 answer's (a response without tool calls) by its text and the whole conversation it answered (the
-request's tool definitions and every message, without reasoning or tool-call ids). An assistant
+request's tool definitions and every message, with each image's detail cap, without reasoning or
+tool-call ids). An assistant
 message that carries no reasoning of its own renders with the remembered reasoning when its tool calls
 all belong to one remembered response, or, without tool calls, when its text (whitespace at either end
 aside) and every message before it, with the tool definitions, are those of a remembered answer. The
@@ -1424,7 +1425,7 @@ role lowering occurs only in the Qwen family frontend, and it lowers a leading `
 `system` when the selected template has no `developer` role at all, so `instructions` renders under
 its own text instead of failing.
 
-An `input_text`, `input_image`, or tool-result part may carry
+An `input_text`, `input_image`, `input_file`, or tool-result part may carry
 `prompt_cache_breakpoint:{"mode":"explicit"}`. Write selection follows
 [OpenAI prompt caching](#openai-prompt-caching); boundaries affect reuse opportunities, not prompt
 identity or output semantics. String message status/phase metadata is accepted but has no Qwen
@@ -2104,7 +2105,11 @@ With `"execution":"client"`, the model sees the client's `description` and `para
 definitions to load; they need not appear in `tools`, and remain callable in later turns. An
 `additional_tools` Item (`role:"developer"`, non-empty `tools`) loads its tools at its own position,
 which renders as a System message there: a template that refuses System messages after the first
-message refuses the request.
+message refuses the request. A tool loaded twice is one tool when the definitions are identical; two
+different definitions of one name, in one Item (`tool_definition_conflict`, naming both `tools[...]`
+positions) or in different Items of the input (`invalid_tool_history`), are refused. A loaded
+definition with `strict:true` keeps its schema numbers exactly or is refused
+(`unsupported_json_schema`), as a strict tool in `tools` is.
 
 `defer_loading:true` needs a `tool_search` tool (`tool_search_required`), and a request declares at
 most one. Hosted `tool_search_call`/`tool_search_output` Items without `call_id` pair in order. A
