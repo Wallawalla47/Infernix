@@ -188,6 +188,14 @@ from prepare. The Q8 down projection stays FP32 into the finish, which rounds th
 candidates RX-103: rounded to BF16 first, an exact 1/256 came out zero); its workspace doubled (hidden x columns x 4
 bytes). The drafts of the DFlash2 drafters that run the Q8 route change with it, and with them sampled tokens and
 accepted lengths on the default and reproducible routes (greedy and lossless outputs do not depend on the drafts).
+Calls of at most eight columns (windows x width; the tiled schedule) finish in the projection's reducing warp instead
+(candidates RX-104): each lane holds a fragment's two columns, takes the previous column's sum from its quad
+neighbour, and its finish operands (the taps' base + delta and the residual) load right after the producer wait. The
+K split and the FP32 sums are those of the materialized call, so the residuals are the same bits (the Op test compares
+every fused call with the first columns of a wider one). Op bench (old/new/new/old): the 50 fused shapes took -19.6
+to +2.4 % (23 faster than 1 %, 5 slower by 1.3-2.4 %; medians -3.9 % at hidden 2048, -0.5 % at 2304, -1.8 % at
+2560, -2.7 % at 3072, and within 0.1 % at every 5120 shape), while the 10 unfused 16-column controls moved -4.6 to
++2.8 %, this bench's noise floor, so single shapes under about 5 % are not resolved. End-to-end speed not measured.
 The NVFP4 parent route (Inkling 2's NVFP4-MLP companion) still rounds its projection to BF16: the NVFP4 linear writes
 FP32 only for a vocabulary head. The contract is
 [`dynamic_grouped_conv.h`](../../include/infernix/ops/dynamic_grouped_conv.h). After all layers, final

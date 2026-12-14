@@ -33,13 +33,15 @@ __device__ __forceinline__ void finish_value(int row, int col, int width, float 
 
 using Launch = Q8Launch;
 
+// The projection's schedule for a TileColumns-wide column tile: the materialized route and the fused finish share it,
+// so a column's FP32 sum is the same in both.
 template <int Rows, int InputRows, int TileColumns>
-void tiled_projection(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+struct TiledSchedule {
     // K warps take 64-wide slices: 4 where C does not divide into 512s (Inkling 2 Mini's 6912).
-    constexpr int Warps = InputRows % 512 != 0     ? 4
-                          : InputRows == 4096 ? (TileColumns <= 40 ? 8 : 4)
-                                              : (TileColumns <= 32 ? 8 : 4);
-    constexpr Cache Activation =
+    static constexpr int Warps = InputRows % 512 != 0     ? 4
+                                 : InputRows == 4096 ? (TileColumns <= 40 ? 8 : 4)
+                                                     : (TileColumns <= 32 ? 8 : 4);
+    static constexpr Cache Activation =
         InputRows == 4096 && ((TileColumns > 24 && TileColumns <= 40) || TileColumns > 48)
             ? Cache::cg
             : Cache::ca;
@@ -47,17 +49,98 @@ void tiled_projection(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
     // row tile) double-buffers its weight stages: cold 11.0 against 11.6-12.7 us (2026-11-01); 16 K
     // warps or four were slower, and its MLP down projection was no faster with either change (the
     // other drafters' shapes were not timed).
-    constexpr int Stages = Rows == 2560 && InputRows == 4096 && TileColumns == 8 ? 2 : 1;
-    using Geometry    = Q8LinearGeometry<Rows, InputRows>;
-    using Schedule    = Q8A16SlicedKMmaSchedule<TileColumns, Warps, Stages, Warps == 8 ? 2 : 3,
-                                                Q8ScaleAccess::Shared, Activation>;
+    static constexpr int Stages = Rows == 2560 && InputRows == 4096 && TileColumns == 8 ? 2 : 1;
+    using Geometry = Q8LinearGeometry<Rows, InputRows>;
+    using type     = typename Q8A16SlicedKMmaSchedule<TileColumns, Warps, Stages, Warps == 8 ? 2 : 3,
+                                                      Q8ScaleAccess::Shared, Activation>::
+        template with_problem<Geometry::kInputRows, TileColumns, false>;
+};
+
+template <int Rows, int InputRows, int TileColumns>
+void tiled_projection(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     LinearFp32Output output{static_cast<float*>(out.data), Rows};
-    launch_q8_a16_sliced_k_mma<
-        typename Schedule::template with_problem<Geometry::kInputRows, TileColumns, false>,
-        Q8SlicedKIdentityRows>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
-                               stream, {}, pdl::Dependency::Programmatic);
+    launch_q8_a16_sliced_k_mma<typename TiledSchedule<Rows, InputRows, TileColumns>::type, Q8SlicedKIdentityRows>(
+        q8_linear_operands(x, weight), output, LinearIdentityEpilogue{}, stream, {}, pdl::Dependency::Programmatic);
     CUDA_CHECK(cudaGetLastError());
 }
+
+// A call of at most eight columns (one MMA column fragment, candidates RX-104) finishes in the projection's reducing
+// warp. A lane holds columns 2q and 2q + 1 (q = lane % 4) of rows r and r + 8: a column's preceding one is the lane's
+// own first value or, for its first, the previous lane's second (one shuffle up within the group of four); column 0
+// has none. The same FP32 sums meet finish_value's two FMAs, so the residual's bits are the materialized route's.
+template <int Rows>
+struct ConvFinishFragment {
+    const __nv_bfloat16* base;
+    const __nv_bfloat16* delta;
+    __nv_bfloat16* residual;
+    int width;
+
+    // A lane's four values (row r and r + 8 of columns c and c + 1, in that order): each tap's base + delta sum and the
+    // residual, finish_value's operands, loaded right after the producer wait (Q8SlicedKPrefetch).
+    struct Prefetched {
+        float current[4];
+        float previous[4];
+        float residual[4];
+    };
+
+    __device__ __forceinline__ Prefetched prefetch(int row, int col, int rows, int columns) const {
+        constexpr int kGroups = Rows / 16;
+        Prefetched p{};
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int r = row + (v & 1) * 8, c = col + (v >> 1);
+            if (r < rows && c < columns) {
+                const int di  = c * 2 * kGroups + r / 16;
+                p.current[v]  = __bfloat162float(base[2 * Rows + r]) + __bfloat162float(delta[di]);
+                p.previous[v] = __bfloat162float(base[3 * Rows + r]) + __bfloat162float(delta[di + kGroups]);
+                p.residual[v] = __bfloat162float(residual[c * Rows + r]);
+            }
+        }
+        return p;
+    }
+
+    // finish_value's two FMAs on the prefetched operands: the same bits.
+    __device__ __forceinline__ void finish(int row, int col, float current, float previous, float tap_current,
+                                           float tap_previous, float residual_value) const {
+        float value = fmaf(tap_current, current, residual_value);
+        if (col % width != 0) { value = fmaf(tap_previous, previous, value); }
+        residual[col * Rows + row] = __float2bfloat16_rn(value);
+    }
+
+    template <class Output>
+    __device__ __forceinline__ void store_fragment(const Output&, int row, int col, float4 sum, int rows, int columns,
+                                                   const Prefetched& p) const {
+        // Every lane of the warp shuffles before any mask.
+        const float before_top    = __shfl_up_sync(0xffffffffu, sum.y, 1);
+        const float before_bottom = __shfl_up_sync(0xffffffffu, sum.w, 1);
+        if (col < columns) {
+            if (row < rows) { finish(row, col, sum.x, before_top, p.current[0], p.previous[0], p.residual[0]); }
+            if (row + 8 < rows) {
+                finish(row + 8, col, sum.z, before_bottom, p.current[1], p.previous[1], p.residual[1]);
+            }
+        }
+        if (col + 1 < columns) {
+            if (row < rows) { finish(row, col + 1, sum.y, sum.x, p.current[2], p.previous[2], p.residual[2]); }
+            if (row + 8 < rows) {
+                finish(row + 8, col + 1, sum.w, sum.z, p.current[3], p.previous[3], p.residual[3]);
+            }
+        }
+    }
+};
+
+template <int Rows, int InputRows>
+void fused_projection_finish(const Tensor& x, const Weight& weight, const Tensor& base, const Tensor& delta,
+                             Tensor& residual, int width, cudaStream_t stream) {
+    const ConvFinishFragment<Rows> finish{static_cast<const __nv_bfloat16*>(base.data),
+                                          static_cast<const __nv_bfloat16*>(delta.data),
+                                          static_cast<__nv_bfloat16*>(residual.data), width};
+    LinearFp32Output unused{nullptr, Rows}; // the fragment epilogue stores the residual itself
+    launch_q8_a16_sliced_k_mma<typename TiledSchedule<Rows, InputRows, 8>::type, Q8SlicedKIdentityRows>(
+        q8_linear_operands(x, weight), unused, finish, stream, {}, pdl::Dependency::Programmatic);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+using FusedLaunch = void (*)(const Tensor&, const Weight&, const Tensor&, const Tensor&, Tensor&, int, cudaStream_t);
 
 // Live columns stay dynamic; only the eight-column MMA accumulator layout is specialized.
 template <int Rows, int C, std::size_t... I>
@@ -94,6 +177,20 @@ __global__ void finish_kernel(const Projected* projected, const __nv_bfloat16* b
     const int index = col * Rows + row;
     finish_value<Rows>(row, col, width, projected_value(projected, index),
                        col % width ? projected_value(projected, index - Rows) : 0.0f, base, delta, residual);
+}
+
+FusedLaunch fused_launcher(int rows, int input_rows) {
+    if (rows == 5120 && input_rows == 4096) return &fused_projection_finish<5120, 4096>;
+    if (rows == 5120 && input_rows == 17408) return &fused_projection_finish<5120, 17408>;
+    if (rows == 2560 && input_rows == 4096) return &fused_projection_finish<2560, 4096>;
+    if (rows == 2560 && input_rows == 7680) return &fused_projection_finish<2560, 7680>;
+    if (rows == 3072 && input_rows == 4096) return &fused_projection_finish<3072, 4096>;
+    if (rows == 3072 && input_rows == 9216) return &fused_projection_finish<3072, 9216>;
+    if (rows == 2304 && input_rows == 4096) return &fused_projection_finish<2304, 4096>;
+    if (rows == 2304 && input_rows == 6912) return &fused_projection_finish<2304, 6912>;
+    if (rows == 2048 && input_rows == 2048) return &fused_projection_finish<2048, 2048>;
+    if (rows == 2048 && input_rows == 6144) return &fused_projection_finish<2048, 6144>;
+    throw std::logic_error("linear dynamic grouped conv add: unregistered (H, C)");
 }
 
 const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
@@ -161,6 +258,10 @@ void materialized(Q8DynamicConvAddSchedule schedule, const Tensor& x, const Weig
     }
     switch (schedule) {
     case Q8DynamicConvAddSchedule::TiledMma:
+        if (tokens <= 8) { // one column fragment: finished in the projection (candidates RX-104)
+            fused_launcher(rows, x.ne[0])(flat, weight, base, delta, residual, x.ne[1], stream);
+            return;
+        }
         tiled_launchers(rows, x.ne[0])[(tokens - 1) / 8](flat, weight, result, stream);
         break;
     case Q8DynamicConvAddSchedule::MmaK128:

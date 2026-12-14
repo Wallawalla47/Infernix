@@ -40,6 +40,19 @@ struct Q8SlicedKRowEpilogue<
         std::declval<Output&>(), 0, 0, std::declval<const float (&)[Columns]>(), 0))>>
     : std::true_type {};
 
+// A fragment epilogue that reads operands of its own (a fused finish): its Prefetched values for the reducing warp's
+// fragment load right after the producer wait (prefetch(row, column, rows, columns), the fragment's top row and first
+// column), so their latency hides behind the K loop; store_fragment receives them. One fragment a CTA only.
+template <class Epilogue, class = void>
+struct Q8SlicedKPrefetch : std::false_type {
+    using type = char;
+};
+
+template <class Epilogue>
+struct Q8SlicedKPrefetch<Epilogue, std::void_t<typename Epilogue::Prefetched>> : std::true_type {
+    using type = typename Epilogue::Prefetched;
+};
+
 struct Q8SlicedKIdentityRows {
     static constexpr int kOutputRowsPerCta = 16;
 
@@ -152,6 +165,17 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         return col < live_columns ? column_offset + col : -1;
     };
     [[maybe_unused]] std::conditional_t<kLoraEpilogue<Epilogue>, LoraRowsTileTerms<kRowTiles, kNt>, char> lora_terms;
+    constexpr bool kPrefetchEpilogue = Q8SlicedKPrefetch<Epilogue>::value;
+    static_assert(!kPrefetchEpilogue || (kNt == 1 && kRowTiles == 1), "a prefetching epilogue serves one fragment a CTA");
+    [[maybe_unused]] typename Q8SlicedKPrefetch<Epilogue>::type prefetched{};
+    const auto prefetch_epilogue = [&] {
+        if constexpr (kPrefetchEpilogue) {
+            if (k_split == 0) {
+                prefetched = epilogue.prefetch(cta_row0 + gid, column_offset + 2 * lid, operands.rows,
+                                               column_offset + live_columns);
+            }
+        }
+    };
     const auto compute_lora_terms = [&] {
         if constexpr (kLoraEpilogue<Epilogue>) {
             static_assert(!kFragmentEpilogue && !kRowEpilogue && std::is_same_v<RowPolicy, Q8SlicedKIdentityRows>,
@@ -396,6 +420,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         stage_x(0, 0);
         cp_commit();
         compute_lora_terms();
+        prefetch_epilogue();
         cp_wait<0>();
         __syncthreads();
 #pragma unroll kGroupUnroll
@@ -438,6 +463,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
             cp_commit();
         }
         compute_lora_terms();
+        prefetch_epilogue();
 #pragma unroll kGroupUnroll
         for (int group_index = 0; group_index < kGroups; ++group_index) {
             const int slot = group_index % Schedule::kStages;
@@ -560,7 +586,10 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                     sum.w += value.w;
                 }
                 const int col0 = ni * 8 + 2 * lid;
-                if constexpr (kFragmentEpilogue) {
+                if constexpr (kPrefetchEpilogue) {
+                    epilogue.store_fragment(output, cta_row0 + gid, column_offset + col0, sum,
+                                            operands.rows, column_offset + live_columns, prefetched);
+                } else if constexpr (kFragmentEpilogue) {
                     epilogue.store_fragment(output, cta_row0 + gid, column_offset + col0, sum,
                                             operands.rows, column_offset + live_columns);
                 } else if constexpr (kRowEpilogue) {

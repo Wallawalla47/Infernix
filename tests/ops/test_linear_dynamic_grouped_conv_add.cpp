@@ -223,7 +223,13 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
     Tensor base(base_device.p, DType::BF16, {g_hidden, kTaps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
-    for (int width = 2; width <= 16; ++width)
+    for (int width = 2; width <= 16; ++width) {
+        // Q8: calls of at most eight columns finish in the projection (candidates RX-104). Each window's result equals
+        // the same window's in a wider call of this width that its own kernel finishes, bit for bit: the widest with
+        // the eight-column tile's K split (eight K warps up to 32 columns, TiledSchedule).
+        std::vector<std::pair<int, std::vector<double>>> fused_results;
+        const bool q8_projection = qtype == QType::Q8_G32_FP16;
+        const int compare_batch  = std::min(8, 32 / width);
         for (int batch_size = 1; batch_size <= 8; ++batch_size) {
             const std::size_t bytes =
                 static_cast<std::size_t>(g_hidden) * width * batch_size * sizeof(std::uint16_t);
@@ -280,6 +286,19 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
                 failures += verify_reduction(
                     label, gather_actual(residual_device.data(), width, batch_size), expected,
                     kCriterion);
+                const std::vector<double> whole = from_device_bf16(
+                    residual_device.data(), static_cast<std::size_t>(g_hidden) * width * batch_size);
+                if (q8_projection && replay == 0 && width * batch_size <= 8) {
+                    fused_results.emplace_back(batch_size, whole);
+                } else if (q8_projection && replay == 0 && batch_size == compare_batch) {
+                    for (const auto& [fused_batch, fused] : fused_results) {
+                        if (!std::equal(fused.begin(), fused.end(), whole.begin())) {
+                            std::cerr << label << ": the " << fused_batch
+                                      << "-lane call's windows differ from this call's\n";
+                            ++failures;
+                        }
+                    }
+                }
                 failures += residual_device.verify_guards(label);
                 failures += scratch.verify_guards(label + " workspace");
                 if (workspace.used() != 0 || workspace.peak_used() != exact) {
@@ -288,6 +307,7 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
                 }
             }
         }
+    }
 
     failures +=
         verify_preserved("linear dynamic grouped conv add x", activation_device, activation_bits);
