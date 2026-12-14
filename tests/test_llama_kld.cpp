@@ -199,6 +199,48 @@ void check_positions() {
     require(!llama::compare_logits(other, base_tie, 3).same_top, "a different top token is a flip");
 }
 
+// Masked rows (RX-130): a row of only -inf is no distribution and is refused (it gave NaN NLL and KL and counted its
+// default top token 0 as agreement); a row with one masked token keeps finite NLLs, and the masked token in the
+// reference's support makes the divergence +inf, not NaN.
+void check_masked_rows() {
+    const std::vector<float> reference{2.0F, 1.0F, 0.0F};
+    const std::vector<std::uint16_t> base = encoded(reference);
+    const std::vector<float> masked(3, -INFINITY);
+    bool refused = false;
+    try {
+        (void)llama::compare_logits(masked, base, 0);
+    } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a row of only -inf is refused");
+    const std::vector<float> partial{2.0F, -INFINITY, 0.0F};
+    const llama::Position p = llama::compare_logits(partial, base, 0);
+    require(std::isfinite(p.nll) && std::isfinite(p.nll_base), "a partly masked row keeps finite NLLs");
+    require(std::isinf(p.kld) && p.kld > 0, "a masked token in the reference's support makes the divergence +inf");
+    require(p.same_top, "a partly masked row keeps its top token");
+}
+
+// The positions CSV (RX-131): close() leaves the header and every counted row on disk, and a row the stream cannot
+// take throws instead of being counted (here one written after close()).
+void check_position_writer(const std::filesystem::path& path) {
+    {
+        llama::PositionWriter rows(path);
+        const llama::Position value{.kld = 0.25, .p_diff = 0.0F, .same_top = true, .nll = 1.0F, .nll_base = 1.0F, .kld_top = 0.0};
+        for (std::uint32_t k = 0; k < 3; ++k) { rows.add(0, k, value); }
+        rows.close();
+        require(rows.rows() == 3, "three rows counted");
+        std::ifstream in(path);
+        std::string line;
+        int lines = 0;
+        while (std::getline(in, line)) { ++lines; }
+        require(lines == 4, "close() leaves the header and the three rows on disk");
+        bool refused = false;
+        try {
+            rows.add(0, 3, value);
+        } catch (const std::runtime_error&) { refused = true; }
+        require(refused && rows.rows() == 3, "a row the stream cannot take throws and is not counted");
+    }
+    std::filesystem::remove(path);
+}
+
 // The decode path's observed form (bucket_row, compare_bucket) against its definition in binary64: the KL sum's
 // terms over the observed tokens plus P log(P / Q') for the rest, P the rest's base mass and Q' the evaluated
 // mass outside the observed tokens of the sum.
@@ -383,6 +425,8 @@ int main() {
         check_encoding();
         check_file(infernix::test::unique_temp_path("llama-base.kld"));
         check_positions();
+        check_masked_rows();
+        check_position_writer(infernix::test::unique_temp_path("llama-positions.csv"));
         check_bucket();
         check_bf16_rounding();
         check_bf16_rounding_under_softcap();

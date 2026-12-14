@@ -155,9 +155,14 @@ void round_to_bf16_under_softcap(std::span<float> values, double cap) noexcept {
     }
 }
 
+bool has_finite_logit(std::span<const float> logits) noexcept {
+    return std::any_of(logits.begin(), logits.end(), [](float value) { return std::isfinite(value); });
+}
+
 Position compare_logits(std::span<const float> logits, std::span<const std::uint16_t> base, TokenId target) {
     require_row(base, logits.size());
     if (target < 0 || static_cast<std::size_t>(target) >= logits.size()) { throw std::invalid_argument("target outside the vocabulary"); }
+    if (!has_finite_logit(logits)) { throw std::invalid_argument("a logits row with no finite value (every token masked)"); }
     const std::size_t n_vocab = logits.size();
     float max_logit           = logits[0];
     std::size_t imax          = 0;
@@ -551,7 +556,7 @@ std::string digest_hex(std::uint64_t digest) {
     return text;
 }
 
-PositionWriter::PositionWriter(const std::filesystem::path& path) : out_(path) {
+PositionWriter::PositionWriter(const std::filesystem::path& path) : path_(path), out_(path) {
     if (!out_) { throw std::runtime_error("cannot write " + path.string()); }
     out_ << "chunk,position,kld,p_diff,same_top,nll,nll_base,kld_top\n";
     out_.precision(9);
@@ -560,7 +565,13 @@ PositionWriter::PositionWriter(const std::filesystem::path& path) : out_(path) {
 void PositionWriter::add(std::uint32_t chunk, std::uint32_t position, const Position& value) {
     out_ << chunk << ',' << position << ',' << value.kld << ',' << value.p_diff << ',' << (value.same_top ? 1 : 0) << ','
          << value.nll << ',' << value.nll_base << ',' << value.kld_top << '\n';
+    if (!out_) { throw std::runtime_error("cannot write row " + std::to_string(rows_) + " of " + path_.string()); }
     ++rows_;
+}
+
+void PositionWriter::close() {
+    out_.close();
+    if (out_.fail()) { throw std::runtime_error("cannot finish " + path_.string()); }
 }
 
 } // namespace infernix::certify::llama

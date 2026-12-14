@@ -242,7 +242,15 @@ def _payload(config: dict, step: Step) -> bool:
         return False
     if step.role == "engine":
         return True
-    return Path(str(_work(config) / step.id) + ".positions.csv").exists()
+    # An arm's rows, all that its metadata declares (RX-131: a CSV cut short beside success metadata is measured again).
+    path = Path(str(_work(config) / step.id) + ".positions.csv")
+    if not path.exists():
+        return False
+    declared = meta.get("rows")
+    if declared is None:
+        return True
+    with path.open(encoding="utf-8") as f:
+        return sum(1 for line in f if line.strip()) - 1 == int(declared)
 
 
 def _done(config: dict, step: Step) -> bool:

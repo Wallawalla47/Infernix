@@ -90,6 +90,19 @@ def test_an_arm_without_the_observed_form_reports_none(tmp_path):
     assert "mean_kld_top" not in llama_kld.table(arm, resamples=50)
 
 
+def test_a_csv_short_of_its_declared_rows_is_refused(tmp_path):
+    # RX-131: two chunks with their digests, four declared rows and three on disk; the cut keeps both chunk ids.
+    prefix = tmp_path / "cut"
+    llama_kld.write_positions(prefix, np.array([0, 0, 1, 1]), np.arange(4), np.full(4, 1e-3), np.zeros(4),
+                              np.ones(4, dtype=bool), np.full(4, 2.0), np.full(4, 2.0))
+    (tmp_path / "cut.json").write_text(json.dumps({"rows": 4, "chunk_digests": ["a", "b"]}), encoding="utf-8")
+    assert llama_kld.load(prefix).kld.size == 4
+    path = tmp_path / "cut.positions.csv"
+    path.write_text("".join(path.read_text(encoding="utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
+    with pytest.raises(ValueError, match="declares 4"):
+        llama_kld.load(prefix)
+
+
 def test_columns_are_checked(tmp_path):
     prefix = tmp_path / "old"
     (tmp_path / "old.positions.csv").write_text("chunk,position,kld,p_diff,same_top,nll,nll_base\n0,1,0,0,1,1,1\n")

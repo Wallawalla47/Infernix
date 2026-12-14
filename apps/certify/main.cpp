@@ -1048,13 +1048,16 @@ infernix::ScoreResult score_llama_chunk(infernix::Engine& engine, const std::spa
 }
 
 // An arm's outputs: PREFIX.positions.csv (written as it goes), PREFIX.summary.txt (llama.cpp's summary, also
-// printed) and PREFIX.json, which records each chunk's output digest (llama::output_digest) and what it digests.
-void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows,
+// printed) and PREFIX.json, which records each chunk's output digest (llama::output_digest) and what it digests. The
+// CSV is closed, and the summary written and closed, before the JSON that declares the rows (RX-131).
+void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, llama::PositionWriter& rows,
                       const std::vector<std::uint64_t>& chunk_digests, std::string_view digest_of) {
+    rows.close();
     const std::string text = summary.text();
     std::ofstream out(std::filesystem::path(options.out.string() + ".summary.txt"), std::ios::binary);
     out << text;
-    if (!out) { throw std::runtime_error("cannot write " + options.out.string() + ".summary.txt"); }
+    out.close();
+    if (out.fail()) { throw std::runtime_error("cannot write " + options.out.string() + ".summary.txt"); }
     std::cout << text;
     meta["rows"]    = rows.rows();
     meta["summary"] = summary.to_json();
@@ -1559,6 +1562,10 @@ int run_llama_rows(const Options& options) {
             const std::span<float> row(logits.data() + k * vocab, vocab);
             if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value) || value == -INFINITY; })) {
                 throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) + " holds a NaN or +inf logit");
+            }
+            if (!llama::has_finite_logit(row)) {
+                throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) +
+                                         " holds no finite logit (every token masked)");
             }
             row_digests[k] = llama::output_digest(std::span<const float>(row));
             round_row(options, row);

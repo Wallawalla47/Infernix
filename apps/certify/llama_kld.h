@@ -108,7 +108,12 @@ void round_to_bf16(std::span<float> values) noexcept;
 // rather than after the cap. A saturated logit (|y| >= C) and a non-finite one stay as they are.
 void round_to_bf16_under_softcap(std::span<float> values, double cap) noexcept;
 
-// From the evaluated run's whole logits row, in llama.cpp's arithmetic.
+// Whether a logits row holds a finite value. A row of only -inf (every token masked) is no distribution: its
+// log-sum is NaN, and its default top token would count as agreement (candidates RX-130).
+[[nodiscard]] bool has_finite_logit(std::span<const float> logits) noexcept;
+
+// From the evaluated run's whole logits row, in llama.cpp's arithmetic. The row must hold a finite logit
+// (has_finite_logit); -inf entries (masked tokens) are allowed beside it.
 [[nodiscard]] Position compare_logits(std::span<const float> logits, std::span<const std::uint16_t> base, TokenId target);
 
 // The tokens of the KL sum (base log-probability above -16), ascending.
@@ -177,14 +182,18 @@ template <class T>
 [[nodiscard]] std::string digest_hex(std::uint64_t digest);
 
 // One row per position for the paired statistics (tools/quality/llama_kld.py): chunk, position, and
-// Position's fields (kld, p_diff, same_top, nll, nll_base, kld_top).
+// Position's fields (kld, p_diff, same_top, nll, nll_base, kld_top). A row that cannot be written throws, and close()
+// flushes and closes the file, throwing if that fails: an arm publishes its summary and JSON (which declare rows())
+// only after close(), so a short CSV never stands beside success metadata (candidates RX-131).
 class PositionWriter {
 public:
     explicit PositionWriter(const std::filesystem::path& path);
     void add(std::uint32_t chunk, std::uint32_t position, const Position& value);
+    void close();
     [[nodiscard]] std::uint64_t rows() const noexcept { return rows_; }
 
 private:
+    std::filesystem::path path_;
     std::ofstream out_;
     std::uint64_t rows_ = 0;
 };

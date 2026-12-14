@@ -66,6 +66,11 @@ def load(prefix: Path) -> Arm:
     data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
     if data.size == 0:
         raise ValueError(f"{prefix}: no positions")
+    # The rows infernix-certify declares (RX-131): a CSV cut on a row boundary can keep every chunk's id, so chunk
+    # coverage alone does not show that it is whole.
+    declared = meta.get("rows")
+    if declared is not None and int(declared) != data.shape[0]:
+        raise ValueError(f"{path}: {data.shape[0]} position rows, the metadata declares {declared}")
     chunk = data[:, 0].astype(np.int64)
     digests = meta.get("chunk_digests")
     if digests is not None:

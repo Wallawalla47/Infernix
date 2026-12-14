@@ -326,6 +326,18 @@ def test_a_missing_payload_is_measured_again(tmp_path):
     assert "P-default-int8" not in engine_compare.report(config, resamples=50)["arms"]
 
 
+def test_a_payload_short_of_its_declared_rows_is_measured_again(tmp_path):
+    # RX-131: a positions CSV cut short beside metadata that declares every row is not a finished step.
+    config = _measured(tmp_path)
+    meta = json.loads((tmp_path / "P-default-int8.json").read_text(encoding="utf-8"))
+    (tmp_path / "P-default-int8.json").write_text(json.dumps(meta | {"rows": 800}), encoding="utf-8")
+    step = next(s for s in engine_compare.plan(config)[0] if s.id == "P-default-int8")
+    assert engine_compare._payload(config, step)
+    path = tmp_path / "P-default-int8.positions.csv"
+    path.write_text("".join(path.read_text(encoding="utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
+    assert not engine_compare._payload(config, step)
+
+
 def test_a_run_from_before_run_identities_is_refused(tmp_path):
     config = _measured(tmp_path)
     (tmp_path / "manifest.json").unlink()
