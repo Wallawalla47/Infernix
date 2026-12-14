@@ -43,6 +43,10 @@ public:
     // Whether the LM head has its 2-bit screen: bound from the artifact (LoadOptions::lm_head_screen, screened_lm_head)
     // or fitted at load (fits_head_screen).
     [[nodiscard]] bool has_output_head_screen() const;
+    // Whether the LM head has its screen or is one the load fits a screen for when asked (fits_head_screen with
+    // LoadOptions::fit_lm_head_screen): select_fast_paths' `output_head_screen`, so a --no-fast-path screened-lm-head
+    // that leaves the fit out still names a path the configuration selects.
+    [[nodiscard]] bool head_screen_available() const;
     // Device bytes of the screen the load fits (execution::Parameters, beside the weights' arena); 0 when none.
     [[nodiscard]] std::uint64_t fitted_head_screen_bytes() const;
     // Whether the load packs the token embedding to bf16_p12 rows in pinned host memory (LoadOptions::pack_bf16 on a

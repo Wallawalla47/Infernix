@@ -414,6 +414,13 @@ infernix_add_real_case(infernix_qwen4_thinking_budget_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_thinking_budget_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# The default route's screened-lm-head (item 11): where the configuration is registered and the head can be screened, a
+# default plan holds the screen a candidate plan does (Engine::plan, no weights read).
+infernix_add_real_case(infernix_qwen4_head_screen_real_test
+  FAMILY qwen4
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_head_screen_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+
 infernix_add_real_case(infernix_qwen4_decide_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decide_real.cpp"
@@ -448,6 +455,7 @@ infernix_add_real_group(infernix_qwen4_long_group_real_test FAMILY qwen4 CASES
   lossless_generation
   prefill_width)
 infernix_add_real_group(infernix_qwen4_core_group_real_test FAMILY qwen4 CASES
+  head_screen
   resume_width
   prefill_group
   "startup_capture plain mtp"
@@ -488,6 +496,7 @@ infernix_add_real_group(infernix_qwen4_artifact_pass_real_test FAMILY qwen4 PASS
   ngram_tree
   lossless_generation
   prefill_width
+  head_screen
   resume_width
   prefill_group
   "startup_capture plain mtp"

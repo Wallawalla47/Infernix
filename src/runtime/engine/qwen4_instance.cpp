@@ -438,6 +438,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     const std::string label = model_label(reader);
     validate(options, label);
     inspect.complete();
+    // The stored formats a plan binds (TextConfig::dense_format and the experts', which config.json does not say): the
+    // fast paths' configuration reads them, so the LM head's fit below waits for a first plan.
+    std::optional<models::qwen4::Config> stored_formats;
     const auto qwen4_load = [&](bool stream_experts, bool resident_experts = false) {
         auto load             = models::load_options(options, models::Architecture::Qwen4);
         load.stream_experts   = stream_experts;
@@ -450,22 +453,30 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         // selected, FP4-Local's head packs instead (candidates IP-01). The registry is keyed by geometry too: at a
         // hidden width with no screened-lm-head entry (Qwen4-35B-A3B's 2048) the screen stays unbound unless asked for.
         if (load.lm_head_screen || load.screened_lm_head) {
-            const models::qwen4::Config config = models::qwen4::parse_config(reader.directory(), load);
+            const models::qwen4::Config config =
+                stored_formats ? *stored_formats : models::qwen4::parse_config(reader.directory(), load);
             if (load.lm_head_screen) {
                 load.lm_head_screen =
                     models::qwen4::screened_lm_head_qualified_with(options.kv_cache, config.text.hidden_size);
             }
             // A head stored without its screen gets one fitted at load only where screened-lm-head will run: asked for,
-            // or qualified in this configuration (its 178.8 MB on Flash-Next would otherwise sit unused).
+            // or qualified in this configuration and not left out (--reproducible, --lossless and --no-head-screens
+            // already clear lm_head_screen); its 178.8 MB on Flash-Next would otherwise sit unused.
+            const bool excluded =
+                std::find(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(),
+                          FastPath::ScreenedLmHead) != options.fast_path_exclusions.end();
             load.fit_lm_head_screen =
                 load.screened_lm_head ||
-                (load.lm_head_screen &&
+                (load.lm_head_screen && !excluded && stored_formats &&
                  models::qwen4::fast_path_qualified(FastPath::ScreenedLmHead,
                                                     models::qwen4::fast_path_configuration(config, options)));
         }
         return load;
     };
-    auto plan = models::qwen4::plan_load(reader, qwen4_load(false));
+    const bool first_fit = qwen4_load(false).fit_lm_head_screen;
+    auto plan            = models::qwen4::plan_load(reader, qwen4_load(false));
+    stored_formats       = plan.config();
+    if (qwen4_load(false).fit_lm_head_screen != first_fit) { plan = models::qwen4::plan_load(reader, qwen4_load(false)); }
     // Qwen4-35B-A3B Dense8's default route takes --a8-activations' routes (models::qwen4::resolve_a8_activations), read
     // from the stored formats the plan binds (config.json does not say them); the plan is redone with the load options
     // that follow (the attention parents' 8-bit copies), and the resolved options (Engine::options()) keep it.
@@ -566,7 +577,12 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // models::qwen4::A8Routes), from the stored formats: a --fast-path candidate or an --a8-activations that does
     // not apply is refused before any weight is read, by a start and by Engine::plan alike.
     const models::qwen4::FastPathSelection fast =
-        models::qwen4::select_fast_paths(plan.config(), plan.has_output_head_screen(), options);
+        models::qwen4::select_fast_paths(plan.config(), plan.head_screen_available(), options);
+    // The selection reads whether the head can be screened; the load gate above fits the screen where the path runs.
+    // The two must agree: a selected path without its screen would run the screened head on nothing.
+    if (fast.selected(FastPath::ScreenedLmHead) && !plan.has_output_head_screen()) {
+        throw std::logic_error("Qwen4: screened-lm-head is selected but the plan neither binds nor fits the LM head's screen");
+    }
     const models::qwen4::A8Routes a8 = options.a8_activations
                                                ? models::qwen4::a8_activation_routes(plan.config(), fast)
                                                : models::qwen4::A8Routes{};

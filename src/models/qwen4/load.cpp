@@ -569,7 +569,8 @@ struct LoadPlan::Impl {
     // LoadOptions::lora: the adapter, bound to the stored layers at planning so a refused one fails before the weights
     // load.
     std::optional<LoraBinding> lora;
-    bool fit_head_screen = false; // fits_head_screen: Parameters fit the LM head's screen at load
+    bool fit_head_screen      = false; // fits_head_screen: Parameters fit the LM head's screen at load
+    bool fittable_head_screen = false; // fits_head_screen with LoadOptions::fit_lm_head_screen set
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -600,6 +601,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 bool LoadPlan::has_output_head_screen() const {
     return impl_->weights.output_head_screen.valid() || impl_->fit_head_screen;
 }
+
+bool LoadPlan::head_screen_available() const { return has_output_head_screen() || impl_->fittable_head_screen; }
 
 std::uint64_t LoadPlan::fitted_head_screen_bytes() const {
     if (!impl_->fit_head_screen) { return 0; }
@@ -887,6 +890,12 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             const auto& tensor = reader.directory().tensor(head_parts.front().object);
             out->fit_head_screen =
                 fits_head_screen(options, stored, artifact::parse_format(tensor.format),
+                                 artifact::parse_layout(tensor.layout), out->config.text.vocab_size,
+                                 out->config.text.hidden_size);
+            LoadOptions fit        = options;
+            fit.fit_lm_head_screen = true;
+            out->fittable_head_screen =
+                fits_head_screen(fit, stored, artifact::parse_format(tensor.format),
                                  artifact::parse_layout(tensor.layout), out->config.text.vocab_size,
                                  out->config.text.hidden_size);
         }
