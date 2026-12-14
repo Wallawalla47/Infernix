@@ -77,7 +77,10 @@ def token_domain(
 ) -> tuple[int, tuple[int, ...]]:
     ids: dict[int, str] = {}
     special: dict[int, bool] = {}
+    spellings: dict[str, int] = {}
 
+    # An added token may restate a vocabulary entry of the same ID and spelling (it marks the entry
+    # special, as the reference tokenizer does); the runtime loader accepts exactly that overlap.
     def add(index: object, content: object) -> None:
         if (
             type(index) is not int
@@ -89,6 +92,10 @@ def token_domain(
             )
         if index in ids and ids[index] != content:
             raise ValueError(f"tokenizer resources disagree about token {index}")
+        if spellings.setdefault(content, index) != index:
+            raise ValueError(
+                f"token spelling {content!r} maps to IDs {spellings[content]} and {index}"
+            )
         ids[index] = content
 
     def add_special(index: int, token: dict) -> None:

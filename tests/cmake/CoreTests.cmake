@@ -188,6 +188,11 @@ infernix_add_test(infernix_json_object_text_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_json_object_text.cpp"
   LIBRARIES infernix_grammar infernix::json)
 
+# The tokenizer's added-token matching, vocabulary overlays and NFC-seam boundaries (RX-284, RX-285, RX-286).
+infernix_add_test(infernix_tokenizer_added_tokens_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_tokenizer_added_tokens.cpp"
+  LIBRARIES infernix_text infernix::json)
+
 add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)
 set_property(TEST infernix_cuda_stack_tool_test APPEND PROPERTY LABELS cpu)

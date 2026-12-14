@@ -88,6 +88,26 @@ def test_special_tokens_merge_both_resources_with_consistent_flags():
         token_domain(tokenizer, config, 4)
 
 
+def test_added_token_overlay_of_a_vocabulary_entry_matches_the_runtime_loader():
+    # The same synthetic vocabulary as tests/text/test_tokenizer_added_tokens.cpp (vocabulary_overlay).
+    vocab = {"a": 0, "b": 1, "c": 2}
+
+    def tokenizer(*added):
+        return {"model": {"vocab": vocab}, "added_tokens": list(added)}
+
+    # An exact overlay (same ID, same spelling) marks the entry special; both resources may say so.
+    assert token_domain(tokenizer({"id": 1, "content": "b", "special": True}), {}, 4) == (3, (1,))
+    config = {"added_tokens_decoder": {"2": {"content": "c", "special": True}}}
+    assert token_domain(tokenizer(), config, 4) == (3, (2,))
+    # A conflicting ID or spelling is rejected, as the runtime constructor does.
+    with pytest.raises(ValueError, match="disagree"):
+        token_domain(tokenizer({"id": 1, "content": "c", "special": True}), {}, 4)
+    with pytest.raises(ValueError, match="spelling"):
+        token_domain(tokenizer({"id": 3, "content": "b", "special": True}), {}, 4)
+    with pytest.raises(ValueError, match="spelling"):
+        token_domain(tokenizer(), {"added_tokens_decoder": {"3": {"content": "a"}}}, 4)
+
+
 def test_missing_added_tokens_decoder_is_built_from_added_tokens(tmp_path):
     tokenizer = {
         "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}},

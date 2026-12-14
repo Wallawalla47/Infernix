@@ -1,0 +1,143 @@
+// text::Tokenizer: added-token matching (leftmost-longest, as Hugging Face tokenizers 0.22.2), vocabulary overlays,
+// and the prompt-cache boundaries around an NFC composition seam (RX-284, RX-285, RX-286).
+
+#include "text/tokenizer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using infernix::text::BoundaryEncodedText;
+using infernix::text::Tokenizer;
+using Json = nlohmann::json;
+
+int failures = 0;
+
+void expect(bool condition, const std::string& what) {
+    if (!condition) {
+        std::cerr << "FAIL: " << what << '\n';
+        ++failures;
+    }
+}
+
+// GPT-2's byte-to-character table, so the vocabulary below holds one token per byte (ids 0..255).
+std::string utf8(int codepoint) {
+    std::string out;
+    if (codepoint < 0x80) {
+        out.push_back(static_cast<char>(codepoint));
+    } else {
+        out.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+        out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    }
+    return out;
+}
+
+Json byte_vocab() {
+    Json vocab = Json::object();
+    int extra  = 0;
+    for (int byte = 0; byte < 256; ++byte) {
+        const bool printable =
+            (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
+        vocab[utf8(printable ? byte : 256 + extra++)] = byte;
+    }
+    return vocab;
+}
+
+Json added(int id, const std::string& content, bool special = true) {
+    return {{"id", id},          {"content", content},    {"single_word", false}, {"lstrip", false},
+            {"rstrip", false},   {"normalized", false},   {"special", special}};
+}
+
+Tokenizer make(const Json& vocab, const Json& added_tokens, const Json& decoder = Json::object()) {
+    const std::string tokenizer_json =
+        Json{{"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", Json::array()}}},
+             {"added_tokens", added_tokens}}
+            .dump();
+    const std::string config_json = Json{{"added_tokens_decoder", decoder}}.dump();
+    return Tokenizer({.tokenizer_json         = tokenizer_json,
+                      .tokenizer_config_json  = config_json,
+                      .generation_config_json = R"({"eos_token_id":0})"});
+}
+
+bool rejected(const Json& vocab, const Json& added_tokens, const Json& decoder = Json::object()) {
+    try {
+        (void)make(vocab, added_tokens, decoder);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+void test_longest_added_token() {
+    // The shorter token has the lower ID; the reference matcher takes the longer one at the same start.
+    const Tokenizer tokenizer =
+        make(byte_vocab(), Json::array({added(256, "<x"), added(257, "<x>"), added(258, "<y>")}));
+    expect(tokenizer.encode("<x>") == std::vector<int>{257}, "longer added token lost to the lower ID");
+    expect(tokenizer.encode("a<x><y><x") == (std::vector<int>{97, 257, 258, 256}),
+           "leftmost-longest differs from the reference on mixed matches");
+    // A candidate that overlaps a literal span is not eligible; the shorter one still is.
+    const std::array<infernix::text::ByteSpan, 1> literal{{{2, 3}}};
+    expect(tokenizer.encode_with_boundaries("<x>", {}, {}, literal).input_ids ==
+               (std::vector<int>{256, '>'}),
+           "a longer added token overlapping a literal span was matched");
+}
+
+void test_vocabulary_overlay() {
+    // The same synthetic vocabulary as tests/convert/test_resources.py.
+    const Json vocab = {{"a", 0}, {"b", 1}, {"c", 2}};
+    const Tokenizer overlay = make(vocab, Json::array({added(1, "b")}));
+    expect(overlay.is_special_token(1) && !overlay.is_special_token(0),
+           "an exact overlay did not mark the vocabulary entry special");
+    const Tokenizer decoder_overlay =
+        make(vocab, Json::array(),
+             Json{{"2", {{"content", "c"}, {"single_word", false}, {"lstrip", false},
+                         {"rstrip", false}, {"normalized", false}, {"special", true}}}});
+    expect(decoder_overlay.is_special_token(2), "an added_tokens_decoder overlay was not applied");
+    expect(rejected(vocab, Json::array({added(1, "c")})), "an added token took another entry's ID");
+    expect(rejected(vocab, Json::array({added(3, "b")})), "an added token repeated a vocabulary spelling");
+    expect(rejected(vocab, Json::array({added(1, "b"), added(1, "b")})), "a duplicate added ID was accepted");
+}
+
+void test_seam_keeps_unrelated_boundaries() {
+    const Tokenizer tokenizer = make(byte_vocab(), Json::array());
+    // "Title. e" + COMBINING ACUTE + "x": NFC composes the acute into the e.
+    const std::string text = "Title. e\xCC\x81x";
+    const std::array<std::size_t, 2> plain{6, 10};
+    const std::array<std::size_t, 3> seam{6, 8, 10};
+    const BoundaryEncodedText before = tokenizer.encode_with_boundaries(text, plain);
+    const BoundaryEncodedText after  = tokenizer.encode_with_boundaries(text, seam);
+    expect(after.input_ids == tokenizer.encode(text) && before.input_ids == after.input_ids,
+           "a requested seam changed the encoded IDs");
+    expect(before.boundaries[0].exact_frontier == 6 && before.boundaries[1].exact_frontier == 9,
+           "the fixture's own boundaries are not the expected frontiers");
+    expect(!after.boundaries[1].exact_frontier, "a marker inside a composition has an exact frontier");
+    for (const std::size_t pair : {std::size_t{0}, std::size_t{1}}) {
+        const auto& want = before.boundaries[pair];
+        const auto& got  = after.boundaries[pair == 0 ? 0 : 2];
+        expect(got.exact_frontier == want.exact_frontier && got.stable_frontier == want.stable_frontier,
+               "a marker outside the composition window changed with an unrelated seam");
+    }
+    expect(after.boundaries[1].stable_frontier <= after.boundaries[2].stable_frontier,
+           "the seam's stable frontier exceeds a later boundary's");
+}
+
+} // namespace
+
+int main() {
+    for (void (*test)() :
+         {test_longest_added_token, test_vocabulary_overlay, test_seam_keeps_unrelated_boundaries}) {
+        try {
+            test();
+        } catch (const std::exception& error) {
+            std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
+            ++failures;
+        }
+    }
+    return failures == 0 ? 0 : 1;
+}

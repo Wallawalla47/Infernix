@@ -282,6 +282,15 @@ int parse_added_token_decoder_id(std::string_view key, std::string_view label) {
     return static_cast<int>(parsed);
 }
 
+// An added token whose id and spelling are exactly a vocabulary entry marks that entry (the reference
+// tokenizer allows it); any other overlap of an id or a spelling is a conflicting mapping.
+bool is_vocab_overlay(const AddedToken& token, const std::unordered_set<int>& occupied_vocab_ids,
+                      const std::unordered_map<std::string, int>& occupied_vocab_tokens) {
+    if (!occupied_vocab_ids.contains(token.id)) { return false; }
+    const auto found = occupied_vocab_tokens.find(token.content);
+    return found != occupied_vocab_tokens.end() && found->second == token.id;
+}
+
 std::vector<AddedToken>
 load_added_tokens(const Json& root, std::string_view label, std::vector<std::string>& id_to_token,
                   const std::unordered_set<int>& occupied_vocab_ids,
@@ -295,7 +304,9 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
         AddedToken token = parse_added_token(item, label);
         validate_supported_added_token(token, label);
         const auto index = static_cast<std::size_t>(token.id);
-        if (occupied_vocab_ids.contains(token.id)) {
+        const bool overlay =
+            is_vocab_overlay(token, occupied_vocab_ids, occupied_vocab_tokens);
+        if (occupied_vocab_ids.contains(token.id) && !overlay) {
             throw std::invalid_argument("field added_tokens overlaps existing id in " +
                                         std::string(label));
         }
@@ -303,7 +314,7 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
             throw std::invalid_argument("field added_tokens has duplicate id in " +
                                         std::string(label));
         }
-        if (occupied_vocab_tokens.contains(token.content) ||
+        if ((occupied_vocab_tokens.contains(token.content) && !overlay) ||
             !seen_added_contents.emplace(token.content, token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
@@ -349,19 +360,20 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
             }
             continue;
         }
-        if (occupied_vocab_ids.contains(id)) {
+        const bool overlay = is_vocab_overlay(token, occupied_vocab_ids, occupied_vocab_tokens);
+        if (occupied_vocab_ids.contains(id) && !overlay) {
             throw std::invalid_argument("added_tokens_decoder overlaps vocabulary id " +
                                         std::to_string(id));
         }
         if (token_by_content.contains(token.content) ||
-            occupied_vocab_tokens.contains(token.content)) {
+            (occupied_vocab_tokens.contains(token.content) && !overlay)) {
             throw std::invalid_argument("conflicting added-token content mapping for " +
                                         token.content);
         }
 
         const auto index = static_cast<std::size_t>(id);
         if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        if (!id_to_token[index].empty()) {
+        if (!overlay && !id_to_token[index].empty()) {
             throw std::invalid_argument("duplicate tokenizer mapping for id " + std::to_string(id));
         }
         id_to_token[index] = token.content;
@@ -915,21 +927,47 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         independently_normalized += normalize(text.substr(raw_begin));
     }
 
+    std::vector<bool> split_seam(boundaries.size(), false);
     if (independently_normalized != normalized) {
-        // A requested marker splits a canonical-composition sequence. The full token stream stays
-        // authoritative; conservatively retain only the preceding added-token/ordinary boundary.
-        for (const IndexedByteBoundary boundary : boundaries) {
-            const std::size_t local = boundary.offset - text_offset;
-            if (local == 0 || local == text.size()) {
-                const std::size_t frontier = local == 0 ? token_base : token_end;
-                encoded.boundaries[boundary.index] =
-                    TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
-            } else {
-                encoded.boundaries[boundary.index] = TokenBoundaryResult{
-                    .exact_frontier = std::nullopt, .stable_frontier = token_base};
+        // Some requested marker splits a canonical-composition sequence. An ASCII character is a
+        // starter that composes with nothing before it, so NFC splits exactly in front of one. A
+        // marker is checked only inside its window between the ASCII characters around it; every
+        // other marker maps through the whole-text normalization as usual.
+        const auto ascii_at = [&](std::size_t at) {
+            return static_cast<unsigned char>(text[at]) < 0x80U;
+        };
+        std::size_t base_raw  = 0;
+        std::size_t base_norm = 0;
+        for (std::size_t request = 0; request < boundaries.size(); ++request) {
+            const std::size_t raw = boundaries[request].offset - text_offset;
+            const bool hard       = raw == 0 || raw == text.size() || ascii_at(raw);
+            std::size_t window_begin = raw;
+            if (!hard) {
+                window_begin = base_raw;
+                for (std::size_t at = raw; at > base_raw;) {
+                    if (ascii_at(--at)) {
+                        window_begin = at;
+                        break;
+                    }
+                }
             }
+            if (window_begin != base_raw) {
+                base_norm += normalize(text.substr(base_raw, window_begin - base_raw)).size();
+                base_raw = window_begin;
+            }
+            if (hard) {
+                normalized_boundaries[request] = base_norm;
+                continue;
+            }
+            std::size_t window_end = raw;
+            while (window_end < text.size() && !ascii_at(window_end)) { ++window_end; }
+            const std::string left  = normalize(text.substr(base_raw, raw - base_raw));
+            const std::string right = normalize(text.substr(raw, window_end - raw));
+            const bool joined =
+                normalize(text.substr(base_raw, window_end - base_raw)) == left + right;
+            split_seam[request]            = !joined;
+            normalized_boundaries[request] = joined ? base_norm + left.size() : base_norm;
         }
-        return true;
     }
 
     std::size_t token_cursor    = 0;
@@ -947,8 +985,9 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
             ++word_cursor;
         }
         const bool exact =
-            normalized_boundary == 0 ||
-            (token_cursor != 0 && token_ends[token_cursor - 1] == normalized_boundary);
+            !split_seam[request] &&
+            (normalized_boundary == 0 ||
+             (token_cursor != 0 && token_ends[token_cursor - 1] == normalized_boundary));
         const std::size_t frontier                    = token_base + token_cursor;
         encoded.boundaries[boundaries[request].index] = TokenBoundaryResult{
             .exact_frontier  = exact ? std::optional<std::size_t>(frontier) : std::nullopt,
@@ -989,6 +1028,14 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         if (!content.empty()) {
             added_token_candidates_[static_cast<unsigned char>(content.front())].push_back(index);
         }
+    }
+    // Leftmost-longest, as the reference matcher: the first eligible candidate is the longest.
+    for (auto& candidates : added_token_candidates_) {
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [&](std::size_t lhs, std::size_t rhs) {
+                             return added_tokens_[lhs].content.size() >
+                                    added_tokens_[rhs].content.size();
+                         });
     }
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());
