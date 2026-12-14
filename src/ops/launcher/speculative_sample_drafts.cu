@@ -48,8 +48,13 @@ __global__ void speculative_sample_sparse_drafts_kernel(const std::int32_t* rows
     }
     const int ranks = cfg.top_k > 0 && cfg.top_k < count ? cfg.top_k : count;
     // The weights are recomputed per pass (at most 16 each) rather than held in a local array.
+    // exp((lp_j - lp_0) / T): a tie weighs 1 at any positive T, also where 1 / T overflows (a subnormal T), whose product
+    // with a tie's zero difference was NaN and made every q NaN (RX-127, 2026-12-14); every other weight keeps its bits.
     const float inverse = 1.0F / cfg.temperature;
-    const auto weight   = [&](int j) { return __expf((lp[j] - lp[0]) * inverse); };
+    const auto weight   = [&](int j) {
+        const float difference = lp[j] - lp[0];
+        return difference == 0.0F ? 1.0F : __expf(difference * inverse);
+    };
     float total         = 0.0F;
     for (int j = 0; j < ranks; ++j) { total += weight(j); }
     const float floor  = cfg.min_p > 0.0F ? cfg.min_p : -1.0F; // weight(0) == 1

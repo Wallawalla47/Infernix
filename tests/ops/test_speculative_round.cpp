@@ -2725,6 +2725,52 @@ int sample_sparse_drafts_case() {
         failures += d_drafts.verify_guards("sample_sparse_drafts tail drafts");
         failures += d_q.verify_guards("sample_sparse_drafts tail q");
     }
+    // Tiny temperatures (RX-127): two tied leaders, the rest 0.5 and 3 below, at T 1e-30 (1 / T finite) and at
+    // subnormal T 1e-40 and 1e-45 (1 / T infinite). The law is the leaders' alone, q = 0.5 each and 0 for the rest, and
+    // the draft one of the two; an infinite 1 / T times a tie's zero difference made every q NaN.
+    {
+        constexpr int n = 6;
+        const float temperatures[] = {1e-30F, 1e-40F, 1e-45F};
+        constexpr int T = static_cast<int>(sizeof(temperatures) / sizeof(temperatures[0]));
+        std::vector<std::int32_t> rows(n * T), positions(T);
+        std::vector<float> lp(n * T);
+        std::vector<ops::SamplingConfig> configs(T);
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < n; ++j) {
+                rows[t * n + j] = j;
+                lp[t * n + j]   = j < 2 ? -0.25F : (j < 4 ? -0.75F : -3.25F);
+            }
+            positions[t]           = 77 + t;
+            configs[t].temperature = temperatures[t];
+            configs[t].top_k       = 0;
+            configs[t].top_p       = 1.0F;
+            configs[t].min_p       = 0.0F;
+            configs[t].seed        = 5 + t;
+        }
+        DeviceBuffer d_rows = to_device(rows), d_lp = to_device(lp), d_positions = to_device(positions),
+                     d_configs = to_device(configs);
+        GuardedDeviceBuffer d_drafts(4ULL * T), d_candidates(4ULL * S * T), d_q(4ULL * S * T);
+        Tensor r(d_rows.p, DType::I32, {n, T}), l(d_lp.p, DType::FP32, {n, T}), p(d_positions.p, DType::I32, {T});
+        Tensor drafts(d_drafts.data(), DType::I32, {T}), candidates(d_candidates.data(), DType::I32, {S, T});
+        Tensor q(d_q.data(), DType::FP32, {S, T}), none;
+        ops::speculative_sample_sparse_drafts(r, l, nullptr, static_cast<const ops::SamplingConfig*>(d_configs.p), p,
+                                              kDraw, drafts, candidates, q, none, context.stream);
+        context.synchronize();
+        const auto got_drafts = read<std::int32_t>(d_drafts, T);
+        const auto got_q      = read<float>(d_q, S * T);
+        for (int t = 0; t < T; ++t) {
+            bool ok = got_drafts[t] == 0 || got_drafts[t] == 1;
+            for (int j = 0; j < S; ++j) { ok = ok && got_q[t * S + j] == (j < 2 ? 0.5F : 0.0F); }
+            if (!ok) {
+                ++failures;
+                std::cerr << "sample_sparse_drafts tiny temperature " << temperatures[t] << ": q " << got_q[t * S]
+                          << ", " << got_q[t * S + 1] << ", " << got_q[t * S + 2] << ", draft " << got_drafts[t]
+                          << " (want 0.5, 0.5, 0 and draft 0 or 1)\n";
+            }
+        }
+        failures += d_drafts.verify_guards("sample_sparse_drafts tiny-temperature drafts");
+        failures += d_q.verify_guards("sample_sparse_drafts tiny-temperature q");
+    }
     // Frequencies: 8 identical columns at consecutive positions, 2,500 launches.
     {
         constexpr int T = 8, n = 6, launches = 2500;

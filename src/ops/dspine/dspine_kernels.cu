@@ -334,8 +334,11 @@ __global__ void path_walk_kernel(DSpinePathArgs a) {
             const float temperature = config.temperature;
             const float logit_max   = maximum / scale / temperature;
             // A scaled maximum that is not finite (a temperature so low that the quotient overflows) takes the weights
-            // from the differences, an exact tie weighing 1, as sampling_normalize_support does (RX-09, 2026-12-13);
-            // a finite one keeps this arithmetic and its bits.
+            // from the differences, an exact tie weighing 1 (RX-09, 2026-12-13). A finite one keeps this arithmetic and
+            // its bits: the maximum's own quotient is the one subtracted, so the leading weight is exactly 1 and a tie's
+            // too, and the other quotients' rounding is of the size of the edges' own FP32 rounding over T. (The capped
+            // sampler centres from |v / T| >= 2^16 instead, RX-113: its fused product kept each logit's quotient exact
+            // beside a rounded maximum, which at such magnitudes could leave every weight 0.)
             const bool centred = !isfinite(logit_max);
             const float weight = !(slot && edge > -CUDART_INF_F) ? 0.0F
                                  : centred ? expf((edge - maximum) / scale / temperature)
