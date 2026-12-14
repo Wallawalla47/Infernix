@@ -1296,8 +1296,16 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     const int stride     = batch.block_tables.ne[0];
     const auto* rows     = static_cast<const std::int32_t*>(batch.table_rows.data);
     const auto* pos      = static_cast<const std::int32_t*>(batch.positions.data);
-    detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
-                       {ws.selected, ws.counts}, stream, layer.spaces);
+    if (batch.context_bound > 0 && batch.context_bound / geometry.ratio <= top_blocks) {
+        // Every column attends densely (candidates RX-188): the selector would write count -1 for each, as it does
+        // wherever (position + 1) / ratio <= budget / ratio, and the host's bound on position + 1 shows that holds for
+        // all. One fill of the counts replaces its key-norm, screen and select launches. Only an eager call knows
+        // such a bound (context_bound), so no reusable graph depends on its first positions.
+        CUDA_CHECK(cudaMemsetAsync(ws.counts, 0xFF, sizeof(std::int32_t) * static_cast<std::size_t>(columns), stream));
+    } else {
+        detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
+                           {ws.selected, ws.counts}, stream, layer.spaces);
+    }
     // Calls this kernel would run unsplit take the Tensor Core prompt route (qsa_prompt.h): the same
     // width-invariance class, so a column's bits still do not depend on its call's width there.
     const int splits = attention_splits(columns, geometry);

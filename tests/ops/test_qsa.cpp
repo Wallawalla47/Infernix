@@ -1361,6 +1361,23 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     synchronize("attention");
     const auto got = t::from_device_bf16(dout, static_cast<std::size_t>(kD) * kHeads * columns);
     const std::string tag = std::string("qsa_attention ") + storage_name(storage) + " " + c.name;
+    // An eager call's bound on position + 1 (candidates RX-188): a call whose columns all attend densely fills the
+    // counts instead of selecting, and every call gives the same bits with its bound as without, over a workspace
+    // poisoned first (stale counts cannot pass).
+    {
+        ops::QsaBatch bounded = batch;
+        bounded.context_bound = *std::max_element(positions.begin(), positions.end()) + 1;
+        t::cuda_check(cudaMemset(workspace.p, 0x5A, workspace_bytes), "poison the workspace");
+        DeviceBuffer dbound(static_cast<std::size_t>(kD) * kHeads * columns * 2);
+        Tensor bound_out(dbound.p, DType::BF16, {kD, kHeads, columns});
+        ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads, columns}),
+                           Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, bounded, kGeometry,
+                           1.0F / 16.0F, max_context, workspace.p, workspace_bytes, bound_out, nullptr);
+        synchronize("attention, bounded");
+        const std::size_t n = static_cast<std::size_t>(kD) * kHeads * columns;
+        expect(download<std::uint16_t>(dbound, n) == download<std::uint16_t>(dout, n),
+               tag + ": the call's context bound gives the same bits");
+    }
     // The prompt kernel's split stage and its combined gather give the same bits (calls off the one-stage
     // prompt route run the same kernel either way).
     {
@@ -2471,6 +2488,8 @@ void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
                                    {"prefill W=40 B=1", 40, {5000}},
                                    {"prompt W=256 B=1 dense", 256, {0}},
                                    {"prompt W=300 B=1 boundary", 300, {1901}},
+                                   {"prompt W=150 B=1 dense to 2050", 150, {1901}},
+                                   {"prompt W=151 B=1 first sparse 2051", 151, {1901}},
                                    {"prompt W=256 B=2 selected", 256, {6001, 9013}},
                                    {"prompt W=257 B=1 selected", 257, {4093}},
                                    {"prompt W=86 B=1 selected", 86, {7000}},
