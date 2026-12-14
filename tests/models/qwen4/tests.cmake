@@ -236,6 +236,11 @@ infernix_add_test(infernix_qwen4_dynamic_ablation_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation.cpp"
   LIBRARIES infernix_model_runtime)
 
+# The CUDA graphs the startup capture leaves to their first use, as the KV top-up holds memory back (host only).
+infernix_add_test(infernix_qwen4_graph_first_use_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graph_first_use.cpp"
+  LIBRARIES infernix_model_runtime)
+
 # What a pause leaves in the prefix cache, as pause_replay_tokens prices it (host only).
 infernix_add_test(infernix_qwen4_prefix_pause_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_pause.cpp"

@@ -10,6 +10,7 @@
 // launches the same executable a first-use capture would have made.
 
 #include "models/qwen4/program/graph_set.h"
+#include "models/qwen4/program/graph_first_use.h"
 #include "models/qwen4/program/program_impl.h"
 
 #include <atomic>
@@ -185,16 +186,17 @@ void ProgramImpl::capture_graph_set() {
     }
     graph_set_.capturing  = false;
     graph_set_.at_startup = true;
-    // The graphs left to their first use: a one-row round's n-gram copy widths past its drafter's (above), each with
-    // the forward (and its screened one), the commit and the drafters' catch-up the widths the loop above takes have.
+    // The graphs left to their first use: a one-row round's n-gram copy widths past its drafter's (above), up to the
+    // chains' widest (graph_first_use.h).
     graph_set_.first_use = 0;
     if (max_width_ > 1 && !verified.empty() && verified.front().first == 1) {
-        for (std::int32_t W = verified.front().second + 1; W <= max_width_; ++W) {
-            graph_set_.first_use += 2U; // verify, commit
-            if (screened_head_ && W <= ops::kScreenedHeadMaxColumns) { ++graph_set_.first_use; }
-            if (mtp_) { ++graph_set_.first_use; }
-            if (mtp_ && dflash2_) { ++graph_set_.first_use; }
-        }
+        graph_set_.first_use = first_use_graphs({.drafter_width    = verified.front().second,
+                                                 .chain_width      = chain_width_,
+                                                 .max_width        = max_width_,
+                                                 .screened         = screened_head_,
+                                                 .screened_columns = ops::kScreenedHeadMaxColumns,
+                                                 .mtp              = mtp_,
+                                                 .dflash2          = dflash2_});
     }
     const VramSnapshot after          = vram_->query();
     const GraphMemoryReading reading  = graph_memory(before, after, options_.resident_experts);
