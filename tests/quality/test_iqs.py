@@ -30,7 +30,7 @@ def write_arm(directory: Path, name: str, kl: np.ndarray, flip: np.ndarray, dnll
         lines.append(f"{first + i // per},-1,{i % per + 1},{float(kl[i]):.9g},0.95,{int(flip[i])},{float(dnll[i]):.9g}")
     Path(str(prefix) + ".positions.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
     meta = {"route": route, "kv_dtype": "bf16", "reference": str(reference), "nonfinite": nonfinite,
-            "load": {"fast_paths": ["prompt-pv8"]}}
+            "load": {"fast_paths": ["prompt-pv8"]}, "rows": int(kl.size)}
     Path(str(prefix) + ".json").write_text(json.dumps(meta), encoding="utf-8")
     return prefix
 
@@ -257,3 +257,104 @@ def test_clipped_kl_catches_a_typical_position_error_a_heavy_tailed_floor_hides(
     decision = iqs.decide(iqs.load_arm(arm), FAST, iqs.floor_of(twin))
     failing = {c["name"] for c in decision["criteria"] if not c["passed"]}
     assert failing == {"C4 clipped KL"}, decision["criteria"]
+
+
+# Candidates RX-75: an incomplete or repeated run is unusable, never a smaller one. Eight prefill windows of ten
+# positions with a KL of 1 at the final position only (no flips, no NLL change), against a zero noise floor: the whole
+# run fails; without its final row, or with the row before it repeated in its place, it passed before.
+ZERO_FLOOR = {m: 0.0 for m in iqs.METRICS}
+
+
+def rows_of(prefix: Path) -> list[str]:
+    return Path(str(prefix) + ".positions.csv").read_text(encoding="utf-8").splitlines()
+
+
+def write_rows(prefix: Path, lines: list[str]) -> None:
+    Path(str(prefix) + ".positions.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def final_row_arm(directory: Path) -> Path:
+    kl = np.zeros(80)
+    kl[-1] = 1.0
+    return write_arm(directory, "arm", kl, np.zeros(80), np.zeros(80), windows=8)
+
+
+def test_the_whole_run_fails(tmp_path: Path) -> None:
+    decision = iqs.decide(iqs.load_arm(final_row_arm(tmp_path)), iqs.POLICY, ZERO_FLOOR)
+    assert not decision["passed"] and decision["positions"] == 80
+
+
+def test_a_missing_final_row_is_unusable(tmp_path: Path) -> None:
+    arm = final_row_arm(tmp_path)
+    write_rows(arm, rows_of(arm)[:-1])
+    with pytest.raises(iqs.Unusable, match="holds 79 rows, its metadata declares 80"):
+        iqs.load_arm(arm)
+
+
+def test_a_repeated_row_is_unusable(tmp_path: Path) -> None:
+    arm = final_row_arm(tmp_path)
+    lines = rows_of(arm)
+    write_rows(arm, lines[:-1] + [lines[-2]])
+    with pytest.raises(iqs.Unusable, match="window 7 segment -1 position 9 appears twice"):
+        iqs.load_arm(arm)
+
+
+def test_an_interrupted_rerun_is_unusable(tmp_path: Path) -> None:
+    # A rerun cut short: half its rows beside the earlier run's metadata (infernix-certify now removes that metadata
+    # when it starts writing rows, so the arm is missing instead).
+    arm = final_row_arm(tmp_path)
+    write_rows(arm, rows_of(arm)[:41])
+    with pytest.raises(iqs.Unusable, match="holds 40 rows"):
+        iqs.load_arm(arm)
+    Path(str(arm) + ".json").unlink()
+    with pytest.raises(iqs.Unusable, match="missing arm"):
+        iqs.load_arm(arm)
+
+
+def test_a_gap_a_late_start_and_a_bad_header_are_unusable(tmp_path: Path) -> None:
+    arm = final_row_arm(tmp_path)
+    lines = rows_of(arm)
+    meta_path = Path(str(arm) + ".json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["rows"] = 79
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    write_rows(arm, lines[:5] + lines[6:])  # window 0 position 5 missing
+    with pytest.raises(iqs.Unusable, match="window 0 segment -1 lacks the positions before 6"):
+        iqs.load_arm(arm)
+    write_rows(arm, [lines[0]] + lines[2:])  # window 0 starts at position 2
+    with pytest.raises(iqs.Unusable, match="prefill window 0 starts at position 2"):
+        iqs.load_arm(arm)
+    meta["rows"] = 80
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    write_rows(arm, ["window,position,segment,kl,top_mass,flip,dnll"] + lines[1:])
+    with pytest.raises(iqs.Unusable, match="header"):
+        iqs.load_arm(arm)
+    write_rows(arm, [lines[0]] + [line.replace("0,-1,1,", "0,-1,1.5,", 1) for line in lines[1:]])
+    with pytest.raises(iqs.Unusable, match="not an integer"):
+        iqs.load_arm(arm)
+
+
+def test_decode_segments_hold_the_run_s_tokens(tmp_path: Path) -> None:
+    # A decode arm: windows of two segments (starts 20 and 60) of eight forced tokens each.
+    prefix = write_arm(tmp_path, "decode", np.zeros(16 * 8), np.zeros(16 * 8), np.zeros(16 * 8), windows=8)
+    lines = ["window,segment,position,kl,top_mass,flip,dnll"]
+    for w in range(8):
+        for segment, start in enumerate((20, 60)):
+            lines += [f"{w},{segment},{start + k},0.001,0.95,0,0" for k in range(8)]
+    write_rows(prefix, lines)
+    meta_path = Path(str(prefix) + ".json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) | {"arm": "decode", "decode_tokens": 8, "rows": 128}
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    assert iqs.load_arm(prefix).kl.size == 128
+    meta["decode_tokens"] = 9  # the run forced nine tokens a segment: every segment here is short
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(iqs.Unusable, match="window 0 segment 0 holds 8 positions, not the run's 9"):
+        iqs.load_arm(prefix)
+
+
+def test_a_position_past_the_scored_list_is_unusable(tmp_path: Path) -> None:
+    # Each window holds ten positions; a list that knows only eight of them is for other windows, not a mask.
+    arm = final_row_arm(tmp_path)
+    assert iqs.load_arm(arm, write_scored(tmp_path / "ok.json", {w: (10, [[1, 10]]) for w in range(8)})).kl.size == 80
+    with pytest.raises(iqs.Unusable, match="past the 8 positions"):
+        iqs.load_arm(arm, write_scored(tmp_path / "short.json", {w: (8, [[1, 8]]) for w in range(8)}))

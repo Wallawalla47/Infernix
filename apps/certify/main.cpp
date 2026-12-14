@@ -546,11 +546,17 @@ bool selected(const Options& options, std::uint32_t window) {
            std::find(options.windows.begin(), options.windows.end(), window) != options.windows.end();
 }
 
-// One row per compared position: the arm's per-position output tools/quality/iqs.py reads.
+// One row per compared position: the arm's per-position output tools/quality/iqs.py reads. The arm's metadata (its
+// row count) is written only after finish() has the rows on disk, and a stale one is removed when the rows start: a
+// write that fails or a rerun cut short leaves rows without metadata, which iqs.py refuses (candidates RX-75: the
+// metadata could be written beside rows still buffered, or an old run's beside a new run's partial rows).
 struct RowWriter {
+    std::filesystem::path path;
     std::ofstream out;
     std::uint64_t rows = 0, nonfinite = 0;
-    explicit RowWriter(const std::filesystem::path& path) : out(path) {
+    RowWriter(const std::filesystem::path& rows_path, const std::filesystem::path& metadata_path) : path(rows_path) {
+        std::filesystem::remove(metadata_path);
+        out.open(rows_path);
         if (!out) { throw std::runtime_error("cannot write " + path.string()); }
         out << "window,segment,position,kl,top_mass,flip,dnll\n" << std::setprecision(9);
     }
@@ -559,6 +565,12 @@ struct RowWriter {
         out << window << ',' << segment << ',' << position << ',' << d.kl << ',' << d.reference_top_mass << ','
             << (d.top1_match ? 0 : 1) << ',' << d.delta_nll << '\n';
         ++rows;
+    }
+    void finish() {
+        out.flush();
+        const bool written = static_cast<bool>(out);
+        out.close();
+        if (!written || out.fail()) { throw std::runtime_error("cannot write " + path.string()); }
     }
 };
 
@@ -587,7 +599,8 @@ int run_reference(const Options& options) {
                                                                                 .top_k     = kTop});
     std::optional<RowWriter> compare_rows;
     if (!options.references.empty()) {
-        compare_rows.emplace(std::filesystem::path(options.out.string() + ".compare.positions.csv"));
+        compare_rows.emplace(std::filesystem::path(options.out.string() + ".compare.positions.csv"),
+                             std::filesystem::path(options.out.string() + ".compare.json"));
     }
     json window_list = json::array();
     for (std::size_t w = 0; w < windows.size(); ++w) {
@@ -624,6 +637,7 @@ int run_reference(const Options& options) {
     }
     writer.finish();
     if (compare_rows) {
+        compare_rows->finish();
         json compare         = provenance(options, &corpus);
         compare["arm"]       = "design_error";
         compare["route"]     = "design";
@@ -777,7 +791,8 @@ int run_prefill(const Options& options) {
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows);
-    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
+    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
+                   std::filesystem::path(options.out.string() + ".json"));
     for (std::size_t w = 0; w < windows.size(); ++w) {
         if (!selected(options, windows[w].index)) { continue; }
         const perplexity::ReferenceWindow& ref = references[w];
@@ -795,6 +810,7 @@ int run_prefill(const Options& options) {
         }
         std::cerr << "prefill window " << w + 1 << "/" << windows.size() << '\n';
     }
+    rows.finish();
     json meta                = provenance(options, &corpus);
     meta["arm"]              = "prefill";
     meta["route"]            = options.lossless ? (options.noise_seed != 0 ? "noise_twin" : (options.design ? "design" : "lossless"))
@@ -928,7 +944,8 @@ int run_decode(const Options& options) {
         }
     }
 
-    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
+    RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
+                   std::filesystem::path(options.out.string() + ".json"));
     std::uint64_t reused = 0, underflows = 0;
     double prefill_seconds = 0, decode_seconds = 0;
     for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -955,6 +972,7 @@ int run_decode(const Options& options) {
                                                      static_cast<float>(std::log(std::max(static_cast<double>(draw.mass), 1.0e-37)))));
         }
     }
+    rows.finish();
     const infernix::RuntimeStats stats = engine.runtime_stats();
     json meta                    = provenance(options, &corpus);
     meta["arm"]                  = "decode";
