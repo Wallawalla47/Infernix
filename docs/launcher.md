@@ -418,6 +418,8 @@ Downloads run one repository at a time, each file in 64 MiB pieces over several 
 resumes where it stopped (a piece counts as done once it is on the disk). A finished file is checked
 against Hugging Face's hash (an LFS file's SHA-256, else its git blob id) and renamed into place;
 the destination becomes a model folder and is scanned. A Hugging Face token (settings, `HF_TOKEN`, or the `huggingface-cli login` token file) is sent for gated repositories.
+A file's `.part` and its record belong to one job: a download of a file that another unfinished job (queued,
+running, paused or failed) already holds is refused, and cancelling a job never removes another job's partial files.
 
 ## Ablation
 
@@ -550,7 +552,8 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   2. **Model routes**: patterns over the requested name, case-insensitive with `*` wildcards, each
      to a configuration or to the loaded model (else the default model); the first match wins. For
      example `claude-*` → `Qwen3.8-Flash-Next`, so Claude Code's own model names need no setting
-     in the tool. A route to a configuration that no longer exists is skipped.
+     in the tool. A route to a configuration that no longer exists is skipped: the first matching
+     route that has a target applies, so a later route (or the rules below) still serves the name.
   3. The name itself: a configuration's model id or id (case-insensitive), else an artifact's name,
      file name or default model id (its default configuration).
   4. An unknown name goes to the loaded model, else the default model (like `infernix-serve
@@ -563,7 +566,11 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   model takes no new requests; once its running requests finish (or after the drain timeout, which
   cancels them) it stops and the next model starts. They fail with HTTP 503 (Anthropic: 529
   `overloaded_error`) if the model does not load within the load timeout (`Retry-After: 10`: the load
-  goes on). **Load** in the UI queues the same way, or switches at once when asked to. Each switch
+  goes on). **Load** in the UI queues the same way, or switches at once when asked to. A switch that only
+  requests asked for is dropped when the last of them has gone (each disconnected or timed out) before the
+  switch began: the loaded model is neither drained nor stopped for a client that left. A **Load** from the UI
+  stays queued without any request waiting. A load that is refused before the loaded model was stopped (the
+  model's files are incomplete, say) leaves the loaded model serving; nothing restarts it. Each switch
   that ends in a ready model logs its split as one event, for example `switched from A to B in 24.1 s
   (waited 2.3 s, 2.1 s of it draining; stopping A 1.4 s; starting B until ready 20.4 s)`, timed from
   the first request for B (or **Load**); its fields `total_s`, `wait_s`, `drain_s`, `stop_s`,
@@ -590,6 +597,11 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   client ignores the header, and clients that follow it both close a connection before the
   launcher does, rather than writing a request onto one it is closing. Each forwarded request takes
   its own connection to the server.
+- **Streams relay whole events.** Only complete server-sent-event records (up to a blank line) are passed on. A
+  server that ends its stream inside a record gives the client that record's predecessors, then one error event of
+  its own (`upstream_unavailable`), never the cut record with the error glued to it. A client that disconnects
+  from a running stream is recorded as `499 client disconnected` (failed in the request log), as one that leaves
+  before the first byte already was, and its request is cancelled in the server.
 - Every forwarded request carries `X-Infernix-Request-Label: launcher-<n>` (unless the client sent
   its own label), which ties the server's per-request figures to the launcher's record, and the
   answer carries `X-Infernix-Request-Id: <n>`.
@@ -650,11 +662,18 @@ and `meta.n_ctx`, which llama.cpp clients read. Generation goes through the `/v1
 **Chat** talks to a model through the launcher's own `/v1/chat/completions`, so it loads and
 switches models like any client. The chats are listed in a sidebar (a sheet on narrow screens):
 new, rename, delete; each is kept in `chats/` with its model, options and messages and reopens
-where it was. A chat's model is a configuration, or **Loaded model** (whatever is loaded).
+where it was. A chat's model is a configuration, or **Loaded model** (whatever is loaded). Every stored chat
+carries a revision the launcher sets: a rename changes only the title, so turns another tab or browser saved
+meanwhile stay, and a save made from an older copy of a chat is refused (HTTP 409) instead of replacing the newer
+one; the page then offers to load the stored chat or to keep its copy. A chat that cannot be deleted from the disk
+is reported as an error and stays in the list. A save that is rejected (a title that is not text, say) leaves the
+stored chat as it was.
 
 - Replies stream as Markdown (tables, task lists, maths, highlighted code with a copy button); a
   model's thinking (`reasoning_content`) shows as a collapsible block. **Stop** ends the request;
-  a reply can be regenerated and a message edited and sent again.
+  a reply can be regenerated and a message edited and sent again. A reply ends with the server's `[DONE]`: a
+  connection that closes before it keeps what arrived, marked as cut short; a reply that failed (or was cut short)
+  stays visible but is not sent back to the model as history, while one you stopped is.
 - Images (PNG, JPEG, WebP, GIF, up to 20 MB each) are attached, pasted or dropped onto the chat and
   sent as `image_url` parts. A configuration takes images only when its parameters include
   `--vision` (and the artifact has a vision tower); otherwise the chat says so before sending.
@@ -686,11 +705,17 @@ records (a crash) are not counted.
 
 **Settings → Updates**.
 
-**Models**: for every model downloaded through the launcher, the launcher compares the revision and
-file hashes it downloaded with the repository on Hugging Face (two minutes after starting, then
-every 6 hours, or **Check now**) and lists the changed files with their size. **Update** downloads
-just those files over the old ones (a model loaded from that folder must be unloaded first); a
-model the launcher did not download is not checked.
+**Models**: for every model downloaded through the launcher, the launcher compares each installed file
+with the repository on Hugging Face (two minutes after starting, then every 6 hours, or **Check now**) and
+lists the changed files with their size. A file's installed copy is its newest finished download, over all the
+downloads of that repository into the folder, so an update of some files does not stop the others being checked;
+files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size.
+**Update** downloads exactly the listed files at the commit the check saw (not at `main` as it is by then), into
+the same folder (a model loaded from that folder must be unloaded first), and replaces the installed files only
+once all of them are downloaded and checked: a file that fails, a pause or a cancel leaves the installed model
+as it was, and a failed rename while installing puts the files already replaced back. While it waits, the files
+show as `staged`. An update of a LoRA adapter goes into the adapter's own folder. A model the launcher did not
+download is not checked.
 
 **Infernix** (Windows): the launcher compares its own build with the latest release on GitHub
 (`Wallawalla47/Infernix`) and shows the release notes. **Download** fetches the release zip and

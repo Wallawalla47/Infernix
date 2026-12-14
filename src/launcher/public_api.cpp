@@ -590,19 +590,19 @@ std::optional<std::string> Launcher::route_request(const std::string& name, std:
             return key;
         }
     }
-    if (const ModelRoute* route = match_route(settings.model_routes, name)) {
-        std::optional<std::string> key;
-        if (route->target == "loaded") {
-            key = loaded();
-            if (!key) { key = default_model(); }
-        } else {
-            std::lock_guard lock(library_mutex_);
-            if (find_config_locked(route->target)) { key = route->target; }
-        }
-        if (key) {
-            routed_by = "route";
-            return key;
-        }
+    // The first matching route whose target exists: a route to a configuration that was deleted is skipped.
+    if (std::optional<std::string> key =
+            route_target(settings.model_routes, name, [&](const ModelRoute& route) -> std::optional<std::string> {
+                if (route.target == "loaded") {
+                    std::optional<std::string> now = loaded();
+                    return now ? now : default_model();
+                }
+                std::lock_guard lock(library_mutex_);
+                if (find_config_locked(route.target)) { return route.target; }
+                return std::nullopt;
+            })) {
+        routed_by = "route";
+        return key;
     }
     if (std::optional<std::string> key = resolve_model(name)) {
         routed_by = "name";

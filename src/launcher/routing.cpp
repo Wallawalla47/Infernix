@@ -28,11 +28,13 @@ bool wildcard_match(std::string_view pattern, std::string_view text) {
     return p == pattern.size();
 }
 
-const ModelRoute* match_route(const std::vector<ModelRoute>& routes, std::string_view name) {
+std::optional<std::string> route_target(const std::vector<ModelRoute>& routes, std::string_view name,
+                                        const std::function<std::optional<std::string>(const ModelRoute&)>& usable) {
     for (const ModelRoute& route : routes) {
-        if (wildcard_match(route.pattern, name)) { return &route; }
+        if (!wildcard_match(route.pattern, name)) { continue; }
+        if (std::optional<std::string> key = usable(route)) { return key; }
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 } // namespace infernix::launcher

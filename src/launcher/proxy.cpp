@@ -84,7 +84,32 @@ struct Bridge {
         if (client) { client->stop(); }
         cv.notify_all();
     }
+
+    // The client left before the stream was whole: its request is cancelled upstream, and the exchange is recorded as
+    // closed by the client (499), unless an upstream failure was recorded first.
+    void abandon_stream() {
+        if (outcome.error.empty()) {
+            outcome.status = 499;
+            outcome.error  = "client disconnected";
+        }
+        abandon();
+    }
+
+    // The part of an event stream not yet relayed because its last record is incomplete (see pump_stream).
+    std::string held;
 };
+
+// How many bytes of `text` end with a complete server-sent-events record (up to and including the last blank line);
+// 0 when none does.
+std::size_t complete_records(const std::string& text) {
+    std::size_t whole = 0, line = 0;
+    for (std::size_t end = text.find('\n'); end != std::string::npos; end = text.find('\n', line)) {
+        const std::size_t length = end - line - (end > line && text[end - 1] == '\r' ? 1 : 0);
+        line                     = end + 1;
+        if (length == 0) { whole = line; }
+    }
+    return whole;
+}
 
 // The request for infernix-serve: the client's method, raw target, body and end-to-end headers,
 // with the launcher's label when the client sent none.
@@ -206,8 +231,10 @@ std::shared_ptr<Bridge> start_bridge(httplib::Request upstream, int port, std::s
 // An error as one event of the client's protocol (defined below).
 std::string error_event(StreamDialect dialect, const std::string& code, const std::string& message);
 
-// One step of relaying an event stream: waits up to a second for chunks and writes them. A stream the upstream
-// cut off ends with an error event of the client's protocol, not as if it were complete.
+// One step of relaying an event stream: waits up to a second for chunks and writes them. Only complete records go
+// out (the upstream's receive chunks need not end on a record boundary): a stream the upstream cut off inside a record
+// drops that record and ends with an error event of the client's protocol, which then starts on a line of its own
+// instead of being read as the rest of a data line; it never ends as if it were complete.
 bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink, StreamDialect dialect) {
     std::unique_lock lock(bridge->mutex);
     bridge->cv.wait_for(lock, std::chrono::seconds(1), [&] { return !bridge->chunks.empty() || bridge->done; });
@@ -215,11 +242,17 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
         std::string chunk = std::move(bridge->chunks.front());
         bridge->chunks.pop_front();
         lock.unlock();
-        if (!sink.write(chunk.data(), chunk.size())) {
-            bridge->abandon();
-            return false;
+        bridge->held += chunk;
+        const std::size_t whole = complete_records(bridge->held);
+        if (whole > 0) {
+            const std::string out = bridge->held.substr(0, whole);
+            bridge->held.erase(0, whole);
+            if (!sink.write(out.data(), out.size())) {
+                bridge->abandon_stream();
+                return false;
+            }
+            bridge->delivered(out);
         }
-        bridge->delivered(chunk);
         lock.lock();
     }
     if (bridge->done) {
@@ -227,18 +260,28 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
         const std::string error = bridge->error;
         lock.unlock();
         if (cut_off) {
+            bridge->held.clear(); // the record the cut fell in
             bridge->outcome.status = 502;
             bridge->outcome.error  = "infernix-serve ended the stream early: " + error;
             const std::string event = error_event(dialect, "upstream_unavailable", bridge->outcome.error);
             bridge->delivered(event);
             sink.write(event.data(), event.size());
+        } else if (!bridge->held.empty()) {
+            // The upstream ended cleanly: what it sent last is relayed as it is.
+            const std::string rest = std::move(bridge->held);
+            bridge->held.clear();
+            if (!sink.write(rest.data(), rest.size())) {
+                bridge->abandon_stream();
+                return false;
+            }
+            bridge->delivered(rest);
         }
         sink.done();
         return true;
     }
     lock.unlock();
     if (!sink.is_writable()) {
-        bridge->abandon();
+        bridge->abandon_stream();
         return false;
     }
     return true;
@@ -356,7 +399,7 @@ void forward_request(const httplib::Request& request, httplib::Response& respons
     response.set_chunked_content_provider(
         content_type, [bridge, dialect](size_t, httplib::DataSink& sink) { return pump_stream(bridge, sink, dialect); },
         [bridge](bool success) {
-            if (!success) { bridge->abandon(); }
+            if (!success) { bridge->abandon_stream(); }
         });
 }
 
@@ -467,7 +510,7 @@ void forward_after_load(const httplib::Request& request, httplib::Response& resp
                         }
                         loading->last_write = std::chrono::steady_clock::now();
                         if (!sink.write(keep_alive.data(), keep_alive.size())) {
-                            bridge->abandon();
+                            bridge->abandon_stream();
                             return false;
                         }
                         return true;
@@ -522,7 +565,7 @@ void forward_after_load(const httplib::Request& request, httplib::Response& resp
         [loading](bool success) {
             if (success) { return; }
             loading->cancelled = true;
-            if (loading->bridge) { loading->bridge->abandon(); }
+            if (loading->bridge) { loading->bridge->abandon_stream(); }
         });
 }
 

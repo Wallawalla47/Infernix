@@ -1,5 +1,6 @@
 // `npm test`: loads every tests/*.test.ts through Vite (the app's own config, so `@/` and TypeScript resolve as in
-// the build) and runs its exported run(), which returns the failed checks. No browser and no extra dependency.
+// the build) and runs its exported run() (sync or async), which returns the failed checks. No browser and no extra
+// dependency.
 import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -18,7 +19,7 @@ let failed = 0;
 try {
   for (const name of tests) {
     const module = await server.ssrLoadModule(`/tests/${name}`);
-    const failures = module.run();
+    const failures = await module.run(); // a test may be async (a mocked fetch)
     for (const failure of failures) console.error(`FAIL ${name}: ${failure}`);
     console.log(`${name}: ${failures.length === 0 ? "passed" : `${failures.length} failed`}`);
     failed += failures.length;

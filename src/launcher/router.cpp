@@ -165,7 +165,7 @@ bool Router::request_load_if_idle(const std::string& key) {
         std::lock_guard lock(mutex_);
         if (stopping_ || !epochs_.empty() || !loading_key_.empty() || !ready_key_.empty()) { return false; }
         holds_.erase(key);
-        (void)push_epoch_locked(key);
+        push_epoch_locked(key)->requested = true;
     }
     cv_.notify_all();
     if (hooks_.changed) { hooks_.changed(); }
@@ -190,7 +190,8 @@ bool Router::queue_load(const std::string& key, bool force, std::optional<std::u
         if (epochs_.empty() && !unload_requested_ && ready_key_ == key) { return true; }
         std::shared_ptr<Epoch> epoch =
             !epochs_.empty() && epochs_.back()->key == key ? epochs_.back() : push_epoch_locked(key);
-        epoch->forced = epoch->forced || force;
+        epoch->forced    = epoch->forced || force;
+        epoch->requested = true;
         if (force) {
             // Everything queued before it gives way too.
             for (const auto& other : epochs_) {
@@ -323,6 +324,17 @@ void Router::run() {
             cv_.notify_all();
             continue;
         }
+        // Requests alone queued it and none is left (each disconnected or timed out): nobody wants that model, and
+        // switching to it would displace the loaded one for no one.
+        if (!front->requested && front->waiting == 0) {
+            epochs_.pop_front();
+            drain_since_.reset();
+            lock.unlock();
+            cv_.notify_all();
+            if (hooks_.changed) { hooks_.changed(); }
+            lock.lock();
+            continue;
+        }
         if (ready_key_ == front->key) {
             drain_since_.reset();
             // Its requests admit themselves; once none waits, the epoch is done.
@@ -348,7 +360,7 @@ void Router::run() {
             const int drain_s = hooks_.drain_timeout_s();
             lock.lock();
             if (stopping_ || unload_requested_ || epochs_.empty() || epochs_.front() != front || front->failed ||
-                ready_key_ == front->key || !drain_since_) {
+                ready_key_ == front->key || !drain_since_ || (!front->requested && front->waiting == 0)) {
                 continue;
             }
             if (in_flight_ > 0 && !front->forced && Clock::now() - *drain_since_ < std::chrono::seconds(drain_s)) {
@@ -363,8 +375,14 @@ void Router::run() {
         const std::string key = front->key;
         loading_key_          = key;
         load_cancelled_       = false;
+        // The model that runs now, kept to be handed back when the load is refused before stopping it.
+        const std::string previous_key          = ready_key_;
+        const int previous_port                 = ready_port_;
+        const std::uint32_t previous_instance   = ready_instance_;
+        const std::uint32_t unloaded_before     = unloaded_through_;
         ready_key_.clear();
         unloaded_through_ = std::max(unloaded_through_, ready_instance_); // the instance it replaces
+        const std::uint32_t unloaded_marked = unloaded_through_;
         ready_instance_   = 0;
         lock.unlock();
         if (hooks_.changed) { hooks_.changed(); }
@@ -381,6 +399,15 @@ void Router::run() {
             // A cancelled load is no failure of the model: its next request loads it at once.
             if (!loaded.cancelled) { holds_[key] = {Clock::now() + kFailedLoadHold, *loaded.error}; }
             if (!epochs_.empty() && epochs_.front() == front) { epochs_.pop_front(); }
+            // Refused before the running server was stopped: it still serves, unless it ended meanwhile or an unload
+            // was asked for (which stops it next).
+            if (loaded.kept_running && !previous_key.empty() && previous_instance > last_ended_ && !unload_requested_ &&
+                !stopping_ && ready_key_.empty()) {
+                ready_key_      = previous_key;
+                ready_port_     = previous_port;
+                ready_instance_ = previous_instance;
+                if (unloaded_through_ == unloaded_marked) { unloaded_through_ = unloaded_before; }
+            }
         } else {
             ready_key_      = key;
             ready_port_     = loaded.port;

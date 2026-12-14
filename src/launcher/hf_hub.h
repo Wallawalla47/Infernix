@@ -38,9 +38,11 @@ struct HttpResult {
 // `owner/name` validation: letters, digits, '-', '_', '.' in two parts.
 [[nodiscard]] bool valid_repo_id(const std::string& repo);
 
-// Lists a model repository's files at `main` (throws std::runtime_error with a readable reason); `cancel` as http_get.
+// Lists a model repository's files at `revision` (`main`, or a commit id: that listing never changes); throws
+// std::runtime_error with a readable reason; `cancel` as http_get.
 [[nodiscard]] HfListing hf_list_files(const std::string& repo, const std::string& token,
-                                      const std::atomic<bool>* cancel = nullptr);
+                                      const std::atomic<bool>* cancel = nullptr,
+                                      const std::string& revision     = "main");
 
 [[nodiscard]] std::string hf_resolve_url(const std::string& repo, const std::string& revision, const std::string& path);
 

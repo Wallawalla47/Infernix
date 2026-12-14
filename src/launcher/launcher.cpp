@@ -953,6 +953,8 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
 
 Router::Loaded Launcher::attach_model(const std::string& key) {
     Router::Loaded result;
+    // Until the running server is stopped, a refusal leaves it running (the router keeps it as the ready model).
+    result.kept_running = true;
     AttachSpec spec;
     {
         std::lock_guard lock(attach_mutex_);
@@ -968,6 +970,7 @@ Router::Loaded Launcher::attach_model(const std::string& key) {
     const bool replacing = previous.state == InstanceState::Ready || previous.state == InstanceState::Starting ||
                            previous.state == InstanceState::Stopping;
     const auto stop_began = std::chrono::steady_clock::now();
+    result.kept_running   = false;
     supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s));
     const double stop_seconds =
         replacing ? std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_began).count() : 0.0;
@@ -1013,6 +1016,8 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     // An attached server starts no process (attach_server).
     if (is_attach_key(key)) { return attach_model(key); }
     Router::Loaded result;
+    // Until the running server is stopped, a refusal leaves it running (the router keeps it as the ready model).
+    result.kept_running = true;
     // Refused where loads are asked for (attached_conflict); this catches one that raced an attach. Not a failure of
     // the model: it is not held off.
     if (const InstanceSnapshot now = supervisor_->snapshot();
@@ -1064,6 +1069,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     const bool replacing = previous.state == InstanceState::Ready || previous.state == InstanceState::Starting ||
                            previous.state == InstanceState::Stopping;
     const auto stop_began = std::chrono::steady_clock::now();
+    result.kept_running   = false;
     supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s));
     const double stop_seconds =
         replacing ? std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_began).count() : 0.0;

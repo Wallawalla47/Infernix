@@ -38,7 +38,9 @@ struct DownloadFile {
     std::optional<std::string> sha256;   // an LFS file's
     std::optional<std::string> git_blob; // a file kept in git itself: its blob id
     std::atomic<std::uint64_t> done{0};
-    std::string state = "queued"; // queued downloading verifying done failed paused skipped
+    // queued downloading verifying staged done failed paused skipped. `staged`: an update's file, downloaded and
+    // checked but still beside its final path (`<file>.part`): an update replaces its files only once all are staged.
+    std::string state = "queued";
     std::optional<std::string> error;
 };
 
@@ -48,7 +50,9 @@ struct DownloadJob {
     std::string revision;
     std::filesystem::path dest_dir;   // the folder the user chose
     std::filesystem::path target_dir; // dest_dir, or dest_dir/<repo name>
-    bool replace = false;             // an update: files already there are fetched again
+    // An update of the folder `target_dir` (which is exactly dest_dir): its files are fetched again and replace the
+    // installed ones all together, once every one is downloaded and checked.
+    bool replace = false;
     std::vector<std::unique_ptr<DownloadFile>> files;
     std::string state = "queued"; // queued running paused verifying done failed cancelled
     std::optional<std::string> error;
@@ -60,6 +64,8 @@ struct DownloadJob {
 class Downloads {
 public:
     struct Hooks {
+        // The repository's files at a revision ("main" or a commit id); the Hub's listing when absent.
+        std::function<HfListing(const std::string& repo, const std::string& revision)> list_files;
         std::function<std::string()> token;
         std::function<int()> connections;
         std::function<bool()> verify;
@@ -80,7 +86,9 @@ public:
     ~Downloads();
 
     [[nodiscard]] Json list() const;
-    // Queues a job from a DownloadRequest; throws std::invalid_argument / std::runtime_error.
+    // Queues a job from a DownloadRequest; throws std::invalid_argument / std::runtime_error. A job whose files
+    // overlap those another unfinished job holds is refused (each file's `.part` and its record belong to one job).
+    // `revision` (optional) pins the files to a commit; `replace` makes it an update in place of `dest_dir`.
     Json create(const Json& request);
     void pause(const std::string& id);
     void resume(const std::string& id);
@@ -92,6 +100,10 @@ public:
 private:
     void run();
     void run_job(DownloadJob& job);
+    // An update's staged files replace the installed ones, all or none (an empty string: done; else why not).
+    std::string commit_staged(DownloadJob& job);
+    // Whether another job that still has work to do holds `final_path` (as a file it downloads or has staged).
+    [[nodiscard]] bool held_by_other_locked(const std::filesystem::path& final_path, const DownloadJob& self) const;
     bool download_file(DownloadJob& job, DownloadFile& file, const std::filesystem::path& final_path);
     void save_locked() const;
     void load();

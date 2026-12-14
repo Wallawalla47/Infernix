@@ -18,6 +18,7 @@
 #include "launcher/model_defaults.h"
 #include "launcher/option_support.h"
 #include "launcher/process.h"
+#include "launcher/proxy.h"
 #include "launcher/router.h"
 #include "launcher/routing.h"
 #include "launcher/serve_help.h"
@@ -1339,9 +1340,21 @@ void test_routing() {
           "a pattern matches the whole name");
     check(wildcard_match("a*b*c", "aXbYbZc") && !wildcard_match("a*b*c", "aXbYbZ"), "backtracking");
     const std::vector<ModelRoute> routes = {{"claude-*haiku*", "loaded"}, {"claude-*", "k@00000001"}};
-    const ModelRoute* route = match_route(routes, "claude-haiku-4-5");
-    check(route != nullptr && route->target == "loaded", "the first matching route wins");
-    check(match_route(routes, "gpt-5") == nullptr, "no route, no match");
+    const auto all_usable = [](const ModelRoute& route) -> std::optional<std::string> { return route.target; };
+    check(route_target(routes, "claude-haiku-4-5", all_usable) == std::optional<std::string>("loaded"),
+          "the first matching route wins");
+    check(!route_target(routes, "gpt-5", all_usable), "no route, no match");
+    // A route to a configuration that no longer exists is skipped (docs/launcher.md): a later route that matches and
+    // exists still applies, instead of the model being unknown (RX-163).
+    const std::vector<ModelRoute> stale = {{"gpt-*", "gone@00000001"}, {"gpt-5*", "k@00000001"}, {"*", "loaded"}};
+    const auto exists = [](const ModelRoute& route) -> std::optional<std::string> {
+        if (route.target == "gone@00000001") { return std::nullopt; }
+        return route.target;
+    };
+    check(route_target(stale, "gpt-5", exists) == std::optional<std::string>("k@00000001"),
+          "a deleted configuration's route is skipped for the next matching route");
+    check(route_target(stale, "claude", exists) == std::optional<std::string>("loaded"), "...down to a wildcard");
+    check(!route_target({{"gpt-*", "gone@00000001"}}, "gpt-5", exists), "with none left, no route applies");
     check(artifact_key_of("0123@abcd0123") == "0123" && artifact_key_of("0123") == "0123" &&
               is_named_config("0123@abcd0123") && !is_named_config("0123"),
           "configuration ids");
@@ -1919,20 +1932,73 @@ void test_chats() {
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
     ChatStore store(dir);
-    store.put("a", Json{{"title", "first"}, {"messages", Json::array()}, {"updated_at", 1}});
+    const Json first = store.put("a", Json{{"title", "first"}, {"messages", Json::array()}, {"updated_at", 1}});
     store.put("b", Json{{"title", "second"}, {"messages", Json::array({1})}, {"updated_at", 2}});
     Json list = store.list();
     check(list.size() == 2 && list[0]["id"] == "b" && list[0]["messages"] == 1 && list[1]["title"] == "first",
           "chat summaries, newest first");
-    store.put("a", Json{{"title", "renamed"}, {"messages", Json::array()}, {"updated_at", 3}});
+    check(first["revision"] == 1, "a new chat is stored at revision 1");
+    const Json renamed = store.put("a", Json{{"title", "renamed"}, {"messages", Json::array()}, {"updated_at", 3},
+                                             {"revision", first["revision"]}});
     list = store.list();
-    check(list.size() == 2 && list[0]["title"] == "renamed", "a save shows in the next list");
+    check(list.size() == 2 && list[0]["title"] == "renamed" && renamed["revision"] == 2 && list[0]["revision"] == 2,
+          "a save shows in the next list, one revision on");
     write_file_atomic(dir / "b.json", Json{{"id", "b"}, {"title", "edited beside it"}, {"messages", Json::array()},
                                            {"updated_at", 4}}
                                           .dump());
     list = store.list();
     check(list.size() == 2 && list[0]["title"] == "edited beside it", "a file replaced outside the store is read again");
     check(store.remove("a") && store.list().size() == 1 && store.get("b").has_value(), "a removed chat leaves the list");
+
+    // RX-159: a tab's older copy cannot replace a chat another tab has saved since. Tab 1 and tab 2 both hold revision
+    // 1 of "t"; tab 2 saves a third turn; tab 1's save of its older copy (a rename, in the page's whole-chat save) is
+    // refused and the third turn stays.
+    const Json t1 = store.put("t", Json{{"title", "turns"}, {"messages", Json::array({1, 2})}, {"updated_at", 10}});
+    Json tab2     = *store.get("t");
+    tab2["messages"].push_back(3);
+    const Json t2 = store.put("t", tab2);
+    check(t1["revision"] == 1 && t2["revision"] == 2, "each save moves the revision on");
+    bool conflict = false;
+    try {
+        store.put("t", Json{{"title", "renamed in an older tab"}, {"messages", Json::array({1, 2})}, {"updated_at", 11},
+                            {"revision", t1["revision"]}});
+    } catch (const ChatConflict&) { conflict = true; }
+    check(conflict, "a save made from an older revision is refused");
+    check(store.get("t").value_or(Json::object()).value("messages", Json::array()).size() == 3,
+          "...and the turn another tab saved is still stored");
+    // The title alone changes in place, whichever copy the page holds.
+    const Json titled = store.rename("t", "renamed");
+    const Json stored = store.get("t").value_or(Json::object());
+    check(titled["title"] == "renamed" && titled["revision"] == 3 && stored.value("messages", Json::array()).size() == 3 &&
+              stored.value("title", "") == "renamed",
+          "a rename keeps the stored turns");
+    bool missing = false;
+    try {
+        (void)store.rename("nothere", "x");
+    } catch (const ChatMissing&) { missing = true; }
+    check(missing, "renaming a chat that is not stored says so");
+
+    // RX-169: a save that is refused leaves the stored chat and its listing as they were (a null title used to be
+    // written first, and then made the chat unreadable to the list).
+    const Json good = store.put("g", Json{{"title", "good"}, {"messages", Json::array({1})}, {"updated_at", 20}});
+    bool rejected   = false;
+    try {
+        store.put("g", Json{{"title", nullptr}, {"messages", Json::array()}, {"updated_at", 21}, {"revision", good["revision"]}});
+    } catch (const std::exception&) { rejected = true; }
+    bool listed = false;
+    for (const Json& chat : store.list()) { listed = listed || (chat["id"] == "g" && chat["title"] == "good"); }
+    check(rejected && json_or<std::string>(store.get("g").value_or(Json::object()), "title", "") == "good" && listed,
+          "a rejected save leaves the stored chat and its listing unchanged");
+
+    // RX-160: a chat file that cannot be removed is an error, one that is not there is a delete already done. (A
+    // non-empty folder stands where the file would be: no removal of it succeeds on any platform.)
+    std::filesystem::create_directories(dir / "stuck.json" / "child");
+    bool refused_delete = false;
+    try {
+        (void)store.remove("stuck");
+    } catch (const std::runtime_error&) { refused_delete = true; }
+    check(refused_delete, "a chat file that cannot be removed is reported");
+    check(!store.remove("never-existed"), "deleting a chat that is not there is not an error");
     std::filesystem::remove_all(dir, ignored);
 }
 
@@ -1997,6 +2063,420 @@ void test_router_cancel() {
     lease.reset();
     router.request_load("fast", true); // the model loaded: nothing to cancel
     check(!router.load_cancelled(), "a forced load of the loaded model cancels nothing");
+}
+
+// RX-161: a switch only requests asked for must not happen once the last of them has gone; a load the UI asked for
+// still does. RX-162: a load refused before the running server was stopped leaves that model the ready one.
+void test_router_abandoned_and_refused_switches() {
+    std::mutex mutex;
+    std::vector<std::string> loads;
+    std::atomic<std::uint32_t> instance{0};
+    std::atomic<bool> end_running_first{false};
+    std::atomic<std::uint32_t> running_instance{0};
+    Router* routed = nullptr;
+    const auto loaded_keys = [&] {
+        std::lock_guard lock(mutex);
+        return loads;
+    };
+    const auto count = [&](const std::string& key) {
+        const std::vector<std::string> all = loaded_keys();
+        return static_cast<int>(std::count(all.begin(), all.end(), key));
+    };
+    Router router(Router::Hooks{
+        .load =
+            [&](const std::string& key) {
+                {
+                    std::lock_guard lock(mutex);
+                    loads.push_back(key);
+                }
+                Router::Loaded loaded;
+                if (key.starts_with("refused")) {
+                    // Refused before the running server was touched (an incomplete volume, say).
+                    if (end_running_first.exchange(false)) { routed->instance_ended(running_instance.load()); }
+                    loaded.error        = "the model has missing or incomplete parts";
+                    loaded.kept_running = true;
+                    return loaded;
+                }
+                loaded.instance = ++instance;
+                loaded.port     = 4000 + static_cast<int>(loaded.instance);
+                return loaded;
+            },
+        .stop            = [] {},
+        .changed         = [] {},
+        .drain_timeout_s = [] { return 60; },
+        .load_timeout_s  = [] { return 30; },
+        .idle_unload_min = [](const std::string&) { return 0; },
+    });
+    routed = &router;
+    const auto settle = [](const auto& done) {
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        while (!done() && std::chrono::steady_clock::now() < until) { std::this_thread::sleep_for(5ms); }
+        return done();
+    };
+    Router::Refusal refusal;
+    auto a = router.acquire("a", nullptr, refusal);
+    check(a && a->instance() == 1, "a is loaded");
+
+    // The only request for b disconnects while a's request still runs (b's switch waits for the drain).
+    Router::Refusal gone;
+    check(router.acquire("b", [] { return true; }, gone) == nullptr && gone.status == 499, "b's client disconnects");
+    a.reset(); // a's request ends: the drain is over
+    std::this_thread::sleep_for(700ms); // the router looks every 250 ms
+    check(count("b") == 0 && !router.pending_model(), "nobody is waiting for b: its switch does not happen");
+    auto a_again = router.try_acquire("a");
+    check(a_again && a_again->instance() == 1, "a was never stopped and still serves");
+    a_again.reset();
+
+    // A Load from the web UI is an explicit switch: it happens without any request waiting.
+    router.request_load("c", false);
+    check(settle([&] { return count("c") == 1; }), "a load asked for in the UI still switches models");
+    // ...and so does a request's epoch once the UI also asked for its model.
+    std::shared_ptr<Router::Lease> c;
+    check(settle([&] { return (c = router.try_acquire("c")) != nullptr; }), "c is ready");
+    Router::Refusal gone_d;
+    check(router.acquire("d", [] { return true; }, gone_d) == nullptr, "d's client disconnects");
+    router.request_load("d", false); // explicit, whether or not d's request-only epoch was still queued
+    c.reset();
+    check(settle([&] { return count("d") == 1; }), "a request's epoch the UI asked for too is loaded");
+
+    // RX-162: the load of the next model is refused before stopping d.
+    std::shared_ptr<Router::Lease> d;
+    check(settle([&] { return (d = router.try_acquire("d")) != nullptr; }), "d is ready");
+    if (!d) { return; }
+    const std::uint32_t d_instance = d->instance();
+    d.reset();
+    Router::Refusal refused;
+    check(router.acquire("refused-1", nullptr, refused) == nullptr && refused.code == "model_load_failed",
+          "the refused load fails its request");
+    auto d_still = router.try_acquire("d");
+    check(d_still && d_still->instance() == d_instance && count("d") == 1,
+          "the model that still runs stays ready: no restart");
+    d_still.reset();
+    // A running model that ended meanwhile is not handed back.
+    running_instance  = d_instance;
+    end_running_first = true;
+    Router::Refusal refused_2;
+    check(router.acquire("refused-2", nullptr, refused_2) == nullptr, "the second refused load fails its request");
+    check(router.try_acquire("d") == nullptr, "a model that ended meanwhile is not restored");
+    router.shutdown();
+}
+
+// RX-156 and the rest of the downloads' contract that needs no network (the listing comes from a hook; files of 0
+// bytes complete without a transfer).
+HfListing download_listing(const std::string& revision, std::vector<HfFile> files) {
+    HfListing listing;
+    listing.repo     = "org/model";
+    listing.revision = revision;
+    listing.files    = std::move(files);
+    return listing;
+}
+
+HfFile hf_file(const std::string& path, std::uint64_t size, std::optional<std::string> blob = std::nullopt,
+               std::optional<std::string> sha = std::nullopt) {
+    HfFile file;
+    file.path     = path;
+    file.size     = size;
+    file.git_blob = std::move(blob);
+    file.sha256   = std::move(sha);
+    return file;
+}
+
+std::string slurp(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+void test_downloads() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix-launcher-test-downloads";
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::create_directories(dir);
+    const auto wait_job = [](Downloads& downloads, const std::string& id, const std::string& state) {
+        const auto until = std::chrono::steady_clock::now() + 15s;
+        std::string seen;
+        do {
+            for (const Json& job : downloads.list()) {
+                if (job.value("id", "") == id) { seen = job.value("state", ""); }
+            }
+            if (seen != state) { std::this_thread::sleep_for(10ms); }
+        } while (seen != state && std::chrono::steady_clock::now() < until);
+        return seen == state;
+    };
+    const std::string empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"; // git's blob id of an empty file
+
+    // RX-156: cancelling a job does not remove the partial data of another unfinished job holding the same path.
+    {
+        const std::filesystem::path shared = dir / "shared";
+        std::filesystem::create_directories(shared);
+        { std::ofstream(shared / "w.bin.part", std::ios::binary) << "first job's bytes"; }
+        { std::ofstream(shared / "w.bin.part.json") << "{\"done\":[0]}"; }
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            const auto job = [&](const char* id) {
+                return Json{{"id", id}, {"repo", "org/model"}, {"state", "paused"}, {"target_dir", path_utf8(shared)},
+                            {"files", Json::array({{{"path", "w.bin"}, {"bytes", 100}, {"state", "paused"}}})}};
+            };
+            return Json::array({job("job1"), job("job2")});
+        };
+        Downloads downloads(hooks);
+        downloads.cancel("job2");
+        check(std::filesystem::exists(shared / "w.bin.part") && std::filesystem::exists(shared / "w.bin.part.json"),
+              "cancelling one job leaves another job's partial file and its record");
+        downloads.cancel("job1"); // the last holder: its own partial data goes
+        check(!std::filesystem::exists(shared / "w.bin.part") && !std::filesystem::exists(shared / "w.bin.part.json"),
+              "cancelling the last job holding a path removes its partial data");
+        downloads.shutdown();
+    }
+
+    // The rest through create(): the listing at the revision asked for, an update's folder and files, and all or none.
+    std::mutex mutex;
+    std::vector<std::string> revisions;
+    Downloads::Hooks hooks;
+    HfListing served;
+    hooks.list_files = [&](const std::string&, const std::string& revision) {
+        std::lock_guard lock(mutex);
+        revisions.push_back(revision);
+        HfListing listing = served;
+        if (revision != "main") { listing.revision = revision; }
+        return listing;
+    };
+    Downloads downloads(hooks);
+
+    // RX-164 and RX-167: an update goes into the folder it updates (not a subfolder of it), from the commit it was
+    // previewed at.
+    {
+        const std::filesystem::path adapter = dir / "Base" / "owner--name";
+        std::filesystem::create_directories(adapter);
+        { std::ofstream(adapter / "adapter_config.json") << "old config"; }
+        served = download_listing("main-sha", {hf_file("adapter_config.json", 0)});
+        const Json job = downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(adapter)},
+                                           {"files", Json::array({"adapter_config.json"})}, {"revision", "abc1234"},
+                                           {"subfolder", false}, {"replace", true}});
+        check(job.value("target_dir", "") == path_utf8(adapter), "an update downloads into the folder it updates");
+        check(job.value("revision", "") == "abc1234" && !revisions.empty() && revisions.back() == "abc1234",
+              "...from the commit it was previewed at, not main");
+        check(wait_job(downloads, job.value("id", ""), "done") && slurp(adapter / "adapter_config.json").empty() &&
+                  !std::filesystem::exists(adapter / "owner--name"),
+              "the installed file is replaced and no nested folder appears");
+    }
+    // RX-168: an update that fails on a later file replaces none of its files.
+    std::string failed_job_id;
+    const std::filesystem::path model = dir / "model-folder";
+    {
+        std::filesystem::create_directories(model);
+        { std::ofstream(model / "a.json") << "old a"; }
+        { std::ofstream(model / "b.json") << "old b"; }
+        served = download_listing("rev2", {hf_file("a.json", 0, empty_blob), hf_file("b.json", 0, std::string(40, 'f'))});
+        const Json job = downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(model)},
+                                           {"files", Json::array({"a.json", "b.json"})}, {"subfolder", false}, {"replace", true}});
+        failed_job_id = job.value("id", "");
+        check(wait_job(downloads, failed_job_id, "failed"), "the update whose second file fails its check fails");
+        check(slurp(model / "a.json") == "old a" && slurp(model / "b.json") == "old b",
+              "...and no installed file was replaced");
+        // RX-156: the failed job still holds its files (it can be resumed): the same files are refused again.
+        bool refused = false;
+        try {
+            (void)downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(model)},
+                                    {"files", Json::array({"a.json", "b.json"})}, {"subfolder", false}, {"replace", true}});
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a second job for files an unfinished job holds is refused");
+    }
+    // An update whose files all pass replaces all of them.
+    {
+        const std::filesystem::path whole = dir / "whole-folder";
+        std::filesystem::create_directories(whole);
+        { std::ofstream(whole / "a.json") << "old a"; }
+        { std::ofstream(whole / "b.json") << "old b"; }
+        served = download_listing("rev2", {hf_file("a.json", 0, empty_blob), hf_file("b.json", 0, empty_blob)});
+        const Json job = downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(whole)},
+                                           {"files", Json::array({"a.json", "b.json"})}, {"subfolder", false}, {"replace", true}});
+        check(wait_job(downloads, job.value("id", ""), "done") && slurp(whole / "a.json").empty() &&
+                  slurp(whole / "b.json").empty(),
+              "an update whose files all pass replaces all of them");
+        bool leftovers = false;
+        for (const auto& entry : std::filesystem::directory_iterator(whole)) {
+            const std::string name = path_utf8(entry.path().filename());
+            leftovers = leftovers || name != "a.json" && name != "b.json";
+        }
+        check(!leftovers, "...and leaves no partial or backup file");
+    }
+    downloads.shutdown();
+    std::filesystem::remove_all(dir, ignored);
+}
+
+// RX-165 and RX-166: what the update check compares. The jobs the check reads are those Downloads::list() gives.
+void test_model_updates() {
+    const auto file_record = [](const char* path, std::uint64_t bytes, const char* sha, const char* blob) {
+        return Json{{"path", path},
+                    {"bytes", bytes},
+                    {"sha256", sha != nullptr ? Json(sha) : Json(nullptr)},
+                    {"git_blob", blob != nullptr ? Json(blob) : Json(nullptr)},
+                    {"state", "done"}};
+    };
+    const auto job = [](const char* id, const char* revision, std::int64_t created, Json files) {
+        return Json{{"id", id}, {"repo", "org/model"}, {"revision", revision}, {"target_dir", "C:/models/org"},
+                    {"state", "done"}, {"created_at", created}, {"files", std::move(files)}};
+    };
+    const auto check_once = [](const Json& jobs, HfListing listing) {
+        ModelUpdates::Hooks hooks;
+        hooks.jobs       = [&] { return jobs; };
+        hooks.list_files = [&](const std::string&, const std::atomic<bool>*) { return listing; };
+        ModelUpdates updates(hooks);
+        updates.check();
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        Json state;
+        do {
+            std::this_thread::sleep_for(10ms);
+            state = updates.state();
+        } while (state["checked_at"].is_null() && std::chrono::steady_clock::now() < until);
+        updates.shutdown();
+        return state;
+    };
+    // RX-165: a same-length edit of a file kept in git changes its blob id, and is offered; an LFS weight with the
+    // same SHA-256 is not.
+    {
+        const Json jobs = Json::array({job("j1", "r1", 1,
+                                           Json::array({file_record("config.json", 3, nullptr, "aaaa"),
+                                                        file_record("w.safetensors", 100, "s1", nullptr)}))});
+        const Json state = check_once(jobs, download_listing("r2", {hf_file("config.json", 3, std::string("bbbb")),
+                                                                    hf_file("w.safetensors", 100, std::nullopt, "s1")}));
+        const Json& updates = state["updates"];
+        check(updates.size() == 1 && updates[0]["files"].size() == 1 && updates[0]["files"][0]["path"] == "config.json" &&
+                  updates[0]["latest_revision"] == "r2",
+              "a same-size change to a file kept in git is offered; an unchanged weight is not");
+    }
+    // RX-166: an update of one file leaves the folder's other files tracked: a later change to one of them is offered.
+    {
+        const Json jobs = Json::array(
+            {job("j1", "r1", 1, Json::array({file_record("a.bin", 10, "a1", nullptr), file_record("b.bin", 20, "b1", nullptr)})),
+             job("j2", "r2", 2, Json::array({file_record("a.bin", 10, "a2", nullptr)}))});
+        const Json state = check_once(jobs, download_listing("r3", {hf_file("a.bin", 10, std::nullopt, "a2"),
+                                                                    hf_file("b.bin", 20, std::nullopt, "b2")}));
+        const Json& updates = state["updates"];
+        check(updates.size() == 1 && updates[0]["files"].size() == 1 && updates[0]["files"][0]["path"] == "b.bin" &&
+                  updates[0]["job_id"] == "j2",
+              "after a partial update the files it left alone are still checked");
+    }
+}
+
+// RX-170 and RX-171 through a real exchange: infernix-serve stand-in -> the launcher's relay -> a client.
+void test_proxy_streams() {
+    std::atomic<int> upstream_port{0};
+    Router router(Router::Hooks{
+        .load =
+            [&](const std::string&) {
+                Router::Loaded loaded;
+                loaded.instance = 1;
+                loaded.port     = upstream_port.load();
+                return loaded;
+            },
+        .stop            = [] {},
+        .changed         = [] {},
+        .drain_timeout_s = [] { return 60; },
+        .load_timeout_s  = [] { return 30; },
+        .idle_unload_min = [](const std::string&) { return 0; },
+    });
+    std::atomic<bool> endless{false};
+    httplib::Server upstream;
+    upstream.Post("/v1/chat/completions", [&](const httplib::Request&, httplib::Response& response) {
+        if (endless) {
+            auto sent = std::make_shared<int>(0);
+            response.set_chunked_content_provider("text/event-stream", [sent](size_t, httplib::DataSink& sink) {
+                std::this_thread::sleep_for(20ms);
+                const std::string event = "data: {\"i\":" + std::to_string((*sent)++) + "}\n\n";
+                return *sent < 1000 && sink.write(event.data(), event.size());
+            });
+            return;
+        }
+        // One whole event, then the start of a second, and the connection ends there.
+        auto step = std::make_shared<int>(0);
+        response.set_chunked_content_provider("text/event-stream", [step](size_t, httplib::DataSink& sink) {
+            static const std::string parts[] = {"data: {\"a\":1}\n\n", "data: {\"b\":"};
+            if (*step < 2) {
+                const std::string& part = parts[(*step)++];
+                std::this_thread::sleep_for(50ms);
+                return sink.write(part.data(), part.size());
+            }
+            return false; // the chunked stream ends without its terminator: a transport error for the relay
+        });
+    });
+    upstream_port = upstream.bind_to_any_port("127.0.0.1");
+    std::thread upstream_thread([&] { upstream.listen_after_bind(); });
+
+    std::promise<ProxyOutcome> finished;
+    auto finished_future = finished.get_future();
+    std::atomic<bool> finished_set{false};
+    httplib::Server front;
+    front.Post("/v1/chat/completions", [&](const httplib::Request& request, httplib::Response& response) {
+        Router::Refusal refusal;
+        std::shared_ptr<Router::Lease> lease = router.acquire("m", nullptr, refusal);
+        if (!lease) {
+            response.status = 503;
+            return;
+        }
+        const int port = lease->port();
+        forward_request(request, response, port, std::move(lease),
+                        [&](const ProxyOutcome& outcome) {
+                            if (!finished_set.exchange(true)) { finished.set_value(outcome); }
+                        },
+                        std::chrono::steady_clock::now(), 0, "");
+    });
+    const int front_bound = front.bind_to_any_port("127.0.0.1");
+    std::thread front_thread([&] { front.listen_after_bind(); });
+
+    // RX-170: the upstream's connection ends inside a data line: the client sees the first event whole, one error
+    // event of its own, and nothing of the cut record.
+    {
+        httplib::Client client("127.0.0.1", front_bound);
+        client.set_read_timeout(10, 0);
+        const auto answer = client.Post("/v1/chat/completions", "{}", "application/json");
+        check(static_cast<bool>(answer) && answer->status == 200, "the relayed stream answers");
+        const std::string body = answer ? answer->body : std::string();
+        std::vector<std::string> records;
+        for (std::size_t at = 0; at < body.size();) {
+            const std::size_t end = body.find("\n\n", at);
+            if (end == std::string::npos) {
+                records.push_back(body.substr(at));
+                break;
+            }
+            records.push_back(body.substr(at, end - at));
+            at = end + 2;
+        }
+        check(records.size() == 2 && records[0] == "data: {\"a\":1}" && records[1].starts_with("data: {\"error\":") &&
+                  records[1].find("upstream_unavailable") != std::string::npos && body.find("{\"b\":") == std::string::npos,
+              ("a stream cut inside a record ends with a separate error event; got: " + body).c_str());
+        const ProxyOutcome outcome = finished_future.wait_for(10s) == std::future_status::ready ? finished_future.get() : ProxyOutcome{};
+        check(outcome.status == 502 && outcome.error.find("ended the stream early") != std::string::npos,
+              "...recorded as an upstream failure");
+    }
+
+    // RX-171: a client that leaves a running stream is recorded as having closed it, not as a success.
+    {
+        endless = true;
+        finished = std::promise<ProxyOutcome>();
+        finished_future = finished.get_future();
+        finished_set    = false;
+        httplib::Client client("127.0.0.1", front_bound);
+        client.set_read_timeout(10, 0);
+        int received = 0;
+        (void)client.Post(
+            "/v1/chat/completions", httplib::Headers{}, std::string("{}"), "application/json",
+            [&](const char*, size_t length) {
+                received += static_cast<int>(length);
+                return false; // hang up after the first bytes
+            });
+        check(received > 0, "the client received the start of the stream");
+        const ProxyOutcome outcome = finished_future.wait_for(15s) == std::future_status::ready ? finished_future.get() : ProxyOutcome{};
+        check(outcome.status == 499 && outcome.error.find("disconnected") != std::string::npos,
+              ("a stream the client abandoned is recorded as closed by it, got status " + std::to_string(outcome.status) +
+               " error '" + outcome.error + "'")
+                  .c_str());
+    }
+    front.stop();
+    upstream.stop();
+    front_thread.join();
+    upstream_thread.join();
+    router.shutdown();
 }
 
 // A cancel that races a failure (audit 2026-11-18 F-7): the job the user cancelled stays cancelled (and is not
@@ -2305,6 +2785,10 @@ int main(int argc, char** argv) {
     test_old_sidecar_conversion();
     test_router();
     test_router_cancel();
+    test_router_abandoned_and_refused_switches();
+    test_downloads();
+    test_model_updates();
+    test_proxy_streams();
     test_load_advice();
     test_event_log();
     test_routing();

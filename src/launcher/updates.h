@@ -2,12 +2,13 @@
 
 // Updates. Models: the Hugging Face repositories downloaded through the launcher are checked for
 // a newer revision whose files changed (on demand and every 6 hours); an update downloads the
-// changed files into the same folder. Infernix: this build against the latest GitHub release of
+// changed files into the same folder and replaces the installed ones once all of them are here. Infernix: this build against the latest GitHub release of
 // Wallawalla47/Infernix; an update downloads the release's Windows zip (checked against GitHub's
 // SHA-256 digest), and installing it hands over to a small script that waits for the launcher to
 // exit, copies the new program files over the old ones (the memory file, logs and chats stay) and
 // starts the launcher again with the same arguments.
 
+#include "launcher/hf_hub.h"
 #include "launcher/util.h"
 
 #include <atomic>
@@ -41,6 +42,8 @@ class ModelUpdates {
 public:
     struct Hooks {
         std::function<Json()> jobs;            // the download jobs (Downloads::list())
+        // A repository's files on `main`; the Hub's listing when absent. May throw std::runtime_error.
+        std::function<HfListing(const std::string& repo, const std::atomic<bool>* cancel)> list_files;
         std::function<std::string()> token;    // Hugging Face token
         std::function<void(const Json&)> changed;
     };
@@ -51,7 +54,10 @@ public:
     [[nodiscard]] Json state() const;
     // Starts a check now (returns at once; `changed` reports the result).
     void check();
-    // The update for a download job, if any: {repo, target_dir, files[path]}.
+    // The update for a download job, if any: {repo, target_dir, latest_revision, files[path]}. The files are those
+    // listed at latest_revision whose installed copy differs; applying it downloads exactly them from that revision
+    // (not from whatever `main` is by then). A folder's installed files are the newest download of each path over all
+    // finished downloads of the repository into it, so a partial update does not hide the files it left alone.
     [[nodiscard]] std::optional<Json> update_for(const std::string& job_id) const;
     void shutdown();
 

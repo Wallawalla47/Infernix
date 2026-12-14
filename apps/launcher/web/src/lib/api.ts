@@ -175,6 +175,7 @@ export const api = {
   chats: () => request<ChatSummary[]>("GET", "chats"),
   chat: (id: string) => request<Chat>("GET", `chats/${enc(id)}`),
   saveChat: (chat: Chat) => request<ChatSummary>("PUT", `chats/${enc(chat.id)}`, chat),
+  renameChat: (id: string, title: string) => request<ChatSummary>("POST", `chats/${enc(id)}/rename`, { title }),
   deleteChat: (id: string) => request<unknown>("DELETE", `chats/${enc(id)}`),
 
   usage: (range: { from?: string; to?: string } = {}) => {

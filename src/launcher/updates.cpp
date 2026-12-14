@@ -213,44 +213,59 @@ void ModelUpdates::run() {
 
 void ModelUpdates::check_now() {
     const Json jobs = hooks_.jobs ? hooks_.jobs() : Json::array();
-    // The newest finished job per repository and folder.
-    std::map<std::pair<std::string, std::string>, Json> newest;
+    // What is installed in each repository's folder: for each file path, the newest finished download of it (a later
+    // download of some of a repository's files leaves the others to the earlier one), and the newest finished job,
+    // which names the folder's update.
+    struct Place {
+        Json newest_job;
+        std::map<std::string, Json> installed; // path -> the file's record (bytes, sha256, git_blob)
+    };
+    std::map<std::pair<std::string, std::string>, Place> places;
+    std::vector<const Json*> done;
     for (const Json& job : jobs) {
-        if (job.value("state", "") != "done") { continue; }
-        const auto place = std::make_pair(job.value("repo", ""), job.value("target_dir", ""));
-        auto it          = newest.find(place);
-        if (it == newest.end() || job.value("created_at", std::int64_t{0}) > it->second.value("created_at", std::int64_t{0})) {
-            newest[place] = job;
+        if (job.value("state", "") == "done") { done.push_back(&job); }
+    }
+    std::stable_sort(done.begin(), done.end(), [](const Json* a, const Json* b) {
+        return a->value("created_at", std::int64_t{0}) < b->value("created_at", std::int64_t{0});
+    });
+    for (const Json* job : done) {
+        Place& place = places[std::make_pair(job->value("repo", ""), job->value("target_dir", ""))];
+        place.newest_job = *job;
+        for (const Json& file : job->value("files", Json::array())) {
+            place.installed[file.value("path", "")] = file;
         }
     }
     Json updates = Json::array();
     std::optional<std::string> error;
     const std::string token = hooks_.token ? hooks_.token() : std::string();
-    for (const auto& [place, job] : newest) {
+    for (const auto& [key, place] : places) {
         if (cancel_) { return; } // the launcher is stopping: the result would not be shown
         try {
-            const HfListing listing = hf_list_files(place.first, token, &cancel_);
-            if (listing.revision == job.value("revision", "")) { continue; }
+            const HfListing listing = hooks_.list_files ? hooks_.list_files(key.first, &cancel_)
+                                                        : hf_list_files(key.first, token, &cancel_);
             Json files          = Json::array();
             std::uint64_t bytes = 0;
-            for (const Json& file : job.value("files", Json::array())) {
-                const std::string path = file.value("path", "");
+            for (const auto& [path, known] : place.installed) {
                 const auto it = std::find_if(listing.files.begin(), listing.files.end(),
                                              [&](const HfFile& remote) { return remote.path == path; });
                 if (it == listing.files.end()) { continue; }
-                const Json known_sha = file.value("sha256", Json(nullptr));
-                const bool sha_changed =
-                    it->sha256 && known_sha.is_string() && *it->sha256 != known_sha.get<std::string>();
-                if (sha_changed || it->size != file.value("bytes", std::uint64_t{0})) {
+                // Like with like: an LFS file by its SHA-256, a file kept in git by its blob id, else (or besides) by
+                // its size.
+                const Json known_sha  = known.value("sha256", Json(nullptr));
+                const Json known_blob = known.value("git_blob", Json(nullptr));
+                const bool identity_changed =
+                    (it->sha256 && known_sha.is_string() && *it->sha256 != known_sha.get<std::string>()) ||
+                    (!it->sha256 && it->git_blob && known_blob.is_string() && *it->git_blob != known_blob.get<std::string>());
+                if (identity_changed || it->size != known.value("bytes", std::uint64_t{0})) {
                     files.push_back({{"path", path}, {"bytes", it->size}, {"change", "changed"}});
                     bytes += it->size;
                 }
             }
             if (files.empty()) { continue; }
-            updates.push_back({{"job_id", job.value("id", "")},
-                               {"repo", place.first},
-                               {"target_dir", place.second},
-                               {"revision", job.value("revision", "")},
+            updates.push_back({{"job_id", place.newest_job.value("id", "")},
+                               {"repo", key.first},
+                               {"target_dir", key.second},
+                               {"revision", place.newest_job.value("revision", "")},
                                {"latest_revision", listing.revision},
                                {"files", files},
                                {"bytes", bytes}});

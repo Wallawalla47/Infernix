@@ -11,9 +11,19 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace infernix::launcher {
+
+// A save made from an older copy of the chat than the stored one (another tab or browser saved since).
+struct ChatConflict : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+// A change to a chat that is not stored.
+struct ChatMissing : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 class ChatStore {
 public:
@@ -24,11 +34,19 @@ public:
     // 1-64 characters of [A-Za-z0-9_-].
     [[nodiscard]] static bool valid_id(std::string_view id);
 
-    // Summaries, newest first.
+    // Summaries (with each chat's revision), newest first.
     [[nodiscard]] Json list() const;
     [[nodiscard]] std::optional<Json> get(const std::string& id) const;
-    // Stores the chat (throws std::invalid_argument when it is not one); returns its summary.
+    // Stores the chat whole (throws std::invalid_argument when it is not a chat, nothing is then changed); returns its
+    // summary. Every stored chat has a `revision` the store sets (1 for a new chat, then one more with each change). A
+    // save of a stored chat must carry the revision it was made from (`revision`, 0 when absent): another one throws
+    // ChatConflict and changes nothing. A chat that is not stored yet is created at any revision.
     Json put(const std::string& id, Json chat);
+    // Sets the title of the stored chat (and its update time) whatever its revision, keeping everything else as
+    // stored (ChatMissing when it is not stored); returns its summary.
+    Json rename(const std::string& id, const std::string& title);
+    // Deletes the chat's file: true when removed, false when there was none (a delete is idempotent). Throws
+    // std::runtime_error when the file exists and cannot be removed.
     bool remove(const std::string& id);
 
 private:
@@ -46,6 +64,10 @@ private:
     [[nodiscard]] std::filesystem::path path_of(const std::string& id) const;
     [[nodiscard]] static Json summary(const Json& chat);
     [[nodiscard]] static std::optional<Stamp> stamp_of(const std::filesystem::path& path);
+    // The stored chat's revision (0 for a file without one); nullopt when none is stored. Under the lock.
+    [[nodiscard]] std::optional<std::int64_t> stored_revision_locked(const std::filesystem::path& path) const;
+    // Validates, numbers (revision) and writes `chat`; under the lock.
+    Json publish_locked(const std::string& id, Json chat);
 
     std::filesystem::path dir_;
     mutable std::mutex mutex_;

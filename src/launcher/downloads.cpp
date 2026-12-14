@@ -190,6 +190,15 @@ void remove_partial(const std::filesystem::path& final_path) {
     std::filesystem::remove(paths.meta, ignored);
 }
 
+// A path as a comparison key: the same file however it is spelled (separators, case).
+std::string path_key(const std::filesystem::path& path) { return lower(path_utf8(path.lexically_normal())); }
+
+// A job that still has work to do (it can run or be resumed).
+bool unfinished(const DownloadJob& job) {
+    return job.state == "queued" || job.state == "running" || job.state == "verifying" || job.state == "paused" ||
+           job.state == "failed";
+}
+
 } // namespace
 
 Downloads::Downloads(Hooks hooks) : hooks_(std::move(hooks)) {
@@ -278,6 +287,7 @@ Json Downloads::job_json_locked(const DownloadJob& job) const {
         files.push_back({{"path", file->path},
                          {"bytes", file->bytes},
                          {"sha256", file->sha256 ? Json(*file->sha256) : Json(nullptr)},
+                         {"git_blob", file->git_blob ? Json(*file->git_blob) : Json(nullptr)},
                          {"done", file_done},
                          {"state", file->state},
                          {"error", file->error ? Json(*file->error) : Json(nullptr)}});
@@ -326,23 +336,29 @@ Json Downloads::create(const Json& request) {
     if (!request.contains("files") || !request["files"].is_array() || request["files"].empty()) {
         throw std::invalid_argument("select at least one file");
     }
-    const HfListing listing = hf_list_files(repo, hooks_.token ? hooks_.token() : std::string{});
+    // `main`, or the commit an update was previewed at (its files are then exactly the previewed ones).
+    const std::string revision = json_or<std::string>(request, "revision", "main");
+    const HfListing listing    = hooks_.list_files ? hooks_.list_files(repo, revision)
+                                                   : hf_list_files(repo, hooks_.token ? hooks_.token() : std::string{},
+                                                                   nullptr, revision);
     auto job        = std::make_unique<DownloadJob>();
     job->id         = new_id();
     job->repo       = repo;
     job->revision   = listing.revision;
     job->dest_dir   = dest_dir;
+    job->replace    = json_or<bool>(request, "replace", false);
     // A LoRA adapter's files have the same names in every adapter repository: one always gets a folder of its own (a
-    // second would otherwise land on the first's files, or skip them as already there).
+    // second would otherwise land on the first's files, or skip them as already there). An update goes into the
+    // folder it updates, exactly: that already is the adapter's own.
     const bool adapter = std::any_of(request["files"].begin(), request["files"].end(), [](const Json& entry) {
         return entry.is_string() &&
                (entry.get<std::string>() == "adapter_config.json" || entry.get<std::string>() == "adapter_model.safetensors");
     });
-    job->target_dir = adapter ? dest_dir / utf8_path(adapter_folder_name(repo))
+    job->target_dir = job->replace ? dest_dir
+                      : adapter    ? dest_dir / utf8_path(adapter_folder_name(repo))
                       : json_or<bool>(request, "subfolder", true) ? dest_dir / utf8_path(repo.substr(repo.find('/') + 1))
                                                                   : dest_dir;
     job->created_at = now_ms();
-    job->replace    = json_or<bool>(request, "replace", false);
     std::uint64_t needed = 0;
     for (const Json& entry : request["files"]) {
         if (!entry.is_string()) { throw std::invalid_argument("file names must be strings"); }
@@ -385,6 +401,14 @@ Json Downloads::create(const Json& request) {
     Json created;
     {
         std::lock_guard lock(mutex_);
+        // A file's `.part` and chunk record are named from its final path, so one job at a time may hold a path.
+        for (const auto& file : job->files) {
+            const std::filesystem::path final_path = job->target_dir / utf8_path(file->path);
+            if (held_by_other_locked(final_path, *job)) {
+                throw std::invalid_argument(file->path + " in " + path_utf8(job->target_dir) +
+                                            " is already part of another unfinished download: let it finish, or cancel it");
+            }
+        }
         created = job_json_locked(*job);
         jobs_.push_back(std::move(job));
         save_locked();
@@ -392,6 +416,18 @@ Json Downloads::create(const Json& request) {
     cv_.notify_all();
     notify();
     return created;
+}
+
+bool Downloads::held_by_other_locked(const std::filesystem::path& final_path, const DownloadJob& self) const {
+    const std::string key = path_key(final_path);
+    for (const auto& other : jobs_) {
+        if (other.get() == &self || !unfinished(*other)) { continue; }
+        for (const auto& file : other->files) {
+            if (file->state == "done" || file->state == "skipped") { continue; }
+            if (path_key(other->target_dir / utf8_path(file->path)) == key) { return true; }
+        }
+    }
+    return false;
 }
 
 void Downloads::pause(const std::string& id) {
@@ -440,7 +476,9 @@ void Downloads::cancel(const std::string& id) {
         } else {
             for (const auto& file : job->files) {
                 if (file->state == "done" || file->state == "skipped") { continue; }
-                leftovers.push_back(job->target_dir / utf8_path(file->path));
+                const std::filesystem::path final_path = job->target_dir / utf8_path(file->path);
+                // Another unfinished job's partial data under the same name is its own, not this job's to remove.
+                if (!held_by_other_locked(final_path, *job)) { leftovers.push_back(final_path); }
             }
         }
         save_locked();
@@ -492,7 +530,8 @@ void Downloads::run() {
         if (next->state == "cancelled") {
             for (const auto& file : next->files) {
                 if (file->state == "done" || file->state == "skipped") { continue; }
-                remove_partial(next->target_dir / utf8_path(file->path));
+                const std::filesystem::path final_path = next->target_dir / utf8_path(file->path);
+                if (!held_by_other_locked(final_path, *next)) { remove_partial(final_path); }
             }
         }
         save_locked();
@@ -532,6 +571,15 @@ void Downloads::run_job(DownloadJob& job) {
         {
             std::lock_guard lock(mutex_); // resume() rewrites a paused or failed file's state
             if (file.state == "done" || file.state == "skipped") { continue; }
+            if (file.state == "staged") {
+                // Staged by an earlier run of this update (it was paused or failed, or the launcher restarted): kept
+                // while its downloaded file is there.
+                std::error_code staged_error;
+                if (std::filesystem::is_regular_file(part_paths(job.target_dir / utf8_path(file.path)).part, staged_error)) {
+                    continue;
+                }
+                file.state = "queued";
+            }
         }
         if (interrupt_) { break; }
         const std::filesystem::path final_path = job.target_dir / utf8_path(file.path);
@@ -590,6 +638,17 @@ void Downloads::run_job(DownloadJob& job) {
                 return;
             }
         }
+        if (job.replace) {
+            // An update changes nothing installed until every file is here and checked (commit_staged below): a file
+            // that fails, a pause or a cancel meanwhile leaves the installed files as they were.
+            {
+                std::lock_guard lock(mutex_);
+                file.state = "staged";
+                file.done  = file.bytes;
+            }
+            notify();
+            continue;
+        }
         std::filesystem::rename(part, final_path, error);
         if (error) {
             fail(&file, "cannot rename " + path_utf8(part) + ": " + error_text(error));
@@ -603,6 +662,22 @@ void Downloads::run_job(DownloadJob& job) {
         }
         notify();
     }
+    if (job.replace) {
+        bool staged = false;
+        {
+            std::lock_guard lock(mutex_);
+            staged = job.state == "running" && std::all_of(job.files.begin(), job.files.end(), [](const auto& file) {
+                         return file->state == "staged" || file->state == "done" || file->state == "skipped";
+                     });
+        }
+        if (staged) {
+            const std::string problem = commit_staged(job);
+            if (!problem.empty()) {
+                fail(nullptr, problem);
+                return;
+            }
+        }
+    }
     bool finished = false;
     {
         std::lock_guard lock(mutex_);
@@ -613,6 +688,66 @@ void Downloads::run_job(DownloadJob& job) {
         }
     }
     if (finished && hooks_.finished) { hooks_.finished(job.dest_dir, job.target_dir, job.repo); }
+}
+
+std::string Downloads::commit_staged(DownloadJob& job) {
+    struct Step {
+        DownloadFile* file = nullptr;
+        std::filesystem::path final_path, part, backup;
+        bool moved_old  = false;
+        bool installed  = false;
+    };
+    std::vector<Step> steps;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& file : job.files) {
+            if (file->state != "staged") { continue; }
+            Step step;
+            step.file       = file.get();
+            step.final_path = job.target_dir / utf8_path(file->path);
+            step.part       = part_paths(step.final_path).part;
+            step.backup     = step.final_path;
+            step.backup += ".infernix-old";
+            steps.push_back(std::move(step));
+        }
+    }
+    std::error_code error;
+    std::string problem;
+    for (Step& step : steps) {
+        std::filesystem::remove(step.backup, error); // a leftover of an earlier attempt
+        error.clear();
+        if (std::filesystem::exists(step.final_path, error)) {
+            std::filesystem::rename(step.final_path, step.backup, error);
+            if (error) {
+                problem = "cannot replace " + path_utf8(step.final_path) + ": " + error_text(error);
+                break;
+            }
+            step.moved_old = true;
+        }
+        std::filesystem::rename(step.part, step.final_path, error);
+        if (error) {
+            problem = "cannot install " + path_utf8(step.final_path) + ": " + error_text(error);
+            break;
+        }
+        step.installed = true;
+    }
+    if (!problem.empty()) {
+        // All or none: what was installed goes back to its place beside the download, the old files return.
+        for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
+            if (step->installed) { std::filesystem::rename(step->final_path, step->part, error); }
+            if (step->moved_old) { std::filesystem::rename(step->backup, step->final_path, error); }
+        }
+        return problem + " (the files already installed were left as they were)";
+    }
+    for (const Step& step : steps) {
+        std::filesystem::remove(step.backup, error);
+        std::filesystem::remove(part_paths(step.final_path).meta, error);
+        std::lock_guard lock(mutex_);
+        step.file->state = "done";
+        step.file->done  = step.file->bytes;
+    }
+    notify();
+    return {};
 }
 
 bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::filesystem::path& final_path) {

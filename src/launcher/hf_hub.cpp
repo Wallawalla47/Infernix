@@ -100,10 +100,18 @@ std::string hf_resolve_url(const std::string& repo, const std::string& revision,
     return "https://huggingface.co/" + repo + "/resolve/" + revision + "/" + url_encode_path(path);
 }
 
-HfListing hf_list_files(const std::string& repo, const std::string& token, const std::atomic<bool>* cancel) {
+HfListing hf_list_files(const std::string& repo, const std::string& token, const std::atomic<bool>* cancel,
+                        const std::string& revision) {
     if (!valid_repo_id(repo)) { throw std::runtime_error("not a Hugging Face repository id: " + repo); }
+    // `main` or a commit id: one path segment of letters, digits, '-', '_' and '.'.
+    if (revision.empty() || revision.size() > 64 ||
+        !std::all_of(revision.begin(), revision.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.';
+        })) {
+        throw std::runtime_error("not a Hugging Face revision: " + revision);
+    }
     const HttpResult result =
-        http_get("https://huggingface.co/api/models/" + repo + "/revision/main?blobs=true", token, 60, cancel);
+        http_get("https://huggingface.co/api/models/" + repo + "/revision/" + revision + "?blobs=true", token, 60, cancel);
     if (!result.error.empty()) { throw std::runtime_error("cannot reach huggingface.co: " + result.error); }
     if (result.status == 401 || result.status == 403) {
         throw std::runtime_error(repo + " needs a Hugging Face token with access (Settings, Downloads)");

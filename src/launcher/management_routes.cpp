@@ -613,10 +613,12 @@ void Launcher::register_update_routes(const std::string& api) {
                      }
                      Json files = Json::array();
                      for (const Json& file : update->value("files", Json::array())) { files.push_back(file.value("path", "")); }
+                     // Exactly the previewed files at the previewed commit (not `main` as it is by now), into the
+                     // folder they are installed in; they replace the installed ones all together once all arrived.
                      const Json job = downloads_->create({{"repo", update->value("repo", "")},
                                                           {"dest_dir", target},
                                                           {"files", files},
-                                                          {"subfolder", false},
+                                                          {"revision", update->value("latest_revision", "")},
                                                           {"replace", true}});
                      event("info", "download", "update of " + update->value("repo", "") + " queued: " +
                                                    std::to_string(files.size()) + " changed file(s)");
@@ -898,9 +900,23 @@ void Launcher::register_chat_routes(const std::string& api) {
                     }
                     send_json(s, *chat);
                 }));
+    // A save of a stored chat carries its `revision`; a save made from an older copy is refused (409 chat_changed).
     server_.Put(api + R"(/chats/([A-Za-z0-9_-]{1,64}))", admin([this](const Request& q, Response& s) {
-                    send_json(s, chats_.put(q.matches[1].str(), parse_client_json(q.body)));
+                    try {
+                        send_json(s, chats_.put(q.matches[1].str(), parse_client_json(q.body)));
+                    } catch (const ChatConflict& conflict) { send_error(s, 409, "chat_changed", conflict.what()); }
                 }));
+    // Renames a chat in place, whatever copy of it the page holds: only the title (and update time) change.
+    server_.Post(api + R"(/chats/([A-Za-z0-9_-]{1,64})/rename)", admin([this](const Request& q, Response& s) {
+                     const Json body = body_json(q);
+                     if (!body.contains("title") || !body["title"].is_string()) {
+                         throw std::invalid_argument("a rename needs a title string");
+                     }
+                     try {
+                         send_json(s, chats_.rename(q.matches[1].str(), body["title"].get<std::string>()));
+                     } catch (const ChatMissing& missing) { send_error(s, 404, "not_found", missing.what()); }
+                 }));
+    // Deleting a chat that is not there succeeds; a file that cannot be removed is an error (502 failed).
     server_.Delete(api + R"(/chats/([A-Za-z0-9_-]{1,64}))", admin([this](const Request& q, Response& s) {
                        chats_.remove(q.matches[1].str());
                        send_json(s, {{"ok", true}});

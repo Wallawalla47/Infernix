@@ -68,7 +68,7 @@ function FileRow({ file }: { file: DownloadFile }) {
       <div className="flex items-center gap-2 text-xs">
         <span className="min-w-0 flex-1 truncate font-mono">{file.path}</span>
         <span className="text-muted-foreground tabular-nums">
-          {file.state === "done" || file.state === "skipped" ? formatBytes(file.bytes) : `${formatBytes(file.done)} / ${formatBytes(file.bytes)}`}
+          {file.state === "done" || file.state === "skipped" || file.state === "staged" ? formatBytes(file.bytes) : `${formatBytes(file.done)} / ${formatBytes(file.bytes)}`}
         </span>
         <Badge variant={file.state === "failed" ? "destructive" : "muted"}>{file.state}</Badge>
       </div>

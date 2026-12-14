@@ -1035,7 +1035,9 @@ export interface HubAdapterSearch {
   adapters: HubAdapter[];
 }
 
-export type DownloadFileState = "queued" | "downloading" | "verifying" | "done" | "failed" | "paused" | "skipped";
+/** `staged`: a file of an update, downloaded and checked, waiting beside its final path for the others; the update
+ * replaces the installed files all together once every file is staged. */
+export type DownloadFileState = "queued" | "downloading" | "verifying" | "staged" | "done" | "failed" | "paused" | "skipped";
 
 export interface DownloadFile {
   path: string;
@@ -1067,8 +1069,14 @@ export interface DownloadRequest {
   repo: string;
   files: string[];
   dest_dir: string;
-  /** Put the files in dest_dir/<repo name>. */
+  /** Put the files in dest_dir/<repo name> (a LoRA adapter's files always go in their own folder). */
   subfolder: boolean;
+  /** Download the files as they are at this commit instead of at `main` (an update's, as it was previewed). */
+  revision?: string;
+  /** An update: `dest_dir` is the installed folder itself (no subfolder), the files are fetched again, and they
+   * replace the installed ones all together once all are downloaded and checked. A job whose files another unfinished
+   * job holds is refused (400). */
+  replace?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1360,7 +1368,13 @@ export interface AblationState {
 // Chat (the launcher's playground). Chats live in the launcher's folder (`chats/`), so every
 // browser sees them and they survive restarts. GET /launcher/api/chats -> ChatSummary[] (newest
 // first); GET/PUT/DELETE /launcher/api/chats/{id} (PUT stores the whole Chat; a new id creates
-// it; ids are 1-64 of [A-Za-z0-9_-]). Messages go to the public POST /v1/chat/completions like any
+// it; ids are 1-64 of [A-Za-z0-9_-]); POST /launcher/api/chats/{id}/rename {title} changes only the
+// title of the stored chat (404 when there is none). The launcher numbers every stored chat's
+// `revision` (1 when created, one more with each change): a PUT of a stored chat must carry the
+// revision it was read or last saved at, and a PUT made from an older revision (another tab or
+// browser saved since) is refused with 409 `chat_changed` and stores nothing; PUT, rename and
+// GET all answer the new revision. DELETE of a chat that is not there succeeds; one whose file
+// cannot be removed fails (502 `failed`). Messages go to the public POST /v1/chat/completions like any
 // client's (the launcher's own page needs no API key), streamed with `stream_options:
 // {include_usage: true}`, `return_progress: true` (prompt_progress chunks: {total, cache,
 // processed, time_ms}) and `timings_per_token: true`; the last chunk's `timings` (llama-server
@@ -1376,6 +1390,8 @@ export interface ChatSummary {
   messages: number;
   created_at: UnixMs;
   updated_at: UnixMs;
+  /** Set by the launcher on every stored change (0: a chat not stored yet, or a file written by hand). */
+  revision: number;
 }
 
 export interface Chat extends Omit<ChatSummary, "messages"> {
@@ -1470,7 +1486,11 @@ export interface DeleteRequest {
 /** GET /launcher/api/updates: Hugging Face repositories downloaded through the launcher whose
  * files changed since. POST /launcher/api/updates/check re-checks now (it also runs every 6
  * hours); POST /launcher/api/updates/{job id}/apply queues a download of the changed files into
- * the same folder (refused while that model is loaded). */
+ * the same folder (refused while that model is loaded). A folder's installed files are the newest
+ * download of each file over all its finished downloads, compared with the repository by LFS
+ * SHA-256, git blob id or size; the update downloads exactly the listed files at `latest_revision`
+ * (not at `main` as it is by then), and replaces the installed files only once all are downloaded
+ * and checked: a failed update leaves them as they were. */
 export interface ModelUpdates {
   checked_at: UnixMs | null;
   checking: boolean;

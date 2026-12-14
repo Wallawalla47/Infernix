@@ -765,6 +765,15 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         last = activity(port)[-1]
         check("a model route sends claude-* to its configuration", status == 200 and last["routed_by"] == "route" and
               last["model_key"] == named_id, str(last)[:160])
+        # A route to a configuration that was deleted is skipped: the next matching route serves the name.
+        call(port, "PUT", "/launcher/api/settings", {"model_routes": [{"pattern": "claude-*", "target": "gone@00000001"},
+                                                                      {"pattern": "claude-*", "target": named_id}]})
+        status, _ = call(port, "POST", "/v1/chat/completions", chat("claude-sonnet-4-5", 8))
+        served += status == 200
+        last = activity(port)[-1]
+        check("a route to a deleted configuration is skipped for the next matching route",
+              status == 200 and last["routed_by"] == "route" and last["model_key"] == named_id, str(last)[:160])
+        call(port, "PUT", "/launcher/api/settings", {"model_routes": [{"pattern": "claude-*", "target": named_id}]})
         status, _ = call(port, "POST", "/v1/chat/completions", chat("gpt-4o", 8))
         served += status == 200
         last = activity(port)[-1]
@@ -874,8 +883,29 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         listed = [c["id"] for c in call(port, "GET", "/launcher/api/chats")[1]]
         stored = call(port, "GET", "/launcher/api/chats/check-1")[1]
         check("a chat is stored and listed", status == 200 and "check-1" in listed and stored["messages"][0]["content"] == "Hi")
+        check("...at revision 1", stored.get("revision") == 1 and
+              next(c for c in call(port, "GET", "/launcher/api/chats")[1] if c["id"] == "check-1")["revision"] == 1)
+        # A save made from an older copy is refused; a rename changes only the title.
+        second = dict(stored, messages=stored["messages"] + [dict(stored["messages"][0], id="m2", content="More")])
+        status, saved = call(port, "PUT", "/launcher/api/chats/check-1", second)
+        check("a save of the stored revision is stored, one revision on", status == 200 and saved.get("revision") == 2,
+              str(saved)[:160])
+        status, refused = call(port, "PUT", "/launcher/api/chats/check-1", dict(stored, title="older copy"))
+        check("a save made from an older revision is refused (409 chat_changed)",
+              status == 409 and ((refused or {}).get("error") or {}).get("code") == "chat_changed", f"{status} {refused}")
+        status, renamed = call(port, "POST", "/launcher/api/chats/check-1/rename", {"title": "Renamed"})
+        now_stored = call(port, "GET", "/launcher/api/chats/check-1")[1]
+        check("a rename keeps the stored turns", status == 200 and renamed.get("revision") == 3 and
+              now_stored["title"] == "Renamed" and len(now_stored["messages"]) == 2, f"{status} {now_stored}"[:200])
+        check("renaming a chat that is not stored is a 404",
+              call(port, "POST", "/launcher/api/chats/check-none/rename", {"title": "x"})[0] == 404)
+        status, rejected = call(port, "PUT", "/launcher/api/chats/check-1", dict(now_stored, title=None))
+        check("a save with a title that is not text is refused and changes nothing",
+              status == 400 and call(port, "GET", "/launcher/api/chats/check-1")[1]["title"] == "Renamed" and
+              "check-1" in [c["id"] for c in call(port, "GET", "/launcher/api/chats")[1]], f"{status} {rejected}")
         call(port, "DELETE", "/launcher/api/chats/check-1")
         check("...and deleted", call(port, "GET", "/launcher/api/chats/check-1")[0] == 404)
+        check("deleting a chat that is not there succeeds", call(port, "DELETE", "/launcher/api/chats/check-1")[0] == 200)
 
     with section("A configuration's idle unload"):
         # A configuration's idle unload (1 minute; the global setting is off).

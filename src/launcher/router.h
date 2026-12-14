@@ -27,6 +27,10 @@ public:
         int port               = 0;
         std::uint32_t instance = 0;
         bool cancelled         = false; // ended by cancel_load: not held as a failed load
+        // Set with `error` when the load was refused before it stopped the running server (a model the library cannot
+        // start, an attach that is no longer known): that server still runs, and the router keeps it as the ready
+        // model instead of forgetting it.
+        bool kept_running = false;
         // What a successful load took, as Hooks::load measured it: the model's alias, the alias of the model it
         // replaced (empty when none ran), the seconds stopping that one took (0 with none), and the seconds from
         // starting the new server until it was ready.
@@ -153,7 +157,10 @@ private:
         std::chrono::steady_clock::time_point queued; // its first request (or Load)
         int waiting = 0;
         bool forced = false;
-        bool failed = false;
+        // Asked for by the UI (Load, restart, attach), not only by requests: it stays queued without a waiting
+        // request. An epoch made by requests alone ends when the last of them has gone, before it switches models.
+        bool requested = false;
+        bool failed    = false;
         std::string error;
     };
 

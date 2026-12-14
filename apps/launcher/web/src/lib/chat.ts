@@ -397,8 +397,13 @@ function withMessage(chat: Chat, messageId: string, patch: Partial<ChatMessage>)
   return { ...chat, messages: chat.messages.map((message) => (message.id === messageId ? { ...message, ...patch } : message)) };
 }
 
+/** The open chat with this id, if any (outside React; `useChatEntry` for a component). */
+export function chatEntry(id: string): ChatEntry | null {
+  return store.entries[id] ?? null;
+}
+
 export function useChatEntry(id: string | null): ChatEntry | null {
-  return useSyncExternalStore(subscribe, () => (id === null ? null : (store.entries[id] ?? null)));
+  return useSyncExternalStore(subscribe, () => (id === null ? null : chatEntry(id)));
 }
 
 export function useChatFailure(id: string | null): string | null {
@@ -531,6 +536,7 @@ function normalizeChat(raw: Chat, id: string): Chat {
     model: typeof raw.model === "string" && raw.model.length > 0 ? raw.model : null,
     created_at: num(raw.created_at) ?? now,
     updated_at: num(raw.updated_at) ?? now,
+    revision: num(raw.revision) ?? 0,
     system_prompt: typeof raw.system_prompt === "string" ? raw.system_prompt : "",
     options: normalizeOptions(raw.options),
     messages: Array.isArray(raw.messages)
@@ -566,6 +572,7 @@ function blankChat(id: string, defaults: ChatDefaults): Chat {
     model: defaults.model,
     created_at: now,
     updated_at: now,
+    revision: 0,
     system_prompt: "",
     options: { ...defaults.options },
     messages: [],
@@ -580,11 +587,17 @@ export function summaryOf(chat: Chat): ChatSummary {
     messages: chat.messages.length,
     created_at: chat.created_at,
     updated_at: chat.updated_at,
+    revision: chat.revision,
   };
 }
 
 function isSummary(value: unknown): value is ChatSummary {
-  return typeof value === "object" && value !== null && typeof (value as { id?: unknown }).id === "string";
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { id?: unknown }).id === "string" &&
+    typeof (value as { revision?: unknown }).revision === "number"
+  );
 }
 
 /** A new chat, kept in the page until something is sent in it. Starts with the model and options
@@ -658,6 +671,30 @@ export function retryOpen(id: string): Promise<void> {
 
 const saveTimers = new Map<string, number>();
 const saving = new Map<string, { again: boolean; done: Promise<void> }>();
+/** Chats whose stored copy changed elsewhere (another tab or browser saved since this page read it): this page's
+ * copy is not saved until it is reloaded, since a whole-chat save would replace the newer one. */
+const stale = new Set<string>();
+
+function warnStale(qc: QueryClient, id: string): void {
+  toast.error("This chat was changed in another tab or browser, so this copy is not saved.", {
+    id: `chat-stale-${id}`,
+    duration: 15_000,
+    action: { label: "Load the saved chat", onClick: () => void reloadChat(qc, id) },
+    cancel: { label: "Keep this copy", onClick: () => undefined },
+  });
+}
+
+/** Replaces the page's copy of a chat with the stored one (what this page held and had not saved is dropped). */
+export async function reloadChat(qc: QueryClient, id: string): Promise<void> {
+  stopReply(id);
+  cancelSaveTimer(id);
+  await saving.get(id)?.done;
+  stale.delete(id);
+  dropEntry(id);
+  clearFailure(id);
+  await openChat(id);
+  void qc.invalidateQueries({ queryKey: CHATS_KEY });
+}
 
 function cancelSaveTimer(id: string): void {
   const timer = saveTimers.get(id);
@@ -692,6 +729,10 @@ function persist(qc: QueryClient, id: string): Promise<void> {
     running.again = true;
     return running.done;
   }
+  if (stale.has(id)) {
+    warnStale(qc, id);
+    return Promise.resolve();
+  }
   const slot = { again: false, done: Promise.resolve() };
   slot.done = (async () => {
     try {
@@ -703,11 +744,22 @@ function persist(qc: QueryClient, id: string): Promise<void> {
         const answer = await api.saveChat(chat);
         // Deleted meanwhile: removeChat deletes it once this save is done.
         if (!store.entries[id]) break;
-        patchEntry(id, (current) => ({ ...current, saved: true, chat: { ...current.chat, updated_at: chat.updated_at } }));
+        // The save made the stored chat one revision on: the next save is made from that one.
+        const revision = isSummary(answer) ? answer.revision : chat.revision;
+        patchEntry(id, (current) => ({
+          ...current,
+          saved: true,
+          chat: { ...current.chat, updated_at: chat.updated_at, revision },
+        }));
         upsertSummary(qc, isSummary(answer) ? answer : summaryOf(chat));
       } while (slot.again);
     } catch (error) {
-      toast.error(`The chat was not saved: ${errorMessage(error)}`);
+      if (error instanceof ApiFailure && error.status === 409) {
+        stale.add(id);
+        warnStale(qc, id);
+      } else {
+        toast.error(`The chat was not saved: ${errorMessage(error)}`);
+      }
     }
   })().finally(() => saving.delete(id));
   saving.set(id, slot);
@@ -753,11 +805,52 @@ export async function renameChat(qc: QueryClient, id: string, title: string): Pr
   const text = title.replace(/\s+/g, " ").trim();
   if (text.length === 0) return;
   if (!store.entries[id]) await openChat(id);
-  if (!store.entries[id]) {
+  const entry = store.entries[id];
+  if (!entry) {
     toast.error(store.failures[id] ?? "The chat could not be opened");
     return;
   }
-  updateChat(qc, id, (chat) => (chat.title === text ? chat : { ...chat, title: text }), "now");
+  if (entry.chat.title === text) return;
+  if (!entry.saved) {
+    // Nothing of it is stored yet: an ordinary save carries the title.
+    updateChat(qc, id, (chat) => ({ ...chat, title: text }), "now");
+    return;
+  }
+  // A stored chat: only its title changes, on the server, whatever turns another tab has saved since this page read
+  // it. (A whole-chat save of this page's copy would replace them.) What this page has to save goes first, so the
+  // save that follows is not made from a revision the rename passed.
+  cancelSaveTimer(id);
+  if (saving.has(id) || hasLocalChanges(id, entry)) await persist(qc, id);
+  const before = store.entries[id];
+  if (!before) return;
+  try {
+    const summary = await api.renameChat(id, text);
+    const current = store.entries[id];
+    if (!current) return;
+    const inStep = summary.revision === current.chat.revision + 1;
+    patchEntry(id, (held) => ({
+      ...held,
+      chat: {
+        ...held.chat,
+        title: text,
+        updated_at: summary.updated_at,
+        // This page's copy is the one the rename followed: the revision moves on with it. Otherwise another tab saved
+        // in between, and this copy keeps its older revision so that its next save is refused, not applied over it.
+        revision: inStep ? summary.revision : held.chat.revision,
+      },
+    }));
+    upsertSummary(qc, summary);
+    if (!inStep) {
+      if (current.reply === null && !hasLocalChanges(id, current)) {
+        await reloadChat(qc, id);
+      } else {
+        stale.add(id);
+        warnStale(qc, id);
+      }
+    }
+  } catch (error) {
+    toast.error(`The chat was not renamed: ${errorMessage(error)}`);
+  }
 }
 
 export async function removeChat(qc: QueryClient, id: string): Promise<void> {
@@ -853,8 +946,9 @@ function requestMessages(systemPrompt: string, history: readonly ChatMessage[]):
         for (const url of message.images) parts.push({ type: "image_url", image_url: { url } });
         messages.push({ role: "user", content: parts });
       }
-    } else if (message.content.length > 0) {
-      // Failed or empty replies are left out; thinking is not sent back.
+    } else if (message.content.length > 0 && message.error === null) {
+      // Failed (an error, or a stream that ended early) and empty replies are left out; thinking is not sent back. A
+      // reply the user stopped has no error: what arrived is a reply like any other.
       messages.push({ role: "assistant", content: message.content });
     }
   }
@@ -934,6 +1028,8 @@ async function streamReply(
 
   let error: string | null = null;
   let received = false;
+  // The stream's own end ([DONE]) was seen: without it a body that closes is a stream that was cut.
+  let completed = false;
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST",
@@ -947,7 +1043,10 @@ async function streamReply(
       error = "The server answered without a stream";
     } else {
       for await (const data of sseData(response.body)) {
-        if (data === "[DONE]") break;
+        if (data === "[DONE]") {
+          completed = true;
+          break;
+        }
         let chunk: StreamChunk;
         try {
           chunk = JSON.parse(data) as StreamChunk;
@@ -974,6 +1073,10 @@ async function streamReply(
     if (flushTimer !== undefined) window.clearTimeout(flushTimer);
   }
   if (error === null && controller.signal.aborted && tracker.empty) error = "Stopped before the reply began.";
+  // What arrived is kept, marked as interrupted: it is not the model's whole answer.
+  if (error === null && !controller.signal.aborted && !completed) {
+    error = tracker.empty ? "The connection closed before the reply began." : "The reply was cut short: the connection closed before it ended.";
+  }
   if (error === null && !controller.signal.aborted && tracker.empty) error = "The model sent an empty reply.";
 
   const totalMs = performance.now() - started;
