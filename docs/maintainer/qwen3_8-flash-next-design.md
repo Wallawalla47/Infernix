@@ -7042,8 +7042,8 @@ shipped profile. It published no gain.
 
 - **State.** `expert_cache::SavedState` = every key's LFRU count and the resident keys by score,
   highest first (`ExpertResidency::saved_state`). File `NINFQ4ES` v1 (`expert_cache/expert_state.{h,cpp}`):
-  magic, version, an identity string, key count, counts, ranking, footer; written through `.tmp` and
-  a rename; a load returns the state or the reason it was refused (missing, other identity or key
+  magic, version, an identity string, key count, counts, ranking, footer; written through a new
+  `<file>.<pid>-<n>.tmp` (core/temporary_sibling.h) and a rename; a load returns the state or the reason it was refused (missing, other identity or key
   count, truncated). The identity is the artifact's absolute path, size and modification time: the
   experts and records, not the build. Last-use times and the clock are not saved: the policy's clock
   restarts at 0 and every seeded count is capped at 16 (`kSeedCountCap`), so an expert used heavily
@@ -7065,7 +7065,7 @@ shipped profile. It published no gain.
   CLI and serve: `--expert-state FILE|off`, default `<artifact>.expert-state`.
 - **Tests.** `test_expert_cache.cpp`: seed fills the policy's capacity, skips duplicates, residents
   and out-of-range keys, copies each key into its own frame; the state file round-trips and is
-  refused for another identity, key count, a missing or a truncated file, with no `.tmp` left.
+  refused for another identity, key count, a missing or a truncated file, with no temporary file left.
   Option parsing in the CLI and serve option tests. Model-level check (cold/warm/warm/cold, ids and
   speed): rig `fn/rigs/conc/s4b.bat`.
 - **Measured** (2026-10-05, RTX 5090, recipe B dense8m, INT8 KV, cold CLI code prompt, 400 tokens,

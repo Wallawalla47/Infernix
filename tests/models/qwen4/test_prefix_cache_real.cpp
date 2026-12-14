@@ -344,7 +344,7 @@ int run_persistence(const char* artifact, const char* ngram) {
     std::filesystem::file_time_type periodic_write{};
     {
         // Engine 1 also saves periodically (persistent_save_interval): after turn 1 the file appears
-        // while the Engine runs, through its .tmp, once the interval has passed after a change. A save
+        // while the Engine runs, through its temporary file, once the interval has passed after a change. A save
         // during the request may find the Host tier still filling and the next one rewrite it; once
         // the Host tier stops changing, the file holds the endpoint and is not rewritten.
         infernix::EngineOptions o                       = options();
@@ -353,12 +353,10 @@ int run_persistence(const char* artifact, const char* ngram) {
         failures += check(!engine.load_summary().prefix_cache.restored, "Engine 1 starts without a saved file");
         failures += check(!std::filesystem::exists(file), "the periodic save starts without a file");
         const infernix::GenerationResult r1 = chat_on(engine, turn1, 32);
-        std::filesystem::path tmp = file;
-        tmp += ".tmp";
         bool saved = false;
         for (int i = 0; i < 300 && !saved; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            saved = std::filesystem::exists(file) && !std::filesystem::exists(tmp);
+            saved = std::filesystem::exists(file) && infernix::test::temporary_siblings(file).empty();
         }
         failures += check(saved, "the periodic save wrote the file while the Engine was idle");
         bool settled = false;

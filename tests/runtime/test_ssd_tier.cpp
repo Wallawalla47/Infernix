@@ -909,7 +909,7 @@ void test_file_round_trip(const std::filesystem::path& directory) {
         const std::uint64_t head = head_bytes_of(file);
         require(head % 4096 == 0 && std::filesystem::file_size(file) == head + 13 * kSlabBytes && saved.bytes == head + 13 * kSlabBytes,
                 "the file is its padded tables and its 13 slabs");
-        require(!std::filesystem::exists(file.string() + ".tmp"), "the temporary file was renamed");
+        require(infernix::test::temporary_siblings(file).empty(), "the temporary file was renamed");
     }
     {
         Backend backend;
@@ -983,6 +983,64 @@ void test_file_extra(const std::filesystem::path& directory) {
 
 // A Host slab whose bytes changed on the drive (§5.5): its content hash no longer matches, and the entry
 // it belongs to is dropped while the rest of the file loads; damage to the tables refuses the whole file.
+// A save writes beside the file under a name it creates (core/temporary_sibling.h, candidates RX-91): a file the
+// user keeps at `<file>.tmp` survives a successful save, a save that fails before its file exists (the slab lookup
+// throws while the tables are built) and one that fails after writing (abandoned after the last slab), and only the
+// saved file is left beside it.
+void test_file_sibling(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path file     = directory / "state";
+    const std::filesystem::path sentinel = directory / "state.tmp";
+    const auto plant                     = [&] {
+        std::ofstream out(sentinel, std::ios::binary | std::ios::trunc);
+        out << "another job's file";
+    };
+    const auto sentinel_kept = [&] {
+        std::ifstream in(sentinel, std::ios::binary);
+        std::string text;
+        std::getline(in, text);
+        return text == "another job's file";
+    };
+    const auto only_ours = [&] {
+        std::vector<std::string> names;
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) { names.push_back(entry.path().filename().string()); }
+        std::sort(names.begin(), names.end());
+        return names == std::vector<std::string>{"state", "state.tmp"};
+    };
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    const auto slab = [&](std::uint32_t id) { return backend.slab(id); };
+    (void)publish(index, backend, 41, 2);
+    plant();
+    const PersistResult saved = save_prefix_cache(index, host_binding(slab, 4), file, "fp", {});
+    require(saved.ok, "the save succeeds beside another file (" + saved.message + ")");
+    require(sentinel_kept(), "a successful save leaves <file>.tmp as it was");
+    require(only_ours(), "a successful save leaves no file of its own");
+    const std::uintmax_t size = std::filesystem::file_size(file);
+
+    const PersistResult failed = save_prefix_cache(
+        index, host_binding([](std::uint32_t) -> std::byte* { throw std::runtime_error("slab lookup"); }, 4), file, "fp", {});
+    require(!failed.ok && failed.message == "slab lookup", "a lookup that throws fails the save");
+    require(sentinel_kept(), "a save that fails before its file leaves <file>.tmp as it was");
+    require(only_ours() && std::filesystem::file_size(file) == size, "and the saved file as it was");
+
+    // Abandoned once the tables look a slab up: the save then stops at its first write, after its file exists.
+    bool abandon                  = false;
+    const PersistResult abandoned = save_prefix_cache(index, host_binding([&](std::uint32_t id) {
+                                                          abandon = true;
+                                                          return backend.slab(id);
+                                                      }, 4),
+                                                      file, "fp", CancellationView([&] { return abandon; }));
+    require(!abandoned.ok, "a save abandoned while it writes fails");
+    require(sentinel_kept(), "a save that fails after writing leaves <file>.tmp as it was");
+    require(only_ours() && std::filesystem::file_size(file) == size, "and removes its own file");
+    Backend other;
+    PrefixCacheIndex reloaded(config(), other);
+    const PersistResult loaded =
+        load_prefix_cache(reloaded, host_binding([&](std::uint32_t id) { return other.slab(id); }, 4), file, "fp", {});
+    require(loaded.ok && loaded.blocks == 2, "the cache saved first still loads (" + loaded.message + ")");
+}
+
 void test_file_damage(const std::filesystem::path& directory) {
     std::filesystem::create_directories(directory);
     const std::filesystem::path file = directory / "cache.bin";
@@ -1133,6 +1191,7 @@ int main() {
         test_file_round_trip(directory / "file");
         test_file_extra(directory / "extra");
         test_file_damage(directory / "damage");
+        test_file_sibling(directory / "sibling");
         test_restore_without_ssd(directory / "no-ssd");
         Backend backend;
         PrefixCacheIndex index(config(), backend);

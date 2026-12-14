@@ -25,6 +25,7 @@
 
 #include "core/content_hash.h"
 #include "core/direct_scratch_file.h"
+#include "core/temporary_sibling.h"
 
 #ifndef _WIN32
 #    include <fcntl.h>
@@ -300,8 +301,6 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
         if (abandoned.requested()) { throw std::runtime_error(kSaveAbandoned); }
     };
     const bool ssd = binding.ssd != nullptr;
-    std::filesystem::path temporary = path;
-    temporary += ".tmp";
     try {
         if (binding.slab_bytes == 0 || binding.slab_bytes % kBlock != 0) {
             throw std::logic_error("prefix cache file slabs must be whole 4 KiB blocks");
@@ -407,14 +406,15 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
         table.patch(kHeadBytesOffset, head_bytes);
         table.patch(slab_count_at, slabs.size());
 
-        // A temporary file an earlier save left (a process ended inside it) starts over.
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        // Created here, so a failure before this point leaves every file as it was; removed by its destructor on
+        // any failure after (the scratch file below closes first) and renamed over `path` once whole.
+        TemporarySibling temporary(path, 0600);
         {
             // Two writes in flight: the second's hashing runs under the first's write. More would only queue: a
             // new file's writes extend it in order (Windows runs a write past the valid data one at a time).
-            DirectScratchFile file(directory_of(temporary), total,
-                                   DirectScratchFile::Options{.read_depth = 1, .write_depth = 2, .retries = 2, .kept_file = temporary});
+            DirectScratchFile file(directory_of(temporary.path()), total,
+                                   DirectScratchFile::Options{.read_depth = 1, .write_depth = 2, .retries = 2,
+                                                              .kept_file = temporary.path()});
             std::vector<std::uint64_t> hashes(slabs.size(), 0U);
             transfer_slabs(file, DirectScratchFile::Op::Write, head_bytes, binding.slab_bytes, slabs, hashes.data(), "write",
                            [&](std::uint64_t) { check_abandoned(); });
@@ -430,15 +430,12 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
             // operating-system crash leaves the old file or the new one, never a torn one.
             file.flush();
         }
-        std::filesystem::rename(temporary, path);
+        temporary.publish();
         make_rename_durable(path);
         out.bytes     = total;
         out.blocks    = nodes.size();
         out.snapshots = snapshots.size();
     } catch (const std::exception& error) {
-        // The file is closed by now, so the temporary file can be deleted on every platform.
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
         out         = PersistResult{};
         out.message = error.what();
         return out;

@@ -24,6 +24,11 @@ infernix_add_test(infernix_direct_scratch_file_test CPU SOURCES "${CMAKE_CURRENT
 infernix_add_test(infernix_scoped_threads_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_scoped_threads.cpp"
   LIBRARIES infernix_core)
 
+# A save's temporary file beside its target (candidates RX-91): created under a new name, so no other file is touched;
+# a dead process's leftover removed (CPU and disk only).
+infernix_add_test(infernix_temporary_sibling_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_temporary_sibling.cpp"
+  LIBRARIES infernix_core)
+
 # Unbuffered block reads through a ring (CPU and disk only).
 infernix_add_test(infernix_read_only_file_test CPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES infernix_core)

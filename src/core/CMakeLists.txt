@@ -28,6 +28,7 @@ add_library(infernix_core STATIC
   link_probe.cu
   power_throttling.cpp
   temporary_switches.cpp
+  temporary_sibling.cpp
   vram_budget.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp

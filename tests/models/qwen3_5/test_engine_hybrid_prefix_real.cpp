@@ -623,12 +623,11 @@ int exercise_persist(const char* artifact) {
     }
     // A Ctrl+C during infernix-serve's stop abandons the save: the unfinished file is deleted and
     // the previous file stays as it was, whether the save was writing or had not begun.
-    std::filesystem::path temporary = file;
-    temporary += ".tmp";
+    const auto saving    = [&] { return !infernix::test::temporary_siblings(file).empty(); };
     const auto unchanged = [&, bytes = std::filesystem::file_size(file),
                             time = std::filesystem::last_write_time(file)] {
         std::error_code error;
-        return !std::filesystem::exists(temporary, error) &&
+        return !saving() &&
                std::filesystem::file_size(file, error) == bytes &&
                std::filesystem::last_write_time(file, error) == time;
     };
@@ -642,9 +641,7 @@ int exercise_persist(const char* artifact) {
             (void)engine.generate(engine.prepare_tokens(first), greedy(8));
             std::thread interrupt([&] {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                std::error_code error;
-                while (!std::filesystem::exists(temporary, error) &&
-                       std::chrono::steady_clock::now() < deadline) {}
+                while (!saving() && std::chrono::steady_clock::now() < deadline) {}
                 result = control.abandon(std::chrono::seconds(5));
             });
             engine.stop();

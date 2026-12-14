@@ -739,7 +739,7 @@ void test_state_file() {
     const ExpertStateLoad cut = load_expert_state(path, "artifact A", 4);
     check(!cut.state && !cut.message.empty(), "a truncated file is refused with a reason");
     std::filesystem::remove(path);
-    check(!std::filesystem::exists(path.string() + ".tmp"), "no temporary file is left behind");
+    check(infernix::test::temporary_siblings(path).empty(), "no temporary file is left behind");
 }
 
 // The calibrated orders, the seed of a start without a saved state, looked up by the model's geometry: every layer

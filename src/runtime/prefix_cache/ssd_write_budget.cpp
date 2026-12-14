@@ -1,5 +1,7 @@
 #include "runtime/prefix_cache/ssd_write_budget.h"
 
+#include "core/temporary_sibling.h"
+
 #include <algorithm>
 #include <fstream>
 #include <stdexcept>
@@ -97,18 +99,16 @@ void SsdWriteBudget::save(Clock::time_point now) const noexcept {
         // The level as of `now` (refill is a pure function of time, so saving it is the same as refilling).
         const double level = level_at(now);
         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-        std::filesystem::path temporary = state_file_;
-        temporary += ".tmp";
+        TemporarySibling temporary(state_file_);
         {
-            std::ofstream out(temporary, std::ios::trunc);
+            std::ofstream out(temporary.path(), std::ios::trunc);
             out << kStateTag << ' ' << static_cast<long long>(level) << ' ' << static_cast<long long>(millis) << '\n';
             if (!out) { return; }
         }
+        // A rename that failed (the state file held open elsewhere, say) leaves no temporary file behind (the
+        // destructor removes it); the budget then restarts from its next save, as it does without a file.
         std::error_code error;
-        std::filesystem::rename(temporary, state_file_, error);
-        // A rename that failed (the state file held open elsewhere, say) leaves no temporary file behind; the budget
-        // then restarts from its next save, as it does without a file.
-        if (error) { std::filesystem::remove(temporary, error); }
+        (void)temporary.publish(error);
     } catch (...) {
     }
 }

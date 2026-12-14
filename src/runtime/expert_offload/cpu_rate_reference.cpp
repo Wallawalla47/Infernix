@@ -5,6 +5,7 @@
 #include "runtime/expert_offload/placement.h"
 
 #include "core/host_memory.h"
+#include "core/temporary_sibling.h"
 
 #include <cstdio>
 #include <cstring>
@@ -110,14 +111,13 @@ void save_cpu_rate_reference(const std::filesystem::path& path, const std::strin
         char numbers[96];
         std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.experts, rates.columns);
         kept.push_back(key + numbers + today());
-        std::filesystem::path temporary = file;
-        temporary += ".tmp";
+        TemporarySibling temporary(file);
         {
-            std::ofstream out(temporary, std::ios::trunc);
+            std::ofstream out(temporary.path(), std::ios::trunc);
             for (const std::string& line : kept) { out << line << '\n'; }
             if (!out) { return; }
         }
-        std::filesystem::rename(temporary, file);
+        temporary.publish();
     } catch (...) {}
 }
 

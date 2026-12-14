@@ -1,8 +1,11 @@
 #include "runtime/expert_offload/expert_state.h"
 
+#include "core/temporary_sibling.h"
+
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -32,11 +35,15 @@ bool get(std::ifstream& in, T& value) {
 
 std::string save_expert_state(const std::filesystem::path& path, std::string_view identity,
                               const SavedState& state) {
-    std::filesystem::path temporary = path;
-    temporary += ".tmp";
+    std::optional<TemporarySibling> temporary;
+    try {
+        temporary.emplace(path);
+    } catch (const std::exception& error) {
+        return error.what();
+    }
     {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        if (!out) { return "cannot create " + temporary.string(); }
+        std::ofstream out(temporary->path(), std::ios::binary | std::ios::trunc);
+        if (!out) { return "cannot open " + temporary->path().string(); }
         out.write(kMagic.data(), kMagic.size());
         put(out, kVersion);
         put(out, static_cast<std::uint32_t>(identity.size()));
@@ -49,19 +56,10 @@ std::string save_expert_state(const std::filesystem::path& path, std::string_vie
                   static_cast<std::streamsize>(state.ranked.size() * sizeof(std::uint32_t)));
         out.write(kMagic.data(), kMagic.size());
         out.flush();
-        if (!out) {
-            out.close();
-            std::error_code ignored;
-            std::filesystem::remove(temporary, ignored);
-            return "writing " + temporary.string() + " failed";
-        }
+        if (!out) { return "writing " + temporary->path().string() + " failed"; }
     }
     std::error_code error;
-    std::filesystem::rename(temporary, path, error);
-    if (error) {
-        std::filesystem::remove(temporary, error);
-        return "cannot replace " + path.string();
-    }
+    if (!temporary->publish(error)) { return "cannot replace " + path.string(); }
     return {};
 }
 
