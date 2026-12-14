@@ -170,6 +170,46 @@ def test_both_qwen4_models_reach_the_qwen4_shadow(tmp_path, monkeypatch, model_t
     assert json.loads(out.read_text(encoding="utf-8"))["passed"]
 
 
+def test_a_partial_comparison_does_not_pass(tmp_path, monkeypatch):
+    """RX-137: with --sequences 1 the first sequence matches and the second, which differs, is not compared. The run
+    reports the match (exit 0) but its JSON does not pass, so G1 cannot take it; the whole comparison fails."""
+    import json
+    import sys
+    import types
+
+    from tools.quality.shadow import __main__ as main_module
+    from tools.quality.shadow import qwen4
+
+    vocab = 4
+    rows = np.arange(4 * vocab, dtype="<f4")
+    capture = tmp_path / "capture"
+    (tmp_path / "capture.json").write_text(json.dumps(
+        {"vocab": vocab, "sequences": [{"index": 0, "id": "a", "tokens": [1, 2, 3], "positions": [1, 2]},
+                                       {"index": 1, "id": "b", "tokens": [1, 2, 3], "positions": [1, 2]}]}),
+        encoding="utf-8")
+    rows.tofile(tmp_path / "capture.f32")
+
+    class FakeWeights:
+        def __init__(self, path):
+            self.config = {"model_type": "qwen4_moe_text"}
+
+    def run(weights, tokens, positions, log, ngram_volume=None):
+        out = [torch.tensor(rows[8 * i:8 * i + 8].reshape(2, vocab), dtype=torch.float64) for i in range(len(tokens))]
+        if len(out) > 1:
+            out[1][0, 0] += 1.0  # the second sequence's shadow differs
+        return out
+
+    monkeypatch.setattr(main_module, "Weights", FakeWeights)
+    monkeypatch.setattr(qwen4, "run", run)
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(__version__="test"))
+    out = tmp_path / "result.json"
+    assert main_module.main([str(capture), "--artifact", "x.infernix", "--out", str(out), "--sequences", "1"]) == 0
+    partial = json.loads(out.read_text(encoding="utf-8"))
+    assert partial["matched"] and not partial["complete"] and not partial["passed"]
+    assert main_module.main([str(capture), "--artifact", "x.infernix", "--out", str(out)]) == 1
+    assert not json.loads(out.read_text(encoding="utf-8"))["passed"]
+
+
 def test_an_fp8_ngram_volume_reads_as_the_route_decodes_it(tmp_path):
     """Qwen4-35B-A3B's n-gram table is FP8 E4M3FN with a per-tensor BF16 scale; the shadow's row is the route's
     bf16(e4m3(code) x scale) (ple_embed). Oracle: each code decoded from its bits, the product in Fractions, then

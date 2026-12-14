@@ -96,21 +96,28 @@ def main(argv: list[str] | None = None) -> int:
         logits = qwen4.run(weights, tokens, positions, log, ngram_volume=args.ngram_volume)
     else:
         raise SystemExit(f"no shadow for {model_type!r}")
-    results = compare_capture(sequences, logits, rows, vocab, whole=len(sequences) == len(meta["sequences"]))
+    complete = len(sequences) == len(meta["sequences"])
+    results = compare_capture(sequences, logits, rows, vocab, whole=complete)
     total ={k: sum(r[k] for r in results) for k in ("rows", "elements", "mismatched_rows", "mismatched_elements",
                                                      "top1_equal")}
-    passed = total["mismatched_elements"] == 0
+    matched = total["mismatched_elements"] == 0
+    # A --sequences N diagnostic compares a prefix of the capture: its match is reported (and exits 0), but only a
+    # comparison of every captured sequence passes, so its JSON cannot stand for G1 (candidates RX-137).
+    passed = matched and complete
+    coverage = f"{len(sequences)} of {len(meta['sequences'])} sequences"
     import transformers
-    result = {"passed": passed, **total, "sequences": results, "transformers": transformers.__version__,
-              "artifact": args.artifact, "seconds": time.time() - started,
-              "detail": (f"{total['elements']} logits of {total['rows']} positions bit-identical to the publisher's "
-                         f"code in exact arithmetic (transformers {transformers.__version__})" if passed else
+    result = {"passed": passed, "matched": matched, "complete": complete, "sequences_compared": len(sequences),
+              "sequences_captured": len(meta["sequences"]), **total, "sequences": results,
+              "transformers": transformers.__version__, "artifact": args.artifact, "seconds": time.time() - started,
+              "detail": (f"{total['elements']} logits of {total['rows']} positions ({coverage}) bit-identical to the "
+                         f"publisher's code in exact arithmetic (transformers {transformers.__version__})"
+                         + ("" if complete else "; a partial comparison, not a conformance result") if matched else
                          f"{total['mismatched_elements']} of {total['elements']} logits differ in "
-                         f"{total['mismatched_rows']} of {total['rows']} positions")}
+                         f"{total['mismatched_rows']} of {total['rows']} positions ({coverage})")}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     print(result["detail"])
-    return 0 if passed else 1
+    return 0 if matched else 1
 
 
 if __name__ == "__main__":
