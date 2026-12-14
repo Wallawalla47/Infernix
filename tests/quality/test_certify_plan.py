@@ -43,7 +43,8 @@ def test_the_35b_is_certified_with_its_conformance_capture(tmp_path: Path) -> No
     steps, decisions = plan(tmp_path, ("q4m",), mode="release")
     names = [s["name"] for s in steps]
     assert "capture-q4m" in names and "ref-q4m-lossless" in names
-    assert any(c["name"] == "B q4m reference conformance (G1)" for c in decisions["checks"])
+    g1 = next(c for c in decisions["checks"] if c["name"] == "B q4m reference conformance (G1)")
+    assert g1["require"] == {"complete": True}, "a G1 result without whole coverage would stand for conformance"
     default = next(s for s in steps if s["name"] == "arm-q4m-main-bf16-prefill-default")
     assert any(a.endswith("main-design-bf16.ref") or "main-design-bf16" in a for a in default["argv"])
 
@@ -72,7 +73,8 @@ def test_reuse_needs_the_files_the_earlier_result_was_made_from(tmp_path: Path) 
     (earlier / "arms" / "q27gw-main-bf16-prefill-default.json").write_text("{}", encoding="utf-8")
     names, same = planned("same", "--reuse", str(earlier))
     assert "e2e-q27gw-identity" not in names and "arm-q27gw-main-bf16-prefill-default" not in names
-    assert any(c["name"].startswith("B q27gw reference conformance (G1, from") for c in same["checks"])
+    reused = next(c for c in same["checks"] if c["name"].startswith("B q27gw reference conformance (G1, from"))
+    assert reused["require"] == {"complete": True}, "a reused G1 result is not held to whole coverage"
     Path(local["q27gw"]["path"]).write_bytes(b"other weights")
     names, replaced = planned("replaced", "--reuse", str(earlier))
     assert "e2e-q27gw-identity" in names, "an end-to-end result of the replaced artifact was reused"

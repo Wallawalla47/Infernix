@@ -175,6 +175,21 @@ def test_certificate_collects_decisions_disclosures_and_checks(tmp_path: Path) -
     assert "IQS-2 certificate" in (tmp_path / "cert" / "certificate.html").read_text(encoding="utf-8")
 
 
+def test_a_check_fails_without_the_fields_it_requires(tmp_path: Path) -> None:
+    """RX-137's residue: a G1 result written before the shadow recorded its coverage (or a partial run) passes only
+    when it records a comparison of every captured sequence."""
+    (tmp_path / "old.json").write_text(json.dumps({"passed": True, "detail": "1 of 4 sequences"}), encoding="utf-8")
+    (tmp_path / "partial.json").write_text(json.dumps({"passed": True, "complete": False}), encoding="utf-8")
+    (tmp_path / "whole.json").write_text(json.dumps({"passed": True, "complete": True}), encoding="utf-8")
+    plan = {"provenance": {}, "decisions": [],
+            "checks": [{"name": n, "result": f"{n}.json", "require": {"complete": True}} for n in ("old", "partial", "whole")]}
+    (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    assert iqs.run_certificate(tmp_path / "plan.json", tmp_path / "cert", FAST) == 1
+    checks = json.loads((tmp_path / "cert" / "certificate.json").read_text(encoding="utf-8"))["checks"]
+    assert [c["passed"] for c in checks] == [False, False, True]
+    assert "does not record complete=true" in checks[0]["detail"]
+
+
 def write_scored(path: Path, windows: dict[int, tuple[int, list[list[int]]]]) -> Path:
     """infernix-certify mask's output: per window its position count and the inclusive runs it scores."""
     entries = [{"index": w, "id": f"doc{w}", "domain": "d", "positions": n, "scored": sum(b - a + 1 for a, b in runs),

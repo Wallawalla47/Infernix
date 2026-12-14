@@ -58,6 +58,9 @@ KV_REPRESENTATIVES = ("q27gw", "rc")          # one per attention family (Qwen3.
 LONG_REPRESENTATIVES = ("q27gw", "q35", "rc")  # dense Qwen3.5, MoE Qwen3.5, Flash-Next
 CONFORMANCE = ("q27gw", "q35", "fp8", "q4m")   # G1: one artifact per architecture (Flash-Next: the official FP8)
 CAPTURE = ("--windows", "0,8,16,24", "--tokens", "512", "--every", "16")  # 4 sequences, 31 positions each
+# What a G1 result must record to stand for conformance: a comparison of every captured sequence (RX-137). A result
+# written before the shadow recorded its coverage, or a partial diagnostic run, fails the check until it is rerun.
+G1_COVERAGE = {"complete": True}
 LAYER = 32  # main-set windows per corpus layer (tools/quality/iqs_corpus.py)
 # The scoring generation of what the store keeps across builds (the lossless and design references and their noise
 # twins) and of an earlier run's arms, which were scored against them. Raised when infernix-certify's scoring gives
@@ -353,10 +356,10 @@ class Planner:
                           outputs=[Path(str(out) + ".json"), Path(str(out) + ".f32")])
         if earlier := self.reused(f"shadow-{c.artifact}", self.entry_files(c.artifact)[:2]):
             self.checks.append({"name": f"B {c.artifact} reference conformance (G1, from {self.reuse.name})",
-                                "result": str(earlier)})
+                                "result": str(earlier), "require": G1_COVERAGE})
             return
         self.checks.append({"name": f"B {c.artifact} reference conformance (G1)",
-                            "result": str(self.run / "checks" / f"shadow-{c.artifact}.json")})
+                            "result": str(self.run / "checks" / f"shadow-{c.artifact}.json"), "require": G1_COVERAGE})
 
     def spot_checks(self) -> None:
         """C0: window 0 of the lossless reference of each attention family's representative, re-scored bit for bit

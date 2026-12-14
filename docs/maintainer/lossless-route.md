@@ -505,7 +505,9 @@ the artifact and the declared steps, so a reference survives rebuilds like `--lo
   roundings.
 - Reference conformance: the route's whole FP32 logits at chosen positions
   (`infernix-certify capture`) equal, bit for bit, the publisher's transformers code evaluated in exact
-  arithmetic with each operation rounded to its dtype (`tools/quality/shadow`). A mismatch is localized
+  arithmetic with each operation rounded to its dtype (`tools/quality/shadow`). Only a comparison of every
+  captured sequence stands for it: the certificate requires the result's `"complete": true`, so a partial
+  `--sequences` run, or a result written before the shadow recorded its coverage, fails G1. A mismatch is localized
   by `python -m tools.quality.shadow.bisect`: with `INFERNIX_LOSSLESS_DUMP_DIR` set the engine writes the
   BF16 residual stream after the embedding, each layer's mixer and each layer, and the tool compares every
   checkpoint with the publisher's code on the first tokens of the same sequence; the first checkpoint

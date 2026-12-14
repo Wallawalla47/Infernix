@@ -483,8 +483,9 @@ def parts(base: Path, value: str | list[str]) -> list[Path]:
 def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
     """A run plan: {"provenance": {...}, "decisions": [{"label", "arm", "twin" (optional)}],
     "disclosures": [{"label", "arm", "kv" (absent: a declared activation quantization)}],
-    "checks": [{"name", "result": path to a JSON with "passed" and optionally "detail"}]}; paths relative to
-    the plan. An arm or twin is one prefix or a list of parts holding disjoint windows."""
+    "checks": [{"name", "result": path to a JSON with "passed" and optionally "detail", "require" (optional: fields
+    the result must hold, as G1's {"complete": true})}]}; paths relative to the plan. An arm or twin is one prefix or
+    a list of parts holding disjoint windows."""
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     base = plan_path.parent
     certificate = {"provenance": plan.get("provenance", {}), "policy": policy.__dict__, "decisions": [],
@@ -514,8 +515,10 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
             certificate["checks"].append({"name": item["name"], "detail": f"missing {path}", "passed": False})
             continue
         result = json.loads(path.read_text(encoding="utf-8"))
-        certificate["checks"].append({"name": item["name"], "detail": str(result.get("detail", "")),
-                                      "passed": bool(result.get("passed"))})
+        unmet = [f"{key}={json.dumps(value)}" for key, value in item.get("require", {}).items() if result.get(key) != value]
+        detail = str(result.get("detail", "")) + (f"; does not record {', '.join(unmet)}" if unmet else "")
+        certificate["checks"].append({"name": item["name"], "detail": detail,
+                                      "passed": bool(result.get("passed")) and not unmet})
     certificate["passed"] = (not certificate["unusable"] and all(d["passed"] for d in certificate["decisions"])
                              and all(d["passed"] for d in certificate["disclosures"])
                              and all(c["passed"] for c in certificate["checks"]))
