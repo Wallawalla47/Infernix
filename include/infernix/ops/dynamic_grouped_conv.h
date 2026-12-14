@@ -72,10 +72,18 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
                                           cudaStream_t stream);
 
 /**
+ * Whether linear_dynamic_grouped_conv_add has a route for a projection_weight in `qtype` at (hidden, input_rows):
+ * Q8_G32_FP16 at (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216), (2304, 4096|6912) or (2048, 2048|6144);
+ * NVFP4 at (2304, 6912) or (2048, 6144). Any other format (BF16, Q4) has none at any shape.
+ */
+[[nodiscard]] bool linear_dynamic_grouped_conv_add_supported(std::int32_t hidden, std::int32_t input_rows,
+                                                             QType qtype) noexcept;
+
+/**
  * Returns the transient capacity required by linear_dynamic_grouped_conv_add for every width/batch
- * pair in the inclusive intervals. (hidden, input_rows) is (5120, 4096|17408), (2560,
- * 4096|7680), (3072, 4096|9216) or (2304, 4096|6912), widths lie in [2,16], and batch sizes in [1,8]. Capacity follows every
- * shape-selected production route of a projection_weight in `qtype` (Q8_G32_FP16, or NVFP4 at (2304, 6912)).
+ * pair in the inclusive intervals, widths in [2,16] and batch sizes in [1,8], for a projection_weight in `qtype`
+ * where linear_dynamic_grouped_conv_add_supported says so; anything else throws std::invalid_argument, as the Op
+ * would. Capacity follows every shape-selected production route.
  */
 [[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
@@ -86,8 +94,9 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *
  * Math / indexing:
  *   H=5120 with C in {4096, 17408} (Qwen3.8-27B's DFlash2), H=2560 with C in {4096, 7680}
- *   (Qwen3.8-Flash-Next's), H=3072 with C in {4096, 9216} (Qwen3.5-122B-A10B's) or H=2304 with C in
- *   {4096, 6912} (Inkling 2 Mini's), W=2..16, group width 16, G=H/16. For h=16*g+j:
+ *   (Qwen3.8-Flash-Next's), H=3072 with C in {4096, 9216} (Qwen3.5-122B-A10B's), H=2304 with C in
+ *   {4096, 6912} (Inkling 2 Mini's) or H=2048 with C in {2048, 6144} (Qwen4-35B-A3B's), W=2..16, group width 16,
+ *   G=H/16. For h=16*g+j:
  *
  *     z[h,i,b] = sum_c projection_weight[h,c] * x[c,i,b]
  *
@@ -97,8 +106,8 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *
  * Logical shapes / supported domain:
  *   x is contiguous BF16 [C,W,B]; projection_weight is Q8_G32_FP16 RowSplit [H,C] with
- *   unpadded C, or at (H, C) = (2304, 6912) NVFP4 in block_scale_k16_m128x4 (Inkling 2 Mini's drafter's MLP
- *   down: the NVFP4 linear's A16 route projects, then the same finish); base_kernel is contiguous BF16 [H,2,2] with axes [channel,tap,side];
+ *   unpadded C, or at (H, C) = (2304, 6912) or (2048, 6144) NVFP4 in block_scale_k16_m128x4 (Inkling 2 Mini's and
+ *   Qwen4-35B-A3B's drafters' MLP down: the NVFP4 linear's A16 route projects, then the same finish); base_kernel is contiguous BF16 [H,2,2] with axes [channel,tap,side];
  *   finish_delta is contiguous BF16 [G,2,W,B]; and residual is contiguous BF16 [H,W,B].
  *   W is in [2,16] and B in [1,8]. Position zero has no previous-tap contribution: the Op never
  * reads another request or an earlier round.
@@ -106,9 +115,11 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  * Numeric:
  *   The oracle decodes each signed Q8 value with its stored FP16 group scale (an NVFP4 value: its E2M1 code
  *   with its E4M3 block scale and the matrix's divisor) and evaluates the complete formula in FP64 from
- *   represented inputs. The projection is a private intermediate;
- *   the contract does not prescribe its storage or arithmetic precision. The implementation
- *   writes the final residual in BF16.
+ *   represented inputs. The projection is a private intermediate. A Q8_G32_FP16 projection stays FP32 (its
+ *   products and sums as the linear computes them) until the residual's update, which rounds once to BF16, so an
+ *   exactly representable result comes out exact (candidates RX-103: a BF16 projection lost 257/256 - 1 = 1/256).
+ *   An NVFP4 parent's projection is still rounded to BF16 first (the NVFP4 linear writes FP32 only for a vocabulary
+ *   head).
  *
  * Effects:
  *   Updates every element of residual in place and preserves x, projection_weight, base_kernel,

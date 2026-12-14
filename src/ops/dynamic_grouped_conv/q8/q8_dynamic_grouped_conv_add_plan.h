@@ -15,6 +15,10 @@ namespace infernix::ops::detail {
 // [2304, 6912]).
 [[nodiscard]] bool nvfp4_parent_registered(int hidden, int input_rows) noexcept;
 
+// Whether a projection in `qtype` has a route at (H, C): Q8_G32_FP16 at the registered drafters' shapes, NVFP4 at the
+// NVFP4 parents'. The capacity query and the Op both ask it (candidates RX-101).
+[[nodiscard]] bool dynamic_grouped_conv_add_route(int hidden, int input_rows, QType qtype) noexcept;
+
 std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
     std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype);

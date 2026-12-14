@@ -184,7 +184,12 @@ x_next = y + mlp_conv.finish(z, finish_delta_m)
 
 The native fused prepare emits BF16 prepared input and BF16 finish delta. Internal normalized
 input and projected coefficients are private intermediates; finish consumes the represented delta
-from prepare. The contract is
+from prepare. The Q8 down projection stays FP32 into the finish, which rounds the residual once (since 2026-12-14,
+candidates RX-103: rounded to BF16 first, an exact 1/256 came out zero); its workspace doubled (hidden x columns x 4
+bytes). The drafts of the DFlash2 drafters that run the Q8 route change with it, and with them sampled tokens and
+accepted lengths on the default and reproducible routes (greedy and lossless outputs do not depend on the drafts).
+The NVFP4 parent route (Inkling 2's NVFP4-MLP companion) still rounds its projection to BF16: the NVFP4 linear writes
+FP32 only for a vocabulary head. The contract is
 [`dynamic_grouped_conv.h`](../../include/infernix/ops/dynamic_grouped_conv.h). After all layers, final
 plain RMSNorm produces mask hidden columns for the selector.
 

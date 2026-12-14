@@ -175,12 +175,12 @@ BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b,
                         ops::linear_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
                     ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
         }
-        // The fused SwiGLU registers NVFP4 only at the shapes of the drafters that have an NVFP4 MLP (Qwen4-35B-A3B's);
-        // elsewhere (Flash-Next's drafter, Q8 only) nothing is planned for it.
-        try {
-            return {ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
-                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
-        } catch (const std::invalid_argument&) { return {}; }
+        // The fused SwiGLU registers NVFP4 only at the shapes of the drafters that have an NVFP4 MLP (Qwen4-35B-A3B's,
+        // where the finish has its NVFP4 route); elsewhere (Flash-Next's drafter, Q8 only) nothing is planned for it.
+        // Asked, not caught: any other refusal is a planning error and propagates (candidates RX-101).
+        if (!ops::linear_dynamic_grouped_conv_add_supported(H, I, QType::NVFP4)) { return {}; }
+        return {ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
+                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
     }();
     t.add_mlp = std::max(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b), nvfp4.add);
     t.swiglu  = std::max(ops::linear_swiglu_workspace_capacity_bytes(kQ8, 2 * I, H, kA16, 1, cells), nvfp4.gate_up);

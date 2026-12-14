@@ -67,6 +67,10 @@ std::uint64_t required_q8_payload_bytes(std::int32_t hidden, std::int32_t input_
 
 void require_finish_projection_weight(const Weight& weight, std::int32_t hidden,
                                       std::int32_t input_rows) {
+    if (!detail::dynamic_grouped_conv_add_route(hidden, input_rows, weight.qtype)) {
+        throw std::invalid_argument("linear dynamic grouped conv add: no route for projection_weight's format at this "
+                                    "(H, C)");
+    }
     if (weight.qtype == QType::NVFP4) {
         // An NVFP4 parent where its linear shape is registered (Inkling 2 Mini's and Qwen4-35B-A3B's drafters' MLP
         // down); the NVFP4 linear checks its planes.
@@ -178,6 +182,10 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
                                                        eps, base_kernel,
                                                        kernel_projection_weight, prepared,
                                                        finish_delta, workspace, stream);
+}
+
+bool linear_dynamic_grouped_conv_add_supported(std::int32_t hidden, std::int32_t input_rows, QType qtype) noexcept {
+    return detail::dynamic_grouped_conv_add_route(hidden, input_rows, qtype);
 }
 
 std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(

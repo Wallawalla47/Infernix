@@ -51,7 +51,7 @@ void tiled_projection(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
     using Geometry    = Q8LinearGeometry<Rows, InputRows>;
     using Schedule    = Q8A16SlicedKMmaSchedule<TileColumns, Warps, Stages, Warps == 8 ? 2 : 3,
                                                 Q8ScaleAccess::Shared, Activation>;
-    LinearBf16Output output{static_cast<__nv_bfloat16*>(out.data), Rows};
+    LinearFp32Output output{static_cast<float*>(out.data), Rows};
     launch_q8_a16_sliced_k_mma<
         typename Schedule::template with_problem<Geometry::kInputRows, TileColumns, false>,
         Q8SlicedKIdentityRows>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
@@ -80,16 +80,20 @@ constexpr auto mlp_2304       = make_launchers<2304, 6912>(std::make_index_seque
 constexpr auto attention_2048 = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
 constexpr auto mlp_2048       = make_launchers<2048, 6144>(std::make_index_sequence<11>{});
 
-template <int Rows>
-__global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat16* base,
+__device__ __forceinline__ float projected_value(const float* p, int i) { return p[i]; }
+__device__ __forceinline__ float projected_value(const __nv_bfloat16* p, int i) { return __bfloat162float(p[i]); }
+
+// The Q8 routes' FP32 projection (no rounding before the residual's update), or the NVFP4 parent's BF16 one (the NVFP4
+// linear writes FP32 only for a vocabulary head).
+template <int Rows, class Projected>
+__global__ void finish_kernel(const Projected* projected, const __nv_bfloat16* base,
                               const __nv_bfloat16* delta, __nv_bfloat16* residual, int width) {
     pdl::enter();
     const int row = blockIdx.x * blockDim.x + threadIdx.x, col = blockIdx.y;
     if (row >= Rows) return;
     const int index = col * Rows + row;
-    finish_value<Rows>(row, col, width, __bfloat162float(projected[index]),
-                       col % width ? __bfloat162float(projected[index - Rows]) : 0.0f, base, delta,
-                       residual);
+    finish_value<Rows>(row, col, width, projected_value(projected, index),
+                       col % width ? projected_value(projected, index - Rows) : 0.0f, base, delta, residual);
 }
 
 const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
@@ -114,11 +118,19 @@ void finish(const Tensor& projected, const Tensor& base, const Tensor& delta, Te
         throw std::invalid_argument("linear dynamic grouped conv add: more than 65,535 tokens in one call");
     }
     const dim3 grid((Rows + 255) / 256, tokens);
-    CUDA_CHECK(pdl::launch_consumer({grid, dim3(256), 0, stream}, finish_kernel<Rows>,
-                                    static_cast<const __nv_bfloat16*>(projected.data),
-                                    static_cast<const __nv_bfloat16*>(base.data),
-                                    static_cast<const __nv_bfloat16*>(delta.data),
-                                    static_cast<__nv_bfloat16*>(residual.data), width));
+    if (projected.dtype == DType::FP32) {
+        CUDA_CHECK(pdl::launch_consumer({grid, dim3(256), 0, stream}, finish_kernel<Rows, float>,
+                                        static_cast<const float*>(projected.data),
+                                        static_cast<const __nv_bfloat16*>(base.data),
+                                        static_cast<const __nv_bfloat16*>(delta.data),
+                                        static_cast<__nv_bfloat16*>(residual.data), width));
+    } else {
+        CUDA_CHECK(pdl::launch_consumer({grid, dim3(256), 0, stream}, finish_kernel<Rows, __nv_bfloat16>,
+                                        static_cast<const __nv_bfloat16*>(projected.data),
+                                        static_cast<const __nv_bfloat16*>(base.data),
+                                        static_cast<const __nv_bfloat16*>(delta.data),
+                                        static_cast<__nv_bfloat16*>(residual.data), width));
+    }
 }
 
 void finish_rows(const Tensor& projected, const Tensor& base, const Tensor& delta, Tensor& residual, int width,
@@ -144,6 +156,9 @@ void materialized(Q8DynamicConvAddSchedule schedule, const Tensor& x, const Weig
     const int tokens  = x.ne[1] * x.ne[2];
     const Tensor flat = x.view({x.ne[0], tokens});
     Tensor result     = projected.view({rows, tokens});
+    if (projected.dtype != DType::FP32) {
+        throw std::logic_error("linear dynamic grouped conv add: the projection is materialized in FP32");
+    }
     switch (schedule) {
     case Q8DynamicConvAddSchedule::TiledMma:
         tiled_launchers(rows, x.ne[0])[(tokens - 1) / 8](flat, weight, result, stream);
