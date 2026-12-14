@@ -148,6 +148,87 @@ int run_case(const std::string& label, std::int32_t physical_rows, std::int32_t 
     return failures;
 }
 
+// RX-109: near-certain columns at the real vocabulary through both selections (K = 1, the K-pass one; K = 8, the radix
+// one), each output against FP64 x - M - log1p(sum of exp(x - M) over the rows but the first maximum), checked on its
+// own: the old shared reduction gave the winner 0 for -2.3e-8 and -4.0e-5. Ties of zeros (one -0.0) rank by row.
+int run_near_certain_case(DType dtype, std::int32_t count) {
+    constexpr std::int32_t kPhysical = 248320, kValid = 248077, kColumns = 5;
+    std::vector<float> values(static_cast<std::size_t>(kPhysical) * kColumns);
+    for (std::int32_t c = 0; c < kColumns; ++c) {
+        float* col = values.data() + static_cast<std::size_t>(c) * kPhysical;
+        for (std::int32_t r = 0; r < kPhysical; ++r) {
+            float v = c == 1 ? (r % 256 == 0 ? -17.0f : -80.0f) : (c == 2 ? -25.0f : -30.0f);
+            if (c == 4) { v = -30.0f - static_cast<float>(r % 7); }
+            col[r] = r < kValid ? v : kPaddingValue;
+        }
+        const std::int32_t winner = c == 3 ? 300 : 0;
+        col[winner]               = 0.0f;
+        if (c == 3) { col[7] = -0.0f; } // a tie of zeros: row 7 ranks first
+    }
+    if (dtype == DType::BF16) {
+        for (float& v : values) { v = bf16_to_f32(f32_to_bf16(v)); }
+    }
+    std::vector<std::int32_t> want_ids;
+    std::vector<double> want;
+    std::vector<std::int32_t> rows(static_cast<std::size_t>(kValid));
+    for (std::int32_t c = 0; c < kColumns; ++c) {
+        const float* col = values.data() + static_cast<std::size_t>(c) * kPhysical;
+        double maximum   = -std::numeric_limits<double>::infinity();
+        std::int32_t first = 0;
+        for (std::int32_t r = 0; r < kValid; ++r) {
+            if (static_cast<double>(col[r]) > maximum) { maximum = col[r], first = r; }
+        }
+        double tail = 0.0;
+        for (std::int32_t r = 0; r < kValid; ++r) {
+            if (r != first) { tail += std::exp(static_cast<double>(col[r]) - maximum); }
+        }
+        std::iota(rows.begin(), rows.end(), 0);
+        std::stable_sort(rows.begin(), rows.end(), [&](std::int32_t a, std::int32_t b) { return col[a] > col[b]; });
+        for (std::int32_t k = 0; k < count; ++k) {
+            const std::int32_t row = rows[static_cast<std::size_t>(k)];
+            want_ids.push_back(row);
+            want.push_back(static_cast<double>(col[row]) - maximum - std::log1p(tail));
+        }
+    }
+    std::vector<std::uint8_t> bytes;
+    if (dtype == DType::BF16) {
+        std::vector<std::uint16_t> half(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) { half[i] = f32_to_bf16(values[i]); }
+        bytes.assign(reinterpret_cast<const std::uint8_t*>(half.data()),
+                     reinterpret_cast<const std::uint8_t*>(half.data()) + half.size() * 2);
+    } else {
+        bytes.assign(reinterpret_cast<const std::uint8_t*>(values.data()),
+                     reinterpret_cast<const std::uint8_t*>(values.data()) + values.size() * 4);
+    }
+    const std::size_t outputs = static_cast<std::size_t>(count) * kColumns;
+    GuardedDeviceBuffer device_logits(bytes.size());
+    GuardedDeviceBuffer device_ids(outputs * sizeof(std::int32_t));
+    GuardedDeviceBuffer device_output(outputs * sizeof(float));
+    device_logits.copy_from_host(bytes.data(), bytes.size());
+    device_ids.fill(0xcd);
+    device_output.fill(0xcd);
+    Tensor logits_tensor(device_logits.data(), dtype, {kPhysical, kColumns});
+    Tensor ids_tensor(device_ids.data(), DType::I32, {count, kColumns});
+    Tensor output_tensor(device_output.data(), DType::FP32, {count, kColumns});
+    ops::top_logprobs(logits_tensor, kValid, ids_tensor, output_tensor, nullptr);
+    cuda_synchronize();
+    const std::string label = std::string("top_logprobs near-certain ") + (dtype == DType::BF16 ? "BF16" : "FP32") +
+                              " K=" + std::to_string(count);
+    int failures   = verify_exact((label + " ids").c_str(), from_device<std::int32_t>(device_ids.data(), outputs), want_ids);
+    const auto got = from_device<float>(device_output.data(), outputs);
+    for (std::size_t i = 0; i < outputs; ++i) {
+        const double error = std::fabs(static_cast<double>(got[i]) - want[i]);
+        if (!(error <= 2.0e-5 * std::fabs(want[i]) + 1.0e-30)) {
+            std::cerr << label << ": column " << i / count << " rank " << i % count << " got " << got[i] << " want "
+                      << want[i] << '\n';
+            ++failures;
+        }
+    }
+    failures += device_ids.verify_guards(label + " ids guards");
+    failures += device_output.verify_guards(label + " output guards");
+    return failures;
+}
+
 template <class Function>
 int expect_invalid(const char* label, Function&& function) {
     try {
@@ -255,6 +336,10 @@ INFERNIX_OP_TEST(top_logprobs) {
                          make_logits(4099, 4093, 5, random_value));
     failures += run_case("top_logprobs K-pass beyond the radix buffer K=1025", 1031, 1029, 2, 1025,
                          make_logits(1031, 1029, 2, random_value));
+    for (const DType dtype : {DType::BF16, DType::FP32}) {
+        failures += run_near_certain_case(dtype, 1);
+        failures += run_near_certain_case(dtype, 8);
+    }
     failures += run_validation_cases();
 
     std::cout << (failures ? "FAIL" : "OK") << " top_logprobs\n";

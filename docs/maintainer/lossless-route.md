@@ -326,7 +326,13 @@ selects it on Qwen3.5/3.6/3.8 (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`;
 `src/models/qwen3_5/execution/lossless.cpp`): a CausalScoring Engine that scores each window in one pass
 (its prefill chunk covers max_context), no fast path, FP32 logits. Its attention reads the window's own
 keys, so the KV cache plays no part; GDN and the convolution start from zero state. MLP and MoE passes
-split the columns 4,096 at a time (column-independent, so the split changes nothing).
+split the columns 4,096 at a time (column-independent, so the split changes nothing). The log-probabilities it reports
+come from those logits through `ops::target_logprobs` and `ops::top_logprobs`, an FP32 log-sum that is not correctly
+rounded. **A scoring fix, 2026-12-14 (RX-109, under the owner's rule of 2026-12-08 that a fix may change bits):** the
+sum kept the winner's own unit beside terms below half its ulp, so a near-certain token reported 0 for -2.3e-8; it is
+now log1p of the sum without one occurrence of the maximum. Every reported log-probability may change in its last
+bits, and the change is systematic (the old sum dropped tail mass): on the 35B Dense8's default route over a 5K-word
+text at context 2,048, the mean NLL moved 1.96573096 -> 1.96573338 (+1.2e-6 relative).
 
 Generation (`infernix --lossless`, `infernix-serve --lossless`; text requests, `--kv-dtype bf16`, no
 speculation; decode rounds as CUDA Graphs) runs the same layers in their cache form

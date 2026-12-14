@@ -219,6 +219,109 @@ int run_case_fp32(const std::string& label, std::int32_t physical_rows, std::int
     return failures;
 }
 
+// RX-109: near-certain columns at the real vocabulary (248,077 of 248,320 rows, the padding at +100), each output
+// checked on its own against FP64 x_t - M - log1p(sum of exp(x - M) over the other rows). A shared relative L2 lets
+// the ordinary log-probabilities hide a near-zero one; the old reduction reported 0 for -2.3e-8 and -4.0e-5 and lost
+// 3 % of -3.4e-6. The winner moves across thread boundaries (row 0, 255, 256 and the last), ties (two zeros, and -0.0
+// beside +0.0) and an ordinary spread column control. BF16 and FP32 storage.
+struct NearCertainColumn {
+    std::int32_t winner;
+    std::int32_t second; // a tied maximum, or -1
+    float second_value;
+    float other;
+    float sparse; // every 256th row other than the winner's, when not NaN
+    bool spread;  // the ordinary control: row r at -((571 r + 53) mod 2000) / 80
+};
+
+int run_near_certain_cases(DType dtype) {
+    constexpr std::int32_t kPhysical = 248320, kValid = 248077, kPerColumn = 3;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<NearCertainColumn> specs = {
+        {0, -1, 0.0f, -30.0f, nan, false},         {0, -1, 0.0f, -80.0f, -17.0f, false},
+        {0, -1, 0.0f, -25.0f, nan, false},         {255, -1, 0.0f, -30.0f, nan, false},
+        {256, -1, 0.0f, -30.0f, nan, false},       {kValid - 1, -1, 0.0f, -30.0f, nan, false},
+        {7, 300, 0.0f, -30.0f, nan, false},        {5, 900, 0.0f, -30.0f, nan, false},
+        {0, -1, 0.0f, 0.0f, nan, true},
+    };
+    const auto columns = static_cast<std::int32_t>(specs.size());
+    std::vector<float> values(static_cast<std::size_t>(kPhysical) * columns);
+    std::vector<std::int32_t> targets(static_cast<std::size_t>(columns) * kPerColumn);
+    for (std::int32_t c = 0; c < columns; ++c) {
+        const NearCertainColumn& s = specs[static_cast<std::size_t>(c)];
+        float* col                 = values.data() + static_cast<std::size_t>(c) * kPhysical;
+        for (std::int32_t r = 0; r < kPhysical; ++r) {
+            if (r >= kValid) {
+                col[r] = 100.0f;
+            } else if (s.spread) {
+                col[r] = -static_cast<float>((571 * r + 53) % 2000) / 80.0f;
+            } else {
+                col[r] = !std::isnan(s.sparse) && r % 256 == 0 ? s.sparse : s.other;
+            }
+        }
+        col[s.winner] = c == 7 ? -0.0f : 0.0f; // column 7: -0.0 beside +0.0
+        if (s.second >= 0) { col[s.second] = s.second_value; }
+        std::int32_t* t = targets.data() + static_cast<std::size_t>(c) * kPerColumn;
+        t[0]            = s.winner;
+        t[1]            = s.second >= 0 ? s.second : (s.winner + 1) % kValid;
+        t[2]            = (s.winner + 4099) % kValid;
+    }
+    if (dtype == DType::BF16) {
+        for (float& v : values) { v = bf16_to_f32(f32_to_bf16(v)); }
+    }
+    std::vector<double> expected(targets.size());
+    for (std::int32_t c = 0; c < columns; ++c) {
+        const float* col = values.data() + static_cast<std::size_t>(c) * kPhysical;
+        double maximum   = -std::numeric_limits<double>::infinity();
+        std::int32_t first = 0;
+        for (std::int32_t r = 0; r < kValid; ++r) {
+            if (static_cast<double>(col[r]) > maximum) { maximum = col[r], first = r; }
+        }
+        double tail = 0.0;
+        for (std::int32_t r = 0; r < kValid; ++r) {
+            if (r != first) { tail += std::exp(static_cast<double>(col[r]) - maximum); }
+        }
+        for (std::int32_t k = 0; k < kPerColumn; ++k) {
+            const std::size_t i = static_cast<std::size_t>(c) * kPerColumn + k;
+            expected[i]         = static_cast<double>(col[targets[i]]) - maximum - std::log1p(tail);
+        }
+    }
+    std::vector<std::uint8_t> bytes;
+    if (dtype == DType::BF16) {
+        std::vector<std::uint16_t> half(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) { half[i] = f32_to_bf16(values[i]); }
+        bytes.assign(reinterpret_cast<const std::uint8_t*>(half.data()),
+                     reinterpret_cast<const std::uint8_t*>(half.data()) + half.size() * 2);
+    } else {
+        bytes.assign(reinterpret_cast<const std::uint8_t*>(values.data()),
+                     reinterpret_cast<const std::uint8_t*>(values.data()) + values.size() * 4);
+    }
+    GuardedDeviceBuffer device_logits(bytes.size());
+    GuardedDeviceBuffer device_targets(targets.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer device_output(targets.size() * sizeof(float));
+    device_logits.copy_from_host(bytes.data(), bytes.size());
+    device_targets.copy_from_host(targets.data(), device_targets.bytes());
+    device_output.fill(0xcd);
+    Tensor logits_tensor(device_logits.data(), dtype, {kPhysical, columns});
+    Tensor targets_tensor(device_targets.data(), DType::I32, {kPerColumn, columns});
+    Tensor output_tensor(device_output.data(), DType::FP32, {kPerColumn, columns});
+    ops::target_logprobs(logits_tensor, targets_tensor, kValid, output_tensor, nullptr);
+    cuda_synchronize();
+    const auto got  = from_device<float>(device_output.data(), targets.size());
+    const std::string label = std::string("target_logprobs near-certain ") + (dtype == DType::BF16 ? "BF16" : "FP32");
+    int failures = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double error = std::fabs(static_cast<double>(got[i]) - expected[i]);
+        if (!(error <= 2.0e-5 * std::fabs(expected[i]) + 1.0e-30)) {
+            std::cerr << label << ": column " << i / kPerColumn << " target " << targets[i] << " got " << got[i]
+                      << " want " << expected[i] << '\n';
+            ++failures;
+        }
+    }
+    failures += device_logits.verify_guards(label + " logits guards");
+    failures += device_output.verify_guards(label + " output guards");
+    return failures;
+}
+
 template <class Function>
 int expect_invalid(const char* label, Function&& function) {
     try {
@@ -310,6 +413,8 @@ INFERNIX_OP_TEST(target_logprobs) {
                          make_shift_logits(257, 257, 31, 32.0f));
     failures += run_case_fp32("target_logprobs FP32 full vocabulary C=3", 248320, 248077, 3);
     failures += run_case_fp32("target_logprobs FP32 T=40 C=257", 523, 509, 257, 40);
+    failures += run_near_certain_cases(DType::BF16);
+    failures += run_near_certain_cases(DType::FP32);
     failures += run_validation_cases();
 
     std::cout << (failures ? "FAIL" : "OK") << " target_logprobs\n";
