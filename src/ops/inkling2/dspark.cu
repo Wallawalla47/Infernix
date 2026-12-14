@@ -804,12 +804,18 @@ __global__ void __launch_bounds__(32 * kMarkovWarps) markov_logits_kernel(const 
             }
         }
     }
-    // The warp's lanes in lane order (the lowest id on ties), lane 0 the result.
-    for (int src = 1; src < 32; ++src) {
-        const float cb = __shfl_sync(0xFFFFFFFFU, best, src), cm = __shfl_sync(0xFFFFFFFFU, run_max, src);
-        const float cs = __shfl_sync(0xFFFFFFFFU, run_sum, src);
-        const int ci   = __shfl_sync(0xFFFFFFFFU, best_index, src);
-        if (lane == 0) {
+    // The warp's lanes merged by a five-level tree, lane 0 the result (RX-117, 2026-12-14): at offset o a lane l with
+    // l mod 2o = 0 takes lane l + o's partials, the argmax by the lowest id on ties, the running sums by the same
+    // rescale and FMA. Lane 0 used to walk the other 31 lanes, a dependent exponential and rescale at each step (the
+    // review's Op trial, 65,536 rows: one block of seven steps 152.8 -> 132.9 us, four blocks 282.2 -> 226.9 us). The
+    // argmax is the same; the sum's association changes, so a draft's probability moves in its last bits (about 1e-7
+    // relative).
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const float cb = __shfl_down_sync(0xFFFFFFFFU, best, offset), cm = __shfl_down_sync(0xFFFFFFFFU, run_max, offset);
+        const float cs = __shfl_down_sync(0xFFFFFFFFU, run_sum, offset);
+        const int ci   = __shfl_down_sync(0xFFFFFFFFU, best_index, offset);
+        if ((lane & (2 * offset - 1)) == 0) {
             if (cb > best || (cb == best && ci < best_index)) {
                 best       = cb;
                 best_index = ci;
