@@ -243,6 +243,18 @@ int test_cli_contract() {
             }
         }
     }
+    // --spec auto takes the automatic draft length with or without --draft-tokens auto, in either order.
+    for (const std::vector<std::string>& spec : std::vector<std::vector<std::string>>{
+             {"--spec", "auto"}, {"--spec", "auto", "--draft-tokens", "auto"}, {"--draft-tokens", "auto", "--spec", "auto"}}) {
+        std::vector<std::string> command{"infernix_bench", "--weights", "model.ninfer"};
+        command.insert(command.end(), spec.begin(), spec.end());
+        bool parsed = false;
+        try {
+            const auto options = parse_for_test(std::move(command));
+            parsed = options.speculative.backend_auto && options.speculative.draft_tokens_auto;
+        } catch (const std::exception&) {}
+        failures += expect(parsed, "--spec auto implies --draft-tokens auto in infernix_bench");
+    }
     // --spec-min-p: unset keeps the model default; a probability in [0,1] with MTP only.
     failures += expect(!parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--spec", "mtp",
                                         "--draft-tokens", "3"})

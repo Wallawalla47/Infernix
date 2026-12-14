@@ -47,15 +47,22 @@ inline void apply_default_speculation(SpeculativeOptions& options) {
     options.draft_tokens_auto = true;
 }
 
-// Settles the speculation options after the command line and its --config have been applied. With --spec
-// auto the draft length is automatic, the only length it takes: no fixed --draft-tokens count (0, given or
-// not, is none), in either order with --spec; a fixed count still fails validation. The implication is made
-// here, from the final backend, so a --spec off that overrides a configured auto leaves nothing behind.
+// Settles what --spec auto implies once every option has been applied: the draft length is automatic, the
+// only length it takes, when no fixed --draft-tokens count was given (0, given or not, is none), in either
+// order with --spec; a fixed count still fails validation. Made from the final backend, so a --spec off
+// that overrides a configured auto leaves nothing behind. infernix_bench, whose default is plain decoding,
+// calls it alone.
+inline void settle_spec_auto(SpeculativeOptions& options) {
+    if (options.backend_auto && options.draft_tokens == 0) { options.draft_tokens_auto = true; }
+}
+
+// The CLI's and the server's last step after the command line and its --config: without --spec the
+// default speculation, else settle_spec_auto.
 inline void finalize_speculation(SpeculativeOptions& options, bool spec_explicit) {
     if (!spec_explicit) {
         apply_default_speculation(options);
-    } else if (options.backend_auto && options.draft_tokens == 0) {
-        options.draft_tokens_auto = true;
+    } else {
+        settle_spec_auto(options);
     }
 }
 

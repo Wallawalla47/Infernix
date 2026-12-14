@@ -907,6 +907,7 @@ BenchOptions parse_args(int argc, char** argv) {
     if (!options.temperature && (options.top_p || options.top_k || options.min_p)) {
         throw std::invalid_argument("--top-p, --top-k and --min-p need --temperature");
     }
+    product::settle_spec_auto(options.speculative);
     product::validate_speculative_cli_options(options.speculative);
     return options;
 }
