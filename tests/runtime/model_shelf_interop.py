@@ -3,7 +3,10 @@
 Writes split artifacts with the production writer and asks infernix_model_shelf_test for the key a start would reuse
 weights under. A key that does not change when the weights do lets an EngineHost serve the old ones:
 - the primary artifact rewritten in place with another ID and payload, every file keeping its size and time;
-- a --draft-model companion's continuation volume rewritten (its bytes and time), its entry file untouched.
+- a --draft-model companion's continuation volume rewritten (its bytes and time), its entry file untouched;
+- a --lora adapter's adapter_config.json edited (alpha), for the folder and the weights-file form, while another file
+  beside the adapter's own leaves the key alone (RX-314).
+It also runs the executable's --self checks of the shelf's lease and give-back contracts (RX-319, RX-320).
 """
 
 from pathlib import Path
@@ -83,9 +86,52 @@ def main() -> int:
         if key(executable, primary[0], companion[0]) == replaced:
             print("FAIL a companion whose continuation volume was rewritten has the same key")
             failures += 1
+
+        # RX-314: a --lora adapter's configuration (alpha scales every module), whichever form --lora took.
+        adapter = root / "adapter"
+        adapter.mkdir()
+        weights = adapter / "adapter_model.safetensors"
+        config = adapter / "adapter_config.json"
+        weights.write_bytes(bytes(range(64)))
+        original = '{"r": 8, "lora_alpha": 8}'
+        for form in (adapter, weights):
+            config.write_text(original)
+            stat = config.stat()
+            base = lora_key(executable, primary[0], form, weights, config)
+            if lora_key(executable, primary[0], form, weights, config) != base:
+                print(f"FAIL the key of an unchanged adapter ({form.name}) changed")
+                failures += 1
+            (adapter / "notes.txt").write_text("unrelated")
+            if lora_key(executable, primary[0], form, weights, config) != base:
+                print(f"FAIL a file beside the adapter's own changed the key ({form.name})")
+                failures += 1
+            (adapter / "notes.txt").unlink()
+            # Alpha 8 -> 9: the same size, the timestamp restored (only the content tells).
+            config.write_text(original.replace("8}", "9}"))
+            os.utime(config, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            if lora_key(executable, primary[0], form, weights, config) == base:
+                print(f"FAIL an equal-size edit of lora_alpha, timestamp kept, has the same key ({form.name})")
+                failures += 1
+            # Alpha 8 -> 16: another size.
+            config.write_text(original.replace("8}", "16}"))
+            if lora_key(executable, primary[0], form, weights, config) == base:
+                print(f"FAIL a changed lora_alpha has the same key ({form.name})")
+                failures += 1
+
+        # RX-319 and RX-320: the give-back and lease contracts (no Model needed).
+        result = subprocess.run([executable, "--self"], capture_output=True, text=True)
+        if result.returncode:
+            print(f"FAIL shelf self-test (exit {result.returncode}): {result.stderr.strip()}")
+            failures += 1
     if failures == 0:
-        print("model shelf key: a rewritten primary and a refreshed companion volume each change it")
+        print("model shelf key: a rewritten primary, a refreshed companion volume and an edited adapter "
+              "configuration each change it; the lease and give-back contracts hold")
     return 1 if failures else 0
+
+
+def lora_key(executable: str, primary: Path, form: Path, weights: Path, config: Path) -> list[str]:
+    """The key of a start with --lora `form`, whose files the loader resolved to `weights` and `config`."""
+    return key(executable, primary, "--lora", form, "--lora-weights", weights, "--lora-config", config)
 
 
 if __name__ == "__main__":

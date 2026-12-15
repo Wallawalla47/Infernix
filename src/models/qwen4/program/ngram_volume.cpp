@@ -275,7 +275,30 @@ std::filesystem::path default_ngram_volume(const std::filesystem::path& artifact
     return std::filesystem::path(artifact.string() + ".ngram");
 }
 
-NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const PleConfig& ple) {
+namespace {
+
+std::string format_name(NgramRowFormat format) {
+    switch (format) {
+    case NgramRowFormat::Fp8E4m3: return "FP8";
+    case NgramRowFormat::Iq4Nl: return "IQ4_NL";
+    case NgramRowFormat::Bf16: return "BF16";
+    case NgramRowFormat::Nvfp4: return "NVFP4";
+    case NgramRowFormat::Q8_0: return "Q8_0";
+    case NgramRowFormat::Bf16P12: return "BF16_P12";
+    }
+    return "unknown";
+}
+
+std::string id_hex(const std::array<std::uint8_t, 16>& id) {
+    std::string out;
+    for (const std::uint8_t byte : id) {
+        out += "0123456789abcdef"[byte >> 4U];
+        out += "0123456789abcdef"[byte & 15U];
+    }
+    return out;
+}
+
+NgramTableConfig resolve(const std::filesystem::path& path, const PleConfig& ple, bool artifact_own_only) {
     const auto fail = [&](const std::string& why) { throw std::runtime_error(path.string() + ": " + why); };
     // The header's first page, read unbuffered like every later read of the volume: once a process has
     // read a file through the cache, Windows completes its unbuffered reads about one at a time (~12K
@@ -342,6 +365,11 @@ NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const P
     // Its own volume (the artifact's format and volume id): the artifact's table and, for FP8 and
     // NVFP4, its scale.
     if (out.format == ple.table.format && out.volume_id == ple.table.volume_id) { return ple.table; }
+    if (artifact_own_only) {
+        fail("the artifact's default n-gram sidecar is not its own table (it holds " + format_name(out.format) +
+             " rows of volume " + id_hex(out.volume_id) + "; the artifact's is " + format_name(ple.table.format) +
+             " volume " + id_hex(ple.table.volume_id) + "); pass --ngram-volume to use another table deliberately");
+    }
     // Another table of this model, in any of the five formats: its own geometry and id, and an FP8
     // table's scale or an NVFP4 table's multiplier from its header (a quantization's scale is a
     // property of the volume, not of the artifact).
@@ -369,6 +397,16 @@ NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const P
         out.nvfp4_scale = scale;
     }
     return out;
+}
+
+} // namespace
+
+NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const PleConfig& ple) {
+    return resolve(path, ple, false);
+}
+
+NgramTableConfig resolve_default_ngram_volume(const std::filesystem::path& path, const PleConfig& ple) {
+    return resolve(path, ple, true);
 }
 
 } // namespace infernix::models::qwen4

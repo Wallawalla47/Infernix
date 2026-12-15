@@ -12,6 +12,9 @@
 //      other weights, load theirs), sizes D's expert cache, and gives A's tokens.
 // Between Engines the host keeps their slots (EngineHost::kept_bytes), none while an Engine runs, and release() frees
 // them. Each start's time and the records it read and kept are printed. Skips (77) without the artifact.
+// With INFERNIX_QWEN4_LORA (a PEFT adapter folder the artifact accepts) it also starts adapted Engines on the host, for
+// the folder and the weights-file form: an unchanged restart, or a file beside the adapter's, reuses the kept model; an
+// edit of adapter_config.json's lora_alpha does not, and gives a fresh Engine's tokens (RX-314).
 
 #include "real_test_env.h"
 #include "real_family.h"
@@ -22,6 +25,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -106,6 +113,70 @@ Start report(const char* name, infernix::Engine& engine) {
                 name, load.load_seconds, start.reused ? "kept by the host" : "loaded",
                 static_cast<unsigned long long>(start.read), static_cast<unsigned long long>(start.kept), start.frames);
     return start;
+}
+
+// The adapter configuration's lora_alpha multiplied by `factor` (candidates RX-314: alpha sets every module's scale, so
+// the adapted logits change with it while the weights file does not).
+void scale_lora_alpha(const std::filesystem::path& config, double factor) {
+    std::string text;
+    {
+        std::ifstream in(config, std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::size_t key = text.find("\"lora_alpha\"");
+    if (key == std::string::npos) { throw std::runtime_error(config.string() + " has no lora_alpha"); }
+    const std::size_t begin = text.find_first_of("0123456789.-", text.find(':', key));
+    const std::size_t end   = text.find_first_not_of("0123456789.-eE+", begin);
+    char value[64];
+    std::snprintf(value, sizeof(value), "%.9g", std::stod(text.substr(begin, end - begin)) * factor);
+    text.replace(begin, end - begin, value);
+    std::ofstream out(config, std::ios::binary | std::ios::trunc);
+    out << text;
+}
+
+// A --lora adapter whose adapter_config.json changes alpha between starts on one host, for the folder and the weights-file
+// form: an unchanged restart takes the kept model, an edited one does not, and its tokens are a fresh Engine's, which
+// differ from the unedited adapter's (INFERNIX_QWEN4_LORA: an adapter folder this model accepts; it is copied first).
+void lora_alpha_case(const char* artifact, infernix::EngineHost& host, const Tokens& prompt, const char* adapter) {
+    namespace fs = std::filesystem;
+    const fs::path copy = fs::temp_directory_path() / "infernix_engine_host_lora";
+    fs::remove_all(copy);
+    fs::copy(adapter, copy, fs::copy_options::recursive);
+    const auto greedy = [&](infernix::EngineOptions options, infernix::EngineHost* on, bool* reused) {
+        const auto start = [&](infernix::Engine& engine) {
+            if (reused != nullptr) { *reused = engine.load_summary().weights_reused; }
+            return engine.generate(engine.prepare_tokens(prompt), request(0.0F, 0, 24)).generated_token_ids;
+        };
+        if (on == nullptr) {
+            infernix::Engine engine(std::move(options));
+            return start(engine);
+        }
+        infernix::Engine engine(std::move(options), *on);
+        return start(engine);
+    };
+    const fs::path forms[] = {copy, copy / "adapter_model.safetensors"};
+    for (const fs::path& form : forms) {
+        const std::string name = form == copy ? "folder" : "weights-file";
+        infernix::EngineOptions options = base_options(artifact);
+        options.lora_path               = form;
+        bool reused                     = false;
+        const Tokens first              = greedy(options, &host, &reused);
+        const Tokens again = greedy(options, &host, &reused);
+        check(reused && again == first, "an unchanged " + name + " adapter restarts on the kept model");
+        const std::string unrelated = (copy / "notes.txt").string();
+        { std::ofstream(unrelated) << "unrelated"; }
+        (void)greedy(options, &host, &reused);
+        check(reused, "a file beside the " + name + " adapter's own leaves the kept model in use");
+        fs::remove(unrelated);
+        scale_lora_alpha(copy / "adapter_config.json", 2.0);
+        const Tokens edited = greedy(options, &host, &reused);
+        check(!reused, "a changed lora_alpha (" + name + " form) does not take the kept model");
+        check(edited == greedy(options, nullptr, nullptr),
+              "the " + name + " form's tokens after the alpha edit equal a fresh Engine's (" +
+                  first_difference(edited, greedy(options, nullptr, nullptr)) + ")");
+        check(edited != first, "doubling lora_alpha changes the adapted tokens (the case discriminates)");
+    }
+    fs::remove_all(copy);
 }
 
 } // namespace
@@ -194,6 +265,9 @@ INFERNIX_REAL_TEST(engine_host) {
             check(got.greedy == reference.greedy, "E's greedy tokens equal A's (" + first_difference(got.greedy, reference.greedy) + ")");
             check(got.sampled == reference.sampled,
                   "E's sampled tokens equal A's (" + first_difference(got.sampled, reference.sampled) + ")");
+        }
+        if (const char* adapter = ::infernix::test::test_env("INFERNIX_QWEN4_LORA"); adapter != nullptr && *adapter != '\0') {
+            lora_alpha_case(artifact, host, prompt, adapter);
         }
         host.release();
         check(host.kept_bytes() == 0, "release() frees them");

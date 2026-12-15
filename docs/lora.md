@@ -361,7 +361,10 @@ the adapted model verifies them, so the output is the adapted model's whatever t
 model's choices a long way lowers the acceptance rate, and with it the speed-up.
 
 The saved prefix cache (`--prefix-cache-file`) belongs to the artifact and the adapter: a cache saved without the
-adapter, or with another (or a changed) one, is not reused.
+adapter, or with another (or a changed) one, is not reused. Likewise an `EngineHost` that kept a Qwen4-35B-A3B model
+reuses it only for the same adapter: its weights file and `adapter_config.json` (whose `lora_alpha` scales every
+module) by size, time and the configuration's content, for the folder form and the `.safetensors` form alike; other
+files in the folder do not count.
 
 ## Memory and speed
 

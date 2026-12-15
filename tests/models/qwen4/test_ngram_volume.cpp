@@ -300,6 +300,51 @@ void test_zero_row_bytes(const std::filesystem::path& path) {
     }
 }
 
+// The implicit `<artifact>.ngram` sidecar (resolve_default_ngram_volume) must be the artifact's own table: its format
+// and volume id. Another table of the same geometry under that name (another id, or another format) is refused with
+// an error that names --ngram-volume, which keeps taking such a table deliberately (RX-329).
+void test_default_sidecar(const std::filesystem::path& path) {
+    constexpr std::uint64_t rows = 100'003;
+    q4::PleConfig ple;
+    ple.embed_dim             = 2560;
+    ple.ngram.ngram_size      = 3;
+    ple.ngram.heads_per_ngram = 8; // 16 heads of 160
+    ple.table.format          = q4::NgramRowFormat::Iq4Nl;
+    ple.table.rows            = rows;
+    ple.table.row_bytes       = 90;
+    ple.table.volume_id.fill(0xAA);
+    // Refused with a message that names the explicit option; otherwise the message is "".
+    const auto refusal = [&] {
+        try {
+            (void)q4::resolve_default_ngram_volume(path, ple);
+        } catch (const std::runtime_error& error) { return std::string(error.what()); }
+        return std::string();
+    };
+    write_header(path, rows, 90, 0xAA, 0, 2);
+    const q4::NgramTableConfig own = q4::resolve_default_ngram_volume(path, ple);
+    check(own.format == q4::NgramRowFormat::Iq4Nl && own.volume_id == ple.table.volume_id,
+          "a default sidecar that is the artifact's own volume keeps the artifact's table");
+
+    write_header(path, rows, 90, 0x55, 0, 2); // the artifact's format, another volume id
+    check(refusal().find("--ngram-volume") != std::string::npos,
+          "a default sidecar of another volume id in the artifact's format is refused, naming --ngram-volume");
+    write_header(path, rows, 320, 0xAA, 0, 3); // the artifact's id, another format
+    check(refusal().find("--ngram-volume") != std::string::npos,
+          "a default sidecar of the artifact's id in another format is refused, naming --ngram-volume");
+    write_header(path, rows, 320, 0x55, 0, 3);
+    check(refusal().find("--ngram-volume") != std::string::npos,
+          "a default sidecar of another id and another format is refused, naming --ngram-volume");
+
+    // The explicit option is unchanged: the same files are accepted as a deliberate substitution.
+    write_header(path, rows, 90, 0x55, 0, 2);
+    const q4::NgramTableConfig other_id = q4::resolve_ngram_volume(path, ple);
+    check(other_id.format == q4::NgramRowFormat::Iq4Nl && other_id.volume_id[0] == 0x55,
+          "--ngram-volume still takes another volume of the artifact's format");
+    write_header(path, rows, 320, 0x55, 0, 3);
+    check(q4::resolve_ngram_volume(path, ple).format == q4::NgramRowFormat::Bf16,
+          "--ngram-volume still takes another format");
+}
+
 } // namespace
 
 int main() {
@@ -429,6 +474,7 @@ int main() {
         const auto headers = infernix::test::unique_temp_path("infernix_ngram_resolve_test.ngram");
         test_resolve(headers); // its own file: the volume above holds `path` without write sharing
         test_zero_row_bytes(headers);
+        test_default_sidecar(headers);
         std::error_code removed;
         std::filesystem::remove(headers, removed);
     } catch (const std::exception& error) {

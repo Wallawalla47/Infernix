@@ -9,8 +9,10 @@
 // and its Engine gives it back when it ends, after its Program. A start whose key differs frees the kept Model before
 // it reads the device's free memory (VRAM holds one model), as every start on the host of another architecture does.
 // A Qwen4 start decides the experts' placement (models::LoadOptions::stream_experts) from the free memory, so it plans
-// with the matching kept Model's memory counted as free (peek_qwen4) and takes the Model only if the plan chose the
-// same placement (take_qwen4): its plan, and so its expert cache and RAM tier, are a fresh start's.
+// with the matching kept Model's memory counted as free and takes the Model only if the plan chose the same placement
+// (take_qwen4): its plan, and so its expert cache and RAM tier, are a fresh start's. The credit is backed by a lease
+// (lease_qwen4) held from the first reading to the take: the Model stays allocated meanwhile, so no live reading counts
+// it twice, and a release (EngineHost::release) or another start's key that would free it waits for the lease's end.
 
 #include "artifact/reader.h"
 #include "infernix/types.h"
@@ -20,8 +22,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace infernix::models::inkling2 {
@@ -53,16 +58,30 @@ struct ModelKey {
     int device                        = 0;
     std::vector<FileStamp> files;
     std::vector<artifact::ArtifactId> artifacts;
+    // A Qwen4 --lora adapter's configuration, which sets every module's scale (alpha), by content: an edit that keeps
+    // the file's size and time is still another adapter (candidates RX-314).
+    std::string lora_config_sha256;
     models::LoadOptions load;
     bool operator==(const ModelKey&) const = default;
+};
+// A kept key moves into the shelf without allocating (ShelfGiveBack).
+static_assert(std::is_nothrow_move_constructible_v<ModelKey>);
+
+// The files of a --lora adapter as the loader resolved them (artifact::PeftLoraAdapter::weights_path and config_path,
+// whether --lora named the folder or the weights file); empty for none.
+struct LoraFiles {
+    std::filesystem::path weights;
+    std::filesystem::path config;
 };
 
 // The key of a start of `architecture` with `options` whose loader takes `load` from the artifact `reader` opened
 // (Inkling 2: a start without a drafter loads the same weights for generation and scoring, so the purpose is left out
 // there). A --draft-model companion is opened as the loader opens it: its ID and every file it declares (candidates
-// RX-295), so a refreshed continuation volume is another model.
+// RX-295), so a refreshed continuation volume is another model. A Qwen4 start's `lora` files are stamped, and its
+// configuration's content digested, whichever form --lora took; other files in the adapter's folder are not the key's.
 [[nodiscard]] ModelKey model_key(models::Architecture architecture, const EngineOptions& options,
-                                 const models::LoadOptions& load, const artifact::Reader& reader);
+                                 const models::LoadOptions& load, const artifact::Reader& reader,
+                                 const LoraFiles& lora = {});
 
 // What a kept Model holds, which a start that may take it counts as free before it decides its plan.
 struct KeptMemory {
@@ -71,37 +90,102 @@ struct KeptMemory {
     std::uint64_t pinned_bytes = 0; // of host_bytes, page-locked
 };
 
+// Who holds the kept Model for a plan (ModelShelf::lease_qwen4), apart from the Models. Called under the shelf's mutex.
+class LeaseGate {
+public:
+    // A new lease's id, or 0 when one is held.
+    [[nodiscard]] std::uint64_t begin() noexcept {
+        if (current_ != 0) { return 0; }
+        current_ = ++issued_;
+        return current_;
+    }
+    // Ends lease `id` (nothing for 0 or another id); true when a release asked for meanwhile is due now.
+    [[nodiscard]] bool end(std::uint64_t id) noexcept {
+        if (id == 0 || id != current_) { return false; }
+        current_ = 0;
+        return std::exchange(pending_, false);
+    }
+    [[nodiscard]] bool held() const noexcept { return current_ != 0; }
+    // A request to free the kept Model: true when it may be freed now; false when a lease holds it and it is freed at
+    // the lease's end.
+    [[nodiscard]] bool request_release() noexcept {
+        if (current_ == 0) { return true; }
+        pending_ = true;
+        return false;
+    }
+
+private:
+    std::uint64_t issued_  = 0;
+    std::uint64_t current_ = 0;
+    bool pending_          = false;
+};
+
 class ModelShelf {
 public:
+    // A Qwen4 start's hold on the kept Model from before its first memory reading until it takes the Model (or ends):
+    // the Model stays allocated, so the memory `memory()` credits is in every reading the start takes, once. Empty
+    // (memory() zero) when no Model matched or another start holds the shelf.
+    class Lease {
+    public:
+        Lease() = default;
+        ~Lease() { end(); }
+        Lease(const Lease&)            = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept
+            : shelf_(std::exchange(other.shelf_, nullptr)), id_(std::exchange(other.id_, 0)), memory_(other.memory_) {}
+        Lease& operator=(Lease&& other) noexcept {
+            if (this != &other) {
+                end();
+                shelf_  = std::exchange(other.shelf_, nullptr);
+                id_     = std::exchange(other.id_, 0);
+                memory_ = other.memory_;
+            }
+            return *this;
+        }
+        [[nodiscard]] const KeptMemory& memory() const noexcept { return memory_; }
+
+    private:
+        friend class ModelShelf;
+        void end() noexcept;
+        ModelShelf* shelf_ = nullptr;
+        std::uint64_t id_  = 0;
+        KeptMemory memory_;
+    };
+
     explicit ModelShelf() = default;
     ~ModelShelf();
     ModelShelf(const ModelShelf&)            = delete;
     ModelShelf& operator=(const ModelShelf&) = delete;
 
     // The kept Model when its key is `key` (the shelf is empty after); otherwise null, and a kept Model of another key
-    // is freed first.
+    // is freed first (when a lease holds it, at the lease's end).
     [[nodiscard]] std::unique_ptr<models::inkling2::Model> take_inkling2(const ModelKey& key);
     [[nodiscard]] std::unique_ptr<models::qwen3_5::Model> take_qwen3_5(const ModelKey& key);
-    // A Qwen4 start before it reads the free memory: what the kept Qwen4 Model holds when its key is `key` but for the
-    // experts' placement, which the start decides after (the Model stays kept); otherwise nothing, and a kept Model of
-    // another key is freed first.
-    [[nodiscard]] KeptMemory peek_qwen4(const ModelKey& key);
-    // The kept Qwen4 Model when its key is `key`, placement included (the shelf is empty after); otherwise null, and a
-    // kept Model is freed first.
-    [[nodiscard]] std::unique_ptr<models::qwen4::Model> take_qwen4(const ModelKey& key);
-    // Keeps `model` (an Engine's, after its Program ended), freeing what the shelf kept before.
+    // A Qwen4 start before it reads the free memory: the lease on the kept Qwen4 Model when its key is `key` but for the
+    // experts' placement, which the start decides after (the Model stays kept); otherwise an empty lease, and a kept
+    // Model of another key is freed first. The lease must outlive the start's measurements and end in take_qwen4.
+    [[nodiscard]] Lease lease_qwen4(const ModelKey& key);
+    // The kept Qwen4 Model when its key is `key`, placement included (the shelf is empty after), and ends `lease`;
+    // otherwise null, and a kept Model is freed first (a release asked for during the lease is honored too). An empty
+    // lease takes only when no other start holds the shelf.
+    [[nodiscard]] std::unique_ptr<models::qwen4::Model> take_qwen4(Lease& lease, const ModelKey& key);
+    // Keeps `model` (an Engine's, after its Program ended), freeing what the shelf kept before (the new Model itself
+    // when a lease holds the shelf).
     void keep(ModelKey key, std::unique_ptr<models::inkling2::Model> model) noexcept;
     void keep(ModelKey key, std::unique_ptr<models::qwen3_5::Model> model) noexcept;
     void keep(ModelKey key, std::unique_ptr<models::qwen4::Model> model) noexcept;
-    // Frees the kept Model (EngineHost::release; a start of another architecture).
+    // Frees the kept Model (EngineHost::release; a start of another architecture), at the lease's end when one holds it.
     void release() noexcept;
     // The kept Model's device weight bytes (0 when none).
     [[nodiscard]] std::uint64_t kept_device_bytes() const noexcept;
 
 private:
     void release_locked() noexcept;
+    void drop_locked() noexcept;
+    void end_lease(std::uint64_t id) noexcept;
 
     mutable std::mutex mutex_;
+    LeaseGate gate_;
     std::optional<ModelKey> key_;
     std::unique_ptr<models::inkling2::Model> inkling2_;
     std::unique_ptr<models::qwen3_5::Model> qwen3_5_;
@@ -109,16 +193,21 @@ private:
 };
 
 // A start's guard over a Model it may give back to the EngineHost's shelf: if the start fails while `model` still
-// holds it (the instance did not take it) and `give_back` is set, the Model goes back to the shelf under `key`. Every
-// family's start keeps a Model taken from the shelf, and the Qwen3.5 family and Inkling 2 one loaded for keeping too.
-template <class Model>
+// holds it (the instance did not take it) and `give_back` is set, the Model goes back to the shelf under `key`, which
+// the guard moves out (the return never allocates, so a failing start's error is not replaced by a termination: a
+// destructor's keep is noexcept). Every family's start keeps a Model taken from the shelf, and the Qwen3.5 family and
+// Inkling 2 one loaded for keeping too. `Shelf` is ModelShelf (a parameter for tests).
+template <class Model, class Shelf = ModelShelf>
 struct ShelfGiveBack {
-    const std::shared_ptr<ModelShelf>& shelf;
-    const std::optional<ModelKey>& key;
+    const std::shared_ptr<Shelf>& shelf;
+    std::optional<ModelKey>& key;
     std::unique_ptr<Model>& model;
     bool give_back = true;
     ~ShelfGiveBack() {
-        if (give_back && model && shelf && key) { shelf->keep(*key, std::move(model)); }
+        if (give_back && model && shelf && key) {
+            shelf->keep(std::move(*key), std::move(model));
+            key.reset();
+        }
     }
 };
 

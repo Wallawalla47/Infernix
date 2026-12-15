@@ -6,8 +6,13 @@
 
 #include <cuda_runtime.h>
 
+#include "models/qwen3_5/frontend/digest.h"
+
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string_view>
 #include <system_error>
 
 namespace infernix::runtime {
@@ -37,10 +42,29 @@ void stamp(const std::filesystem::path& path, std::vector<FileStamp>& out) {
     }
 }
 
+// The SHA-256 of a file's content (empty when it cannot be read: the loader refuses such an adapter before a key matters).
+std::string content_sha256(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { return {}; }
+    std::ostringstream text;
+    text << in.rdbuf();
+    return models::qwen3_5::frontend::sha256_hex(models::qwen3_5::frontend::sha256(std::string_view(text.str())));
+}
+
+// Frees `model` on the device it was loaded on, restoring the caller's.
+template <class Model>
+void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
+    int caller         = -1;
+    const bool restore = cudaGetDevice(&caller) == cudaSuccess && caller != device;
+    (void)cudaSetDevice(device);
+    model.reset();
+    if (restore) { (void)cudaSetDevice(caller); }
+}
+
 } // namespace
 
 ModelKey model_key(models::Architecture architecture, const EngineOptions& options, const models::LoadOptions& load,
-                   const artifact::Reader& reader) {
+                   const artifact::Reader& reader, const LoraFiles& lora) {
     ModelKey key;
     key.architecture = architecture;
     key.device       = options.device;
@@ -56,8 +80,11 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     key.load = load;
     if (architecture == models::Architecture::Qwen4) {
         // A Qwen4 Model holds the --lora binding and the --ablate sidecar's binding (its Parameters read their files):
-        // a changed adapter or sidecar is another model.
-        stamp(load.lora, key.files);
+        // a changed adapter or sidecar is another model. The adapter is its two files as the loader resolved them (the
+        // configuration's alpha scales every module), not whatever else its folder holds.
+        stamp(lora.weights, key.files);
+        stamp(lora.config, key.files);
+        if (!lora.config.empty()) { key.lora_config_sha256 = content_sha256(lora.config); }
         stamp(load.ablate, key.files);
     } else {
         key.load.lora.clear();
@@ -69,49 +96,76 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     return key;
 }
 
-ModelShelf::~ModelShelf() { release(); }
+ModelShelf::~ModelShelf() { release_locked(); }
+
+void ModelShelf::Lease::end() noexcept {
+    if (shelf_ != nullptr && id_ != 0) { shelf_->end_lease(id_); }
+    shelf_  = nullptr;
+    id_     = 0;
+    memory_ = {};
+}
+
+void ModelShelf::end_lease(std::uint64_t id) noexcept {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (gate_.end(id)) { release_locked(); }
+}
+
+void ModelShelf::drop_locked() noexcept {
+    if (gate_.request_release()) { release_locked(); }
+}
 
 std::unique_ptr<models::inkling2::Model> ModelShelf::take_inkling2(const ModelKey& key) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (key_ && *key_ == key && inkling2_) {
+    if (key_ && *key_ == key && inkling2_ && !gate_.held()) {
         key_.reset();
         return std::move(inkling2_);
     }
-    release_locked();
+    drop_locked();
     return nullptr;
 }
 
 std::unique_ptr<models::qwen3_5::Model> ModelShelf::take_qwen3_5(const ModelKey& key) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (key_ && *key_ == key && qwen3_5_) {
+    if (key_ && *key_ == key && qwen3_5_ && !gate_.held()) {
         key_.reset();
         return std::move(qwen3_5_);
     }
-    release_locked();
+    drop_locked();
     return nullptr;
 }
 
-KeptMemory ModelShelf::peek_qwen4(const ModelKey& key) {
+ModelShelf::Lease ModelShelf::lease_qwen4(const ModelKey& key) {
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (gate_.held()) { return {}; } // another start's plan counts the kept Model; this one plans without it
     if (key_ && qwen4_) {
-        ModelKey kept       = *key_;
+        ModelKey kept            = *key_;
         kept.load.stream_experts = key.load.stream_experts;
         if (kept == key) {
             const auto& stats = qwen4_->storage_stats();
-            KeptMemory memory;
-            memory.device_bytes = qwen4_->device_weight_bytes();
-            memory.host_bytes   = qwen4_->host_weight_bytes();
-            memory.pinned_bytes = stats.pinned_bytes + qwen4_->packed().host_bytes;
-            return memory;
+            Lease lease;
+            lease.shelf_                = this;
+            lease.id_                   = gate_.begin();
+            lease.memory_.device_bytes = qwen4_->device_weight_bytes();
+            lease.memory_.host_bytes   = qwen4_->host_weight_bytes();
+            lease.memory_.pinned_bytes = stats.pinned_bytes + qwen4_->packed().host_bytes;
+            return lease;
         }
     }
     release_locked();
     return {};
 }
 
-std::unique_ptr<models::qwen4::Model> ModelShelf::take_qwen4(const ModelKey& key) {
+std::unique_ptr<models::qwen4::Model> ModelShelf::take_qwen4(Lease& lease, const ModelKey& key) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (key_ && *key_ == key && qwen4_) {
+    const std::uint64_t id = std::exchange(lease.id_, 0);
+    lease.memory_          = {};
+    bool free_now          = false;
+    if (id != 0) {
+        free_now = gate_.end(id);
+    } else if (gate_.held()) {
+        return nullptr; // another start's lease holds the Model; nothing here is this start's to take or free
+    }
+    if (!free_now && key_ && *key_ == key && qwen4_) {
         key_.reset();
         return std::move(qwen4_);
     }
@@ -121,6 +175,10 @@ std::unique_ptr<models::qwen4::Model> ModelShelf::take_qwen4(const ModelKey& key
 
 void ModelShelf::keep(ModelKey key, std::unique_ptr<models::inkling2::Model> model) noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (gate_.held()) {
+        destroy_on(key.device, model);
+        return;
+    }
     release_locked();
     if (!model) { return; }
     key_      = std::move(key);
@@ -129,6 +187,10 @@ void ModelShelf::keep(ModelKey key, std::unique_ptr<models::inkling2::Model> mod
 
 void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen3_5::Model> model) noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (gate_.held()) {
+        destroy_on(key.device, model);
+        return;
+    }
     release_locked();
     if (!model) { return; }
     key_     = std::move(key);
@@ -137,6 +199,10 @@ void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen3_5::Model> mode
 
 void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen4::Model> model) noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (gate_.held()) {
+        destroy_on(key.device, model);
+        return;
+    }
     release_locked();
     if (!model) { return; }
     key_   = std::move(key);
@@ -145,7 +211,7 @@ void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen4::Model> model)
 
 void ModelShelf::release() noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
-    release_locked();
+    drop_locked();
 }
 
 void ModelShelf::release_locked() noexcept {

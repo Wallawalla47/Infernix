@@ -53,7 +53,7 @@ namespace {
 
 unsigned long long mib(std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20); }
 
-// The device's readings with a Model the EngineHost kept counted as free (ModelShelf::peek_qwen4): its weights' device
+// The device's readings with a Model the EngineHost kept counted as free (ModelShelf::lease_qwen4): its weights' device
 // memory, and its page-locked host memory in the shared system memory use, until clear(). The plan a start makes with
 // it is the plan of a start without the kept Model.
 class CreditedVramSource final : public VramBudgetSource {
@@ -596,12 +596,16 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // A start on an EngineHost (model_shelf.h): a Model kept for these weights counts as free memory until the plan
     // has chosen the experts' placement (stream_experts), which decides below whether the start takes it; a Model of
     // other weights is freed here, before any reading. A loop adapter's Model is never kept.
+    // The lease holds the kept Model allocated, and so its credit exact, until the take below (ModelShelf::Lease).
     std::optional<ModelKey> shelf_key;
-    KeptMemory kept_memory;
+    ModelShelf::Lease shelf_lease;
     if (shelf && !plan_only) {
         if (plan.loop() == nullptr) {
-            shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader);
-            kept_memory = shelf->peek_qwen4(*shelf_key);
+            const models::qwen4::LoraBinding* lora = plan.lora();
+            const LoraFiles lora_files = lora != nullptr ? LoraFiles{lora->adapter->weights_path(), lora->adapter->config_path()}
+                                                         : LoraFiles{};
+            shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader, lora_files);
+            shelf_lease = shelf->lease_qwen4(*shelf_key);
         } else {
             shelf->release();
         }
@@ -630,7 +634,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
     auto credited = std::make_unique<CreditedVramSource>(open_vram_budget_source(device.device, options.vram_past_budget),
-                                                         kept_memory);
+                                                         shelf_lease.memory());
     CreditedVramSource& credit             = *credited;
     std::unique_ptr<VramBudgetSource> vram = std::move(credited);
     // Engine::plan: the readings a start plans against, before anything is planned, and the dense weights
@@ -656,12 +660,14 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // source already leaves it out of the process's use (CreditedVramSource), and counting it twice let a start plan
     // page-locked memory up to the very limit, where the driver's own allocations then fail (RTX 5090, 2026-12-11).
     if (demand.pin_room) { *demand.pin_room += pooled; }
-    // The n-gram table its volume holds: the artifact's, or another volume's (any format) in its place.
-    const std::filesystem::path volume = options.ngram_volume_path.empty()
-                                             ? models::qwen4::default_ngram_volume(options.artifact_path)
-                                             : options.ngram_volume_path;
+    // The n-gram table its volume holds: the artifact's own from the sidecar beside it, or what --ngram-volume names
+    // (another volume of any format in its place).
+    const bool own_sidecar             = options.ngram_volume_path.empty();
+    const std::filesystem::path volume = own_sidecar ? models::qwen4::default_ngram_volume(options.artifact_path)
+                                                     : options.ngram_volume_path;
     const models::qwen4::NgramTableConfig table =
-        models::qwen4::resolve_ngram_volume(volume, plan.config().text.ple);
+        own_sidecar ? models::qwen4::resolve_default_ngram_volume(volume, plan.config().text.ple)
+                    : models::qwen4::resolve_ngram_volume(volume, plan.config().text.ple);
     if (const auto& own = plan.config().text.ple.table;
         table.format != own.format || table.volume_id != own.volume_id) {
         const auto name = [](models::qwen4::NgramRowFormat format) {
@@ -887,8 +893,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // shrink evict shadowed experts first (ExpertResidency::lend), so nothing leaves both tiers. What it frees stays
     // for the n-gram table (its auto rule) and the Host tier.
     auto snapshot = host_memory_snapshot();
-    snapshot.available_physical += pooled + kept_memory.host_bytes;
-    snapshot.available_commit += pooled + kept_memory.host_bytes;
+    snapshot.available_physical += pooled + shelf_lease.memory().host_bytes;
+    snapshot.available_commit += pooled + shelf_lease.memory().host_bytes;
     bool exclusive = false;
     if (!resident_experts && options.expert_ram_layout.value_or(ExpertRamLayout::Exclusive) == ExpertRamLayout::Exclusive &&
         !options.expert_ram_bytes) {
@@ -1238,7 +1244,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     std::unique_ptr<models::qwen4::Model> model;
     if (shelf_key) {
         shelf_key->load.stream_experts = tier;
-        model                          = shelf->take_qwen4(*shelf_key);
+        model                          = shelf->take_qwen4(shelf_lease, *shelf_key);
     }
     credit.clear();
     const bool reused = model != nullptr;

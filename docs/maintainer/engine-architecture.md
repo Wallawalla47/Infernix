@@ -213,9 +213,11 @@ the Parameters' own); a Qwen4 Model holds its sidecar, so `--ablate` stays in it
 builds its own Parameters, Program and frontend; its `LoadSummary` reports `weights_reused` and no
 bytes read or uploaded. A Qwen4 start decides the experts' placement (`stream_experts`, the SSD
 tier) from the free memory, so it plans with a kept Model of its key but for that placement counted
-as free (its device weights, host objects and page-locked bytes, `ModelShelf::peek_qwen4`) and
+as free (its device weights, host objects and page-locked bytes, `ModelShelf::lease_qwen4`) and
 takes it only when the plan chose the same placement: its RAM plan and expert cache are a fresh
-start's. Any start on the host whose key differs, or of another architecture, frees the kept Model
+start's. The lease holds the credited Model from the measurement to the take, so an
+`EngineHost::release()` or another start in between is deferred to the lease's end instead of
+freeing what the plan counted (candidates RX-320). Any start on the host whose key differs, or of another architecture, frees the kept Model
 before it reads the device's free memory, so the device holds one model; Engine::plan and an Engine
 not on the host read the free memory with a kept Model allocated (`EngineHost::release` first).
 

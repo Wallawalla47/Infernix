@@ -138,4 +138,9 @@ private:
 // volume whose scale is unknown.
 [[nodiscard]] NgramTableConfig resolve_ngram_volume(const std::filesystem::path& path, const PleConfig& ple);
 
+// The same for the implicit `<artifact>.ngram` sidecar (default_ngram_volume), which must be the artifact's own table:
+// its format and volume id, whose geometry the artifact states. Another table there is refused, naming --ngram-volume,
+// the explicit way to use one in its place (candidates RX-329).
+[[nodiscard]] NgramTableConfig resolve_default_ngram_volume(const std::filesystem::path& path, const PleConfig& ple);
+
 } // namespace infernix::models::qwen4
