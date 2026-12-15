@@ -647,7 +647,16 @@ ModelSamplingDefaults sampling_presets(std::string_view json) {
         if (top_k < 1 || top_k > 20) {
             throw std::invalid_argument(std::string("sampling.json: ") + mode + ".top_k must be in [1,20]");
         }
-        return SamplingPreset{.temperature       = number("temperature", 0.0, 2.0),
+        // Zero is greedy decoding. A positive temperature too small for a float would narrow to zero and
+        // select it silently, so a preset must name zero itself for greedy (serve refuses the same on the wire).
+        const float temperature = number("temperature", 0.0, 2.0);
+        if (temperature == 0.0F && p.at("temperature").get<double>() > 0.0) {
+            throw std::invalid_argument(std::string("sampling.json: ") + mode + ".temperature " +
+                                        p.at("temperature").dump() +
+                                        " is positive but rounds to 0 (greedy); write 0 for greedy decoding or a "
+                                        "value of at least 1.4e-45");
+        }
+        return SamplingPreset{.temperature       = temperature,
                               .top_k             = static_cast<std::int32_t>(top_k),
                               .top_p             = number("top_p", 0.0, 1.0),
                               .min_p             = number("min_p", 0.0, 1.0),

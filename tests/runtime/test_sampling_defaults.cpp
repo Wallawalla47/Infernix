@@ -164,6 +164,30 @@ int main() {
             failures += check(throws_invalid([&] { (void)sampling_presets(bad); }),
                               "a malformed sampling.json was accepted");
         }
+        // RX-467: a positive temperature that narrows to float zero would select greedy decoding silently.
+        const auto with_temperature = [](const char* temperature) {
+            return std::string(R"({"thinking": {"temperature": )") + temperature +
+                   R"(, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0},
+                      "non_thinking": {"temperature": 0.7, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
+                      "presence_penalty": 0.0, "frequency_penalty": 0.0}})";
+        };
+        failures += check(throws_invalid([&] { (void)sampling_presets(with_temperature("1e-50")); }),
+                          "a positive temperature that rounds to zero was accepted");
+        try {
+            (void)sampling_presets(with_temperature("1e-50"));
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            failures += check(message.find("sampling.json") != std::string::npos &&
+                                  message.find("thinking.temperature") != std::string::npos &&
+                                  message.find("1e-50") != std::string::npos,
+                              ("the refusal does not name the file, the field and the value: " + message).c_str());
+        }
+        failures += check(sampling_presets(with_temperature("0")).thinking.temperature == 0.0F,
+                          "an explicit zero temperature (greedy) was refused");
+        failures += check(sampling_presets(with_temperature("1e-30")).thinking.temperature > 0.0F,
+                          "a small representable positive temperature was refused");
+        failures += check(sampling_presets(with_temperature("1.4e-45")).thinking.temperature > 0.0F,
+                          "the smallest representable positive temperature was refused");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }
