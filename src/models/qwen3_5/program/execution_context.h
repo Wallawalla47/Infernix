@@ -76,6 +76,9 @@ struct PrefillContext {
     // the sampling config's grammar mask and reasoning ban, written once the pass's forward is enqueued. Null or
     // empty: nothing to write.
     const std::function<void()>* before_first_sample = nullptr;
+    // The step's single-row prompt readout (TextContext::set_prompt_readout, sample_from_hidden), enqueued on
+    // the first token's head logits. Null: none (a prefill group's passes never carry one).
+    PromptReadoutSlot* readout = nullptr;
     // YC-01 (TextContext::set_prefill_last_rows_only): a generation prompt, which reads each window's final hidden
     // at its last column only. Causal scoring and the other prompt-shaped passes leave it off.
     bool last_rows_only = false;

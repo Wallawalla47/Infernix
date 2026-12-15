@@ -112,6 +112,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                         state.state_destination_slot, state.mtp_proposal_extent);
     card.set_prefill_gpu_timer(state.prefill_gpu_timer);
     card.set_before_first_sample(state.before_first_sample);
+    card.set_prompt_readout(state.readout);
     card.set_prefill_last_rows_only(state.last_rows_only);
     card.set_ablate_cut_call(state.ablate_cut_call);
     card.set_rope_delta(state.rope_delta);
@@ -158,6 +159,9 @@ runtime::ExecutionTiming prefill_text_group(std::span<const PrefillGroupPass> pa
         PrefillContext& state = *passes[i].state;
         if (state.offloaded_call.workspace.data != nullptr || state.hidden_states != nullptr) {
             throw std::logic_error("a prefill group's pass runs on the Program's workspace without a hidden capture");
+        }
+        if (state.readout != nullptr) {
+            throw std::logic_error("a prefill group's head is one call over every finishing row: no pass takes a readout");
         }
         TextContext& card = cards[i].emplace(state.execution.device, state.execution.parameters, state.execution.work,
                                              state.text_kv, state.execution.state_images, state.execution.io,
@@ -206,6 +210,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                         state.state_destination_slot, state.mtp_proposal_extent);
     card.set_prefill_gpu_timer(state.prefill_gpu_timer);
     card.set_before_first_sample(state.before_first_sample);
+    card.set_prompt_readout(state.readout);
     card.set_prefill_last_rows_only(state.last_rows_only);
     card.set_ablate_cut_call(state.ablate_cut_call);
     card.set_rope_delta(state.rope_delta);
@@ -282,6 +287,12 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
     } else {
         project(hidden, state.execution.parameters.text.output_head, logits, state.execution.work,
                 state.execution.device.stream);
+    }
+    // A prompt readout reduces these logits before the constraint mask writes them.
+    if (state.readout != nullptr) {
+        enqueue_prompt_readout(*state.readout, logits,
+                               dimension(state.execution.parameters.model.resources().public_token_count),
+                               state.execution.work, state.execution.device.stream);
     }
     qwen3_5::constrain_round_logits(
         state.execution.io, logits, nullptr,
@@ -927,6 +938,16 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         schedule_state.before_first_sample = &prefill_first_sample_;
         schedule_state.last_rows_only      = true; // YC-01: a generation prompt
         schedule_state.ablate_cut_call     = prompt_cut_call(sequence.lane);
+        // A single-row prompt readout is taken on the logits the first token's head projects (the pass that samples
+        // it, or the zero-suffix sample), before the constraint mask; the pinned slot is the Program's. A head that
+        // does not cover it leaves the slot unenqueued; the readout then projects the saved hidden row (candidates RX-60).
+        const bool wants_readout = request.base && !request.base->readout_tokens.empty();
+        PromptReadoutSlot readout_slot;
+        if (wants_readout) {
+            readout_slot = arm_prompt_readout(static_cast<qwen3_5::PrefillRoundHost*>(round_host->data())->readout,
+                                              request.base->readout_tokens);
+            schedule_state.readout = &readout_slot;
+        }
         // The first pass after a Host restore waits for each layer's copies (hybrid spec §6.5).
         // The chunk function takes the events itself: they are a view into the landing batch, and
         // the KV commits between chunks (the MTP bridge's among them) poll the cache, which frees
@@ -1239,9 +1260,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 *constraint.plan, 0, 0, std::span<const TokenId>(host_tokens, 1));
         }
         std::optional<PromptReadout> readout;
-        if (request.base && !request.base->readout_tokens.empty()) {
-            // After the first token is staged on the host: the projection reuses the logits row.
-            readout = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens);
+        if (wants_readout) {
+            if (readout_slot.enqueued) {
+                // The head's own logits, reduced before the mask and downloaded with the token (the wait above).
+                readout = harvest_prompt_readout(readout_slot);
+                qwen3_5::testing::prompt_readouts_from_head_counter().fetch_add(1, std::memory_order_relaxed);
+            } else {
+                // After the first token is staged on the host: the projection reuses the logits row.
+                readout = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens);
+            }
         }
         staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
         const double vision_seconds = staged.retired_vision_seconds +

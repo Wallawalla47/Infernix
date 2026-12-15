@@ -7,6 +7,7 @@
 #include "infernix/ops/speculative_tree.h"
 #include "infernix/ops/token_constraint.h"
 #include "infernix/types.h"
+#include "models/qwen3_5/program/prompt_readout.h"
 
 #include <algorithm>
 #include <array>
@@ -64,6 +65,8 @@ struct RoundStateSpec {
 struct PrefillRoundHost {
     TokenId sampled_token = 0;
     ops::SamplingConfig sampling;
+    // A single-row prompt readout's ids and compact results (prompt_readout.h).
+    PromptReadoutHost readout;
 };
 
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied

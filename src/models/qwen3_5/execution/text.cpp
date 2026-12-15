@@ -14,6 +14,7 @@
 #include "models/qwen3_5/program/vision_control.h"
 #include "infernix/ops/loop.h"
 #include "infernix/ops/argmax.h"
+#include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/causal_conv1d_silu.h"
@@ -1688,6 +1689,27 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     layer_ready_ = {};
 }
 
+void enqueue_prompt_readout(PromptReadoutSlot& slot, const Tensor& logits, std::int32_t public_tokens,
+                            WorkspaceArena& work, cudaStream_t stream) {
+    if (slot.host == nullptr || slot.count == 0 || slot.count > kMaximumReadoutTokens || slot.enqueued) {
+        throw std::logic_error("enqueue_prompt_readout: the slot is not armed");
+    }
+    const auto count = static_cast<std::int32_t>(slot.count);
+    auto scope       = work.scope();
+    Tensor ids         = work.alloc(DType::I32, {count, 1});
+    Tensor logprobs    = work.alloc(DType::FP32, {count, 1});
+    Tensor top_id      = work.alloc(DType::I32, {1, 1});
+    Tensor top_logprob = work.alloc(DType::FP32, {1, 1});
+    PromptReadoutHost& host = *slot.host;
+    CUDA_CHECK(cudaMemcpyAsync(ids.data, host.ids, ids.bytes(), cudaMemcpyHostToDevice, stream));
+    ops::target_logprobs(logits, ids, public_tokens, logprobs, stream);
+    ops::top_logprobs(logits, public_tokens, top_id, top_logprob, stream);
+    CUDA_CHECK(cudaMemcpyAsync(host.logprobs, logprobs.data, logprobs.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(&host.top_token, top_id.data, sizeof(TokenId), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(&host.top_logprob, top_logprob.data, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    slot.enqueued = true;
+}
+
 namespace {
 
 // YC-01's width: the trimmed columns keep the activation precision and route family the wide call gives them. At
@@ -2100,6 +2122,11 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     lossless_head(last_xf, lm_head_->weight, logits, work_, s); // correctly rounded logits
                 } else {
                     project(last_xf, *lm_head_, logits, work_, s);
+                }
+                // A prompt readout reduces these logits before the mask below writes them.
+                if (prompt_readout_ != nullptr) {
+                    enqueue_prompt_readout(*prompt_readout_, logits,
+                                           dimension(parameters_.model.resources().public_token_count), work_, s);
                 }
                 // Set io_.pos to the bonus token's absolute position (base + T) before picking so
                 // the sampler RNG is keyed by it (prefill purpose keeps it distinct from the first

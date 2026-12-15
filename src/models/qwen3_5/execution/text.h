@@ -208,6 +208,13 @@ struct CoupledDraftStep {
     std::int32_t column = 0;                      // the draft's verification column (its step)
 };
 
+// Enqueues one prompt readout's reductions on the head's unmodified `logits` row (before any constraint mask
+// writes it) and its copy to the slot's pinned results, and marks the slot enqueued. The ids, results and the
+// reductions' device scratch (about 2 KiB, a scope of `work` released before the sampler's) are stream-ordered: nothing
+// reads them after the stream's next reuse of that memory.
+void enqueue_prompt_readout(PromptReadoutSlot& slot, const Tensor& logits, std::int32_t public_tokens,
+                            WorkspaceArena& work, cudaStream_t stream);
+
 class TextContext {
 public:
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
@@ -237,6 +244,11 @@ public:
     // sampled: the Program writes the sampling config's grammar mask there, so a grammar still compiling
     // (PUB-46) overlaps the final pass too. Null: the config is already in place.
     void set_before_first_sample(const std::function<void()>* hook) noexcept { before_first_sample_ = hook; }
+
+    // The prompt's final pass enqueues this readout's reductions on its head's logits, before the constraint
+    // mask and the sampler (enqueue_prompt_readout), and marks the slot enqueued. Null: none. A prefill group's
+    // passes take none (their head is one call over every finishing row).
+    void set_prompt_readout(PromptReadoutSlot* slot) noexcept { prompt_readout_ = slot; }
 
     // YC-01: a generation prompt reads the last layer's output only at each prefill window's last column (the
     // head on the prompt's last window; the continuation hidden, taps and rewrite checkpoints at every pass end),
@@ -512,6 +524,7 @@ private:
     // Borrowed from Program; every measured chunk retires before this pair is reused.
     CudaEventTimer* prefill_gpu_timer_ = nullptr;
     const std::function<void()>* before_first_sample_ = nullptr;
+    PromptReadoutSlot* prompt_readout_ = nullptr; // set_prompt_readout
     bool prefill_last_rows_only_ = false;
     AblateCutCall ablate_cut_call_ = AblateCutCall::Lanes;
     const std::function<bool()>* after_layers_ = nullptr; // set_after_layers

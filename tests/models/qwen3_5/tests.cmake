@@ -26,6 +26,10 @@ infernix_add_test(infernix_qwen3_5_calibrated_order_test CPU
 infernix_add_test(infernix_qwen3_5_idle_prefill_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_idle_prefill.cpp")
 
+# A prompt readout's host side: arming and harvesting its pinned slot (candidates RX-60).
+infernix_add_test(infernix_qwen3_5_prompt_readout_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_readout.cpp")
+
 # The prefix cache's online cost corrections: the measured Host-to-Device rate and the prefill scale (host only).
 infernix_add_test(infernix_qwen3_5_online_cost_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_online_cost.cpp")
@@ -234,6 +238,14 @@ infernix_add_real_case(infernix_qwen3_5_speculation_invariance_dspine_real_test 
 infernix_add_real_case(infernix_qwen3_5_readout_real_test
   FAMILY qwen3_5
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_readout_real.cpp"
+  LIBRARIES infernix_engine)
+
+# Prompt-readout placement (candidates RX-60): engagement of the first head's logits and the readout's invariants,
+# per route.
+infernix_add_real_case(infernix_qwen3_5_readout_placement_real_test
+  FAMILY qwen3_5
+  SOLO
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_readout_placement_real.cpp"
   LIBRARIES infernix_engine)
 
 infernix_add_real_case(infernix_qwen3_5_constraint_real_test
