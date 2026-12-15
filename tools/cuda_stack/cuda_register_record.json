@@ -294,6 +294,7 @@
   "_ZN8infernix3ops_GLOBAL__N__ple_cu11gate_kernelI13__nv_bfloat16EEvPKS3_S5_S5_PKT_S8_S8_iiifPS3_S9_": 40,
   "_ZN8infernix3ops_GLOBAL__N__ple_cu12embed_kernelEPKhPK13__nv_bfloat16iiPS4_": 14,
   "_ZN8infernix3ops_GLOBAL__N__ple_cu12state_kernelEPK13__nv_bfloat16iiiiPS2_PKiS7_": 34,
+  "_ZN8infernix3ops_GLOBAL__N__ple_cu17gate_h2048_kernelEPK13__nv_bfloat16S4_S4_S4_S4_S4_iifPS2_S5_": 74,
   "_ZN8infernix3ops_GLOBAL__N__ple_cu18embed_nvfp4_kernelEPKhPKfiiiPt": 40,
   "_ZN8infernix3ops_GLOBAL__N__projection_fp32_cu20projection_q8_kernelEPK13__nv_bfloat16iiiiPKaPK6__halfPf": 40,
   "_ZN8infernix3ops_GLOBAL__N__projection_fp32_cu22projection_wide_kernelEPK13__nv_bfloat16iiNS1_8SegmentsEPfi": 106,
