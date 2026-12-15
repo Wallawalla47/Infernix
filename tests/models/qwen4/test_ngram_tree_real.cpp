@@ -255,11 +255,9 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     options.kv_cache = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_context     = kContext;
     options.max_concurrency = arm_options.lanes;
-    // Room for every lane's request at once: the default pool (2,048 tokens) holds one prompt and its kOutputs, so
-    // the second request would wait for the first to finish and no round would hold both.
-    if (arm_options.lanes > 1) {
-        options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(arm_options.lanes * kContext);
-    }
+    // Every lane's whole context: the pool holds at least one (the Engine refuses less), and with several lanes every
+    // lane's request fits at once, so a round holds them all.
+    options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(arm_options.lanes * kContext);
     if (arm_options.copies) {
         options.speculative.ngram_draft_tokens = 15;
         options.speculative.ngram_min_match    = 12;
