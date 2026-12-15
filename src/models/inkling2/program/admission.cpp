@@ -1,3 +1,4 @@
+#include "models/inkling2/program/admission.h"
 #include "models/inkling2/program/program_impl.h"
 
 namespace infernix::models::inkling2::detail {
@@ -280,14 +281,16 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         if (r != nullptr) {
             end = r->generated ? std::uint64_t{r->target} + round_positions() : std::max<std::uint64_t>(end, r->target);
         }
-        const std::uint32_t own  = pages_through(end) > k ? pages_through(end) - k : 0U;
-        const std::uint32_t need = own + host_only;
+        const BindingPages pages{.through = pages_through(end), .path = k, .host_only = host_only};
+        const std::uint32_t own  = pages.own();
+        const std::uint32_t need = pages.need();
         if (!room_possible(idx, need) || !make_room(need)) {
             // make_room took what the cache could give: the Engine pauses a resident for a resume, or defers.
             BindingReservation out;
             out.shortage.main_kv_pages = need > pool_->available_pages() ? need - pool_->available_pages() : 1U;
             out.reclaim_cache          = false;
-            out.capacity_possible      = std::uint64_t{pages_through(end)} + host_only < pool_->capacity_pages();
+            // Alone in the pool: the scratch page and the shadow lanes' pages stay reserved.
+            out.capacity_possible      = pages.fits_alone(1U + 2U * shadows_, pool_->capacity_pages());
             return out;
         }
         reserve_pages(idx, own);

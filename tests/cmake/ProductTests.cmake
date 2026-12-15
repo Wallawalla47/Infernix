@@ -113,6 +113,11 @@ infernix_add_test(infernix_inkling2_options_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"
   LIBRARIES infernix_serve infernix_engine infernix_core)
 
+# Inkling 2's binding capacity judgement: a resume that fits the pool alone stays eligible (CPU only).
+infernix_add_test(infernix_inkling2_binding_capacity_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_binding_capacity.cpp"
+  LIBRARIES infernix_engine infernix_core)
+
 # Every launch option's accept / refuse outcome on every model kind, against its golden (CU-04).
 infernix_add_test(infernix_option_matrix_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_option_matrix.cpp"
