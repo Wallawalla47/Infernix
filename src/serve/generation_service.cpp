@@ -1,5 +1,6 @@
 #include <charconv>
 #include "serve/generation_service.h"
+#include "serve/joined_threads.h"
 
 #include "product/media_acquire/acquire.h"
 #include "serve/documents.h"
@@ -1078,18 +1079,16 @@ void GenerationService::warmup() {
     // (three servers each), startup about 1 s longer (2026-10-28).
     const std::uint32_t rows = std::max<std::uint32_t>(1, options_.max_concurrency);
     std::vector<std::exception_ptr> errors(rows);
-    std::vector<std::thread> threads;
-    threads.reserve(rows);
-    for (std::uint32_t i = 0; i < rows; ++i) {
-        threads.emplace_back([&, i] {
-            try {
-                generate(32 + 16 * static_cast<int>(i), true);
-            } catch (...) {
-                errors[i] = std::current_exception();
-            }
-        });
-    }
-    for (auto& thread : threads) { thread.join(); }
+    // Every started request thread is joined before this returns or throws: a launch that fails (no thread left)
+    // reaches the startup log as an error instead of ending the process (RX-455).
+    auto body = [&](std::uint32_t i) {
+        try {
+            generate(32 + 16 * static_cast<int>(i), true);
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    };
+    run_joined(rows, body);
     for (const auto& error : errors) {
         if (error) { std::rethrow_exception(error); }
     }

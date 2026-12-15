@@ -163,6 +163,10 @@ infernix_add_test(infernix_submission_guards_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_submission_guards.cpp"
   LIBRARIES infernix_core)
 
+infernix_add_test(infernix_joined_threads_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_joined_threads.cpp"
+  LIBRARIES infernix_core)
+
 infernix_add_test(infernix_host_timing_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_timing.cpp"
   LIBRARIES infernix_core)
