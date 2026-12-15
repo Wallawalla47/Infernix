@@ -173,6 +173,17 @@ void test_cap_at_input_end() {
     const BoundaryEncodedText cut_composed = capped(composed, marks_composed, 1);
     expect(cut_composed.input_ids.size() == 1 && !cut_composed.boundaries[1].exact_frontier,
            "a normalized encode cut before its end reported an exact end frontier");
+    // An ordinary span that fills the cap exactly, followed by added or ordinary tokens (RX-475): the cap is an
+    // upper bound, and a boundary inside the omitted part claims no frontier.
+    for (const std::string text : std::vector<std::string>{"x<m>", "x<m>y", "x<m><m>"}) {
+        const BoundaryEncodedText over = capped(text, {1, text.size()}, 1);
+        expect(over.input_ids == std::vector<int>{'x'},
+               "a capped encode exceeded its cap after an ordinary span filled it: " + text);
+        expect(over.boundaries[0].exact_frontier == 1 && !over.boundaries[1].exact_frontier,
+               "the boundaries of a capped encode followed an omitted added token: " + text);
+    }
+    expect(capped("xy<m>z", {}, 2).input_ids == (std::vector<int>{'x', 'y'}),
+           "a capped encode with a later added token exceeded its cap");
 }
 
 } // namespace

@@ -1145,8 +1145,11 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         }
 
         if (!append_ordinary(ordinary_begin, pos)) { return encoded; }
+        // An ordinary span whose last token exactly fills the cap still reports success (RX-416), but the
+        // added token that follows would be one past it; the boundaries beyond the kept prefix stay unset.
+        if (encoded.input_ids.size() >= options.max_tokens) { return encoded; }
 
-        const std::size_t token_end       = pos + match_token->content.size();
+        const std::size_t token_end      = pos + match_token->content.size();
         const std::size_t stable_frontier = encoded.input_ids.size();
         while (boundary_cursor < boundaries.size() &&
                boundaries[boundary_cursor].offset < token_end) {
