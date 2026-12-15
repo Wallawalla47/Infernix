@@ -2822,6 +2822,181 @@ int sample_sparse_drafts_case() {
     return failures;
 }
 
+// A row with a positive temperature never reads target_tokens: the caller may skip the raw argmax for a
+// batch of such rows. The batch runs once with the real argmax winners and once with poisoned words (ids
+// outside the token domain and negative ids), through the general sparse Op and the greedy-draft Op; the
+// licensed ids, counts, accepted counts, provisional lengths and anchors, nonfinite flags and token counts
+// must be bit-identical. With a greedy row in the batch (the control) the poison must change the result,
+// which shows that the words reach the kernels and the comparison can fail.
+int sampled_rows_ignore_raw_winners_case(int k, int batch, bool sparse_route, bool greedy_control) {
+    const int width = k + 1;
+    constexpr int S = kSparseCandidates;
+    std::mt19937_64 generator(0x5a17ULL + 131ULL * k + 7ULL * batch);
+    std::normal_distribution<float> normal(0.0F, 1.5F);
+    std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) * width * batch);
+    std::vector<std::int32_t> drafts(static_cast<std::size_t>(k) * batch);
+    std::vector<std::int32_t> candidate_ids(static_cast<std::size_t>(S) * k * batch);
+    std::vector<float> proposal_q(candidate_ids.size(), 0.0F);
+    std::vector<std::int32_t> extents(batch), lengths(batch), anchors(batch, 0);
+    std::vector<ops::SamplingConfig> configs(batch);
+    std::vector<std::int32_t> token_counts(static_cast<std::size_t>(kSparseTokenDomain) * batch, 0);
+    for (int row = 0; row < batch; ++row) {
+        extents[row] = row == 0 ? k : (row * 3 + 1) % (k + 1);
+        lengths[row] = 4000 + 31 * row;
+        auto& cfg       = configs[row];
+        cfg.temperature = 0.7F + 0.1F * static_cast<float>(row % 3);
+        cfg.top_k       = row % 2 == 0 ? 8 : 40;
+        cfg.top_p       = row % 3 == 0 ? 0.9F : 1.0F;
+        cfg.seed        = 9000ULL + static_cast<std::uint64_t>(row);
+        if (row == 1) {
+            cfg.presence_penalty  = 0.5F;
+            cfg.frequency_penalty = 0.25F;
+            for (int t = 0; t < 64; ++t) { token_counts[static_cast<std::size_t>(row) * kSparseTokenDomain + t * 977 % 5000] = 1 + t % 3; }
+        }
+        for (int column = 0; column < width; ++column) {
+            const std::size_t base = (static_cast<std::size_t>(row) * width + column) * kSparsePhysicalRows;
+            for (int v = 0; v < kSparseTokenDomain; ++v) { logits[base + v] = f32_to_bf16(normal(generator)); }
+            for (int v = kSparseTokenDomain; v < kSparsePhysicalRows; ++v) { logits[base + v] = f32_to_bf16(-30.0F); }
+            const int top    = (row * 7919 + column * 104729 + 17) % kSparseTokenDomain;
+            const int second = (top + 12345) % kSparseTokenDomain;
+            logits[base + top]    = f32_to_bf16(12.0F);
+            logits[base + second] = f32_to_bf16(11.0F);
+        }
+        for (int j = 0; j < k; ++j) {
+            const int top    = (row * 7919 + j * 104729 + 17) % kSparseTokenDomain;
+            const int second = (top + 12345) % kSparseTokenDomain;
+            const int draft  = (j + row) % 5 == 4 ? second : top;
+            drafts[static_cast<std::size_t>(row) * k + j] = draft;
+            const std::size_t at = (static_cast<std::size_t>(row) * k + j) * S;
+            for (int c = 0; c < S; ++c) {
+                candidate_ids[at + c] = c == 0 ? draft : (draft + c * 977) % kSparseTokenDomain;
+            }
+            proposal_q[at]     = 0.5F;
+            proposal_q[at + 1] = 0.5F;
+        }
+    }
+    // A non-finite logit at the terminal column's top token of row 0 (its flag is part of the comparison).
+    {
+        const int top = (17) % kSparseTokenDomain;
+        logits[(static_cast<std::size_t>(0) * width + extents[0]) * kSparsePhysicalRows +
+               (extents[0] * 104729 + top) % kSparseTokenDomain] = 0x7fc0;
+    }
+    if (greedy_control) {
+        // The last row decodes greedily: its drafts are the raw winners.
+        configs[batch - 1].temperature      = 0.0F;
+        configs[batch - 1].presence_penalty = 0.0F;
+        extents[batch - 1]                  = k;
+        for (int j = 0; j < k; ++j) {
+            drafts[static_cast<std::size_t>(batch - 1) * k + j] = ((batch - 1) * 7919 + j * 104729 + 17) % kSparseTokenDomain;
+        }
+    }
+    struct Outcome {
+        std::vector<std::int32_t> licensed, counts, accepted, lengths, anchors, flags, history;
+    };
+    const auto run = [&](bool real_argmax) {
+        DeviceBuffer d_logits = upload_logits(logits);
+        std::vector<std::int32_t> poison(static_cast<std::size_t>(width) * batch);
+        for (std::size_t i = 0; i < poison.size(); ++i) {
+            poison[i] = i % 4 == 0 ? -1 : i % 4 == 1 ? std::numeric_limits<std::int32_t>::max()
+                      : i % 4 == 2 ? kSparseTokenDomain + 17 : kSparsePhysicalRows + 5;
+        }
+        DeviceBuffer d_target = to_device(poison);
+        Tensor target(d_target.p, DType::I32, {width, batch});
+        if (real_argmax) {
+            Tensor flat_logits(d_logits.p, g_logits_dtype, {kSparsePhysicalRows, width * batch});
+            Tensor flat_target(d_target.p, DType::I32, {width * batch});
+            ops::argmax(flat_logits, flat_target, kSparseTokenDomain, nullptr);
+        }
+        DeviceBuffer d_drafts = to_device(drafts), d_ids = to_device(candidate_ids), d_q = to_device(proposal_q),
+                     d_extents = to_device(extents), d_history = to_device(token_counts);
+        GuardedDeviceBuffer d_flags(batch * sizeof(std::int32_t));
+        d_flags.fill(0);
+        auto device_configs = configs;
+        for (int row = 0; row < batch; ++row) {
+            device_configs[row].token_counts =
+                static_cast<std::int32_t*>(d_history.p) + static_cast<std::size_t>(row) * kSparseTokenDomain;
+            device_configs[row].nonfinite = static_cast<std::int32_t*>(d_flags.data()) + row;
+        }
+        DeviceBuffer d_configs = to_device(device_configs);
+        GuardedDeviceBuffer d_lengths(batch * sizeof(std::int32_t)), d_anchors(batch * sizeof(std::int32_t)),
+            d_licensed(width * batch * sizeof(std::int32_t)), d_counts(batch * sizeof(std::int32_t)),
+            d_accepted(batch * sizeof(std::int32_t));
+        initialize(d_lengths, lengths);
+        initialize(d_anchors, anchors);
+        d_licensed.fill(0xcd);
+        d_counts.fill(0xef);
+        d_accepted.fill(0xab);
+        Tensor t_logits(d_logits.p, g_logits_dtype, {kSparsePhysicalRows, width, batch});
+        Tensor t_drafts(d_drafts.p, DType::I32, {k, batch});
+        Tensor t_ids(d_ids.p, DType::I32, {S, k, batch});
+        Tensor t_q(d_q.p, DType::FP32, {S, k, batch});
+        Tensor t_extents(d_extents.p, DType::I32, {batch});
+        Tensor t_lengths(d_lengths.data(), DType::I32, {batch});
+        Tensor t_anchors(d_anchors.data(), DType::I32, {batch});
+        Tensor t_licensed(d_licensed.data(), DType::I32, {width, batch});
+        Tensor t_counts(d_counts.data(), DType::I32, {batch});
+        Tensor t_accepted(d_accepted.data(), DType::I32, {batch});
+        const auto* device_cfg = static_cast<const ops::SamplingConfig*>(d_configs.p);
+        if (sparse_route) {
+            const ops::SpeculativeAcceptExecutionEnvelope envelope{.all_rows_greedy_without_penalties = false,
+                                                                   .block_verification                = false};
+            GuardedDeviceBuffer scratch(std::max<std::size_t>(
+                ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(kSparseTokenDomain, envelope, k, k,
+                                                                                batch, batch), 1));
+            WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
+            ops::speculative_accept_sparse_drafts(target, t_logits, t_drafts, t_ids, t_q, t_extents, t_lengths,
+                                                  t_anchors, t_licensed, t_counts, t_accepted, kSparseTokenDomain,
+                                                  device_cfg, envelope, workspace, nullptr);
+        } else {
+            GuardedDeviceBuffer scratch(std::max<std::size_t>(
+                ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(kSparseTokenDomain, k, k, batch,
+                                                                               batch), 1));
+            WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
+            ops::speculative_accept_greedy_drafts(target, t_logits, t_drafts, t_extents, t_lengths, t_anchors,
+                                                  t_licensed, t_counts, t_accepted, kSparseTokenDomain, device_cfg,
+                                                  workspace, nullptr);
+        }
+        cuda_synchronize();
+        return Outcome{read<std::int32_t>(d_licensed, static_cast<std::size_t>(width) * batch),
+                       read<std::int32_t>(d_counts, batch), read<std::int32_t>(d_accepted, batch),
+                       read<std::int32_t>(d_lengths, batch), read<std::int32_t>(d_anchors, batch),
+                       read<std::int32_t>(d_flags, batch),
+                       from_device<std::int32_t>(d_history, token_counts.size())};
+    };
+    const Outcome with_argmax = run(true);
+    const Outcome poisoned    = run(false);
+    const std::string label = std::string("raw winners unused ") + (sparse_route ? "sparse" : "greedy-draft") +
+                              " K=" + std::to_string(k) + " B=" + std::to_string(batch) +
+                              (greedy_control ? " control" : "");
+    int failures = 0;
+    const bool same = with_argmax.licensed == poisoned.licensed && with_argmax.counts == poisoned.counts &&
+                      with_argmax.accepted == poisoned.accepted && with_argmax.lengths == poisoned.lengths &&
+                      with_argmax.anchors == poisoned.anchors && with_argmax.flags == poisoned.flags &&
+                      with_argmax.history == poisoned.history;
+    if (greedy_control) {
+        if (same) {
+            std::cerr << label << ": poisoning a greedy row's raw winners changed nothing\n";
+            ++failures;
+        }
+    } else {
+        failures += verify_exact((label + " licensed").c_str(), poisoned.licensed, with_argmax.licensed);
+        failures += verify_exact((label + " counts").c_str(), poisoned.counts, with_argmax.counts);
+        failures += verify_exact((label + " accepted").c_str(), poisoned.accepted, with_argmax.accepted);
+        failures += verify_exact((label + " lengths").c_str(), poisoned.lengths, with_argmax.lengths);
+        failures += verify_exact((label + " anchors").c_str(), poisoned.anchors, with_argmax.anchors);
+        failures += verify_exact((label + " nonfinite flags").c_str(), poisoned.flags, with_argmax.flags);
+        failures += verify_exact((label + " token counts").c_str(), poisoned.history, with_argmax.history);
+        std::int64_t accepted_total = 0;
+        for (const auto a : with_argmax.accepted) { accepted_total += a; }
+        if (accepted_total == 0 && k > 1) {
+            std::cerr << label << ": no draft was accepted, the case does not exercise acceptance\n";
+            ++failures;
+        }
+    }
+    std::cout << label << " failures=" << failures << '\n';
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(speculative_round) {
@@ -2835,6 +3010,19 @@ INFERNIX_OP_TEST(speculative_round) {
         argv[1]        = argv[0];
         ++argv;
         --argc;
+    }
+
+    // --raw-winners: only the unused-raw-winner cases of the default suite.
+    if (argc == 2 && std::string_view(argv[1]) == "--raw-winners") {
+        int failures = 0;
+        for (const bool sparse_route : {true, false}) {
+            for (const auto [k, batch] : {std::pair{1, 1}, std::pair{3, 2}, std::pair{7, 4}, std::pair{7, 8}}) {
+                failures += sampled_rows_ignore_raw_winners_case(k, batch, sparse_route, false);
+            }
+            failures += sampled_rows_ignore_raw_winners_case(7, 4, sparse_route, true);
+        }
+        std::cout << (failures == 0 ? "speculative_round raw-winners: PASS\n" : "speculative_round raw-winners: FAIL\n");
+        return failures == 0 ? 0 : 1;
     }
 
     if (argc == 2 && std::string_view(argv[1]) == "--wide-accept") {
@@ -3011,6 +3199,12 @@ INFERNIX_OP_TEST(speculative_round) {
     failures += deterministic_sampling_case();
     failures += batched_sampling_workspace_stride_case();
     failures += sample_sparse_drafts_case();
+    for (const bool sparse_route : {true, false}) {
+        for (const auto [k, batch] : {std::pair{1, 1}, std::pair{3, 2}, std::pair{7, 4}, std::pair{7, 8}}) {
+            failures += sampled_rows_ignore_raw_winners_case(k, batch, sparse_route, false);
+        }
+        failures += sampled_rows_ignore_raw_winners_case(7, 4, sparse_route, true);
+    }
     std::size_t sparse_peak = 0;
     for (int k = 1; k <= 31; ++k) {
         for (int batch = 1; batch <= 8; ++batch) {

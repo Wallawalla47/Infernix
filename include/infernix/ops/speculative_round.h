@@ -138,6 +138,13 @@ void speculative_one_hot_proposals(const Tensor& skip_rows, const Tensor& drafts
  *   configs points to a device-resident SamplingConfig[B]. Tensor arguments, configs, and
  *   configs[b].token_counts do not overlap except for the explicitly mutated objects.
  *
+ * Raw winners:
+ *   target_tokens[:,b] is read only for a row with !(configs[b].temperature > 0) that has no
+ *   penalties, reasoning exclusion or mask (sampling_adjusts in sampling_device.cuh): that row
+ *   takes the raw route. For a row with temperature > 0 the words are never read or checked, so a
+ *   caller whose every row has temperature > 0 may skip the argmax that produces them; the storage
+ *   must still be a valid I32 [K+1,B] tensor, and its contents (stale or poisoned) change no output.
+ *
  * Numeric:
  *   Sampling filtering, penalties, normalization, and RNG semantics are those of sampling.h.
  *   A verification column the Op selects from without a finite selection (sampling.h) sets
@@ -198,6 +205,10 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *   logits is FP32 or BF16 [248320,K+1,B]; drafts is I32 [K,B]; candidate_ids is I32 [16,K,B];
  *   proposal_q is FP32 [16,K,B]. current_extents, round_lengths, round_anchors,
  *   licensed_counts, and accepted_drafts are I32 [B].
+ *   target_tokens[:,b] is read only by a greedy row (temperature not above zero) without penalties,
+ *   reasoning exclusion or mask, and by every row when all_rows_greedy_without_penalties is set. In
+ *   a batch where every row has temperature > 0 its contents are unused (stale or poisoned words
+ *   change no output) while the storage must remain a valid I32 [K+1,B] tensor.
  *   The registered domain is token_domain=248077 and K=1..63 at B=1..8. Each live draft
  *   position has distinct global candidate ids in [0,token_domain). proposal_q is the
  *   normalized FP32 distribution used to draw that draft; the draft occurs with positive q.

@@ -98,15 +98,22 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     // constraints mask them in place.
     Tensor logits = read_logits(batch * W);
     Tensor target(spec_device(spec_layout_.target), DType::I32, {batch * W});
-    ops::argmax(logits, target, token_domain_, s);
     const bool constrained = stage_constraints(lanes, W);
-    if (constrained) { constrain(logits, &target); }
-    auto* configs = static_cast<ops::SamplingConfig*>(host_configs_.data());
+    auto* configs          = static_cast<ops::SamplingConfig*>(host_configs_.data());
+    bool all_sampled       = true;
     for (std::int32_t b = 0; b < batch; ++b) {
         configs[b]      = lanes_[lanes[b]].sampling;
         configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
         reasoning_ban(static_cast<std::size_t>(b), configs[b]);
+        // The rows the acceptance Ops read raw winners for: temperature not above zero
+        // (sampling_device.cuh: a greedy row without penalties or mask takes the raw route; the Ops
+        // never read target_tokens of a row with temperature > 0).
+        all_sampled = all_sampled && configs[b].temperature > 0.0F;
     }
+    // A round of sampled rows without token constraints never reads the winners (their words stay as
+    // they were; speculative_round.h); constrain() reads and rewrites them.
+    if (constrained || !all_sampled) { ops::argmax(logits, target, token_domain_, s); }
+    if (constrained) { constrain(logits, &target); }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     Tensor drafts(spec_device(spec_layout_.drafts), DType::I32, {K, batch});
     Tensor extents(spec_device(spec_layout_.extents), DType::I32, {batch});
