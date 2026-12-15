@@ -480,6 +480,16 @@ order (rows and whole output-projection column blocks), `-exp(A_log)`, and the s
 convolution. The GGUF's metadata must agree with the config. The MTP block and any mmproj are
 not imported, and the recipe refuses other ggml formats.
 
+Both architectures take the tokenizer from `--model` but the embedding and head rows from the GGUF,
+so the importer compares the GGUF's `tokenizer.ggml.tokens` with that tokenizer ID by ID and refuses
+any difference (a same-size vocabulary in another order would otherwise pair rows with the wrong
+tokens). llama.cpp's trailing `[PAD<id>]` rows and byte tokens (`<0xNN>`) are read as such, and the
+GGUF's bos, eos, padding and unknown IDs must name the tokens of those roles in
+`tokenizer_config.json`. A GGUF without a `gpt2` token list is refused: use a GGUF written by
+`convert_hf_to_gguf.py` from the same checkpoint, or the Hugging Face checkpoint itself. Repeated
+`--gguf` files must be one complete llama.cpp split (`split.no`, `split.count`,
+`split.tensors.count` agree and no index repeats), given in any order; a single file needs none.
+
 This was checked on bartowski's Qwen3.8-27B `Q8_0` against Qwen's BF16 checkpoint:
 
 - Sampled rows of every matrix role equal llama.cpp's Q8_0 quantization of the checkpoint's

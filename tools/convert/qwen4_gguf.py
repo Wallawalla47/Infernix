@@ -42,6 +42,7 @@ from tools.artifact.layouts import GGML_EXPERT_DOWN_FORMATS, GGML_EXPERT_GATE_UP
 from tools.flash_next.ngram import head_tables, layer_multipliers
 
 from . import qwen4
+from .gguf_vocabulary import check_vocabulary
 from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
 from .qwen3_5 import vision_config
@@ -433,13 +434,14 @@ def build_model(
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         overrides=resource_overrides,
     )
+    check_vocabulary(store.metadata, resources, config["vocab_size"], store.path)
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs
     model = Model(records, resources=resources, token_count=count, special_token_ids=special)
     b = _Builder(model, store, config)
     h, v = config["hidden_size"], config["vocab_size"]
     b.matrix("text/token_embedding", "token_embd.weight", (v, h))
-    heads = ("text/final_hidden",) + (("mtp/final_hidden",) if "mtp" in selected else ())
+    heads =("text/final_hidden",) + (("mtp/final_hidden",) if "mtp" in selected else ())
     b.matrix("text/output_head", "output.weight", (v, h), inputs=heads)
     b.hyper_connection("text/final_mixer/", "output_hc_", combine=False)
     (ple_layer,) = config["ple_layer_ids"]

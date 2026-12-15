@@ -273,6 +273,44 @@ def test_every_new_volume_records_its_format_and_old_ones_are_read_by_row_size(t
         assert read_ngram_volume_format(volume, ROW_BYTES) == format
 
 
+def test_writer_never_removes_a_file_it_did_not_create_nor_overwrites_a_volume(tmp_path):
+    table = _fp8_table(tmp_path, 15, (30, 7))
+    # Files sharing the old fixed staging name, and another writer's staging, survive a refused write (RX-326).
+    sentinel = tmp_path / "blocked.ngram.tmp"
+    sentinel.write_bytes(b"someone else's file")
+    live = tmp_path / "blocked.ngram.live.tmp"
+    live.write_bytes(b"another invocation's staging")
+    volume = tmp_path / "blocked.ngram"
+    write_ngram_volume(table, volume, bytes(range(16)))
+    assert sentinel.read_bytes() == b"someone else's file" and live.read_bytes() == b"another invocation's staging"
+    assert read_ngram_volume_id(table, volume) == bytes(range(16))
+    assert sorted(p.name for p in tmp_path.glob("blocked*")) == [
+        "blocked.ngram", "blocked.ngram.live.tmp", "blocked.ngram.tmp"]  # no staging left behind
+    published = volume.read_bytes()
+    # A second writer to the same path is refused, before and after the first publishes, and changes nothing.
+    with pytest.raises(FileExistsError):
+        write_ngram_volume(table, volume, bytes(16))
+    assert volume.read_bytes() == published and sentinel.exists() and live.exists()
+    # Losing the race at the publish step (the volume appears while this writer stages) refuses, keeps the winner and
+    # removes only its own staging.
+    racing = tmp_path / "race.ngram"
+    from tools.convert import qwen4
+
+    original = qwen4.tempfile.mkstemp
+
+    def appears(*args, **kwargs):
+        racing.write_bytes(b"the winner")
+        return original(*args, **kwargs)
+
+    qwen4.tempfile.mkstemp = appears
+    try:
+        with pytest.raises(FileExistsError):
+            write_ngram_volume(table, racing, bytes(16))
+    finally:
+        qwen4.tempfile.mkstemp = original
+    assert racing.read_bytes() == b"the winner" and not list(tmp_path.glob("race.ngram.*"))
+
+
 def test_an_nvfp4_table_refuses_fp8_scales_and_bf16_volumes(tmp_path):
     table = _nvfp4_table(tmp_path, "nvfp4", 14, (20, 5))
     with pytest.raises(ValueError, match="not an FP8 scale"):

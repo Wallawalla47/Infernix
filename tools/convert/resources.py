@@ -75,6 +75,14 @@ KQWEN35_PAD_TOKEN = "<|endoftext|>"
 def token_domain(
     tokenizer: dict, config: dict, vocab_size: int
 ) -> tuple[int, tuple[int, ...]]:
+    ids, special = token_table(tokenizer, config, vocab_size)
+    return len(ids), tuple(sorted(index for index, flag in special.items() if flag))
+
+
+def token_table(tokenizer: dict, config: dict, vocab_size: int) -> tuple[dict[int, str], dict[int, bool]]:
+    """The public token IDs and their spellings (the byte-level BPE form ``tokenizer.json`` stores), and the
+    special flag of each added token."""
+
     ids: dict[int, str] = {}
     special: dict[int, bool] = {}
     spellings: dict[str, int] = {}
@@ -123,7 +131,7 @@ def token_domain(
         add_special(index, token)
     if not ids or set(ids) != set(range(max(ids) + 1)):
         raise ValueError("this tokenizer requires a contiguous public token ID domain")
-    return len(ids), tuple(sorted(index for index, flag in special.items() if flag))
+    return ids, special
 
 
 def _dump_json(value: dict) -> bytes:

@@ -112,7 +112,9 @@ opens part 1. `--resource` stores the maintained Qwen3.8 template, as for Qwen3.
   skips it explicitly, and the report then says the volume was not checked.
 - **Second artifact of the same checkpoint.** It can share an existing n-gram volume: pass
   `--ngram-reuse <volume>` instead of `--ngram-out`. The converter checks the volume's geometry and
-  512 of its rows against the checkpoint, so a volume of another checkpoint is refused.
+  512 of its rows against the checkpoint, so a volume of another checkpoint is refused. Its header's
+  row format must also be the table's (IQ4_NL and NVFP4 rows have the same size); only a volume written
+  before the format tag, which holds FP8, BF16 or IQ4_NL rows, is read by its row size.
 - **Duration.** A conversion takes ~11 minutes from a warm disk cache; the MTP experts' MSE
   scale search accounts for several of them.
 

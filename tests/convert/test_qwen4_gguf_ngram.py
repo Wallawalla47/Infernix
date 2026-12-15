@@ -7,7 +7,9 @@ import gguf
 import numpy as np
 import pytest
 
-from tools.convert.qwen4 import NGRAM_FORMAT, NGRAM_FORMAT_OFFSET, read_ngram_volume_format, write_ngram_volume
+from tools.convert.qwen4 import (
+    NGRAM_FORMAT, NGRAM_FORMAT_CODES, NGRAM_FORMAT_OFFSET, read_ngram_volume_format, read_ngram_volume_id,
+    write_ngram_volume)
 from tools.convert.qwen4_gguf import NGRAM_TABLE, GgufNgramTable
 from tools.convert.sources.gguf_raw import GgufStore
 
@@ -51,6 +53,57 @@ def test_a_gguf_table_is_stored_verbatim(tmp_path, kind, name, tag, row_bytes, p
         assert data[at:at + row_bytes] == stored[r].tobytes()
     # Each block's tail past its last whole row is zero.
     assert data[4096 + per_block * row_bytes:8192] == bytes(4096 - per_block * row_bytes)
+
+
+def _retag(volume, tag: int) -> None:
+    data = bytearray(volume.read_bytes())
+    data[NGRAM_FORMAT_OFFSET : NGRAM_FORMAT_OFFSET + NGRAM_FORMAT.size] = NGRAM_FORMAT.pack(tag)
+    volume.write_bytes(bytes(data))
+
+
+def test_reuse_compares_the_volumes_format_tag_with_the_tables_format(tmp_path):
+    # IQ4_NL and NVFP4 rows are both 90 bytes at width 160: geometry and sampled bytes cannot tell them apart (RX-325).
+    _table_gguf(tmp_path / "iq4_nl.gguf", gguf.GGMLQuantizationType.IQ4_NL, 16, seed=2)
+    with GgufStore([tmp_path / "iq4_nl.gguf"]) as store:
+        table = GgufNgramTable(store, 16)
+        volume = tmp_path / "iq4_nl.ngram"
+        write_ngram_volume(table, volume, bytes(range(16)))
+        assert read_ngram_volume_id(table, volume) == bytes(range(16))  # its own tag
+        _retag(volume, 0)  # written before the tag: the row size says IQ4_NL
+        assert read_ngram_volume_id(table, volume) == bytes(range(16))
+        _retag(volume, NGRAM_FORMAT_CODES["nvfp4"])
+        with pytest.raises(ValueError, match="rows are nvfp4 but this checkpoint's table is iq4_nl"):
+            read_ngram_volume_id(table, volume)
+        _retag(volume, NGRAM_FORMAT_CODES["q8_0"])
+        with pytest.raises(ValueError, match="rows are q8_0 but this checkpoint's table is iq4_nl"):
+            read_ngram_volume_id(table, volume)
+
+
+def test_reuse_refuses_an_untagged_volume_for_a_format_that_never_lacked_the_tag(tmp_path):
+    _table_gguf(tmp_path / "q8_0.gguf", gguf.GGMLQuantizationType.Q8_0, 30, seed=3)
+    with GgufStore([tmp_path / "q8_0.gguf"]) as store:
+        table = GgufNgramTable(store, 30)
+        volume = tmp_path / "q8_0.ngram"
+        write_ngram_volume(table, volume, bytes(16))
+        assert read_ngram_volume_id(table, volume) == bytes(16)
+        _retag(volume, 0)
+        with pytest.raises(ValueError, match="no row format tag.*q8_0 table"):
+            read_ngram_volume_id(table, volume)
+
+
+def test_reuse_refuses_a_tagged_iq4_nl_volume_for_an_nvfp4_table(tmp_path):
+    from .test_qwen4_ngram_volume import _nvfp4_table
+
+    nvfp4 = _nvfp4_table(tmp_path, "nvfp4", 12, (50, 13))
+    volume = tmp_path / "nvfp4.ngram"
+    write_ngram_volume(nvfp4, volume, bytes(16))
+    assert read_ngram_volume_id(nvfp4, volume) == bytes(16)
+    _retag(volume, NGRAM_FORMAT_CODES["iq4_nl"])
+    with pytest.raises(ValueError, match="rows are iq4_nl but this checkpoint's table is nvfp4"):
+        read_ngram_volume_id(nvfp4, volume)
+    _retag(volume, 0)
+    with pytest.raises(ValueError, match="no row format tag.*nvfp4 table"):
+        read_ngram_volume_id(nvfp4, volume)
 
 
 def test_another_table_type_is_refused(tmp_path):

@@ -142,8 +142,19 @@ def _export(t: dict[str, torch.Tensor]) -> dict[str, tuple[np.ndarray, bool]]:
     return out
 
 
-def _write_gguf(path, tensors: dict[str, tuple[np.ndarray, bool]], **metadata) -> None:
+TOKENS = [str(i) for i in range(6)]  # the fixture tokenizer's IDs 0-5; llama.cpp pads the rest of the 8 rows
+
+
+def _write_gguf(path, tensors: dict[str, tuple[np.ndarray, bool]], tokens=None, token_types=None, token_ids=None,
+                tokenizer_model="gpt2", **metadata) -> None:
     writer = gguf.GGUFWriter(str(path), "qwen35")
+    if tokenizer_model is not None:
+        writer.add_tokenizer_model(tokenizer_model)
+        writer.add_token_list(TOKENS + [f"[PAD{i}]" for i in range(len(TOKENS), V)] if tokens is None else tokens)
+    if token_types is not None:
+        writer.add_token_types(token_types)
+    for role, token in (token_ids or {}).items():
+        writer.add_uint32(f"tokenizer.ggml.{role}_token_id", token)
     values = {"block_count": 2, "embedding_length": H, "feed_forward_length": I, "attention.head_count": HEADS,
               "attention.head_count_kv": KV, "attention.key_length": D, "attention.value_length": D,
               "rope.dimension_count": 8, "ssm.conv_kernel": TAPS, "ssm.state_size": DK, "ssm.group_count": NK,
@@ -279,3 +290,55 @@ def test_value_head_columns_move_whole_blocks_only():
     assert torch.equal(moved[:, 1], original[:, 2]) and torch.equal(moved[:, 2], original[:, 1])
     with pytest.raises(ValueError, match="whole 32-column blocks"):
         value_head_columns(array_source(torch.zeros(2, 64, dtype=torch.float64), "m"), 4, 16, 2)
+
+
+# --- the GGUF's token-by-ID list against --model's tokenizer (RX-328) ---
+
+PADDING = [f"[PAD{i}]" for i in range(len(TOKENS), V)]
+
+
+def _vocabulary_build(tmp_path, name, tokenizer_config=None, **gguf_kwargs):
+    path = tmp_path / f"{name}.gguf"
+    _write_gguf(path, _export(_checkpoint(np.random.default_rng(37))), **gguf_kwargs)
+    meta = _directory(tmp_path / f"{name}-meta")
+    if tokenizer_config is not None:
+        (tmp_path / f"{name}-meta" / "tokenizer_config.json").write_text(json.dumps(tokenizer_config))
+    with GgufStore([path]) as store:
+        return qwen3_5_gguf.build_model(meta, store)
+
+
+def test_a_gguf_with_the_tokenizers_ids_is_imported(tmp_path):
+    # llama.cpp pads the embedding rows past the tokenizer with [PAD<id>] entries of type UNUSED.
+    _vocabulary_build(tmp_path, "plain")
+    _vocabulary_build(tmp_path, "typed", token_types=[1] * 6 + [5] * 2)
+    # A byte token is written <0xNN>; 0x30 is the ASCII '0' the tokenizer spells '0'.
+    _vocabulary_build(tmp_path, "byte", tokens=["<0x30>"] + TOKENS[1:] + PADDING, token_types=[6] + [1] * 5 + [5] * 2)
+    _vocabulary_build(tmp_path, "special", tokenizer_config={"eos_token": "1"}, token_ids={"eos": 1})
+
+
+def test_a_gguf_whose_token_ids_differ_from_the_tokenizer_is_refused(tmp_path):
+    swapped = ["1", "0"] + TOKENS[2:] + PADDING  # same size, ASCII IDs 0 and 1 reversed: rows 0 and 1 pair with other tokens
+    with pytest.raises(ValueError, match=r"differ from the --model tokenizer at 2 IDs.*ID 0: GGUF '1', tokenizer '0'"):
+        _vocabulary_build(tmp_path, "swapped", tokens=swapped)
+    with pytest.raises(ValueError, match="ID 6: GGUF 'extra', tokenizer has no token"):  # a real token in the padding
+        _vocabulary_build(tmp_path, "extra", tokens=TOKENS + ["extra"] + PADDING[1:])
+    with pytest.raises(ValueError, match="ID 7: GGUF '\\[PAD3\\]'"):  # padding names its own ID
+        _vocabulary_build(tmp_path, "padding", tokens=TOKENS + ["[PAD6]", "[PAD3]"])
+    with pytest.raises(ValueError, match="lists 5 tokens"):
+        _vocabulary_build(tmp_path, "short", tokens=TOKENS[:5])
+    with pytest.raises(ValueError, match="differ from the --model tokenizer at 1 IDs"):  # the wrong byte
+        _vocabulary_build(tmp_path, "byte", tokens=["<0x31>"] + TOKENS[1:] + PADDING, token_types=[6] + [1] * 5 + [5] * 2)
+
+
+def test_a_gguf_without_a_comparable_token_list_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="no byte-level token list.*Hugging Face checkpoint"):
+        _vocabulary_build(tmp_path, "none", tokenizer_model=None)
+    with pytest.raises(ValueError, match="tokenizer.ggml.model = 'llama'"):
+        _vocabulary_build(tmp_path, "spm", tokenizer_model="llama")
+
+
+def test_special_token_ids_must_name_the_tokenizers_tokens(tmp_path):
+    with pytest.raises(ValueError, match=r"eos_token_id = 0 \('0'\).*eos_token is '1' \(ID 1\)"):
+        _vocabulary_build(tmp_path, "eos", tokenizer_config={"eos_token": "1"}, token_ids={"eos": 0})
+    with pytest.raises(ValueError, match="bos_token_id = 7 is no token of the tokenizer"):  # a padding row
+        _vocabulary_build(tmp_path, "bos", token_ids={"bos": 7})

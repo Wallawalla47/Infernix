@@ -35,6 +35,7 @@ import torch
 from tools.artifact.codecs.ggml import BY_GGML_ID, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q8_0
 
 from . import qwen3_5
+from .gguf_vocabulary import check_vocabulary
 from .model import Model, Parameter
 from .resources import load_resources
 from .sources.gguf_logical import (ggml_or_plain, head_rows, permute_vector, plain, value_head_columns,
@@ -234,6 +235,7 @@ def build_model(
     records = {"text": {"config": config}}
     refs, resources, count, special = load_resources(
         base.root, vocab_size=config["vocab_size"], overrides=resource_overrides)
+    check_vocabulary(store.metadata, resources, config["vocab_size"], store.path)
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs
     model = Model(records, resources=resources, token_count=count, special_token_ids=special)

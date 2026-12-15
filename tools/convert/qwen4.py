@@ -12,8 +12,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import prod
+import os
 from pathlib import Path
 import struct
+import tempfile
 from typing import Mapping
 
 import torch
@@ -1002,7 +1004,22 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
         or path.stat().st_size != geometry["file_bytes"]
     ):
         raise ValueError(f"{path}: not an n-gram volume of this checkpoint's table")
-    samples = sorted({rows - 1, *(k * rows // NGRAM_REUSE_SAMPLES for k in range(NGRAM_REUSE_SAMPLES))})
+    # The explicit row format must be this table's: IQ4_NL and NVFP4 rows are both 90 bytes at width 160,
+    # so geometry and row bytes cannot tell them apart. A volume without a tag predates the tag and holds
+    # FP8, BF16 or IQ4_NL rows, which the row size implies.
+    expected_format = "bf16" if bf16 else table.volume_format
+    with path.open("rb") as stream:
+        fields = stream.read(NGRAM_NVFP4_SCALE_OFFSET + NGRAM_NVFP4_SCALE.size)
+    tag = NGRAM_FORMAT.unpack_from(fields, NGRAM_FORMAT_OFFSET)[0]
+    if tag:
+        if tag != NGRAM_FORMAT_CODES[expected_format]:
+            names = {code: name for name, code in NGRAM_FORMAT_CODES.items()}
+            raise ValueError(f"{path}: the volume's rows are {names.get(tag, f'format tag {tag}')} but this "
+                             f"checkpoint's table is {expected_format}")
+    elif expected_format not in ("fp8_e4m3fn", "bf16", "iq4_nl"):
+        raise ValueError(f"{path}: the volume has no row format tag (written before it), so it cannot hold "
+                         f"this checkpoint's {expected_format} table")
+    samples =sorted({rows - 1, *(k * rows // NGRAM_REUSE_SAMPLES for k in range(NGRAM_REUSE_SAMPLES))})
     starts = []
     first = 0
     for name, count in shards:
@@ -1026,12 +1043,9 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
     if getattr(table, "nvfp4", False) and not bf16:
         # An NVFP4 volume's rows are only the table with its multiplier, which its header records.
         expected = table.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF
-        with path.open("rb") as stream:
-            fields = stream.read(NGRAM_NVFP4_SCALE_OFFSET + NGRAM_NVFP4_SCALE.size)
-        tag = NGRAM_FORMAT.unpack_from(fields, NGRAM_FORMAT_OFFSET)[0]
         bits = NGRAM_NVFP4_SCALE.unpack_from(fields, NGRAM_NVFP4_SCALE_OFFSET)[0]
-        if tag != NGRAM_FORMAT_CODES["nvfp4"] or bits != expected:
-            raise ValueError(f"{path}: not this checkpoint's NVFP4 volume (format tag or multiplier differs)")
+        if bits != expected:
+            raise ValueError(f"{path}: not this checkpoint's NVFP4 volume (the multiplier differs)")
     return volume_id
 
 
@@ -1051,7 +1065,6 @@ def write_ngram_volume(table: NgramTable, path: Path, volume_id: bytes, *, progr
     path = Path(path)
     if path.exists():
         raise FileExistsError(f"n-gram volume already exists: {path}")
-    temporary = path.with_name(path.name + ".tmp")
     header = NGRAM_HEADER.pack(
         NGRAM_MAGIC, NGRAM_VERSION, NGRAM_BLOCK_BYTES, rows, row_bytes, per_block, NGRAM_BLOCK_BYTES,
         geometry["blocks"], volume_id,
@@ -1065,8 +1078,12 @@ def write_ngram_volume(table: NgramTable, path: Path, volume_id: bytes, *, progr
         table.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF if format == "nvfp4" else 0
     )
     batch_blocks = 4096  # 16 MiB of output per write
+    # A unique staging file this call created (mkstemp opens it exclusively), so no other file or writer's
+    # staging is ever removed; it is linked to `path`, which refuses an existing volume.
+    descriptor, staging = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temporary = Path(staging)
     try:
-        with temporary.open("xb") as stream:
+        with os.fdopen(descriptor, "wb") as stream:
             stream.write(header + bytes(NGRAM_BLOCK_BYTES - len(header)))
             pending = torch.empty(0, row_bytes, dtype=torch.uint8)
             written_rows = 0
@@ -1097,7 +1114,8 @@ def write_ngram_volume(table: NgramTable, path: Path, volume_id: bytes, *, progr
             flush(pending, True)
         if temporary.stat().st_size != geometry["file_bytes"]:
             raise ValueError("n-gram volume size differs from its geometry")
-        temporary.replace(path)
+        temporary.chmod(0o644)  # mkstemp creates it owner-only
+        os.link(temporary, path)  # atomic and never overwrites a volume another writer published
     finally:
         temporary.unlink(missing_ok=True)
     return geometry

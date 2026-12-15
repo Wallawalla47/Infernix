@@ -127,6 +127,58 @@ def _parse(path: Path) -> tuple[dict, list[GgufTensor]]:
     return metadata, tensors
 
 
+def _split_int(path: Path, metadata: dict, key: str, required: bool = True) -> int | None:
+    value = metadata.get(key)
+    if value is None:
+        if required:
+            raise ValueError(f"{path}: a GGUF of a split set lacks {key}")
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{path}: {key} must be a non-negative integer, found {value!r}")
+    return value
+
+
+def _check_split(parsed: list[tuple[Path, dict, list[GgufTensor]]]) -> None:
+    """The files form one complete split set (llama.cpp: split.no zero-based, split.count, and the
+    set's total tensor count), in any order, or are one unsharded file. This checks the structure only;
+    it cannot show that the shards come from the same weights."""
+
+    if not any(key.startswith("split.") for _, metadata, _ in parsed for key in metadata):
+        if len(parsed) > 1:
+            raise ValueError(
+                "several GGUF files without split metadata (split.no, split.count): " + ", ".join(str(p) for p, _, _ in parsed)
+            )
+        return
+    numbers: dict[int, Path] = {}
+    counts: dict[int, list[Path]] = {}
+    totals: dict[int, list[Path]] = {}
+    for path, metadata, _ in parsed:
+        no = _split_int(path, metadata, "split.no")
+        counts.setdefault(_split_int(path, metadata, "split.count"), []).append(path)
+        total = _split_int(path, metadata, "split.tensors.count", required=False)
+        if total is not None:
+            totals.setdefault(total, []).append(path)
+        if no in numbers:
+            raise ValueError(f"duplicate GGUF shard index {no}: {numbers[no]} and {path}")
+        numbers[no] = path
+    for label, found in (("split.count", counts), ("split.tensors.count", totals)):
+        if len(found) > 1:
+            raise ValueError(
+                f"GGUF shards disagree on {label}: " + "; ".join(f"{value} in {', '.join(map(str, files))}" for value, files in found.items())
+            )
+    (count,) = counts
+    if count != len(parsed):
+        raise ValueError(f"the GGUF split has {count} shards, {len(parsed)} files were given: " + ", ".join(str(p) for p, _, _ in parsed))
+    outside = {no: path for no, path in numbers.items() if no >= count}
+    if outside:
+        raise ValueError("GGUF shard index outside the split: " + ", ".join(f"{p} is {no} of {count}" for no, p in outside.items()))
+    if totals:
+        (total,) = totals
+        have = sum(len(tensors) for _, _, tensors in parsed)
+        if have != total:
+            raise ValueError(f"the GGUF split declares {total} tensors, its {count} shards hold {have}")
+
+
 class GgufStore:
     """The tensors of one or more GGUF shards; raw rows are read from memory maps."""
 
@@ -136,8 +188,9 @@ class GgufStore:
             raise ValueError("a GGUF store needs at least one file")
         self.metadata: dict = {}
         self.tensors: dict[str, GgufTensor] = {}
-        for path in self.paths:
-            metadata, tensors = _parse(path)
+        parsed = [(path, *_parse(path)) for path in self.paths]
+        _check_split(parsed)
+        for path, metadata, tensors in parsed:
             for key, value in metadata.items():
                 if key.startswith("split.") or key == "GGUF.version":
                     continue
