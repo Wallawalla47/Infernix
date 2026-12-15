@@ -1,0 +1,29 @@
+Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix
+A conversion of nvidia/Qwen4-35B-NVFP4 and RadixArk/Qwen4-35B-A3B-Dflash2 for Infernix, by Wallawalla47.
+
+Qwen4-35B-A3B is by the Qwen team, Alibaba Cloud (https://huggingface.co/Qwen/Qwen4-35B-A3B), published under the
+Apache License, Version 2.0 (see LICENSE). NVIDIA's NVFP4 quantization (https://huggingface.co/nvidia/Qwen4-35B-NVFP4,
+revision 8e5a3e908c39c939720386f56dccabdcc4da79d1) and RadixArk's DFlash2 drafter
+(https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8) are
+published under the Apache License, Version 2.0. The MTP drafter is Qwen's, from Qwen/Qwen4-35B-A3B (revision
+c93e56b88723044caa5fb44d752795e41f7a0cc8), under the same license.
+
+------------------------------------------------------------------------------
+Changes made in this conversion (Apache License 2.0, Section 4(b)):
+
+  - NVIDIA's text model and vision tower, Qwen's MTP drafter as Qwen republished it on 2026-12-07 (NVIDIA's
+    checkpoint carries the MTP drafter Qwen published before that date), and RadixArk's DFlash2 drafter were converted
+    into one Infernix v3 artifact, Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix.infernix, with the qwen4_35b_a3b_nvfp4 recipe of
+    Infernix's tools.convert.
+  - The routed experts keep NVIDIA's NVFP4 codes, block scales, multipliers and activation input scales unchanged,
+    regrouped into one record per expert. Every BF16 and FP32 tensor of the text model and vision tower keeps its
+    values.
+  - The MTP drafter's projections are stored in 8 bits (q8_g32_fp16) and its routed experts in 4 bits (q4_g64_fp16).
+    The DFlash2 drafter's MLP is stored in NVFP4 and its other projections in 8 bits.
+  - Added a proposal head (the output head's rows of the 131,072 most frequent tokens, by Infernix's token ranking)
+    and 2-bit copies (q2_g64_fp16) of the output head and the proposal head.
+  - The PLE n-gram table is not in this repository: NVIDIA's FP8 table is byte for byte the table already published
+    as Qwen4-35B-A3B-NVFP4-Infernix.ngram (wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix), and the artifact is
+    bound to that volume.
+  - Tokenizer, chat template, generation and processor configs: stored as artifact resources.
+  - README.md, config.json (metadata only) and the conversion report added.
