@@ -821,7 +821,7 @@ void test_option_support() {
     row("--tool-parameter-names", true, true, true, true, false);
     row("--default-thinking-budget", true, true, true, true, true);
     row("--thinking-budget-message", true, true, true, true, true);
-    row("--context-cost-presets", true, true, true, true, false);
+    row("--context-cost-presets", true, true, true, false, false);
     row("--no-cuda-graph", true, true, true, false, true);
     row("--fast-path", true, true, true, true, false);
     row("--max-context", true, true, true, true, true);

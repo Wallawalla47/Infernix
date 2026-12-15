@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -74,18 +75,11 @@ std::filesystem::path existing_input_path(const std::filesystem::path& path) {
 
 std::vector<TokenId> load_corpus(const std::filesystem::path& path) {
     const std::filesystem::path resolved = existing_input_path(path);
-    std::ifstream input(resolved);
+    std::ifstream input(resolved, std::ios::binary);
     if (!input) { throw std::runtime_error("failed to open token corpus: " + resolved.string()); }
-    std::vector<TokenId> tokens;
-    std::int64_t value = 0;
-    while (input >> value) {
-        if (value < 0 || value > std::numeric_limits<TokenId>::max()) {
-            throw std::invalid_argument("token corpus contains an out-of-range token id");
-        }
-        tokens.push_back(static_cast<TokenId>(value));
-    }
-    if (tokens.empty()) { throw std::invalid_argument("token corpus is empty"); }
-    return tokens;
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) { throw std::runtime_error("failed to read token corpus: " + resolved.string()); }
+    return parse_token_corpus(text, resolved.string());
 }
 
 std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, std::uint32_t count) {
@@ -504,6 +498,12 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
     engine_options.context_cache.host_capacity_bytes = 0;
 
     Engine engine(engine_options);
+    // A prefill entry is keyed by the load's signature; an artifact that publishes none (the Qwen4 family, whose
+    // prefix cache ignores presets) cannot be calibrated, so refuse before the timed runs.
+    if (engine.load_summary().prefill_signature.empty()) {
+        throw std::invalid_argument("this artifact publishes no context-cost prefill signature: its prefix cache does "
+                                    "not read context-cost presets, so there is nothing to calibrate");
+    }
     const auto run_root = [&](std::uint32_t tokens) {
         auto prompt                = engine.prepare_tokens(prompt_slice(corpus, tokens), false);
         GenerationResult generated = engine.generate(std::move(prompt), one_token_request());

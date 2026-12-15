@@ -84,7 +84,22 @@ parse_context_cost_presets(std::string_view json, std::string_view source_name);
 resolve_context_machine_cost(const ContextCostIdentity& identity,
                              const std::filesystem::path& external_preset_path = {});
 
-// Calibration updates one independently measurable component and preserves every other component.
+// Exclusive cross-process lock on one registry file (the sidecar `<path>.lock`, created and left in place), held for
+// a whole read-merge-replace so concurrent calibrations cannot overwrite each other's rows. Readers need none: the
+// replacement stays an atomic rename. Blocks until acquired; not reentrant.
+class ContextCostRegistryLock {
+  public:
+    explicit ContextCostRegistryLock(const std::filesystem::path& registry_path);
+    ~ContextCostRegistryLock();
+    ContextCostRegistryLock(const ContextCostRegistryLock&)            = delete;
+    ContextCostRegistryLock& operator=(const ContextCostRegistryLock&) = delete;
+
+  private:
+    std::intptr_t handle_ = -1;
+};
+
+// Calibration updates one independently measurable component and preserves every other component. Each upsert is
+// serialized per registry file by ContextCostRegistryLock.
 void upsert_context_transfer_cost_atomic(const std::filesystem::path& path,
                                          std::string_view hardware_class,
                                          const std::array<ContextTransferCost, 3>& transfer,

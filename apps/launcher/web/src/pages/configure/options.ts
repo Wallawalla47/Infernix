@@ -1150,7 +1150,7 @@ const ROUTES: FormSection = {
       kind: "text",
       flag: "--context-cost-presets",
       label: "Context-cost preset file",
-      help: "A file of context-cost presets that replaces the matching built-in values the prefix cache uses to weigh transfers and prefill. A malformed file aborts the start. Default: the built-in values. Inkling 2 refuses it.",
+      help: "A file of context-cost presets that replaces the matching built-in values the prefix cache uses to weigh transfers and prefill. A malformed file aborts the start. Default: the built-in values. Qwen3.5 models only: Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 refuse it (their rates are fixed).",
       usage: "Leave unset unless you have presets measured for your hardware.",
       placeholder: "built in",
       mono: true,

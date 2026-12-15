@@ -83,9 +83,11 @@ constexpr std::array kRules = {
                "read stored CPU rates",
                nullptr},
     // The prefix caches and their cost model.
-    OptionRule{"--context-cost-presets", kQwenModels, kInkling,
-               "calibrates the Qwen prefix caches' measured cost model; Inkling 2's prefix cache weighs a read "
-               "against a re-prefill with a fixed fit of its own rates",
+    // Only the Qwen3.5 start resolves the registry; the Qwen4 family and Inkling 2 rank cache entries with fixed rates
+    // of their own, so a preset file would be accepted and never read.
+    OptionRule{"--context-cost-presets", kQwen35Models, kQwen4Models | kInkling,
+               "calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a "
+               "prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate",
                [](const EngineOptions& o) { return !o.context_cost.preset_path.empty(); }},
     // The Qwen4 family and Inkling 2 keep snapshot state exact, without Device slots or tool-call holds (each family's
     // normalization refuses these in its own words).

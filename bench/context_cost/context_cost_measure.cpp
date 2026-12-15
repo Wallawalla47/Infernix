@@ -1,7 +1,10 @@
 #include "context_cost_measure.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <string>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -434,6 +437,31 @@ std::string_view encoding_name(CoefficientEncoding encoding) noexcept {
         return "q32_ns";
     }
     return "unknown";
+}
+
+std::vector<std::int32_t> parse_token_corpus(std::string_view text, std::string_view source) {
+    const auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+    std::vector<std::int32_t> tokens;
+    std::size_t position = 0;
+    while (true) {
+        while (position < text.size() && is_space(text[position])) { ++position; }
+        if (position == text.size()) { break; }
+        std::size_t end = position;
+        while (end < text.size() && !is_space(text[end])) { ++end; }
+        const std::string_view field = text.substr(position, end - position);
+        std::int64_t value           = 0;
+        const auto [stop, error]     = std::from_chars(field.data(), field.data() + field.size(), value);
+        if (error != std::errc{} || stop != field.data() + field.size() || value < 0 ||
+            value > std::numeric_limits<std::int32_t>::max()) {
+            throw std::invalid_argument("token corpus " + std::string(source) + ": field " +
+                                        std::to_string(tokens.size() + 1) +
+                                        " is not a token id in [0, 2^31)");
+        }
+        tokens.push_back(static_cast<std::int32_t>(value));
+        position = end;
+    }
+    if (tokens.empty()) { throw std::invalid_argument("token corpus " + std::string(source) + " is empty"); }
+    return tokens;
 }
 
 } // namespace infernix::bench::context_cost

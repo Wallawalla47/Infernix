@@ -2,7 +2,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <future>
+#include <latch>
+#include <thread>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -249,12 +255,103 @@ void test_resolution_and_atomic_upserts() {
     std::filesystem::remove_all(directory);
 }
 
+// Independent calibrations of one registry must all survive (RX-410): each upsert is a read-merge-replace of the
+// whole file, so without exclusion the later replace drops the earlier writer's row.
+void test_concurrent_upserts() {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() /
+        ("infernix-context-cost-race-" + std::to_string(test_process_id()));
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    try {
+        // A writer that starts while another holds the registry's lock does not run its read until the lock is
+        // released: the forced interleaving where both would otherwise read the same bytes.
+        {
+            const std::filesystem::path path = directory / "held.json";
+            const infernix::runtime::ContextCostIdentity first{.hardware_class    = "machine",
+                                                               .prefill_signature = "first"};
+            infernix::runtime::upsert_context_prefill_cost_atomic(path, first, prefill(11), R"({"w":0})");
+            std::future<void> second;
+            {
+                const infernix::runtime::ContextCostRegistryLock held(path);
+                second = std::async(std::launch::async, [&] {
+                    infernix::runtime::upsert_context_prefill_cost_atomic(
+                        path, {.hardware_class = "machine", .prefill_signature = "second"}, prefill(22),
+                        R"({"w":1})");
+                });
+                expect(second.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout,
+                       "an upsert ran while another writer held the registry lock");
+                const std::string bytes = read_file(path);
+                expect(infernix::runtime::parse_context_cost_presets(bytes, "held")[0].prefill.size() == 1,
+                       "the waiting upsert changed the registry before the lock was released");
+            }
+            second.get();
+            const auto parsed = infernix::runtime::parse_context_cost_presets(read_file(path), "held");
+            expect(parsed.size() == 1 && parsed[0].prefill.size() == 2, "a queued upsert lost a row");
+        }
+
+        // Twelve writers released together, for several rounds: distinct prefill signatures, plus the transfer curve
+        // written beside them. Every successful call's row must be in the final file.
+        for (int round = 0; round < 6; ++round) {
+            const std::filesystem::path path = directory / ("race-" + std::to_string(round) + ".json");
+            constexpr int kWriters           = 12;
+            std::latch start(kWriters);
+            std::vector<std::thread> threads;
+            std::vector<int> failed(kWriters, 0);
+            for (int writer = 0; writer < kWriters; ++writer) {
+                threads.emplace_back([&, writer] {
+                    start.arrive_and_wait();
+                    try {
+                        if (writer == 0) {
+                            infernix::runtime::upsert_context_transfer_cost_atomic(
+                                path, "machine", transfer(500), R"({"suite":"transfer"})");
+                        } else {
+                            infernix::runtime::upsert_context_prefill_cost_atomic(
+                                path,
+                                {.hardware_class    = "machine",
+                                 .prefill_signature = "sig-" + std::to_string(writer)},
+                                prefill(100 + static_cast<std::uint64_t>(writer)), R"({"suite":"prefill"})");
+                        }
+                    } catch (const std::exception&) { failed[static_cast<std::size_t>(writer)] = 1; }
+                });
+            }
+            for (std::thread& thread : threads) { thread.join(); }
+            expect(std::all_of(failed.begin(), failed.end(), [](int value) { return value == 0; }),
+                   "a concurrent upsert threw");
+            const auto parsed = infernix::runtime::parse_context_cost_presets(read_file(path), "race");
+            expect(parsed.size() == 1 && parsed[0].transfer.has_value() &&
+                       parsed[0].transfer->at(0).batch_ns == 500 && parsed[0].prefill.size() == kWriters - 1,
+                   "concurrent upserts of distinct rows lost an update");
+        }
+
+        // A refused update leaves the prior registry intact and releases the lock for the next writer.
+        const std::filesystem::path path = directory / "failed.json";
+        infernix::runtime::upsert_context_transfer_cost_atomic(path, "machine", transfer(5), R"({"run":1})");
+        const std::string before = read_file(path);
+        expect_throw(
+            [&] {
+                infernix::runtime::upsert_context_prefill_cost_atomic(
+                    path, {.hardware_class = "machine", .prefill_signature = "sig"}, prefill(), "not-json");
+            },
+            "invalid provenance was accepted under the lock");
+        expect(read_file(path) == before, "a failed upsert changed the registry");
+        infernix::runtime::upsert_context_transfer_cost_atomic(path, "machine", transfer(6), R"({"run":2})");
+        expect(infernix::runtime::parse_context_cost_presets(read_file(path), "failed")[0].transfer->at(0).batch_ns == 6,
+               "an upsert after a failed one did not run");
+    } catch (...) {
+        std::filesystem::remove_all(directory);
+        throw;
+    }
+    std::filesystem::remove_all(directory);
+}
+
 } // namespace
 
 int main() {
     test_hardware_class();
     test_schema_validation();
     test_resolution_and_atomic_upserts();
+    test_concurrent_upserts();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

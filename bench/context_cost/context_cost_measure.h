@@ -91,4 +91,13 @@ struct FitResult {
 
 [[nodiscard]] std::string_view encoding_name(CoefficientEncoding encoding) noexcept;
 
+/**
+ * Parses a calibration token corpus: whitespace-separated non-negative decimal token ids that fit
+ * std::int32_t. Any other field (text, a sign other than the id's own digits, an out-of-range
+ * number) throws std::invalid_argument naming the source and the field's index; an empty corpus
+ * throws as well, so a malformed file is never timed as its readable prefix.
+ */
+[[nodiscard]] std::vector<std::int32_t> parse_token_corpus(std::string_view text,
+                                                           std::string_view source);
+
 } // namespace infernix::bench::context_cost

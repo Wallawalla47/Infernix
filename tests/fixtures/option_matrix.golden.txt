@@ -181,9 +181,9 @@ inkling2	--cache-tool-hold-secs 30	refused: Inkling 2: the prefix cache has no t
 qwen35-dense	--context-cost-presets presets.json	ok
 qwen35-moe	--context-cost-presets presets.json	ok
 qwen35-moe-offloaded	--context-cost-presets presets.json	ok
-flash-next	--context-cost-presets presets.json	ok
-qwen4-moe	--context-cost-presets presets.json	ok
-inkling2	--context-cost-presets presets.json	refused: Inkling 2: --context-cost-presets calibrates the Qwen prefix caches' measured cost model; Inkling 2's prefix cache weighs a read against a re-prefill with a fixed fit of its own rates
+flash-next	--context-cost-presets presets.json	refused: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
+qwen4-moe	--context-cost-presets presets.json	refused: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
+inkling2	--context-cost-presets presets.json	refused: Inkling 2: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
 qwen35-dense	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok

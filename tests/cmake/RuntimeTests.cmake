@@ -4,7 +4,7 @@ infernix_add_test(infernix_scheduler_test CPU
 
 infernix_add_test(infernix_context_cost_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_cost.cpp"
-  LIBRARIES infernix_runtime_support infernix::json)
+  LIBRARIES infernix_runtime_support infernix::json Threads::Threads)
 
 infernix_add_test(infernix_prefix_cache_index_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefix_cache_index.cpp"

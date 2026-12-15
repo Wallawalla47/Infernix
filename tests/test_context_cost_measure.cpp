@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -169,6 +170,29 @@ int main() {
                           separated_scale_fit.quantized_coefficients[1] != 0 &&
                           separated_scale_fit.quantized_coefficients[2] != 0,
                       "transfer roofline search lost a coefficient across separated scales");
+
+    // The calibration corpus is read whole or refused (RX-411): a malformed field, in the middle or at EOF, must
+    // not shorten the corpus to its readable prefix.
+    const auto parses = [](const std::string& text, std::size_t count) {
+        try {
+            return cost::parse_token_corpus(text, "corpus").size() == count;
+        } catch (const std::exception&) { return false; }
+    };
+    const auto refused = [](const std::string& text) {
+        try {
+            (void)cost::parse_token_corpus(text, "corpus");
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    failures += check(parses("1 2 3 4", 4) && parses("1\n2\r\n3\t4\n\n", 4) && parses("  7  ", 1) &&
+                          parses("2147483647", 1) && parses("0", 1),
+                      "clean token corpus (no final newline, mixed whitespace, limits) was refused");
+    failures += check(refused("") && refused(" \n\t ") && refused("1 2 abc 4") && refused("1 2 3 abc") &&
+                          refused("1 2 3x 4") && refused("1 2 3.5 4") && refused("1 2 -3 4") &&
+                          refused("1 2 2147483648 4") && refused("1 2 3 2147483648") &&
+                          refused("1 2 99999999999999999999 4") && refused("1 2 99999999999999999999") &&
+                          refused("1 2 +3"),
+                      "malformed or out-of-range token corpus was accepted as its readable prefix");
 
     return failures == 0 ? 0 : 1;
 }

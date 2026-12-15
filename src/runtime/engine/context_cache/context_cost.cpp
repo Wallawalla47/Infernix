@@ -14,7 +14,16 @@
 
 #ifdef _WIN32
 #    include <process.h>
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
 #else
+#    include <fcntl.h>
+#    include <sys/file.h>
 #    include <unistd.h>
 #endif
 
@@ -302,6 +311,51 @@ void write_document_atomic(const std::filesystem::path& path, const Json& docume
 
 } // namespace
 
+ContextCostRegistryLock::ContextCostRegistryLock(const std::filesystem::path& registry_path) {
+    if (registry_path.empty()) { throw std::invalid_argument("context-cost preset output is empty"); }
+    if (!registry_path.parent_path().empty()) {
+        std::filesystem::create_directories(registry_path.parent_path());
+    }
+    std::filesystem::path lock_path = registry_path;
+    lock_path += ".lock";
+#ifdef _WIN32
+    const HANDLE file = ::CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("failed to open context-cost registry lock: " + lock_path.string());
+    }
+    OVERLAPPED range{};
+    if (::LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range) == 0) {
+        ::CloseHandle(file);
+        throw std::runtime_error("failed to lock context-cost registry: " + lock_path.string());
+    }
+    handle_ = reinterpret_cast<std::intptr_t>(file);
+#else
+    const int file = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (file < 0) {
+        throw std::runtime_error("failed to open context-cost registry lock: " + lock_path.string());
+    }
+    if (::flock(file, LOCK_EX) != 0) {
+        ::close(file);
+        throw std::runtime_error("failed to lock context-cost registry: " + lock_path.string());
+    }
+    handle_ = file;
+#endif
+}
+
+ContextCostRegistryLock::~ContextCostRegistryLock() {
+#ifdef _WIN32
+    const HANDLE file = reinterpret_cast<HANDLE>(handle_);
+    OVERLAPPED range{};
+    ::UnlockFileEx(file, 0, 1, 0, &range);
+    ::CloseHandle(file);
+#else
+    ::flock(static_cast<int>(handle_), LOCK_UN);
+    ::close(static_cast<int>(handle_));
+#endif
+}
+
 std::string context_cost_hardware_class(std::string_view gpu_name, int major, int minor) {
     std::string slug;
     slug.reserve(gpu_name.size() + 20);
@@ -454,6 +508,7 @@ void upsert_context_transfer_cost_atomic(const std::filesystem::path& path,
         throw std::invalid_argument("context-cost hardware_class is empty");
     }
     validate_transfer(transfer, "context-cost transfer");
+    const ContextCostRegistryLock lock(path);
     Json document                  = load_or_create_document(path);
     Json& machine                  = find_or_append_machine(document, hardware_class);
     machine["transfer"]            = transfer_json(transfer);
@@ -470,6 +525,7 @@ void upsert_context_prefill_cost_atomic(const std::filesystem::path& path,
         throw std::invalid_argument("context-cost identity contains an empty component");
     }
     validate_prefill(prefill, "context-cost prefill");
+    const ContextCostRegistryLock lock(path);
     Json document = load_or_create_document(path);
     Json& machine = find_or_append_machine(document, identity.hardware_class);
     Json replacement{{"prefill_signature", identity.prefill_signature},
