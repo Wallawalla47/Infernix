@@ -211,6 +211,12 @@ infernix_add_test(infernix_http_server_reporting_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_reporting.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
+# HttpServer::listen()'s result for a stop before listen entered, a stop while serving and a socket that never listened
+# (RX-357).
+infernix_add_test(infernix_http_server_stop_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_stop.cpp"
+  LIBRARIES infernix_serve infernix_product_logging)
+
 # A --causal-scoring server's routes over loopback HTTP: generation refused (generation_not_enabled), /v1/score
 # answered; a generation server refusing /v1/score (scoring_not_enabled).
 infernix_add_test(infernix_http_scoring_routes_test CPU

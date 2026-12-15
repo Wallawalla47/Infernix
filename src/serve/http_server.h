@@ -75,7 +75,8 @@ public:
     // Engine is ready, then listen() enters the blocking accept loop on the already-bound socket.
     bool bind();
     void attach(GenerationBackend& service);
-    // Returns once stop() or an Engine-wide failure (engine_failed()) ends the accept loop.
+    // Returns once stop() or an Engine-wide failure (engine_failed()) ends the accept loop. True after a
+    // stop() even when it came before listen() entered; false only when the socket could not listen.
     bool listen();
     // Whether listen() returned because the Engine failed: it then answers nothing but errors
     // until the process restarts, so the server stops instead of keeping a dead endpoint up.
@@ -191,6 +192,7 @@ private:
     std::thread watch_thread_;
     bool watch_stopping_ = false;
     std::atomic<bool> engine_failed_{false};
+    std::atomic<bool> stop_requested_{false};
 };
 
 } // namespace infernix::serve

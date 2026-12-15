@@ -754,8 +754,9 @@ bool HttpServer::listen() {
         const bool result = server_.listen_after_bind();
         stop_engine_watch();
         stop_stats_reporter();
-        // A stop for an Engine failure is not a listen failure.
-        return result || engine_failed_.load();
+        // A requested stop or an Engine failure is not a listen failure; a stop before listen() entered
+        // closed the bound socket, and the listener then returns false.
+        return result || stop_requested_.load() || engine_failed_.load();
     } catch (...) {
         stop_engine_watch();
         stop_stats_reporter();
@@ -792,6 +793,7 @@ void HttpServer::stop_engine_watch() {
 }
 
 void HttpServer::stop() {
+    stop_requested_.store(true);
     server_.stop();
     if (service_ != nullptr) { service_->stop(); }
 }
