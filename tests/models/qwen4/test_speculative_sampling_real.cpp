@@ -202,6 +202,7 @@ infernix::EngineOptions engine_options(const Setup& setup, Drafts drafts, std::u
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = concurrency;
     options.max_pending_requests = 2 * concurrency;
+    options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(concurrency * 4096U); // each lane's context
     options.fast_paths           = false;
     switch (drafts) {
     case Drafts::None: break;
