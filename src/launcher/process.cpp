@@ -1,6 +1,7 @@
 #include "launcher/process.h"
 
 #include "launcher/args.h"
+#include "launcher/route_support.h"
 #include "launcher/util.h"
 
 #include <algorithm>
@@ -737,13 +738,13 @@ ChildProcess::~ChildProcess() = default;
 
 std::optional<CaptureResult> run_capture(const std::filesystem::path& executable,
                                          const std::vector<std::string>& args, std::chrono::milliseconds timeout,
-                                         const EnvOverlay& env) {
+                                         const EnvOverlay& env, const std::filesystem::path& working_dir) {
     auto output = std::make_shared<std::string>();
     auto mutex  = std::make_shared<std::mutex>();
     std::unique_ptr<ChildProcess> child;
     try {
         child = ChildProcess::start(
-            executable, args, executable.parent_path(),
+            executable, args, working_dir.empty() ? executable.parent_path() : working_dir,
             [output, mutex](std::string_view chunk) {
                 std::lock_guard lock(*mutex);
                 output->append(chunk);
@@ -759,6 +760,25 @@ std::optional<CaptureResult> run_capture(const std::filesystem::path& executable
     child.reset(); // joins the reader, so the output is complete
     std::lock_guard lock(*mutex);
     return CaptureResult{*output, code};
+}
+
+PlanCapture capture_serve_plan(const std::filesystem::path& executable, const std::filesystem::path& artifact,
+                               const std::vector<std::string>& options, const std::filesystem::path& data_dir,
+                               std::chrono::milliseconds timeout, const EnvOverlay& env) {
+    std::error_code ignored;
+    // Resolved here, before the child changes directory (the load does the same for the artifact).
+    const std::filesystem::path plans = std::filesystem::absolute(data_dir / "plans", ignored);
+    std::filesystem::create_directories(plans, ignored);
+    const std::filesystem::path report = plans / ("plan-" + random_token(12) + ".json");
+    std::vector<std::string> argv      = {path_utf8(std::filesystem::absolute(artifact, ignored))};
+    argv.insert(argv.end(), options.begin(), options.end());
+    argv.emplace_back("--plan");
+    argv.push_back(path_utf8(report));
+    PlanCapture out;
+    out.run         = run_capture(executable, argv, timeout, env, data_dir);
+    out.report_text = read_file(report);
+    std::filesystem::remove(report, ignored);
+    return out;
 }
 
 } // namespace infernix::launcher

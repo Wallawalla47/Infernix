@@ -73,9 +73,22 @@ struct CaptureResult {
     std::string output;
     int exit_code = 0;
 };
+// The child runs in `working_dir` (the executable's own folder when empty).
 [[nodiscard]] std::optional<CaptureResult> run_capture(const std::filesystem::path& executable,
                                                        const std::vector<std::string>& args,
-                                                       std::chrono::milliseconds timeout, const EnvOverlay& env = {});
+                                                       std::chrono::milliseconds timeout, const EnvOverlay& env = {},
+                                                       const std::filesystem::path& working_dir = {});
+
+// `infernix-serve <artifact> <options> --plan <report>` as a load would start: in `data_dir` (the load's working
+// directory) with the artifact and the report absolute, so a relative option, artifact or data folder means what it
+// means to the load. `report_text` is the report the server wrote (removed after reading).
+struct PlanCapture {
+    std::optional<CaptureResult> run;
+    std::optional<std::string> report_text;
+};
+[[nodiscard]] PlanCapture capture_serve_plan(const std::filesystem::path& executable, const std::filesystem::path& artifact,
+                                             const std::vector<std::string>& options, const std::filesystem::path& data_dir,
+                                             std::chrono::milliseconds timeout, const EnvOverlay& env);
 
 // Ends process `pid` while it still runs a program of this file name ("infernix-serve.exe"; case-insensitive on
 // Windows): the leftover of a child's own child, in a process group of its own, after the child was ended. True when

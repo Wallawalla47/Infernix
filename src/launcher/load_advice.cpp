@@ -98,7 +98,8 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
                        with_flag(args, "--max-concurrency", "1")});
     }
     const std::optional<std::string> kv_dtype = flag_value(args, "--kv-dtype");
-    if (!kv_dtype || *kv_dtype == "bf16") {
+    // The lossless route keeps K and V exactly: the Engine refuses any other --kv-dtype there.
+    if ((!kv_dtype || *kv_dtype == "bf16") && !has_flag(args, "--lossless")) {
         out.push_back({"Store the KV cache as INT8",
                        "Half the size of the default BF16 cache, and the format Infernix recommends (--kv-dtype int8).",
                        with_flag(args, "--kv-dtype", "int8")});

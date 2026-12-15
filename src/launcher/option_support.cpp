@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 
 namespace infernix::launcher {
 namespace {
@@ -12,6 +15,19 @@ namespace {
 // Options that need something of the artifact.
 constexpr std::array<std::string_view, 6> kNeedsVision = {"--vision",          "--vision-offload",  "--vision-max-merged",
                                                           "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
+
+// infernix-serve's non-negative int (serve_options.cpp parse_nonnegative_int: strtol, so "00", "+0" and "-0" are 0):
+// true for a valid non-zero count. An invalid value is left for the server to refuse, not read as an offload.
+bool nonzero_count(const std::string& text) {
+    errno            = 0;
+    char* end        = nullptr;
+    const long value = std::strtol(text.c_str(), &end, 10);
+    if (errno == ERANGE || end == text.c_str() || *end != '\0' || value < 0 ||
+        value > static_cast<long>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    return value != 0;
+}
 
 bool contains_text(const std::string& text, std::string_view needle) { return text.find(needle) != std::string::npos; }
 
@@ -122,7 +138,7 @@ bool keeps_experts_offloaded(const Args& args) {
     const std::optional<std::string> ram  = flag_value(args, "--expert-ram-mib");
     const std::optional<std::string> skip = flag_value(args, "--expert-tail-skip");
     return has_flag(args, "--expert-csf") || flag_value(args, "--expert-stripe").has_value() ||
-           (ram && *ram != "auto") || (skip && *skip != "0");
+           (ram && *ram != "auto") || (skip && nonzero_count(*skip));
 }
 
 bool supports_context_auto(const ScannedModel& model, const Args& args) {

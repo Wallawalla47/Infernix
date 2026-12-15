@@ -89,19 +89,14 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
         return out;
     }
     const TakesValue takes = [&serve](std::string_view flag) { return serve.takes_value(flag); };
-    Args argv              = {path_utf8(model.path)};
     Args own               = args;
     strip_managed_flags(own, takes);
     strip_unsupported_options(serve.option_table, own, model, takes); // the plan of what a load would run
-    argv.insert(argv.end(), own.begin(), own.end());
-    std::error_code ignored;
-    std::filesystem::create_directories(options_.data_dir / "plans", ignored);
-    const std::filesystem::path report = options_.data_dir / "plans" / ("plan-" + random_token(12) + ".json");
-    argv.push_back("--plan");
-    argv.push_back(path_utf8(report));
-    const std::optional<CaptureResult> run = run_capture(serve_executable(), argv, timeout, env);
-    const std::optional<std::string> text  = read_file(report);
-    std::filesystem::remove(report, ignored);
+    // From the data directory, as the load runs, so relative options mean the same.
+    const PlanCapture captured =
+        capture_serve_plan(serve_executable(), model.path, own, options_.data_dir, timeout, env);
+    const std::optional<CaptureResult>& run = captured.run;
+    const std::optional<std::string>& text  = captured.report_text;
     Json plan;
     try {
         if (text) { plan = Json::parse(*text); }

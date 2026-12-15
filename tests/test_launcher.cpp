@@ -1299,6 +1299,110 @@ void test_load_advice() {
           "no --ram-free-mib suggestion without its current figure");
 }
 
+// RX-397: the plan runs where the load runs. This executable is the stand-in server (see main): given --plan it
+// reports what its working directory holds.
+std::filesystem::path g_self;
+
+int plan_stub(int argc, char** argv) {
+    std::string report, artifact = argc > 1 ? argv[1] : "";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--plan") { report = argv[i + 1]; }
+    }
+    std::error_code ignored;
+    const Json out = {{"cwd", path_utf8(std::filesystem::current_path(ignored))},
+                      {"adapter_found", std::filesystem::exists("adapter.safetensors", ignored)},
+                      {"artifact_found", std::filesystem::exists(artifact, ignored)}};
+    std::ofstream(report, std::ios::binary | std::ios::trunc) << out.dump();
+    return 0;
+}
+
+void test_plan_runs_like_the_load() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = fs::temp_directory_path() / "infernix-launcher-test-plan-cwd";
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "data", ec);
+    // The adapter sits in the data folder (the load's working directory); the artifact next to the launcher's own.
+    std::ofstream(root / "data" / "adapter.safetensors") << "x";
+    std::ofstream(root / "model.infernix") << "x";
+    const fs::path previous = fs::current_path(ec);
+    fs::current_path(root, ec);
+    // Relative artifact, relative data folder, relative adapter.
+    const PlanCapture captured =
+        capture_serve_plan(g_self, "model.infernix", {"--lora", "adapter.safetensors"}, "data", 30s, {});
+    fs::current_path(previous, ec);
+    check(captured.run && captured.run->exit_code == 0, "the plan child ran");
+    Json report;
+    try {
+        if (captured.report_text) { report = Json::parse(*captured.report_text); }
+    } catch (const Json::exception&) {}
+    check(report.is_object(), "the plan report is read although the data folder was relative");
+    if (report.is_object()) {
+        check(report.value("adapter_found", false), "a relative adapter resolves against the data folder, as in the load");
+        check(report.value("artifact_found", false), "the artifact is passed absolute");
+        check(fs::weakly_canonical(fs::path(report.value("cwd", std::string())), ec) == fs::weakly_canonical(root / "data", ec),
+              "the plan runs in the data folder");
+    }
+    check(fs::is_empty(root / "data" / "plans", ec), "the plan report is removed");
+    fs::remove_all(root, ec);
+}
+
+// RX-398 / RX-399.
+void test_round7_option_and_advice() {
+    ScannedModel q35;
+    q35.family = "qwen4-35b-a3b";
+    // Every spelling Serve's integer parser reads as zero keeps the resident 35B (and its automatic context).
+    for (const char* zero : {"0", "00", "+0", "-0", " 0"}) {
+        check(!keeps_experts_offloaded({"--expert-tail-skip", zero}), "a numerically zero tail skip is no offload");
+        check(!keeps_experts_offloaded({std::string("--expert-tail-skip=") + zero}), "equals form: zero is no offload");
+    }
+    check(keeps_experts_offloaded({"--expert-tail-skip", "1"}) && keeps_experts_offloaded({"--expert-tail-skip", "01"}),
+          "a non-zero tail skip is an offload");
+    check(!keeps_experts_offloaded({"--expert-tail-skip", "0.0"}) && !keeps_experts_offloaded({"--expert-tail-skip", "x"}),
+          "an invalid tail skip is left for the server to refuse, not read as an offload");
+    check(!keeps_experts_offloaded({"--expert-tail-skip", "3", "--expert-tail-skip", "00"}) &&
+              keeps_experts_offloaded({"--expert-tail-skip", "00", "--expert-tail-skip", "3"}),
+          "the last occurrence decides");
+    check(keeps_experts_offloaded({"--expert-tail-skip", "0", "--expert-csf"}) &&
+              keeps_experts_offloaded({"--expert-tail-skip", "0", "--expert-stripe", "Z:/s"}) &&
+              keeps_experts_offloaded({"--expert-tail-skip", "0", "--expert-ram-mib", "100"}),
+          "the other offload options still count");
+    Args zero_skip = {"--max-context", "auto", "--expert-tail-skip", "00"};
+    check(strip_unsupported_options(serve_table(), zero_skip, q35).empty() && contains(zero_skip, {"--max-context", "auto"}),
+          "automatic context stays with --expert-tail-skip 00");
+
+    // RX-399: no INT8 KV suggestion for a lossless start; the other fixes stay.
+    ScannedModel dense;
+    dense.family = "qwen3.8-27b";
+    const ResourceFacts facts{96ull << 30, 60ull << 30, 32607ull << 20, 2ull << 30};
+    const auto offers_int8 = [&](const Args& args) {
+        const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
+        return std::any_of(fixes.begin(), fixes.end(),
+                           [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") == "int8"; });
+    };
+    check(offers_int8({"--max-context", "65536"}), "a normal start is offered INT8 KV");
+    check(offers_int8({"--max-context", "65536", "--kv-dtype", "bf16"}), "an explicit bf16 start is offered INT8 KV");
+    check(!offers_int8({"--max-context", "65536", "--lossless"}), "lossless (implicit bf16) is not offered INT8 KV");
+    check(!offers_int8({"--max-context", "65536", "--lossless", "--kv-dtype", "bf16"}),
+          "lossless (explicit bf16) is not offered INT8 KV");
+    const std::vector<LoadSuggestion> already =
+        suggest_load_fixes("vram", dense, {"--max-context", "65536", "--kv-dtype", "int8"}, PlanFigures{}, facts);
+    check(!already.empty() && std::none_of(already.begin(), already.end(),
+                                           [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") != "int8"; }),
+          "an INT8 start is not offered a KV change");
+    const std::vector<LoadSuggestion> lossless =
+        suggest_load_fixes("vram", dense, {"--max-context", "65536", "--max-concurrency", "2", "--lossless"}, PlanFigures{}, facts);
+    check(std::any_of(lossless.begin(), lossless.end(),
+                      [](const LoadSuggestion& s) {
+                          return s.args && flag_value(*s.args, "--max-concurrency") == "1" && has_flag(*s.args, "--lossless");
+                      }) &&
+              std::any_of(lossless.begin(), lossless.end(),
+                          [](const LoadSuggestion& s) {
+                              return s.args && flag_value(*s.args, "--max-context") != "65536" && has_flag(*s.args, "--lossless");
+                          }),
+          "lossless keeps the context and concurrency suggestions, and --lossless");
+}
+
 void check_event_log(const std::filesystem::path& dir) {
     std::error_code ignored;
     EventLog log(dir);
@@ -2792,6 +2896,10 @@ void test_models_list_body() {
 }
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--plan") { return plan_stub(argc, argv); } // the stand-in server
+    }
+    g_self = std::filesystem::absolute(argv[0]);
 #ifdef __linux__
     if (argc == 3 && std::string(argv[1]) == "--hold-child") { return hold_child(std::stoi(argv[2])); }
     test_child_ends_with_launcher();
@@ -2830,6 +2938,8 @@ int main(int argc, char** argv) {
     test_model_updates();
     test_proxy_streams();
     test_load_advice();
+    test_round7_option_and_advice();
+    test_plan_runs_like_the_load();
     test_event_log();
     test_routing();
     test_launch_scripts();
