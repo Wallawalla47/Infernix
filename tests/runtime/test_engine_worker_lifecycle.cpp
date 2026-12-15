@@ -8,6 +8,7 @@
 //   - the no-progress stall keeps its origin across recovery retries.
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/progress_stall.h"
+#include "runtime/engine/stop_request.h"
 #include "runtime/engine/worker_lifecycle.h"
 
 #include <atomic>
@@ -303,9 +304,48 @@ void stall_keeps_its_origin_across_retries() {
     check(verdict.recover, "and falls due 120 s after the attempt, plus the save");
 }
 
+// RX-356: a stop reaches the core before, and independent of, any diagnostic observer. A core fixture refuses
+// submissions once stopped; an observer blocked in a diagnostic must not leave it accepting, for the caller or
+// for a concurrent second stop.
+void stop_reaches_core_while_observer_blocks() {
+    struct Core {
+        std::atomic<bool> accepting{true};
+        void stop() noexcept { accepting = false; }
+    } core;
+    std::atomic<bool> requested{false};
+    std::atomic<bool> release{false};
+    std::atomic<bool> in_observer{false};
+    infernix::DiagnosticObserver observer;
+    observer.callback = [&](const infernix::Diagnostic&) {
+        in_observer = true;
+        while (!release) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    };
+    // The Engine's stop and its destruction announcement, as Impl runs them.
+    const auto stop = [&] {
+        infernix::runtime::begin_stop(requested, [&] { core.stop(); });
+    };
+    std::thread first(stop);
+    first.join();
+    check(!core.accepting, "the first stop left the core accepting");
+    core.accepting = true;
+    // A second stop still reaches the core (idempotent, not a no-op once claimed).
+    stop();
+    check(!core.accepting, "a repeated stop did not reach the core");
+    // The diagnostic runs only from the destruction path, after the stop: gated here, it blocks only itself.
+    std::thread announce([&] {
+        infernix::runtime::publish_diagnostic(observer, infernix::DiagnosticLevel::Info, "saving");
+    });
+    while (!in_observer) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    core.accepting = true;
+    stop();
+    check(!core.accepting, "a stop made while an observer was blocked did not reach the core");
+    release = true;
+    announce.join();
+}
+
 } // namespace
 
-// With a case name (failure_text, error_fallback, disabled_trace, dropped_trace, thread_launch, stall) only that
+// With a case name (failure_text, error_fallback, disabled_trace, dropped_trace, thread_launch, stall, stop) only that
 // case runs, as a crash in one must not hide the others.
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
@@ -318,6 +358,7 @@ int main(int argc, char** argv) {
     run("dropped_trace", trace_that_cannot_be_built_is_dropped);
     run("thread_launch", optional_thread_launch_failure_is_reported);
     run("stall", stall_keeps_its_origin_across_retries);
+    run("stop", stop_reaches_core_while_observer_blocks);
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

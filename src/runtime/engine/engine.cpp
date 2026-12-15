@@ -20,6 +20,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_shelf.h"
+#include "runtime/engine/stop_request.h"
 #include "runtime/engine/qwen4_instance.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 
@@ -551,7 +552,7 @@ public:
     ~Impl() noexcept {
         device.bind_to_current_thread_noexcept();
         const bool persists = persists_prefix_cache();
-        stop();
+        stop(); // the worker announces the prefix cache save as it begins
         // Joins the generation core's orderly stop, which saves the Host tier before dropping it.
         core.emplace<std::monostate>();
         try {
@@ -561,18 +562,14 @@ public:
     }
 
     void stop() noexcept {
-        if (stop_requested.exchange(true)) { return; }
-        if (persists_prefix_cache()) {
-            runtime::publish_diagnostic(
-                options.diagnostic_observer, DiagnosticLevel::Info, "saving the prefix cache to %s",
-                options.context_cache.hybrid.persistent_file.string().c_str());
-        }
-        std::visit(
-            [](auto& state) {
-                using CoreState = std::remove_cvref_t<decltype(state)>;
-                if constexpr (!std::is_same_v<CoreState, std::monostate>) { state->stop(); }
-            },
-            core);
+        (void)runtime::begin_stop(stop_requested, [this] {
+            std::visit(
+                [](auto& state) {
+                    using CoreState = std::remove_cvref_t<decltype(state)>;
+                    if constexpr (!std::is_same_v<CoreState, std::monostate>) { state->stop(); }
+                },
+                core);
+        });
     }
 
     [[nodiscard]] bool persists_prefix_cache() const noexcept {

@@ -135,6 +135,7 @@ public:
             !options.context_cache.hybrid.persistent_file.empty()) {
             prefix_save_interval_ = options.context_cache.hybrid.persistent_save_interval;
             next_prefix_save_     = Clock::now() + prefix_save_interval_;
+            prefix_save_file_     = options.context_cache.hybrid.persistent_file.string();
         }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
@@ -3147,6 +3148,11 @@ private:
         // An orderly stop also saves an attached prefix cache file.
         if (shutdown) {
             if (const auto hook = testing::shutdown_cleanup_hook().load()) { hook(); }
+            // Announced by the worker as the save begins: Engine::stop() runs no observer (RX-356).
+            if (!prefix_save_file_.empty()) {
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Info, "saving the prefix cache to %s",
+                                   prefix_save_file_.c_str());
+            }
             instance_.program->shutdown_cleanup();
         } else {
             instance_.program->fail_all_cleanup();
@@ -3801,6 +3807,7 @@ private:
     const std::chrono::milliseconds next_turn_quiet_;
     std::chrono::seconds prefix_save_interval_{0}; // zero: the Host tier is saved only at shutdown
     Clock::time_point next_prefix_save_{};
+    std::string prefix_save_file_; // empty: no prefix cache file to save at shutdown
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
     // The default route mixes a request bound to an n-gram session with fresh entropy, so retained proposals
