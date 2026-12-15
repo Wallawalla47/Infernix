@@ -245,6 +245,49 @@ int main() {
         }
         std::cout << echoed << " of " << cases << " generated turns echo token for token\n";
 
+        // PromptOptions::open_answer: the answer opener the frontend appends (<|message_model|><|content_text|>) is
+        // prompt text, not generated; a historical assistant turn's tokens stay generated. After a user turn and
+        // after a tool result (a tool continuation), and a completed assistant turn.
+        {
+            const TokenId model_opener = tokenizer->find_added_token("<|message_model|>")->id;
+            const TokenId content_text = tokenizer->find_added_token("<|content_text|>")->id;
+            PromptInput tool_turn      = question;
+            ChatMessage call{.role = ChatRole::Assistant};
+            call.parts.push_back({.text = "Checking."});
+            call.tool_calls.push_back({.id = "call_0", .name = "get_forecast", .arguments_json = R"({"city":"Oslo"})"});
+            ChatMessage result{.role = ChatRole::Tool};
+            result.parts.push_back({.text = "Rain, 12 C."});
+            result.tool_call_id = "call_0";
+            tool_turn.messages.push_back(call);
+            tool_turn.messages.push_back(result);
+            PromptInput completed = question;
+            completed.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "It will rain."}}});
+            completed.messages.push_back({.role = ChatRole::User, .parts = {{.text = "And tomorrow?"}}});
+            const std::map<std::string, PromptInput*> chats{{"after a user turn", &question},
+                                                            {"after a tool result", &tool_turn},
+                                                            {"after a completed assistant turn", &completed}};
+            for (const auto& [name, chat] : chats) {
+                PromptInput opened       = *chat;
+                opened.options.open_answer = true;
+                const infernix::ChatTokens with = frontend.tokenize_chat(opened);
+                const infernix::ChatTokens without = frontend.tokenize_chat(*chat);
+                const std::size_t n = with.ids.size();
+                check(n >= 2 && with.ids[n - 2] == model_opener && with.ids[n - 1] == content_text &&
+                          with.generated.size() == n && with.generated[n - 2] == 0 && with.generated[n - 1] == 0,
+                      name + ": the open answer's opener is prompt text, not generated");
+                // Everything before the opener is marked as without it (a historical reply stays generated).
+                check(without.ids.size() + 2 == n &&
+                          std::equal(without.generated.begin(), without.generated.end(), with.generated.begin()),
+                      name + ": open_answer changes only the opener's marks");
+                check(std::count(with.generated.begin(), with.generated.end(), 1) ==
+                          std::count(without.generated.begin(), without.generated.end(), 1),
+                      name + ": the generated count excludes the opener");
+            }
+            const infernix::ChatTokens history = frontend.tokenize_chat(completed);
+            check(std::count(history.generated.begin(), history.generated.end(), 1) > 0,
+                  "a historical assistant turn is still generated");
+        }
+
         // A tool result that loads a definition (MessagePartKind::LoadedTools): Inkling's declaration form inside the
         // message (its template's tool_declare specs), not Qwen's <tools> wording.
         {
@@ -469,6 +512,12 @@ int main() {
             video.messages.back().parts.push_back({.kind = infernix::MessagePartKind::Media, .media = media_of(0)});
             video.messages.back().parts.back().media.kind = infernix::MediaKind::Video;
             check(throws([&] { (void)seeing.prepare(video); }), "video is refused");
+            // tokenize_chat is the text chat's ids (Engine::tokenize_chat): a legal image prepares, yet its
+            // placeholders are no text-token stream, so tokenize_chat refuses it, vision or not; text is accepted.
+            check(!throws([&] { (void)seeing.prepare(pictures); }) && throws([&] { (void)seeing.tokenize_chat(pictures); }) &&
+                      throws([&] { (void)frontend.tokenize_chat(pictures); }),
+                  "tokenize_chat refuses a chat with an image");
+            check(!throws([&] { (void)seeing.tokenize_chat(question); }), "tokenize_chat takes a text chat on a vision frontend");
 
             // Past the budget: a 400 x 400 image (10 x 10 cells) under 64 image tokens is downscaled to 8 x 8 whole
             // cells (smart_resize's floor), its summary keeping the submitted size; refused when the request asks.
