@@ -7,8 +7,8 @@
 // generates kOutputs tokens with its stops off (the raw prompt has no chat template: the model first closes its turn
 // with <|im_end|> and opens its own), past the answer's end (its first <|endoftext|>, after about 563 tokens on
 // NVIDIA Dense8); the tokens after it carry no answer, and their logits move by several nats with the rounds'
-// widths alone (on NVIDIA Dense8 two chain decodes of the same text put one such token 2.8 and 6.1 nats below their
-// choices), so the regret criteria read the answers. Criteria:
+// widths alone (on NVIDIA Dense8 a decode with copies and a plain decode of the same text put one such token 6.1 and
+// 2.8 nats below their choices), so the regret criteria read the answers. Criteria:
 //
 //   exact       every tree arm runs the path-row check (testing::set_path_row_check) on every tree round: the round's
 //               emitted tokens are the greedy walk of the tree over the call's own logits (gather and acceptance);
@@ -478,7 +478,8 @@ int exact(const std::string& label, const Arm& tree) {
                       label + ": side rows give row 0's bits at their shared columns");
     failures += check(c.promoted_rounds == c.rounds && c.promoted_mismatches == 0,
                       label + ": each round promotes its accepted row's records");
-    failures += check(c.copied_mismatches == 0, label + ": each side branch's pages are copied over the lane's");
+    failures += check(c.copied_rounds == tree.side_rounds && c.copied_mismatches == 0,
+                      label + ": each side branch's pages are copied over the lane's");
     if (referenced) {
         failures += check(c.padded_columns == c.reference_columns && c.padded_tree_mismatches == 0,
                           label + ": each tree row is its path's one-row call at the tree's columns, bit for bit");

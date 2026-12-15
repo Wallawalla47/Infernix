@@ -427,10 +427,10 @@ Real model (`INFERNIX_TEST_ARTIFACT`, see `tests/README.md`):
    arms above 1 nat of regret, none above 5 nats from the first difference), up to its first
    `<|endoftext|>`: the requests generate past it with their stops off, and the text after it carries
    no answer and moves by several nats with the rounds' widths (windows-2026.12.15's suite failed this
-   case on NVIDIA Dense8 on a 7.25-nat `</think>` four tokens after the answer's end, where two chain
-   decodes of the same text put that token 2.8 and 6.1 nats below their own choices; the answers were
-   identical). Side branches are required on anchored requests, one for each edit and version, since
-   a free-running copy meets its other source at the first edit only.
+   case on NVIDIA Dense8 on a 7.25-nat `</think>` four tokens after the answer's end, where a decode
+   with copies and a plain decode of the same text put that token 6.1 and 2.8 nats below their own
+   choices; the answers were identical). Side branches are required on anchored requests, one for
+   each edit and version, since a free-running copy meets its other source at the first edit only.
 
 ## N-gram trees
 
