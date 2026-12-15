@@ -89,6 +89,10 @@ class Graft:
             if elements != prod(parameter.shape):
                 raise ValueError(f"grafted {name}: {elements} elements, its shape {parameter.shape} needs "
                                  f"{prod(parameter.shape)}")
+            binding = self.bindings[name]
+            if "object" in binding and tuple(objects[binding["object"]].shape) != tuple(parameter.shape):
+                raise ValueError(f"grafted {name}: stored shape {tuple(objects[binding['object']].shape)}, "
+                                 f"its shape {tuple(parameter.shape)} is needed")
         declared = {(u["parameter"], u["input"]) for u in self.uses}
         wanted = {(name, i) for name, parameter in expected.items() for i in parameter.inputs}
         if declared != wanted or len(declared) != len(self.uses):

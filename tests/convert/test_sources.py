@@ -178,6 +178,50 @@ def test_shards_without_index_are_discovered(tmp_path):
         assert torch.equal(store.read_flat("b.weight"), second)
 
 
+def _replace_shard(directory, name, tensors):
+    """Atomically replace a shard with another valid one (new file identity)."""
+    save_file(tensors, str(directory / "replacement.tmp"))
+    (directory / "replacement.tmp").replace(directory / name)
+
+
+def _two_shards(tmp_path):
+    first = "model-00001-of-00002.safetensors"
+    save_file({"x": torch.tensor([10, 20], dtype=torch.int32),
+               "y": torch.tensor([30, 40], dtype=torch.int32)}, str(tmp_path / first))
+    save_file({"z": torch.tensor([1, 2], dtype=torch.int32)}, str(tmp_path / "model-00002-of-00002.safetensors"))
+    return first
+
+
+def test_shard_replaced_before_the_first_payload_read_is_refused(tmp_path):
+    first = _two_shards(tmp_path)
+    with SafetensorsSource(tmp_path) as store:
+        assert store.describe("x").shape == (2,)
+        _replace_shard(tmp_path, first, {"y": torch.tensor([30, 40], dtype=torch.int32),
+                                         "x": torch.tensor([10, 20], dtype=torch.int32)})
+        with pytest.raises(ValueError, match="shard changed"):
+            store.read_flat("x")
+
+
+def test_shard_replaced_after_descriptor_eviction_is_refused(tmp_path):
+    for i in range(5):
+        save_file({f"t{i}": torch.tensor([i, i + 1], dtype=torch.int32)}, str(tmp_path / f"s{i}.safetensors"))
+    with SafetensorsSource(tmp_path) as store:
+        for i in range(5):  # five shards through four descriptors evict s0
+            assert store.read_flat(f"t{i}").tolist() == [i, i + 1]
+        _replace_shard(tmp_path, "s0.safetensors", {"t0": torch.tensor([9, 9], dtype=torch.int32)})
+        with pytest.raises(ValueError, match="shard changed"):
+            store.read_flat("t0")
+
+
+def test_unchanged_shards_read_through_eviction_and_reopen(tmp_path):
+    for i in range(5):
+        save_file({f"t{i}": torch.tensor([i, i + 1], dtype=torch.int32)}, str(tmp_path / f"s{i}.safetensors"))
+    with SafetensorsSource(tmp_path) as store:
+        for _ in range(2):
+            for i in range(5):
+                assert store.read_flat(f"t{i}").tolist() == [i, i + 1]
+
+
 def test_shards_without_index_reject_duplicate_tensors(tmp_path):
     save_file({"a.weight": torch.zeros(2)}, str(tmp_path / "model-00001-of-00002.safetensors"))
     save_file({"a.weight": torch.ones(2)}, str(tmp_path / "model-00002-of-00002.safetensors"))

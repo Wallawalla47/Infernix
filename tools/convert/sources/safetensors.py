@@ -39,6 +39,10 @@ class TensorInfo:
     bytes: int
 
 
+def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
+
+
 class SafetensorsSource:
     """Read bounded flat regions; retain only a small set of file descriptors."""
 
@@ -50,6 +54,7 @@ class SafetensorsSource:
             json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
         )
         self._headers: dict[Path, dict[str, TensorInfo]] = {}
+        self._identities: dict[Path, tuple[int, int, int, int]] = {}
         self._fds: OrderedDict[Path, int] = OrderedDict()
         self.bytes_read = 0
         # Parallel conversion workers share this source. Protect the
@@ -101,7 +106,8 @@ class SafetensorsSource:
             if len(prefix) != 8:
                 raise ValueError(f"{file}: truncated safetensors header")
             length = struct.unpack("<Q", prefix)[0]
-            file_bytes = os.fstat(stream.fileno()).st_size
+            status = os.fstat(stream.fileno())
+            file_bytes = status.st_size
             if length > file_bytes - 8:
                 raise ValueError(f"{file}: safetensors header exceeds file")
             data = json.loads(stream.read(length))
@@ -117,6 +123,7 @@ class SafetensorsSource:
                 file, dims, item["dtype"], 8 + length + begin, end - begin
             )
         self._headers[file] = result
+        self._identities[file] = _identity(status)
         return result
 
     def has(self, name: str) -> bool:
@@ -139,6 +146,10 @@ class SafetensorsSource:
             discard_cached_pages(fd)
             os.close(fd)
         fd = os.open(path, os.O_RDONLY | O_BINARY)
+        # Offsets come from the header parsed on one shard; refuse a replaced file.
+        if _identity(os.fstat(fd)) != self._identities[path]:
+            os.close(fd)
+            raise ValueError(f"{path}: shard changed after its header was read")
         self._fds[path] = fd
         return fd
 

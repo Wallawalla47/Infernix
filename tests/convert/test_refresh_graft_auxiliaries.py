@@ -117,6 +117,39 @@ def test_refresh_replaces_a_sliced_divisor_only_the_refreshed_use_reads(tmp_path
         assert new.read_object("w_mtp") == NEW_WEIGHT
 
 
+def _check_graft(tmp_path, monkeypatch, stored_shape, *, sliced_weight=False):
+    """Graft.check of a dflash2/w stored with ``stored_shape`` against a (2, 4) parameter."""
+    elements = stored_shape[0] * stored_shape[1]
+    path = tmp_path / "source.infernix"
+    binding = {"parts": [{"object": "w", "range": [0, elements]}]} if sliced_weight else {"object": "w"}
+    with ArtifactWriter(
+        path,
+        [TensorSpec("w", stored_shape, *BF16)],
+        components={"text": {"config": {}}, "dflash2": {"config": {}}},
+        bindings={"dflash2/w": binding},
+        uses=[{"parameter": "dflash2/w", "input": "dflash2/x"}],
+    ) as writer:
+        writer.write_object("w", bytes(2 * elements))
+    parameter = SimpleNamespace(shape=(2, 4), inputs=("dflash2/x",))
+    monkeypatch.setattr("tools.convert.graft.draft_parameters", lambda *_: {"dflash2/w": parameter})
+    model = SimpleNamespace(grafted={"dflash2"}, components={"dflash2": {"config": {}}}, config={})
+    with Artifact(path) as source:
+        Graft.read(source, "dflash2").check(model)
+
+
+def test_graft_check_accepts_the_stored_shape(tmp_path, monkeypatch):
+    _check_graft(tmp_path, monkeypatch, (2, 4))
+
+
+def test_graft_check_refuses_a_whole_object_of_equal_elements_and_another_shape(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match=r"grafted dflash2/w: stored shape \(4, 2\)"):
+        _check_graft(tmp_path, monkeypatch, (4, 2))
+
+
+def test_graft_check_accepts_a_sliced_binding_of_another_object_shape(tmp_path, monkeypatch):
+    _check_graft(tmp_path, monkeypatch, (4, 2), sliced_weight=True)
+
+
 def test_graft_remaps_a_sliced_auxiliary_and_keeps_its_range(tmp_path):
     source_path = tmp_path / "source.infernix"
     sliced = {"parts": [{"object": "div_b", "range": [1, 2]}]}
