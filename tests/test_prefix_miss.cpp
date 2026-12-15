@@ -120,14 +120,14 @@ int main() {
     const std::vector<TokenId> answer = run(9000, 40);
 
     // A first request has nothing to compare with.
-    check(!tracker.settle(1, join(system, turn1), answer, 0, 350).miss.has_value(), "first request explained");
+    check(!tracker.settle(1, join(system, turn1), answer, 0, 350, true).miss.has_value(), "first request explained");
 
     // The next turn appends to prompt + answer and reuses them: nothing to explain.
     const std::vector<TokenId> next = join(join(join(system, turn1), answer), run(7000, 120));
-    check(!tracker.settle(2, next, run(9500, 10), 390, 120).miss.has_value(), "a reused append was explained");
+    check(!tracker.settle(2, next, run(9500, 10), 390, 120, true).miss.has_value(), "a reused append was explained");
 
     // The same append recomputed from scratch: the earlier context was a prefix, so it was evicted.
-    const auto evicted = tracker.settle(3, next, run(9600, 10), 0, 510).miss;
+    const auto evicted = tracker.settle(3, next, run(9600, 10), 0, 510, true).miss;
     check(evicted && evicted->kind == PrefixMiss::Kind::Evicted && evicted->earlier_engine_request_id == 2 &&
               evicted->common_prefix_tokens == 510 && evicted->lost_reuse_tokens == 509 && !evicted->earlier &&
               !evicted->current,
@@ -135,7 +135,7 @@ int main() {
 
     // A client that drops the earlier answer (its reasoning, say) diverges at the answer's start.
     std::vector<TokenId> rewritten = join(join(system, turn1), run(7000, 120));
-    const auto diverged            = tracker.settle(4, rewritten, {}, 344, 126).miss;
+    const auto diverged            = tracker.settle(4, rewritten, {}, 344, 126, true).miss;
     check(diverged && diverged->kind == PrefixMiss::Kind::Diverged && diverged->common_prefix_tokens == 350 &&
               diverged->earlier_context_tokens == 520 && diverged->lost_reuse_tokens == 6,
           "a rewrite was not recorded as a divergence at its first changed token");
@@ -145,14 +145,14 @@ int main() {
           "the divergence windows do not straddle the divergence");
 
     // Below min_tokens computed, nothing is compared.
-    check(!tracker.settle(5, rewritten, {}, 300, 99).miss.has_value(), "a small recompute was explained");
+    check(!tracker.settle(5, rewritten, {}, 300, 99, true).miss.has_value(), "a small recompute was explained");
 
     // Without a decoder (the console line alone reads the diagnosis, RX-29) the same rewrite is the same divergence,
     // its counts intact, and decodes no window.
     {
         PrefixMissTracker console(PrefixMissTracker::Detokenize{}, 3, 100, 4);
-        (void)console.settle(1, join(system, turn1), answer, 0, 350);
-        const auto plain = console.settle(2, rewritten, {}, 344, 126);
+        (void)console.settle(1, join(system, turn1), answer, 0, 350, true);
+        const auto plain = console.settle(2, rewritten, {}, 344, 126, true);
         check(plain.miss && plain.miss->kind == PrefixMiss::Kind::Diverged && plain.miss->common_prefix_tokens == 350 &&
                   plain.miss->computed_prefill_tokens == 126 && plain.miss->lost_reuse_tokens == 6 &&
                   !plain.miss->earlier && !plain.miss->current && !plain.diagnostic_failed,
@@ -161,7 +161,38 @@ int main() {
 
     // Sharing less than half the prompt with every earlier context explains nothing.
     const std::vector<TokenId> other = join(run(1000, 100), run(20000, 400));
-    check(!tracker.settle(6, other, {}, 0, 500).miss.has_value(), "an unrelated prompt was explained");
+    check(!tracker.settle(6, other, {}, 0, 500, true).miss.has_value(), "an unrelated prompt was explained");
+
+    // A request that bypassed the prefix cache (--no-prefix-reuse, a continuation under it, the startup warm-up)
+    // had no reuse to lose: two identical 8,192-token prefills are neither an eviction nor a comparison.
+    {
+        constexpr bool kCached = true;
+        const std::vector<TokenId> big = run(100000, 8192);
+        PrefixMissTracker uncached(decode, 16, 4096, 4);
+        const auto first  = uncached.settle(1, big, {}, 0, 8192, !kCached);
+        const auto second = uncached.settle(2, big, {}, 0, 8192, !kCached);
+        check(!first.miss && !second.miss && !second.diagnostic_failed,
+              "an uncached request was diagnosed against an earlier uncached one");
+
+        // It is not kept as history either: the cached request that follows has nothing to be compared with.
+        const auto after = uncached.settle(3, big, {}, 0, 8192, kCached);
+        check(!after.miss, "an uncached request became the comparison history of a cached one");
+
+        // An enabled server's warm-up (a short uncached prompt) leaves no history for the first real request.
+        PrefixMissTracker warmed(decode, 16, 4096, 4);
+        (void)warmed.settle(1, run(100000, 8), run(200000, 4), 0, 8, !kCached);
+        check(!warmed.settle(2, big, {}, 0, 8192, kCached).miss, "the warm-up was compared with a request");
+
+        // A true lost reuse on a cached route is still reported, with an uncached request between the two.
+        PrefixMissTracker enabled(decode, 16, 4096, 4);
+        (void)enabled.settle(1, big, {}, 0, 8192, kCached);
+        (void)enabled.settle(2, big, {}, 0, 8192, !kCached);
+        const auto lost = enabled.settle(3, big, {}, 0, 8192, kCached).miss;
+        check(lost && lost->kind == PrefixMiss::Kind::Evicted && lost->earlier_engine_request_id == 1 &&
+                  lost->lost_reuse_tokens == 8191,
+              "a lost reuse on a cached route was not reported as an eviction");
+        check(!enabled.settle(4, big, {}, 8191, 1, kCached).miss, "a genuine hit was reported as a miss");
+    }
 
     // A picture's placeholder ids are the same whatever the picture: the same ids with another picture share only the
     // tokens before it and explain nothing; the first picture again is an eviction of its own context.
@@ -171,10 +202,10 @@ int main() {
         const std::vector<TokenId> chat = join(join(run(1000, 10), std::vector<TokenId>(400, 77)), run(5000, 20));
         const std::vector<PromptMediaItem> first{{.first_token = 10, .content = 1}};
         const std::vector<PromptMediaItem> second{{.first_token = 10, .content = 2}};
-        (void)pictures.settle(1, chat, run(9000, 5), 0, 430, first);
-        check(!pictures.settle(2, chat, {}, 0, 430, second).miss.has_value(),
+        (void)pictures.settle(1, chat, run(9000, 5), 0, 430, true, first);
+        check(!pictures.settle(2, chat, {}, 0, 430, true, second).miss.has_value(),
               "another picture with the same placeholder ids was explained");
-        const auto again = pictures.settle(3, chat, {}, 0, 430, first).miss;
+        const auto again = pictures.settle(3, chat, {}, 0, 430, true, first).miss;
         check(again && again->kind == PrefixMiss::Kind::Evicted && again->earlier_engine_request_id == 1 &&
                   again->common_prefix_tokens == 430,
               "the same picture again was not an eviction of its own context");
@@ -185,17 +216,17 @@ int main() {
     for (const std::size_t room : {3U, 2U}) {
         PrefixMissTracker recent(decode, room, 100, 4);
         const std::vector<TokenId> a = run(30000, 200);
-        (void)recent.settle(1, a, {}, 0, 200);
-        (void)recent.settle(2, run(40000, 200), {}, 0, 200);
-        (void)recent.settle(3, run(50000, 200), {}, 0, 200);
-        const bool explained = recent.settle(4, join(a, run(60000, 50)), {}, 0, 250).miss.has_value();
+        (void)recent.settle(1, a, {}, 0, 200, true);
+        (void)recent.settle(2, run(40000, 200), {}, 0, 200, true);
+        (void)recent.settle(3, run(50000, 200), {}, 0, 200, true);
+        const bool explained = recent.settle(4, join(a, run(60000, 50)), {}, 0, 250, true).miss.has_value();
         check(explained == (room == 3), "the recent contexts kept do not follow the capacity");
     }
 
     // A window cutting a multi-byte character keeps valid UTF-8.
     PrefixMissTracker cut(decode, 2, 1, 2);
-    (void)cut.settle(1, std::vector<TokenId>{1, 2, 3, 7, 8}, {}, 0, 5);
-    const auto broken = cut.settle(2, std::vector<TokenId>{1, 2, 3, 9, 8}, {}, 0, 5).miss;
+    (void)cut.settle(1, std::vector<TokenId>{1, 2, 3, 7, 8}, {}, 0, 5, true);
+    const auto broken = cut.settle(2, std::vector<TokenId>{1, 2, 3, 9, 8}, {}, 0, 5, true).miss;
     check(broken && broken->earlier && broken->earlier->text == "<2><3>\xef\xbf\xbd<8>",
           "a cut character was not replaced");
 
@@ -215,11 +246,11 @@ int main() {
     };
     for (const CutCase& cut : cuts) {
         PrefixMissTracker strict(strict_decode, 2, 1, 2);
-        (void)strict.settle(1, std::vector<TokenId>{1, 2, 7, 3}, {}, 0, 5);
+        (void)strict.settle(1, std::vector<TokenId>{1, 2, 7, 3}, {}, 0, 5, true);
         bool threw = false;
         std::optional<PrefixMissSettlement> settled;
         try {
-            settled = strict.settle(2, cut.rewritten, {}, 0, 5);
+            settled = strict.settle(2, cut.rewritten, {}, 0, 5, true);
         } catch (const std::exception&) {
             threw = true;
         }
@@ -232,7 +263,7 @@ int main() {
                   record->earlier->text == "\xef\xbf\xbd" && record->current &&
                   record->current->text == cut.current_text,
               "a throwing decoder cost the record its window, its counters or its failure note");
-        const auto next = strict.settle(3, std::vector<TokenId>{20, 21, 22, 23}, {}, 0, 5);
+        const auto next = strict.settle(3, std::vector<TokenId>{20, 21, 22, 23}, {}, 0, 5, true);
         check(!next.miss && !next.diagnostic_failed, "a later request reported an earlier request's failure");
     }
 
@@ -240,8 +271,8 @@ int main() {
     // decode stands for one U+FFFD, and the valid text around it keeps its bytes.
     {
         PrefixMissTracker bytes(raw_bytes, 2, 1, 2);
-        (void)bytes.settle(1, std::vector<TokenId>{1, 2, 7, 3}, {}, 0, 5);
-        const auto settled = bytes.settle(2, std::vector<TokenId>{1, 2, 8, 7}, {}, 0, 5);
+        (void)bytes.settle(1, std::vector<TokenId>{1, 2, 7, 3}, {}, 0, 5, true);
+        const auto settled = bytes.settle(2, std::vector<TokenId>{1, 2, 8, 7}, {}, 0, 5, true);
         const auto& record = settled.miss;
         check(record && record->earlier && record->earlier->text == "<1><2>\xef\xbf\xbd<3>",
               "a character truncated at the window's end did not become one U+FFFD");
@@ -254,8 +285,8 @@ int main() {
     // A NUL is a byte of the window's text, not its end.
     {
         PrefixMissTracker nul(raw_bytes, 2, 1, 2);
-        (void)nul.settle(1, std::vector<TokenId>{1, 2, 5, 9}, {}, 0, 5);
-        const auto record = nul.settle(2, std::vector<TokenId>{1, 2, 3, 9}, {}, 0, 5).miss;
+        (void)nul.settle(1, std::vector<TokenId>{1, 2, 5, 9}, {}, 0, 5, true);
+        const auto record = nul.settle(2, std::vector<TokenId>{1, 2, 3, 9}, {}, 0, 5, true).miss;
         std::string expected = "<1><2>";
         expected += '\0';
         expected += "\xe2\x82\xac";
@@ -278,7 +309,7 @@ int main() {
                         join(base, run(static_cast<TokenId>(800000 + worker * 1000 + round), 20));
                     try {
                         const auto settled = shared.settle(static_cast<std::uint64_t>(worker * 100 + round),
-                                                           prompt, {}, 0, 320);
+                                                           prompt, {}, 0, 320, true);
                         if (settled.diagnostic_failed) { failed.test_and_set(); }
                     } catch (const std::exception&) {
                         threw.test_and_set();
@@ -288,7 +319,7 @@ int main() {
         }
         for (std::thread& worker : workers) { worker.join(); }
         check(!threw.test() && !failed.test(), "concurrent settles threw or reported a failure");
-        const auto after = shared.settle(999, join(base, run(900000, 20)), {}, 0, 320).miss;
+        const auto after = shared.settle(999, join(base, run(900000, 20)), {}, 0, 320, true).miss;
         check(after && after->kind == PrefixMiss::Kind::Diverged &&
                   after->common_prefix_tokens == 300 && after->earlier && after->current,
               "the contexts kept through concurrent settles no longer explain a divergence");

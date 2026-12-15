@@ -702,6 +702,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         const auto ids = prompt.token_ids();
         prepared.prompt_ids.assign(ids.begin(), ids.end());
         prepared.prompt_media = prompt.media_items();
+        prepared.prefix_cache_participates = cache_participation == CacheParticipation::ReadWrite;
         if (!options_.request_log_jsonl.empty()) {
             if (ids.size() >= 4) {
                 prepared.prompt_4grams.reserve(ids.size() - 3);
@@ -879,7 +880,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         // it gives up on, the finished generation and its own context stay intact.
         auto settlement = prefix_misses_->settle(outcome.engine_request_id, prepared.prompt_ids,
                                                  outcome.generated_token_ids, outcome.reused_prompt_tokens,
-                                                 outcome.computed_prefill_tokens, prepared.prompt_media);
+                                                 outcome.computed_prefill_tokens,
+                                                 prepared.prefix_cache_participates, prepared.prompt_media);
         outcome.prefix_miss                   = std::move(settlement.miss);
         outcome.prefix_miss_diagnostic_failed = settlement.diagnostic_failed;
     }

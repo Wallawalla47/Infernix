@@ -78,11 +78,16 @@ public:
     // decoder throws that is not a std::exception is a programming error and propagates. `media`
     // are the prompt's media items (PreparedPrompt::media_items): two contexts share a prefix only
     // up to the first item whose content differs, whose placeholder ids are the same.
+    // `cache_participated` is whether the request could read and write the prefix cache. A request
+    // that bypassed it (--no-prefix-reuse, the startup warm-up) had no reuse to lose: it is neither
+    // diagnosed nor kept as an earlier context (the cache holds nothing of it for a later request to
+    // have reused), and its settlement is empty.
     [[nodiscard]] PrefixMissSettlement settle(std::uint64_t engine_request_id,
                                               std::span<const infernix::TokenId> prompt,
                                               std::span<const infernix::TokenId> output,
                                               std::uint32_t reused_tokens,
                                               std::uint32_t computed_prefill_tokens,
+                                              bool cache_participated,
                                               std::span<const infernix::PromptMediaItem> media = {});
 
 private:

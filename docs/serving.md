@@ -2968,7 +2968,9 @@ contexts (prompt and output) of its last 16 requests (with or without the reques
 `req#N done` record names a miss's kind too). A request that
 computes at least 4,096 prompt tokens is compared with them, and the context sharing the longest
 prefix with its prompt (`common_prefix_tokens`) decides. A shared prefix ends at the first image or
-video whose content differs: its placeholder tokens are the same whatever the picture.
+video whose content differs: its placeholder tokens are the same whatever the picture. A request that
+bypassed the prefix cache (`--no-prefix-reuse`, the startup warm-up) had no reuse to lose: it is not
+diagnosed, and it is not kept as an earlier context, so `prefix_miss` is `null` for it.
 
 - `kind: "diverged"`: the prompt departs from that context inside it, and they share at least half
   the prompt. The client changed history there (it dropped earlier reasoning, say). `earlier` and

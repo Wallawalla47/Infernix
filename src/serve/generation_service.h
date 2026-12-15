@@ -176,6 +176,9 @@ struct PreparedRequest {
     std::vector<std::uint64_t> prompt_4grams;
     std::vector<infernix::TokenId> prompt_ids;
     std::vector<infernix::PromptMediaItem> prompt_media;
+    // Whether the request read and wrote the prefix cache (not --no-prefix-reuse, not the warm-up): only
+    // such a request can lose reuse, so only it is compared and kept by the prefix-miss tracker.
+    bool prefix_cache_participates = false;
     // With idle-time prefill (HybridPrefixCacheOptions::next_turn_prefill_quiet): the request's lowered
     // text conversation, to which run() appends the reply before handing it to
     // Engine::prefill_next_turn. Unset for requests the next turn cannot follow (media, assistant
