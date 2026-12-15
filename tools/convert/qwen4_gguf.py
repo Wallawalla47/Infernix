@@ -16,8 +16,9 @@ checked (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25):
 * ``A_log`` stored as ``-exp(A_log)``: kept as ``gdn/a`` (FP32 A), used directly by the runtime;
 * the indexer's fused q/k projection split in two: concatenated again as the index parent.
 
-The GGUF holds no MTP head; with the ``mtp`` component its tensors come from the ``--model``
-checkpoint (Qwen's), built exactly as recipe A builds them. The config, tokenizer and frontend
+The GGUF's own MTP block, which llama.cpp appends after the trunk (``block_count`` = layers +
+``nextn_predict_layers``), is not imported; with the ``mtp`` component its tensors come from the
+``--model`` checkpoint (Qwen's), built exactly as recipe A builds them. The config, tokenizer and frontend
 resources also come from that checkpoint; the GGUF metadata must agree with it.
 
 With the ``vision`` component the vision tower comes from the GGUF repository's BF16 ``mmproj``
@@ -151,8 +152,13 @@ def _metadata_checks(store: GgufStore, config: dict, rows: int) -> None:
     m = store.metadata
     if m.get("general.architecture") != "qwen4exp":
         raise ValueError(f"{store.path}: GGUF architecture {m.get('general.architecture')!r} is not qwen4exp")
+    # llama.cpp appends a checkpoint's NextN (MTP) layers after the trunk and counts them in block_count
+    # (nextn_predict_layers); they are not imported (the mtp component reads the checkpoint's own).
+    nextn = m.get("qwen4exp.nextn_predict_layers", 0)
+    if not isinstance(nextn, int) or nextn < 0 or m.get("qwen4exp.block_count") != config["num_hidden_layers"] + nextn:
+        raise ValueError(f"{store.path}: qwen4exp.block_count = {m.get('qwen4exp.block_count')!r} with "
+                         f"nextn_predict_layers = {nextn!r}; the checkpoint config has {config['num_hidden_layers']} layers")
     expected = {
-        "qwen4exp.block_count": config["num_hidden_layers"],
         "qwen4exp.embedding_length": config["hidden_size"],
         "qwen4exp.attention.head_count": config["num_attention_heads"],
         "qwen4exp.attention.head_count_kv": config["num_key_value_heads"],
