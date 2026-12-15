@@ -3,6 +3,7 @@
 #include <utf8proc/utf8proc.h>
 
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 
 namespace infernix::text::unicode_internal {
@@ -28,18 +29,19 @@ std::string normalize_nfc(std::string_view text) {
     }
     if (ascii_only) { return std::string(text); }
 
-    utf8proc_uint8_t* mapped = nullptr;
+    utf8proc_uint8_t* raw_mapped = nullptr;
     const utf8proc_ssize_t result =
         utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
-                     static_cast<utf8proc_ssize_t>(text.size()), &mapped,
+                     static_cast<utf8proc_ssize_t>(text.size()), &raw_mapped,
                      static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
+    // utf8proc allocates the buffer with malloc; owning it before the result string is built frees it
+    // when that construction throws (std::free accepts the null a failed mapping leaves).
+    const std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> mapped(raw_mapped, &std::free);
     if (result < 0) {
         throw std::invalid_argument(std::string("failed to normalize UTF-8 text as NFC: ") +
                                     utf8proc_errmsg(result));
     }
-    std::string normalized(reinterpret_cast<const char*>(mapped), static_cast<std::size_t>(result));
-    std::free(mapped);
-    return normalized;
+    return std::string(reinterpret_cast<const char*>(mapped.get()), static_cast<std::size_t>(result));
 }
 
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,

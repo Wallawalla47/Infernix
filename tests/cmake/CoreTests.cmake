@@ -205,6 +205,11 @@ infernix_add_test(infernix_tokenizer_added_tokens_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_tokenizer_added_tokens.cpp"
   LIBRARIES infernix_text infernix::json)
 
+# NFC normalization: its result, its diagnostic and the release of its buffer on allocation failure (RX-472).
+infernix_add_test(infernix_unicode_normalize_nfc_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_unicode_normalize_nfc.cpp"
+  LIBRARIES infernix_text)
+
 add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)
 set_property(TEST infernix_cuda_stack_tool_test APPEND PROPERTY LABELS cpu)
