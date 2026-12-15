@@ -90,6 +90,19 @@ py -3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35
   objects are converted from the updated checkpoint in the same formats and every other object is copied
   ([Weight conversion](weight-conversion.md)). The three published artifacts were refreshed this way.
 
+### NVIDIA's NVFP4 checkpoint
+
+[nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) (published 2026-12-14) has RadixArk's
+tensor names, shapes and ModelOpt quantization config, so the same two recipes convert it (artifacts
+`Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix` and `-NVIDIA-NVFP4-Dense8-Infernix`). Its routed experts are NVIDIA's own
+calibration (codes, block scales and input scales differ from RadixArk's; the FP32 multipliers match); its other
+tensors (but `mtp.*`, below) and its FP8 n-gram table are RadixArk's byte for byte, so its artifacts bind the existing
+FP8 volume with
+`--ngram-reuse Qwen4-35B-A3B-NVFP4-Infernix.ngram` rather than writing a second copy. The checkpoint carries the MTP
+drafter Qwen published before 2026-12-07; the published artifacts take Qwen's republished one with `--refresh mtp=`
+from a source whose index maps the `mtp.*` tensors to Qwen's BF16 shards. Against Qwen's FP8 model computed losslessly
+(the README's WikiText-2 measure), NVIDIA's experts read 0.7-2.5 % higher KL than RadixArk's on the same routes.
+
 ### The FP8 artifact (Qwen's official FP8 checkpoint)
 
 ```bat
