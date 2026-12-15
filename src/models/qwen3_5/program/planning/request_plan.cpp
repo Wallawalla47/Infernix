@@ -78,6 +78,10 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
             throw std::invalid_argument("readout token is outside the public token domain");
         }
     }
+    // Observe lists and logits capture belong to steps: without any they would be dropped (RX-441).
+    if (options.constraint.steps.empty() && (!options.constraint.observe.empty() || options.constraint.capture_logits)) {
+        throw std::invalid_argument("constraint observations need constraint steps");
+    }
     RequestConstraintPlan constraint;
     for (const std::vector<TokenId>& step : options.constraint.steps) {
         if (step.empty() || step.size() > kMaximumConstraintChoices) {

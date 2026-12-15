@@ -14,6 +14,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "runtime/engine/constraint_validation.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
@@ -154,55 +155,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         throw std::invalid_argument("readout tokens must be distinct");
     }
     const TokenConstraint& constraint = options.execution.constraint;
-    if (!constraint.empty()) {
-        if (constraint.steps.size() > kMaximumConstraintSteps) {
-            throw std::invalid_argument("constraint has more than kMaximumConstraintSteps steps");
-        }
-        if (options.execution.thinking.budget) {
-            // The budget's injected close would occupy steps the constraint owns.
-            throw std::invalid_argument("constraint cannot be combined with a thinking budget");
-        }
-        if (options.execution.thinking.loop == ReasoningLoopAction::Conclude) {
-            // So would the loop guard's.
-            throw std::invalid_argument("constraint cannot be combined with reasoning-loop conclude");
-        }
-        if (options.execution.requested_output_tokens > constraint.steps.size()) {
-            throw std::invalid_argument("constraint has fewer steps than requested output tokens");
-        }
-        std::vector<std::vector<TokenId>> sets;
-        for (const std::vector<TokenId>& step : constraint.steps) {
-            if (step.empty() || step.size() > kMaximumConstraintChoices) {
-                throw std::invalid_argument(
-                    "constraint step must permit 1 to kMaximumConstraintChoices tokens");
-            }
-            std::vector<TokenId> sorted = step;
-            std::ranges::sort(sorted);
-            if (std::ranges::adjacent_find(sorted) != sorted.end()) {
-                throw std::invalid_argument("constraint step tokens must be distinct");
-            }
-            if (step.size() > 1 && std::ranges::find(sets, step) == sets.end()) {
-                sets.push_back(step);
-            }
-        }
-        if (sets.size() > kMaximumConstraintSets) {
-            throw std::invalid_argument(
-                "constraint uses more than kMaximumConstraintSets distinct multi-token steps");
-        }
-        if (!constraint.observe.empty() && constraint.observe.size() != constraint.steps.size()) {
-            throw std::invalid_argument("constraint observe needs one list per step");
-        }
-        for (const std::vector<TokenId>& observed : constraint.observe) {
-            if (observed.size() > kMaximumObservedTokens) {
-                throw std::invalid_argument(
-                    "constraint step observes more than kMaximumObservedTokens tokens");
-            }
-            std::vector<TokenId> sorted = observed;
-            std::ranges::sort(sorted);
-            if (std::ranges::adjacent_find(sorted) != sorted.end()) {
-                throw std::invalid_argument("constraint observed tokens must be distinct");
-            }
-        }
-    }
+    runtime::validate_constraint_shape(constraint, options.execution.thinking, options.execution.requested_output_tokens);
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
         runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
@@ -967,11 +920,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             throw std::invalid_argument("readout token is outside the tokenizer domain");
         }
     }
-    for (const auto& step : resolved_options.execution.constraint.steps) {
-        if (!std::ranges::all_of(step, in_domain)) {
-            throw std::invalid_argument("constraint token is outside the tokenizer domain");
-        }
-    }
+    runtime::validate_constraint_domain(resolved_options.execution.constraint, in_domain);
     // A token constraint chooses every output step itself, the end of the turn included.
     if (!resolved_options.execution.constraint.empty()) {
         resolved_options.execution.thinking.end_turn_in_thinking = true;

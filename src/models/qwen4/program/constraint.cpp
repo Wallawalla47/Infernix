@@ -33,7 +33,13 @@ constexpr std::size_t kObserved = ops::kTokenObserveRecord;
 // [columns], records [kRecord, columns], observe [kObserve, columns], observed [kObserved, columns]
 // (all 4-byte words; columns = lanes x max width).
 std::shared_ptr<const ConstraintPlan> ProgramImpl::compile_constraint(const TokenConstraint& constraint) {
-    if (constraint.empty()) { return nullptr; }
+    if (constraint.empty()) {
+        // Observe lists and logits capture belong to steps: without any they would be dropped.
+        if (!constraint.observe.empty() || constraint.capture_logits) {
+            throw std::invalid_argument("constraint observations need constraint steps");
+        }
+        return nullptr;
+    }
     auto plan = std::make_shared<ConstraintPlan>();
     for (const std::vector<TokenId>& step : constraint.steps) {
         if (step.empty() || step.size() > kMaximumConstraintChoices) {

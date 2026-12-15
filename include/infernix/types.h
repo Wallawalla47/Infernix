@@ -1192,6 +1192,8 @@ struct TokenConstraint {
     // its Engine needs use_cuda_graph off (the engine comparison's decode arm, infernix-certify).
     bool capture_logits = false;
 
+    // No steps: the unconstrained default, which carries no observe list and no capture_logits (a request naming
+    // either without steps is refused, whatever its output budget).
     [[nodiscard]] bool empty() const noexcept { return steps.empty(); }
 };
 
