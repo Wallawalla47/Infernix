@@ -287,6 +287,7 @@ void validate(const EngineOptions& options, const std::string& label) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
         throw std::invalid_argument(label + " serves generation and causal scoring");
     }
+    validate_fixed_kv_pool(options);
     if (options.speculative.backend == SpeculativeBackend::DFlash || options.speculative.ngram_archive_bytes != 0) {
         throw std::invalid_argument("Qwen4 speculates with its MTP drafter, a DFlash2 drafter (--spec dflash2: "
                                     "the artifact's own, or --draft-model FILE) and n-gram copy proposals");

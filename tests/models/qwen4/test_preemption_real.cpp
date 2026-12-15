@@ -118,9 +118,10 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    options.max_context = 4096;
     // 40 pages of 64 tokens: both prompts bind (2 x 17 pages) but both extents (2 x 26: 1,024 +
-    // 600 tokens) do not, so the pool runs out about 190 tokens into the paired runs.
+    // 600 tokens) do not, so the pool runs out about 190 tokens into the paired runs. The context is the pool's:
+    // a fixed pool holds one request's whole context (RX-433).
+    options.max_context          = 2560;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2560);
     options.prefill_chunk        = 512;
     const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
@@ -229,7 +230,7 @@ int run_prompt_pause(const char* artifact, const char* ngram) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    options.max_context          = 4096;
+    options.max_context          = 62U * 64U; // the pool's (RX-433); the long request's 2,976 tokens fit
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(62U * 64U);
     options.prefill_chunk        = kChunk;
     const char* kv               = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
@@ -314,7 +315,7 @@ int run_penalty_pause(const char* artifact, const char* ngram) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    options.max_context                       = 4096;
+    options.max_context                       = 2560; // the pool's (RX-433)
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(2560);
     options.prefill_chunk                     = 512;
     const char* kv                            = ::infernix::test::test_env("INFERNIX_QWEN4_KV");

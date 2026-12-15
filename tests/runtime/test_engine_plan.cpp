@@ -240,7 +240,50 @@ int main() {
         failures += check(plan.ram.planned_bytes == 50 && plan.ram.left_bytes == 20, "RAM left beside the reserve");
         plan_ram_totals(plan, 90);
         failures += check(plan.ram.left_bytes == 0, "an overplanned RAM leaves nothing, not a wrapped count");
+        plan_ram_totals(plan, 70);
+        failures += check(plan.ram.left_bytes == 0, "an exact fit leaves nothing");
+        plan.ram.ram_free_bytes = ~std::uint64_t{0} - 10; // a reserve whose sum with the plan wraps
+        plan_ram_totals(plan, 50);
+        failures += check(plan.ram.left_bytes == 0, "a reserve beyond the RAM leaves nothing, not a wrapped spare");
+        plan.ram.ram_free_bytes = ~std::uint64_t{0};
+        plan_ram_totals(plan, 0);
+        failures += check(plan.ram.left_bytes == 0, "the maximal reserve leaves nothing");
         failures += check(planned_free_after_weights(100, 60, 50) == 0, "weights beyond the free memory leave none");
+    }
+
+    // ---- a fixed KV pool against the context (Qwen4's direct options) ----
+    {
+        const auto refused = [](EngineOptions options, KvCapacityMode mode, std::uint32_t tokens, std::uint32_t context,
+                                bool context_auto) {
+            options.kv_capacity.mode            = mode;
+            options.kv_capacity.explicit_tokens = tokens;
+            options.max_context                 = context;
+            options.max_context_auto            = context_auto;
+            try {
+                validate_fixed_kv_pool(options);
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        const EngineOptions base;
+        failures += check(refused(base, KvCapacityMode::Explicit, 1024, 4096, false),
+                          "a fixed pool smaller than the context is refused");
+        failures += check(!refused(base, KvCapacityMode::Explicit, 4096, 4096, false), "an equal pool is accepted");
+        failures += check(!refused(base, KvCapacityMode::Explicit, 8192, 4096, false), "a larger pool is accepted");
+        failures += check(!refused(base, KvCapacityMode::Explicit, 1024, 4096, true),
+                          "an automatic context is capped by the pool, not refused");
+        failures += check(!refused(base, KvCapacityMode::Automatic, 0, 4096, false), "an automatic pool is not judged");
+        constexpr std::uint32_t kMost = ~std::uint32_t{0};
+        failures += check(!refused(base, KvCapacityMode::Explicit, kMost, kMost, false),
+                          "the largest pool is accepted");
+        failures += check(kv_pool_page_groups(kMost, 64) == 67108864U, "the largest pool's page count is not wrapped");
+        failures += check(kv_pool_page_groups(1024, 64) == 16U && kv_pool_page_groups(4096, 64) == 64U &&
+                              kv_pool_page_groups(4097, 64) == 65U,
+                          "a pool's pages round up");
+        bool beyond = false;
+        try {
+            (void)kv_pool_page_groups(std::uint64_t{kMost} * 64U + 1U, 64);
+        } catch (const std::invalid_argument&) { beyond = true; }
+        failures += check(beyond, "a page count beyond 32 bits is refused, not truncated");
     }
 
     // ---- the largest --max-context: the boundary a start's own resolution draws ----

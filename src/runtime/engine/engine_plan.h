@@ -90,6 +90,15 @@ void plan_refuse(EnginePlan& plan, std::string refusal);
 // beside it and the reserve.
 void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept;
 
+// The page groups a KV pool of `tokens` takes, in wide arithmetic; std::invalid_argument when the count does not
+// fit 32 bits (the layout's page counts are).
+[[nodiscard]] std::uint32_t kv_pool_page_groups(std::uint64_t tokens, std::uint32_t page_tokens);
+
+// A fixed KV pool (--kv-capacity N) is shared by the lanes and holds at least one request's whole context: refused
+// when smaller than an explicit --max-context (an automatic context is capped by the pool instead), and when its
+// page count is not representable. Qwen4's direct options; the other models check the same in their own starts.
+void validate_fixed_kv_pool(const EngineOptions& options);
+
 // The largest context in [1, upper] that `fits`, by bisection from `hint`; a context the options cannot
 // take may throw std::invalid_argument (not fitting). The search starts at `hint` (the context asked
 // for), so a smallest context the planner refuses for other reasons does not hide the answer. Empty when

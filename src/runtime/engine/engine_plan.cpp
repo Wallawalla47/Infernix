@@ -1,9 +1,11 @@
 #include "runtime/engine/engine_plan.h"
 
+#include "core/paged_kv_cache.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/expert_offload/memory_plan.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -105,8 +107,26 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
 
 void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept {
     plan.ram.planned_bytes   = planned;
-    const std::uint64_t used = plan.ram.ram_free_bytes + planned;
-    plan.ram.left_bytes      = plan.ram.available_bytes > used ? plan.ram.available_bytes - used : 0;
+    // Subtract the reserve, then the plan, each with a zero floor: their sum can wrap.
+    const std::uint64_t after_reserve =
+        plan.ram.available_bytes > plan.ram.ram_free_bytes ? plan.ram.available_bytes - plan.ram.ram_free_bytes : 0;
+    plan.ram.left_bytes = after_reserve > planned ? after_reserve - planned : 0;
+}
+
+std::uint32_t kv_pool_page_groups(std::uint64_t tokens, std::uint32_t page_tokens) {
+    const std::uint64_t pages = page_tokens == 0 ? 0 : tokens / page_tokens + (tokens % page_tokens != 0 ? 1 : 0);
+    if (pages > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("the KV pool's page count does not fit 32 bits");
+    }
+    return static_cast<std::uint32_t>(pages);
+}
+
+void validate_fixed_kv_pool(const EngineOptions& options) {
+    if (options.kv_capacity.mode != KvCapacityMode::Explicit) { return; }
+    if (!options.max_context_auto && options.kv_capacity.explicit_tokens < options.max_context) {
+        throw std::invalid_argument("kv_capacity must hold one request's whole context (max_context)");
+    }
+    (void)kv_pool_page_groups(options.kv_capacity.explicit_tokens, static_cast<std::uint32_t>(kPagedKVPageSize));
 }
 
 std::optional<std::uint32_t> largest_fitting_context(std::uint32_t upper, std::uint32_t hint,

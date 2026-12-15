@@ -2,6 +2,9 @@
 
 #include "models/qwen4/program/program_impl.h"
 
+#include <limits>
+#include <stdexcept>
+
 namespace infernix::models::qwen4::detail {
 
 DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& config, std::int32_t public_tokens) {
@@ -114,8 +117,11 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     d.io_rows       = std::max(2 * d.lanes, d.tree_paths);
     d.columns       = std::max(d.chunk, d.lanes * d.max_width);
     d.pages_per_row = (dim(o.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-    const auto kv_tokens = o.kv_capacity_tokens != 0 ? o.kv_capacity_tokens : o.max_context * o.max_concurrency;
-    d.kv_pages      = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    // Page counts in wide arithmetic: the token sum and its rounding overflow 32 bits at the largest options.
+    const std::uint64_t kv_tokens = o.kv_capacity_tokens != 0
+                                        ? std::uint64_t{o.kv_capacity_tokens}
+                                        : std::uint64_t{o.max_context} * o.max_concurrency;
+    std::uint64_t kv_pages_wide   = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
     const std::int32_t lanes = d.lanes, W = d.max_width;
     // The fork is a decode and verification question: those calls keep a block-FP8 bank's exact route whatever the
     // prompt fast paths (Forward::expert_wide_a16: expert-fp8-pair and --a8-activations change prompt calls only),
@@ -127,15 +133,19 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     d.verify_columns = verify_columns(o, d, lanes);
     d.round_columns  = round_columns(o, d, lanes);
     // One copy-on-write page per lane, so a whole-extent resume always fits (design §19.3.1).
-    if (o.prefix_cache) { d.kv_pages += static_cast<std::uint32_t>(lanes); }
+    if (o.prefix_cache) { kv_pages_wide += static_cast<std::uint32_t>(lanes); }
     // A tree round's side rows write their columns into copies of the row's last pages: two per side row (a
     // round's max_width <= 16 columns span at most two 64-position pages).
     d.tree_pages = d.tree_paths > 1 ? 2U * static_cast<std::uint32_t>(d.tree_paths - 1) : 0U;
-    d.kv_pages += d.tree_pages;
-    if (top_up_pages != 0) {
-        d.kv_floor_pages = d.kv_pages;
-        d.kv_pages += top_up_pages;
+    kv_pages_wide += d.tree_pages;
+    const std::uint64_t floor_pages_wide = kv_pages_wide;
+    kv_pages_wide += top_up_pages;
+    // Before any slot or byte count is computed from them.
+    if (kv_pages_wide > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("the KV pool's page count does not fit 32 bits");
     }
+    d.kv_pages = static_cast<std::uint32_t>(kv_pages_wide);
+    if (top_up_pages != 0) { d.kv_floor_pages = static_cast<std::uint32_t>(floor_pages_wide); }
     const std::size_t width = c.residual_width(), di = c.qsa.index_head_dim, r = c.qsa.compress_ratio;
 
     // Recurrent state: one slot per lane; the PLE history; one QSA tail slab per attention
