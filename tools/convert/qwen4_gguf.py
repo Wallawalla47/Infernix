@@ -154,10 +154,14 @@ def _metadata_checks(store: GgufStore, config: dict, rows: int) -> None:
         raise ValueError(f"{store.path}: GGUF architecture {m.get('general.architecture')!r} is not qwen4exp")
     # llama.cpp appends a checkpoint's NextN (MTP) layers after the trunk and counts them in block_count
     # (nextn_predict_layers); they are not imported (the mtp component reads the checkpoint's own).
+    # Both counts must be GGUF integer fields: the raw parser returns a Boolean field as bool (an int subclass) and a
+    # floating-point one as float, neither of which is a layer count.
     nextn = m.get("qwen4exp.nextn_predict_layers", 0)
-    if not isinstance(nextn, int) or nextn < 0 or m.get("qwen4exp.block_count") != config["num_hidden_layers"] + nextn:
-        raise ValueError(f"{store.path}: qwen4exp.block_count = {m.get('qwen4exp.block_count')!r} with "
-                         f"nextn_predict_layers = {nextn!r}; the checkpoint config has {config['num_hidden_layers']} layers")
+    blocks = m.get("qwen4exp.block_count")
+    if (type(nextn) is not int or nextn < 0 or type(blocks) is not int
+            or blocks != config["num_hidden_layers"] + nextn):
+        raise ValueError(f"{store.path}: qwen4exp.block_count = {blocks!r} with nextn_predict_layers = {nextn!r} "
+                         f"(both integer fields); the checkpoint config has {config['num_hidden_layers']} layers")
     expected = {
         "qwen4exp.embedding_length": config["hidden_size"],
         "qwen4exp.attention.head_count": config["num_attention_heads"],

@@ -23,9 +23,10 @@ CONFIG = {
 U32, U64, ARRAY = gguf.GGUFValueType.UINT32, gguf.GGUFValueType.UINT64, gguf.GGUFValueType.ARRAY
 
 
-def _gguf(path, block_count: int, nextn: int | None) -> int:
+def _gguf(path, block_count: int | float, nextn: int | bool | float | None) -> int:
     """A metadata-only qwen4exp GGUF that agrees with CONFIG except, possibly, in its block count; returns the
-    n-gram table's row count."""
+    n-gram table's row count. Integer counts are UINT32 fields; a bool or float count is written as a Boolean or
+    FLOAT32 field."""
     c = CONFIG
     spec = qwen4.ngram_config(c)
     sizes, offsets, padded = head_tables(spec, 0)
@@ -46,7 +47,12 @@ def _gguf(path, block_count: int, nextn: int | None) -> int:
     if nextn is not None:
         scalars["nextn_predict_layers"] = nextn
     for key, value in scalars.items():
-        writer.add_uint32(f"qwen4exp.{key}", value)
+        if isinstance(value, bool):
+            writer.add_bool(f"qwen4exp.{key}", value)
+        elif isinstance(value, float):
+            writer.add_float32(f"qwen4exp.{key}", value)
+        else:
+            writer.add_uint32(f"qwen4exp.{key}", value)
     writer.add_key_value("qwen4exp.ple.layers", [c["ple_layer_ids"][0] - 1], ARRAY, sub_type=U32)
     writer.add_key_value("qwen4exp.ple.layer_multipliers", layer_multipliers(spec, 0), ARRAY, sub_type=U64)
     writer.add_key_value("qwen4exp.ple.head_vocab_sizes", sizes, ARRAY, sub_type=U32)
@@ -65,7 +71,11 @@ def test_the_trunk_is_block_count_less_the_nextn_layers(tmp_path, block_count, n
         _metadata_checks(store, CONFIG, rows)
 
 
-@pytest.mark.parametrize("block_count, nextn", [(49, None), (49, 0), (50, 1), (48, 1), (47, None)])
+@pytest.mark.parametrize("block_count, nextn", [
+    (49, None), (49, 0), (50, 1), (48, 1), (47, None),
+    # Counts must be integer fields: a Boolean true is not one NextN layer, nor a float a block count (RX-324).
+    (49, True), (49, 1.0), (49.0, 1), (48.0, None),
+])
 def test_another_block_count_is_refused(tmp_path, block_count, nextn):
     rows = _gguf(tmp_path / "model.gguf", block_count, nextn)
     with GgufStore([tmp_path / "model.gguf"]) as store, pytest.raises(ValueError, match="block_count"):
