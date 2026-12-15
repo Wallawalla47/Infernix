@@ -712,6 +712,9 @@ bool SsdTier::poll(PrefixCacheIndex& index) {
 
 SsdTier::Promotion SsdTier::promote(PrefixCacheIndex& index, SnapshotRef snapshot) {
     apply(index);
+    // The quote was chosen before this call: a failed read applied just now (this snapshot's own, or one on its
+    // path) may have dropped it with its dependents (§9.4). That is a miss, not a stale reference.
+    if (!index.valid(snapshot)) { return Promotion::Unavailable; }
     for (const auto& [tag, job] : jobs_) {
         if (job->promotion && job->job.snapshot == snapshot) { return Promotion::Pending; }
     }

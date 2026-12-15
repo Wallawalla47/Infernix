@@ -387,24 +387,34 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
                 c.restore_bytes -= image_layout_.image_bytes;
             }
         }
-        const pc::AdmissionChoice choice = index.choose(match, n);
-        std::vector<std::uint32_t> frontiers;
-        for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
         // The shared rules (runtime/prefix_cache/source_policy.h): a resumed request takes its deepest state,
         // its pause's own capture when that is cached, which leaves nothing to replay (a shallower one would
         // replay the tokens past it with prefill arithmetic); a fresh one the cost model's choice, and a
-        // source that fits now in its place only within a prefill chunk of it.
-        const std::vector<std::size_t> order = pc::source_order(match, choice.candidate, resumed);
-        const std::uint32_t preferred = order.empty() ? 0U : match.candidates[order.front()].frontier;
+        // source that fits now in its place only within a prefill chunk of it. Rebuilt when a landing dropped
+        // candidates (as the Qwen3.5 hybrid's), so the preference never names a source that is gone.
+        std::vector<std::uint32_t> frontiers;
+        std::vector<std::size_t> order;
+        std::uint32_t preferred = 0;
+        const auto rank_sources = [&] {
+            const pc::AdmissionChoice choice = index.choose(match, n);
+            frontiers.clear();
+            for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
+            order     = pc::source_order(match, choice.candidate, resumed);
+            preferred = order.empty() ? 0U : match.candidates[order.front()].frontier;
+        };
+        rank_sources();
         // `require_fit` false: the candidate is returned with its need even when it does not fit now.
         // `only_preferred`: the first candidate alone.
+        // Each candidate is read only while its snapshot is in the index: another request's failed SSD read lands
+        // inside an earlier candidate's promote (or the drain below) and drops it (source_policy.h).
         const auto select = [&](bool require_fit = true, bool only_preferred = false) -> std::optional<PrefixSelection> {
-        for (const std::size_t i : order) {
-            const pc::MatchCandidate& c = match.candidates[i];
-            if (only_preferred && i != order.front()) { break; }
+        const std::span<const std::size_t> walk =
+            std::span<const std::size_t>(order).first(only_preferred && !order.empty() ? 1U : order.size());
+        bool waiting = false; // a quote started a read: the walk ends
+        return pc::first_live_source(index, match, walk, [&](const pc::MatchCandidate& c) -> std::optional<PrefixSelection> {
             if (require_fit && !resumed &&
                 !pc::may_stand_in(c.frontier, preferred, false, static_cast<std::uint32_t>(chunk_))) {
-                continue;
+                return std::nullopt;
             }
             PrefixSelection s;
             s.snapshot = c.snapshot;
@@ -432,23 +442,23 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             // Without require_fit, a source only the whole pool holds (the other residents' pages too).
             if (!fits(s) && (require_fit || static_cast<std::uint64_t>(s.need) >
                                                 static_cast<std::uint64_t>(pool_->capacity_pages()) + kv_grow_pages())) {
-                continue;
+                return std::nullopt;
             }
             if (c.ssd_bytes != 0) {
                 // Part of it is only on the SSD tier (hybrid-prefix-cache-spec §5.7). A binding takes
                 // only what is above it (its quote promoted the source); a quote starts the read and
                 // the request waits for it. The cost model already weighed the read.
-                if (lane != kNoLane) { continue; }
+                if (lane != kNoLane) { return std::nullopt; }
                 const pc::SsdTier::Promotion promotion = prefix_->promote(c.snapshot);
                 if (promotion == pc::SsdTier::Promotion::Pending) {
                     prefix_ssd_wait_ = true;
+                    waiting          = true;
                     return std::nullopt;
                 }
-                if (promotion == pc::SsdTier::Promotion::Unavailable) { continue; }
+                if (promotion == pc::SsdTier::Promotion::Unavailable) { return std::nullopt; }
             }
             return planned(std::move(s));
-        }
-        return std::nullopt;
+        }, [&] { return waiting; });
         };
         // A resumed request's binding reports a shortage for its deepest state instead of taking a shallower
         // one that fits beside the other residents now: the Engine reclaims for it or it waits.
@@ -458,6 +468,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             // Blocks pinned only by in-flight Host writes become evictable once those land: a cached
             // source is not given up for the root while a finished lane's writes land.
             prefix_->drain();
+            if (pc::erase_dropped_candidates(index, match)) { rank_sources(); }
             if (std::optional<PrefixSelection> s = select(!resumed)) { return s; }
             if (prefix_ssd_wait_) { return std::nullopt; }
         }

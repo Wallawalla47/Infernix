@@ -74,7 +74,8 @@ public:
         Pending,     // reads are in flight, or the Host tier has no room only while write-backs are in flight
                      // (their entries are pinned until they land, then clean): quote it again once poll
                      // reports a landing
-        Unavailable, // the Host tier cannot take it now, and no write-back would change that
+        Unavailable, // the Host tier cannot take it now, and no write-back would change that; or a failed read
+                     // dropped the source (it is gone from the index)
     };
 
     // `host_slab(id)` is the address of Host slab `id` (4 KiB-aligned); a slab under a transfer stays

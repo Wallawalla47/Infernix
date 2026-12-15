@@ -7,6 +7,7 @@
 #include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/persist_file.h"
 #include "runtime/prefix_cache/prefix_index.h"
+#include "runtime/prefix_cache/source_policy.h"
 #include "runtime/prefix_cache/ssd_tier.h"
 #include "runtime/prefix_cache/fp32_row_codec.h"
 
@@ -405,6 +406,128 @@ void test_kept_restart(const std::filesystem::path& directory) {
                 "the changed slab fails the promotion");
         require(!index.valid(snapshot), "the snapshot whose bytes changed is gone");
         index.check_invariants();
+    }
+}
+
+// A source quoted for promotion after a failed read dropped its entry (§5.7, §9.4). A tap and an endpoint on one
+// path are saved SSD-only; the endpoint's slab then changes on the drive. The endpoint's promotion starts and
+// its read fails; the next quote applies that failure first (as prefix_select's candidates, chosen before, do),
+// so the source it names is already gone: the entry or the tap that rode on its path. That is a clean miss
+// (Unavailable, the request goes on with a shallower source or none), never a logic error.
+void test_stale_promotion_quote(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path kept = directory / "kept.bin";
+    const std::filesystem::path file = directory / "cache.bin";
+    const PrefixIndexConfig c        = config(4);
+    std::uint32_t damaged_slab       = kNoId;
+    std::vector<TokenId> prompt;
+    {
+        Backend backend;
+        PrefixCacheIndex index(c, backend);
+        SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, false, kept);
+        const Conversation a = publish(index, backend, 93, 2, 1);
+        prompt               = a.tokens;
+        prompt.push_back(7); // a prompt that continues the conversation: both snapshots lie below it
+        std::vector<HostImageReservation> reservations;
+        for (;;) {
+            (void)tier.poll(index);
+            settle(tier, index);
+            auto image = index.reserve_host_image(false, kAny);
+            if (!image) { break; }
+            reservations.push_back(std::move(*image));
+        }
+        for (HostImageReservation& reservation : reservations) { index.release_host_image(std::move(reservation)); }
+        require(index.snapshot(a.endpoint).host == CopyState::Absent && index.snapshot(a.tap).host == CopyState::Absent &&
+                    index.snapshot(a.endpoint).ssd == CopyState::Resident && index.snapshot(a.tap).ssd == CopyState::Resident,
+                "the tap and the endpoint are SSD-only");
+        damaged_slab = index.snapshot(a.endpoint).ssd_slabs[0];
+        tier.drain(index);
+        const PersistResult saved = save_prefix_cache(index, test_binding(backend, tier, c.image_slabs), file, "fp", {});
+        require(saved.ok && saved.ssd_snapshots == 2, "both are saved by reference (" + saved.message + ")");
+    }
+    {
+        std::fstream damage(kept, std::ios::in | std::ios::out | std::ios::binary);
+        damage.seekp(static_cast<std::streamoff>(damaged_slab) * static_cast<std::streamoff>(kSlabBytes));
+        const std::vector<char> junk(4096, 'x');
+        damage.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+        require(static_cast<bool>(damage), "the slab is changed for the test");
+    }
+    for (const int variant : {0, 1, 2}) {
+        const bool dependent = variant == 1;
+        Backend backend;
+        PrefixCacheIndex index(c, backend);
+        SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, false, kept);
+        const PersistResult loaded = load_prefix_cache(index, test_binding(backend, tier, c.image_slabs), file, "fp", {});
+        require(loaded.ok && loaded.ssd_snapshots == 2, "both come back (" + loaded.message + loaded.ssd_message + ")");
+        std::vector<NodeRef> nodes;
+        std::vector<SnapshotRef> snapshots;
+        index.collect_persistable(nodes, snapshots, true);
+        require(snapshots.size() == 2, "the restored index holds both");
+        SnapshotRef endpoint = snapshots[0], tap = snapshots[1];
+        if (index.snapshot(endpoint).kind != SnapshotKind::Endpoint) { std::swap(endpoint, tap); }
+        require(index.snapshot(endpoint).kind == SnapshotKind::Endpoint && index.snapshot(tap).kind == SnapshotKind::Tap,
+                "an endpoint and a tap");
+        require(index.snapshot(endpoint).host == CopyState::Absent && index.snapshot(tap).host == CopyState::Absent,
+                "both are SSD-only");
+        if (variant == 2) {
+            // The families' walk (Qwen4 prefix_select): the match is made first; another request's promotion of the
+            // endpoint is in flight and its read fails while no one polls. The endpoint is the first candidate, so
+            // its quote applies the failure, which drops the tap the walk reaches next: it reads the snapshot's
+            // kind before quoting it, so it must not reach a dropped candidate.
+            const std::vector<std::uint64_t> hashes = block_lookup_hashes(prompt, {});
+            MatchResult match = index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()));
+            require(match.candidates.size() == 2 && match.candidates[0].ssd_bytes != 0 && match.candidates[1].ssd_bytes != 0,
+                    "the match offers both SSD-only sources");
+            const AdmissionChoice choice = index.choose(match, static_cast<std::uint32_t>(prompt.size()));
+            const std::vector<std::size_t> order = source_order(match, choice.candidate, false);
+            require(order.size() == 2 && match.candidates[order.front()].snapshot == endpoint,
+                    "the endpoint is tried first");
+            require(tier.promote(index, endpoint) == SsdTier::Promotion::Pending, "another request promotes the endpoint");
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            bool waiting = false;
+            std::optional<SnapshotRef> chosen;
+            try {
+                chosen = first_live_source(
+                    index, match, order,
+                    [&](const MatchCandidate& candidate) -> std::optional<SnapshotRef> {
+                        (void)index.snapshot(candidate.snapshot).kind;
+                        const SsdTier::Promotion promotion = tier.promote(index, candidate.snapshot);
+                        if (promotion == SsdTier::Promotion::Pending) {
+                            waiting = true;
+                            return std::nullopt;
+                        }
+                        if (promotion == SsdTier::Promotion::Unavailable) { return std::nullopt; }
+                        return candidate.snapshot;
+                    },
+                    [&] { return waiting; });
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("the walk reaches a dropped candidate: ") + error.what());
+            }
+            require(!chosen && !waiting, "no source: the request goes on as a miss");
+            require(erase_dropped_candidates(index, match) && match.candidates.empty(), "the dropped candidates are erased");
+            require(!erase_dropped_candidates(index, match), "nothing more to erase");
+            require(tier.counters().read_failures == 1 && !tier.busy(), "one failed read, nothing left in flight");
+            index.check_invariants();
+            tier.drain(index);
+            continue;
+        }
+        require(tier.promote(index, endpoint) == SsdTier::Promotion::Pending, "the endpoint's promotion starts");
+        // Its read ends (and fails) while no one polls: only the next quote applies it.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const SnapshotRef quoted = dependent ? tap : endpoint;
+        SsdTier::Promotion promotion = SsdTier::Promotion::Pending;
+        try {
+            promotion = tier.promote(index, quoted);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("a quote after a failed read throws: ") + error.what());
+        }
+        require(promotion == SsdTier::Promotion::Unavailable, "the dropped source is a miss");
+        require(tier.counters().kept_slab_mismatches == 1 && tier.counters().read_failures == 1,
+                "the changed slab failed the promotion");
+        require(!index.valid(endpoint) && !index.valid(tap), "the endpoint and the tap on its path are gone");
+        require(!tier.promoting() && !tier.busy(), "nothing is left in flight");
+        index.check_invariants();
+        tier.drain(index);
     }
 }
 
@@ -1296,6 +1419,7 @@ int main() {
         test_refused_codec_posts(directory / "refused-codec");
         test_packed_partial(directory / "partial");
         test_kept_restart(directory / "kept");
+        test_stale_promotion_quote(directory / "stale-quote");
         test_room_wait(directory / "room");
         test_idle_retry(directory / "retry");
         test_refused_submit(directory / "refused");

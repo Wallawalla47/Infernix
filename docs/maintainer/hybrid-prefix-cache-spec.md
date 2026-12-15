@@ -743,7 +743,11 @@ promoted before it binds:
 - The SSD copies stay after a promotion (an inclusive tier): when those blocks leave the Host tier
   again nothing is written.
 - A failed read frees the Host slabs and drops the SSD copies it read (an entry left with no copy
-  goes with its subtree, §9.4); the request is quoted again.
+  goes with its subtree, §9.4); the request is quoted again. A quote for a source such a failure
+  dropped meanwhile (the failure lands inside the quote's own call, after the source was chosen) is
+  Unavailable: a miss, so the request takes another source or none. The families' candidate walks
+  (`first_live_source`, `erase_dropped_candidates`, source_policy.h) skip a candidate whose snapshot such
+  a landing (a promote, a drain) dropped, as a snapshot's path blocks go with it.
 
 RAM and writes:
 

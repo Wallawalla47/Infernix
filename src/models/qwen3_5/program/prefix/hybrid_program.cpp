@@ -475,6 +475,11 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     // (its own prefetch among them) on each admission pass, stalling the residents' decode.
     if (!selected && hybrid_->transfers_pending() && select(true)) {
         hybrid_->drain();
+        // The landings may have failed another request's SSD read and dropped candidates (source_policy.h).
+        if (pc::erase_dropped_candidates(index, match)) {
+            order     = pc::source_order(match, index.choose(match, n).candidate, resume != nullptr);
+            preferred = order.empty() ? 0U : match.candidates[order.front()].frontier;
+        }
         selected = select(false);
     }
     // Otherwise the preferred source is offered even when it does not fit beside the residents now:
@@ -500,8 +505,11 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
             return {};
         }
         if (promotion == pc::SsdTier::Promotion::Unavailable) {
-            // The Host tier cannot take it now: the best source above the SSD serves instead.
-            std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.ssd_bytes != 0; });
+            // The Host tier cannot take it now, or a failed read dropped it: the best source above the SSD serves
+            // instead (the quote's landings may have dropped others too).
+            std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
+                return c.ssd_bytes != 0 || !index.valid(c.snapshot);
+            });
             order     = pc::source_order(match, index.choose(match, n).candidate, resume != nullptr);
             preferred = order.empty() ? 0U : match.candidates[order.front()].frontier;
             selected  = select(false);

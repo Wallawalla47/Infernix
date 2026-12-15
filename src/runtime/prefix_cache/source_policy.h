@@ -3,6 +3,8 @@
 #include "infernix/types.h"
 #include "runtime/prefix_cache/prefix_index.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -33,6 +35,34 @@ namespace infernix::runtime::prefix_cache {
                                           bool resumed, std::uint32_t prefill_chunk) noexcept {
     return resumed ? candidate_frontier == preferred_frontier
                    : static_cast<std::uint64_t>(candidate_frontier) + prefill_chunk >= preferred_frontier;
+}
+
+// A match is a plain list of refs, and several calls on the way to a source land SSD transfers (poll, drain,
+// SsdTier::promote): a failed read drops its entries and, with each block, every snapshot anchored below it
+// (§5.7, §9.4), whichever request quoted them. A candidate's snapshot may therefore be gone by the time the walk
+// reaches it; its path blocks are its snapshot's ancestors, so they go with it and are never gone alone. The
+// walks below read a candidate only while its snapshot is in the index.
+
+// Erases the candidates whose snapshot is gone from the index; true when any was. For a caller that rebuilds its
+// choice (index.choose, source_order) after a landing.
+inline bool erase_dropped_candidates(const PrefixCacheIndex& index, MatchResult& match) {
+    return std::erase_if(match.candidates, [&](const MatchCandidate& c) { return !index.valid(c.snapshot); }) != 0;
+}
+
+// The candidates of `order` in turn, those whose snapshot is gone skipped: `visit(candidate)` returns the chosen
+// source (an optional) or nothing to go on; `stop()` ends the walk with nothing chosen (a quote waiting for a read).
+// A visit may land transfers (promote), so each candidate is checked when reached, not when the match was made.
+template <class Visit, class Stop>
+[[nodiscard]] auto first_live_source(const PrefixCacheIndex& index, const MatchResult& match,
+                                     std::span<const std::size_t> order, Visit&& visit, Stop&& stop)
+    -> decltype(visit(match.candidates.front())) {
+    for (const std::size_t i : order) {
+        const MatchCandidate& candidate = match.candidates[i];
+        if (!index.valid(candidate.snapshot)) { continue; }
+        if (auto chosen = visit(candidate)) { return chosen; }
+        if (stop()) { break; }
+    }
+    return std::nullopt;
 }
 
 // Extends a prompt's lookup keys (one hash per full block, `extras` empty or one per block) over the
