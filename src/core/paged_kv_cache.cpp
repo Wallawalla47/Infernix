@@ -703,6 +703,34 @@ TransferWork DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPage
     return device_copy_work(1);
 }
 
+void DeviceKVPagePool::read_page(DeviceKVPageHandle page, std::vector<std::byte>& into, cudaStream_t stream) const {
+    const std::int32_t index = physical_index(page);
+    const bool page_major    = spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor;
+    // A page-major plane holds a page in nb[3] bytes; a head-major one in ne[3] rows (one a head) of nb[2] bytes,
+    // nb[3] apart.
+    const auto page_bytes = [&](const Tensor& plane) {
+        return page_major ? static_cast<std::size_t>(plane.nb[3])
+                          : static_cast<std::size_t>(plane.nb[2]) * static_cast<std::size_t>(plane.ne[3]);
+    };
+    std::size_t total = 0;
+    for (const Tensor& plane : planes_) { total += page_bytes(plane); }
+    into.resize(total);
+    std::size_t at = 0;
+    for (const Tensor& plane : planes_) {
+        const auto* base = static_cast<const unsigned char*>(plane.data);
+        if (page_major) {
+            CUDA_CHECK(cudaMemcpyAsync(into.data() + at, base + static_cast<std::int64_t>(index) * plane.nb[3],
+                                       plane.nb[3], cudaMemcpyDeviceToHost, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpy2DAsync(into.data() + at, plane.nb[2], base + static_cast<std::int64_t>(index) * plane.nb[2],
+                                         plane.nb[3], plane.nb[2], static_cast<std::size_t>(plane.ne[3]),
+                                         cudaMemcpyDeviceToHost, stream));
+        }
+        at += page_bytes(plane);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
 TransferWork DeviceKVPagePool::copy_pages(std::span<const std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> pairs,
                                           cudaStream_t stream) const {
     if (pairs.empty()) { return {}; }

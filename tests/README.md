@@ -1029,30 +1029,47 @@ and MTP on the NVFP4 27B, and DFlash at two streams on the 35B-A3B. On Qwen3.8-F
 `infernix_qwen4_ngram_tree_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2`
 for its DFlash2 section) runs both arms with the copy and tree choice overridden
 (`testing::set_ngram_policy_override`: copies to a two-path tree's depth, every eligible tree), as
-the cost policy rarely verifies a tree on an offloaded artifact, and checks the path-row trees
-against the lossless route instead: each arm's
-stream scored on its own prefix, the tree arm may have at most two more tokens than the chain arm
-whose regret exceeds 1 nat, and none above 5 nats (FP4-Local's fast route flips near-ties of up to
-2.2 nats between verification widths, beyond the 1.5-nat bound). With `INFERNIX_QWEN4_DFLASH2` it also runs DFlash2
-trees (`--draft-tree-nodes`, path rows) without copies against DFlash2 chains under the same criteria: a fixed block of
-`INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7, two paths of 8, with the experts in VRAM; 3 with offloaded experts) and `--draft-tokens auto` (up
-to three paths), each verifying every eligible tree (`testing::set_neural_tree_policy`); trees enabled but never chosen
-must give the chain arm's streams token for token; and a seeded sampled tree arm (temperature 0.8) must verify trees and
-accept side branches, its mean regret reported beside a sampled chain arm's. An offloaded artifact (Flash-Next) verifies
-at most 8 columns in a tree round and the Engine refuses a fixed block past 3 beside `--draft-tree-nodes` there, so the
-test takes 3 drafts (two paths of 4) on it; `INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` runs the DFlash2 tree sections alone.
-`INFERNIX_QWEN4_TREE_CHECK=1` (resident experts) runs the path-row check
-instead (`testing::set_path_row_check`): every tree round first verifies each path as a one-row call of its W
-columns and again padded to the tree call's R x W columns. Each tree row must equal its path's padded call bit for
-bit, a side row's columns shared with row 0 must equal row 0's, and a greedy row's emitted tokens must be the greedy
-walk of the call's own logits. It reports how far the W-column calls differ (the fast route's verification
-arithmetic depends on a call's column count: on the Qwen4-35B Dense8 most columns move by more than a logit and a
-few near-ties flip), the promoted records (GDN, QSA, PLE, drafter inputs) against the accepted path's W-column call,
-and the first difference of each stream from its chain arm with the tree rounds near it (n-gram trees; DFlash2 trees
-at one and four lanes, and with `--draft-tokens auto`); `INFERNIX_QWEN4_TREE_CHECK=auto` runs that arm alone. `INFERNIX_QWEN4_TREE_COSTS=1` (resident experts, a quiet GPU) times a 7-draft DFlash2 chain
-arm against arms verifying every eligible tree with their shapes' CUDA Graphs and launched eagerly
-(`testing::set_tree_capture`), two repetitions in rotating order, and reports decode time per round and tokens per
-second; the captured and eager tree arms must give the same tokens.
+the cost policy rarely verifies a tree on an offloaded artifact. A tree arm's stream leaves its chain arm's where the
+arms' verification widths flip one of the route's near-ties, and from there each is a decoding of the route along its
+own text, so the test separates a tree error from the route's own tokens by checks that do not depend on where that
+text goes:
+
+- **Path-row check** (`testing::set_path_row_check`, every tree round of every tree arm). From the tree call's own data,
+  on every artifact: a greedy row's emitted tokens are the greedy walk of the tree over the call's logits (the gather
+  and the acceptance); side rows' columns shared with row 0 give row 0's bits (the same tokens in the same call:
+  offloaded experts' cache and CPU service serve both alike); the promoted one-row round's records (GDN, QSA, PLE,
+  drafter inputs) are the accepted row's as the tree call left them, and after a side branch the lane's pages are the
+  row's own, bit for bit. With resident experts (no CPU miss service) every tree round also first verifies each path as
+  a one-row call of its W columns and again padded to the tree call's R x W columns: each tree row must equal its path's
+  padded call bit for bit. It reports how far the W-column calls differ (the fast route's verification arithmetic
+  depends on a call's column count: on the Qwen4-35B Dense8 most columns move by more than a logit and a few near-ties
+  flip) and the promoted records against them. Offloaded experts take none of those calls: they would move the expert
+  cache, and an expert the CPU computes gives other bits than the GPU's.
+- **Regret** (the lossless route scores each stream on its own prefix), over each stream's answer: the request
+  generates 600 tokens with its stops off (the raw prompt has no chat template, so the model first closes the prompt's
+  turn with `<|im_end|>`), and the answer ends at its first `<|endoftext|>` (about 560 tokens). The tree arm's answer
+  may have at most two more tokens whose regret exceeds 1 nat than the most any chain arm of the run has, and none above
+  5 nats from its first difference with its chain arm on. Tokens after the answer carry none, and their logits move by
+  several nats with the rounds' widths alone, so each stream's worst regret there is reported, not judged. The first
+  difference is printed with the tree rounds near it.
+- **Engagement**: the free-running tree arms must verify trees. A copy meets its other source at the first edit only
+  (after it the followed version's match is the longer and leads the tree), so side branches are required on 14
+  anchored requests instead: for each edit, a version pair differing there alone, the copy already written up to the
+  edit's line, asked for version 1 and for version 2.
+
+With `INFERNIX_QWEN4_DFLASH2` it also runs DFlash2 trees (`--draft-tree-nodes`, path rows) without copies against
+DFlash2 chains under the same criteria: a fixed block of `INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7, two paths of 8,
+with the experts in VRAM; 3 with offloaded experts) and `--draft-tokens auto` (up to three paths), each verifying every
+eligible tree (`testing::set_neural_tree_policy`) and taking side branches; the cost policy; two requests at once in a
+four-lane Engine; trees enabled but never chosen must give the chain arm's streams token for token; and a seeded
+sampled tree arm (temperature 0.8) must verify trees and accept side branches, its mean regret reported beside a
+sampled chain arm's. An offloaded artifact (Flash-Next) verifies at most 8 columns in a tree round and the Engine
+refuses a fixed block past 3 beside `--draft-tree-nodes` there, so the test takes 3 drafts (two paths of 4) on it;
+`INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` runs the DFlash2 tree sections alone. `INFERNIX_QWEN4_TREE_COSTS=1` (resident
+experts, a quiet GPU) times a 7-draft DFlash2 chain arm against arms verifying every eligible tree with their shapes'
+CUDA Graphs and launched eagerly (`testing::set_tree_capture`, without the path-row check), two repetitions in rotating
+order, and reports decode time per round and tokens per second; the captured and eager tree arms must give the same
+tokens.
 
 `infernix_qwen4_thinking_budget_real_test` (`INFERNIX_QWEN4_ARTIFACT`; `INFERNIX_QWEN4_DFLASH2=bundled` for its
 DFlash2 arms) runs greedy thinking turns under budgets of 1 to 39 tokens on the Qwen4-35B-A3B: plain decoding with

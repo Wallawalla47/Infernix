@@ -276,6 +276,10 @@ public:
     void zero_pages(std::span<const DeviceKVPageHandle> pages, cudaStream_t stream) const;
     TransferWork copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                            cudaStream_t stream) const;
+    // Every plane's bytes of one page, plane by plane, into `into` (resized), in stream order: a page's content for a
+    // check that compares pages (the Qwen4 tree test's copy-back check). `into` is pageable, so the call returns once
+    // the bytes are in it.
+    void read_page(DeviceKVPageHandle page, std::vector<std::byte>& into, cudaStream_t stream) const;
     // copy_page for each (source, destination) pair, in stream order. Page-major planes copy in one driver
     // batch of every plane's pages; head-major planes page by page. The destinations are distinct and none
     // is another pair's source.

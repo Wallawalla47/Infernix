@@ -69,6 +69,7 @@ void add_path_row_check(const PathRowCheck& round, const PathRowRound& entry) {
     const std::lock_guard<std::mutex> lock(row_check_mutex);
     PathRowCheck& c = row_check_counts;
     c.rounds += round.rounds;
+    c.referenced_rounds += round.referenced_rounds;
     c.reference_columns += round.reference_columns;
     c.reference_mismatches += round.reference_mismatches;
     c.reference_flips += round.reference_flips;
@@ -93,6 +94,10 @@ void add_path_row_check(const PathRowCheck& round, const PathRowRound& entry) {
     c.ple_mismatches += round.ple_mismatches;
     c.drafter_mismatches += round.drafter_mismatches;
     c.record_max_difference = std::max(c.record_max_difference, round.record_max_difference);
+    c.promoted_rounds += round.promoted_rounds;
+    c.promoted_mismatches += round.promoted_mismatches;
+    c.copied_rounds += round.copied_rounds;
+    c.copied_mismatches += round.copied_mismatches;
     c.greedy_rounds += round.greedy_rounds;
     c.greedy_mismatches += round.greedy_mismatches;
     row_check_rounds.push_back(entry);
@@ -307,13 +312,16 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     auto* columns = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.columns);
     auto* slots   = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.slots);
     auto* rows    = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.rows);
-    // testing::set_path_row_check (resident experts: the extra calls move no expert cache): each path's columns first
-    // as a one-row verification, launched as a chain round launches its own (verify), its logits and records copied
-    // to the host. The tree call below rewrites every page position, record and drafter input these calls write.
-    const bool row_check = testing::path_row_check_enabled() && options_.resident_experts && !cpu_service_;
+    // testing::set_path_row_check: the checks of the tree call's own data on every artifact (row_check), and on resident
+    // experts without a CPU miss service (row_reference: the extra calls move no expert cache, and every expert's bits
+    // are the GPU's) each path's columns first as a one-row verification, launched as a chain round launches its own
+    // (verify), its logits and records copied to the host. The tree call below rewrites every page position, record and
+    // drafter input these calls write.
+    const bool row_check     = testing::path_row_check_enabled();
+    const bool row_reference = row_check && options_.resident_experts && !cpu_service_;
     std::vector<RowReference> references;
     std::vector<std::vector<std::byte>> padded; // each path's call padded to R x W columns: its first W columns' logits
-    testing::PathRowCheck checked{.rounds = 1};
+    testing::PathRowCheck checked{.rounds = 1, .referenced_rounds = row_reference ? 1U : 0U};
     const DType logits_dtype = options_.bf16_logits ? DType::BF16 : DType::FP32;
     const std::size_t column_size = static_cast<std::size_t>(vocab_) * dtype_size(logits_dtype);
     // The one-row round's records (verify_view(1, W) and the commit's layout) into `into`.
@@ -342,7 +350,43 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             CUDA_CHECK(cudaMemcpyAsync(into.drafter.data(), mtp_residuals_.p, into.drafter.size(), cudaMemcpyDeviceToHost, s));
         }
     };
-    if (row_check) {
+    // The tree call's row `row` of R in the layout the call leaves (GDN: layer l's row at block l R + row of the view
+    // narrowed(W, R); QSA keys [Di, W, R, L]; PLE inputs and MTP residuals [width, W, R]; DFlash2 features from column
+    // row W), packed as copy_records packs the one-row round's: what promote_path_row must leave in the one-row layout.
+    const auto copy_tree_row = [&](RowReference& into, std::int32_t row) {
+        const GdnReplayRecords view = records_.narrowed(W, R);
+        const auto layers           = static_cast<std::size_t>(records_.spec.layers);
+        const std::array<const Tensor*, 4> planes{&view.conv, &view.key, &view.value, &view.gate};
+        for (std::size_t k = 0; k < planes.size(); ++k) {
+            const std::size_t run = planes[k]->bytes() / (static_cast<std::size_t>(R) * layers);
+            into.gdn[k].resize(run * layers);
+            CUDA_CHECK(cudaMemcpy2DAsync(into.gdn[k].data(), run,
+                                         static_cast<const std::byte*>(planes[k]->data) + run * static_cast<std::size_t>(row),
+                                         run * static_cast<std::size_t>(R), run, layers, cudaMemcpyDeviceToHost, s));
+        }
+        const std::size_t qsa_run = 2ULL * static_cast<std::size_t>(di_) * static_cast<std::size_t>(W);
+        into.qsa.resize(qsa_run * static_cast<std::size_t>(c_.attention_layers));
+        CUDA_CHECK(cudaMemcpy2DAsync(into.qsa.data(), qsa_run,
+                                     static_cast<const std::byte*>(qsa_records_.p) + qsa_run * static_cast<std::size_t>(row),
+                                     qsa_run * static_cast<std::size_t>(R), qsa_run,
+                                     static_cast<std::size_t>(c_.attention_layers), cudaMemcpyDeviceToHost, s));
+        const std::size_t width_run = 2ULL * static_cast<std::size_t>(width_) * static_cast<std::size_t>(W);
+        into.ple.resize(width_run);
+        CUDA_CHECK(cudaMemcpyAsync(into.ple.data(),
+                                   static_cast<const std::byte*>(ple_records_.p) + width_run * static_cast<std::size_t>(row),
+                                   width_run, cudaMemcpyDeviceToHost, s));
+        if (dflash2_) {
+            const Tensor features = dflash_feature_columns(row * W, W);
+            into.drafter.resize(features.bytes());
+            CUDA_CHECK(cudaMemcpyAsync(into.drafter.data(), features.data, features.bytes(), cudaMemcpyDeviceToHost, s));
+        } else if (mtp_) {
+            into.drafter.resize(width_run);
+            CUDA_CHECK(cudaMemcpyAsync(into.drafter.data(),
+                                       static_cast<const std::byte*>(mtp_residuals_.p) + width_run * static_cast<std::size_t>(row),
+                                       width_run, cudaMemcpyDeviceToHost, s));
+        }
+    };
+    if (row_reference) {
         settle_round();
         residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
         // The tree call's head (screened_round of its R x W columns), so the logits compare bit for bit: a W-column
@@ -479,7 +523,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             if (large != nullptr && here > 1.0) { ++*large; }
             if (host_argmax(a, token_domain_, logits_dtype) != host_argmax(b, token_domain_, logits_dtype)) { ++flips; }
         };
-        for (std::int32_t r = 0; r < R; ++r) {
+        for (std::int32_t r = 0; row_reference && r < R; ++r) {
             for (std::int32_t j = 0; j < W; ++j) {
                 ++checked.reference_columns;
                 compare(column(tree_host, r * W + j), column(references[static_cast<std::size_t>(r)].logits, j),
@@ -632,9 +676,11 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     }
     // The accepted row becomes row 0 of a one-row round: its records and drafter inputs, then for a side row its
     // pages (its columns' K/V, MTP cells and pooled keys) over the lane's; the commit reads row 0's RoPE positions.
+    RowReference accepted_row; // testing::set_path_row_check: the accepted row's records as the tree call left them
+    if (row_check) { copy_tree_row(accepted_row, taken); }
     promote_path_row(taken, R, W);
+    std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> back;
     if (taken != 0) {
-        std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> back;
         const auto own = std::span<const DeviceKVPageLease>(tree_pages_).subspan(2U * static_cast<std::size_t>(taken - 1), pages);
         for (std::uint32_t k = 0; k < pages; ++k) {
             back.emplace_back(own[k].handle(), lane.pages[first_page + k - lane.prefix.page_base].handle());
@@ -642,6 +688,33 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         (void)pool_->copy_pages(back, s);
     }
     if (row_check) {
+        // The promoted one-row round's records against the accepted row's as the tree call left them (a move: bit for
+        // bit), and for a side row the lane's pages against the row's own (a copy: bit for bit).
+        RowReference promoted;
+        copy_records(promoted);
+        device_.synchronize();
+        check_device_error();
+        const auto same = [](const std::vector<std::byte>& a, const std::vector<std::byte>& b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
+        };
+        bool moved = same(promoted.qsa, accepted_row.qsa) && same(promoted.ple, accepted_row.ple) &&
+                     same(promoted.drafter, accepted_row.drafter);
+        for (std::size_t k = 0; k < promoted.gdn.size(); ++k) { moved = moved && same(promoted.gdn[k], accepted_row.gdn[k]); }
+        ++checked.promoted_rounds;
+        checked.promoted_mismatches += moved ? 0U : 1U;
+        if (!back.empty()) {
+            bool copied = true;
+            std::vector<std::byte> lane_page, own_page;
+            for (const auto& [own, onto] : back) {
+                pool_->read_page(own, own_page, s);
+                pool_->read_page(onto, lane_page, s);
+                copied = copied && same(own_page, lane_page);
+            }
+            ++checked.copied_rounds;
+            checked.copied_mismatches += copied ? 0U : 1U;
+        }
+    }
+    if (row_reference) {
         // The promoted one-row round's records against the accepted path's one-row call's.
         RowReference promoted;
         copy_records(promoted);

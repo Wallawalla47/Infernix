@@ -418,11 +418,19 @@ Real model (`INFERNIX_TEST_ARTIFACT`, see `tests/README.md`):
    DFlash2 companion): greedy copies of a two-version prompt verified as trees accept the other
    source's branch, and commit the chain arm's tokens up to their first difference, where both
    tokens must be a near-tie of the target (a scoring pass: within 1.5 nats); a state error would
-   leave the tree arm's token far below the target's choice. The Flash-Next test scores each arm's
-   whole stream with the lossless route instead (at most two more tokens than the chain arm above
-   1 nat of regret, none above 5 nats): on FP4-Local with DFlash2 the arms first differ at a token
-   whose fast-route scoring gap is 4.5 nats but whose exact regret is 2.2, where both arms' first
-   token already has a regret of 1.9.
+   leave the tree arm's token far below the target's choice. The Qwen4 test (Flash-Next and
+   Qwen4-35B-A3B) runs the path-row check on every tree round: the emitted tokens are the greedy walk
+   of the call's own logits, and side rows' shared columns, the promoted records and a side branch's
+   copied pages are row 0's, the accepted row's and the row's own, bit for bit; with
+   resident experts each tree row is also its path's one-row call at the tree's column count, bit for
+   bit. It scores each stream's answer with the lossless route (at most two more tokens than the chain
+   arms above 1 nat of regret, none above 5 nats from the first difference), up to its first
+   `<|endoftext|>`: the requests generate past it with their stops off, and the text after it carries
+   no answer and moves by several nats with the rounds' widths (windows-2026.12.15's suite failed this
+   case on NVIDIA Dense8 on a 7.25-nat `</think>` four tokens after the answer's end, where two chain
+   decodes of the same text put that token 2.8 and 6.1 nats below their own choices; the answers were
+   identical). Side branches are required on anchored requests, one for each edit and version, since
+   a free-running copy meets its other source at the first edit only.
 
 ## N-gram trees
 

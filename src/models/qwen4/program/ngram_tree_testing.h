@@ -29,18 +29,24 @@ void set_neural_tree_policy(NeuralTreePolicy policy) noexcept;
 void set_tree_capture(bool capture) noexcept;
 [[nodiscard]] bool tree_capture() noexcept;
 
-// The path-row check (resident experts; for tests only: R extra calls and their synchronizations cost every tree
-// round). Each tree round first verifies each path's columns as a one-row round (the call a chain round makes:
-// verification leaves the lane's state in place, and the tree call rewrites every page position, record and drafter
-// input these calls write), keeping its logits and its records (GDN replay, QSA keys, PLE inputs, drafter inputs).
-// Then it compares: each tree row's logits with its path's one-row call's (bits, argmax flips over the token
-// domain, the largest difference); each side row's logits at the columns its path shares with row 0 with row 0's
-// (the same tokens over the same state, in one call); after promote_path_row, the one-row round's records with the
-// accepted path's one-row call's; and, for a greedy row without penalties, the round's emitted tokens with a greedy
-// walk of the tree over the call's own logits (the gather and the acceptance). Every checked round is logged. The
-// counts and the log accumulate over the process's Programs from the last set_path_row_check(true).
+// The path-row check (for tests only: its copies and synchronizations cost every tree round). On every artifact, from
+// the tree call's own data: each side row's logits at the columns its path shares with row 0 against row 0's (the
+// same tokens over the same state, in one call); for a greedy row without penalties, the round's emitted tokens
+// against a greedy walk of the tree over the call's own logits (the gather and the acceptance); and the promoted
+// one-row round's records (GDN replay, QSA keys, PLE inputs, drafter inputs) against the accepted row's records as
+// the tree call left them (promote_path_row moves them, so they must match bit for bit), and after a side branch the
+// lane's pages against the accepted row's own (the copy-back). On resident experts without
+// a CPU miss service also, before the tree call, each path's columns verified as a one-row round (the call a chain
+// round makes: verification leaves the lane's state in place, and the tree call rewrites every page position, record
+// and drafter input these calls write), keeping its logits and records: each tree row's logits against its path's
+// one-row call's (bits, argmax flips over the token domain, the largest difference), and the promoted records against
+// the accepted path's one-row call's. Offloaded experts take none of these calls: they would move the expert cache,
+// and experts the CPU computes give other bits than the GPU's. Every checked round is logged. The counts and the log
+// accumulate over the process's Programs from the last set_path_row_check(true).
 struct PathRowCheck {
     std::uint64_t rounds = 0;
+    // Rounds that made the one-row reference calls (resident experts, no CPU miss service).
+    std::uint64_t referenced_rounds = 0;
     // Tree rows' columns against their paths' one-row calls (large: columns whose largest difference exceeds 1).
     std::uint64_t reference_columns = 0, reference_mismatches = 0, reference_flips = 0, reference_large = 0;
     double reference_max_difference = 0.0;
@@ -54,10 +60,14 @@ struct PathRowCheck {
     // Side rows' columns shared with row 0, against row 0's.
     std::uint64_t shared_columns = 0, shared_mismatches = 0, shared_flips = 0;
     double shared_max_difference = 0.0;
-    // Rounds whose promoted records differ (bits) from the accepted path's one-row call's, per kind, and the largest
-    // difference of any record value.
+    // Referenced rounds whose promoted records differ (bits) from the accepted path's one-row call's, per kind, and
+    // the largest difference of any record value (the calls' column counts differ, so these are reported).
     std::uint64_t gdn_mismatches = 0, qsa_mismatches = 0, ple_mismatches = 0, drafter_mismatches = 0;
     double record_max_difference = 0.0;
+    // Rounds whose promoted records differ (bits) from the accepted row's records in the tree call's layout.
+    std::uint64_t promoted_rounds = 0, promoted_mismatches = 0;
+    // Side-branch rounds whose lane pages, after the copy-back, differ (bits) from the accepted row's own pages.
+    std::uint64_t copied_rounds = 0, copied_mismatches = 0;
     // Greedy rounds whose emitted tokens or accepted count differ from the greedy walk of the call's logits.
     std::uint64_t greedy_rounds = 0, greedy_mismatches = 0;
 };
