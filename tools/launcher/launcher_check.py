@@ -1202,7 +1202,10 @@ def watchdog(launcher: Launcher, port: int, data: Path, skip_ram: bool) -> None:
             call(port, "POST", "/launcher/api/unload", {})
             wait_for(lambda: instance(port)["state"] in ("idle", "failed"), 30)
             status, body = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
-            incident = instance(port)["incident"] or {}
+            # The incident is recorded once the server's fit plan answers (up to 20 s, on the supervisor's thread),
+            # after the client's 503, as for a VRAM shortfall above.
+            incident = wait_for(lambda: (lambda i: i if i and i.get("kind") == "ram" else None)(
+                instance(port)["incident"]), 25, 0.2) or {}
             check("the RAM floor ends a load and suggests changes",
                   status == 503 and incident.get("kind") == "ram" and bool(incident.get("suggestions")),
                   f"{status} {incident.get('message')}")
