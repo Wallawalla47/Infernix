@@ -774,9 +774,9 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
         const std::string_view word(normalized.data() + begin, end - begin);
         if (!bpe.whole_words.empty()) {
             if (const auto whole = bpe.whole_words.find(word); whole != bpe.whole_words.end()) {
+                if (ids.size() == max_tokens) { return false; } // a token would be omitted
                 ids.push_back(whole->second);
                 if (token_ends != nullptr) { token_ends->push_back(end); }
-                if (ids.size() == max_tokens) { return false; }
                 if (word_ends != nullptr) {
                     word_ends->push_back(BpeWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
                 }
@@ -850,11 +850,11 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
         }
         for (int node = nodes.empty() ? -1 : 0; node >= 0;
              node     = nodes[static_cast<std::size_t>(node)].next) {
+            if (ids.size() == max_tokens) { return false; } // a token would be omitted
             ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
             if (token_ends != nullptr) {
                 token_ends->push_back(begin + nodes[static_cast<std::size_t>(node)].end);
             }
-            if (ids.size() == max_tokens) { return false; }
         }
         if (word_ends != nullptr) {
             word_ends->push_back(
@@ -1155,7 +1155,9 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             ++boundary_cursor;
         }
         encoded.input_ids.push_back(match_token->id);
-        if (encoded.input_ids.size() == options.max_tokens) { return encoded; }
+        // At the cap with input left, a later token is omitted; at the input's end nothing is, and the
+        // boundaries below are mapped.
+        if (encoded.input_ids.size() == options.max_tokens && token_end != text.size()) { return encoded; }
         while (boundary_cursor < boundaries.size() &&
                boundaries[boundary_cursor].offset == token_end) {
             encoded.boundaries[boundaries[boundary_cursor].index] =

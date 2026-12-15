@@ -127,11 +127,59 @@ void test_seam_keeps_unrelated_boundaries() {
            "the seam's stable frontier exceeds a later boundary's");
 }
 
+// A capped encode that consumes the whole input maps its boundaries like an uncapped one (RX-416); one that omits
+// a token leaves the boundaries past the cut unavailable.
+void test_cap_at_input_end() {
+    const Tokenizer tokenizer = make(byte_vocab(), Json::array({added(256, "<m>")}));
+    const auto capped = [&](const std::string& text, const std::vector<std::size_t>& marks, std::size_t cap) {
+        return tokenizer.encode_with_boundaries(text, marks, {.max_tokens = cap});
+    };
+    const auto same = [](const BoundaryEncodedText& a, const BoundaryEncodedText& b) {
+        if (a.input_ids != b.input_ids || a.boundaries.size() != b.boundaries.size()) { return false; }
+        for (std::size_t i = 0; i < a.boundaries.size(); ++i) {
+            if (a.boundaries[i].exact_frontier != b.boundaries[i].exact_frontier ||
+                a.boundaries[i].stable_frontier != b.boundaries[i].stable_frontier) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // Ordinary token, added token, and an NFC composition (e + combining acute is two tokens after NFC).
+    const std::string ordinary = "x";
+    const std::string added_text = "<m>";
+    const std::string composed   = "e\xCC\x81";
+    const std::vector<std::size_t> marks_ordinary{0, 1};
+    const std::vector<std::size_t> marks_added{0, 3};
+    const std::vector<std::size_t> marks_composed{1, 3};
+    const BoundaryEncodedText ref_ordinary = capped(ordinary, marks_ordinary, 100);
+    const BoundaryEncodedText ref_added    = capped(added_text, marks_added, 100);
+    const BoundaryEncodedText ref_composed = capped(composed, marks_composed, 100);
+    expect(ref_ordinary.boundaries[1].exact_frontier == 1 && ref_added.boundaries[1].exact_frontier == 1 &&
+               ref_composed.boundaries[1].exact_frontier == 2,
+           "the uncapped fixtures do not map their end markers");
+    expect(same(capped(ordinary, marks_ordinary, 1), ref_ordinary),
+           "an ordinary token capped exactly at the input's end lost its boundaries");
+    expect(same(capped(added_text, marks_added, 1), ref_added),
+           "an added token capped exactly at the input's end lost its boundaries");
+    expect(same(capped(composed, marks_composed, 2), ref_composed),
+           "a normalized text capped exactly at the input's end lost its boundaries");
+    // One token past the cap: the ids are cut and no boundary claims a frontier beyond them.
+    const BoundaryEncodedText cut_ordinary = capped("xy", {2}, 1);
+    expect(cut_ordinary.input_ids == std::vector<int>{'x'} && !cut_ordinary.boundaries[0].exact_frontier,
+           "an ordinary encode cut before its end reported an exact end frontier");
+    const BoundaryEncodedText cut_added = capped("<m>x", {4}, 1);
+    expect(cut_added.input_ids == std::vector<int>{256} && !cut_added.boundaries[0].exact_frontier,
+           "an added-token encode cut before its end reported an exact end frontier");
+    const BoundaryEncodedText cut_composed = capped(composed, marks_composed, 1);
+    expect(cut_composed.input_ids.size() == 1 && !cut_composed.boundaries[1].exact_frontier,
+           "a normalized encode cut before its end reported an exact end frontier");
+}
+
 } // namespace
 
 int main() {
-    for (void (*test)() :
-         {test_longest_added_token, test_vocabulary_overlay, test_seam_keeps_unrelated_boundaries}) {
+    for (void (*test)() : {test_longest_added_token, test_vocabulary_overlay, test_seam_keeps_unrelated_boundaries,
+                           test_cap_at_input_end}) {
         try {
             test();
         } catch (const std::exception& error) {
