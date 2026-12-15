@@ -61,7 +61,10 @@ std::string read_file(const std::filesystem::path& path) {
 // Runs this executable as a child with stdout redirected to a file and returns the file's bytes.
 std::string run_child(const std::string& exe, const std::string& mode, const std::string& payload_arg) {
     const std::filesystem::path path = infernix::test::unique_temp_path("infernix-cli-answer.bin");
-    const std::string command = "\"\"" + exe + "\" --child " + mode + " " + payload_arg + " > \"" + path.string() + "\"\"";
+    std::string command = "\"" + exe + "\" --child " + mode + " " + payload_arg + " > \"" + path.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\""; // cmd /c strips one outer pair of quotes
+#endif
     const int rc = std::system(command.c_str());
     check(rc == 0, "child exits 0");
     const std::string bytes = read_file(path);
