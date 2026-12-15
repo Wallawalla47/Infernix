@@ -126,6 +126,8 @@ struct SamplingConfig {
  * (they cost the top-20 rows nothing) and such a row samples as if the flag were unset. In every mode the selected
  * token atomically increments configs[b].token_counts when it is non-null.
  *
+ * A greedy or full-vocabulary row never selects a NaN score of either sign, on any launch width: the best of the
+ * other scores wins, ties to the lowest id (a row with only NaN scores has no finite selection).
  * A row has no finite selection when its greedy winner's adjusted value, or its best
  * positive-temperature candidate, is NaN or infinite, or when no finite candidate remains (model
  * execution failed; a nonempty mask is the caller's contract). Such a row writes 1 to

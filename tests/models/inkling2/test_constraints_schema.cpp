@@ -80,6 +80,12 @@ int main() {
 
         check(!compile(compiler, markers, valid, false).refused, "auto: a valid schema compiles");
         check(!compile(compiler, markers, valid, true).refused, "required: a valid schema compiles");
+        // After a valid schema's grammar is cached for the same tools, an invalid one is still checked: the cached
+        // grammar is keyed by the schema, which a required turn never uses but still validates.
+        const auto other_invalid = OutputConstraint::json_schema(R"({"type":"object","properties":{"a":{"type":"bogus"}}})");
+        const Outcome after_valid = compile(compiler, markers, other_invalid, true);
+        check(after_valid.refused && after_valid.pointer == "/properties/a/type",
+              "required: an invalid schema after a cached valid one is refused at its own location");
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         ++failures;
