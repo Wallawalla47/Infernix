@@ -96,6 +96,11 @@ infernix_add_test(infernix_qwen3_5_media_cache_faults_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_media_cache_faults.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 
+# A throwing cancellation callback never strands a media preparation's shared flight (RX-471; host only).
+infernix_add_test(infernix_qwen3_5_media_cache_cancellation_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_media_cache_cancellation.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
 # The reasoning-loop guard's repeated-passage measure (CPU only).
 infernix_add_test(infernix_qwen3_5_reasoning_loop_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"

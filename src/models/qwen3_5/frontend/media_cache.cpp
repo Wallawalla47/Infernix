@@ -94,11 +94,16 @@ namespace {
 // Whether a failed build belongs to its producer rather than to the media: the producer's control had tripped by
 // then, or the error is a control trip or the producer's per-request vision budget. When unsure it is the producer's:
 // a waiter that prepares again pays a build, one that inherits a foreign error fails for nothing.
-bool producer_scoped(const std::exception_ptr& error, const PreparationControl& control) {
-    if (control.cancellation.requested() ||
-        (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline)) {
-        return true;
-    }
+// The cancellation callback is the producer's own code and may throw; that never escapes: the flight must always
+// finish, or its waiters wait on a build no one will complete (RX-471). A callback that cannot answer is the
+// producer's, like any other doubt.
+bool producer_scoped(const std::exception_ptr& error, const PreparationControl& control) noexcept {
+    try {
+        if (control.cancellation.requested() ||
+            (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline)) {
+            return true;
+        }
+    } catch (...) { return true; }
     try {
         std::rethrow_exception(error);
     } catch (const RequestError& failure) {
