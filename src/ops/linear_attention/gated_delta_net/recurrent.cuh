@@ -90,14 +90,28 @@ __device__ __forceinline__ RawQkLane load_raw_qk_lane(const __nv_bfloat16* base,
     return out;
 }
 
-// The L2 normalization's scale of a warp's 128 values, 1 / sqrt(sum of squares + eps), in every lane.
-__device__ __forceinline__ float qk_inverse_norm(const float (&value)[kQkPerLane], int lane) {
+// The sum of squares of a warp's 128 values, reduced to lane 0 (warp_reduce_sum's shfl_down order).
+__device__ __forceinline__ float qk_squared_norm(const float (&value)[kQkPerLane]) {
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < kQkPerLane; ++i) { sum += value[i] * value[i]; }
-    sum       = warp_reduce_sum(sum);
-    float inv = lane == 0 ? rsqrtf(sum + kQkL2NormEps) : 0.0f;
+    return warp_reduce_sum(sum);
+}
+
+// The L2 normalization's scale of a warp's 128 values, 1 / sqrt(sum of squares + eps), in every lane.
+__device__ __forceinline__ float qk_inverse_norm(const float (&value)[kQkPerLane], int lane) {
+    const float sum = qk_squared_norm(value);
+    float inv       = lane == 0 ? rsqrtf(sum + kQkL2NormEps) : 0.0f;
     return __shfl_sync(kFullWarpMask, inv, 0);
+}
+
+// The scale of a column whose 128 values a warp holds as bf16 bits, four to a lane: written by lane 0.
+__device__ __forceinline__ void publish_qk_inverse_norm(uint2 bits, int lane, float* destination) {
+    const float2 lo = bf16x2_bits_to_float2(bits.x);
+    const float2 hi = bf16x2_bits_to_float2(bits.y);
+    const float value[kQkPerLane] = {lo.x, lo.y, hi.x, hi.y};
+    const float sum               = qk_squared_norm(value);
+    if (lane == 0) { *destination = rsqrtf(sum + kQkL2NormEps); }
 }
 
 template <bool Normalize>
@@ -106,6 +120,22 @@ __device__ __forceinline__ void normalize_qk_lane(float (&value)[kQkPerLane], in
         const float inv = qk_inverse_norm(value, lane);
 #pragma unroll
         for (int i = 0; i < kQkPerLane; ++i) { value[i] *= inv; }
+    }
+}
+
+// The input's L2 normalization: from the access's shared scales when the access holds them
+// (the column's scale was computed as qk_inverse_norm computes it), else by the warp's own reduction.
+template <bool Normalize, bool Query, class Access>
+__device__ __forceinline__ void normalize_input(float (&value)[kQkPerLane], const Access& access, int lane,
+                                                std::int32_t token) {
+    if constexpr (Normalize) {
+        if constexpr (requires { Access::kSharedNorms; }) {
+            const float inv = Query ? access.query_scale(token) : access.key_scale(token);
+#pragma unroll
+            for (int i = 0; i < kQkPerLane; ++i) { value[i] *= inv; }
+        } else {
+            normalize_qk_lane<true>(value, lane);
+        }
     }
 }
 
@@ -151,26 +181,6 @@ __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][
     }
 }
 
-template <bool Normalize>
-__device__ __forceinline__ void readout_and_store(float (&state)[kDvPerWarp][kQkPerLane],
-                                                  const __nv_bfloat16* query, __nv_bfloat16* output,
-                                                  std::uint32_t dqk_base, std::uint32_t dv_base,
-                                                  int lane, float scale) {
-    RawQkLane q = load_raw_qk_lane(query, dqk_base);
-    normalize_qk_lane<Normalize>(q.value, lane);
-
-    float attn_val = 0.0f;
-#pragma unroll
-    for (int r = 0; r < kDvPerWarp; ++r) {
-        float partial = 0.0f;
-#pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * q.value[c]; }
-        partial = warp_sum<kWarpSize>(partial);
-        if (lane == r) { attn_val = partial; }
-    }
-    if (lane < kDvPerWarp) { output[dv_base + lane] = __float2bfloat16(attn_val * scale); }
-}
-
 struct RecurrentCoordinates {
     int lane;
     int warp;
@@ -182,6 +192,43 @@ struct RecurrentCoordinates {
     std::uint32_t dv_base;
     std::uint32_t dqk_base;
 };
+
+// The four readout sums of a warp's rows, each warp_sum's value (the xor tree 16, 8, 4, 2, 1; x + y = y + x, so
+// every lane of a pair holds the same bits), by a reduce-scatter in that order: at 16 a lane keeps two of the
+// sums and trades the other two with its partner, at 8 one of the two; 4, 2 and 1 then fold within the quarter.
+// Lanes 0, 8, 16 and 24 end with sums 0, 1, 2 and 3: 6 shuffles instead of 20.
+__device__ __forceinline__ float scatter_readout_sums(const float (&partial)[kDvPerWarp], int lane) {
+    const bool upper16 = (lane & 16) != 0, upper8 = (lane & 8) != 0;
+    const float h0 = (upper16 ? partial[2] : partial[0]) +
+                     __shfl_xor_sync(kFullWarpMask, upper16 ? partial[0] : partial[2], 16);
+    const float h1 = (upper16 ? partial[3] : partial[1]) +
+                     __shfl_xor_sync(kFullWarpMask, upper16 ? partial[1] : partial[3], 16);
+    float s = (upper8 ? h1 : h0) + __shfl_xor_sync(kFullWarpMask, upper8 ? h0 : h1, 8);
+    s += __shfl_xor_sync(kFullWarpMask, s, 4);
+    s += __shfl_xor_sync(kFullWarpMask, s, 2);
+    s += __shfl_xor_sync(kFullWarpMask, s, 1);
+    return s;
+}
+
+template <bool Normalize, class Access>
+__device__ __forceinline__ void readout_and_store(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
+                                                  const RecurrentCoordinates& coord, std::int32_t token) {
+    const int lane = coord.lane;
+    RawQkLane q    = load_raw_qk_lane(access.query_ptr(coord, token), coord.dqk_base);
+    normalize_input<Normalize, true>(q.value, access, lane, token);
+    __nv_bfloat16* output = access.output_ptr(coord, token);
+
+    float partial[kDvPerWarp];
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * q.value[c]; }
+        partial[r] = sum;
+    }
+    const float sum = scatter_readout_sums(partial, lane);
+    if ((lane & 7) == 0) { output[coord.dv_base + (lane >> 3)] = __float2bfloat16(sum * access.scale); }
+}
 
 __device__ __forceinline__ RecurrentCoordinates make_coordinates(std::int32_t batch,
                                                                  std::int32_t layer,
@@ -213,9 +260,7 @@ struct OutputEffects {
     __device__ __forceinline__ static void
     publish_output(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
                    const RecurrentCoordinates& coord, std::int32_t token) {
-        readout_and_store<NormalizeInputs>(state, access.query_ptr(coord, token),
-                                           access.output_ptr(coord, token), coord.dqk_base,
-                                           coord.dv_base, coord.lane, access.scale);
+        readout_and_store<NormalizeInputs>(state, access, coord, token);
     }
 };
 
@@ -517,15 +562,23 @@ struct RecordConvShared {
     __nv_bfloat16 value[kRecordConvMaxWidth][kStateDim];
     float g[kRecordConvMaxWidth];
     float beta[kRecordConvMaxWidth];
+    // Each column's inverse L2 norms of its q and k, as qk_inverse_norm computes them.
+    float query_scale[kRecordConvMaxWidth];
+    float key_scale[kRecordConvMaxWidth];
 };
 
 // run_recurrent_sequence's view of the CTA's inputs in shared memory (evaluated by the record_conv kernel, or
 // staged by the record kernel); outputs and records go where the Record access puts them.
 template <class Record>
 struct RecordConvSharedAccess {
+    static constexpr bool kSharedNorms = true;
+
     const Record& record;
     const RecordConvShared& shared;
     float scale;
+
+    __device__ __forceinline__ float query_scale(std::int32_t token) const { return shared.query_scale[token]; }
+    __device__ __forceinline__ float key_scale(std::int32_t token) const { return shared.key_scale[token]; }
 
     __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates&, std::int32_t token) const {
         return shared.key[token];
@@ -789,7 +842,7 @@ run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& acc
                        const RecurrentCoordinates& coord, std::int32_t valid) {
     RawQkLane key = load_raw_qk_lane(access.key_ptr(coord, 0), coord.dqk_base);
     Effects::observe_key(access, coord, 0, key);
-    normalize_qk_lane<NormalizeInputs>(key.value, coord.lane);
+    normalize_input<NormalizeInputs, false>(key.value, access, coord.lane, 0);
 
     for (std::int32_t token = 0; token < valid; ++token) {
         const RawGatePair gate = access.load_gate(coord, token);
@@ -802,7 +855,7 @@ run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& acc
         if (token + 1 < valid) {
             key = load_raw_qk_lane(access.key_ptr(coord, token + 1), coord.dqk_base);
             Effects::observe_key(access, coord, token + 1, key);
-            normalize_qk_lane<NormalizeInputs>(key.value, coord.lane);
+            normalize_input<NormalizeInputs, false>(key.value, access, coord.lane, token + 1);
         }
 
         Effects::template publish_output<NormalizeInputs>(state, access, coord, token);
@@ -882,6 +935,18 @@ __device__ __forceinline__ void stage_record_inputs(const RecordAccess<Masked, S
     }
     RawGatePair gate{};
     if (thread < valid) { gate = access.load_gate(coord, thread); }
+    {
+        // A warp holds whole rows here (lane = piece, column = warp + 4 p), exactly the lane grouping of
+        // qk_inverse_norm: each column's two scales are computed once for the CTA, before the barrier.
+#pragma unroll
+        for (int p = 0; p < kQkPasses; ++p) {
+            const int token = coord.warp + p * (kThreads / kPieces);
+            if (token < valid) {
+                publish_qk_inverse_norm(query[p], coord.lane, &shared.query_scale[token]);
+                publish_qk_inverse_norm(key[p], coord.lane, &shared.key_scale[token]);
+            }
+        }
+    }
 #pragma unroll
     for (int p = 0; p < kQkPasses; ++p) {
         const int i = thread + p * kThreads, token = i / kPieces, piece = i % kPieces;
@@ -999,6 +1064,18 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
                                  shared.g[gate_column], shared.beta[gate_column]);
     }
     __syncthreads();
+    {
+        // The 2 * width scales divided among the warps (a warp: whole columns, four bf16 a lane, as the
+        // recurrence's own reduction), published with a second barrier.
+        for (int item = coord.warp; item < 2 * width; item += kNumWarps) {
+            const bool is_query = item >= width;
+            const int column    = is_query ? item - width : item;
+            const __nv_bfloat16* row = is_query ? shared.query[column] : shared.key[column];
+            publish_qk_inverse_norm(load_vec<uint2>(row + coord.dqk_base), coord.lane,
+                                    is_query ? &shared.query_scale[column] : &shared.key_scale[column]);
+        }
+        __syncthreads();
+    }
     const RecordConvSharedAccess<RecordAccess<false, State>> inputs{record, shared, record.scale};
     run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, width);
 }
