@@ -19,7 +19,7 @@ extern "C" {
 namespace infernix::media::decode {
 namespace {
 
-constexpr std::array<std::uint8_t, 8> kSignature = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+constexpr const std::array<std::uint8_t, 8>& kSignature = kPngSignature;
 
 [[nodiscard]] std::uint32_t be32(const std::uint8_t* p) noexcept {
     return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
@@ -246,28 +246,6 @@ void unfilter_row(std::uint8_t filter, const std::uint8_t* filtered, const std::
 }
 
 } // namespace
-
-bool is_png(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < kSignature.size()) { return false; }
-    return std::memcmp(bytes.data(), kSignature.data(), kSignature.size()) == 0;
-}
-
-std::span<const std::uint8_t> png_exif_payload(std::span<const std::uint8_t> bytes) {
-    if (!is_png(bytes)) { return {}; }
-    std::size_t offset = 8;
-    while (offset + 12 <= bytes.size()) {
-        const std::size_t length = be32(bytes.data() + offset);
-        if (offset + 12 + length > bytes.size()) { return {}; }
-        const std::uint8_t* tag = bytes.data() + offset + 4;
-        if (std::memcmp(tag, "eXIf", 4) == 0) {
-            auto payload = bytes.subspan(offset + 8, length);
-            if (payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0\0", 6) == 0) { payload = payload.subspan(6); }
-            return payload;
-        }
-        offset += 12 + length;
-    }
-    return {};
-}
 
 ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels,
                          const std::function<void()>& checkpoint) {

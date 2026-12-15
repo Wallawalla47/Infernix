@@ -3,9 +3,9 @@
 #include "fixtures/media/video_png.h"
 #include "fixtures/media/webp_gif.h"
 
+#include "fixtures/media/png_exif.h"
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
 #include "media/decode/png_decode.h"
-#include "fixtures/media/png_exif.h"
 #include "png_fixtures_generated.h"
 #endif
 
@@ -978,8 +978,11 @@ void test_png_adam7() {
     }
 }
 
+#endif // INFERNIX_MEDIA_NATIVE_PNG
+
 // RX-371: PNG's eXIf orientation 1..8 against Pillow's ImageOps.exif_transpose() (tests/fixtures/media/
-// make_png_exif.py): probed size, RGB, and, for RGBA, the alpha plane kept with its pixels.
+// make_png_exif.py): probed size, RGB, and, for RGBA, the alpha plane kept with its pixels, on the native decoder
+// (Windows) and on FFmpeg's (other builds).
 void test_png_exif_orientation() {
     using namespace infernix::media::decode;
     namespace fx = png_exif_fixtures;
@@ -1016,6 +1019,7 @@ void test_png_exif_orientation() {
     }
 }
 
+#ifdef INFERNIX_MEDIA_NATIVE_PNG
 // RX-372: the policy's checkpoint is observed while the native decoder walks chunks and scanlines (non-interlaced and
 // Adam7), whatever it throws propagates unchanged, and a policy that never throws gives the unchanged pixels.
 void test_png_cancellation() {
@@ -1081,9 +1085,9 @@ int main() {
         attempt("display_matrix_orientations", test_display_matrix_orientations);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
         attempt("png_adam7", test_png_adam7);
-        attempt("png_exif_orientation", test_png_exif_orientation);
         attempt("png_cancellation", test_png_cancellation);
 #endif
+        attempt("png_exif_orientation", test_png_exif_orientation);
         attempt("jpeg_marker_fill_bytes", test_jpeg_marker_fill_bytes);
         if (failures != 0) { return 1; }
         std::cout << "ok\n";

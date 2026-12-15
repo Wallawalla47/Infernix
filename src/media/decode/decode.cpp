@@ -144,11 +144,9 @@ int tiff_orientation(std::span<const std::uint8_t> tiff) {
     return 1;
 }
 
-// The EXIF orientation of a still JPEG or (native decoder) PNG, 1 for other input or none.
+// The EXIF orientation of a still JPEG or PNG, 1 for other input or none.
 int exif_orientation(std::span<const std::uint8_t> bytes) {
-#ifdef INFERNIX_MEDIA_NATIVE_PNG
     if (is_png(bytes)) { return tiff_orientation(png_exif_payload(bytes)); }
-#endif
     constexpr std::size_t limit = 1ULL << 20;
     bytes                       = bytes.first(std::min(limit, bytes.size()));
     if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
@@ -696,6 +694,12 @@ int orientation_of(const AVStream* stream) {
     return reflected ? kReflection[quarter] : kRotation[quarter];
 }
 
+// A still image's orientation on the FFmpeg path: a PNG's from its eXIf chunk (FFmpeg reports it on the decoded frame,
+// not the stream, or not at all in older releases; candidates RX-371), any other format's from its stream.
+int still_orientation(std::span<const std::uint8_t> bytes, const Decoder& decoder) {
+    return is_png(bytes) ? tiff_orientation(png_exif_payload(bytes)) : orientation_of(decoder.stream());
+}
+
 double fps_of(const AVStream* stream) {
     double fps = av_q2d(stream->avg_frame_rate);
     if (!(fps > 0.0) || !std::isfinite(fps)) { fps = av_q2d(stream->r_frame_rate); }
@@ -1000,7 +1004,7 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
         return result;
     }
     Decoder decoder(bytes, policy.max_decoded_pixels);
-    const int orientation = orientation_of(decoder.stream());
+    const int orientation = still_orientation(bytes, decoder);
     ImageInfo result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -1060,7 +1064,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
         return apply_orientation(decode_jpeg(bytes, policy), exif_orientation(bytes));
     }
     Decoder decoder(bytes, policy.max_decoded_pixels);
-    const int orientation = orientation_of(decoder.stream());
+    const int orientation = still_orientation(bytes, decoder);
     Image result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
