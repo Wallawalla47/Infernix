@@ -5,6 +5,7 @@
 
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
 #include "media/decode/png_decode.h"
+#include "fixtures/media/png_exif.h"
 #include "png_fixtures_generated.h"
 #endif
 
@@ -380,6 +381,29 @@ void test_jpeg_orientation() {
         expect_image(oriented, swap ? fixture.height : fixture.width,
                      swap ? fixture.width : fixture.height, expected,
                      "EXIF orientation " + std::to_string(orientation));
+    }
+}
+
+// RX-371: 0xff fill bytes may precede any marker (JPEG B.1.1.2); the Exif APP1 behind them still orients the image,
+// in the probe and the decode. A non-length marker (RSTn is not valid here, TEM 0x01 is) before it is skipped too.
+void test_jpeg_marker_fill_bytes() {
+    const auto& fixture = jpeg_fixtures::cases[2];
+    const auto encoded  = decode_base64(fixture.encoded);
+    constexpr int orientation         = 6;
+    std::array<std::uint8_t, 36> exif = {
+        0xff, 0xe1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
+        1,    0,    0x12, 0x01, 3,   0,   1,   0,   0, 0, orientation, 0, 0, 0, 0, 0, 0, 0};
+    for (const std::size_t fill : {1U, 3U}) {
+        for (const bool tem : {false, true}) {
+            auto filled = encoded;
+            std::vector<std::uint8_t> insert;
+            if (tem) { insert.insert(insert.end(), {0xff, 0x01}); }
+            insert.insert(insert.end(), fill, 0xff);
+            insert.insert(insert.end(), exif.begin(), exif.end());
+            filled.insert(filled.begin() + 2, insert.begin(), insert.end());
+            expect_image(filled, fixture.height, fixture.width, decode_base64(jpeg_fixtures::orientation_rgb[orientation - 1]),
+                         "EXIF behind " + std::to_string(fill) + " fill byte(s)");
+        }
     }
 }
 
@@ -954,6 +978,73 @@ void test_png_adam7() {
     }
 }
 
+// RX-371: PNG's eXIf orientation 1..8 against Pillow's ImageOps.exif_transpose() (tests/fixtures/media/
+// make_png_exif.py): probed size, RGB, and, for RGBA, the alpha plane kept with its pixels.
+void test_png_exif_orientation() {
+    using namespace infernix::media::decode;
+    namespace fx = png_exif_fixtures;
+    const std::array<std::span<const std::uint8_t>, 8> encoded = {
+        std::span(fx::rgb_1), std::span(fx::rgb_2), std::span(fx::rgb_3), std::span(fx::rgb_4),
+        std::span(fx::rgb_5), std::span(fx::rgb_6), std::span(fx::rgb_7), std::span(fx::rgb_8)};
+    const std::array<std::span<const std::uint8_t>, 8> expected = {
+        std::span(fx::rgb_1_pixels), std::span(fx::rgb_2_pixels), std::span(fx::rgb_3_pixels),
+        std::span(fx::rgb_4_pixels), std::span(fx::rgb_5_pixels), std::span(fx::rgb_6_pixels),
+        std::span(fx::rgb_7_pixels), std::span(fx::rgb_8_pixels)};
+    for (int orientation = 1; orientation <= 8; ++orientation) {
+        const bool swap   = orientation >= 5;
+        const int width   = swap ? 3 : 5;
+        const int height  = swap ? 5 : 3;
+        const auto label  = "png eXIf orientation " + std::to_string(orientation);
+        const auto& bytes = encoded[static_cast<std::size_t>(orientation - 1)];
+        const ImageInfo info = inspect_image(bytes, {});
+        const Image image    = decode_image(bytes, {});
+        if (info.width != width || info.height != height || image.width != width || image.height != height) {
+            throw std::runtime_error(label + ": wrong geometry");
+        }
+        const auto& pixels = expected[static_cast<std::size_t>(orientation - 1)];
+        if (image.rgb.size() != pixels.size() || !std::equal(pixels.begin(), pixels.end(), image.rgb.begin())) {
+            throw std::runtime_error(label + ": pixels differ from Pillow's exif_transpose");
+        }
+    }
+    Policy policy;
+    policy.keep_alpha = true;
+    const Image rgba  = decode_image(fx::rgba_6, policy);
+    if (rgba.width != 3 || rgba.height != 5 ||
+        !std::equal(std::begin(fx::rgba_6_pixels), std::end(fx::rgba_6_pixels), rgba.rgb.begin(), rgba.rgb.end()) ||
+        !std::equal(std::begin(fx::rgba_6_alpha), std::end(fx::rgba_6_alpha), rgba.alpha.begin(), rgba.alpha.end())) {
+        throw std::runtime_error("png eXIf orientation 6 RGBA: pixels or alpha differ from Pillow's exif_transpose");
+    }
+}
+
+// RX-372: the policy's checkpoint is observed while the native decoder walks chunks and scanlines (non-interlaced and
+// Adam7), whatever it throws propagates unchanged, and a policy that never throws gives the unchanged pixels.
+void test_png_cancellation() {
+    using namespace infernix::media::decode;
+    struct Cancelled {};
+    const auto adam7 = decode_base64(video_png_fixtures::png_cases[0].adam7);
+    const std::array<std::vector<std::uint8_t>, 2> inputs = {
+        std::vector<std::uint8_t>(std::begin(png_exif_fixtures::rgb_1), std::end(png_exif_fixtures::rgb_1)), adam7};
+    for (const auto& input : inputs) {
+        int total = 0;
+        const Image reference = decode_image(input, {});
+        const Image counted   = decode_image(input, {.checkpoint = [&] { ++total; }});
+        if (counted.rgb != reference.rgb || counted.width != reference.width) {
+            throw std::runtime_error("a checkpoint changed the decoded png");
+        }
+        if (total < 3) { throw std::runtime_error("png decode observed fewer than 3 checkpoints"); }
+        for (int fail_at = 1; fail_at <= total; ++fail_at) {
+            int seen = 0;
+            Policy policy{.checkpoint = [&] {
+                if (++seen == fail_at) { throw Cancelled{}; }
+            }};
+            try {
+                (void)decode_image(input, policy);
+            } catch (const Cancelled&) { continue; }
+            throw std::runtime_error("png decode ignored cancellation at checkpoint " + std::to_string(fail_at));
+        }
+    }
+}
+
 #endif // INFERNIX_MEDIA_NATIVE_PNG
 
 } // namespace
@@ -990,7 +1081,10 @@ int main() {
         attempt("display_matrix_orientations", test_display_matrix_orientations);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
         attempt("png_adam7", test_png_adam7);
+        attempt("png_exif_orientation", test_png_exif_orientation);
+        attempt("png_cancellation", test_png_cancellation);
 #endif
+        attempt("jpeg_marker_fill_bytes", test_jpeg_marker_fill_bytes);
         if (failures != 0) { return 1; }
         std::cout << "ok\n";
         return 0;

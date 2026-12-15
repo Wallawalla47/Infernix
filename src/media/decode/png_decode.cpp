@@ -9,6 +9,7 @@ extern "C" {
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -74,9 +75,10 @@ struct Parse {
 
 // Walk the chunk stream, collecting IHDR, PLTE, tRNS and the concatenated IDAT. The decode reads transparency (tRNS,
 // and the alpha samples of color types 4 and 6) only when asked to keep alpha.
-void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out) {
+void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out, const std::function<void()>& checkpoint) {
     std::size_t offset = 8;
     while (offset + 8 <= bytes.size()) {
+        if (checkpoint) { checkpoint(); }
         const std::uint32_t length = be32(bytes.data() + offset);
         offset += 4;
         if (offset + 4 + static_cast<std::size_t>(length) + 4 > bytes.size()) {
@@ -250,10 +252,28 @@ bool is_png(std::span<const std::uint8_t> bytes) {
     return std::memcmp(bytes.data(), kSignature.data(), kSignature.size()) == 0;
 }
 
-ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels) {
+std::span<const std::uint8_t> png_exif_payload(std::span<const std::uint8_t> bytes) {
+    if (!is_png(bytes)) { return {}; }
+    std::size_t offset = 8;
+    while (offset + 12 <= bytes.size()) {
+        const std::size_t length = be32(bytes.data() + offset);
+        if (offset + 12 + length > bytes.size()) { return {}; }
+        const std::uint8_t* tag = bytes.data() + offset + 4;
+        if (std::memcmp(tag, "eXIf", 4) == 0) {
+            auto payload = bytes.subspan(offset + 8, length);
+            if (payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0\0", 6) == 0) { payload = payload.subspan(6); }
+            return payload;
+        }
+        offset += 12 + length;
+    }
+    return {};
+}
+
+ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels,
+                         const std::function<void()>& checkpoint) {
     if (!is_png(bytes)) { throw std::invalid_argument("not a png image"); }
     Parse parse;
-    parse_chunks(bytes, parse);
+    parse_chunks(bytes, parse, checkpoint);
     const std::uint64_t pixels =
         static_cast<std::uint64_t>(parse.header.width) * static_cast<std::uint64_t>(parse.header.height);
     if (pixels > max_decoded_pixels) {
@@ -262,10 +282,11 @@ ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_
     return ImageInfo{.width = parse.header.width, .height = parse.header.height};
 }
 
-Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels, bool keep_alpha) {
+Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels, bool keep_alpha,
+                 const std::function<void()>& checkpoint) {
     if (!is_png(bytes)) { throw std::invalid_argument("not a png image"); }
     Parse parse;
-    parse_chunks(bytes, parse);
+    parse_chunks(bytes, parse, checkpoint);
     const int width      = parse.header.width;
     const int height     = parse.header.height;
     const int bit_depth  = parse.header.bit_depth;
@@ -334,6 +355,7 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
         std::fill(previous.begin(), previous.end(), std::uint8_t{0});
         for (int pass_y = 0; pass_y < pass_height; ++pass_y) {
             const int y = pass.y0 + pass_y * pass.dy;
+            if (checkpoint) { checkpoint(); }
             stream.read(filtered.data(), static_cast<std::size_t>(pass_row_bytes) + 1);
             unfilter_row(filtered[0], filtered.data() + 1, previous.data(), current.data(), pass_row_bytes, bpp);
             const std::uint8_t* row = current.data();
