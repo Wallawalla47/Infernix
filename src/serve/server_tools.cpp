@@ -39,6 +39,24 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
             gate->turn = round->turn;
         }
     };
+    // Decoder diagnostics: the counts add over the generations, the flags hold when any generation set
+    // them, and the fallback reason is the final generation's, else the first earlier one's.
+    const auto fold_parse = [&total](const infernix::ToolCallParseDiagnostics& round) {
+        auto& into = total.tool_call_parse;
+        into.marker_seen = into.marker_seen || round.marker_seen;
+        into.structured_call_count += round.structured_call_count;
+        into.empty_arguments_omitted += round.empty_arguments_omitted;
+        into.schema_mismatch_arguments += round.schema_mismatch_arguments;
+        into.duplicate_parameters_repaired += round.duplicate_parameters_repaired;
+        into.arguments_unwrapped += round.arguments_unwrapped;
+        into.required_arguments_missing += round.required_arguments_missing;
+        into.notation_calls += round.notation_calls;
+        into.tolerant_recovered = into.tolerant_recovered || round.tolerant_recovered;
+        into.recovered_from_reasoning = into.recovered_from_reasoning || round.recovered_from_reasoning;
+        if (into.fallback_reason == infernix::ToolCallParseFallbackReason::None) {
+            into.fallback_reason = round.fallback_reason;
+        }
+    };
     // The draft archive's generation the response reports: the last generation's, or, when it published none, the
     // latest an earlier generation published (RX-301).
     const auto published = [](const infernix::NgramArchiveStats& stats) {
@@ -96,6 +114,10 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
                 std::max(total.timings.max_output_gap_seconds.value_or(0.0), *earlier.timings.max_output_gap_seconds);
         }
         total.timings.total_seconds += earlier.timings.total_seconds;
+        // The response's queue time is the generations' waits summed (the exposure fields beside it
+        // are per-generation latency, not additive).
+        total.engine_timing.queue_wait_seconds += earlier.engine_timing.queue_wait_seconds;
+        fold_parse(earlier.tool_call_parse);
         total.speculative.rounds += earlier.speculative.rounds;
         total.speculative.drafted_tokens += earlier.speculative.drafted_tokens;
         total.speculative.accepted_tokens += earlier.speculative.accepted_tokens;

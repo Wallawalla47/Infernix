@@ -96,15 +96,20 @@ void Metrics::done(const GenerationOutcome& outcome) {
     requests_.tool_required_arguments_missing += outcome.tool_call_parse.required_arguments_missing;
     requests_.tool_notation_calls += outcome.tool_call_parse.notation_calls;
     requests_.duration.observe(outcome.timings.total_seconds);
+    // A response of several generations (server-side tools) carries their summed queue wait.
     requests_.queue.observe(outcome.engine_timing.queue_wait_seconds);
     if (outcome.timings.max_output_gap_seconds) {
         requests_.output_pause.observe(*outcome.timings.max_output_gap_seconds);
     }
 }
 
-void Metrics::rejected() {
+void Metrics::rejected(const RequestFailure& failure) {
     std::lock_guard lock(mutex_);
-    ++requests_.rejected;
+    if (failure_counts_as_cancelled(failure)) {
+        ++requests_.cancelled;
+    } else {
+        ++requests_.rejected;
+    }
 }
 
 void Metrics::failed(bool cancelled) {

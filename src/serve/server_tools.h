@@ -35,7 +35,9 @@ struct ServerToolRound {
 };
 
 // The response totals of several generations: prompt, cache and output token counts, wall times
-// and draft counts are summed; time to first token is the first generation's; everything else
+// and draft counts are summed, as are the queue wait and the tool-call decoder's repair counts (the response's queue
+// time is the generations' waits together); constraint figures stay the final generation's (one observation a
+// response); time to first token is the first generation's; everything else
 // (output text, calls, finish reason, Engine identity) is the final generation's.
 [[nodiscard]] GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds,
                                                        GenerationOutcome final_round);

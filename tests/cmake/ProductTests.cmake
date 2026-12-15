@@ -199,6 +199,12 @@ infernix_add_test(infernix_http_reasoning_restore_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_reasoning_restore.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
+# Serve's reporting over loopback HTTP: a throwing completion log sink, a failure's duration, the live state and the
+# idle live rates (CPU only).
+infernix_add_test(infernix_http_server_reporting_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_reporting.cpp"
+  LIBRARIES infernix_serve infernix_product_logging)
+
 # A --causal-scoring server's routes over loopback HTTP: generation refused (generation_not_enabled), /v1/score
 # answered; a generation server refusing /v1/score (scoring_not_enabled).
 infernix_add_test(infernix_http_scoring_routes_test CPU

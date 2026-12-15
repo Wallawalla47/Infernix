@@ -1,0 +1,288 @@
+#include "serve/http_server.h"
+
+#include <nlohmann/json.hpp>
+#include <spdlog/logger.h>
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/sinks/null_sink.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+// The server's reporting over loopback HTTP with a fake backend: a log sink that throws on the completion record
+// must not replace the answer (RX-339), a failure's duration (RX-337), the live state while a request materializes
+// (RX-336) and the live rates once the server goes idle, with the stats reporter running (RX-331, RX-340's
+// startup and shutdown).
+namespace {
+
+using Json = nlohmann::json;
+using namespace infernix::serve;
+
+constexpr const char* kModel = "reporting-test-model";
+constexpr std::chrono::seconds kTimeout{30};
+
+int check(bool condition, const std::string& message) {
+    if (condition) { return 0; }
+    std::cerr << "FAIL: " << message << '\n';
+    return 1;
+}
+
+class ReportingBackend final : public GenerationBackend {
+public:
+    ReportingBackend() { engine_options_.context_cache.hybrid.device_snapshot_slots = 1; }
+
+    void set_stats(const infernix::RuntimeStats& stats) {
+        std::lock_guard lock(mutex_);
+        stats_ = stats;
+    }
+    // While set, every read of the counters finds more decoded and prefilled tokens than the last.
+    void set_growing(bool growing) { growing_.store(growing); }
+    // The next run waits `delay` and then throws.
+    void fail_next_run(std::chrono::milliseconds delay) {
+        std::lock_guard lock(mutex_);
+        fail_delay_ = delay;
+        fail_next_  = true;
+    }
+
+    const infernix::EngineOptions& engine_options() const override { return engine_options_; }
+    infernix::LoadSummary load_summary() const override {
+        infernix::LoadSummary summary;
+        summary.model_name = kModel;
+        return summary;
+    }
+    infernix::ModelMetadata model_metadata() const override { return {}; }
+    infernix::MemorySummary memory_summary() const override { return {}; }
+    infernix::RuntimeStats runtime_stats() const override {
+        std::lock_guard lock(mutex_);
+        if (growing_.load()) {
+            stats_.committed_decode_tokens += 10;
+            stats_.computed_prefill_tokens += 20;
+            stats_.decode_rounds += 1;
+        }
+        return stats_;
+    }
+    void reset_execution_maxima() noexcept override {}
+    bool is_available() const override { return true; }
+    bool has_failed() const override { return false; }
+    infernix::ModelSamplingDefaults sampling_defaults() const override { return {}; }
+    std::vector<infernix::TokenId> tokenize_text(std::string_view) const override { return {}; }
+
+    PreparedRequest prepare(const GenerationRequest&, GenerationConsumerMode, infernix::GenerationObservationOptions,
+                            std::function<bool()>) const override {
+        PreparedRequest prepared;
+        prepared.prompt_tokens = 16;
+        prepared.started       = std::chrono::steady_clock::now();
+        return prepared;
+    }
+    PreparedRequest prepare_continuation(const GenerationRequest&, GenerationConsumerMode,
+                                         infernix::GenerationObservationOptions, std::function<bool()>) const override {
+        throw std::logic_error("a single-generation answer continued");
+    }
+    int count_prompt_tokens(const GenerationRequest&, std::function<bool()>) const override { return 16; }
+
+    GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink, std::function<bool()>) override {
+        bool fail = false;
+        std::chrono::milliseconds delay{};
+        {
+            std::lock_guard lock(mutex_);
+            fail  = fail_next_;
+            delay = fail_delay_;
+            fail_next_ = false;
+        }
+        if (fail) {
+            std::this_thread::sleep_for(delay);
+            throw std::runtime_error("the model failed");
+        }
+        if (sink != nullptr && sink->on_start) {
+            sink->on_start(infernix::GenerationStart{
+                .prompt = infernix::PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(prepared.prompt_tokens)}});
+        }
+        if (sink != nullptr && sink->on_content) { sink->on_content("ok"); }
+        GenerationOutcome outcome;
+        outcome.text              = "ok";
+        outcome.prompt_tokens     = prepared.prompt_tokens;
+        outcome.completion_tokens = 4;
+        outcome.finish_reason     = infernix::FinishReason::StopToken;
+        return outcome;
+    }
+    bool admit(PreparedRequest&, std::function<bool()>, std::chrono::steady_clock::time_point) const override {
+        return true;
+    }
+    void stop() noexcept override {}
+
+private:
+    infernix::EngineOptions engine_options_;
+    mutable std::mutex mutex_;
+    mutable infernix::RuntimeStats stats_;
+    std::atomic<bool> growing_{false};
+    bool fail_next_ = false;
+    std::chrono::milliseconds fail_delay_{};
+};
+
+// A sink that throws on the completion record, with an error handler that lets it out of the logger.
+class ThrowingDoneSink final : public spdlog::sinks::base_sink<std::mutex> {
+protected:
+    void sink_it_(const spdlog::details::log_msg& message) override {
+        const std::string text(message.payload.data(), message.payload.size());
+        if (text.find(" done") != std::string::npos) { throw std::runtime_error("log sink failed"); }
+    }
+    void flush_() override {}
+};
+
+class TestServer {
+public:
+    TestServer(GenerationBackend& backend, bool throwing_sink, std::uint32_t stats_interval_ms) {
+        ServeOptions options;
+        options.host                  = "127.0.0.1";
+        options.port                  = free_loopback_port();
+        options.log_stats_interval_ms = stats_interval_ms;
+        options.log_stats_panel       = false;
+        std::shared_ptr<spdlog::logger> logger;
+        if (throwing_sink) {
+            logger = std::make_shared<spdlog::logger>("http-reporting", std::make_shared<ThrowingDoneSink>());
+            logger->set_error_handler([](const std::string& what) { throw std::runtime_error(what); });
+        } else {
+            logger = std::make_shared<spdlog::logger>("http-reporting", std::make_shared<spdlog::sinks::null_sink_mt>());
+        }
+        server_ = std::make_unique<HttpServer>(options, std::move(logger));
+        if (options.port <= 0 || !server_->bind()) {
+            throw std::runtime_error("the test server could not bind a loopback port");
+        }
+        server_->attach(backend);
+        listener_ = std::thread([this] { (void)server_->listen(); });
+        client_   = std::make_unique<httplib::Client>("127.0.0.1", options.port);
+        client_->set_connection_timeout(kTimeout);
+        client_->set_read_timeout(kTimeout);
+    }
+
+    ~TestServer() {
+        server_->stop();
+        if (listener_.joinable()) { listener_.join(); }
+    }
+
+    TestServer(const TestServer&)            = delete;
+    TestServer& operator=(const TestServer&) = delete;
+
+    [[nodiscard]] httplib::Result chat(bool stream = false) const {
+        Json body{{"model", kModel}, {"max_tokens", 8}, {"messages", Json::array({Json{{"role", "user"}, {"content", "hi"}}})}};
+        if (stream) { body["stream"] = true; }
+        return client_->Post("/v1/chat/completions", body.dump(), "application/json");
+    }
+
+    [[nodiscard]] Json metrics_json() const {
+        const httplib::Result result = client_->Get("/metrics?format=json");
+        if (!result || result->status != 200) { return Json::object(); }
+        return Json::parse(result->body);
+    }
+
+private:
+    static int free_loopback_port() {
+        httplib::Server probe;
+        const int port = probe.bind_to_any_port("127.0.0.1");
+        probe.stop();
+        return port;
+    }
+
+    std::unique_ptr<HttpServer> server_;
+    std::thread listener_;
+    std::unique_ptr<httplib::Client> client_;
+};
+
+// RX-339: the answer survives a completion record that cannot be written, and the request is counted once.
+int completion_log_failure() {
+    int failures = 0;
+    ReportingBackend backend;
+    TestServer server(backend, true, 0);
+    for (const bool stream : {false, true}) {
+        const httplib::Result result = server.chat(stream);
+        failures += check(result && result->status == 200 &&
+                              result->body.find("ok") != std::string::npos,
+                          std::string(stream ? "streamed" : "aggregate") +
+                              " answer replaced by an error when the completion log threw");
+    }
+    const Json metrics = server.metrics_json();
+    failures += check(metrics.contains("totals") && metrics["totals"]["completed"] == 2 &&
+                          metrics["session_stats"]["completed"] == 2 && metrics["requests"].size() == 2,
+                      "a completion record's sink failure left the summaries without the request");
+    failures += check(metrics["live"]["active"].empty(), "a completed request stayed in live.active");
+    return failures;
+}
+
+// RX-337 and RX-336.
+int failure_duration_and_state() {
+    int failures = 0;
+    ReportingBackend backend;
+    TestServer server(backend, false, 0);
+    backend.fail_next_run(std::chrono::milliseconds(60));
+    const httplib::Result failed = server.chat();
+    failures += check(failed && failed->status >= 500, "the failing generation answered an error");
+    Json metrics = server.metrics_json();
+    failures += check(metrics["requests"].size() == 1 && metrics["requests"][0]["finish"] == "failed" &&
+                          metrics["requests"][0]["duration_s"].is_number() &&
+                          metrics["requests"][0]["duration_s"].get<double>() >= 0.05,
+                      "a failure after 60 ms listed a zero or missing duration");
+    failures += check(metrics["live"]["state"] == "idle", "an idle server's state");
+    infernix::RuntimeStats stats;
+    stats.materializing_requests = 1;
+    stats.no_progress_seconds    = 5.0;
+    backend.set_stats(stats);
+    metrics = server.metrics_json();
+    failures += check(metrics["live"]["state"] == "reading" && metrics["live"]["materializing"] == 1,
+                      "a materializing request read as idle");
+    return failures;
+}
+
+// RX-331: with the reporter running, the live rates follow a workload and then return to zero.
+int idle_rates() {
+    int failures = 0;
+    ReportingBackend backend;
+    TestServer server(backend, false, 40);
+    const auto wait_for = [&](const std::function<bool(const Json&)>& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        Json metrics;
+        while (std::chrono::steady_clock::now() < deadline) {
+            metrics = server.metrics_json();
+            if (metrics.contains("live") && done(metrics["live"])) { return true; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    std::this_thread::sleep_for(std::chrono::milliseconds(120)); // the reporter's first sample is the baseline
+    backend.set_growing(true);
+    failures += check(wait_for([](const Json& live) { return live["tok_s"].is_number() && live["tok_s"] > 0.0; }),
+                      "the live rate never followed the workload");
+    backend.set_growing(false);
+    // The counters stop: the following intervals are idle and the published rates must fall to zero.
+    failures += check(wait_for([](const Json& live) {
+                          return live["tok_s"].is_number() && live["tok_s"] == 0.0 &&
+                                 live["prefill_tok_s_mean"].is_number() && live["prefill_tok_s_mean"] == 0.0;
+                      }),
+                      "an idle server kept reporting its last nonzero rates");
+    return failures;
+}
+
+} // namespace
+
+int main() {
+    int failures = 0;
+    try {
+        failures += completion_log_failure();
+        failures += failure_duration_and_state();
+        failures += idle_rates();
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << (failures == 0 ? "PASS" : "FAIL") << " http_server_reporting (" << failures << " failures)\n";
+    return failures == 0 ? 0 : 1;
+}

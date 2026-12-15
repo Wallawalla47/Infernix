@@ -1,10 +1,18 @@
+#include "serve/metrics.h"
 #include "serve/metrics_json.h"
+#include "serve/server_tools.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <iostream>
+#include <memory>
+#include <new>
+#include <span>
+#include <string_view>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -21,6 +29,222 @@ int check(bool condition, const char* message) {
 
 bool near(double actual, double expected, double tolerance = 1e-9) {
     return std::abs(actual - expected) <= tolerance;
+}
+
+MetricsFormat negotiated(std::string_view accept) { return select_metrics_format("", accept); }
+
+// RX-333 (Accept media ranges and qvalues) and RX-336 (live.state).
+int metrics_negotiation_and_state() {
+    int failures = 0;
+    failures += check(negotiated("") == MetricsFormat::Prometheus, "no Accept keeps the text default");
+    failures += check(negotiated("application/json") == MetricsFormat::Json, "Accept: application/json");
+    failures += check(negotiated("APPLICATION/JSON") == MetricsFormat::Json, "media types are case-insensitive");
+    failures += check(negotiated("text/plain;q=1, application/json;q=0") == MetricsFormat::Prometheus,
+                      "q=0 excludes JSON");
+    failures += check(negotiated("application/json;q=0") == MetricsFormat::Prometheus, "JSON alone at q=0");
+    failures += check(negotiated("text/plain;q=0.5, application/json;q=0.9") == MetricsFormat::Json,
+                      "the higher quality wins");
+    failures += check(negotiated("application/json;q=0.2, text/plain") == MetricsFormat::Prometheus,
+                      "weights favouring text");
+    failures += check(negotiated("*/*") == MetricsFormat::Prometheus, "a wildcard keeps the text default");
+    failures += check(negotiated("text/html,*/*;q=0.8") == MetricsFormat::Prometheus, "a browser's Accept");
+    failures += check(negotiated("application/*, text/plain;q=0.3") == MetricsFormat::Json,
+                      "a type wildcard covers JSON");
+    failures += check(negotiated("*/*;q=0.1, application/json") == MetricsFormat::Json,
+                      "the exact range outranks a broader low one");
+    failures += check(negotiated("application/json;q=0, */*") == MetricsFormat::Prometheus,
+                      "the exact q=0 beats the wildcard that would admit JSON");
+    failures += check(negotiated("application/json;charset=utf-8;q=0.8, text/plain;q=0.7") == MetricsFormat::Json,
+                      "media parameters beside the quality");
+    failures += check(negotiated("application/json, text/plain") == MetricsFormat::Json,
+                      "equal exact ranges: the one listed first");
+    failures += check(negotiated("text/plain, application/json") == MetricsFormat::Prometheus,
+                      "equal exact ranges, text first");
+    failures += check(negotiated("application/json;q=abc") == MetricsFormat::Prometheus, "a malformed quality");
+    failures += check(select_metrics_format("prometheus", "application/json") == MetricsFormat::Prometheus,
+                      "the format query overrides Accept");
+    failures += check(select_metrics_format("json", "text/plain") == MetricsFormat::Json, "format=json");
+    failures += check(select_metrics_format("xml", "") == MetricsFormat::Invalid, "an unknown format");
+
+    const auto state_of = [](const infernix::RuntimeStats& stats) {
+        MetricsJsonSnapshot s;
+        s.stats = stats;
+        return Json::parse(render_metrics_json(s))["live"]["state"].get<std::string>();
+    };
+    infernix::RuntimeStats idle;
+    failures += check(state_of(idle) == "idle", "no held work is idle");
+    infernix::RuntimeStats stats;
+    stats.materializing_requests = 1;
+    failures += check(state_of(stats) == "reading", "a materializing request is not idle");
+    stats = {};
+    stats.replaying_requests = 1;
+    failures += check(state_of(stats) == "reading", "a replaying request is not idle");
+    stats = {};
+    stats.waiting_requests = 1;
+    failures += check(state_of(stats) == "reading", "a queued request is not idle");
+    stats = {};
+    stats.paused_requests = 1;
+    failures += check(state_of(stats) == "reading", "paused-only work is not idle");
+    stats = {};
+    stats.running_requests = 1;
+    stats.waiting_requests = 1;
+    failures += check(state_of(stats) == "generating", "a decoding request generates beside a queue");
+    return failures;
+}
+
+// RX-330 (one outcome classification), RX-331 (rates follow idle intervals), RX-337 (failure duration).
+// Metrics::render reads the startup options, so every instance is configured first.
+void configure_metrics(Metrics& metrics) {
+    infernix::EngineOptions options;
+    options.max_concurrency                            = 2;
+    options.context_cache.hybrid.device_snapshot_slots = 1;
+    infernix::MemorySummary memory;
+    memory.kv_capacity_page_groups = 256;
+    metrics.configure("m", options, memory, {});
+}
+
+int metrics_outcomes_and_rates() {
+    int failures = 0;
+    {
+        Metrics metrics;
+        configure_metrics(metrics);
+        const auto prepare = [](int status, const char* code) {
+            ApiError error;
+            error.status = status;
+            error.code   = code;
+            return make_request_failure(RequestFailurePhase::Prepare, error);
+        };
+        metrics.rejected(prepare(400, "invalid_value"));
+        metrics.rejected(prepare(499, "client_disconnected"));
+        metrics.rejected(prepare(499, ""));
+        const Metrics::RequestCounts counts = metrics.counts();
+        failures += check(counts.rejected == 1 && counts.cancelled == 2,
+                          "a disconnect during preparation is cancelled, a validation refusal rejected");
+        const std::string text = metrics.render({}, true);
+        failures += check(text.find("infernix_requests_total{outcome=\"cancelled\"} 2\n") != std::string::npos &&
+                              text.find("infernix_requests_total{outcome=\"rejected\"} 1\n") != std::string::npos,
+                          "the text counters agree");
+    }
+    {
+        RequestHistory history;
+        const auto interval = [](std::uint64_t decode, std::uint64_t prefill, std::uint32_t running) {
+            ThroughputReport report;
+            report.interval_seconds        = 5.0;
+            report.committed_decode_tokens = decode;
+            report.computed_prefill_tokens = prefill;
+            report.current.running_requests = running;
+            return report;
+        };
+        const auto rates = [&history] {
+            double decode = -1.0, prefill = -1.0;
+            const bool valid = history.rates(decode, prefill);
+            return std::tuple{valid, decode, prefill};
+        };
+        failures += check(publish_throughput_rates(history, interval(50, 100, 1)), "an active interval logs");
+        failures += check(rates() == std::tuple{true, 10.0, 20.0}, "active interval rates");
+        failures += check(!publish_throughput_rates(history, interval(0, 0, 0)), "an idle interval logs nothing");
+        failures += check(rates() == std::tuple{true, 0.0, 0.0}, "an idle interval publishes zero rates");
+        failures += check(!publish_throughput_rates(history, interval(0, 0, 0)) && rates() == std::tuple{true, 0.0, 0.0},
+                          "a second idle interval stays zero");
+        ThroughputReport empty;
+        empty.interval_seconds = 0.0;
+        (void)publish_throughput_rates(history, empty);
+        failures += check(rates() == std::tuple{true, 0.0, 0.0}, "an invalid interval publishes nothing");
+    }
+    {
+        using Clock = std::chrono::steady_clock;
+        RequestLogContext context;
+        context.id      = 9;
+        context.started = Clock::now() - std::chrono::milliseconds(60);
+        const MetricsJsonRequest failed = make_metrics_json_failure(9, context, false, 1.0, Clock::now());
+        MetricsJsonSnapshot s;
+        s.requests.push_back(failed);
+        RequestLogContext unknown;
+        s.requests.push_back(make_metrics_json_failure(10, unknown, true, 1.0, Clock::now()));
+        const Json rows = Json::parse(render_metrics_json(s))["requests"];
+        failures += check(rows[0]["finish"] == "failed" && rows[0]["duration_s"].is_number() &&
+                              rows[0]["duration_s"].get<double>() >= 0.059,
+                          "a failure's duration runs from the monotonic request start");
+        failures += check(rows[1]["finish"] == "cancelled" && rows[1]["duration_s"].is_null(),
+                          "a failure without a start reports no duration");
+    }
+    return failures;
+}
+
+// RX-335 (one baseline for counters, GPU and time) and RX-334 (GPU telemetry that cannot start).
+int throughput_sampling() {
+    int failures = 0;
+    using Clock = ThroughputSampler::Clock;
+    const Clock::time_point t0 = Clock::now();
+    const auto stats_at = [](std::uint64_t tokens) {
+        infernix::RuntimeStats stats;
+        stats.committed_decode_tokens = tokens;
+        return stats;
+    };
+    const auto gpu_at = [](std::uint64_t millijoules) {
+        infernix::GpuTelemetrySample gpu;
+        gpu.valid              = true;
+        gpu.has_energy         = true;
+        gpu.energy_millijoules = millijoules;
+        return gpu;
+    };
+    ThroughputSampler sampler;
+    failures += check(!sampler.take(stats_at(0), gpu_at(0), t0).has_value(), "the first sample only takes a baseline");
+    const auto first = sampler.take(stats_at(100), gpu_at(1000), t0 + std::chrono::seconds(5));
+    failures += check(first && first->committed_decode_tokens == 100, "the first interval");
+    // The first interval's report is lost (a failing sink): the next must cover its own interval alone.
+    const auto second = sampler.take(stats_at(200), gpu_at(2000), t0 + std::chrono::seconds(10));
+    failures += check(second && second->committed_decode_tokens == 100 && near(second->interval_seconds, 5.0) &&
+                          second->gpu_previous.energy_millijoules == 1000 &&
+                          second->gpu_current.energy_millijoules == 2000,
+                      "token, GPU and time deltas cover the same interval after a lost report");
+    const GpuInterval gpu = gpu_interval(*second);
+    failures += check(gpu.energy_joules && near(*gpu.energy_joules, 1.0) && gpu.average_power_watts &&
+                          near(*gpu.average_power_watts, 0.2),
+                      "the interval's energy and power");
+    const auto tail = sampler.peek(stats_at(250), gpu_at(2500), t0 + std::chrono::seconds(12));
+    failures += check(tail && tail->committed_decode_tokens == 50 && near(tail->interval_seconds, 2.0),
+                      "the shutdown tail");
+    failures += check(sampler.peek(stats_at(260), gpu_at(2600), t0 + std::chrono::seconds(13))
+                              ->committed_decode_tokens == 60,
+                      "peeking leaves the baseline");
+
+    GpuSampler absent = make_gpu_sampler(0, [](int) -> std::shared_ptr<const infernix::GpuTelemetry> {
+        throw std::bad_alloc();
+    });
+    failures += check(static_cast<bool>(absent) && !absent().valid,
+                      "telemetry that cannot be built gives invalid samples instead of an exception");
+    return failures;
+}
+
+// RX-332: the response of several generations sums the additive queue and decoder figures.
+int hosted_tool_aggregation() {
+    int failures = 0;
+    ServerToolRound round;
+    round.outcome.engine_timing.queue_wait_seconds         = 2.0;
+    round.outcome.tool_call_parse.arguments_unwrapped      = 1;
+    round.outcome.tool_call_parse.required_arguments_missing = 2;
+    round.outcome.tool_call_parse.notation_calls           = 3;
+    round.outcome.tool_call_parse.fallback_reason          = infernix::ToolCallParseFallbackReason::TrailingContent;
+    GenerationOutcome last;
+    last.engine_timing.queue_wait_seconds    = 0.25;
+    last.tool_call_parse.arguments_unwrapped = 4;
+    const GenerationOutcome total = combine_round_outcomes(std::span(&round, 1), last);
+    failures += check(near(total.engine_timing.queue_wait_seconds, 2.25), "queue waits add over the generations");
+    failures += check(total.tool_call_parse.arguments_unwrapped == 5 &&
+                          total.tool_call_parse.required_arguments_missing == 2 &&
+                          total.tool_call_parse.notation_calls == 3,
+                      "decoder repair counts add");
+    failures += check(total.tool_call_parse.fallback_reason == infernix::ToolCallParseFallbackReason::TrailingContent,
+                      "an earlier generation's fallback reason is kept when the last had none");
+    Metrics metrics;
+    configure_metrics(metrics);
+    metrics.done(total);
+    const std::string text = metrics.render({}, true);
+    failures += check(text.find("infernix_tool_call_arguments_unwrapped_total 5\n") != std::string::npos &&
+                          text.find("infernix_request_queue_seconds_sum 2.25") != std::string::npos,
+                      "the exposition carries the summed values");
+    return failures;
 }
 
 } // namespace
@@ -632,6 +856,11 @@ int main() {
                           "memory.host process_bytes: the working set when the commit is not above the VRAM");
 #endif
     }
+
+    failures += metrics_negotiation_and_state();
+    failures += metrics_outcomes_and_rates();
+    failures += throughput_sampling();
+    failures += hosted_tool_aggregation();
 
     return failures == 0 ? 0 : 1;
 }

@@ -1396,6 +1396,41 @@ int main() {
     failures += check(std::filesystem::exists(rotated(1)) && !read_records(rotated(1)).empty() &&
                           !read_records(rotation_log).empty(),
                       "a failed rotation removed the retained file");
+
+    // A retained file that cannot be moved (held open without delete sharing) fails the rotation without discarding
+    // any retained file: the shift into a held file's place or out of it must not delete the newest history
+    // (candidates RX-338).
+    reset_rotation_dir();
+    {
+        const auto write_text = [](const std::filesystem::path& path, const std::string& text) {
+            std::ofstream out(path);
+            out << text << '\n';
+        };
+        write_text(rotated(1), "LATEST");
+        write_text(rotated(2), "MIDDLE");
+        write_text(rotated(3), "OLDEST");
+        {
+            std::ofstream live(rotation_log);
+            live << std::string(2048, 'x') << '\n';
+        }
+        std::ifstream holder(rotated(2));
+        {
+            JsonlRequestLog writer(rotation_log.string(), {}, {}, RequestLogRotation{.max_bytes = 1024, .keep = 3});
+            write_server_start(writer);
+        }
+        holder.close();
+        const auto contains = [&](const char* word) {
+            for (int index = 1; index <= 3; ++index) {
+                std::ifstream in(rotated(index));
+                std::string line;
+                if (std::getline(in, line) && line == word) { return true; }
+            }
+            return false;
+        };
+        failures += check(contains("LATEST") && contains("MIDDLE") && contains("OLDEST") &&
+                              file_bytes(rotation_log).value_or(0) >= 2048,
+                          "a rotation blocked by a held retained file discarded retained history or the live log");
+    }
 #endif
 
     // A string that is not UTF-8 (a path or an argv in the Windows ANSI code page) is logged with replacement

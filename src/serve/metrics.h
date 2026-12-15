@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/reasoning_store.h"
+#include "serve/request_events.h"
 
 #include <array>
 #include <cstdint>
@@ -17,7 +18,9 @@ public:
                    RuntimeStats baseline);
     void first_token(const GenerationFirstTokenObservation& observation);
     void done(const GenerationOutcome& outcome);
-    void rejected();
+    // A request refused before generation: rejected, or cancelled when its client left during preparation
+    // (every summary counts a disconnect as cancelled).
+    void rejected(const RequestFailure& failure);
     void failed(bool cancelled);
     void response_failed();
     // A Chat Completions request's assistant messages sent without reasoning, and those restored

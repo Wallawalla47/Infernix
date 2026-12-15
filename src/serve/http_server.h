@@ -18,8 +18,10 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -137,6 +139,9 @@ private:
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
 
+    // Runs one recorder of a request's record; an exception from it is noted once on stderr and goes no
+    // further (a failing log sink must not fail the request or skip the recorders after it).
+    void run_recorder(const char* recorder, const std::function<void()>& step) noexcept;
     void record_request_start(const RequestLogContext& context);
     [[nodiscard]] infernix::GenerationSchedulingObserver
     scheduling_observer(std::uint64_t request_id, std::string http_request_id);
@@ -175,6 +180,8 @@ private:
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
     httplib::Server server_;
     std::atomic<std::uint64_t> request_seq_{0};
+    std::mutex recorder_mutex_;
+    std::set<std::string> failed_recorders_;
     std::mutex stats_mutex_;
     std::condition_variable stats_cv_;
     std::thread stats_thread_;

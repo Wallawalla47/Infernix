@@ -21,8 +21,14 @@ Json number_or_null(bool valid, double value) {
 double milliseconds(double seconds) noexcept { return seconds * 1000.0; }
 
 const char* state_name(const infernix::RuntimeStats& stats) noexcept {
-    if (stats.prefilling_requests != 0) { return "reading"; }
+    // `idle` is no held work. Work held without a request prefilling or decoding (a binding or
+    // materializing request, a replay, a queued or a paused-only set) is still `reading`.
+    if (stats.prefilling_requests != 0 || stats.materializing_requests != 0 ||
+        stats.replaying_requests != 0) {
+        return "reading";
+    }
     if (stats.running_requests != 0) { return "generating"; }
+    if (stats.waiting_requests != 0 || stats.paused_requests != 0) { return "reading"; }
     return "idle";
 }
 
@@ -183,14 +189,112 @@ Json session_stats_json(const ConsoleStatsSnapshot& s) {
 
 } // namespace
 
+MetricsFormat metrics_format_from_accept(std::string_view accept_header) noexcept;
+
 MetricsFormat select_metrics_format(std::string_view format_param,
                                     std::string_view accept_header) noexcept {
     if (format_param == "json") { return MetricsFormat::Json; }
     if (format_param == "prometheus") { return MetricsFormat::Prometheus; }
     if (!format_param.empty()) { return MetricsFormat::Invalid; }
-    return accept_header.find("application/json") != std::string_view::npos
-               ? MetricsFormat::Json
-               : MetricsFormat::Prometheus;
+    return metrics_format_from_accept(accept_header);
+}
+
+namespace {
+
+std::string_view trim_ows(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) { text.remove_prefix(1); }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) { text.remove_suffix(1); }
+    return text;
+}
+
+bool equals_ignore_case(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) { return false; }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        if (lower(a[i]) != lower(b[i])) { return false; }
+    }
+    return true;
+}
+
+// A qvalue (RFC 9110 12.4.2: 0 to 1, at most three decimals) in thousandths, or -1 when malformed.
+int parse_qvalue(std::string_view text) noexcept {
+    text = trim_ows(text);
+    if (text.empty() || (text[0] != '0' && text[0] != '1')) { return -1; }
+    int value = (text[0] - '0') * 1000;
+    if (text.size() == 1) { return value; }
+    if (text[1] != '.' || text.size() > 5) { return -1; }
+    int scale = 100;
+    for (std::size_t i = 2; i < text.size(); ++i, scale /= 10) {
+        if (text[i] < '0' || text[i] > '9') { return -1; }
+        value += (text[i] - '0') * scale;
+    }
+    return value > 1000 ? -1 : value;
+}
+
+// How one representation fares in an Accept field: the quality of the most specific range that
+// covers it (0 when none does) and that range's position, `specificity` 3 for an exact type.
+struct AcceptMatch {
+    int quality     = 0;
+    int specificity = 0;
+    int position    = 0;
+};
+
+void match_media_range(std::string_view type, std::string_view subtype, std::string_view range, int quality,
+                       int position, AcceptMatch& best) noexcept {
+    const std::size_t slash = range.find('/');
+    if (slash == std::string_view::npos) { return; }
+    const std::string_view range_type    = trim_ows(range.substr(0, slash));
+    const std::string_view range_subtype = trim_ows(range.substr(slash + 1));
+    int specificity                      = 0;
+    if (range_type == "*" && range_subtype == "*") {
+        specificity = 1;
+    } else if (equals_ignore_case(range_type, type) && range_subtype == "*") {
+        specificity = 2;
+    } else if (equals_ignore_case(range_type, type) && equals_ignore_case(range_subtype, subtype)) {
+        specificity = 3;
+    }
+    if (specificity == 0 || specificity < best.specificity) { return; }
+    // A more specific range overrides a broader one's quality, even a lower one.
+    if (specificity > best.specificity || position < best.position) { best = {quality, specificity, position}; }
+}
+
+} // namespace
+
+MetricsFormat metrics_format_from_accept(std::string_view accept_header) noexcept {
+    AcceptMatch json;
+    AcceptMatch text;
+    int position = 0;
+    while (!accept_header.empty()) {
+        const std::size_t comma = accept_header.find(',');
+        std::string_view item   = accept_header.substr(0, comma);
+        accept_header           = comma == std::string_view::npos ? std::string_view{} : accept_header.substr(comma + 1);
+        ++position;
+        const std::size_t semicolon = item.find(';');
+        const std::string_view range = trim_ows(item.substr(0, semicolon));
+        int quality                  = 1000;
+        bool malformed               = false;
+        std::string_view parameters  = semicolon == std::string_view::npos ? std::string_view{} : item.substr(semicolon + 1);
+        while (!parameters.empty()) {
+            const std::size_t next      = parameters.find(';');
+            const std::string_view part = trim_ows(parameters.substr(0, next));
+            parameters = next == std::string_view::npos ? std::string_view{} : parameters.substr(next + 1);
+            const std::size_t equals = part.find('=');
+            if (equals != std::string_view::npos && equals_ignore_case(trim_ows(part.substr(0, equals)), "q")) {
+                quality   = parse_qvalue(part.substr(equals + 1));
+                malformed = quality < 0;
+            }
+        }
+        if (malformed) { continue; }
+        match_media_range("application", "json", range, quality, position, json);
+        match_media_range("text", "plain", range, quality, position, text);
+    }
+    if (json.quality > text.quality) { return MetricsFormat::Json; }
+    // Equal quality: both named exactly, the one listed first; otherwise the text default.
+    if (json.quality == text.quality && json.quality > 0 && json.specificity == 3 && text.specificity == 3 &&
+        json.position < text.position) {
+        return MetricsFormat::Json;
+    }
+    return MetricsFormat::Prometheus;
 }
 
 const char* active_request_phase_name(ActiveRequestPhase phase) noexcept {
@@ -241,14 +345,27 @@ MetricsJsonRequest make_metrics_json_request(std::uint64_t id, const RequestLogC
 }
 
 MetricsJsonRequest make_metrics_json_failure(std::uint64_t id, const RequestLogContext& context,
-                                             bool cancelled, double time_unix) {
+                                             bool cancelled, double time_unix,
+                                             std::chrono::steady_clock::time_point settled) {
     MetricsJsonRequest row;
     row.id        = id;
     row.time_unix = time_unix;
     row.label     = context.label;
     row.protocol  = context.protocol;
     row.finish    = cancelled ? "cancelled" : "failed";
+    // From the monotonic start the server took the request at; no start, no measurement.
+    if (context.started != std::chrono::steady_clock::time_point{}) {
+        row.total_seconds = std::max(0.0, std::chrono::duration<double>(settled - context.started).count());
+    }
     return row;
+}
+
+bool publish_throughput_rates(RequestHistory& history, const ThroughputReport& report) {
+    if (report.interval_seconds > 0.0) {
+        history.set_rates(static_cast<double>(report.committed_decode_tokens) / report.interval_seconds,
+                          static_cast<double>(report.computed_prefill_tokens) / report.interval_seconds);
+    }
+    return report_has_activity(report);
 }
 
 std::string render_metrics_json(const MetricsJsonSnapshot& s) {
@@ -285,7 +402,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
             {"label", r.label.empty() ? Json(nullptr) : Json(r.label)},
             {"protocol", r.protocol},
             {"finish", r.finish},
-            {"duration_s", r.total_seconds},
+            {"duration_s", r.total_seconds ? Json(*r.total_seconds) : Json(nullptr)},
             {"prompt_tokens", r.prompt_tokens},
             {"reused", r.cached_prompt_tokens},
             {"prefilled_tokens", r.prefilled_tokens},
@@ -523,7 +640,8 @@ void RequestHistory::done(const RequestLogContext& context, const GenerationOutc
 
 void RequestHistory::failure(const RequestLogContext& context, bool cancelled) {
     std::lock_guard lock(mutex_);
-    rows_.push_back(make_metrics_json_failure(context.id, context, cancelled, unix_time_seconds()));
+    rows_.push_back(make_metrics_json_failure(context.id, context, cancelled, unix_time_seconds(),
+                                                std::chrono::steady_clock::now()));
     while (rows_.size() > kMetricsRequestLimit) { rows_.pop_front(); }
 }
 

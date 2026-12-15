@@ -223,7 +223,7 @@ What is exact and what is estimated (`estimated` is always `true`):
 |---|---|
 | `GET /health` | Engine readiness |
 | `GET /metrics` | Prometheus counters, gauges and latency histograms |
-| `GET /metrics?format=json` | JSON snapshot: engine identity, live gauges, totals, and the last 128 terminal requests (`Accept: application/json` also selects it) |
+| `GET /metrics?format=json` | JSON snapshot: engine identity, live gauges, totals, and the last 128 terminal requests (an `Accept` that ranks `application/json` above `text/plain` also selects it) |
 | `GET /monitor` | each request the Engine holds now: phase, lane, service turn, recovery and progress ([Request monitor](#request-monitor)) |
 | `GET /slots` | llama.cpp's slot array, one object per lane, for supervisors written for llama.cpp's server ([Slots](#slots)) |
 | `GET /v1/models` | configured OpenAI model alias, effective `max_model_len`, and llama.cpp-compatible `meta` and `chat_template_caps` objects |
@@ -2726,13 +2726,13 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_constraint_requests_total{outcome}`, `infernix_constraint_cache_total{result}` | Settled constrained requests by completion state and compilation-cache access |
 | `infernix_constraint_{prepare,compile,wait,mask,matcher}_seconds_total`, `infernix_constraint_mask_{positions,upload_bytes}_total` | Constraint work aggregated at request settlement, including truncated/cancelled results; `compile` is a new grammar's compile run beside the prefill and `wait` the time first masks waited for it |
 | `infernix_constraint_draft_wait_seconds_total` | Live draft-ready wait counted once per batch; a subset of device wait |
-| `infernix_requests_total{outcome}`, `infernix_response_failures_total` | Generation attempts entering preparation and subsequent response failures; protocol/model validation failures and token-count requests are excluded |
+| `infernix_requests_total{outcome}`, `infernix_response_failures_total` | Generation attempts entering preparation and subsequent response failures; protocol/model validation failures and token-count requests are excluded; a client that disconnects during preparation counts as `cancelled`, as the session statistics count it, and a refusal as `rejected` |
 | `infernix_chat_reasoning_missing_total{message}`, `infernix_chat_reasoning_restored_total{message}` | Chat Completions assistant messages received without reasoning (`tool_call`: every tool-call message; `answer`: answers whose response from this server had reasoning), and those `--restore-reasoning` restored |
 | `infernix_tool_call_arguments_unwrapped_total` | Generated tool calls whose only parameter, an `arguments` their tool does not declare, held the whole argument object and was unwrapped (see the tool-parameter conversion above) |
 | `infernix_tool_call_required_arguments_missing_total` | Generated tool calls whose arguments leave out a property their declared tool's schema requires, published as written (strict tools cannot) |
 | `infernix_tool_call_notation_total` | Inkling 2 tool calls read from the XML notation the model drifts into (a text block of `<invoke name=...>` calls; [Inkling 2 Mini](inkling2-mini.md#constrained-output-and-tool-calls)) |
 | `infernix_time_to_first_token_seconds` | Histogram updated once at the first committed token, including preparation, queueing and binding |
-| `infernix_request_duration_seconds`, `infernix_request_queue_seconds` | Histograms for settled generation outcomes, including cancellation; exceptional failures have separate counts |
+| `infernix_request_duration_seconds`, `infernix_request_queue_seconds` | Histograms for settled generation outcomes, including cancellation; exceptional failures have separate counts. A response of several generations (server-side tools) is one outcome: its queue time is the generations' waits summed, and the tool-call counters above sum over its generations; the constraint figures stay the final generation's |
 | `infernix_output_pause_max_seconds` | Histogram of each settled generation request's longest pause between two successive output commits after its first token (the request log's `timings_seconds.output_pause_max`): the stall a long prompt or a preemption puts into another conversation's stream. Requests that committed their output at once are not observed |
 
 Histograms expose `_bucket`, `_sum` and `_count`. Metrics have bounded labels; they do not retain
@@ -2748,11 +2748,17 @@ rate(infernix_spec_decode_accepted_tokens_total[1m])
 The handler copies published snapshots and formats them outside the Engine worker. Scraping does
 not reset counters or initiate device work. Detailed per-request records remain available through
 the JSONL log. Monitoring tools with engine-specific metric names need an Infernix adapter.
+A log sink that fails while recording a request (its record, the operational log line) is noted once on stderr
+and never changes the response; the counters and the statistics still take the request.
 
 ### JSON representation
 
-`GET /metrics?format=json` (or `Accept: application/json`) returns one JSON document instead of the
-text exposition. Prometheus text remains the default; `?format=prometheus` selects it explicitly.
+`GET /metrics?format=json` (or an `Accept` field that ranks `application/json` above `text/plain`) returns
+one JSON document instead of the text exposition. `Accept` is read as RFC 9110 media ranges with qvalues,
+case-insensitively: `text/plain;q=1, application/json;q=0` selects text, `application/json;q=0.9, text/plain;q=0.5`
+JSON; `*/*` and `application/*` cover both, an exact range outranks a wildcard, and equal quality keeps the text
+default unless both are named exactly, when the one listed first wins. Prometheus text remains the default;
+`?format=prometheus` selects it explicitly and a `format` parameter overrides `Accept`.
 An unknown `format` is a `400`, never a silent fallback.
 
 ```bash
@@ -2767,9 +2773,9 @@ would make the series cardinality unbounded.
 |---|---|
 | `schema` | `infernix.telemetry/1`; additive-only within v1 |
 | `engine` | model id, architecture, weight and KV formats, speculative backend, context and concurrency limits, and `ablation`: `null` without an ablation sidecar, `"always"` when `--ablate` cuts every request, `"dynamic"` under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) |
-| `live` | engine phase (`idle`, `reading`, `generating`), request counts by phase, the interval prefill/decode rates, and `active`, the generation requests in flight. A rate is `null` until the throughput reporter has produced one. `progress_owner` is the Engine request id holding the service turn, the request every unit waits on while it cannot run (`null` when none holds it), and `no_progress_s` how long the Engine has held requests without completing any unit (0 while it progresses; "How failures end" under [Endpoints](#endpoints)) |
+| `live` | engine phase (`idle`: no held work; `reading`: a request prefilling, materializing or replaying, or work held but not decoding, queued or paused; `generating`: a request decoding), request counts by phase, the interval prefill/decode rates, and `active`, the generation requests in flight. A rate is `null` until the throughput reporter has produced one; it then follows every reporting interval, an idle interval giving 0 (idle intervals write no log line), and stays at its last value only when the reporter is disabled (`--log-stats-interval-ms 0`) or cannot sample. `progress_owner` is the Engine request id holding the service turn, the request every unit waits on while it cannot run (`null` when none holds it), and `no_progress_s` how long the Engine has held requests without completing any unit (0 while it progresses; "How failures end" under [Endpoints](#endpoints)) |
 | `totals` | monotonic counters since startup, plus terminal request counts |
-| `requests` | the last 128 settled generation requests (completed, cancelled, failed), oldest first; requests rejected before generation appear only in `totals.rejected`. Each row has `id`, `time`, `label`, `protocol`, `finish`, `duration_s`, `prompt_tokens`, `reused` (from the prefix cache), `prefilled_tokens` (the prompt tokens the model computed, the cache's apart: for a request the ablation gate cut, its stock pass's and its cut pass's together; Replay's recomputation apart), `output_tokens`, `decode_tokens` (the output tokens decode produced: those past each generation's first, which its prefill produced; a response that continued after a server-side tool has one generation per round), `ttft_ms`, `prompt_ms`, `decode_ms`, `prefill_tok_s` (`prefilled_tokens` over `prompt_ms`), `decode_tok_s` (`decode_tokens` over `decode_ms`), `pause_max_ms` and `tpot_ms` (the request log's `timings_seconds.output_pause_max` and `per_output_token` in milliseconds, `null` alike), `hit_rate`, the drafters' `drafts_offered`, `drafts_accepted`, `ngram_drafts` and `ngram_accepted`, the VRAM expert cache's `expert_lookups` and `expert_hits`, `ablated` (it ran with the sidecar's cut: every request when `engine.ablation` is `"always"`, those the gate cut when `"dynamic"`; a request cancelled while it ran reports what it ran, as its counts do; false for a failed request and for a cancelled one whose row has no counts) and `ablation_gate` (the gate's decision as the request log's `request_done` records it, or `null`) |
+| `requests` | the last 128 settled generation requests (completed, cancelled, failed), oldest first; requests rejected before generation appear only in `totals.rejected`. Each row has `id`, `time`, `label`, `protocol`, `finish`, `duration_s` (a failed row's runs from the server taking the request; `null` when unknown), `prompt_tokens`, `reused` (from the prefix cache), `prefilled_tokens` (the prompt tokens the model computed, the cache's apart: for a request the ablation gate cut, its stock pass's and its cut pass's together; Replay's recomputation apart), `output_tokens`, `decode_tokens` (the output tokens decode produced: those past each generation's first, which its prefill produced; a response that continued after a server-side tool has one generation per round), `ttft_ms`, `prompt_ms`, `decode_ms`, `prefill_tok_s` (`prefilled_tokens` over `prompt_ms`), `decode_tok_s` (`decode_tokens` over `decode_ms`), `pause_max_ms` and `tpot_ms` (the request log's `timings_seconds.output_pause_max` and `per_output_token` in milliseconds, `null` alike), `hit_rate`, the drafters' `drafts_offered`, `drafts_accepted`, `ngram_drafts` and `ngram_accepted`, the VRAM expert cache's `expert_lookups` and `expert_hits`, `ablated` (it ran with the sidecar's cut: every request when `engine.ablation` is `"always"`, those the gate cut when `"dynamic"`; a request cancelled while it ran reports what it ran, as its counts do; false for a failed request and for a cancelled one whose row has no counts) and `ablation_gate` (the gate's decision as the request log's `request_done` records it, or `null`) |
 | `memory` | what the server holds now on the GPU (`device`), in RAM (`host`) and, with an SSD tier, on the SSD (`ssd`, otherwise `null`), by part; below |
 | `session_stats` | the console statistics panel's figures as numbers, also without a terminal: `completed`, `failed`, `cancelled`, `rejected`, the model `drafter` (`null` until one drafted), `ngram_enabled`, `recent_window` (10), and two rows, `session` (every completed request) and `recent` (the last ten). Each row has `requests`, mean `ttft_s`, `prompt_tokens`, `cached_tokens` and `cache_hit_rate`, `prefill_tokens`, `prefill_s` and `prefill_tok_s`, `decode_tokens`, `decode_s`, `decode_tok_s` (aggregate) and `batch`, the model drafter's `rounds` (its drafted rounds), `drafted`, `accepted`, `acceptance` and `accepted_per_round` (accepted drafts a drafted round, the target's own token not counted), the n-gram drafter's `ngram_drafted`, `ngram_accepted`, `ngram_acceptance` and `ngram_rounds`, the archive's `archive_drafted`, `archive_accepted` and `archive_acceptance`, and the VRAM expert cache's `expert_lookups`, `expert_hits` and `expert_hit_rate`; a ratio or rate is `null` while its denominator is zero. The [launcher](launcher.md)'s dashboard shows them |
 
@@ -2932,8 +2938,9 @@ file is deleted instead. A file already at the limit when the server starts is r
 writes. Every new file begins with a verbatim copy of this server's `server_start` record (same
 `server_instance_id` and timestamp), so each retained file can be read on its own; a reader that
 combines files should count one start per `server_instance_id`. If the rename fails, for example
-because another process holds `FILE` open without delete sharing on Windows, the server logs a
-warning, keeps appending to `FILE`, and tries again after another `N` MiB. Rotated names are also
+because another process holds `FILE` or a retained `FILE.i` open without delete sharing on Windows, the
+server logs a warning, keeps appending to `FILE`, and tries again after another `N` MiB; a rotation that
+fails deletes no retained file beyond what a completed shift already replaced. Rotated names are also
 checked against the model artifact path.
 
 Every line is one `infernix_serve_request_log` schema-v33 JSON object. All events carry

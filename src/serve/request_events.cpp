@@ -3,6 +3,7 @@
 #include "serve/translate.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 
 namespace infernix::serve {
@@ -150,6 +151,93 @@ GpuInterval gpu_interval(const ThroughputReport& report) {
         out.thermal_violation_fraction = static_cast<double>(b.thermal_violation_ns - a.thermal_violation_ns) / interval_ns;
     }
     return out;
+}
+
+bool report_has_activity(const ThroughputReport& report) {
+    return report.computed_prefill_tokens != 0 || report.committed_decode_tokens != 0 ||
+           report.decode_rounds != 0 || report.current.running_requests != 0 ||
+           report.current.waiting_requests != 0 || report.current.paused_requests != 0 ||
+           report.current.replaying_requests != 0 || report.current.materializing_requests != 0 ||
+           report.current.terminal_pending_requests != 0 ||
+           report.current.preemptions != report.previous.preemptions ||
+           report.current.snapshot_restores != report.previous.snapshot_restores ||
+           report.current.replay_restores != report.previous.replay_restores ||
+           report.current.replayed_tokens != report.previous.replayed_tokens ||
+           report.current.root_selections != report.previous.root_selections ||
+           report.current.prefix_selections != report.previous.prefix_selections ||
+           report.current.state_forks != report.previous.state_forks ||
+           report.current.materialization_state_forks !=
+               report.previous.materialization_state_forks ||
+           report.current.state_restores != report.previous.state_restores ||
+           report.current.partial_tail_cow_pages != report.previous.partial_tail_cow_pages ||
+           report.current.device_state_occupied_slots !=
+               report.previous.device_state_occupied_slots ||
+           report.current.device_main_kv_occupied_pages !=
+               report.previous.device_main_kv_occupied_pages ||
+           report.current.device_backend_kv_occupied_pages !=
+               report.previous.device_backend_kv_occupied_pages ||
+           report.current.host_work.engine_boundary_ns !=
+               report.previous.host_work.engine_boundary_ns ||
+           report.current.host_work.program_submit_ns !=
+               report.previous.host_work.program_submit_ns ||
+           report.current.host_work.program_post_ns != report.previous.host_work.program_post_ns ||
+           report.current.host_work.engine_commit_output_ns !=
+               report.previous.host_work.engine_commit_output_ns ||
+           report.current.host_work.engine_maintenance_ns !=
+               report.previous.host_work.engine_maintenance_ns ||
+           report.current.host_work.device_wait_ns != report.previous.host_work.device_wait_ns;
+}
+
+ThroughputReport ThroughputSampler::report_to(const infernix::RuntimeStats& current,
+                                              const infernix::GpuTelemetrySample& gpu,
+                                              Clock::time_point now) const {
+    ThroughputReport report{
+        .interval_seconds = std::chrono::duration<double>(now - time_).count(),
+        .computed_prefill_tokens = current.computed_prefill_tokens - stats_.computed_prefill_tokens,
+        .committed_decode_tokens = current.committed_decode_tokens - stats_.committed_decode_tokens,
+        .decode_rounds           = current.decode_rounds - stats_.decode_rounds,
+        .decode_row_rounds       = current.decode_row_rounds - stats_.decode_row_rounds,
+        .previous                = stats_,
+        .current                 = current,
+    };
+    report.gpu_previous = gpu_;
+    report.gpu_current  = gpu;
+    return report;
+}
+
+std::optional<ThroughputReport> ThroughputSampler::take(const infernix::RuntimeStats& current,
+                                                        const infernix::GpuTelemetrySample& gpu,
+                                                        Clock::time_point now) {
+    std::optional<ThroughputReport> report;
+    if (have_) { report = report_to(current, gpu, now); }
+    // The three baselines move together, here and not after the report is written: a failed
+    // write must not leave the GPU delta and the token delta covering different intervals.
+    stats_ = current;
+    gpu_   = gpu;
+    time_  = now;
+    have_  = true;
+    return report;
+}
+
+std::optional<ThroughputReport> ThroughputSampler::peek(const infernix::RuntimeStats& current,
+                                                        const infernix::GpuTelemetrySample& gpu,
+                                                        Clock::time_point now) const {
+    if (!have_) { return std::nullopt; }
+    return report_to(current, gpu, now);
+}
+
+GpuSampler make_gpu_sampler(int cuda_device, const GpuTelemetryFactory& make) {
+    std::shared_ptr<const infernix::GpuTelemetry> telemetry;
+    try {
+        telemetry = make(cuda_device);
+    } catch (...) {
+        // Allocation or library failure: the GPU fields stay absent, the CPU and Engine report goes on.
+        std::fprintf(stderr, "[infernix-serve] GPU telemetry unavailable; reporting continues without it\n");
+    }
+    return [telemetry = std::move(telemetry)]() -> infernix::GpuTelemetrySample {
+        if (telemetry == nullptr) { return {}; }
+        return telemetry->sample();
+    };
 }
 
 } // namespace infernix::serve

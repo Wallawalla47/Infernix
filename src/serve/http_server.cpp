@@ -16,7 +16,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,57 +54,6 @@ void ensure_http_request_id(const httplib::Request& request, httplib::Response& 
     } else if (is_openai_path(request.path) && !response.has_header("x-request-id")) {
         response.set_header("x-request-id", new_openai_request_id());
     }
-}
-
-ThroughputReport make_throughput_report(const infernix::RuntimeStats& previous,
-                                        const infernix::RuntimeStats& current,
-                                        double interval_seconds) {
-    return ThroughputReport{
-        .interval_seconds = interval_seconds,
-        .computed_prefill_tokens =
-            current.computed_prefill_tokens - previous.computed_prefill_tokens,
-        .committed_decode_tokens =
-            current.committed_decode_tokens - previous.committed_decode_tokens,
-        .decode_rounds     = current.decode_rounds - previous.decode_rounds,
-        .decode_row_rounds = current.decode_row_rounds - previous.decode_row_rounds,
-        .previous          = previous,
-        .current           = current,
-    };
-}
-
-bool report_has_activity(const ThroughputReport& report) {
-    return report.computed_prefill_tokens != 0 || report.committed_decode_tokens != 0 ||
-           report.decode_rounds != 0 || report.current.running_requests != 0 ||
-           report.current.waiting_requests != 0 || report.current.paused_requests != 0 ||
-           report.current.replaying_requests != 0 || report.current.materializing_requests != 0 ||
-           report.current.terminal_pending_requests != 0 ||
-           report.current.preemptions != report.previous.preemptions ||
-           report.current.snapshot_restores != report.previous.snapshot_restores ||
-           report.current.replay_restores != report.previous.replay_restores ||
-           report.current.replayed_tokens != report.previous.replayed_tokens ||
-           report.current.root_selections != report.previous.root_selections ||
-           report.current.prefix_selections != report.previous.prefix_selections ||
-           report.current.state_forks != report.previous.state_forks ||
-           report.current.materialization_state_forks !=
-               report.previous.materialization_state_forks ||
-           report.current.state_restores != report.previous.state_restores ||
-           report.current.partial_tail_cow_pages != report.previous.partial_tail_cow_pages ||
-           report.current.device_state_occupied_slots !=
-               report.previous.device_state_occupied_slots ||
-           report.current.device_main_kv_occupied_pages !=
-               report.previous.device_main_kv_occupied_pages ||
-           report.current.device_backend_kv_occupied_pages !=
-               report.previous.device_backend_kv_occupied_pages ||
-           report.current.host_work.engine_boundary_ns !=
-               report.previous.host_work.engine_boundary_ns ||
-           report.current.host_work.program_submit_ns !=
-               report.previous.host_work.program_submit_ns ||
-           report.current.host_work.program_post_ns != report.previous.host_work.program_post_ns ||
-           report.current.host_work.engine_commit_output_ns !=
-               report.previous.host_work.engine_commit_output_ns ||
-           report.current.host_work.engine_maintenance_ns !=
-               report.previous.host_work.engine_maintenance_ns ||
-           report.current.host_work.device_wait_ns != report.previous.host_work.device_wait_ns;
 }
 
 const char* endpoint_name(std::string_view request_path) noexcept {
@@ -302,19 +254,34 @@ std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestL
     return std::make_shared<RequestLifecycle>(*this, std::move(context));
 }
 
+void HttpServer::run_recorder(const char* recorder, const std::function<void()>& step) noexcept {
+    try {
+        step();
+    } catch (...) {
+        // Noted on stderr once a recorder (the log writers may be what failed).
+        try {
+            std::lock_guard lock(recorder_mutex_);
+            if (!failed_recorders_.insert(recorder).second) { return; }
+        } catch (...) {
+            return;
+        }
+        std::fprintf(stderr, "[infernix-serve] %s failed to record a request; serving continues\n", recorder);
+    }
+}
+
 void HttpServer::record_request_start(const RequestLogContext& context) {
     request_jsonl_.write_request_start(context);
     operational_log_.request_start(context);
 }
 
 void HttpServer::record_request_rejected(const RequestRejectionLogContext& context) {
-    metrics_.rejected();
-    request_jsonl_.write_request_rejected(context);
-    operational_log_.request_rejected(context);
-    if (console_stats_) {
-        console_stats_->request_rejected(
-            make_request_failure(RequestFailurePhase::Prepare, context.error));
-    }
+    const RequestFailure failure = make_request_failure(RequestFailurePhase::Prepare, context.error);
+    run_recorder("metrics", [&] { metrics_.rejected(failure); });
+    run_recorder("request log", [&] { request_jsonl_.write_request_rejected(context); });
+    run_recorder("operational log", [&] { operational_log_.request_rejected(context); });
+    run_recorder("console statistics", [&] {
+        if (console_stats_) { console_stats_->request_rejected(failure); }
+    });
 }
 
 infernix::GenerationFirstTokenObserver HttpServer::first_token_observer() {
@@ -340,21 +307,27 @@ infernix::GenerationSchedulingObserver HttpServer::scheduling_observer(std::uint
 
 void HttpServer::record_request_done(const RequestLogContext& context,
                                      const GenerationOutcome& outcome) {
-    metrics_.done(outcome);
-    metrics_json_history_.done(context, outcome);
-    request_jsonl_.write_request_done(context, outcome);
-    operational_log_.request_done(context, outcome);
-    if (console_stats_) { console_stats_->request_done(outcome); }
+    // Each recorder is guarded on its own: a failing log sink must neither replace the generated answer with an
+    // error nor keep the counters beside it from the request.
+    run_recorder("metrics", [&] { metrics_.done(outcome); });
+    run_recorder("metrics history", [&] { metrics_json_history_.done(context, outcome); });
+    run_recorder("console statistics", [&] {
+        if (console_stats_) { console_stats_->request_done(outcome); }
+    });
+    run_recorder("request log", [&] { request_jsonl_.write_request_done(context, outcome); });
+    run_recorder("operational log", [&] { operational_log_.request_done(context, outcome); });
 }
 
 void HttpServer::record_request_failure(const RequestLogContext& context,
                                         const RequestFailure& failure) {
-    const bool cancelled = failure.classification == RequestFailureClass::ClientDisconnected;
-    metrics_.failed(cancelled);
-    metrics_json_history_.failure(context, cancelled);
-    request_jsonl_.write_request_error(context, failure.machine_message);
-    operational_log_.request_failure(context, failure);
-    if (console_stats_) { console_stats_->request_failure(failure); }
+    const bool cancelled = failure_counts_as_cancelled(failure);
+    run_recorder("metrics", [&] { metrics_.failed(cancelled); });
+    run_recorder("metrics history", [&] { metrics_json_history_.failure(context, cancelled); });
+    run_recorder("console statistics", [&] {
+        if (console_stats_) { console_stats_->request_failure(failure); }
+    });
+    run_recorder("request log", [&] { request_jsonl_.write_request_error(context, failure.machine_message); });
+    run_recorder("operational log", [&] { operational_log_.request_failure(context, failure); });
 }
 
 void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
@@ -397,39 +370,12 @@ std::string HttpServer::metrics_json_body() const {
 }
 
 void HttpServer::record_throughput(const ThroughputReport& report) {
-    if (report.interval_seconds > 0.0) {
-        metrics_json_history_.set_rates(
-            static_cast<double>(report.committed_decode_tokens) / report.interval_seconds,
-            static_cast<double>(report.computed_prefill_tokens) / report.interval_seconds);
-    }
     request_jsonl_.write_throughput(report);
     operational_log_.throughput(report);
 }
 
 void HttpServer::run_stats_reporter() {
-    using Clock                     = std::chrono::steady_clock;
-    // The device's clocks, power, energy and throttle reasons beside each interval (NVML; every
-    // sample is invalid without it).
-    const infernix::GpuTelemetry telemetry(options_.device);
-    // Inside the guard as every later sample is: an Engine that failed at this instant throws from
-    // runtime_stats, and an exception leaving this thread would terminate the server.
-    infernix::GpuTelemetrySample gpu_previous;
-    infernix::RuntimeStats previous;
-    // Whether `previous` holds a real sample: until one is taken, an interval only takes it (reporting the
-    // cumulative counters as one interval's would show a rate spike).
-    bool have_previous = false;
-    try {
-        gpu_previous  = telemetry.sample();
-        previous      = service_->runtime_stats();
-        have_previous = true;
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "[infernix-serve] throughput report failed: %s; reporting continues\n", error.what());
-    } catch (...) {
-        std::fprintf(stderr, "[infernix-serve] throughput report failed; reporting continues\n");
-    }
-    Clock::time_point previous_time = Clock::now();
-    const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
-    Clock::time_point next_deadline = previous_time + interval;
+    using Clock = ThroughputSampler::Clock;
     // An exception leaving this thread would terminate the server: a failed report is noted on
     // stderr (once; the log writers may be what failed) and the next interval reports again.
     bool failure_noted       = false;
@@ -439,6 +385,27 @@ void HttpServer::run_stats_reporter() {
         std::fprintf(stderr, "[infernix-serve] throughput report failed: %s; reporting continues\n",
                      what);
     };
+
+    // The device's clocks, power, energy and throttle reasons beside each interval (NVML; every
+    // sample is invalid without it, or when its source cannot be built).
+    const GpuSampler gpu_sample = make_gpu_sampler(options_.device, [](int device) {
+        return std::make_shared<const infernix::GpuTelemetry>(device);
+    });
+    ThroughputSampler sampler;
+    // Inside the guard as every later sample is: an Engine that failed at this instant throws from
+    // runtime_stats, and an exception leaving this thread would terminate the server. Until a sample
+    // is taken, an interval only takes it (reporting the cumulative counters as one interval's would
+    // show a rate spike).
+    try {
+        const infernix::RuntimeStats first = service_->runtime_stats();
+        (void)sampler.take(first, gpu_sample(), Clock::now());
+    } catch (const std::exception& error) {
+        note_failure(error.what());
+    } catch (...) {
+        note_failure("unknown error");
+    }
+    const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
+    Clock::time_point next_deadline = Clock::now() + interval;
 
     for (;;) {
         {
@@ -450,21 +417,14 @@ void HttpServer::run_stats_reporter() {
 
         try {
             const infernix::RuntimeStats current = service_->runtime_stats();
-            const Clock::time_point now        = Clock::now();
-            if (have_previous) {
-                ThroughputReport report = make_throughput_report(
-                    previous, current, std::chrono::duration<double>(now - previous_time).count());
-                report.gpu_previous = gpu_previous;
-                report.gpu_current  = telemetry.sample();
-                gpu_previous        = report.gpu_current;
-                if (report_has_activity(report)) { record_throughput(report); }
-            } else {
-                gpu_previous = telemetry.sample(); // the first sample: the next interval reports from here
-            }
-            previous      = current;
-            previous_time = now;
-            have_previous = true;
+            const infernix::GpuTelemetrySample gpu = gpu_sample();
+            // The baseline moves here, before anything is written.
+            const std::optional<ThroughputReport> report = sampler.take(current, gpu, Clock::now());
             if (console_stats_) { console_stats_->runtime(current); }
+            // The live rates follow every interval (an idle one is zero); only the log lines skip it.
+            if (report && publish_throughput_rates(metrics_json_history_, *report)) {
+                record_throughput(*report);
+            }
         } catch (const std::exception& error) {
             note_failure(error.what());
         } catch (...) {
@@ -475,18 +435,15 @@ void HttpServer::run_stats_reporter() {
         if (next_deadline <= after_write) { next_deadline = after_write + interval; }
     }
 
-    if (!have_previous) { return; } // no sample to measure the tail from
+    if (!sampler.has_baseline()) { return; } // no sample to measure the tail from
     try {
         const infernix::RuntimeStats current = service_->runtime_stats();
-        const Clock::time_point now        = Clock::now();
-        ThroughputReport tail              = make_throughput_report(
-            previous, current, std::chrono::duration<double>(now - previous_time).count());
-        tail.gpu_previous = gpu_previous;
-        tail.gpu_current  = telemetry.sample();
+        std::optional<ThroughputReport> tail = sampler.peek(current, gpu_sample(), Clock::now());
+        if (!tail) { return; }
         // The exact partial interval remains useful to measurement consumers. Pretty throughput is
         // a fixed-cadence operational record and deliberately has no irregular shutdown tail.
-        tail.final_interval = true;
-        request_jsonl_.write_throughput(tail);
+        tail->final_interval = true;
+        request_jsonl_.write_throughput(*tail);
     } catch (const std::exception& error) {
         note_failure(error.what());
     } catch (...) {
@@ -785,13 +742,15 @@ bool HttpServer::listen() {
         throw std::logic_error("HTTP public model id is not resolved");
     }
     if (console_stats_) { console_stats_->show(); }
-    if (options_.log_stats_interval_ms != 0) {
-        stats_stopping_ = false;
-        stats_thread_   = std::thread([this] { run_stats_reporter(); });
-    }
-    watch_stopping_ = false;
-    watch_thread_   = std::thread([this] { run_engine_watch(); });
+    // A worker already started must be joined on every later failure, thread launches included: an
+    // exception leaving with a joinable std::thread would terminate the process.
     try {
+        if (options_.log_stats_interval_ms != 0) {
+            stats_stopping_ = false;
+            stats_thread_   = std::thread([this] { run_stats_reporter(); });
+        }
+        watch_stopping_ = false;
+        watch_thread_   = std::thread([this] { run_engine_watch(); });
         const bool result = server_.listen_after_bind();
         stop_engine_watch();
         stop_stats_reporter();

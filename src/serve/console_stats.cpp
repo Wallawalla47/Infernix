@@ -278,7 +278,7 @@ void ConsoleStatsPanel::request_failure(const RequestFailure& failure) {
     Frame frame;
     {
         std::lock_guard lock(mutex_);
-        if (failure.classification == RequestFailureClass::ClientDisconnected) {
+        if (failure_counts_as_cancelled(failure)) {
             ++state_.cancelled;
         } else {
             ++state_.failed;
@@ -292,7 +292,7 @@ void ConsoleStatsPanel::request_rejected(const RequestFailure& failure) {
     Frame frame;
     {
         std::lock_guard lock(mutex_);
-        if (failure.classification == RequestFailureClass::ClientDisconnected) {
+        if (failure_counts_as_cancelled(failure)) {
             ++state_.cancelled;
         } else {
             ++state_.rejected;

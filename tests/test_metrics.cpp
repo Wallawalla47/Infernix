@@ -164,7 +164,7 @@ int main() {
     metrics.done(outcome);
     metrics.failed(true);
     metrics.failed(false);
-    metrics.rejected();
+    metrics.rejected(make_request_failure(RequestFailurePhase::Prepare, ApiError{.status = 400}));
     const auto final = metrics.render(running, false);
     check(final.find("infernix_engine_ready 0\n") != std::string::npos,
           "unavailable engine must remain observable");

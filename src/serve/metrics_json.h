@@ -48,7 +48,7 @@ struct MetricsJsonRequest {
     double ttft_seconds                   = 0.0;
     double prefill_seconds                = 0.0;
     double decode_seconds                 = 0.0;
-    double total_seconds                  = 0.0;
+    std::optional<double> total_seconds; // null for a failure whose start is unknown
     // GenerationTimings::max_output_gap_seconds and time_per_output_token (unset: rendered null).
     std::optional<double> output_pause_max_seconds;
     std::optional<double> per_output_token_seconds;
@@ -178,7 +178,8 @@ struct MetricsJsonSnapshot {
 enum class MetricsFormat : std::uint8_t { Prometheus, Json, Invalid };
 
 // Pure: query/header in, representation out. An unknown explicit format is Invalid (the route
-// answers 400); an absent format keeps Prometheus unless the client asks for JSON.
+// answers 400); an absent format keeps Prometheus unless the Accept field ranks JSON above text
+// (media ranges and qvalues, RFC 9110 12.5.1; equal quality keeps the text default).
 [[nodiscard]] MetricsFormat select_metrics_format(std::string_view format_param,
                                                   std::string_view accept_header) noexcept;
 
@@ -224,7 +225,8 @@ struct SlotsFacts {
                                                            double time_unix);
 [[nodiscard]] MetricsJsonRequest make_metrics_json_failure(std::uint64_t id,
                                                            const RequestLogContext& context,
-                                                           bool cancelled, double time_unix);
+                                                           bool cancelled, double time_unix,
+                                                           std::chrono::steady_clock::time_point settled);
 
 // Bounded terminal-request window plus the last measured interval rates. Not durable by design:
 // --request-log-jsonl is the durable record.
@@ -243,5 +245,10 @@ private:
     double prefill_rate_ = 0.0;
     bool rates_valid_    = false;
 };
+
+// Whether an interval's rates are published and its log line is due: the rates follow every valid
+// interval (an idle one is zero, so a finished workload stops showing its last throughput); the
+// return value is the log's predicate, report_has_activity.
+bool publish_throughput_rates(RequestHistory& history, const ThroughputReport& report);
 
 } // namespace infernix::serve

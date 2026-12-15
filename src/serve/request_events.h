@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -162,6 +164,50 @@ struct GpuInterval {
     std::optional<double> thermal_violation_fraction;
 };
 [[nodiscard]] GpuInterval gpu_interval(const ThroughputReport& report);
+
+// Whether an interval did or changed anything worth a log line; an idle one is not logged.
+[[nodiscard]] bool report_has_activity(const ThroughputReport& report);
+
+// The throughput reporter's interval baseline: the Engine counters, the GPU sample and the time
+// they were taken, always moved together.
+class ThroughputSampler {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    // Takes one sample and moves the baseline to it. Returns the interval since the previous one,
+    // none for the first sample. The baseline has moved when this returns, whatever the caller then
+    // does with the report.
+    [[nodiscard]] std::optional<ThroughputReport> take(const infernix::RuntimeStats& current,
+                                                       const infernix::GpuTelemetrySample& gpu,
+                                                       Clock::time_point now);
+    // The interval since the last take without moving the baseline (the shutdown tail).
+    [[nodiscard]] std::optional<ThroughputReport> peek(const infernix::RuntimeStats& current,
+                                                       const infernix::GpuTelemetrySample& gpu,
+                                                       Clock::time_point now) const;
+    [[nodiscard]] bool has_baseline() const noexcept { return have_; }
+
+private:
+    [[nodiscard]] ThroughputReport report_to(const infernix::RuntimeStats& current,
+                                             const infernix::GpuTelemetrySample& gpu,
+                                             Clock::time_point now) const;
+
+    infernix::RuntimeStats stats_;
+    infernix::GpuTelemetrySample gpu_;
+    Clock::time_point time_{};
+    bool have_ = false;
+};
+
+// The optional GPU source of the reporter: a factory that throws (allocation failure) yields a
+// sampler of invalid samples, so the report goes on without GPU fields.
+using GpuSampler          = std::function<infernix::GpuTelemetrySample()>;
+using GpuTelemetryFactory = std::function<std::shared_ptr<const infernix::GpuTelemetry>(int)>;
+[[nodiscard]] GpuSampler make_gpu_sampler(int cuda_device, const GpuTelemetryFactory& make);
+
+// A request that ended because its client went away counts as cancelled in every summary (the
+// totals, the session statistics and the request log), whichever phase it was in.
+[[nodiscard]] inline bool failure_counts_as_cancelled(const RequestFailure& failure) noexcept {
+    return failure.classification == RequestFailureClass::ClientDisconnected;
+}
 
 RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,
                                            const GenerationRequest& request,

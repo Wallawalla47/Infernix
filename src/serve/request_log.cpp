@@ -1201,16 +1201,20 @@ std::string JsonlRequestLog::rotate_locked() {
         // first: PATH moves aside before any retained file is touched, so a failed rotation loses nothing (it
         // used to shift and delete the oldest, and with keep 1 the only retained file, at every attempt).
         const std::string staged = path_ + ".rotating";
-        // Shift PATH.(keep-1) .. PATH.1 up by one, overwriting the oldest, then retire the staged file as PATH.1.
+        // Shift PATH.(keep-1) .. PATH.1 up by one, then retire the staged file as PATH.1. Each move replaces its
+        // destination in one rename (only the oldest has one that is not already vacated) and nothing is deleted
+        // beforehand, so a move that fails (a retained file another process holds open) stops the rotation with
+        // every retained file still in place; the failed rotation is reported and retried.
         const auto retire_staged = [&](std::error_code& retire_error) {
             for (std::uint32_t index = rotation_.keep - 1; index >= 1; --index) {
                 std::error_code shift_error;
                 if (!std::filesystem::exists(rotated_path(index), shift_error)) { continue; }
-                std::filesystem::remove(rotated_path(index + 1), shift_error);
                 std::filesystem::rename(rotated_path(index), rotated_path(index + 1), shift_error);
+                if (shift_error) {
+                    retire_error = shift_error;
+                    return;
+                }
             }
-            std::error_code remove_error;
-            std::filesystem::remove(rotated_path(1), remove_error);
             std::filesystem::rename(staged, rotated_path(1), retire_error);
         };
         // A staged file an earlier rotation could neither retire nor move back (both renames failed) is retired
