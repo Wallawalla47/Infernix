@@ -2743,6 +2743,44 @@ int test_same_token_stop_priority(const Frontend& frontend) {
     return failures;
 }
 
+// An unpublished stop ID ends the turn before its text can complete a stop string; the held suffix before it settles.
+int test_stop_id_withheld_before_strings(const Frontend& frontend) {
+    int failures = 0;
+    // Token 1 spells "helloST", token 2 "OPtail".
+    for (const bool published : {false, true}) {
+        for (const bool cross_round : {false, true}) {
+            auto prompt = frontend.prepare_tokens({0});
+            infernix::StopPolicy stop;
+            stop.token_ids          = {2};
+            stop.publish_stop_token = published;
+            stop.strings.push_back(infernix::StopString{.text = cross_round ? "STOP" : "tail"});
+            auto session = frontend.make_output_session(prompt, stop);
+            std::string text;
+            if (cross_round) {
+                (void)session.preview_model(std::array<infernix::TokenId, 1>{1}, 3,
+                                            infernix::FinishReason::OutputLimit);
+                text = channel_text(session.commit_preview(), infernix::OutputChannel::Content);
+            }
+            const auto decision = session.preview_model(std::array<infernix::TokenId, 1>{2}, 2,
+                                                        infernix::FinishReason::OutputLimit);
+            text += channel_text(session.commit_preview(), infernix::OutputChannel::Content);
+            if (published) {
+                // The published stop ID's text is read: it completes the stop string.
+                failures += check(decision.finish_reason == infernix::FinishReason::StopString,
+                                  "a published stop ID's text did not match the stop strings");
+            } else {
+                failures += check(decision.finish_reason == infernix::FinishReason::StopToken &&
+                                      !session.matched_stop_string(),
+                                  "an unpublished stop ID did not end the turn by its token");
+                // Nothing of the withheld token's text, and the held "ST" of the earlier round settles.
+                failures += check(text == (cross_round ? "helloST" : ""),
+                                  "an unpublished stop ID leaked its text or dropped the held suffix");
+            }
+        }
+    }
+    return failures;
+}
+
 int test_terminal_flush(const Frontend& frontend) {
     auto prompt = frontend.prepare_tokens({0});
     infernix::StopPolicy stop;
@@ -5342,6 +5380,7 @@ int main() try {
     failures += test_prefix_block_keys(frontend);
     failures += test_cross_round_stop(frontend);
     failures += test_same_token_stop_priority(frontend);
+    failures += test_stop_id_withheld_before_strings(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_commit_without_preview_throws(frontend);
     failures += test_structured_tool_output();

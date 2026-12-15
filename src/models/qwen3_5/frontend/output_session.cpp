@@ -711,11 +711,11 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const bool stop_token =
             std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
             impl_->policy.token_ids.end();
-        DecoderState before_state;
-        PublishedOutput before_output;
+        // A stop ID that is not published ends the turn before its text is read: its bytes neither complete a stop
+        // string nor publish, and the text before it settles with its held suffix.
         if (stop_token && !impl_->policy.publish_stop_token) {
-            before_state  = impl_->preview_state;
-            before_output = impl_->preview_output;
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            return complete(count, FinishReason::StopToken);
         }
 
         StopMatch match;
@@ -737,10 +737,6 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
 
         if (stop_token) {
-            if (!impl_->policy.publish_stop_token) {
-                impl_->preview_state  = std::move(before_state);
-                impl_->preview_output = std::move(before_output);
-            }
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
             return complete(count, FinishReason::StopToken);
         }
