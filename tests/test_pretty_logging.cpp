@@ -592,11 +592,104 @@ int main(int argc, char** argv) {
     failures +=
         check(none_kept_output.find(
                   "  WARN  prefix cache not restored | none of the file's 98 snapshots "
-                  "fits: it needs 50.0 GiB of Host tier and --host-context-mib gives "
+                  "could be kept | the file needs 50.0 GiB of Host tier; --host-context-mib gives "
                   "1.00 GiB | the save at shutdown replaces the file") != std::string::npos &&
                   none_kept_output.find("partly restored") == std::string::npos &&
                   none_kept_output.find("most valuable") == std::string::npos,
               "a restore that kept no snapshot claims its most valuable snapshots were kept");
+
+    // Coverage comes from restored versus saved counts; the Host budget and a salvage's damage
+    // reason are reported separately.
+    const auto render_restore = [](const infernix::LoadSummary::PrefixCacheRestore& cache) {
+        StderrCapture capture;
+        {
+            infernix::product::LoggingRuntime logging(
+                {.logger_name  = "infernix-serve",
+                 .color        = infernix::product::LogColorMode::Never,
+                 .presentation = infernix::product::LogPresentation::Service});
+            infernix::product::StartupLogRenderer startup(logging);
+            infernix::LoadSummary load;
+            load.model_name     = "qwen3.6-27b";
+            load.cuda_sync_mode = "blocking";
+            load.prefix_cache   = cache;
+            startup.engine_ready(load);
+            logging.flush();
+        }
+        return capture.finish();
+    };
+    const std::string ssd_full = render_restore({.attempted           = true,
+                                                 .restored            = true,
+                                                 .blocks              = 2,
+                                                 .snapshots           = 2,
+                                                 .bytes               = 1ULL << 20,
+                                                 .seconds             = 0.5,
+                                                 .saved_blocks        = 2,
+                                                 .saved_snapshots     = 2,
+                                                 .required_host_bytes = 8ULL << 30,
+                                                 .host_bytes          = 1ULL << 30,
+                                                 .ssd_blocks          = 2,
+                                                 .ssd_snapshots       = 2});
+    failures += check(ssd_full.find("prefix cache restored | 2 blocks | 2 snapshots") !=
+                              std::string::npos &&
+                          ssd_full.find("partly restored") == std::string::npos &&
+                          ssd_full.find("WARN  prefix cache") == std::string::npos &&
+                          ssd_full.find("prefix cache SSD tier kept | 2 snapshots | 2 blocks") !=
+                              std::string::npos,
+                      "a full SSD-backed restore under a smaller Host tier is reported as partial");
+    const std::string true_partial = render_restore({.attempted           = true,
+                                                     .restored            = true,
+                                                     .blocks              = 1,
+                                                     .snapshots           = 1,
+                                                     .bytes               = 1ULL << 20,
+                                                     .seconds             = 0.5,
+                                                     .saved_blocks        = 2,
+                                                     .saved_snapshots     = 2,
+                                                     .required_host_bytes = 8ULL << 30,
+                                                     .host_bytes          = 4ULL << 30});
+    failures += check(true_partial.find("WARN  prefix cache partly restored | 1 of 2 snapshots | "
+                                        "1 of 2 blocks") != std::string::npos,
+                      "a restore of fewer entries than the file held is not reported as partial");
+    const std::string no_fit = render_restore({.attempted           = true,
+                                               .restored            = true,
+                                               .saved_blocks        = 2,
+                                               .saved_snapshots     = 2,
+                                               .required_host_bytes = 8ULL << 30,
+                                               .host_bytes          = 1ULL << 30});
+    failures += check(no_fit.find("WARN  prefix cache not restored | none of the file's 2 "
+                                  "snapshots could be kept") != std::string::npos,
+                      "a restore that kept nothing is not reported as not restored");
+    const std::string salvaged =
+        render_restore({.attempted           = true,
+                        .restored            = true,
+                        .message             = "1 entry's Host bytes did not match their saved hash",
+                        .blocks              = 3,
+                        .snapshots           = 1,
+                        .bytes               = 1ULL << 20,
+                        .seconds             = 0.5,
+                        .saved_blocks        = 4,
+                        .saved_snapshots     = 2,
+                        .required_host_bytes = 1ULL << 30,
+                        .host_bytes          = 1ULL << 30});
+    failures += check(salvaged.find("WARN  prefix cache data dropped | 1 entry's Host bytes did "
+                                    "not match their saved hash") != std::string::npos &&
+                          salvaged.find("WARN  prefix cache partly restored | 1 of 2 snapshots") !=
+                              std::string::npos,
+                      "a salvaged restore does not report the damage reason");
+    const std::string clean = render_restore({.attempted           = true,
+                                              .restored            = true,
+                                              .blocks              = 4,
+                                              .snapshots           = 2,
+                                              .bytes               = 1ULL << 20,
+                                              .seconds             = 0.5,
+                                              .saved_blocks        = 4,
+                                              .saved_snapshots     = 2,
+                                              .required_host_bytes = 1ULL << 30,
+                                              .host_bytes          = 1ULL << 30});
+    failures += check(clean.find("prefix cache restored | 4 blocks | 2 snapshots") !=
+                              std::string::npos &&
+                          clean.find("WARN") == std::string::npos &&
+                          clean.find("dropped") == std::string::npos,
+                      "a clean restore reports a warning");
 
     std::string tool_output;
     {

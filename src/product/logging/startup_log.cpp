@@ -389,30 +389,42 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                          context_cost_preset_source_name(load.context_cost.prefill_source),
                          load.prefill_signature);
     const LoadSummary::PrefixCacheRestore& cache = load.prefix_cache;
-    if (cache.restored && cache.required_host_bytes > cache.host_bytes && cache.snapshots == 0) {
+    // Coverage is what came back against what the file held; the Host budget is only the reason a
+    // shortfall gives (entries kept on SSD need no Host slab, so a smaller Host alone loses nothing).
+    const bool host_short = cache.required_host_bytes > cache.host_bytes;
+    const std::string host_note =
+        host_short ? " | the file needs " + format_pretty_bytes(cache.required_host_bytes) +
+                         " of Host tier; --host-context-mib gives " +
+                         format_pretty_bytes(cache.host_bytes)
+                   : std::string();
+    if (cache.restored && cache.snapshots == 0 && cache.saved_snapshots != 0) {
         // Nothing resumes without a snapshot, and a restore keeps only the blocks its snapshots
         // resume through: say so, since the save at shutdown then replaces the whole file.
         impl_->logger->warn(
-            "prefix cache not restored | none of the file's {} snapshots fits: it needs {} of Host "
-            "tier and --host-context-mib gives {} | the save at shutdown replaces the file",
-            format_pretty_count(cache.saved_snapshots),
-            format_pretty_bytes(cache.required_host_bytes), format_pretty_bytes(cache.host_bytes));
-    } else if (cache.restored && cache.required_host_bytes > cache.host_bytes) {
-        impl_->logger->warn(
-            "prefix cache partly restored | {} of {} snapshots | {} of {} blocks | {} | {} | the "
-            "file needs {} of Host tier; --host-context-mib gives {}, so the most valuable "
-            "snapshots were kept",
-            format_pretty_count(cache.snapshots), format_pretty_count(cache.saved_snapshots),
-            format_pretty_count(cache.blocks), format_pretty_count(cache.saved_blocks),
-            format_pretty_bytes(cache.bytes), format_pretty_duration(cache.seconds),
-            format_pretty_bytes(cache.required_host_bytes), format_pretty_bytes(cache.host_bytes));
+            "prefix cache not restored | none of the file's {} snapshots could be kept{} | the save "
+            "at shutdown replaces the file",
+            format_pretty_count(cache.saved_snapshots), host_note);
+    } else if (cache.restored &&
+               (cache.snapshots < cache.saved_snapshots || cache.blocks < cache.saved_blocks)) {
+        impl_->logger->warn("prefix cache partly restored | {} of {} snapshots | {} of {} blocks | {} | {} | "
+                            "{}",
+                            format_pretty_count(cache.snapshots),
+                            format_pretty_count(cache.saved_snapshots),
+                            format_pretty_count(cache.blocks), format_pretty_count(cache.saved_blocks),
+                            format_pretty_bytes(cache.bytes), format_pretty_duration(cache.seconds),
+                            host_short ? host_note.substr(3) + ", so the most valuable snapshots were kept"
+                                       : std::string("the rest was dropped"));
     } else if (cache.restored) {
-        impl_->logger->info("prefix cache restored | {} blocks | {} snapshots | {} | {}",
+        impl_->logger->info("prefix cache restored | {} blocks | {} snapshots | {} | {}{}",
                             format_pretty_count(cache.blocks), format_pretty_count(cache.snapshots),
-                            format_pretty_bytes(cache.bytes),
-                            format_pretty_duration(cache.seconds));
+                            format_pretty_bytes(cache.bytes), format_pretty_duration(cache.seconds),
+                            host_note);
     } else if (load.prefix_cache.attempted) {
         impl_->logger->info("prefix cache not restored | {}", load.prefix_cache.message);
+    }
+    // A restore that salvaged the undamaged entries still dropped the damaged ones.
+    if (cache.restored && !cache.message.empty()) {
+        impl_->logger->warn("prefix cache data dropped | {}", cache.message);
     }
     // The SSD tier's copies come back without being read (each slab is checked at its first use).
     if (cache.restored && (cache.ssd_snapshots != 0 || cache.ssd_blocks != 0)) {
