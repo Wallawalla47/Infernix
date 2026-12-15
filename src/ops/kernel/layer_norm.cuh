@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 
+#include <cfloat>
 #include <cstdint>
 
 namespace infernix::ops {
@@ -29,19 +30,6 @@ __device__ __forceinline__ LayerNormMoments layer_norm_merge(LayerNormMoments a,
     };
 }
 
-__device__ __forceinline__ LayerNormMoments layer_norm_warp_reduce(LayerNormMoments value) {
-    constexpr unsigned mask = 0xffffffffu;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const LayerNormMoments other{
-            __shfl_down_sync(mask, value.mean, offset),
-            __shfl_down_sync(mask, value.m2, offset),
-            __shfl_down_sync(mask, value.count, offset),
-        };
-        value = layer_norm_merge(value, other);
-    }
-    return value;
-}
-
 __device__ __forceinline__ void layer_norm_update(LayerNormMoments& moments, float value) {
     ++moments.count;
     const float delta = value - moments.mean;
@@ -58,59 +46,106 @@ __device__ __forceinline__ float layer_norm_rescale(float peak) {
     return peak > 0.0f && isfinite(peak) ? ldexpf(1.0f, -ilogbf(peak)) : 1.0f;
 }
 
-template <int Block>
-__launch_bounds__(Block) __global__
-    void layer_norm_d1152_warp_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
-                                      const __nv_bfloat162* bias, __nv_bfloat162* out,
-                                      std::int64_t rows, float eps) {
-    constexpr int d        = 1152;
-    constexpr int pairs    = d / 2;
-    constexpr int warps    = Block / 32;
+// A row of D 1024 or 1152 held in registers as BF16 pairs by one warp, Rows rows to a block (no shared memory, no
+// barrier, no global scratch; candidates RX-112). The mean first, then the sum of squared deviations from the held
+// pairs (explicit centering), then scale and bias from the same registers. A reduction is a butterfly over the lanes
+// (every lane gets the same bits), so a row's result depends on the row alone. A row past the FP32 moment range takes
+// the same scaled retry as the generic kernel below.
+__device__ __forceinline__ float layer_norm_lane_sum(float value) {
+    for (int offset = 16; offset > 0; offset >>= 1) { value += __shfl_xor_sync(0xffffffffu, value, offset); }
+    return value;
+}
+
+__device__ __forceinline__ float layer_norm_lane_max(float value) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+template <int D, int Rows>
+__launch_bounds__(32 * Rows) __global__
+    void layer_norm_packed_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight, const __nv_bfloat162* bias,
+                                  __nv_bfloat162* out, std::int64_t rows, float eps) {
+    constexpr int pairs = D / 2;
+    constexpr int held  = pairs / 32;
+    static_assert(held * 32 == pairs, "the row divides over the lanes");
     const int lane         = static_cast<int>(threadIdx.x) & 31;
-    const int warp         = static_cast<int>(threadIdx.x) >> 5;
-    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * warps + warp;
-    if (row >= rows) { return; }
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * Rows + (static_cast<int>(threadIdx.x) >> 5);
+    if (row >= rows) { return; } // the row's one warp leaves whole
     const std::int64_t base = row * pairs;
 
-    LayerNormMoments local{0.0f, 0.0f, 0};
-    for (int pair = lane; pair < pairs; pair += 32) {
-        const float2 values = __bfloat1622float2(x[base + pair]);
-        layer_norm_update(local, values.x);
-        layer_norm_update(local, values.y);
+    __nv_bfloat162 values[held], scales[held], shifts[held];
+#pragma unroll
+    for (int j = 0; j < held; ++j) {
+        const int pair = j * 32 + lane;
+        values[j]      = x[base + pair];
+        scales[j]      = weight[pair];
+        shifts[j]      = bias[pair];
     }
-    local                   = layer_norm_warp_reduce(local);
-    constexpr unsigned mask = 0xffffffffu;
-    float mean              = __shfl_sync(mask, local.mean, 0);
-    float m2                = __shfl_sync(mask, local.m2, 0);
-    float scale             = 1.0f;
-    if (!(isfinite(mean) && isfinite(m2))) { // the row's own moments: the warp takes one branch
-        float peak = 0.0f;
-        for (int pair = lane; pair < pairs; pair += 32) {
-            const float2 values = __bfloat1622float2(x[base + pair]);
-            peak                = fmaxf(peak, fmaxf(fabsf(values.x), fabsf(values.y)));
-        }
-        for (int offset = 16; offset > 0; offset >>= 1) { peak = fmaxf(peak, __shfl_xor_sync(mask, peak, offset)); }
-        scale = layer_norm_rescale(peak);
-        if (scale != 1.0f) {
-            LayerNormMoments again{0.0f, 0.0f, 0};
-            for (int pair = lane; pair < pairs; pair += 32) {
-                const float2 values = __bfloat1622float2(x[base + pair]);
-                layer_norm_update(again, values.x * scale);
-                layer_norm_update(again, values.y * scale);
-            }
-            again = layer_norm_warp_reduce(again);
-            mean  = __shfl_sync(mask, again.mean, 0);
-            m2    = __shfl_sync(mask, again.m2, 0);
-        }
-    }
-    const float inv = rsqrtf(m2 / static_cast<float>(d) + eps * scale * scale);
 
-    for (int pair = lane; pair < pairs; pair += 32) {
-        const float2 values = __bfloat1622float2(x[base + pair]);
-        const float2 scales = __bfloat1622float2(weight[pair]);
-        const float2 shifts = __bfloat1622float2(bias[pair]);
-        out[base + pair]    = __floats2bfloat162_rn((values.x * scale - mean) * inv * scales.x + shifts.x,
-                                                    (values.y * scale - mean) * inv * scales.y + shifts.y);
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < held; ++j) {
+        const float2 v = __bfloat1622float2(values[j]);
+        sum += v.x + v.y;
+    }
+    float mean    = layer_norm_lane_sum(sum) / static_cast<float>(D);
+    float squares = 0.0f;
+#pragma unroll
+    for (int j = 0; j < held; ++j) {
+        const float2 v = __bfloat1622float2(values[j]);
+        const float a  = v.x - mean;
+        const float b  = v.y - mean;
+        squares        = fmaf(a, a, squares);
+        squares        = fmaf(b, b, squares);
+    }
+    float m2    = layer_norm_lane_sum(squares);
+    float scale = 1.0f;
+    float inv;
+    if (!(isfinite(mean) && isfinite(m2))) { // the row's own moments: its warp takes one branch
+        float peak = 0.0f;
+#pragma unroll
+        for (int j = 0; j < held; ++j) {
+            const float2 v = __bfloat1622float2(values[j]);
+            peak           = fmaxf(peak, fmaxf(fabsf(v.x), fabsf(v.y)));
+        }
+        scale = layer_norm_rescale(layer_norm_lane_max(peak));
+        if (scale != 1.0f) {
+            float again = 0.0f;
+#pragma unroll
+            for (int j = 0; j < held; ++j) {
+                const float2 v = __bfloat1622float2(values[j]);
+                again += v.x * scale + v.y * scale;
+            }
+            mean = layer_norm_lane_sum(again) / static_cast<float>(D);
+            float again_squares = 0.0f;
+#pragma unroll
+            for (int j = 0; j < held; ++j) {
+                const float2 v = __bfloat1622float2(values[j]);
+                const float a  = v.x * scale - mean;
+                const float b  = v.y * scale - mean;
+                again_squares  = fmaf(a, a, again_squares);
+                again_squares  = fmaf(b, b, again_squares);
+            }
+            m2 = layer_norm_lane_sum(again_squares);
+            // eps s^2 can underflow beside a constant row's zero m2; its deviations are zero, so any finite inv gives bias.
+            inv = rsqrtf(fmaxf(m2 / static_cast<float>(D) + eps * scale * scale, FLT_MIN));
+        } else {
+            inv = rsqrtf(m2 / static_cast<float>(D) + eps);
+        }
+    } else {
+        inv = rsqrtf(m2 / static_cast<float>(D) + eps);
+    }
+
+#pragma unroll
+    for (int j = 0; j < held; ++j) {
+        const int pair = j * 32 + lane;
+        const float2 v = __bfloat1622float2(values[j]);
+        const float2 w = __bfloat1622float2(scales[j]);
+        const float2 b = __bfloat1622float2(shifts[j]);
+        out[base + pair] =
+            __floats2bfloat162_rn((v.x * scale - mean) * inv * w.x + b.x, (v.y * scale - mean) * inv * w.y + b.y);
     }
 }
 

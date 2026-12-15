@@ -9,27 +9,37 @@
 
 namespace infernix::ops::detail {
 
+namespace {
+
+// Rows of D 1024 (Inkling 2's vision tower) or 1152 (Qwen3.5/3.6's) held by one warp each, four rows to a block
+// (candidates RX-112).
+template <int D>
+void launch_packed(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
+                   cudaStream_t stream, std::int64_t rows) {
+    constexpr int rows_per_block = 4;
+    const unsigned grid          = static_cast<unsigned>((rows + rows_per_block - 1) / rows_per_block);
+    layer_norm_packed_kernel<D, rows_per_block><<<grid, 32 * rows_per_block, 0, stream>>>(
+        static_cast<const __nv_bfloat162*>(x.data), static_cast<const __nv_bfloat162*>(weight.data),
+        static_cast<const __nv_bfloat162*>(bias.data), static_cast<__nv_bfloat162*>(out.data), rows, eps);
+}
+
+} // namespace
+
 void layer_norm_launch(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps,
                        Tensor& out, cudaStream_t stream) {
-    constexpr int block        = 256;
-    constexpr int vision_block = 128;
-    const std::int64_t rows    = x.numel() / x.ne[0];
+    constexpr int block     = 256;
+    const std::int64_t rows = x.numel() / x.ne[0];
     if (rows > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("layer_norm: launch grid exceeds CUDA limit");
     }
-    const bool paired = x.ne[0] == 1152 && ((reinterpret_cast<std::uintptr_t>(x.data) |
-                                             reinterpret_cast<std::uintptr_t>(weight.data) |
-                                             reinterpret_cast<std::uintptr_t>(bias.data) |
-                                             reinterpret_cast<std::uintptr_t>(out.data)) &
-                                            0x3u) == 0;
-    if (paired) {
-        constexpr int warps = vision_block / 32;
-        const unsigned grid = static_cast<unsigned>((rows + warps - 1) / warps);
-        layer_norm_d1152_warp_kernel<vision_block>
-            <<<grid, vision_block, 0, stream>>>(static_cast<const __nv_bfloat162*>(x.data),
-                                                static_cast<const __nv_bfloat162*>(weight.data),
-                                                static_cast<const __nv_bfloat162*>(bias.data),
-                                                static_cast<__nv_bfloat162*>(out.data), rows, eps);
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(x.data) | reinterpret_cast<std::uintptr_t>(weight.data) |
+                           reinterpret_cast<std::uintptr_t>(bias.data) | reinterpret_cast<std::uintptr_t>(out.data)) &
+                          0x3u) == 0;
+    const std::int32_t d = x.ne[0];
+    // A row of another width, or storage not aligned to a BF16 pair, takes the generic block kernel.
+    if (aligned && (d == 1152 || d == 1024)) {
+        if (d == 1152) { launch_packed<1152>(x, weight, bias, eps, out, stream, rows); }
+        else { launch_packed<1024>(x, weight, bias, eps, out, stream, rows); }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
