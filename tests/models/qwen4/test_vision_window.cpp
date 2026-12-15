@@ -8,8 +8,12 @@
 
 #include "models/qwen4/program/vision_window.h"
 
+#include "models/qwen3_5/execution/vision_weight_stream.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -192,6 +196,163 @@ void check_resident_window() {
 
 } // namespace
 
+// RX-343: just above the step threshold the leased pass must still split (layers rounded down), and no step may hold
+// more layers than the budget allows. The 58 x 158 patch still (9,164 patches, hidden 1,152, 27 layers) is priced at
+// 251.3 ms: a 128 MiB pass fits the 256 MiB workspace, but the time sends it to the leased route, which took all 27
+// layers in one call.
+void check_step_split() {
+    constexpr std::uint64_t kFrame = 2'764'800;
+    constexpr std::uint32_t kPatches = 58 * 158, kOut = 2560, kHidden = 1152, kDepth = 27;
+    const std::vector<q4::VisionWindowItem> still{{10, 10 + kPatches / 4, kPatches, kPatches / 4,
+                                                   std::uint64_t{kPatches} * kPatches}};
+    const q4::VisionWindowPlan plan =
+        q4::plan_vision_window(still, 0, 128ULL << 20, 0, 256ULL << 20, kFrame, kOut, kHidden, kDepth);
+    check(std::abs(plan.seconds - 0.2513) < 1e-4, "the witness is priced at 251.3 ms");
+    check(plan.lease && plan.steps >= 2 && plan.layers_per_step < kDepth,
+          "just above the threshold the leased pass splits into at least two steps");
+    // Every leased plan over the threshold: no step's layers cost more than the budget, and the steps cover the depth.
+    for (std::uint64_t pairs = 1ULL << 22; pairs < (1ULL << 30); pairs += 1ULL << 21) {
+        const std::vector<q4::VisionWindowItem> item{{0, 1024, 4096, 1024, pairs}};
+        const q4::VisionWindowPlan p = q4::plan_vision_window(item, 0, 1 << 20, 0, 512ULL << 20, kFrame, kOut, kHidden, kDepth);
+        if (p.seconds <= q4::kVisionStepSeconds) {
+            check(!p.lease && p.steps == 1, "at or under the threshold: one step from the workspace");
+            continue;
+        }
+        const double step_seconds = p.layers_per_step * p.seconds / kDepth;
+        check(p.lease && p.layers_per_step >= 1 && p.steps >= 2 && p.layers_per_step * p.steps >= kDepth &&
+                  (p.layers_per_step == 1 || step_seconds <= q4::kVisionStepSeconds * (1 + 1e-9)),
+              "pairs " + std::to_string(pairs) + ": over the threshold, steps split within the budget");
+    }
+    // A pass the workspace cannot hold leases even when fast, and then runs whole.
+    const std::vector<q4::VisionWindowItem> fast{{10, 74, 256, 64, 256ULL * 256}};
+    const q4::VisionWindowPlan memory =
+        q4::plan_vision_window(fast, 0, 512ULL << 20, 0, 256ULL << 20, kFrame, kOut, kHidden, kDepth);
+    check(memory.lease && memory.steps == 1 && memory.layers_per_step == kDepth,
+          "a fast pass too large for the workspace leases and runs whole");
+}
+
+// A fake event timer on a shared clock: an interval is the clock between its start and stop.
+struct FakeClock {
+    double now = 0.0;
+};
+struct FakeTimer {
+    FakeClock* clock = nullptr;
+    double begin = 0.0, end = 0.0;
+    bool stopped = false;
+    bool ready   = true;
+    void start() { begin = clock->now; }
+    void record_stop() { end = clock->now; stopped = true; }
+    [[nodiscard]] std::optional<float> try_elapsed_ms() const {
+        if (!stopped || !ready) { return std::nullopt; }
+        return static_cast<float>(end - begin);
+    }
+    [[nodiscard]] float settled_elapsed_ms() const { return static_cast<float>(end - begin); }
+};
+
+// RX-341: a staged pass's time is the sum of its steps' intervals; the decode rounds between steps are not vision.
+void check_step_times() {
+    FakeClock clock;
+    q4::VisionStepTimes<FakeTimer> times;
+    const auto make = [&] { return FakeTimer{&clock}; };
+    for (int step = 0; step < 3; ++step) {
+        times.time(make, [&] { clock.now += 10.0; });  // an encode step: 10 ms of the tower
+        clock.now += 40.0;                             // decode rounds of another lane before the next step
+    }
+    check(times.steps() == 3 && std::abs(times.settled_elapsed_ms() - 30.0f) < 1e-4,
+          "three 10 ms steps with 40 ms of other work between them are 30 ms of vision, not 110 ms");
+    check(times.try_elapsed_ms() && std::abs(*times.try_elapsed_ms() - 30.0f) < 1e-4, "the sum is readable without waiting");
+    // A step that has not completed on the device hides the whole sum (never a partial one).
+    q4::VisionStepTimes<FakeTimer> pending;
+    pending.time(make, [&] { clock.now += 5.0; });
+    pending.time([&] { FakeTimer t{&clock}; t.ready = false; return t; }, [&] { clock.now += 5.0; });
+    check(!pending.try_elapsed_ms() && std::abs(pending.settled_elapsed_ms() - 10.0f) < 1e-4,
+          "an unfinished step makes the sum unavailable until settled");
+    // A step that throws leaves no interval, and the earlier ones stand (a pause or cancel mid-pass).
+    q4::VisionStepTimes<FakeTimer> failed;
+    failed.time(make, [&] { clock.now += 7.0; });
+    bool threw = false;
+    try {
+        failed.time(make, [&] { clock.now += 3.0; throw std::runtime_error("device fault"); });
+    } catch (const std::runtime_error&) { threw = true; }
+    check(threw && failed.steps() == 1 && std::abs(failed.settled_elapsed_ms() - 7.0f) < 1e-4,
+          "a failed step is dropped, the finished ones are kept");
+}
+
+// RX-347: finishing the uploads may fail; the window still goes back once the transfer stream is proven drained, and
+// stays held (reported) only when even that fails.
+void check_window_release() {
+    struct Run {
+        bool held = true, cleaned = false, finished = false;
+        int reports = 0;
+        bool returned = false;
+    };
+    const auto run = [](bool finish_throws, bool settle_throws, bool give_back_throws) {
+        Run r;
+        r.returned = q4::release_vision_window(
+            [&] { if (finish_throws) { throw std::runtime_error("finish"); } r.finished = true; },
+            [&] { if (settle_throws) { throw std::runtime_error("settle"); } },
+            [&] { r.cleaned = true; },
+            [&] { if (give_back_throws) { throw std::runtime_error("give back"); } r.held = false; },
+            [&](const char*) { ++r.reports; });
+        return r;
+    };
+    Run ok = run(false, false, false);
+    check(ok.returned && !ok.held && ok.cleaned && ok.reports == 0, "a clean release returns the window silently");
+    Run finish_fault = run(true, false, false);
+    check(finish_fault.returned && !finish_fault.held && finish_fault.cleaned && finish_fault.reports == 1,
+          "a fault finishing the uploads still returns the window (the host waits for the transfers), reported once");
+    Run both = run(true, true, false);
+    check(!both.returned && both.held && both.cleaned && both.reports == 2,
+          "when the uploads cannot be proven done the window stays held and both failures are reported");
+    Run give = run(false, false, true);
+    check(!give.returned && give.cleaned && give.reports == 1, "a failed return is reported");
+}
+
+// RX-346: a fault creating the stream's events destroys those already created. Fake event calls (no GPU): the third
+// creation fails; every handle created before it is destroyed exactly once.
+namespace fake {
+int created = 0, destroyed = 0, fail_at = -1;
+bool bad_destroy = false;
+std::vector<cudaEvent_t> live;
+cudaError_t create(cudaEvent_t* event) {
+    if (created == fail_at) { return cudaErrorMemoryAllocation; }
+    *event = reinterpret_cast<cudaEvent_t>(static_cast<std::uintptr_t>(0x1000 + 16 * created));
+    live.push_back(*event);
+    ++created;
+    return cudaSuccess;
+}
+void destroy(cudaEvent_t event) {
+    ++destroyed;
+    const auto it = std::find(live.begin(), live.end(), event);
+    if (it == live.end()) {
+        bad_destroy = true; // destroyed twice or never created
+        return;
+    }
+    live.erase(it);
+}
+} // namespace fake
+
+void check_event_ownership() {
+    namespace ex = infernix::models::qwen3_5::execution;
+    const ex::stream_testing::EventOps ops{.create = &fake::create, .destroy = &fake::destroy};
+    ex::stream_testing::set_stream_event_ops(&ops);
+    for (int fail_at = -1; fail_at < 6; ++fail_at) {
+        fake::created = fake::destroyed = 0;
+        fake::fail_at = fail_at;
+        fake::live.clear();
+        bool threw = false;
+        try {
+            ex::VisionStreamEvents events;
+            check(fail_at < 0 && fake::created == 6 && fake::live.size() == 6, "all six events exist while the set lives");
+        } catch (const std::exception&) { threw = true; }
+        check(threw == (fail_at >= 0), "creation fails exactly when injected");
+        check(fake::live.empty() && fake::created == fake::destroyed && !fake::bad_destroy,
+              "after fault at creation " + std::to_string(fail_at) + " no event handle remains (created " +
+                  std::to_string(fake::created) + ", destroyed " + std::to_string(fake::destroyed) + ")");
+    }
+    ex::stream_testing::set_stream_event_ops(nullptr);
+}
+
 int main() {
     try {
         // Two images: tokens [10, 64) and [100, 130) of a 160-token prompt.
@@ -245,6 +406,10 @@ int main() {
 
         check_attention_pricing();
         check_resident_window();
+        check_step_split();
+        check_step_times();
+        check_window_release();
+        check_event_ownership();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         ++failures;

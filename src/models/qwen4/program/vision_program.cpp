@@ -209,8 +209,7 @@ void ProgramImpl::vision_step(Lane& lane) {
         }
         v.layout = std::make_unique<vx::VisionPassLayout>(vx::plan_vision_pass(config, *parameters_.vision, patches));
         if (v.layout->bytes > arena.bytes) { throw std::logic_error("Qwen4: the Vision pass exceeds its window"); }
-        v.timer.emplace(device_);
-        v.timer->start();
+        v.timer.emplace();
         v.pass = std::make_unique<vx::VisionTowerPass>(device_, config, *weights, std::move(items), arena, *v.layout,
                                                        v.stream.get());
     }
@@ -223,10 +222,10 @@ void ProgramImpl::vision_step(Lane& lane) {
         end                      = (next == 0 ? 1 : next) + window.layers_per_step;
         if (end > config.depth) { end = stages; }
     }
-    v.pass->advance(end);
+    // Each step is timed alone: between steps the stream runs other lanes' work (RX-341).
+    v.timer->time([&] { return CudaEventTimer(device_); }, [&] { v.pass->advance(end); });
     if (!v.pass->done()) { return; }
     if (v.stream) { v.stream->finish(s); }
-    v.timer->record_stop();
     if (window.lease && !options_.resident_experts) {
         // Only the handoff stays lent; the window's frames go back once compute reaches here. (The resident window
         // stays whole until the lane releases it.)
@@ -242,26 +241,32 @@ void ProgramImpl::vision_step(Lane& lane) {
 }
 
 void ProgramImpl::vision_release(Lane& lane) noexcept {
-    try {
-        LaneVision& v        = *lane.vision;
-        const cudaStream_t s = device_.stream;
-        // Compute is ordered after every upload into the window before its memory goes back.
-        if (v.stream) { v.stream->finish(s); }
-        // Release follows the last prefill call's enqueue, so the tower's stop may still be in
-        // flight: its time is read once it has completed (vision_seconds_of) and waited for when the
-        // request ends or pauses (settled_vision_seconds), never here.
-        if (v.encoded && v.timer) {
-            if (const auto ms = v.timer->try_elapsed_ms()) {
-                lane.vision_seconds = *ms * 1e-3;
-            } else {
-                lane.vision_timer = std::move(v.timer);
+    LaneVision& v        = *lane.vision;
+    const cudaStream_t s = device_.stream;
+    // The window goes back after the uploads are proven done: finish orders compute after them (a failure there falls
+    // back to waiting for the transfer stream on the host), and a failure of any step is reported, never allowed to
+    // skip the return (RX-347).
+    release_vision_window(
+        [&] { if (v.stream) { v.stream->finish(s); } },
+        [&] { CUDA_CHECK(cudaStreamSynchronize(device_.transfer_stream)); },
+        [&] {
+            // Release follows the last prefill call's enqueue, so the tower's stop may still be in
+            // flight: its time is read once it has completed (vision_seconds_of) and waited for when the
+            // request ends or pauses (settled_vision_seconds), never here.
+            if (v.encoded && v.timer) {
+                if (const auto ms = v.timer->try_elapsed_ms()) {
+                    lane.vision_seconds = *ms * 1e-3;
+                } else {
+                    lane.vision_timer = std::move(v.timer);
+                }
             }
-        }
-        v.pass.reset();
-        v.layout.reset();
-        v.weights.reset();
-        v.stream.reset();
-        if (v.lease.valid()) {
+            v.pass.reset();
+            v.layout.reset();
+            v.weights.reset();
+            v.stream.reset();
+        },
+        [&] {
+            if (!v.lease.valid()) { return; }
             if (options_.resident_experts) {
                 // The next holder's work runs on the same compute stream after this lane's, and an offloaded
                 // tower's first upload waits for that stream (VisionWeightStream), so the window is free here.
@@ -270,8 +275,10 @@ void ProgramImpl::vision_release(Lane& lane) noexcept {
             } else {
                 residency_->give_back(v.lease, s);
             }
-        }
-    } catch (...) {}
+        },
+        [&](const char* what) {
+            diagnostic(std::string("Qwen4: a Vision window's release failed while ") + what, DiagnosticLevel::Warning);
+        });
     lane.vision.reset();
 }
 

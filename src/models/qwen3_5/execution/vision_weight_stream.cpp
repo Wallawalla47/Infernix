@@ -1,5 +1,6 @@
 #include "models/qwen3_5/execution/vision_weight_stream.h"
 
+#include <atomic>
 #include <stdexcept>
 
 namespace infernix::models::qwen3_5::execution {
@@ -43,7 +44,44 @@ void stage_group(cudaStream_t stream, std::byte* staging, const VisionOverlayGro
     }
 }
 
+std::atomic<const stream_testing::EventOps*> g_event_ops{nullptr};
+
 } // namespace
+
+namespace stream_testing {
+void set_stream_event_ops(const EventOps* ops) noexcept { g_event_ops.store(ops); }
+} // namespace stream_testing
+
+StreamEvent StreamEvent::create() {
+    StreamEvent out;
+    const stream_testing::EventOps* ops = g_event_ops.load(std::memory_order_relaxed);
+    CUDA_CHECK(ops != nullptr && ops->create != nullptr ? ops->create(&out.event_)
+                                                        : cudaEventCreateWithFlags(&out.event_, cudaEventDisableTiming));
+    return out;
+}
+
+StreamEvent::~StreamEvent() {
+    if (event_ == nullptr) { return; }
+    const stream_testing::EventOps* ops = g_event_ops.load(std::memory_order_relaxed);
+    if (ops != nullptr && ops->destroy != nullptr) {
+        ops->destroy(event_);
+    } else {
+        (void)cudaEventDestroy(event_);
+    }
+}
+
+StreamEvent& StreamEvent::operator=(StreamEvent&& other) noexcept {
+    if (this != &other) {
+        StreamEvent old(std::move(*this));
+        event_ = std::exchange(other.event_, nullptr);
+    }
+    return *this;
+}
+
+VisionStreamEvents::VisionStreamEvents() {
+    for (StreamEvent& event : uploaded) { event = StreamEvent::create(); }
+    for (StreamEvent* event : {&prelude, &merger, &compute_fence, &final_event}) { *event = StreamEvent::create(); }
+}
 
 VisionWeightStream::VisionWeightStream(DeviceContext& device, const VisionOverlayAssets& assets, std::byte* staging,
                                        std::span<const cudaEvent_t> wait_before_first_upload)
@@ -53,28 +91,29 @@ VisionWeightStream::VisionWeightStream(DeviceContext& device, const VisionOverla
     merger_  = prelude_ + vision_staging_align(layout.prelude.bytes);
     slot_[0] = merger_ + vision_staging_align(layout.merger.bytes);
     slot_[1] = slot_[0] + vision_staging_align(layout.slot_bytes);
-    for (cudaEvent_t& event : uploaded_) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
-    for (cudaEvent_t* event : {&prelude_event_, &merger_event_, &compute_fence_, &final_event_}) {
-        CUDA_CHECK(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
+    // Whatever was enqueued before a failure still targets the staging: wait for it before the constructor lets go (the
+    // events go back with their members).
+    try {
+        // Nothing reaches the staging memory before its previous users are done.
+        CUDA_CHECK(cudaEventRecord(events_.compute_fence, device_.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), events_.compute_fence, 0));
+        for (const cudaEvent_t event : wait_before_first_upload) {
+            CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), event, 0));
+        }
+        stage_group(copy_stream(), prelude_, layout.prelude, assets.pinned_block);
+        CUDA_CHECK(cudaEventRecord(events_.prelude, copy_stream()));
+        upload_bytes_ = layout.prelude.bytes;
+        next_upload_  = 0;
+        upload_next_layer();
+        upload_next_layer();
+    } catch (...) {
+        (void)cudaStreamSynchronize(copy_stream());
+        throw;
     }
-    // Nothing reaches the staging memory before its previous users are done.
-    CUDA_CHECK(cudaEventRecord(compute_fence_, device_.stream));
-    CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), compute_fence_, 0));
-    for (const cudaEvent_t event : wait_before_first_upload) { CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), event, 0)); }
-    stage_group(copy_stream(), prelude_, layout.prelude, assets.pinned_block);
-    CUDA_CHECK(cudaEventRecord(prelude_event_, copy_stream()));
-    upload_bytes_ = layout.prelude.bytes;
-    next_upload_  = 0;
-    upload_next_layer();
-    upload_next_layer();
 }
 
 VisionWeightStream::~VisionWeightStream() {
     if (!finished_) { (void)cudaStreamSynchronize(copy_stream()); }
-    for (cudaEvent_t event : uploaded_) { (void)cudaEventDestroy(event); }
-    for (cudaEvent_t event : {prelude_event_, merger_event_, compute_fence_, final_event_}) {
-        (void)cudaEventDestroy(event);
-    }
 }
 
 VisionParameters VisionWeightStream::window_weights(const VisionParameters& host) const {
@@ -116,35 +155,35 @@ VisionParameters VisionWeightStream::window_weights(const VisionParameters& host
 }
 
 void VisionWeightStream::reset(cudaStream_t compute) {
-    CUDA_CHECK(cudaEventRecord(compute_fence_, compute));
-    CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), compute_fence_, 0));
+    CUDA_CHECK(cudaEventRecord(events_.compute_fence, compute));
+    CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), events_.compute_fence, 0));
     next_upload_ = 0;
     upload_next_layer();
     upload_next_layer();
 }
 
 void VisionWeightStream::prelude_ready(cudaStream_t compute) {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, prelude_event_, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(compute, events_.prelude, 0));
 }
 
 void VisionWeightStream::merger_ready(cudaStream_t compute) {
     if (!merger_uploaded_) { throw std::logic_error("Vision weight stream: the merger waits for the last layer's upload"); }
-    CUDA_CHECK(cudaStreamWaitEvent(compute, merger_event_, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(compute, events_.merger, 0));
 }
 
 void VisionWeightStream::arrive(std::uint32_t layer, cudaStream_t compute) {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, uploaded_[layer % 2], 0));
+    CUDA_CHECK(cudaStreamWaitEvent(compute, events_.uploaded[layer % 2], 0));
     const auto layers = static_cast<std::uint32_t>(assets_.layout.layers.size());
     if (next_upload_ == layer + 1 && next_upload_ < layers) {
-        CUDA_CHECK(cudaEventRecord(compute_fence_, compute));
-        CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), compute_fence_, 0));
+        CUDA_CHECK(cudaEventRecord(events_.compute_fence, compute));
+        CUDA_CHECK(cudaStreamWaitEvent(copy_stream(), events_.compute_fence, 0));
         upload_next_layer();
     }
 }
 
 void VisionWeightStream::finish(cudaStream_t compute) {
-    CUDA_CHECK(cudaEventRecord(final_event_, copy_stream()));
-    CUDA_CHECK(cudaStreamWaitEvent(compute, final_event_, 0));
+    CUDA_CHECK(cudaEventRecord(events_.final_event, copy_stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(compute, events_.final_event, 0));
     finished_ = true;
 }
 
@@ -154,12 +193,12 @@ void VisionWeightStream::upload_next_layer() {
     const std::uint32_t layer       = next_upload_++;
     const VisionOverlayGroup& group = assets_.layout.layers[layer];
     stage_group(copy_stream(), slot_[layer % 2], group, assets_.pinned_block);
-    CUDA_CHECK(cudaEventRecord(uploaded_[layer % 2], copy_stream()));
+    CUDA_CHECK(cudaEventRecord(events_.uploaded[layer % 2], copy_stream()));
     upload_bytes_ += group.bytes;
     // The merger follows the last layer, so it never delays layer 0.
     if (next_upload_ == layers && !merger_uploaded_) {
         stage_group(copy_stream(), merger_, assets_.layout.merger, assets_.pinned_block);
-        CUDA_CHECK(cudaEventRecord(merger_event_, copy_stream()));
+        CUDA_CHECK(cudaEventRecord(events_.merger, copy_stream()));
         upload_bytes_ += assets_.layout.merger.bytes;
         merger_uploaded_ = true;
     }

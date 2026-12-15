@@ -70,8 +70,10 @@ VisionWindowPlan plan_vision_window(std::span<const VisionWindowItem> items, std
         // The handoff first, then the window, each starting on a 256-byte boundary.
         plan.lease_bytes     = (plan.handoff_bytes + 255) / 256 * 256 + plan.window_bytes;
         plan.frames          = frames_for(plan.lease_bytes);
-        plan.layers_per_step = std::max<std::uint32_t>(
-            1, static_cast<std::uint32_t>(std::ceil(depth * kVisionStepSeconds / std::max(plan.seconds, 1e-9))));
+        // The most layers one call may run within the step budget (rounded down, so a pass just over the threshold
+        // splits instead of taking every layer in one call; the epsilon keeps an exact fit whole).
+        const double fit = depth * kVisionStepSeconds / std::max(plan.seconds, 1e-9);
+        plan.layers_per_step = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::floor(fit + 1e-9)));
         plan.layers_per_step = std::min(plan.layers_per_step, depth);
         // Stage 0 (embedding) and the merger ride with the first and last layer steps.
         plan.steps = (depth + plan.layers_per_step - 1) / plan.layers_per_step;

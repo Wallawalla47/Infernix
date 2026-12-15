@@ -5465,7 +5465,7 @@ with offload (`R_gemm`, `R_attn` measured in VM2, documented in code). Two place
   (`Forward::run` resets it; every user is stream-ordered on compute). Only the handoff is lent; no
   other expert is evicted.
 - **L (lease).** Otherwise one run of `⌈(handoff + W_ws) / 2,764,800⌉` frames is lent, handoff
-  first, and the window runs in steps of `⌈27·kVisionStepSeconds / t⌉` layers, one per `progress()`
+  first, and the window runs in steps of `⌊27·kVisionStepSeconds / t⌋` layers (at least 1, so a pass just over the threshold splits; RX-343), one per `progress()`
   call returning `InProgress` (supported: `hybrid_resource_manager.h:200-203`,
   `engine_core.h:1646-1647`). The engine runs other lanes' units between steps; lease and stream
   state persist on the Program; lent frames are disjoint from decode memory; the non-handoff part

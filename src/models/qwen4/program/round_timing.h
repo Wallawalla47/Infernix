@@ -79,4 +79,11 @@ struct PlainCycleProbe {
     }
 };
 
+// Whether a rows round ran proposal work (observe_round times a plain cycle only for one that did not). MTP's drafter
+// runs its budgeted steps, none when every row has one output left, so a positive shared length that the budget cut to
+// zero steps is a plain round (RX-345); DFlash2 proposes at the shared length before the budget applies.
+[[nodiscard]] constexpr bool rows_round_drafted(bool mtp, std::int32_t pair_k, std::int32_t steps) noexcept {
+    return mtp ? steps > 0 : pair_k > 0;
+}
+
 } // namespace infernix::models::qwen4

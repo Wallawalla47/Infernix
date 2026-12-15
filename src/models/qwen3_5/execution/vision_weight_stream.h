@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 
 namespace infernix::models::qwen3_5::execution {
 
@@ -22,6 +23,41 @@ namespace infernix::models::qwen3_5::execution {
 [[nodiscard]] constexpr std::size_t vision_staging_align(std::size_t bytes) noexcept {
     return (bytes + 255) / 256 * 256;
 }
+
+// A non-timing CUDA event owned from its creation, so a constructor that fails after creating some of its events
+// destroys them (RX-346).
+class StreamEvent {
+public:
+    StreamEvent() noexcept = default;
+    // Creates the event (a failure throws, leaving nothing to destroy).
+    static StreamEvent create();
+    ~StreamEvent();
+    StreamEvent(StreamEvent&& other) noexcept : event_(std::exchange(other.event_, nullptr)) {}
+    StreamEvent& operator=(StreamEvent&& other) noexcept;
+    StreamEvent(const StreamEvent&)            = delete;
+    StreamEvent& operator=(const StreamEvent&) = delete;
+
+    [[nodiscard]] cudaEvent_t get() const noexcept { return event_; }
+    operator cudaEvent_t() const noexcept { return event_; }
+
+private:
+    cudaEvent_t event_ = nullptr;
+};
+
+// The six events of one stream: creation of any may fail, and those already created go back (the members' destructors).
+struct VisionStreamEvents {
+    StreamEvent uploaded[2], prelude, merger, compute_fence, final_event;
+    VisionStreamEvents();
+};
+
+namespace stream_testing {
+// Host tests: replaces cudaEventCreateWithFlags / cudaEventDestroy of every StreamEvent (nullptr: the CUDA calls).
+struct EventOps {
+    cudaError_t (*create)(cudaEvent_t*)  = nullptr;
+    void (*destroy)(cudaEvent_t)         = nullptr;
+};
+void set_stream_event_ops(const EventOps* ops) noexcept;
+} // namespace stream_testing
 
 class VisionWeightStream {
 public:
@@ -67,11 +103,7 @@ private:
     std::byte* prelude_      = nullptr;
     std::byte* merger_       = nullptr;
     std::byte* slot_[2]      = {nullptr, nullptr};
-    cudaEvent_t uploaded_[2] = {nullptr, nullptr};
-    cudaEvent_t prelude_event_ = nullptr;
-    cudaEvent_t merger_event_  = nullptr;
-    cudaEvent_t compute_fence_ = nullptr;
-    cudaEvent_t final_event_   = nullptr;
+    VisionStreamEvents events_;
     std::uint32_t next_upload_ = 0;
     bool merger_uploaded_      = false;
     bool finished_             = false;

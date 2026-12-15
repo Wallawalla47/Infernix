@@ -226,7 +226,7 @@ struct LaneVision {
     std::optional<qwen3_5::execution::VisionParameters> weights; // the stream's rebased view
     std::unique_ptr<qwen3_5::execution::VisionPassLayout> layout;
     std::unique_ptr<qwen3_5::execution::VisionTowerPass> pass;
-    std::optional<CudaEventTimer> timer;
+    std::optional<VisionEncodeTimes> timer; // one interval per encode step (RX-341)
     bool encoded = false;
 };
 
@@ -602,7 +602,7 @@ public:
         // The tower's timer when its stop had not completed at release: read later
         // (vision_seconds_of) without waiting, and waited for when the request ends or pauses
         // (settled_vision_seconds).
-        std::optional<CudaEventTimer> vision_timer;
+        std::optional<VisionEncodeTimes> vision_timer;
         ops::SamplingConfig sampling;
         // /v1/decide: the tokens the prompt's readout names, the constraint, the draws of the pending
         // round's tokens (one per licensed token) and the committed trace they move into.

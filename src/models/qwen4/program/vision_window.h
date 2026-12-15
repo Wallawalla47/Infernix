@@ -13,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace infernix::models::qwen4 {
@@ -92,6 +94,79 @@ struct VisualSlice {
 // to `columns` (count entries).
 VisualSlice visual_slice(std::span<const std::uint32_t> visual, std::uint32_t a, std::uint32_t b,
                          std::uint32_t base, std::span<std::int32_t> columns);
+
+// The tower's GPU time over a staged pass: one timed interval per encode step (the work enqueued between two steps
+// is another lane's, and an interval around it would count it as vision; RX-341), summed when read. `Timer` is
+// CudaEventTimer (start/record_stop/try_elapsed_ms/settled_elapsed_ms); a fake in the host tests. Reading never
+// waits except settled_elapsed_ms.
+template <class Timer>
+class VisionStepTimes {
+public:
+    // Runs `step` between a fresh timer's start and stop; an interval whose step threw is dropped.
+    template <class Make, class Step>
+    void time(Make&& make, Step&& step) {
+        Timer timer = make();
+        timer.start();
+        step();
+        timer.record_stop();
+        steps_.push_back(std::move(timer));
+    }
+    [[nodiscard]] std::size_t steps() const noexcept { return steps_.size(); }
+    // Empty while any step's stop has not completed on the device.
+    [[nodiscard]] std::optional<float> try_elapsed_ms() const {
+        float total = 0.0f;
+        for (const Timer& timer : steps_) {
+            const auto ms = timer.try_elapsed_ms();
+            if (!ms) { return std::nullopt; }
+            total += *ms;
+        }
+        return total;
+    }
+    [[nodiscard]] float settled_elapsed_ms() const {
+        float total = 0.0f;
+        for (const Timer& timer : steps_) { total += timer.settled_elapsed_ms(); }
+        return total;
+    }
+
+private:
+    std::vector<Timer> steps_;
+};
+
+using VisionEncodeTimes = VisionStepTimes<CudaEventTimer>;
+
+// A Vision window's release (vision_release), with its steps as callables so the host tests inject faults at each:
+// `finish` orders compute after the uploads; when it throws, `settle` (waiting for them on the host) proves the window
+// may still go back. `cleanup` (the pass, layout and stream objects, the timer) always runs. `give_back` returns the
+// window (the resident window's held flag, or the borrowed frames) once the uploads are proven done; if even `settle`
+// fails the window stays held and the failure is reported. `report(what)` gets every failure. Returns whether the
+// window went back.
+template <class Finish, class Settle, class Cleanup, class GiveBack, class Report>
+bool release_vision_window(Finish&& finish, Settle&& settle, Cleanup&& cleanup, GiveBack&& give_back,
+                           Report&& report) noexcept {
+    bool settled = true;
+    try {
+        finish();
+    } catch (...) {
+        report("finishing the weight uploads");
+        try {
+            settle();
+        } catch (...) {
+            report("waiting for the weight uploads");
+            settled = false;
+        }
+    }
+    try {
+        cleanup();
+    } catch (...) { report("releasing the encode state"); }
+    if (!settled) { return false; }
+    try {
+        give_back();
+    } catch (...) {
+        report("returning the encode window");
+        return false;
+    }
+    return true;
+}
 
 namespace testing {
 // Engine-level tests: a binding may lend its Vision window at most `bytes` of expert frames, now and

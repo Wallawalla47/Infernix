@@ -24,6 +24,7 @@ namespace {
 
 using infernix::models::qwen4::PlainCycleProbe;
 using infernix::models::qwen4::RoundCostFit;
+using infernix::models::qwen4::rows_round_drafted;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -145,12 +146,24 @@ void plain_cycle_probe() {
     for (int i = 0; i < 64; ++i) { require(!done.take(3, 3, 8), "a measured row count takes no probe"); }
 }
 
+// RX-345: a rows round whose shared length the output budget cut to zero MTP steps ran no proposal, so its cycle is a plain
+// cycle (observe_round records it); one that ran steps, and every DFlash2 round with a positive length, is drafted.
+void rows_round_drafting() {
+    require(!rows_round_drafted(true, 3, 0), "MTP: a positive length cut to zero steps is a plain round");
+    require(rows_round_drafted(true, 3, 3), "MTP: a round that ran its steps is drafted");
+    require(rows_round_drafted(true, 3, 1), "MTP: a budget-shortened round that still ran a step is drafted");
+    require(!rows_round_drafted(true, 0, 0), "MTP: a plain round (no length) is plain");
+    require(rows_round_drafted(false, 3, 0), "DFlash2 proposes at the shared length whatever the MTP steps");
+    require(!rows_round_drafted(false, 0, 0), "DFlash2: no length, no proposal");
+}
+
 } // namespace
 
 int main() {
     try {
         round_cost_fit();
         plain_cycle_probe();
+        rows_round_drafting();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "round timing test: %s\n", error.what());
         return 1;

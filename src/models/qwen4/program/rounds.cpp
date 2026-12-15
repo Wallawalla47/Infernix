@@ -495,7 +495,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
     if (rows_round) {
         rows_last_         = batch;
         rows_last_width_   = width;
-        rows_last_drafted_ = pair_k > 0;
+        rows_last_drafted_ = rows_round_drafted(static_cast<bool>(mtp_), pair_k, steps);
     }
     if (width > 1) {
         return verify(sequences, std::span<const std::uint32_t>(lanes.data(), batch),
