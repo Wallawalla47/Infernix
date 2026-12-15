@@ -6,6 +6,7 @@
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/source_policy.h"
 
@@ -200,20 +201,29 @@ runtime::prefix_cache::PersistResult ProgramImpl::attach_prefix_cache_file(const
 }
 
 std::optional<runtime::prefix_cache::PersistResult> ProgramImpl::save_prefix_cache_now(const CancellationView& abandoned) {
-    if (!prefix_ || prefix_file_.empty() || prefix_->counters().host_write_bytes == prefix_saved_writes_) {
+    runtime::prefix_cache::SsdTier* const kept =
+        prefix_ && prefix_->ssd() != nullptr && prefix_->ssd()->kept() ? prefix_->ssd() : nullptr;
+    if (!prefix_ || prefix_file_.empty() ||
+        !runtime::prefix_cache::periodic_save_due(prefix_->counters().host_write_bytes, prefix_saved_writes_, kept)) {
         return std::nullopt;
     }
     // As at shutdown: Host writes and copy-outs land, then the save reads the slabs (lanes pinning a
     // path do not matter, the save only reads).
     device_.synchronize();
     prefix_->drain();
-    // Withdrawn entries a transfer pinned until now never reach the file (hybrid-prefix-cache-spec §7.8).
-    if (!prefix_withdrawal_.empty()) { (void)prefix_->index().withdraw(prefix_withdrawal_); }
-    const std::uint64_t written = prefix_->counters().host_write_bytes;
+    // Withdrawn entries a transfer pinned never reach the file (hybrid-prefix-cache-spec §7.8): the SSD transfers
+    // land first (their pins drop), then the withdrawal is retried. An entry a live lane still pins defers the save;
+    // the cache stays dirty for the next one.
+    if (!runtime::prefix_cache::settle_for_save(prefix_->index(), prefix_->ssd(), prefix_withdrawal_)) {
+        return std::nullopt;
+    }
+    const std::uint64_t written  = prefix_->counters().host_write_bytes;
+    const std::uint64_t manifest = kept != nullptr ? kept->manifest_revision() : 0;
     runtime::prefix_cache::PersistResult saved =
         prefix_->save(prefix_file_, prefix_fingerprint_, abandoned, ablation_scores());
     if (saved.ok) {
         prefix_saved_writes_ = written;
+        if (kept != nullptr) { kept->manifest_committed(manifest); }
         ++prefix_saves_;
     }
     return saved;
@@ -225,7 +235,7 @@ void ProgramImpl::save_prefix_cache_for_shutdown() noexcept {
     try {
         device_.synchronize();
         prefix_->drain();
-        if (!prefix_withdrawal_.empty()) { (void)prefix_->index().withdraw(prefix_withdrawal_); }
+        (void)runtime::prefix_cache::settle_for_save(prefix_->index(), prefix_->ssd(), prefix_withdrawal_);
         // The product may abandon the save (a Ctrl+C during the stop). It counts as running only
         // from here, so an exit never waits for the Device work above.
         const PrefixCacheSaveControl& control = options_.prefix_save;

@@ -47,6 +47,9 @@ struct PersistBinding {
     // to `take_extra` once the file proved sound and the cache is restored. It must not throw.
     std::vector<std::byte> extra;
     std::function<void(std::span<const std::byte>)> take_extra; // empty: ignored
+    // Test seam: runs in a save once the scratch file's flush succeeded, before it closes (a stop that arrives
+    // while the flush or the close blocks).
+    std::function<void()> after_flush;
 };
 
 // Every Host-backed (and with a kept SSD tier, SSD-backed) snapshot and the block path it anchors on,
@@ -56,7 +59,8 @@ struct PersistBinding {
 // memory (binding.slab: 4 KiB-aligned) to the drive unbuffered, consecutive ones in one chunk as one
 // write, each hashed on its way (the tables carry the hashes and are written last). The SSD tier must be
 // drained (no transfer in flight); its file is made durable before the tables name its slabs. An
-// abandoned save keeps the previous file.
+// abandoned save keeps the previous file: it is looked for until the scratch file is flushed and closed, and the
+// rename that publishes the new file is the commit point (an abandon after it does not undo the save).
 [[nodiscard]] PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBinding& binding,
                                               const std::filesystem::path& path, std::string_view fingerprint,
                                               const CancellationView& abandoned);

@@ -4,6 +4,7 @@
 // the cost model, and drain/abandon settle every transfer. CPU and disk only.
 #include "test_temp_path.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/persist_file.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/ssd_tier.h"
@@ -1034,11 +1035,122 @@ void test_file_sibling(const std::filesystem::path& directory) {
     require(!abandoned.ok, "a save abandoned while it writes fails");
     require(sentinel_kept(), "a save that fails after writing leaves <file>.tmp as it was");
     require(only_ours() && std::filesystem::file_size(file) == size, "and removes its own file");
+
+    // Abandoned while the flush or the close blocks (RX-312): the stop arrives after the last look at it and before
+    // the rename, which is the commit point. A second conversation makes the new file differ from the saved one.
+    const auto bytes_of = [&] {
+        std::ifstream in(file, std::ios::binary);
+        return std::vector<char>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const std::vector<char> before = bytes_of();
+    (void)publish(index, backend, 43, 3);
+    abandon = false;
+    PersistBinding late = host_binding(slab, 4);
+    late.after_flush    = [&] { abandon = true; };
+    const PersistResult stopped = save_prefix_cache(index, late, file, "fp", CancellationView([&] { return abandon; }));
+    require(!stopped.ok && stopped.message.find("abandoned") != std::string::npos,
+            "a save abandoned during its flush reports the abandonment (" + stopped.message + ")");
+    require(bytes_of() == before, "and the previous file is byte-identical");
+    require(only_ours() && sentinel_kept(), "and its scratch file is gone");
     Backend other;
     PrefixCacheIndex reloaded(config(), other);
     const PersistResult loaded =
         load_prefix_cache(reloaded, host_binding([&](std::uint32_t id) { return other.slab(id); }, 4), file, "fp", {});
     require(loaded.ok && loaded.blocks == 2, "the cache saved first still loads (" + loaded.message + ")");
+}
+
+// Periodic saves and the SSD tier (RX-315, RX-316). A write-back that lands adds an SSD copy the saved manifest does
+// not name, with no Host write: the periodic save is due by the tier's manifest revision, and a revision committed
+// is the one snapshotted before the save, so a write that landed since stays due.
+void test_periodic_save_due(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path kept = directory / "kept.bin";
+    const std::filesystem::path file = directory / "cache.bin";
+    const PrefixIndexConfig c        = config(17);
+    Backend backend;
+    PrefixCacheIndex index(c, backend);
+    SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, false, kept);
+    (void)publish(index, backend, 91, 2);
+    constexpr std::uint64_t host_writes = 777; // the family's counter does not move below
+    require(!periodic_save_due(host_writes, host_writes, &tier), "nothing is due before anything landed");
+    const std::uint64_t first = tier.manifest_revision();
+    const PersistResult empty = save_prefix_cache(index, test_binding(backend, tier, c.image_slabs), file, "fp", {});
+    require(empty.ok && empty.ssd_snapshots == 0, "the manifest saved first names no SSD copy");
+    tier.manifest_committed(first);
+    for (int i = 0; i < 20 && tier.counters().image_writes == 0; ++i) {
+        (void)tier.poll(index);
+        settle(tier, index);
+    }
+    tier.drain(index);
+    require(tier.counters().image_writes == 1, "the endpoint was written back");
+    require(periodic_save_due(host_writes, host_writes, &tier),
+            "a landed write-back makes the save due although no Host write happened");
+    require(!periodic_save_due(host_writes, host_writes, nullptr), "without a kept SSD tier it does not");
+    const std::uint64_t seen = tier.manifest_revision();
+    require(seen != first, "the revision moved");
+    // Another write lands while the save of `seen` runs: committing `seen` must leave the later one due.
+    (void)publish(index, backend, 92, 2);
+    for (int i = 0; i < 20 && tier.manifest_revision() == seen; ++i) {
+        (void)tier.poll(index);
+        settle(tier, index);
+    }
+    tier.drain(index);
+    require(tier.manifest_revision() != seen, "a second write-back landed");
+    const PersistResult now = save_prefix_cache(index, test_binding(backend, tier, c.image_slabs), file, "fp", {});
+    require(now.ok && now.ssd_snapshots >= 1, "the next manifest names the SSD copy");
+    tier.manifest_committed(seen);
+    require(periodic_save_due(host_writes, host_writes, &tier), "committing an older revision leaves the newer write due");
+    tier.manifest_committed(tier.manifest_revision());
+    require(!periodic_save_due(host_writes, host_writes, &tier), "committing the revision saved clears it");
+    require(periodic_save_due(host_writes + 1, host_writes, &tier), "a Host write is still due");
+    tier.drain(index);
+}
+
+// A failed sequence's entries wait in the withdrawal while an SSD write-back pins them (RX-316): a periodic save that
+// retried the withdrawal before the transfers landed would write them. Settling lands the transfers first, so the
+// retry removes them; an entry a live lane still pins is not written but waits, and goes once the lane lets go.
+void test_save_settles_withdrawal(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path file = directory / "cache.bin";
+    const PrefixIndexConfig c        = config(17);
+    const auto build = [&](Backend& backend, PrefixCacheIndex& index, SsdTier& tier, Withdrawal& withdrawal) {
+        const Conversation a = publish(index, backend, 91, 2);
+        (void)tier.poll(index); // the write-back is submitted and pins the endpoint and its blocks until it lands
+        require(tier.busy(), "the write-back is in flight");
+        withdrawal.nodes     = a.path;
+        withdrawal.snapshots = {a.endpoint};
+        require(index.withdraw(withdrawal) == 0 && !withdrawal.empty(), "the withdrawal waits on the transfer's pins");
+        return a;
+    };
+    {
+        Backend backend;
+        PrefixCacheIndex index(c, backend);
+        SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, false,
+                     directory / "kept-a.bin");
+        Withdrawal withdrawal;
+        (void)build(backend, index, tier, withdrawal);
+        require(settle_for_save(index, &tier, withdrawal), "the transfers landed and the retry removed the entries");
+        require(withdrawal.empty() && index.stats().snapshots == 0 && index.stats().nodes == 0, "nothing of them is left");
+        const PersistResult saved = save_prefix_cache(index, test_binding(backend, tier, c.image_slabs), file, "fp", {});
+        require(saved.ok && saved.snapshots == 0 && saved.blocks == 0, "the manifest does not name them");
+        index.check_invariants();
+    }
+    {
+        // Control: a lane's pin outlives the transfers. The save is deferred, and the entries go at the release.
+        Backend backend;
+        PrefixCacheIndex index(c, backend);
+        SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, false,
+                     directory / "kept-b.bin");
+        Withdrawal withdrawal;
+        const Conversation a = build(backend, index, tier, withdrawal);
+        index.pin_snapshot(a.endpoint);
+        require(!settle_for_save(index, &tier, withdrawal) && !tier.busy(),
+                "a lane's pin defers the save once the transfers landed");
+        require(index.valid(a.endpoint) && !withdrawal.empty(), "the entries wait");
+        index.unpin_snapshot(a.endpoint);
+        require(settle_for_save(index, &tier, withdrawal) && !index.valid(a.endpoint), "the release lets the retry remove them");
+        index.check_invariants();
+    }
 }
 
 void test_file_damage(const std::filesystem::path& directory) {
@@ -1192,6 +1304,8 @@ int main() {
         test_file_extra(directory / "extra");
         test_file_damage(directory / "damage");
         test_file_sibling(directory / "sibling");
+        test_periodic_save_due(directory / "periodic");
+        test_save_settles_withdrawal(directory / "withdrawal");
         test_restore_without_ssd(directory / "no-ssd");
         Backend backend;
         PrefixCacheIndex index(config(), backend);

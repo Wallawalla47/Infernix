@@ -519,7 +519,10 @@ void SsdTier::apply(PrefixCacheIndex& index) {
                 if (done.bytes >= kRateBatchBytes && seconds > 0.0) {
                     counters_.write_bytes_per_second = static_cast<double>(done.bytes) / seconds;
                 }
-                if (kept_) { record_written(job); }
+                if (kept_) {
+                    record_written(job);
+                    ++manifest_revision_;
+                }
                 index.complete_ssd_write(job.job);
             } else {
                 ++counters_.write_failures;

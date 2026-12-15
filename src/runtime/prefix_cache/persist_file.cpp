@@ -429,7 +429,11 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
             // On the drive before the rename that replaces the previous file, so a power loss or an
             // operating-system crash leaves the old file or the new one, never a torn one.
             file.flush();
+            if (binding.after_flush) { binding.after_flush(); }
         }
+        // The flush and the close can block, so an abandon that arrived meanwhile is seen here, once the scratch file
+        // is closed: the rename is the commit point, and nothing after it stops the save.
+        check_abandoned();
         temporary.publish();
         make_rename_durable(path);
         out.bytes     = total;

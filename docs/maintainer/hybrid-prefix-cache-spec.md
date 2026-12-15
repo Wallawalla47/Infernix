@@ -444,7 +444,12 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
   waits up to 2 s for that before exiting. A save not yet begun never begins, and one still in
   the Device drain is not waited for. The console-close handler blocks while `main` unwinds, but
   Windows ends the process about 5 s after a close, which leaves the temporary file until the
-  next save. Either way an unfinished save leaves the previous file in place.
+  next save. Either way an unfinished save leaves the previous file in place: the abandon flag is
+  read once more after the temporary file is flushed and closed, and the rename is the commit point
+  (`save_prefix_cache`; the `PersistBinding::after_flush` test seam sets the flag inside the flush).
+  The periodic save (`--prefix-cache-save-mins`) is due by a Host write or, with a kept SSD tier, by
+  `SsdTier::manifest_revision` (one step per landed write-back): the save snapshots the revision after
+  the SSD tier is drained and commits that one, so a write-back landing during the save stays due.
   `Program::shutdown_cleanup` releases every lane first, so requests still in flight write their
   committed blocks through, and saves before the cleanup drops the cache. Every Host write
   lands, then every Host-resident snapshot whose anchor path is Host-resident, and exactly those
@@ -1279,7 +1284,10 @@ resume point (both families; Qwen3.5 `hybrid_withdraw`, Qwen4 `prefix_withdraw`)
    evicted first and give up their Device slots first.
 3. An entry another sequence or a transfer still pins stays in the Program's pending withdrawal; the
    unpinned snapshots below a pinned node go at once, so no admission resumes from them. Every later
-   lane release, and every save of the cache file, retries the rest (stale references are dropped).
+   lane release, and every save of the cache file, retries the rest (stale references are dropped). A
+   save first lands every SSD transfer (a write-back pins its entries until then) and only then retries,
+   so a transfer's pin never carries a failed entry into the file; an entry a live lane still pins defers
+   a periodic save (the cache stays dirty) until the release removes it (`settle_for_save`).
    The pending list is discarded whenever the cache is emptied, since a rebuilt index reuses its
    references.
 4. With a cache file attached, the next save (periodic or at shutdown) rewrites it, and a file saved
