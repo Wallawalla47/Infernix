@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <iterator>
 #include <optional>
 #include <span>
@@ -904,7 +905,9 @@ public:
     bool message_started   = false;
     bool message_done      = false;
     bool finish_built      = false;
-    bool terminal_emitted  = false;
+    bool terminal_built    = false; // terminal() prepared the success terminal; not yet delivered
+    bool terminal_emitted  = false; // failed() prepared the failure terminal: nothing else follows
+    std::uint64_t finish_sequence = 0; // the next number when finish() began: the frames it withholds are numbered from it
     std::string reasoning_text;
     std::string content_text;
     ItemIds ids;                     // the current generation's
@@ -926,7 +929,29 @@ OpenAIResponsesEventStream::OpenAIResponsesEventStream(OpenAIResponsesEventStrea
 OpenAIResponsesEventStream&
 OpenAIResponsesEventStream::operator=(OpenAIResponsesEventStream&&) noexcept = default;
 
+namespace {
+
+// A frame that fails to build (an allocation, a string the JSON writer refuses) leaves the sequence where it was: the
+// response.failed frame that ends the stream then takes the next delivered number (RX-449's numbering, every frame).
+class SequenceRollback {
+public:
+    explicit SequenceRollback(std::uint64_t& sequence) noexcept : sequence_(sequence), saved_(sequence) {}
+    ~SequenceRollback() {
+        if (std::uncaught_exceptions() > exceptions_) { sequence_ = saved_; }
+    }
+    SequenceRollback(const SequenceRollback&)            = delete;
+    SequenceRollback& operator=(const SequenceRollback&) = delete;
+
+private:
+    std::uint64_t& sequence_;
+    std::uint64_t saved_;
+    int exceptions_ = std::uncaught_exceptions();
+};
+
+} // namespace
+
 std::vector<std::string> OpenAIResponsesEventStream::start() {
+    const SequenceRollback rollback(impl_->sequence);
     if (impl_->started) { throw std::logic_error("Responses event stream already started"); }
     impl_->started = true;
     const Json response =
@@ -936,12 +961,14 @@ std::vector<std::string> OpenAIResponsesEventStream::start() {
 }
 
 std::string OpenAIResponsesEventStream::keep_alive() {
+    const SequenceRollback rollback(impl_->sequence);
     if (!impl_->started || impl_->finish_built) { return {}; }
     const Json response = in_progress_response(impl_->id, impl_->created_at, impl_->request, impl_->runtime);
     return sse(impl_->event("response.in_progress", Json{{"response", response}}));
 }
 
 std::vector<std::string> OpenAIResponsesEventStream::reasoning_delta(const std::string& text) {
+    const SequenceRollback rollback(impl_->sequence);
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid reasoning delta event state");
     }
@@ -958,6 +985,7 @@ std::vector<std::string> OpenAIResponsesEventStream::reasoning_delta(const std::
 }
 
 std::vector<std::string> OpenAIResponsesEventStream::content_delta(const std::string& text) {
+    const SequenceRollback rollback(impl_->sequence);
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid content delta event state");
     }
@@ -979,6 +1007,7 @@ std::vector<std::string> OpenAIResponsesEventStream::content_delta(const std::st
 }
 
 std::vector<std::string> OpenAIResponsesEventStream::tool_call_delta(const infernix::ToolCallDelta& delta) {
+    const SequenceRollback rollback(impl_->sequence);
     Impl& s          = *impl_;
     const bool opens = delta.index == s.calls.size();
     if (!s.started || s.finish_built || (opens && delta.name.empty()) ||
@@ -1011,6 +1040,7 @@ std::string OpenAIResponsesEventStream::hosted_search_id(std::size_t index) cons
 }
 
 std::vector<std::string> OpenAIResponsesEventStream::round(const OpenAIResponsesRound& round) {
+    const SequenceRollback rollback(impl_->sequence);
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid Responses stream round state");
     }
@@ -1035,7 +1065,8 @@ OpenAIResponsesEventStream::finish(std::span<const OpenAIResponsesRound> rounds,
         rounds.size() != impl_->round_ids.size() + 1U) {
         throw std::logic_error("invalid Responses stream finish state");
     }
-    impl_->finish_built = true;
+    impl_->finish_built    = true;
+    impl_->finish_sequence = impl_->sequence;
     OpenAIResponsesStreamFinish finished;
     const OpenAIResponsesRound& final_round = rounds.back();
     const std::string status =
@@ -1052,29 +1083,33 @@ OpenAIResponsesEventStream::finish(std::span<const OpenAIResponsesRound> rounds,
 }
 
 std::string OpenAIResponsesEventStream::terminal(const BuiltOpenAIResponse& response) {
-    if (!impl_->finish_built || impl_->terminal_emitted) {
+    if (!impl_->finish_built || impl_->terminal_built || impl_->terminal_emitted) {
         throw std::logic_error("invalid Responses terminal event state");
     }
-    impl_->terminal_emitted  = true;
     const std::string status = response.body.at("status").get<std::string>();
     const std::string type   = status == "completed"    ? "response.completed"
                                : status == "incomplete" ? "response.incomplete"
                                                         : "response.failed";
-    return sse(impl_->event(type, Json{{"response", response.body}}));
+    std::string wire         = sse(impl_->event(type, Json{{"response", response.body}}));
+    impl_->terminal_built    = true; // only once the bytes exist: a failure here leaves failed() available
+    return wire;
 }
 
 std::string OpenAIResponsesEventStream::failed(const ApiError& error) {
     if (!impl_->started || impl_->terminal_emitted) {
         throw std::logic_error("invalid Responses failed event state");
     }
-    impl_->terminal_emitted = true;
+    // finish() and terminal() numbered frames the caller now discards: the failure follows the last delivered one.
+    if (impl_->finish_built) { impl_->sequence = impl_->finish_sequence; }
     Json response =
         in_progress_response(impl_->id, impl_->created_at, impl_->request, impl_->runtime);
     response["status"]       = "failed";
     response["completed_at"] = nullptr;
     response["error"]        = Json{{"code", error.code.empty() ? Json(nullptr) : Json(error.code)},
                                     {"message", error.message}};
-    return sse(impl_->event("response.failed", Json{{"response", response}}));
+    std::string wire = sse(impl_->event("response.failed", Json{{"response", response}}));
+    impl_->terminal_emitted = true;
+    return wire;
 }
 
 std::string make_openai_failed_response_stream(const std::string& id, std::int64_t created_at,

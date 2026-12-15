@@ -213,7 +213,11 @@ public:
     OpenAIResponsesStreamFinish finish(std::span<const OpenAIResponsesRound> rounds,
                                        const GenerationOutcome& totals,
                                        std::optional<infernix::FinishReason> finish_reason);
+    // Prepares the success terminal event; nothing is committed until it is built, so failed() still follows when
+    // building it, or what the caller does before sending it (storing the Response), fails.
     std::string terminal(const BuiltOpenAIResponse& response);
+    // The failure terminal. After finish() the frames finish() and terminal() prepared are discarded and their
+    // sequence numbers reused, so the delivered stream stays contiguous.
     std::string failed(const ApiError& error);
 
 private:

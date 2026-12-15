@@ -635,6 +635,21 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return send_failed(server_error(exception));
                 }
 
+                // The terminal bytes exist before the Response is stored, so a render failure stores nothing and a
+                // store refusal still has the failure frame, numbered after the last delivered one.
+                std::string terminal;
+                try {
+                    terminal = stream->encoder->terminal(finished->response);
+                    if (auto comment = ngram_generation_comment(outcome.ngram_archive);
+                        !comment.empty()) {
+                        terminal.insert(0, comment);
+                    }
+                } catch (const std::exception& exception) {
+                    lifecycle->response_failure(make_internal_request_failure(
+                        RequestFailurePhase::ResponseRender, exception.what()));
+                    return send_failed(server_error(exception));
+                }
+
                 try {
                     commit_stored_response(openai_responses_store_, std::move(stream->storage), id,
                                            finished->response.body,
@@ -651,18 +666,6 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return send_failed(server_error(exception));
                 }
 
-                std::string terminal;
-                try {
-                    terminal = stream->encoder->terminal(finished->response);
-                    if (auto comment = ngram_generation_comment(outcome.ngram_archive);
-                        !comment.empty()) {
-                        terminal.insert(0, comment);
-                    }
-                } catch (const std::exception& exception) {
-                    lifecycle->response_failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_failed(server_error(exception));
-                }
                 return write_stream_terminal(transport, sink, *lifecycle, finished->events_before_terminal,
                                              terminal);
             },

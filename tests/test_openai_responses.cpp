@@ -1977,6 +1977,82 @@ int test_sse_sequence_and_failures() {
     failures += check(cancelled_terminal.at("type") == "response.failed" &&
                           cancelled_terminal.at("response").at("status") == "cancelled",
                       "cancelled generation uses the protocol terminal failure event");
+
+    // A store refusal or a terminal render failure after finish(): the withheld frames are discarded and the one
+    // failure frame follows the last delivered number; a later success terminal is never needed.
+    const auto sequence_of = [](const std::string& event) {
+        return parse_event(event).at("sequence_number").get<std::uint64_t>();
+    };
+    const ApiError refusal{
+        .status = 500, .type = "server_error", .message = "full", .code = "full"};
+    for (const bool terminal_built : {false, true, false}) {
+        OpenAIResponsesEventStream late("resp_late", 123, cancelled_request, {});
+        std::vector<std::string> delivered = late.start();
+        std::vector<std::string> deltas    = late.reasoning_delta("thought");
+        delivered.insert(delivered.end(), deltas.begin(), deltas.end());
+        deltas = late.content_delta("ans");
+        delivered.insert(delivered.end(), deltas.begin(), deltas.end());
+        const OpenAIResponsesStreamFinish withheld = late.finish(sample_outcome());
+        failures += check(!withheld.events_before_terminal.empty(), "the finish withholds completion frames");
+        std::string failure_wire;
+        if (terminal_built) {
+            // The terminal serialises, then the store refuses.
+            (void)late.terminal(withheld.response);
+            failure_wire = late.failed(refusal);
+        } else {
+            // The terminal fails to serialise (an invalid UTF-8 string), once.
+            BuiltOpenAIResponse broken = withheld.response;
+            broken.body["output"]      = Json::array({Json{{"text", std::string("\xff")}}});
+            bool threw                 = false;
+            try {
+                (void)late.terminal(broken);
+            } catch (const std::exception&) { threw = true; }
+            failures += check(threw, "an unserialisable terminal throws");
+            failure_wire = late.failed(refusal);
+        }
+        failures += check(parse_event(failure_wire).at("type") == "response.failed" &&
+                              sequence_of(failure_wire) == delivered.size(),
+                          "the failure frame follows the last delivered sequence number");
+        bool again = false;
+        try {
+            (void)late.failed(refusal);
+        } catch (const std::logic_error&) { again = true; }
+        failures += check(again, "one failure terminal only");
+    }
+
+    // A delta frame that fails to serialise (an invalid UTF-8 string) is not delivered: the failure frame that ends the
+    // stream follows the last delivered number, and the next delta continues it.
+    for (const bool reasoning : {false, true}) {
+        OpenAIResponsesEventStream broken("resp_delta", 123, cancelled_request, {});
+        std::vector<std::string> delivered = broken.start();
+        std::vector<std::string> deltas    = broken.content_delta("ans");
+        delivered.insert(delivered.end(), deltas.begin(), deltas.end());
+        bool threw = false;
+        try {
+            (void)(reasoning ? broken.reasoning_delta(std::string("\xff")) : broken.content_delta(std::string("\xff")));
+        } catch (const std::exception&) { threw = true; }
+        failures += check(threw, "an unserialisable delta throws");
+        const std::string failure_wire = broken.failed(refusal);
+        failures += check(sequence_of(failure_wire) == delivered.size(),
+                          "a failed delta frame leaves no gap before the failure frame");
+    }
+
+    // The ordinary completion is numbered after the finish's frames and ends the stream.
+    {
+        OpenAIResponsesEventStream ok("resp_ok", 123, cancelled_request, {});
+        std::vector<std::string> wire = ok.start();
+        const OpenAIResponsesStreamFinish done = ok.finish(sample_outcome());
+        wire.insert(wire.end(), done.events_before_terminal.begin(), done.events_before_terminal.end());
+        wire.push_back(ok.terminal(done.response));
+        for (std::size_t i = 0; i < wire.size(); ++i) {
+            failures += check(sequence_of(wire[i]) == i, "a completed stream is numbered contiguously");
+        }
+        bool twice = false;
+        try {
+            (void)ok.terminal(done.response);
+        } catch (const std::logic_error&) { twice = true; }
+        failures += check(twice, "one success terminal only");
+    }
     return failures;
 }
 
