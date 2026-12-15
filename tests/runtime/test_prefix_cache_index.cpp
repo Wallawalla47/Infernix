@@ -721,6 +721,77 @@ void test_persistence_roundtrip() {
     tiny.check_invariants();
 }
 
+// A restore whose bookkeeping allocation fails at any position (the slab list's room, the entry's lists) hands back
+// every Host slab and SSD claim it took: the next restore and an ordinary reservation have the whole budget.
+void test_failed_restore_returns_its_slabs() {
+    RecordingBackend backend;
+    const auto ssd_config = [](std::uint32_t host_slabs, std::uint32_t ssd_slabs) {
+        PrefixIndexConfig config = small_config(host_slabs, 0);
+        config.ssd_slabs         = ssd_slabs;
+        return config;
+    };
+    const auto tail = make_tokens(10, 70);
+    const std::vector<std::uint32_t> ssd_slabs{0, 1, 2, 3, 4}; // four image slabs and the tail's
+    const auto block_tokens = make_tokens(64, 71);
+    const auto block_hashes = block_lookup_hashes(block_tokens, {});
+    std::uint32_t positions = 0;
+    for (std::uint32_t skip = 0;; ++skip) {
+        PrefixCacheIndex index(ssd_config(16, 64), backend);
+        testing::fail_restore_allocation(skip);
+        bool failed = false;
+        try {
+            const auto block = index.restore_block(NodeRef{}, block_hashes[0], block_tokens, 0, true, 5);
+            require(block.has_value(), "the first block restores");
+            const auto snapshot = index.restore_snapshot(NodeRef{}, 10, tail, SnapshotKind::Endpoint, 0, false, true,
+                                                         ssd_slabs, false);
+            require(snapshot.has_value(), "the root-anchored snapshot restores");
+        } catch (const std::bad_alloc&) { failed = true; }
+        const std::uint32_t seen = testing::restore_allocations_seen();
+        if (!failed) {
+            index.finish_ssd_restore();
+            index.check_invariants();
+            require(skip == seen, "the failpoint must reach every restore allocation before the control run");
+            require(index.stats().host_free_slabs == 16 - 1 - 5, "the control restore takes its slabs");
+            positions = skip;
+            break;
+        }
+        const auto stats = index.stats();
+        require(stats.snapshots == 0 && stats.host_free_slabs == (stats.nodes == 0 ? 16U : 15U),
+                "a failed restore must return the Host slabs it took");
+        // The SSD claim is back too: the same SSD slabs restore again, and the Host budget is whole.
+        const auto again = index.restore_snapshot(NodeRef{}, 10, tail, SnapshotKind::Endpoint, 0, false, true,
+                                                  ssd_slabs, false);
+        require(again.has_value() && index.stats().host_free_slabs == stats.host_free_slabs - 5,
+                "the next restore must use the slabs and SSD claims the failed one returned");
+        index.finish_ssd_restore();
+        index.check_invariants();
+    }
+    require(positions >= 4, "a block and a snapshot restore allocate at several points");
+
+    // Every position of a snapshot restore, then an ordinary reservation of the whole Host tier (four images).
+    std::uint32_t failures = 0;
+    for (std::uint32_t skip = 0;; ++skip) {
+        PrefixCacheIndex index(ssd_config(16, 64), backend);
+        testing::fail_restore_allocation(skip);
+        bool failed = false;
+        try {
+            (void)index.restore_snapshot(NodeRef{}, 10, tail, SnapshotKind::Endpoint, 0, false, true, ssd_slabs, false);
+        } catch (const std::bad_alloc&) { failed = true; }
+        (void)testing::restore_allocations_seen();
+        if (!failed) { break; }
+        ++failures;
+        index.finish_ssd_restore();
+        index.check_invariants();
+        std::vector<HostImageReservation> held;
+        for (int k = 0; k < 4; ++k) {
+            auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+            require(image.has_value(), "a failed restore left less than the full Host budget");
+            held.push_back(std::move(*image));
+        }
+    }
+    require(failures >= 3, "a snapshot restore allocates at several points");
+}
+
 void test_tail_device_fill() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(64, 2), backend);
@@ -3355,6 +3426,7 @@ int main() {
         test_withdrawal();
         test_tail_device_fill();
         test_persistence_roundtrip();
+        test_failed_restore_returns_its_slabs();
         test_restore_plan();
         test_image_only_host_tier();
         test_host_tier_resize();

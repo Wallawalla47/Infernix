@@ -94,8 +94,9 @@ pc::PersistResult PrefixCache::load(const std::filesystem::path& path, std::stri
     pc::PersistBinding binding = persist_binding();
     binding.take_extra         = std::move(take_extra);
     pc::PersistResult out = pc::load_prefix_cache(*index_, binding, path, fingerprint, observer);
-    // Partially restored entries may hold unread slab bytes: drop them all.
-    if (!out.ok && (index_->stats().nodes != 0 || index_->stats().snapshots != 0)) { clear(); }
+    // Partially restored entries may hold unread slab bytes, and a restore that failed before its first entry may
+    // have left slabs or SSD claims held: rebuild the index whatever was counted.
+    if (!out.ok) { clear(); }
     return out;
 }
 

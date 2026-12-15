@@ -4,7 +4,10 @@
 #include "runtime/prefix_cache/prefix_index_internal.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <new>
 #include <stdexcept>
 
 namespace infernix::runtime::prefix_cache {
@@ -51,9 +54,41 @@ void PrefixCacheIndex::collect_persistable(std::vector<NodeRef>& nodes, std::vec
     });
 }
 
+namespace {
+
+std::atomic<std::int64_t> g_fail_after{-1}; // testing::fail_restore_allocation: points left before the throw
+std::atomic<std::uint32_t> g_points_seen{0};
+
+// One bookkeeping allocation a restore makes before it publishes an entry.
+void restore_allocation_point() {
+    g_points_seen.fetch_add(1);
+    std::int64_t left = g_fail_after.load();
+    while (left >= 0) {
+        if (g_fail_after.compare_exchange_weak(left, left - 1)) {
+            if (left == 0) { throw std::bad_alloc(); }
+            return;
+        }
+    }
+}
+
+} // namespace
+
+void testing::fail_restore_allocation(std::uint32_t skip) noexcept {
+    g_points_seen.store(0);
+    g_fail_after.store(static_cast<std::int64_t>(skip));
+}
+
+std::uint32_t testing::restore_allocations_seen() noexcept {
+    g_fail_after.store(-1);
+    return g_points_seen.exchange(0);
+}
+
 bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out) {
     out.clear();
     if (free_slabs_.size() < count) { return false; }
+    // The result's room first: a throw here leaves the heap untouched, and the pops below cannot throw.
+    restore_allocation_point();
+    out.reserve(count);
     for (std::uint32_t taken = 0; taken < count; ++taken) {
         std::pop_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
         out.push_back(free_slabs_.back());
@@ -101,11 +136,29 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_block(NodeRef parent, std
     if (find_child(parent, lookup_hash, tokens, extra)) { return std::nullopt; }
     std::vector<std::uint32_t> slab;
     if (free_nodes_.empty() || (host && !take_free_slabs(1, slab))) { return std::nullopt; }
-    if (ssd_slab != kNoId && !claim_ssd_slabs(std::span<const std::uint32_t>(&ssd_slab, 1))) {
+    // The acquired slabs and SSD claim belong to no entry until it is published: a throw before then returns them.
+    bool claimed                    = false;
+    const std::uint32_t index       = free_nodes_.back();
+    const auto give_back            = [&] {
         for (const std::uint32_t taken : slab) { free_slab(taken); }
-        return std::nullopt;
+        if (claimed) { ssd_claimed_[ssd_slab] = false; }
+    };
+    try {
+        if (ssd_slab != kNoId) {
+            claimed = claim_ssd_slabs(std::span<const std::uint32_t>(&ssd_slab, 1));
+            if (!claimed) {
+                give_back();
+                return std::nullopt;
+            }
+        }
+        restore_allocation_point();
+        std::vector<std::uint32_t>& siblings = parent.valid() ? nodes_[parent_index].children : root_children_;
+        siblings.reserve(siblings.size() + 1);
+        children_.emplace(child_key(parent_index, lookup_hash), index);
+    } catch (...) {
+        give_back();
+        throw;
     }
-    const std::uint32_t index = free_nodes_.back();
     free_nodes_.pop_back();
     Node& node    = nodes_[index];
     node.occupied = true;
@@ -135,7 +188,6 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_block(NodeRef parent, std
     } else {
         root_children_.push_back(index);
     }
-    children_.emplace(child_key(parent_index, lookup_hash), index);
     ++node_count_;
     refresh_node(index);
     return RestoredBlock{ref_of_node(index), host ? slab.front() : kNoId};
@@ -173,13 +225,31 @@ std::optional<SnapshotRef> PrefixCacheIndex::restore_snapshot(NodeRef anchor, st
     }
     std::vector<std::uint32_t> slabs;
     const std::uint32_t count = config_.image_slabs + (tail.empty() ? 0U : 1U);
-    if (free_snapshots_.empty() || (host && !take_free_slabs(count, slabs))) {
+    if (free_snapshots_.empty() || (host && !take_free_slabs(count, slabs))) { return std::nullopt; }
+    // The acquired slabs and SSD claim belong to no entry until it is published: a throw before then returns them.
+    bool claimed = false;
+    std::vector<std::uint32_t> ssd_copy;
+    const auto give_back = [&] {
         for (const std::uint32_t slab : slabs) { free_slab(slab); }
-        return std::nullopt;
-    }
-    if (!ssd_slabs.empty() && !claim_ssd_slabs(ssd_slabs)) {
-        for (const std::uint32_t slab : slabs) { free_slab(slab); }
-        return std::nullopt;
+        if (claimed) {
+            for (const std::uint32_t slab : ssd_slabs) { ssd_claimed_[slab] = false; }
+        }
+    };
+    try {
+        restore_allocation_point();
+        ssd_copy.assign(ssd_slabs.begin(), ssd_slabs.end());
+        anchored.reserve(anchored.size() + 1);
+        if (!ssd_slabs.empty()) {
+            claimed = claim_ssd_slabs(ssd_slabs);
+            if (!claimed) {
+                give_back();
+                return std::nullopt;
+            }
+        }
+        restore_allocation_point();
+    } catch (...) {
+        give_back();
+        throw;
     }
     const std::uint32_t index = free_snapshots_.back();
     free_snapshots_.pop_back();
@@ -194,7 +264,7 @@ std::optional<SnapshotRef> PrefixCacheIndex::restore_snapshot(NodeRef anchor, st
     snapshot.device_slot      = kNoId;
     snapshot.host_slabs       = std::move(slabs);
     snapshot.host             = host ? CopyState::Resident : CopyState::Absent;
-    snapshot.ssd_slabs.assign(ssd_slabs.begin(), ssd_slabs.end());
+    snapshot.ssd_slabs        = std::move(ssd_copy);
     snapshot.ssd              = ssd_slabs.empty() ? CopyState::Absent : CopyState::Resident;
     snapshot.ssd_read         = false;
     snapshot.ssd_packed       = !ssd_slabs.empty() && ssd_packed;

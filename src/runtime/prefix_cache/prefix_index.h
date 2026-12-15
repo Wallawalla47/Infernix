@@ -1130,4 +1130,12 @@ struct HostRestorePlan {
                                                 std::uint64_t host_slabs, const PrefixIndexConfig& config,
                                                 std::span<const bool> block_host = {});
 
+namespace testing {
+// The restore's bookkeeping allocations (a slab list's room, a restored entry's lists) are counted from here: the
+// next one after `skip` more throws std::bad_alloc once, as a full heap would. Any other call re-arms it.
+void fail_restore_allocation(std::uint32_t skip) noexcept;
+// Disarms the failpoint and returns how many restore allocation points ran since it was last armed.
+std::uint32_t restore_allocations_seen() noexcept;
+} // namespace testing
+
 } // namespace infernix::runtime::prefix_cache
