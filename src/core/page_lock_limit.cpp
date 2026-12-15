@@ -16,7 +16,8 @@ std::mutex g_mutex;
 std::uint64_t g_pending = 0; // reserved and not yet page-locked (or refused)
 std::function<std::pair<std::uint64_t, std::uint64_t>()> g_view;
 std::unique_ptr<VramBudgetSource> g_source;
-int g_device = -1;
+int g_device                = -1;
+std::uint64_t g_generation  = 0; // vram_budget_source_generation() when g_source was opened
 
 // The adapter's shared system memory and this process's use of it (0, 0 where unknown: native Linux).
 std::pair<std::uint64_t, std::uint64_t> read_view() {
@@ -26,9 +27,13 @@ std::pair<std::uint64_t, std::uint64_t> read_view() {
         (void)cudaGetLastError();
         device = 0;
     }
-    if (g_source == nullptr || g_device != device) {
-        g_source = open_vram_budget_source(device, false);
-        g_device = device;
+    // Opened again after a test changes the VRAM source: a fake kept here would outlive what it reads (the hooks
+    // group's vram_pressure left one whose captures were gone, and the next case's pin crashed in it).
+    const std::uint64_t generation = vram_budget_source_generation();
+    if (g_source == nullptr || g_device != device || g_generation != generation) {
+        g_source     = open_vram_budget_source(device, false);
+        g_device     = device;
+        g_generation = generation;
     }
     const VramSnapshot snapshot = g_source->query();
     return {snapshot.shared_system, snapshot.nonlocal_usage};

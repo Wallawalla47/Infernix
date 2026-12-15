@@ -82,6 +82,9 @@ public:
 // another program's memory.
 inline constexpr std::uint64_t kPastBudgetMargin = 128ULL << 20;
 [[nodiscard]] std::unique_ptr<VramBudgetSource> open_vram_budget_source(int device, bool past_budget = false);
+// Counts the changes of testing::set_vram_budget_source (0 until a test sets a source). A source kept past the call
+// that opened it (core/page_lock_limit's) opens again when the count moves, so it never outlives the fake it copied.
+[[nodiscard]] std::uint64_t vram_budget_source_generation() noexcept;
 
 // A device allocation step that the driver placed partly in system memory (the Windows WDDM sysmem
 // fallback) lowers device free memory by less than it allocated. The bytes of a step of `bytes`

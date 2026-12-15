@@ -6,6 +6,7 @@
 
 #include "core/host_memory.h"
 #include "core/page_lock_limit.h"
+#include "core/vram_budget.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -73,6 +74,24 @@ int main() {
         infernix::testing::set_page_lock_view([] { return std::pair<std::uint64_t, std::uint64_t>{0, 0}; });
         require(!refused(1000 * kGiB), "no shared size, no limit");
         infernix::testing::set_page_lock_view({});
+
+        // Through the VRAM source (no view): the limit reads a source it keeps, which a test's fake source replaces.
+        // A fake set after the first read is read in its place (the hooks group's vram_pressure left its fake in the
+        // kept source, whose captures were gone when the next case page-locked; the release suite's segfault).
+        const auto fake = [](std::uint64_t shared, std::uint64_t used_now) {
+            return [shared, used_now] {
+                infernix::VramSnapshot s;
+                s.shared_system  = shared;
+                s.nonlocal_usage = used_now;
+                return s;
+            };
+        };
+        infernix::testing::set_vram_budget_source(fake(12 * kGiB, 0));
+        require(!refused(9 * kGiB), "the first fake source leaves 11 GiB of room");
+        infernix::testing::set_vram_budget_source(fake(12 * kGiB, 10 * kGiB));
+        require(refused(2 * kGiB), "a fake set later is the one read (1 GiB of room)");
+        require(!refused(1 * kGiB), "...to its exact room");
+        infernix::testing::set_vram_budget_source({});
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

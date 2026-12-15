@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -33,6 +34,8 @@ std::function<VramSnapshot()>& fake_source() {
     static std::function<VramSnapshot()> fake;
     return fake;
 }
+
+std::atomic<std::uint64_t> g_fake_generation{0};
 
 // NVML through the driver's library, loaded at runtime so its absence never stops startup.
 class Nvml {
@@ -424,10 +427,13 @@ std::unique_ptr<VramBudgetSource> open_vram_budget_source(int device, bool past_
     return std::make_unique<DeviceSource>(device, past_budget);
 }
 
+std::uint64_t vram_budget_source_generation() noexcept { return g_fake_generation.load(std::memory_order_acquire); }
+
 namespace testing {
 void set_vram_budget_source(std::function<VramSnapshot()> fake) {
     const std::lock_guard<std::mutex> lock(fake_mutex());
     fake_source() = std::move(fake);
+    g_fake_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 } // namespace testing
 
