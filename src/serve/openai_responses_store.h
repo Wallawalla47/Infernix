@@ -74,12 +74,14 @@ private:
 
     void retain_context_locked(const OpenAIResponseContext& context);
     void release_context_locked(const OpenAIResponseContext& context);
+    using RecordMap = std::unordered_map<std::string, Entry>;
     void erase_locked(const std::string& id);
+    void erase_locked(RecordMap::iterator found); // allocation-free
 
     std::size_t max_records_ = 0;
     std::size_t max_bytes_   = 0;
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, Entry> records_;
+    RecordMap records_;
     std::list<std::string> lru_;
     std::unordered_map<const OpenAIResponseContextNode*, std::size_t> live_context_references_;
     std::size_t current_bytes_ = 0;

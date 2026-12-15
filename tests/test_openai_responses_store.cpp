@@ -2,10 +2,23 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <new>
 #include <string>
 #include <vector>
+
+// Allocation-failure seam: while g_fail_size is non-zero, an allocation of 16 bytes ending there fails.
+static std::size_t g_fail_size = 0; // fails sizes in (g_fail_size - 16, g_fail_size]
+
+void* operator new(std::size_t size) {
+    if (g_fail_size != 0 && size <= g_fail_size && size + 16 > g_fail_size) { throw std::bad_alloc(); }
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) { return memory; }
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -118,6 +131,53 @@ int test_oversized_record() {
     return failures;
 }
 
+// The input alone (envelope, input node, turns, items) is accepted at exactly the store's byte limit and
+// refused one byte below it, before any generation.
+int test_input_preflight_boundary() {
+    const std::vector<ChatTurn> turns = {text_turn(infernix::ChatRole::User, std::string(1000, 'x'))};
+    const std::vector<nlohmann::json> items = {nlohmann::json{{"id", "msg_1"}, {"type", "message"}}};
+    const OpenAIResponseContext input       = append_openai_response_context({}, turns);
+    const std::size_t exact = sizeof(StoredOpenAIResponse) + input->cumulative_bytes +
+                              sizeof(nlohmann::json) + items[0].dump().size();
+    const auto code_at = [&](std::size_t limit) {
+        OpenAIResponsesStore store(4, limit);
+        try {
+            store.check_input_capacity({}, turns, items);
+        } catch (const ApiException& exception) {
+            return exception.error().status == 400 ? exception.error().code : std::string("bad status");
+        }
+        return std::string();
+    };
+    int failures = 0;
+    failures += check(code_at(exact).empty(), "input exactly at the store limit passes preflight");
+    failures += check(code_at(exact - 1) == "response_store_capacity_exceeded",
+                      "input one byte over the store limit is refused before generation");
+    return failures;
+}
+
+// An allocation failure while a put evicts must not leave the new record published over the limit.
+int test_eviction_allocation_failure() {
+    OpenAIResponsesStore store(1, 1ULL << 20);
+    const std::string old_id(200, 'o');
+    const std::string new_id(30, 'n');
+    store.put(record(old_id, append_openai_response_context({}, {text_turn(infernix::ChatRole::User, "a")})));
+    StoredOpenAIResponse next =
+        record(new_id, append_openai_response_context({}, {text_turn(infernix::ChatRole::User, "b")}));
+    // Only the victim id copy (a string buffer rounded to 208 bytes) is in this range during put.
+    g_fail_size = old_id.size() + 12;
+    bool threw  = false;
+    try {
+        store.put(std::move(next));
+    } catch (...) { threw = true; }
+    g_fail_size = 0;
+    int failures = 0;
+    failures += check(!threw, "eviction needs no allocation");
+    failures += check(store.size() <= 1, "store stays within its record limit");
+    failures += check(store.get(old_id) == nullptr && store.get(new_id) != nullptr,
+                      "the new record replaces the evicted one");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -126,6 +186,8 @@ int main() {
     failures += test_lru_and_delete();
     failures += test_deep_chain_release();
     failures += test_oversized_record();
+    failures += test_input_preflight_boundary();
+    failures += test_eviction_allocation_failure();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

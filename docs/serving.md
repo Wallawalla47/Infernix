@@ -1636,7 +1636,7 @@ Resource behavior:
 
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
 explicit deletion also make an ID unavailable. A stored request whose input alone (the context it
-extends, its input Items and their files and images) exceeds the configured store capacity is refused
+extends, its input Items and their files and images, and the record's own bookkeeping) exceeds the configured store capacity is refused
 before it runs, with HTTP 400 `response_store_capacity_exceeded` (`param: store`). One whose output
 then takes it past the capacity fails with the same code rather than silently pretending it was
 stored: generation has finished by then, but its output is not returned (an aggregate request gets

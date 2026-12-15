@@ -34,6 +34,12 @@ std::size_t estimate_turn_bytes(const ChatTurn& turn) {
     return bytes;
 }
 
+std::size_t context_node_bytes(const std::vector<ChatTurn>& turns) {
+    std::size_t bytes = sizeof(OpenAIResponseContextNode);
+    for (const ChatTurn& turn : turns) { bytes += estimate_turn_bytes(turn); }
+    return bytes;
+}
+
 std::size_t record_envelope_bytes(const StoredOpenAIResponse& record) {
     std::size_t bytes =
         sizeof(StoredOpenAIResponse) + record.id.size() + record.response.dump().size();
@@ -78,8 +84,7 @@ OpenAIResponseContext append_openai_response_context(OpenAIResponseContext paren
     auto node         = std::make_shared<OpenAIResponseContextNode>();
     node->parent      = std::move(parent);
     node->turns       = std::move(turns);
-    node->owned_bytes = sizeof(OpenAIResponseContextNode);
-    for (const ChatTurn& turn : node->turns) { node->owned_bytes += estimate_turn_bytes(turn); }
+    node->owned_bytes = context_node_bytes(node->turns);
     node->cumulative_bytes =
         checked_add(node->owned_bytes, node->parent ? node->parent->cumulative_bytes : 0,
                     "response context byte accounting overflowed");
@@ -120,8 +125,10 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get(const std:
 void OpenAIResponsesStore::check_input_capacity(const OpenAIResponseContext& previous,
                                                 const std::vector<ChatTurn>& input_turns,
                                                 const std::vector<nlohmann::json>& input_items) const {
-    std::size_t bytes = sizeof(StoredOpenAIResponse) + (previous ? previous->cumulative_bytes : 0U);
-    for (const ChatTurn& turn : input_turns) { bytes += estimate_turn_bytes(turn); }
+    // The stored record's input-only cost: its envelope, the context it extends, and the input context node
+    // the commit appends (node + turns, as append_openai_response_context accounts it).
+    std::size_t bytes = sizeof(StoredOpenAIResponse) + (previous ? previous->cumulative_bytes : 0U) +
+                        context_node_bytes(input_turns);
     for (const nlohmann::json& item : input_items) { bytes += sizeof(nlohmann::json) + item.dump().size(); }
     if (bytes <= max_bytes_) { return; }
     ApiError error;
@@ -169,15 +176,21 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
         throw;
     }
 
-    while (records_.size() > max_records_ || current_bytes_ > max_bytes_) {
-        if (lru_.empty()) { throw std::logic_error("response store LRU is empty"); }
-        auto victim = std::prev(lru_.end());
-        if (*victim == owned->id) {
-            if (victim == lru_.begin()) { throw_store_capacity(); }
-            --victim;
+    // Eviction allocates nothing (the victim is found by iterator, its key borrowed), and any failure
+    // withdraws the new record, so put() never leaves the store over its limits.
+    try {
+        while (records_.size() > max_records_ || current_bytes_ > max_bytes_) {
+            if (lru_.empty()) { throw std::logic_error("response store LRU is empty"); }
+            auto victim = std::prev(lru_.end());
+            if (*victim == owned->id) {
+                if (victim == lru_.begin()) { throw_store_capacity(); }
+                --victim;
+            }
+            erase_locked(records_.find(*victim));
         }
-        const std::string victim_id = *victim;
-        erase_locked(victim_id);
+    } catch (...) {
+        erase_locked(records_.find(owned->id));
+        throw;
     }
 }
 
@@ -272,7 +285,10 @@ void OpenAIResponsesStore::release_context_locked(const OpenAIResponseContext& c
 }
 
 void OpenAIResponsesStore::erase_locked(const std::string& id) {
-    const auto found = records_.find(id);
+    erase_locked(records_.find(id));
+}
+
+void OpenAIResponsesStore::erase_locked(const RecordMap::iterator found) {
     if (found == records_.end()) { return; }
     if (current_bytes_ < found->second.envelope_bytes) {
         throw std::logic_error("response envelope byte accounting underflowed");
