@@ -42,15 +42,6 @@ void stamp(const std::filesystem::path& path, std::vector<FileStamp>& out) {
     }
 }
 
-// The SHA-256 of a file's content (empty when it cannot be read: the loader refuses such an adapter before a key matters).
-std::string content_sha256(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { return {}; }
-    std::ostringstream text;
-    text << in.rdbuf();
-    return models::qwen3_5::frontend::sha256_hex(models::qwen3_5::frontend::sha256(std::string_view(text.str())));
-}
-
 // Frees `model` on the device it was loaded on, restoring the caller's.
 template <class Model>
 void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
@@ -62,6 +53,14 @@ void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
 }
 
 } // namespace
+
+std::string content_sha256(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { return {}; }
+    std::ostringstream text;
+    text << in.rdbuf();
+    return models::qwen3_5::frontend::sha256_hex(models::qwen3_5::frontend::sha256(std::string_view(text.str())));
+}
 
 ModelKey model_key(models::Architecture architecture, const EngineOptions& options, const models::LoadOptions& load,
                    const artifact::Reader& reader, const LoraFiles& lora) {

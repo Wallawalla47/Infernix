@@ -339,13 +339,15 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                                                   ? options.lora_path / "adapter_model.safetensors"
                                                   : options.lora_path;
         const std::filesystem::path config = weights.parent_path() / "adapter_config.json";
-        out += ";lora=" + stamp(weights) + "|" + stamp(config);
+        // The configuration by content too: its alpha scales every module, and an edit can keep size and time.
+        out += ";lora=" + stamp(weights) + "|" + stamp(config) + "|cfg=" + content_sha256(config);
     }
     // A loop adapter changes the layers' visits and every update: its weights and configuration files (the load found
     // them), its pass count and LoopCD weight name it. A request's own depth marks its blocks (prompt_block_keys).
     if (!options.loop_adapter_path.empty()) {
         const models::qwen3_5::LoopAdapterFiles files = models::qwen3_5::loop_adapter_files(options.loop_adapter_path);
-        out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|" + std::to_string(options.loop_passes) +
+        out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|cfg=" + content_sha256(files.config) +
+               "|" + std::to_string(options.loop_passes) +
                "|cd_bits=" + float_bits(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
     }
     // An ablation sidecar changes the residual writes of every layer it cuts: its one file names it the same way.

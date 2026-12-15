@@ -67,6 +67,10 @@ struct ModelKey {
 // A kept key moves into the shelf without allocating (ShelfGiveBack).
 static_assert(std::is_nothrow_move_constructible_v<ModelKey>);
 
+// The SHA-256 of a small file's content (a LoRA or loop adapter's configuration); empty when it cannot be read (the
+// loader refuses such an adapter before a key or fingerprint matters).
+[[nodiscard]] std::string content_sha256(const std::filesystem::path& path);
+
 // The files of a --lora adapter as the loader resolved them (artifact::PeftLoraAdapter::weights_path and config_path,
 // whether --lora named the folder or the weights file); empty for none.
 struct LoraFiles {

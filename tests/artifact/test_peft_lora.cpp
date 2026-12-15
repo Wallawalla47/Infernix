@@ -22,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -235,6 +236,19 @@ void refusals() {
     with_config("scale past FLT_MAX", [](Json& c) { c["lora_alpha"] = 6e39; }, "which FP32 cannot hold");
     with_config("scale rounding to zero", [](Json& c) { c["alpha_pattern"] = {{"down_proj", 1e-50}}; },
                 "which FP32 cannot hold");
+    // A nonzero alpha whose quotient already rounds to zero in double (RX-406) is refused as well; the scale is zero
+    // only from a configured zero alpha (valid_adapters).
+    static constexpr double kTiny = std::numeric_limits<double>::denorm_min();
+    with_config("alpha underflowing in the division", [](Json& c) { c["lora_alpha"] = kTiny; },
+                "which FP32 cannot hold");
+    with_config("pattern alpha underflowing in the division", [](Json& c) { c["alpha_pattern"] = {{"down_proj", kTiny}}; },
+                "which FP32 cannot hold");
+    with_config("rsLoRA alpha underflowing in the division",
+                [](Json& c) {
+                    c["use_rslora"] = true;
+                    c["lora_alpha"] = kTiny;
+                },
+                "gives scale 0, which FP32 cannot hold");
     with_config("bias as boolean", [](Json& c) { c["bias"] = true; }, "states bias as true");
     with_config("peft_type as number", [](Json& c) { c["peft_type"] = 3; }, "states peft_type as 3, not a string");
     with_config("peft_type null", [](Json& c) { c["peft_type"] = nullptr; }, "adapter of no stated type");

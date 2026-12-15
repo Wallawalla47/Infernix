@@ -537,6 +537,50 @@ int main() {
         failures += check(dynamic != recut, "--dynamic-ablation left the saved prefix cache's fingerprint unchanged");
         std::filesystem::remove_all(dir);
     }
+    // A saved prefix cache names an adapter's configuration by content (candidates RX-404): an edit that keeps the file's
+    // size and time (alpha 8 -> 4, a different scale on every module) is another adapter, in the folder and weights-file
+    // forms of --lora and for --loop-adapter; an untouched adapter keeps its fingerprint.
+    {
+        namespace fs                  = std::filesystem;
+        const fs::path dir            = fs::temp_directory_path() / "infernix_adapter_fingerprint_test";
+        fs::remove_all(dir);
+        fs::create_directories(dir / "lora");
+        fs::create_directories(dir / "loop");
+        std::ofstream(dir / "lora" / "adapter_model.safetensors", std::ios::binary) << std::string(64, '\0');
+        std::ofstream(dir / "loop" / "ckpt_x.safetensors", std::ios::binary) << std::string(64, '\0');
+        const auto write_config = [](const fs::path& file, const std::string& body, fs::file_time_type when) {
+            std::ofstream(file, std::ios::binary | std::ios::trunc) << body;
+            fs::last_write_time(file, when);
+        };
+        EngineOptions options;
+        options.artifact_path = "model.infernix";
+        const cudaDeviceProp device{};
+        const fs::file_time_type kept = fs::last_write_time(dir / "lora" / "adapter_model.safetensors");
+        const auto fingerprint        = [&] { return infernix::runtime::hybrid_cache_fingerprint(options, "sig", device); };
+        for (const bool folder : {true, false}) {
+            options = EngineOptions{};
+            options.artifact_path = "model.infernix";
+            options.lora_path     = folder ? dir / "lora" : dir / "lora" / "adapter_model.safetensors";
+            const fs::path config = dir / "lora" / "adapter_config.json";
+            const std::string form = folder ? " (folder)" : " (weights file)";
+            write_config(config, "{\"lora_alpha\": 8}", kept);
+            const std::string alpha8 = fingerprint();
+            write_config(config, "{\"lora_alpha\": 4}", kept);
+            const std::string alpha4 = fingerprint();
+            write_config(config, "{\"lora_alpha\": 8}", kept);
+            failures += check(alpha8 != alpha4, ("a same-size, same-time --lora configuration edit kept the fingerprint" + form).c_str());
+            failures += check(alpha8 == fingerprint(), ("an unchanged --lora adapter changed the fingerprint" + form).c_str());
+        }
+        options = EngineOptions{};
+        options.artifact_path     = "model.infernix";
+        options.loop_adapter_path = dir / "loop";
+        const fs::path loop_config = dir / "loop" / "ckpt_x.json";
+        write_config(loop_config, "{\"lora_alpha\": 8}", kept);
+        const std::string loop8 = fingerprint();
+        write_config(loop_config, "{\"lora_alpha\": 4}", kept);
+        failures += check(loop8 != fingerprint(), "a same-size, same-time loop adapter configuration edit kept the fingerprint");
+        fs::remove_all(dir);
+    }
     // Neighbouring YaRN factors rotate long-context rows differently (candidates RX-90: 107 of 4,096 rows at 1.25 and
     // the next float), so a cache saved under one is not the other's; the same factor names the same file.
     {

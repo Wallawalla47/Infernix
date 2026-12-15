@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <limits>
@@ -394,9 +395,19 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
             refuse(out.source, "its low-rank updates' rank " + std::to_string(rank) + " is not a multiple of four up "
                                "to 32");
         }
-        const float alpha = c.contains("lora_alpha") && c.at("lora_alpha").is_number() ? c.at("lora_alpha").get<float>()
-                                                                                     : 32.0F;
-        out.lowrank_scale = alpha / static_cast<float>(rank);
+        // The default is for an absent field only; another type is refused. The quotient is taken in double and
+        // rounded once: a scale FP32 cannot hold (past FLT_MAX, or zero from a nonzero alpha) is refused, not clipped.
+        if (c.contains("lora_alpha") && !c.at("lora_alpha").is_number()) {
+            refuse(out.source, "its lora_alpha is " + c.at("lora_alpha").dump() + ", not a number");
+        }
+        const double alpha = c.contains("lora_alpha") ? c.at("lora_alpha").get<double>() : 32.0;
+        const double scale = alpha / static_cast<double>(rank);
+        if (!std::isfinite(scale) || std::fabs(scale) > static_cast<double>(std::numeric_limits<float>::max()) ||
+            (alpha != 0.0 && static_cast<float>(scale) == 0.0F)) {
+            refuse(out.source, "its lora_alpha " + c.at("lora_alpha").dump() + " over rank " + std::to_string(rank) +
+                                   " gives scale " + std::to_string(scale) + ", which FP32 cannot hold");
+        }
+        out.lowrank_scale = static_cast<float>(scale);
         loop.lowrank_rank = rank;
     }
     return out;

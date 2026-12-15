@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -186,7 +187,18 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
     if (!c.contains("lora_alpha") || !c.at("lora_alpha").is_number() || !(c.at("lora_alpha").get<double>() > 0)) {
         refuse(out.source, "its lora_alpha is not a positive number");
     }
-    loop.lora_scale = static_cast<float>(c.at("lora_alpha").get<double>() / loop.lora_rank);
+    {
+        // The quotient is taken in double and rounded once; a scale FP32 cannot hold (infinite, past FLT_MAX, or zero
+        // from a positive alpha) is refused, not clipped.
+        const double scale = c.at("lora_alpha").get<double>() / static_cast<double>(loop.lora_rank);
+        if (!std::isfinite(scale) || scale > static_cast<double>(std::numeric_limits<float>::max()) ||
+            static_cast<float>(scale) == 0.0F) {
+            refuse(out.source, "its lora_alpha " + c.at("lora_alpha").dump() + " over lora_rank " +
+                                   std::to_string(loop.lora_rank) + " gives scale " + std::to_string(scale) +
+                                   ", which FP32 cannot hold");
+        }
+        loop.lora_scale = static_cast<float>(scale);
+    }
     loop.passes     = passes != 0 ? passes : kDefaultPasses;
     if (loop.passes > loop.max_passes) {
         refuse(out.source, (passes != 0 ? "--loop-passes " : "the default --loop-passes ") + std::to_string(loop.passes) +

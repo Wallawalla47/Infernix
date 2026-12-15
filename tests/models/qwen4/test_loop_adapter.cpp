@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -362,6 +363,34 @@ void check_updates() {
     }
 }
 
+// The updates' scale lora_alpha / rank (RX-405): the default only for an absent field, another type refused by name, and
+// the quotient taken in double and rounded once to FP32 (1e39 / 4 is finite as a float, though 1e39 is not).
+void check_alpha() {
+    for (const bool version1 : {true, false}) {
+        const std::string label = version1 ? " (version 1)" : " (version 3)";
+        const auto scale_of = [&](const std::function<void(Json&)>& edit) {
+            Dir dir("qwen4_loop_alpha");
+            Fixture f = adapter(version1);
+            add_update(f, 4, "linear_attn.out_proj", kHidden, 4, true, 31);
+            edit(f.config["loop_config"]);
+            return load(dir, f).lowrank_scale;
+        };
+        const auto refused = [&](const std::function<void(Json&)>& edit, const std::string& needle, const std::string& what) {
+            rejects([&] { (void)scale_of(edit); }, needle, what + label);
+        };
+        require(scale_of([](Json&) {}) == 8.0F, "an absent lora_alpha takes the default 32 over rank 4" + label);
+        require(scale_of([](Json& c) { c["lora_alpha"] = 8; }) == 2.0F, "alpha 8 over rank 4" + label);
+        require(scale_of([](Json& c) { c["lora_alpha"] = 0; }) == 0.0F, "a zero alpha gives a zero scale" + label);
+        require(scale_of([](Json& c) { c["lora_alpha"] = 1e39; }) == static_cast<float>(1e39 / 4.0),
+                "alpha 1e39 over rank 4 is the finite 2.5e38" + label);
+        refused([](Json& c) { c["lora_alpha"] = "8"; }, "lora_alpha is \"8\", not a number", "alpha as text");
+        refused([](Json& c) { c["lora_alpha"] = nullptr; }, "lora_alpha is null, not a number", "alpha null");
+        refused([](Json& c) { c["lora_alpha"] = 1e40; }, "which FP32 cannot hold", "scale past FLT_MAX");
+        refused([](Json& c) { c["lora_alpha"] = std::numeric_limits<double>::denorm_min(); }, "which FP32 cannot hold",
+                "scale rounding to zero");
+    }
+}
+
 // split_rg16_gate_up against the layout's definition (storage-layouts.md §6): every E2M1 code and E4M3 scale word of
 // interleaved row 2i (2i + 1) lands at gate (up) row i, the same block and column, on random bytes.
 void check_shared_split() {
@@ -416,6 +445,7 @@ int main() {
         {"visits", check_visits},
         {"refusals", check_refusals},
         {"low-rank updates", check_updates},
+        {"low-rank scale", check_alpha},
         {"shared gate/up split", check_shared_split},
     };
     int failures = 0;

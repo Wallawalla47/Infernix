@@ -287,9 +287,10 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         const double scale = rslora_ ? alpha / std::sqrt(static_cast<double>(m.rank))
                                      : alpha / static_cast<double>(m.rank);
         // The kernels take the scale as FP32. One FP32 cannot hold (an infinite alpha, a quotient past FLT_MAX, or a
-        // nonzero one that rounds to zero) is refused, never clipped: the module would add an infinite or no update.
+        // nonzero alpha whose scale rounds to zero, in the division or the conversion) is refused, never clipped: the
+        // module would add an infinite or no update.
         if (!std::isfinite(scale) || std::fabs(scale) > static_cast<double>(std::numeric_limits<float>::max()) ||
-            (scale != 0.0 && static_cast<float>(scale) == 0.0F)) {
+            (alpha != 0.0 && static_cast<float>(scale) == 0.0F)) {
             std::ostringstream figures;
             figures << "alpha " << alpha << " over " << (rslora_ ? "sqrt(rank) " : "rank ") << m.rank << " gives scale "
                     << scale;
