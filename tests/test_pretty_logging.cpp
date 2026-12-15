@@ -630,6 +630,12 @@ int main(int argc, char** argv) {
                      .presentation = infernix::product::LogPresentation::Tool});
                 const infernix::DiagnosticObserver observer =
                     infernix::product::engine_diagnostic_observer(logging.logger());
+                // The Engine asks before it builds a Debug text: the hook follows the log level.
+                failures += check(observer.enabled &&
+                                      observer.enabled(infernix::DiagnosticLevel::Debug) ==
+                                          (level == infernix::product::LogLevel::Debug) &&
+                                      observer.enabled(infernix::DiagnosticLevel::Warning),
+                                  "the Engine diagnostic level hook must follow the log level");
                 infernix::runtime::publish_diagnostic(observer, infernix::DiagnosticLevel::Debug,
                                                     "Device KV lease of lane %u extended", 0U);
                 infernix::runtime::publish_diagnostic(observer, infernix::DiagnosticLevel::Warning,

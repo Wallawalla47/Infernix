@@ -618,6 +618,10 @@ struct DiagnosticObserver {
     // callback, Info and above go to stderr. Callback exceptions are ignored so a logging failure
     // cannot disturb execution.
     std::function<void(const Diagnostic& diagnostic)> callback;
+    // Whether the callback would show a diagnostic of this level now (it may change while the Engine
+    // runs). The Engine builds a Debug diagnostic's text only when this says yes. Empty: every level.
+    // Called on the worker thread, so it must be cheap and thread-safe.
+    std::function<bool(DiagnosticLevel level)> enabled;
 };
 
 // Abandons the Host tier save of a stopping Engine (HybridPrefixCacheOptions::persistent_file)

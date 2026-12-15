@@ -60,6 +60,11 @@ infernix_add_test(infernix_hybrid_runtime_stats_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_runtime_stats.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 
+# The Engine worker's lifecycle helpers under host allocation faults and a synthetic clock (RX-309/311/321/322).
+infernix_add_test(infernix_engine_worker_lifecycle_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_engine_worker_lifecycle.cpp"
+  LIBRARIES infernix_runtime_support)
+
 infernix_add_test(infernix_grammar_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_grammar.cpp"
   LIBRARIES infernix_grammar)

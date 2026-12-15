@@ -16,6 +16,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,24 @@ enum class CancelStage {
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
+}
+
+// Runs `body` (which must not throw) on a thread of its own and waits for it at most `limit`: a client that is never
+// answered ends the process with a message instead of hanging the test.
+template <class Body>
+void run_bounded(std::chrono::seconds limit, const char* what, Body body) {
+    auto done   = std::make_shared<std::promise<void>>();
+    auto future = done->get_future();
+    std::thread([done, body = std::move(body)]() mutable {
+        body();
+        done->set_value();
+    }).detach();
+    if (future.wait_for(limit) != std::future_status::ready) {
+        std::cerr << "real Engine preemption test failed: " << what << " was not answered within " << limit.count()
+                  << " s\n";
+        std::cerr.flush();
+        std::_Exit(1);
+    }
 }
 
 std::string_view setting(const char* name, std::string_view fallback) {
@@ -350,6 +369,68 @@ void late_binding(const std::filesystem::path& artifact, infernix::SpeculativeBa
     std::cout << "late binding: timed out before its binding; the next request ran\n";
 }
 
+struct StartRecorder final : infernix::OutputSink {
+    bool started = false;
+    void start(infernix::GenerationStart) override { started = true; }
+    void progress(infernix::PromptProgress) override {}
+    void timing(infernix::GenerationTimingObservation) override {}
+    void publish(infernix::OutputDelta) override {}
+    void tool_call(infernix::ToolCallDelta) override {}
+};
+
+// RX-310: the late deadline branch answers its request with the prepared QueueTimeout error however its completion
+// fails. The binding hook arms one failure of the completion that answers a request (EngineFaultSite::CompleteError)
+// and holds the worker past the deadline: the client must still get one QueueTimeout answer, never a GenerationStart,
+// within a bound, and the Engine must be released (nothing held) and serve the next request.
+std::atomic<bool> g_hold_binding_faulted{false};
+
+void hold_past_deadline_with_fault() {
+    if (g_hold_binding_faulted.exchange(false)) {
+        infernix::runtime::testing::request_engine_fault(infernix::runtime::testing::EngineFaultSite::CompleteError);
+        std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    }
+}
+
+void late_binding_fault(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
+    auto options               = engine_options(artifact, selected);
+    options.pending_timeout_ms = 500;
+    infernix::Engine engine    = infernix::test::start_engine(options);
+    infernix::runtime::testing::fresh_binding_hook().store(&hold_past_deadline_with_fault);
+    const infernix::test::ScopeExit clear([] {
+        infernix::runtime::testing::fresh_binding_hook().store(nullptr);
+        infernix::runtime::testing::request_engine_fault(infernix::runtime::testing::EngineFaultSite::None);
+    });
+    const auto prompt = [&] {
+        std::vector<infernix::TokenId> tokens(kPromptTokens, 198);
+        return engine.prepare_tokens(std::move(tokens));
+    };
+    StartRecorder recorder;
+    g_hold_binding_faulted = true;
+    auto handle            = engine.submit(prompt(), request(4), infernix::OutputConsumerMode::Streaming);
+    bool timed_out         = false;
+    bool answered_other    = false;
+    run_bounded(std::chrono::seconds(60), "the late-timeout request's waiter", [&] {
+        try {
+            (void)handle.wait(&recorder, infernix::CancellationView{});
+            answered_other = true;
+        } catch (const infernix::RequestError& error) {
+            timed_out = error.kind() == infernix::RequestErrorKind::QueueTimeout;
+        } catch (...) { answered_other = true; }
+    });
+    require(!g_hold_binding_faulted.load(), "the binding hook was not reached");
+    require(infernix::runtime::testing::engine_fault_site().load() ==
+                infernix::runtime::testing::EngineFaultSite::None,
+            "the completion fault was not reached");
+    require(timed_out && !answered_other, "a late timeout whose completion failed was not the QueueTimeout answer");
+    require(!recorder.started, "a request that timed out before its binding published a GenerationStart");
+    (void)engine.memory_summary();
+    settled(engine.runtime_stats());
+    const auto next = engine.submit(prompt(), request(4)).wait();
+    require(!next.generated_token_ids.empty(), "no request ran after the late timeout whose completion failed");
+    require(engine.is_available() && !engine.has_failed(), "a failed completion of a late timeout failed the Engine");
+    std::cout << "late binding with a failing completion: one QueueTimeout answer; the next request ran\n";
+}
+
 // RX-293: a fresh request its client cancels after the worker's sweep and before its binding leaves the queue without
 // binding: no reservation and no GenerationStart. The binding hook cancels it once (the client's cancellation view)
 // and holds the worker until the client has marked it; an ordinary request then runs.
@@ -362,15 +443,6 @@ void cancel_at_binding() {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
 }
-
-struct StartRecorder final : infernix::OutputSink {
-    bool started = false;
-    void start(infernix::GenerationStart) override { started = true; }
-    void progress(infernix::PromptProgress) override {}
-    void timing(infernix::GenerationTimingObservation) override {}
-    void publish(infernix::OutputDelta) override {}
-    void tool_call(infernix::ToolCallDelta) override {}
-};
 
 void late_cancel(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
     infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, selected));
@@ -448,8 +520,11 @@ void shutdown_paused(const std::filesystem::path& artifact, infernix::Speculativ
 
 void exercise(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected,
               std::string_view backend_name, CancelStage cancel_stage = CancelStage::None,
-              bool prefix_cache = false) {
+              bool prefix_cache = false, std::uint32_t observation_faults = 0) {
     infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, selected, prefix_cache));
+    const infernix::test::ScopeExit disarm([] {
+        infernix::runtime::testing::request_engine_fault(infernix::runtime::testing::EngineFaultSite::None);
+    });
     const auto memory = engine.memory_summary();
     require(memory.max_context == kCapacity && memory.kv_capacity == kCapacity,
             "Engine changed the fixed pressure workload's context capacity");
@@ -553,8 +628,74 @@ void exercise(const std::filesystem::path& artifact, infernix::SpeculativeBacken
         cancellation_observed     = stats;
         committed_at_cancellation = second_sink.committed_tokens();
         cancellation_requested    = true;
+        // The request's Terminal scheduling observation (it was preempted) fails this many times in a row: the
+        // cancellation's completion and then its error fallback (RX-310, RX-317).
+        if (observation_faults != 0) {
+            infernix::runtime::testing::request_engine_fault(
+                infernix::runtime::testing::EngineFaultSite::SchedulingObservation, observation_faults);
+        }
         return true;
     });
+    if (observation_faults != 0) {
+        require(cancel_stage != CancelStage::None, "observation faults need a cancellation stage");
+        std::exception_ptr second_error;
+        std::optional<infernix::GenerationResult> answered;
+        run_bounded(std::chrono::seconds(120), "the cancelled request's waiter", [&] {
+            try {
+                answered = second.wait(&second_sink, cancellation);
+            } catch (...) { second_error = std::current_exception(); }
+        });
+        run_bounded(std::chrono::seconds(120), "the other request's waiter", [&] { first_consumer.join(); });
+        require(cancellation_requested, "the cancellation fixture did not reach the requested state");
+        require(infernix::runtime::testing::engine_fault_site().load() ==
+                    infernix::runtime::testing::EngineFaultSite::None,
+                "the observation faults were not all reached");
+        // One answer: a result or an error, never both and never neither.
+        require(answered.has_value() != (second_error != nullptr), "the cancelled client was not answered exactly once");
+        const bool failed = engine.has_failed();
+        if (answered) {
+            require(answered->finish_reason == infernix::FinishReason::Cancelled, "the cancelled request ended otherwise");
+        } else {
+            try {
+                std::rethrow_exception(second_error);
+            } catch (const std::bad_alloc&) { // the terminal observation's own failure
+            } catch (const infernix::RequestError& error) {
+                require(failed && error.kind() == infernix::RequestErrorKind::Unavailable,
+                        "the cancelled request failed with an unexpected request error");
+            } catch (...) { throw std::runtime_error("the cancelled request failed with an unexpected exception"); }
+        }
+        if (first_error) {
+            require(failed, "the other request failed although the Engine kept serving");
+        } else {
+            require(first_result.has_value(), "the other request returned no result");
+        }
+        if (cancel_stage == CancelStage::Paused) {
+            // A paused request is answered by the detached completion whatever its observation does: the Engine serves on.
+            require(!failed && engine.is_available(), "a failed terminal observation of a paused cancellation failed the Engine");
+        }
+        if (!failed) {
+            (void)engine.memory_summary();
+            settled(engine.runtime_stats(), prefix_cache);
+            const auto probe = engine.generate(engine.prepare_tokens({198, 1002, 198}), request(4, prefix_cache));
+            require(probe.generated_token_ids.size() == 4, "no request ran after the failed terminal observation");
+            (void)engine.memory_summary();
+            settled(engine.runtime_stats(), prefix_cache);
+        } else {
+            // Fatal cleanup answered every client; the Engine now refuses work.
+            bool refused = false;
+            try {
+                (void)engine.submit(engine.prepare_tokens({198, 1002, 198}), request(4, prefix_cache));
+            } catch (const infernix::RequestError& error) {
+                refused = error.kind() == infernix::RequestErrorKind::Unavailable;
+            }
+            require(refused, "a failed Engine accepted a request");
+        }
+        std::cout << "observation faults=" << observation_faults << " stage="
+                  << (cancel_stage == CancelStage::Paused ? "paused" : "replay") << " answered="
+                  << (answered ? "result" : "error") << " engine_failed=" << failed << '\n';
+        engine.stop();
+        return;
+    }
     const auto second_result = second.wait(&second_sink, cancellation);
     timeline.complete(1);
     first_consumer.join();
@@ -898,12 +1039,24 @@ INFERNIX_REAL_TEST(preemption) {
         require(scenario == "all" || scenario == "replay" || scenario == "cancel-paused" ||
                     scenario == "cancel-replay" || scenario == "cache-replay" || scenario == "fairness" ||
                     scenario == "cache-fairness" || scenario == "conversations" || scenario == "shutdown-paused" ||
-                    scenario == "late-binding" || scenario == "late-cancel",
+                    scenario == "late-binding" || scenario == "late-cancel" || scenario == "cancel-paused-faults" ||
+                    scenario == "cancel-replay-faults" || scenario == "late-binding-fault",
                 "INFERNIX_PREEMPTION_REAL_SCENARIO must be all, replay, cancel-paused, "
                 "cancel-replay, cache-replay, fairness, cache-fairness, conversations, shutdown-paused or late-binding");
         if (scenario == "all" || scenario == "shutdown-paused") { shutdown_paused(artifact, selected); }
         if (scenario == "all" || scenario == "late-binding") { late_binding(artifact, selected); }
         if (scenario == "all" || scenario == "late-cancel") { late_cancel(artifact, selected); }
+        if (scenario == "all" || scenario == "late-binding-fault") { late_binding_fault(artifact, selected); }
+        // RX-310 / RX-317: the Terminal scheduling observation of a cancelled, preempted request fails once and twice
+        // in a row (the second failure meets the error fallback).
+        for (const std::uint32_t faults : {1U, 2U}) {
+            if (scenario == "all" || scenario == "cancel-paused-faults") {
+                exercise(artifact, selected, backend_name, CancelStage::Paused, false, faults);
+            }
+            if (scenario == "all" || scenario == "cancel-replay-faults") {
+                exercise(artifact, selected, backend_name, CancelStage::Replay, false, faults);
+            }
+        }
         if (scenario == "all" || scenario == "replay") { exercise(artifact, selected, backend_name); }
         if (scenario == "all" || scenario == "cancel-paused") {
             exercise(artifact, selected, backend_name, CancelStage::Paused);

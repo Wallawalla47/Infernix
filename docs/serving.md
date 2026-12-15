@@ -299,14 +299,16 @@ How failures end:
   a defect: the server logs one Warning, `no progress for N s
   while holding requests: ...`, naming the request that holds the service turn and what each
   request is doing (its lane, phase, whether it has a unit, a recovery pending, paused and queued
-  requests), and an Info line when progress resumes; the `infernix_no_progress_seconds` gauge and
-  `live.no_progress_s` in `/metrics?format=json` show the same interval. After two minutes the
-  Engine heals it as it does an unreadable expert record: the running and paused requests fail
+  requests), and an Info line when progress resumes (`made progress again after N s`, the whole
+  stall); the `infernix_no_progress_seconds` gauge and `live.no_progress_s` in
+  `/metrics?format=json` show the same interval, which keeps counting across the recovery
+  retries below and ends only with progress, a successful recovery or an idle Engine. After two
+  minutes the Engine heals it as it does an unreadable expert record: the running and paused requests fail
   with `the Engine made no progress for N s while holding requests` (logged as an Error with the
   count), their state is discarded and queued requests are admitted again;
   `infernix_no_progress_recoveries_total` and `live.no_progress_recoveries` count these. A state
   the recovery does not handle now (a binding in flight) is left as it is, with an Error line, and
-  the heal is tried again after another two minutes while the requests are still held.
+  the heal is tried again two minutes after each attempt while the requests are still held.
 
 The listener's port is its own: a second server cannot bind it beside a running one (Windows sets
 `SO_EXCLUSIVEADDRUSE`, which also refuses a wildcard bind beside another program's `127.0.0.1`

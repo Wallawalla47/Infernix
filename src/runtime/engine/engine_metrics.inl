@@ -278,8 +278,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
     snapshot.replaying_requests               = 0;
     snapshot.materializing_requests           = materializing_.has_value() ? 1U : 0U;
     snapshot.progress_owner_request_id        = scheduler_.progress_owner().value_or(0U);
-    snapshot.no_progress_seconds =
-        no_progress_since_ ? std::chrono::duration<double>(Clock::now() - *no_progress_since_).count() : 0.0;
+    snapshot.no_progress_seconds      = stall_.seconds(Clock::now());
     snapshot.no_progress_recoveries   = no_progress_recoveries_;
     snapshot.device_memory_recoveries      = memory_exhausted_recoveries_;
     snapshot.workspace_overflow_recoveries = arena_exhausted_recoveries_;

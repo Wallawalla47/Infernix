@@ -14,6 +14,8 @@
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/progress_stall.h"
+#include "runtime/engine/worker_lifecycle.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/kv_capacity.h"
@@ -41,6 +43,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -168,28 +171,34 @@ public:
             instance_.program->set_maintenance_waker([this] { request_maintenance(); });
             // Finished turns are rendered and tokenized off the worker (hybrid-prefix-cache-spec §7.9).
             // Without the thread the Engine simply never prefills them.
-            if (next_turn_quiet_.count() > 0) {
-                try {
-                    next_turn_thread_ = std::thread([this] { next_turn_prepare_loop(); });
-                } catch (...) {
-                    next_turn_disabled_.store(true, std::memory_order_release);
-                }
+            if (next_turn_quiet_.count() > 0 &&
+                !try_start_thread(next_turn_thread_, [this] { next_turn_prepare_loop(); })) {
+                next_turn_disabled_.store(true, std::memory_order_release);
             }
             // The first constrained request would build the constraint compiler's vocabulary index
             // before its prefill starts (measured 0.85 s of `prepare` with a 337-token prefill), so
-            // it is built beside startup instead.
-            constraint_warm_ = std::thread([this, frontend = instance_.frontend] {
-                const auto started = Clock::now();
-                try {
-                    frontend.warm_constraints();
-                    publish_diagnostic(diagnostics_, DiagnosticLevel::Debug,
-                                       "constraint vocabulary index built in %.3f s",
-                                       std::chrono::duration<double>(Clock::now() - started).count());
-                } catch (const std::exception& error) {
-                    publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
-                                       "constraint vocabulary index not built ahead: %s", error.what());
-                } catch (...) {}
-            });
+            // it is built beside startup instead. Optional like the thread above: without it the index is
+            // still built on the first constrained request (candidates RX-321).
+            bool warm_started = false;
+            try { // the frontend copy for the thread is part of the optional work
+                warm_started = try_start_thread(constraint_warm_, [this, frontend = instance_.frontend] {
+                    const auto started = Clock::now();
+                    try {
+                        frontend.warm_constraints();
+                        publish_diagnostic(diagnostics_, DiagnosticLevel::Debug,
+                                           "constraint vocabulary index built in %.3f s",
+                                           std::chrono::duration<double>(Clock::now() - started).count());
+                    } catch (const std::exception& error) {
+                        publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
+                                           "constraint vocabulary index not built ahead: %s", error.what());
+                    } catch (...) {}
+                });
+            } catch (...) {}
+            if (!warm_started) {
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
+                                   "constraint warm-up thread not started; the vocabulary index is built by "
+                                   "the first constrained request");
+            }
         } catch (...) {
             shut_down();
             throw;
@@ -967,8 +976,14 @@ private:
     }
 
     void complete_error(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        testing::engine_fault_point(testing::EngineFaultSite::CompleteError);
         if (request->preemption_count) {
-            observe_scheduling(request, GenerationSchedulingTransition::Terminal);
+            // The terminal observation allocates; it is best effort here, so that the planning state and the
+            // scheduler's turn are released and the waiter answered below even when it cannot be recorded
+            // (candidates RX-310, RX-317).
+            try {
+                observe_scheduling(request, GenerationSchedulingTransition::Terminal);
+            } catch (...) {}
         }
         release_planning_state(request);
         request->ngram_archive.reset();
@@ -1145,10 +1160,10 @@ private:
         } catch (const std::exception& error) {
             publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                "%s: failed 1 request; the Engine keeps serving", error.what());
-            complete_error(request, std::current_exception());
+            complete_error_detached(request, std::current_exception());
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
-            complete_error(request, error);
+            complete_error_detached(request, error);
             throw;
         }
     }
@@ -1399,9 +1414,7 @@ private:
                 if (!expired) {
                     complete_detached_cancelled(request);
                 } else {
-                    complete_error(request, std::make_exception_ptr(RequestError(
-                                                RequestErrorKind::QueueTimeout,
-                                                "inference request expired while waiting for admission")));
+                    complete_error(request, queue_timeout_error_);
                 }
             }
         } catch (...) {
@@ -2234,7 +2247,8 @@ private:
             std::lock_guard lock(queue_mutex_);
             std::erase(pending_, request);
         }
-        complete_error(request, std::move(error));
+        // In no list now: answered whatever the completion throws (candidates RX-310).
+        complete_error_detached(request, error);
         request_admission_check();
         publish_runtime_stats();
     }
@@ -2263,7 +2277,11 @@ private:
     // The admission trace (Debug): the sources the Program offered the request, in its order with the
     // one tried marked `*`, and what became of it. A line repeats only when it changes, so a request
     // waiting across scans logs its wait once.
-    void trace_admission(Request& request, const AdmissionDecision& decision, const std::string& outcome) {
+    // `outcome` is a string or a callable returning one: a callable is run only while the trace is shown, as the
+    // whole line is (nothing is formatted with no observer for Debug), and a line that cannot be built is dropped,
+    // so the trace never fails the worker between a reservation and its hand-off (candidates RX-311).
+    template <class Outcome>
+    void trace_admission(Request& request, const AdmissionDecision& decision, Outcome&& outcome) noexcept {
         const auto path_name = [](PrefixReusePath path) {
             switch (path) {
             case PrefixReusePath::HybridEndpoint: return "endpoint";
@@ -2272,35 +2290,39 @@ private:
             }
             return "root";
         };
-        std::string line = "admission req " + std::to_string(request.id) +
-                           (decision.restoring ? " resume" : " fresh") + ", prompt " +
-                           std::to_string(request.base_plan ? request.base_plan->summary().prompt_tokens : 0U) +
-                           ": sources";
-        for (std::size_t index = 0; index < decision.sources.size(); ++index) {
-            const SourceCandidate& source = decision.sources[index];
-            line += index == 0 ? " " : ", ";
-            if (index == decision.current) { line += '*'; }
-            line += std::to_string(source.reused_tokens);
-            line += ' ';
-            line += path_name(source.reused_tokens != 0 ? source.reuse_path : PrefixReusePath::Root);
-        }
-        if (!decision.sources.empty() && decision.sources.front().cached_block_tokens != 0) {
-            line += " (cached blocks " + std::to_string(decision.sources.front().cached_block_tokens) + ')';
-        }
-        line += "; " + outcome;
-        if (line == request.admission_trace) { return; }
-        request.admission_trace = line;
-        publish_diagnostic(diagnostics_, DiagnosticLevel::Debug, "%s", line.c_str());
+        publish_trace(diagnostics_, request.admission_trace, [&]() -> std::string {
+            std::string line = "admission req " + std::to_string(request.id) +
+                               (decision.restoring ? " resume" : " fresh") + ", prompt " +
+                               std::to_string(request.base_plan ? request.base_plan->summary().prompt_tokens : 0U) +
+                               ": sources";
+            for (std::size_t index = 0; index < decision.sources.size(); ++index) {
+                const SourceCandidate& source = decision.sources[index];
+                line += index == 0 ? " " : ", ";
+                if (index == decision.current) { line += '*'; }
+                line += std::to_string(source.reused_tokens);
+                line += ' ';
+                line += path_name(source.reused_tokens != 0 ? source.reuse_path : PrefixReusePath::Root);
+            }
+            if (!decision.sources.empty() && decision.sources.front().cached_block_tokens != 0) {
+                line += " (cached blocks " + std::to_string(decision.sources.front().cached_block_tokens) + ')';
+            }
+            line += "; ";
+            if constexpr (std::is_invocable_v<Outcome&>) {
+                line += outcome();
+            } else {
+                line += outcome;
+            }
+            return line;
+        });
     }
 
     // The trace of a request that was not quoted (every lane is taken), logged once as trace_admission's lines.
-    void trace_waiting(Request& request, const char* outcome) {
-        std::string line = "admission req " + std::to_string(request.id) + " fresh, prompt " +
-                           std::to_string(request.base_plan ? request.base_plan->summary().prompt_tokens : 0U) + ": " +
-                           outcome;
-        if (line == request.admission_trace) { return; }
-        request.admission_trace = line;
-        publish_diagnostic(diagnostics_, DiagnosticLevel::Debug, "%s", line.c_str());
+    void trace_waiting(Request& request, const char* outcome) noexcept {
+        publish_trace(diagnostics_, request.admission_trace, [&]() -> std::string {
+            return "admission req " + std::to_string(request.id) + " fresh, prompt " +
+                   std::to_string(request.base_plan ? request.base_plan->summary().prompt_tokens : 0U) + ": " +
+                   outcome;
+        });
     }
 
     [[nodiscard]] static std::string shortage_text(const ContextResourceUsage& shortage) {
@@ -2430,14 +2452,9 @@ private:
                         std::lock_guard lock(queue_mutex_);
                         std::erase(pending_, request);
                     }
-                    const std::exception_ptr error = std::make_exception_ptr(RequestError(
-                        RequestErrorKind::QueueTimeout, "inference request expired while waiting for admission"));
-                    try {
-                        complete_error(request, error);
-                    } catch (...) {
-                        answer_error(request, error);
-                        throw;
-                    }
+                    // The request is in no list from here: its error exists already, and the completion answers it
+                    // whatever throws (candidates RX-310).
+                    complete_error_detached(request, queue_timeout_error_);
                     request_admission_check();
                     publish_runtime_stats();
                     return true;
@@ -2490,13 +2507,14 @@ private:
                     // A shortage the cache cannot cover (the other residents hold the pages) evicts nothing
                     // from it: that would take the request's own cached history, to restore it again. A
                     // resumed request pauses a resident for its turn; a fresh one waits for their release.
-                    const std::string short_by = shortage_text(shortage);
+                    const auto short_by = [&] { return shortage_text(shortage); };
                     if (reservation.reclaim_cache ? reclaim(shortage, restoring)
                                                   : restoring && pause_reclaim_victim()) {
-                        trace_admission(*request, decision,
-                                        short_by + (reservation.reclaim_cache
-                                                        ? ", reclaimed from the cache or a pause"
-                                                        : ", the cache cannot cover it: paused a resident"));
+                        trace_admission(*request, decision, [&] {
+                            return short_by() + (reservation.reclaim_cache
+                                                     ? ", reclaimed from the cache or a pause"
+                                                     : ", the cache cannot cover it: paused a resident");
+                        });
                         if (instance_.program->has_context_transaction()) { return true; }
                         continue;
                     }
@@ -2504,14 +2522,16 @@ private:
                     // initial allocation is not a reason to discard this source.
                     if (reservation.capacity_possible &&
                         (!resident_empty() || (!restoring && !paused_.empty()))) {
-                        trace_admission(*request, decision, short_by + ", waits for the residents' release");
+                        trace_admission(*request, decision,
+                                        [&] { return short_by() + ", waits for the residents' release"; });
                         deferred = true;
                         break;
                     }
-                    trace_admission(*request, decision,
-                                    short_by + (reservation.capacity_possible
-                                                    ? ", nothing resident to release it: next source"
-                                                    : ", beyond the pool: next source"));
+                    trace_admission(*request, decision, [&] {
+                        return short_by() + (reservation.capacity_possible
+                                                 ? ", nothing resident to release it: next source"
+                                                 : ", beyond the pool: next source");
+                    });
                     if (!restoring) {
                         request->admission.fallback_reason =
                             reservation.capacity_possible ? AdmissionFallbackReason::IsolatedCapacity
@@ -2582,6 +2602,9 @@ private:
     void observe_scheduling(const std::shared_ptr<Request>& request,
                             GenerationSchedulingTransition transition, Clock::time_point now = {}) {
         if (!request->observation.scheduling) { return; }
+        if (transition == GenerationSchedulingTransition::Terminal) {
+            testing::engine_fault_point(testing::EngineFaultSite::SchedulingObservation);
+        }
         if (now == Clock::time_point{}) { now = Clock::now(); }
         const GenerationSchedulingObservation observation{
             .transition              = transition,
@@ -3035,13 +3058,12 @@ private:
                 remove_completed_slot(lane);
                 ++failed;
             }
-            std::string what = "unknown error";
-            try {
-                std::rethrow_exception(error);
-            } catch (const std::exception& e) { what = e.what(); } catch (...) {}
-            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                               "%s: failed %u running request(s); the Engine keeps serving",
-                               what.c_str(), failed);
+            // The text is read from the exception in place: a copy could fail on the host and turn a recovery
+            // that succeeded into fail-all (candidates RX-309).
+            with_failure_text(error, [&](const char* what) noexcept {
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                   "%s: failed %u running request(s); the Engine keeps serving", what, failed);
+            });
             if (failed_requests != nullptr) { *failed_requests = failed; }
             request_admission_check();
             publish_runtime_stats();
@@ -3079,14 +3101,14 @@ private:
     void fail_all_locked(std::exception_ptr error, bool shutdown = false) noexcept {
         device_error_after_release_ = nullptr;
         if (!shutdown) {
-            std::string what = "unknown error";
-            try {
-                std::rethrow_exception(error);
-            } catch (const std::exception& e) { what = e.what(); } catch (...) {}
-            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                               "%s: the Engine failed; all requests failed", what.c_str());
+            with_failure_text(error, [&](const char* what) noexcept {
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                   "%s: the Engine failed; all requests failed", what);
+            });
         }
-        std::deque<std::shared_ptr<Request>> pending;
+        // The queue's takeover uses storage that exists since startup: terminal cleanup allocates nothing fresh
+        // for it (candidates RX-309).
+        std::deque<std::shared_ptr<Request>>& pending = failing_pending_;
         std::optional<NextTurnCandidate> next_turn_candidate;
         {
             std::lock_guard lock(queue_mutex_);
@@ -3099,7 +3121,9 @@ private:
             }
         }
         next_turn_request_.reset();
-        scheduler_ = Scheduling{};
+        try {
+            scheduler_ = Scheduling{};
+        } catch (...) {} // the Engine is failed: nothing schedules again, and the answers below need no fresh storage
         const std::shared_ptr<Request> materializing_request =
             materializing_ ? materializing_->request : nullptr;
         // Every client is answered whatever throws on the way (an allocation, or the Program's queries in
@@ -3143,6 +3167,7 @@ private:
         }
         if (materializing_request != nullptr) { complete(materializing_request); }
         for (const auto& request : pending) { complete(request); }
+        pending.clear();
         try {
             publish_runtime_stats();
         } catch (...) {} // the statistics stay as last published
@@ -3160,7 +3185,7 @@ private:
         }));
         next_prefix_save_ = Clock::now() + prefix_save_interval_;
         // The save is work the requests wait on, not a stall: the no-progress watch leaves it out.
-        if (no_progress_since_) { *no_progress_since_ += Clock::now() - started; }
+        stall_.exclude(Clock::now() - started);
         if (!saved) { return; }
         const double paused = std::chrono::duration<double>(Clock::now() - started).count();
         if (saved->ok) {
@@ -3268,21 +3293,14 @@ private:
             }
             const auto now = Clock::now();
             if (executed || !holding) {
-                if (no_progress_reported_) {
+                if (const auto lasted = stall_.end(now)) {
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
                                        "the Engine made progress again after %.0f s without any%s",
-                                       std::chrono::duration<double>(now - *no_progress_since_).count(),
+                                       std::chrono::duration<double>(*lasted).count(),
                                        executed ? "" : ": no request is left");
                 }
-                no_progress_since_.reset();
-                no_progress_reported_ = false;
                 return;
             }
-            if (!no_progress_since_) {
-                no_progress_since_ = now;
-                return;
-            }
-            const auto stalled = now - *no_progress_since_;
             // A test may shorten both bounds (testing::set_no_progress_bounds).
             const std::uint32_t warning_ms  = testing::no_progress_warning_ms().load(std::memory_order_relaxed);
             const std::uint32_t recovery_ms = testing::no_progress_recovery_ms().load(std::memory_order_relaxed);
@@ -3290,18 +3308,21 @@ private:
                 warning_ms != 0 ? Clock::duration(std::chrono::milliseconds(warning_ms)) : Clock::duration(kNoProgressWarning);
             const Clock::duration recovery_bound = recovery_ms != 0 ? Clock::duration(std::chrono::milliseconds(recovery_ms))
                                                                     : Clock::duration(kNoProgressRecovery);
-            if (!no_progress_reported_ && stalled >= warning_bound) {
-                no_progress_reported_   = true;
+            const ProgressStall::Verdict verdict = stall_.observe(now, warning_bound, recovery_bound);
+            const auto stalled                   = verdict.stalled;
+            if (verdict.warn) {
                 const std::string state = progress_state_text();
                 publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
                                    "no progress for %.0f s while holding requests: %s",
                                    std::chrono::duration<double>(stalled).count(),
                                    state.empty() ? kUndescribedState : state.c_str());
             }
-            if (stalled < recovery_bound) { return; }
-            // The next attempt's interval starts before anything here can fail: an attempt that fails however (its
-            // diagnostic text included) is tried again after another interval, never left disarmed (candidates EA-12).
-            no_progress_since_ = now;
+            if (!verdict.recover) { return; }
+            // The next attempt is due one recovery interval after this one, set before anything here can fail: an
+            // attempt that fails however (its diagnostic text included) is tried again after another interval,
+            // never left disarmed (candidates EA-12). The stall's own origin stays, so its duration keeps counting
+            // across the retries (candidates RX-322).
+            stall_.attempted(now);
             // What the requests were waiting on before recovery changes it (for the message if recovery is refused).
             const std::string state = progress_state_text();
             char what[160];
@@ -3309,9 +3330,8 @@ private:
                           std::chrono::duration<double>(stalled).count());
             if (recover_locked(std::make_exception_ptr(RecoverableExecutionError(what)))) {
                 ++no_progress_recoveries_;
-                // A new interval starts: what remains (queued requests) must progress on its own.
-                no_progress_since_.reset();
-                no_progress_reported_ = false;
+                // A new stall starts: what remains (queued requests) must progress on its own.
+                stall_.clear();
             } else {
                 // Not recovered now (a bind or restore holds the Program, or the Program refused): another interval
                 // tries again rather than none, while the requests are still held.
@@ -3341,8 +3361,7 @@ private:
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction()) {
                     // Idle: a no-progress interval ends here (watch_progress normally closes it first).
-                    no_progress_since_.reset();
-                    no_progress_reported_ = false;
+                    stall_.clear();
                     // The idle-time pass of a finished turn starts once its quiet period has passed.
                     if (start_next_turn_locked()) { continue; }
                     // The SSD tier writes back what the last requests left in the Host tier while the
@@ -3723,9 +3742,12 @@ private:
                 // means its context is lost, which only a restart recovers (as CUDA_CHECK aborts on one).
                 if (!settle_after_memory_exhausted()) { std::abort(); }
                 ++memory_exhausted_recoveries_;
-                const std::string what = std::string(exhausted.what()) + "; the request can be retried";
-                if (!recover_unit_failure_locked(
-                        std::make_exception_ptr(RequestError(RequestErrorKind::Unavailable, what)))) {
+                // The device's shortage does not mean the host has memory for its message: the request's error
+                // is the prepared one when the text cannot be built (candidates RX-309).
+                if (!recover_unit_failure_locked(error_or(device_shortage_error_, [&] {
+                        return RequestError(RequestErrorKind::Unavailable,
+                                            std::string(exhausted.what()) + "; the request can be retried");
+                    }))) {
                     return;
                 }
                 executed = true;
@@ -3737,8 +3759,9 @@ private:
                 // however often a client retries the request (recover_unit_failure_locked's per_request).
                 if (!settle_after_memory_exhausted()) { std::abort(); }
                 ++arena_exhausted_recoveries_;
-                if (!recover_unit_failure_locked(std::make_exception_ptr(RecoverableExecutionError(overflow.what())),
-                                                 true)) {
+                if (!recover_unit_failure_locked(
+                        error_or(internal_failure_error_, [&] { return RecoverableExecutionError(overflow.what()); }),
+                        true)) {
                     return;
                 }
                 executed = true;
@@ -3873,9 +3896,18 @@ private:
     // Every unit takes well under a second (a prefill chunk, a decode round, a context transaction), so
     // two minutes without one completing is a stall, not slow work.
     static constexpr std::chrono::seconds kNoProgressRecovery{120};
-    std::optional<Clock::time_point> no_progress_since_;
-    bool no_progress_reported_      = false;
+    ProgressStall stall_;
     std::uint64_t no_progress_recoveries_ = 0;
+    // Prepared before the worker starts, for the terminal paths that must answer when the host cannot allocate
+    // a message (candidates RX-309, RX-310): the queue timeout, a retryable device shortage, an internal failure.
+    std::exception_ptr queue_timeout_error_ = std::make_exception_ptr(RequestError(
+        RequestErrorKind::QueueTimeout, "inference request expired while waiting for admission"));
+    std::exception_ptr device_shortage_error_ = std::make_exception_ptr(RequestError(
+        RequestErrorKind::Unavailable, "the device ran out of memory; the request can be retried"));
+    std::exception_ptr internal_failure_error_ = std::make_exception_ptr(
+        RecoverableExecutionError("the unit failed and its state was discarded"));
+    // fail_all_locked's takeover of the queue: its storage exists before any failure.
+    std::deque<std::shared_ptr<Request>> failing_pending_;
     // worker: units recovered (RecoverableExecutionError, out of device memory, a workspace overflow) since the last
     // unit that succeeded; the kMaximumUnitRecoveries-th in a row stops the Engine. And the out-of-memory and
     // workspace overflow recoveries (cumulative, RuntimeStats::device_memory_recoveries and

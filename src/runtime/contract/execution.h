@@ -176,17 +176,31 @@ enum class EngineFaultSite : std::uint32_t {
     ExpirySweep       = 1, // the queue expiry sweep's owner list (EngineCore::expire_pending_requests)
     IdlePassStart     = 2, // the idle-time pass's request (EngineCore::start_next_turn_locked)
     ProgressStateText = 3, // the no-progress watch's description of the held requests (describe_progress_state)
+    SchedulingObservation = 4, // a request's Terminal scheduling observation (EngineCore::observe_scheduling)
+    CompleteError         = 5, // the start of EngineCore::complete_error (the completion that answers a failed request)
 };
 inline std::atomic<EngineFaultSite>& engine_fault_site() noexcept {
     static std::atomic<EngineFaultSite> site{EngineFaultSite::None};
     return site;
 }
-inline void request_engine_fault(EngineFaultSite site) noexcept { engine_fault_site().store(site); }
-// Throws std::bad_alloc if `site` is armed, disarming it.
+// How many consecutive arrivals at the armed site throw (1: once).
+inline std::atomic<std::uint32_t>& engine_fault_remaining() noexcept {
+    static std::atomic<std::uint32_t> remaining{0};
+    return remaining;
+}
+inline void request_engine_fault(EngineFaultSite site, std::uint32_t arrivals = 1) noexcept {
+    engine_fault_remaining().store(arrivals);
+    engine_fault_site().store(site);
+}
+// Throws std::bad_alloc if `site` is armed, disarming it after its last arrival.
 inline void engine_fault_point(EngineFaultSite site) {
     if (engine_fault_site().load(std::memory_order_relaxed) == EngineFaultSite::None) [[likely]] { return; }
-    EngineFaultSite expected = site;
-    if (engine_fault_site().compare_exchange_strong(expected, EngineFaultSite::None)) { throw std::bad_alloc(); }
+    if (engine_fault_site().load() != site) { return; }
+    if (engine_fault_remaining().fetch_sub(1) <= 1) {
+        EngineFaultSite expected = site;
+        engine_fault_site().compare_exchange_strong(expected, EngineFaultSite::None);
+    }
+    throw std::bad_alloc();
 }
 } // namespace testing
 
