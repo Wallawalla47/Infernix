@@ -934,7 +934,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {
         // Answered here without the core, but only by an Engine that would accept the request: after stop() or a
-        // failure a zero-token request is refused as Unavailable like any other.
+        // failure a zero-token request is refused as Unavailable like any other, and an explicit deadline already past
+        // is refused as QueueTimeout first, as EngineCore::submit does (a default deadline never is).
+        if (runtime::explicit_deadline_expired(std::chrono::steady_clock::now(), pending_deadline)) {
+            throw RequestError(RequestErrorKind::QueueTimeout, "inference request expired before submission");
+        }
         if (!is_available()) { throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable"); }
         struct ImmediateSubmission {
             GenerationResult result;

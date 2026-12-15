@@ -2060,6 +2060,110 @@ int exercise_expiry_fault(const char* artifact) {
     return failures;
 }
 
+// Candidates RX-451: a cancelled lane's terminal preview copies live decoder state and can fail on the Host; it ran
+// outside the per-request guards, so the failure failed every request and stopped the Engine. With the fault armed
+// (testing::EngineFaultSite::CancelledTerminalPreview) the cancelled request fails alone: the neighbour generates all
+// its tokens (those of its run alone, on the reproducible route) and a new request is served. Four rounds, cancelling
+// after one to four published deltas, so the cancellation meets the lane at different points of its rounds.
+class CancelAfterDeltas final : public infernix::OutputSink {
+public:
+    explicit CancelAfterDeltas(int deltas) : deltas_(deltas) {}
+    void start(infernix::GenerationStart) override {}
+    void progress(infernix::PromptProgress) override {}
+    void timing(infernix::GenerationTimingObservation) override {}
+    void tool_call(infernix::ToolCallDelta) override {}
+    void publish(infernix::OutputDelta) override {
+        if (++seen_ >= deltas_) { requested_.store(true); }
+    }
+    [[nodiscard]] bool requested() const { return requested_.load(); }
+
+private:
+    int deltas_;
+    int seen_ = 0;
+    std::atomic<bool> requested_{false};
+};
+
+int exercise_cancel_preview_fault(const char* artifact) {
+    namespace testing      = infernix::runtime::testing;
+    const std::string name = "cancel-preview-fault";
+    infernix::EngineOptions options =
+        hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+    options.context_cache.hybrid.device_snapshot_slots.reset();
+    options.max_concurrency      = 2;
+    options.max_pending_requests = 2;
+    options.fast_paths           = false;
+    options.fast_path_candidates.clear();
+    const infernix::test::ScopeExit disarm([] { testing::request_engine_fault(testing::EngineFaultSite::None); });
+    infernix::Engine engine = infernix::test::start_engine(options);
+    const std::vector<infernix::TokenId> neighbour_prompt = synthetic_tokens(300, 81);
+    const std::vector<infernix::TokenId> alone =
+        engine.generate(engine.prepare_tokens(neighbour_prompt), greedy(256)).generated_token_ids;
+    int failures = 0;
+    for (int deltas = 1; deltas <= 4; ++deltas) {
+        infernix::GenerationHandle neighbour = engine.submit(engine.prepare_tokens(neighbour_prompt), greedy(256),
+                                                             infernix::OutputConsumerMode::Streaming);
+        if (!neighbour.await_admission({}, std::chrono::steady_clock::now() + std::chrono::seconds(60))) {
+            std::cerr << name << ": the neighbour was not admitted\n";
+            return failures + 1;
+        }
+        testing::request_engine_fault(testing::EngineFaultSite::CancelledTerminalPreview);
+        CancelAfterDeltas sink(deltas);
+        infernix::GenerationHandle cancelled =
+            engine.submit(engine.prepare_tokens(synthetic_tokens(300, 90 + static_cast<std::uint32_t>(deltas))),
+                          greedy(1024), infernix::OutputConsumerMode::Streaming);
+        std::string outcome = "completed";
+        try {
+            (void)cancelled.wait(&sink, infernix::CancellationView([&sink] { return sink.requested(); }));
+        } catch (const std::exception& error) { outcome = error.what(); }
+        const bool taken = testing::engine_fault_site().load() == testing::EngineFaultSite::None;
+        testing::request_engine_fault(testing::EngineFaultSite::None);
+        DiscardOutput discard;
+        std::vector<infernix::TokenId> rest;
+        try {
+            rest = neighbour.wait(&discard).generated_token_ids;
+        } catch (const std::exception& error) {
+            std::cerr << name << " (" << deltas << "): the neighbour failed: " << error.what() << '\n';
+            ++failures;
+            continue;
+        }
+        if (!taken || outcome == "completed") {
+            std::cerr << name << " (" << deltas << "): the fault was not taken (" << taken
+                      << ") or the cancelled request did not fail (" << outcome << ")\n";
+            ++failures;
+        }
+        if (rest != alone) {
+            std::cerr << name << " (" << deltas << "): the neighbour generated " << rest.size()
+                      << " tokens, not those of its run alone (" << alone.size() << ")\n";
+            ++failures;
+        }
+        std::cout << name << " (" << deltas << "): cancelled request: " << outcome << "; neighbour: " << rest.size()
+                  << " tokens\n";
+    }
+    const infernix::GenerationResult next = engine.generate(engine.prepare_tokens(synthetic_tokens(300, 99)), greedy(8));
+    if (next.generated_token_ids.size() != 8) {
+        std::cerr << name << ": the request after the faults generated " << next.generated_token_ids.size()
+                  << " tokens, not 8\n";
+        ++failures;
+    }
+    // RX-452: an explicit deadline already past refuses a zero-output request as it does a one-output one.
+    for (const std::uint32_t outputs : {0U, 1U}) {
+        bool timed_out = false;
+        try {
+            (void)engine.submit(engine.prepare_tokens(synthetic_tokens(40, 98)), greedy(outputs),
+                                infernix::OutputConsumerMode::Aggregate, {},
+                                std::chrono::steady_clock::now() - std::chrono::seconds(1));
+        } catch (const infernix::RequestError& error) {
+            timed_out = error.kind() == infernix::RequestErrorKind::QueueTimeout;
+        }
+        if (!timed_out) {
+            std::cerr << name << ": an expired " << outputs << "-output request was not refused as QueueTimeout\n";
+            ++failures;
+        }
+    }
+    if (failures == 0) { std::cout << name << ": each cancelled request failed alone; the Engine served on\n"; }
+    return failures;
+}
+
 // Candidates EA-13: the request monitor's row for a completing request kept reading its token vector after the result
 // took it, so between the publication before the client's wake and the lane's release it showed 0 output tokens. The
 // completion hook holds the worker in that window while the test reads the monitor.
@@ -2268,7 +2372,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
     }
     const char* selected            = std::getenv("INFERNIX_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 33> kScenarios{"all",
+    constexpr std::array<std::string_view, 34> kScenarios{"all",
                                                           "decision-lanes",
                                                           "pair-window",
                                                           "pair-window-restore",
@@ -2283,6 +2387,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
                                                           "admission-cutoff",
                                                           "api-contract",
                                                           "expiry-fault",
+                                                          "cancel-preview-fault",
                                                           "completion-monitor",
                                                           "issue29",
                                                           "restore-exact",
@@ -2364,6 +2469,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
         if (all || scenario == "completion-monitor") { failures += exercise_completion_monitor(artifact); }
         // The fault fails its own Engine (as any host allocation failure on the worker does).
         if (all || scenario == "expiry-fault") { failures += exercise_expiry_fault(artifact); }
+        if (all || scenario == "cancel-preview-fault") { failures += exercise_cancel_preview_fault(artifact); }
         if (all || scenario == "turns-protocol") {
             protocol_hints = true;
             failures += exercise_turns(artifact, 1ULL << 30);

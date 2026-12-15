@@ -178,6 +178,7 @@ enum class EngineFaultSite : std::uint32_t {
     ProgressStateText = 3, // the no-progress watch's description of the held requests (describe_progress_state)
     SchedulingObservation = 4, // a request's Terminal scheduling observation (EngineCore::observe_scheduling)
     CompleteError         = 5, // the start of EngineCore::complete_error (the completion that answers a failed request)
+    CancelledTerminalPreview = 6, // a cancelled lane's terminal preview (runtime::preview_cancelled_terminal)
 };
 inline std::atomic<EngineFaultSite>& engine_fault_site() noexcept {
     static std::atomic<EngineFaultSite> site{EngineFaultSite::None};

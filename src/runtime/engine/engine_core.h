@@ -17,6 +17,7 @@
 #include "runtime/engine/progress_stall.h"
 #include "runtime/engine/worker_lifecycle.h"
 #include "runtime/engine/scheduler.h"
+#include "runtime/engine/submission_guards.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/expert_offload/placement.h"
@@ -1349,7 +1350,9 @@ private:
             if (!request->sequence || !request->lane || request->lane->value != lane) {
                 throw std::logic_error("active cancellation has no sequence binding");
             }
-            (void)request->output.preview_terminal(FinishReason::Cancelled);
+            // The terminal preview can fail on the Host: that fails this request alone, after its sequence is
+            // released as a cancelled one is (commit_output's pattern).
+            const std::exception_ptr refused = preview_cancelled_terminal(request->output);
             auto aborted = with_release_fault(testing::abort_fault_request(),
                                               [&] { return instance_.program->abort(*request->sequence); });
             if (aborted.status != ConsumeStatus::Consumed) {
@@ -1361,7 +1364,16 @@ private:
             request->speculative_stats  = std::move(aborted.speculative);
             if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
-            if (auto published = commit_output(lane, request, true)) {
+            if (refused) {
+                std::string what = "unknown error";
+                try {
+                    std::rethrow_exception(refused);
+                } catch (const std::exception& e) { what = e.what(); } catch (...) {}
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                   "%s: failed 1 request; the Engine keeps serving", what.c_str());
+                complete_error(request, refused);
+                remove_completed_slot(lane);
+            } else if (auto published = commit_output(lane, request, true)) {
                 append_output(request, std::move(*published));
                 complete_success(request, FinishReason::Cancelled);
                 remove_completed_slot(lane);
@@ -1493,7 +1505,10 @@ private:
                     continue;
                 }
                 if (cancelled[row]) {
-                    (void)request->output.preview_terminal(FinishReason::Cancelled);
+                    // The terminal preview copies live decoder state and can fail on the Host: that fails this
+                    // request alone, as a refused ordinary row does below; the row's decision is the same, so
+                    // the Program still releases its lane.
+                    refused[row]   = preview_cancelled_terminal(request->output);
                     decisions[row] = CommitDecision{
                         .accepted_tokens = 0,
                         .terminal        = true,

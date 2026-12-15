@@ -159,6 +159,10 @@ infernix_add_test(infernix_constraint_validation_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_constraint_validation.cpp"
   LIBRARIES infernix_core)
 
+infernix_add_test(infernix_submission_guards_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_submission_guards.cpp"
+  LIBRARIES infernix_core)
+
 infernix_add_test(infernix_host_timing_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_timing.cpp"
   LIBRARIES infernix_core)
