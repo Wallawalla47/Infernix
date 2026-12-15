@@ -13,6 +13,7 @@
 // rule with its own cost sum.
 
 #include "models/qwen4/program/prefix/call_plan.h"
+#include "models/qwen4/program/replay_calls.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,7 @@
 
 namespace pc = infernix::runtime::prefix_cache;
 namespace q4 = infernix::models::qwen4::prefix;
+namespace q4d = infernix::models::qwen4::detail;
 
 namespace {
 
@@ -236,6 +238,26 @@ int main() {
                 check(false, "replanned F=" + std::to_string(from) + " n=" + std::to_string(n) + " c=" +
                                  std::to_string(narrower) + " cuts=" + std::to_string(remaining.size()));
             }
+        }
+
+        // Replay (RX-439): a recorded generated execution split ends a call, and only those inside the range do.
+        {
+            const std::vector<std::uint32_t> none;
+            check(q4d::plan_replay_calls(32, 56, 4096, none, cost).ends == std::vector<std::uint32_t>{56},
+                  "a replay without splits is one call");
+            const std::vector<std::uint32_t> cut{37};
+            check(q4d::plan_replay_calls(32, 56, 4096, cut, cost).ends == std::vector<std::uint32_t>{37, 56},
+                  "a replay ends a call at the recorded split");
+            check(q4d::plan_replay_calls(0, 10000, 4096, cut, cost).ends ==
+                      std::vector<std::uint32_t>{37, 4133, 8229, 10000},
+                  "the grid restarts after a recorded split");
+            // Positions at or before the frontier or at or past the target cut nothing.
+            check(q4d::plan_replay_calls(32, 56, 4096, std::vector<std::uint32_t>{20, 32, 56, 90}, cost).ends ==
+                      std::vector<std::uint32_t>{56},
+                  "splits outside the replayed range cut nothing");
+            const std::vector<std::uint32_t> two{37, 50};
+            check(q4d::plan_replay_calls(32, 56, 4096, two, cost).ends == std::vector<std::uint32_t>{37, 50, 56},
+                  "several splits each end a call");
         }
 
         // Refused inputs.

@@ -160,11 +160,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::spa
 runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceHandle> sequences,
                                                        std::span<const TokenId> row_major_tokens,
                                                        std::uint32_t row_stride,
-                                                       std::span<const std::optional<std::uint32_t>>,
-                                                       runtime::ExecutionTiming*) {
+                                                       std::span<const std::optional<std::uint32_t>> splits,
+                                                       runtime::ExecutionTiming* failed_timing) {
     impl_->interrupt_round();
     impl_->settle_deferred();
-    return impl_->append_forced(sequences, row_major_tokens, row_stride);
+    return impl_->append_forced(sequences, row_major_tokens, row_stride, splits, failed_timing);
 }
 
 CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> decisions,

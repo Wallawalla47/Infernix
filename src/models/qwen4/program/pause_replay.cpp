@@ -1,6 +1,7 @@
 // Pause and replay (design §19.3.13): ProgramImpl's members declared in program_impl.h.
 
 #include "models/qwen4/program/program_impl.h"
+#include "models/qwen4/program/replay_calls.h"
 
 namespace infernix::models::qwen4::detail {
 
@@ -34,6 +35,7 @@ void ProgramImpl::save_request(const Lane& lane, ResumeStateImpl& r) const {
     r.ablation                = lane.ablation;
     r.follow                  = lane.prefix.follow;
     r.lineage_echo            = lane.prefix.lineage_echo;
+    r.splits                  = lane.splits_epoch == lane.epoch ? lane.splits : std::vector<std::uint32_t>{};
 }
 
 void ProgramImpl::restore_request(Lane& lane, const ResumeStateImpl& r) {
@@ -67,6 +69,8 @@ void ProgramImpl::restore_request(Lane& lane, const ResumeStateImpl& r) {
     // Its resume point is an endpoint by kind only: the lineage is what the first binding found.
     lane.prefix.follow           = r.follow;
     lane.prefix.lineage_echo     = r.lineage_echo;
+    lane.splits                  = r.splits; // lane.epoch is this binding's
+    lane.splits_epoch            = lane.epoch;
 }
 
 BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t index, ResumeStateImpl& r) {
@@ -92,8 +96,8 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
         }
         // A state cached at the paused frontier itself leaves nothing to replay.
         selection->plan = selection->frontier < r.target
-                              ? prefix::plan_calls(selection->frontier, r.target, static_cast<std::uint32_t>(chunk_), {},
-                                                   call_cost())
+                              ? plan_replay_calls(selection->frontier, r.target, static_cast<std::uint32_t>(chunk_),
+                                                  r.splits, call_cost())
                               : prefix::CallPlan{};
         prefix_pin(*selection);
         stage = BindingStage::Pinned;
@@ -184,7 +188,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
         lane.reservation = std::move(*reservation);
         tables_->publish(lane.row.handle(), 0, std::span<const DeviceKVPageLease>(lane.pages), device_.stream);
         reset_slot(index);
-        lane.calls = prefix::plan_calls(0, r.target, static_cast<std::uint32_t>(chunk_), {}, call_cost()).ends;
+        lane.calls = plan_replay_calls(0, r.target, static_cast<std::uint32_t>(chunk_), r.splits, call_cost()).ends;
     }
     lane.next_call = 0;
     clear_prompt_uses(lane);

@@ -2,6 +2,8 @@
 
 #include "models/qwen4/program/program_impl.h"
 
+#include <limits>
+
 namespace infernix::models::qwen4::detail {
 
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks) {
@@ -542,11 +544,36 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
     return pending;
 }
 
+void ProgramImpl::record_generated_split(Lane& lane, std::size_t base, std::size_t count,
+                                         std::optional<std::uint32_t> split_after) {
+    if (!split_after) { return; }
+    if (*split_after == 0 || *split_after > count || base > std::numeric_limits<std::uint32_t>::max() - *split_after) {
+        throw std::logic_error("Qwen4: a generated execution split is outside its span");
+    }
+    if (lane.splits_epoch != lane.epoch) { // the previous binding's splits
+        lane.splits.clear();
+        lane.splits_epoch = lane.epoch;
+    }
+    const auto frontier = static_cast<std::uint32_t>(base) + *split_after;
+    if (!lane.splits.empty() && lane.splits.back() >= frontier) {
+        throw std::logic_error("Qwen4: a generated execution split is not a new ordered frontier");
+    }
+    lane.splits.push_back(frontier);
+}
+
 runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHandle> sequences, std::span<const TokenId> tokens,
-                                           std::uint32_t stride) {
-    const auto start = Clock::now();
-    if (stride == 0 || tokens.size() != static_cast<std::size_t>(stride) * sequences.size()) {
+                                           std::uint32_t stride,
+                                           std::span<const std::optional<std::uint32_t>> splits,
+                                           runtime::ExecutionTiming* failed_timing) {
+    runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
+    if (stride == 0 || tokens.size() != static_cast<std::size_t>(stride) * sequences.size() ||
+        splits.size() != sequences.size()) {
         throw std::invalid_argument("Qwen4: forced tokens do not match their rows");
+    }
+    for (const auto& split : splits) {
+        if (split && (*split == 0 || *split > stride)) {
+            throw std::logic_error("Qwen4: a forced-token execution split is outside its row");
+        }
     }
     for (std::size_t row = 0; row < sequences.size(); ++row) {
         const auto index = lane_of(sequences[row]);
@@ -560,14 +587,18 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         const auto forced_at = static_cast<std::uint32_t>(lane.history.size());
         lane.history.insert(lane.history.end(), forced.begin(), forced.end());
         for (std::uint32_t i = 0; i < stride; ++i) { lane.forced.push_back(forced_at + i); } // never counted
+        record_generated_split(lane, forced_at, stride, splits[row]);
         if (lane.proposer) {
             for (const auto token : forced) { lane.proposer->append(token); }
         }
+        timing.resume_submit();
         const auto begin = static_cast<std::int32_t>(lane.state_tokens);
         stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
         const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));
         run(1, static_cast<std::int32_t>(stride), 1, chunk ? &*chunk : nullptr);
+        timing.begin_wait();
         device_.synchronize();
+        timing.end_wait();
         check_device_error();
         trace_round(RouteTraceKind::ForcedTokens, 1, static_cast<std::int32_t>(stride), stride,
                     kDecodePromotionsPerLayer, static_cast<std::uint32_t>(begin));
@@ -577,9 +608,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         lane.state_tokens += stride;
         if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
     }
-    runtime::ExecutionTiming timing;
-    timing.submit_host_ns = elapsed_ns(start);
-    return timing;
+    return timing.finish();
 }
 
 CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> decisions) {
@@ -595,7 +624,10 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
         const auto& d = decisions[row];
         if ((d.cancelled && d.failed) ||
             (!d.cancelled && d.failed != (pending.row_failure(row) != runtime::PendingRowFailure::None)) ||
-            (d.failed && (d.accepted_tokens != 0 || !d.terminal))) {
+            (d.failed && (d.accepted_tokens != 0 || !d.terminal)) ||
+            // A split ends inside the committed tokens: 1 on a plain round, 1..k on a speculative one.
+            (d.prefix_execution_split_after && (d.cancelled || d.failed || *d.prefix_execution_split_after == 0 ||
+                                                *d.prefix_execution_split_after > d.accepted_tokens))) {
             throw std::logic_error("Qwen4: a commit decision is invalid");
         }
     }
@@ -636,6 +668,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
         }
         if (d.accepted_tokens != 1) { throw std::logic_error("Qwen4: a row commits exactly one token"); }
         commit_constraint_draws(lane, 1);
+        record_generated_split(lane, lane.history.size(), 1, d.prefix_execution_split_after);
         lane.history.push_back(pending_tokens_[row]);
         if (commit != nullptr && (lane.mtp_live || dflash2_)) {
             commit[row] = 1;

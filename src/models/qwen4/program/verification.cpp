@@ -344,6 +344,8 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
         }
         const std::int32_t k = commit[row];
         commit_constraint_draws(lane, static_cast<std::size_t>(k));
+        // A canonical reasoning close accepted inside the round: its split, for a replay's calls (RX-439).
+        record_generated_split(lane, lane.history.size(), static_cast<std::size_t>(k), d.prefix_execution_split_after);
         for (std::int32_t j = 0; j < k; ++j) {
             const std::int32_t token = pending_tokens_[static_cast<std::size_t>(row * W + j)];
             lane.history.push_back(token);
