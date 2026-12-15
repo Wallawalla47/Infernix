@@ -147,12 +147,18 @@ Json ChatStore::put(const std::string& id, Json chat) {
     std::lock_guard lock(mutex_);
     // A save carries the revision it was made from; another tab's later save moved the stored one on, and this one is
     // refused instead of replacing the newer chat whole.
+    const std::int64_t base = chat.is_object() ? json_or<std::int64_t>(chat, "revision", 0) : 0;
     if (const std::optional<std::int64_t> stored = stored_revision_locked(path_of(id))) {
-        const std::int64_t base = chat.is_object() ? json_or<std::int64_t>(chat, "revision", 0) : 0;
         if (base != *stored) {
             throw ChatConflict("the chat was changed elsewhere (revision " + std::to_string(*stored) +
                                " is stored, this save was made from " + std::to_string(base) + ")");
         }
+    } else if (base > 0) {
+        // The copy was read from a stored chat (stored chats start at revision 1) that is gone: another tab deleted
+        // it. Creating it again would undo that delete, so the save is refused like any save of an older copy (the page
+        // already treats the refusal as "changed elsewhere" and keeps its copy until the user reloads or discards it).
+        // Only a copy that was never stored (revision 0) creates a chat.
+        throw ChatConflict("the chat was deleted elsewhere (this save was made from revision " + std::to_string(base) + ")");
     }
     return publish_locked(id, std::move(chat));
 }

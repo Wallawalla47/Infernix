@@ -40,7 +40,8 @@ public:
     // Stores the chat whole (throws std::invalid_argument when it is not a chat, nothing is then changed); returns its
     // summary. Every stored chat has a `revision` the store sets (1 for a new chat, then one more with each change). A
     // save of a stored chat must carry the revision it was made from (`revision`, 0 when absent): another one throws
-    // ChatConflict and changes nothing. A chat that is not stored yet is created at any revision.
+    // ChatConflict and changes nothing. A chat that is not stored is created only by a save at revision 0: a save
+    // made from a stored revision (above 0) of a chat that is gone was deleted elsewhere, and is refused the same way.
     Json put(const std::string& id, Json chat);
     // Sets the title of the stored chat (and its update time) whatever its revision, keeping everything else as
     // stored (ChatMissing when it is not stored); returns its summary.

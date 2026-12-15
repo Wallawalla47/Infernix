@@ -568,17 +568,23 @@ void Downloads::run_job(DownloadJob& job) {
     }
     for (const auto& file_ptr : job.files) {
         DownloadFile& file = *file_ptr;
+        bool resumed_staged = false;
         {
             std::lock_guard lock(mutex_); // resume() rewrites a paused or failed file's state
             if (file.state == "done" || file.state == "skipped") { continue; }
             if (file.state == "staged") {
                 // Staged by an earlier run of this update (it was paused or failed, or the launcher restarted): kept
-                // while its downloaded file is there.
+                // while its downloaded file is there at the size it was staged at. The file sat on disk while the job
+                // was stopped, so it is checked again below like a file just downloaded before it can be installed.
+                const std::filesystem::path staged = part_paths(job.target_dir / utf8_path(file.path)).part;
                 std::error_code staged_error;
-                if (std::filesystem::is_regular_file(part_paths(job.target_dir / utf8_path(file.path)).part, staged_error)) {
-                    continue;
+                if (std::filesystem::is_regular_file(staged, staged_error) &&
+                    std::filesystem::file_size(staged, staged_error) == file.bytes && !staged_error) {
+                    resumed_staged = true;
+                } else {
+                    file.state = "queued";
+                    file.done  = 0;
                 }
-                file.state = "queued";
             }
         }
         if (interrupt_) { break; }
@@ -592,17 +598,20 @@ void Downloads::run_job(DownloadJob& job) {
             file.state = "skipped";
             continue;
         }
-        {
-            std::lock_guard lock(mutex_);
-            file.state = "downloading";
-            file.error.reset();
-        }
-        notify();
-        const bool complete = download_file(job, file, final_path);
-        if (interrupt_) {
-            std::lock_guard lock(mutex_);
-            file.state = "paused";
-            break;
+        bool complete = true;
+        if (!resumed_staged) {
+            {
+                std::lock_guard lock(mutex_);
+                file.state = "downloading";
+                file.error.reset();
+            }
+            notify();
+            complete = download_file(job, file, final_path);
+            if (interrupt_) {
+                std::lock_guard lock(mutex_);
+                file.state = "paused";
+                break;
+            }
         }
         if (!complete) {
             fail(&file, file.error.value_or("download failed"));

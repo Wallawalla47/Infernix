@@ -2133,6 +2133,21 @@ void test_chats() {
     check(rejected && json_or<std::string>(store.get("g").value_or(Json::object()), "title", "") == "good" && listed,
           "a rejected save leaves the stored chat and its listing unchanged");
 
+    // RX-473: a tab autosaving its open copy after another tab deleted the chat must not bring the chat back.
+    const Json doomed = store.put("d", Json{{"title", "doomed"}, {"messages", Json::array({1})}, {"updated_at", 30}});
+    const Json held   = *store.get("d");
+    check(store.remove("d") && !store.get("d").has_value(), "a chat is deleted");
+    bool resurrected = true;
+    try {
+        store.put("d", held);
+    } catch (const ChatConflict&) { resurrected = false; }
+    bool listed_again = false;
+    for (const Json& chat : store.list()) { listed_again = listed_again || chat["id"] == "d"; }
+    check(!resurrected && !store.get("d").has_value() && !listed_again && doomed["revision"] == 1,
+          "a save of a deleted chat's older copy is refused and the chat stays deleted");
+    check(store.put("d", Json{{"title", "new"}, {"messages", Json::array()}, {"updated_at", 31}})["revision"] == 1,
+          "a chat that was never stored is still created at revision 0");
+
     // RX-160: a chat file that cannot be removed is an error, one that is not there is a delete already done. (A
     // non-empty folder stands where the file would be: no removal of it succeeds on any platform.)
     std::filesystem::create_directories(dir / "stuck.json" / "child");
@@ -2442,6 +2457,35 @@ void test_downloads() {
             leftovers = leftovers || name != "a.json" && name != "b.json";
         }
         check(!leftovers, "...and leaves no partial or backup file");
+    }
+    // RX-474: a staged file of a persisted update that changed while the job was stopped is checked again before it
+    // replaces the installed file. The same-size altered part fails its checksum; an intact one is installed.
+    {
+        const std::string sha_12345678 = "ef797c8118f02dfb649607dd5d3f8c7623048c9c063d532cc95c5ed7a898a64f";
+        const std::filesystem::path staged_dir = dir / "staged-resume";
+        std::filesystem::create_directories(staged_dir);
+        { std::ofstream(staged_dir / "bad.bin") << "old bad!"; }
+        { std::ofstream(staged_dir / "bad.bin.part", std::ios::binary) << "1234567X"; } // same size, altered
+        { std::ofstream(staged_dir / "good.bin") << "old good"; }
+        { std::ofstream(staged_dir / "good.bin.part", std::ios::binary) << "12345678"; }
+        const auto staged_file = [&](const char* path) {
+            return Json{{"path", path}, {"bytes", 8}, {"done", 8}, {"state", "staged"}, {"sha256", sha_12345678}};
+        };
+        Downloads::Hooks staged_hooks;
+        staged_hooks.load_state = [&] {
+            return Json::array({Json{{"id", "bad"}, {"repo", "org/model"}, {"state", "paused"}, {"replace", true},
+                                     {"target_dir", path_utf8(staged_dir)}, {"files", Json::array({staged_file("bad.bin")})}},
+                                Json{{"id", "good"}, {"repo", "org/other"}, {"state", "paused"}, {"replace", true},
+                                     {"target_dir", path_utf8(staged_dir)}, {"files", Json::array({staged_file("good.bin")})}}});
+        };
+        Downloads staged(staged_hooks);
+        staged.resume("good");
+        check(wait_job(staged, "good", "done") && slurp(staged_dir / "good.bin") == "12345678",
+              "a resumed staged file that still matches its checksum is installed");
+        staged.resume("bad");
+        check(wait_job(staged, "bad", "failed"), "a resumed staged file that changed while stopped fails its job");
+        check(slurp(staged_dir / "bad.bin") == "old bad!", "...and the installed file is left as it was");
+        staged.shutdown();
     }
     downloads.shutdown();
     std::filesystem::remove_all(dir, ignored);
