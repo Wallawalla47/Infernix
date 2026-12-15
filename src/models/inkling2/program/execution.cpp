@@ -216,6 +216,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
     }
     if (!out.completed.empty()) {
         const std::uint64_t transaction = ++transaction_;
+        const bool device_readouts      = device_readout();
         std::vector<SequenceHandle> rows;
         std::vector<std::uint32_t> indices;
         std::vector<std::int32_t> logit_rows;
@@ -224,15 +225,23 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             rows.push_back(handle(index));
             indices.push_back(index);
             logit_rows.push_back(static_cast<std::int32_t>(r)); // head_rows' row r
-            // A readout reads its logits before a token constraint masks them in place for the sampler.
+            // A readout reads its logits before a token constraint masks them in place for the sampler: on the host
+            // here (the lossless route), otherwise on the device ahead of the sample (enqueue_readouts).
             const Lane& lane = lanes_[index];
-            if (!lane.options.readout_tokens.empty()) {
+            if (!device_readouts && !lane.options.readout_tokens.empty()) {
                 out.lanes[out.completed[r]].readout = readout(lane, static_cast<std::int32_t>(r));
             }
         }
+        if (device_readouts) { enqueue_readouts(indices); }
         std::optional<RowSubset> subset;
         if (masks != nullptr) { subset.emplace(*masks, out.completed); }
         sample(rows, indices, logit_rows, ops::kSamplePurposePrefill, subset ? &*subset : nullptr);
+        if (device_readouts) {
+            for (std::size_t r = 0; r < indices.size(); ++r) {
+                const Lane& lane = lanes_[indices[r]];
+                if (!lane.options.readout_tokens.empty()) { out.lanes[out.completed[r]].readout = take_readout(lane, r); }
+            }
+        }
         for (const Unit& u : units) { settle_prefill_events(lanes_[u.index], true); } // the sample synchronized
         out.timing = timing_since(start);
         out.pending.emplace(ContractAccess::batch(this, transaction, rows, {sampled_tokens_.data(), rows.size()},
@@ -325,8 +334,11 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
         const SequenceHandle row        = handle(index);
         // The head ran over the chunk's last column only: its logits are row 0. A readout reads them before a
         // token constraint masks them in place for the sampler.
-        if (!lane.options.readout_tokens.empty()) { out.readout = readout(lane, 0); }
+        const bool device_readouts = device_readout();
+        if (!lane.options.readout_tokens.empty() && !device_readouts) { out.readout = readout(lane, 0); }
+        if (device_readouts) { enqueue_readouts({&index, 1}); }
         sample({&row, 1}, {&index, 1}, 0, ops::kSamplePurposePrefill, masks);
+        if (device_readouts && !lane.options.readout_tokens.empty()) { out.readout = take_readout(lane, 0); }
         settle_prefill_events(lane, true); // the sample synchronized the stream
         out.timing = timing_since(start);
         out.pending.emplace(ContractAccess::batch(this, transaction, {&row, 1}, {sampled_tokens_.data(), 1},

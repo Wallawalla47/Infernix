@@ -31,6 +31,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -280,6 +281,105 @@ void check_token_case(const std::string& label, infernix::Engine& engine, const 
     require(worst < 2e-4, label + ": step 0's records differ from the readout of the same logits");
 }
 
+// The Program reads the host-readout seam at each prefill that completes a prompt, so one Engine runs both readouts.
+void select_host_readout(bool host) { infernix::models::inkling2::testing::set_host_prompt_readout(host); }
+
+struct ReadoutRun {
+    std::vector<infernix::GenerationResult> results;
+    double milliseconds = 0;
+};
+
+// Four decisions that open the answer, each reading its prompt's frontier: ten digits, 256 tokens (the most a request
+// names), two digits under a token constraint (the mask follows the readout in place), and one request with no readout
+// (an ordinary request beside them). Greedy, one token, no prefix reuse (every prompt prefills whole).
+std::vector<std::pair<infernix::PromptInput, infernix::RequestOptions>> readout_requests(infernix::Engine& engine) {
+    std::vector<infernix::TokenId> digits;
+    for (int d = 0; d < 10; ++d) { digits.push_back(engine.tokenize_text(std::to_string(d)).front()); }
+    std::vector<infernix::TokenId> wide;
+    for (int i = 0; i < static_cast<int>(infernix::kMaximumReadoutTokens); ++i) { wide.push_back(1000 + 37 * i); }
+    const std::vector<std::string> questions = {"How many legs does a spider have? Answer with a number.",
+                                                "Name a large number of tokens.",
+                                                "Pick a number between 0 and 9.",
+                                                "Say hello."};
+    std::vector<std::pair<infernix::PromptInput, infernix::RequestOptions>> out;
+    for (std::size_t i = 0; i < questions.size(); ++i) {
+        infernix::RequestOptions options;
+        options.execution.requested_output_tokens = 1;
+        options.execution.sampling.temperature    = 0.0F;
+        options.execution.allow_prefix_reuse      = false;
+        options.stop.include_model_defaults       = false;
+        if (i == 0) { options.execution.readout_tokens = digits; }
+        if (i == 1) { options.execution.readout_tokens = wide; }
+        if (i == 2) {
+            options.execution.readout_tokens     = {digits[3], digits[7]};
+            options.execution.constraint.steps   = {digits};
+        }
+        out.emplace_back(answer_prompt(questions[i]), options);
+    }
+    return out;
+}
+
+ReadoutRun run_readouts(infernix::Engine& engine, bool together) {
+    const auto requests = readout_requests(engine);
+    ReadoutRun run;
+    const auto start = std::chrono::steady_clock::now();
+    if (together) {
+        std::vector<infernix::GenerationHandle> handles;
+        for (const auto& [prompt, options] : requests) { handles.push_back(engine.submit(engine.prepare(prompt), options)); }
+        for (auto& handle : handles) { run.results.push_back(handle.wait()); }
+    } else {
+        for (const auto& [prompt, options] : requests) {
+            run.results.push_back(engine.generate(engine.prepare(prompt), options));
+        }
+    }
+    run.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return run;
+}
+
+// The device readout against the host readout on one Engine (graphs, C = 4): the four decisions together (a grouped
+// prefill when they meet) and one at a time, each arm three times alternating. The tokens and each readout's top token
+// must be the host's; its log-probabilities are compared in FP32 (the host sums in double, the device in tiles).
+void check_readouts(const std::filesystem::path& artifact) {
+    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true, 4));
+    double worst = 0;
+    std::vector<double> device_ms[2], host_ms[2];
+    for (int rep = 0; rep < 3; ++rep) {
+        for (const bool together : {true, false}) {
+            select_host_readout(false);
+            const ReadoutRun device = run_readouts(engine, together);
+            select_host_readout(true);
+            const ReadoutRun host = run_readouts(engine, together);
+            select_host_readout(false);
+            device_ms[together ? 1 : 0].push_back(device.milliseconds);
+            host_ms[together ? 1 : 0].push_back(host.milliseconds);
+            const std::string label = std::string("readout ") + (together ? "together" : "solo") + " " + std::to_string(rep);
+            require(device.results.size() == host.results.size(), label + ": results");
+            for (std::size_t i = 0; i < device.results.size(); ++i) {
+                const auto& d = device.results[i];
+                const auto& h = host.results[i];
+                require(d.generated_token_ids == h.generated_token_ids, label + ": request " + std::to_string(i) + "'s decision differs");
+                require(d.readout.has_value() == h.readout.has_value(), label + ": request " + std::to_string(i) + "'s readout presence");
+                if (!d.readout) { continue; }
+                require(d.readout->top_token == h.readout->top_token, label + ": request " + std::to_string(i) + "'s top token differs");
+                require(d.readout->logprobs.size() == h.readout->logprobs.size(), label + ": the readout's width");
+                worst = std::max(worst, std::abs(static_cast<double>(d.readout->top_logprob) - h.readout->top_logprob));
+                for (std::size_t k = 0; k < d.readout->logprobs.size(); ++k) {
+                    worst = std::max(worst, std::abs(static_cast<double>(d.readout->logprobs[k]) - h.readout->logprobs[k]));
+                }
+                if (i == 0 && rep == 0) {
+                    std::cout << label << ": request 0 top token " << d.readout->top_token << " log-probability device "
+                              << d.readout->top_logprob << " host " << h.readout->top_logprob << '\n';
+                }
+            }
+        }
+    }
+    const auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    std::cout << "readouts: worst log-probability difference device vs host " << worst << "; four decisions together "
+              << median(device_ms[1]) << " ms device, " << median(host_ms[1]) << " ms host; one at a time "
+              << median(device_ms[0]) << " ms device, " << median(host_ms[0]) << " ms host\n";
+    require(worst < 2e-5, "readouts: the device log-probabilities differ from the host's by more than 2e-5");
+}
+
 void report(const std::string& label, const infernix::GenerationResult& r) {
     std::cout << label << ": " << r.generated_token_ids.size() << " tokens, content " << Json(r.content.substr(0, 200)).dump();
     for (const auto& call : r.tool_calls) { std::cout << ", call " << call.name << ' ' << call.arguments_json; }
@@ -302,6 +402,11 @@ int main() {
         return 77;
     }
     try {
+        if (::infernix::test::test_env("INFERNIX_INKLING2_READOUT_ONLY") != nullptr) {
+            check_readouts(artifact); // the device prompt readout against the host's
+            std::cout << "PASS\n";
+            return 0;
+        }
         const std::vector<Case> all = cases();
         std::vector<Tokens> reference, plain;
         {
@@ -505,6 +610,7 @@ int main() {
                 }
             }
         }
+        check_readouts(artifact);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

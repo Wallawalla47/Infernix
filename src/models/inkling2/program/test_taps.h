@@ -100,6 +100,12 @@ void record_known_captures(std::uint64_t count) noexcept;
 void set_ram_available(std::function<std::uint64_t()> reader);
 [[nodiscard]] std::function<std::uint64_t()> ram_available();
 
+// With `on`, every Program takes the host prompt readout (the logits walked on the host, as the lossless route does) in
+// place of the device readout of ops::readout_logits, for the prompts that complete after the call. Off by default. The
+// constrained-decoding test's proof that the two agree.
+void set_host_prompt_readout(bool on) noexcept;
+[[nodiscard]] bool host_prompt_readout() noexcept;
+
 // Called by every DFlash2 context call of the forward's sequential columns (DFlash2Drafter::context(first, count): a
 // prompt call's, or a copy round's commit) with the columns' device features [count][features * H], their positions [count] and the call's stream,
 // after the call is enqueued; none when empty (the default). The DFlash2 test reads a real prompt's features with it.

@@ -19,6 +19,7 @@
 #include "infernix/ops/inkling2_lane_copy.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
+#include "infernix/ops/readout_logits.h"
 #include "infernix/ops/token_constraint.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/dspark.h"
@@ -366,8 +367,11 @@ inline std::uint64_t mask_bytes(const ProgramOptions& options, std::uint64_t voc
 // Token constraints' operands for one sample call of at most kMaximumConcurrency rows (ops::constrain_logits), in 4-byte
 // words: every lane's sets [kChoices][lanes x kSets] and their counts, then per row its descriptor, its record, its
 // observe list and its observed record (a constrained row samples on the plain route, never in a DSpark verify call).
+// Then the prompt readouts' operands (ops::readout_logits) of the rows of one prefill call: each row's requested ids and
+// count, the tile workspace (8-byte aligned) and the packed records.
 struct ConstraintWords {
-    std::size_t sets = 0, choices = 0, counts = 0, descriptors = 0, records = 0, observe = 0, observed = 0, total = 0;
+    std::size_t sets = 0, choices = 0, counts = 0, descriptors = 0, records = 0, observe = 0, observed = 0, readout_ids = 0,
+                readout_counts = 0, readout_work = 0, readout_records = 0, total = 0;
 };
 inline ConstraintWords constraint_words(std::uint32_t lanes) {
     constexpr std::size_t rows = kMaximumConcurrency;
@@ -379,7 +383,11 @@ inline ConstraintWords constraint_words(std::uint32_t lanes) {
     w.records     = w.descriptors + rows;
     w.observe     = w.records + rows * ops::kTokenConstraintRecord;
     w.observed    = w.observe + rows * ops::kTokenObserveTokens;
-    w.total       = w.observed + rows * ops::kTokenObserveRecord;
+    w.readout_ids     = w.observed + rows * ops::kTokenObserveRecord;
+    w.readout_counts  = w.readout_ids + rows * ops::kReadoutIds;
+    w.readout_work    = (w.readout_counts + rows + 1) & ~std::size_t{1}; // the tile summaries hold doubles
+    w.readout_records = w.readout_work + rows * ops::kReadoutMaximumTiles * ops::kReadoutTileWords;
+    w.total           = w.readout_records + rows * ops::kReadoutRecord;
     return w;
 }
 inline std::uint64_t constraint_bytes(const ProgramOptions& options) {
@@ -1947,6 +1955,17 @@ private:
     // On the compute stream: the call's forward may still be running (the readout precedes the sample, which a token
     // constraint's mask would change).
     PromptReadout readout(const Lane& lane, std::int32_t column);
+
+    // The device readout (candidates RX-61): the prompt readouts of the call's rows are computed on the stream ahead of
+    // the sample and their packed records copied at the sample's own wait. The lossless route keeps the host readout
+    // (above), and so does every Program while testing::host_prompt_readout() is set (read at each prefill that
+    // completes a prompt).
+    [[nodiscard]] bool device_readout() const;
+    // Enqueues the readouts of the lanes whose requests name tokens, column r of the call's logits for lanes[r]; nothing
+    // for a call whose lanes name none.
+    void enqueue_readouts(std::span<const std::uint32_t> lanes);
+    // The readout of `lane`'s column once the sample has synchronized the stream.
+    [[nodiscard]] PromptReadout take_readout(const Lane& lane, std::size_t column) const;
 
     const Parameters& p_;
     const TextConfig& c_;

@@ -31,6 +31,7 @@ set(infernix_op_tests
   target_logprobs
   top_logprobs
   token_constraint
+  readout_logits
   position
   ple
   loop)
@@ -66,6 +67,7 @@ set(infernix_op_family_scatter_bf16_batch elementwise)
 set(infernix_op_family_target_logprobs sampling)
 set(infernix_op_family_top_logprobs sampling)
 set(infernix_op_family_token_constraint sampling)
+set(infernix_op_family_readout_logits sampling)
 set(infernix_op_family_position elementwise)
 set(infernix_op_family_ple elementwise)
 set(infernix_op_family_loop elementwise)

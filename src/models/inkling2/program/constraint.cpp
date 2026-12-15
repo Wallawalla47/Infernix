@@ -381,6 +381,52 @@ void ProgramImpl::capture_decode_graphs() {
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
 }
 
+bool ProgramImpl::device_readout() const {
+    if (o_.lossless || testing::host_prompt_readout()) { return false; }
+    return true;
+}
+
+void ProgramImpl::enqueue_readouts(std::span<const std::uint32_t> lanes) {
+    if (lanes.size() > kMaximumConcurrency) { throw std::logic_error("Inkling 2: a readout of more than 8 rows"); }
+    const bool any = std::any_of(lanes.begin(), lanes.end(), [&](std::uint32_t index) {
+        return !lanes_[index].options.readout_tokens.empty();
+    });
+    if (!any) { return; }
+    const ConstraintWords w = constraint_words(static_cast<std::uint32_t>(lanes_.size()));
+    auto* host              = static_cast<std::int32_t*>(constraint_host_->data());
+    auto* device            = static_cast<std::int32_t*>(constraint_.p);
+    const auto columns      = static_cast<std::int32_t>(lanes.size());
+    std::int32_t* ids       = host + w.readout_ids;
+    std::int32_t* counts    = host + w.readout_counts;
+    for (std::size_t column = 0; column < lanes.size(); ++column) {
+        const std::vector<TokenId>& tokens = lanes_[lanes[column]].options.readout_tokens;
+        counts[column]                     = tokens.empty() ? -1 : static_cast<std::int32_t>(tokens.size());
+        std::copy(tokens.begin(), tokens.end(), ids + column * ops::kReadoutIds);
+    }
+    upload_pinned(device + w.readout_ids, ids, 4ULL * ops::kReadoutIds * lanes.size(), device_.stream);
+    upload_pinned(device + w.readout_counts, counts, 4ULL * lanes.size(), device_.stream);
+    const Tensor logits(const_cast<float*>(call_logits()), DType::FP32, {vocab_, columns});
+    const Tensor id_tensor(device + w.readout_ids, DType::I32, {ops::kReadoutIds, columns});
+    const Tensor count_tensor(device + w.readout_counts, DType::I32, {columns});
+    const std::int32_t tiles = ops::readout_tiles(vocab_);
+    Tensor work(device + w.readout_work, DType::FP32, {ops::kReadoutTileWords * tiles, columns});
+    Tensor records(device + w.readout_records, DType::FP32, {ops::kReadoutRecord, columns});
+    ops::readout_logits(logits, id_tensor, count_tensor, vocab_, work, records, device_.stream);
+    CUDA_CHECK(cudaMemcpyAsync(host + w.readout_records, device + w.readout_records,
+                               4ULL * ops::kReadoutRecord * lanes.size(), cudaMemcpyDeviceToHost, device_.stream));
+}
+
+PromptReadout ProgramImpl::take_readout(const Lane& lane, std::size_t column) const {
+    const ConstraintWords w = constraint_words(static_cast<std::uint32_t>(lanes_.size()));
+    const auto* record =
+        static_cast<const float*>(constraint_host_->data()) + w.readout_records + column * ops::kReadoutRecord;
+    PromptReadout out;
+    for (std::size_t i = 0; i < lane.options.readout_tokens.size(); ++i) { out.logprobs.push_back(record[2 + i]); }
+    out.top_token   = static_cast<TokenId>(record[1]);
+    out.top_logprob = record[0];
+    return out;
+}
+
 PromptReadout ProgramImpl::readout(const Lane& lane, std::int32_t column) {
     std::vector<float> row(static_cast<std::size_t>(vocab_));
     CUDA_CHECK(cudaMemcpyAsync(row.data(), call_logits() + static_cast<std::size_t>(column) * vocab_, row.size() * 4,

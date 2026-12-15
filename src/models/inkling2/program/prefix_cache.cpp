@@ -22,6 +22,7 @@ std::atomic<std::uint32_t> forced_stalls{0};
 std::atomic<std::uint64_t> rows_drafted{0};
 std::atomic<std::uint64_t> unequal_rounds{0}, empty_rows{0}, full_rows{0};
 std::atomic<bool> skewed{false};
+std::atomic<bool> host_readout{false};
 std::atomic<bool> copy_all{false};
 std::atomic<std::uint64_t> copy_round_count{0}, copy_wide_rejected{0}, copy_closed{0};
 std::atomic<std::uint32_t> copy_corrupt_every{0}, copy_wide_seen{0};
@@ -80,6 +81,9 @@ Dealing dealing() noexcept {
 
 void set_skewed_dealing(bool on) noexcept { skewed.store(on, std::memory_order_relaxed); }
 bool skewed_dealing() noexcept { return skewed.load(std::memory_order_relaxed); }
+
+void set_host_prompt_readout(bool on) noexcept { host_readout.store(on, std::memory_order_relaxed); }
+bool host_prompt_readout() noexcept { return host_readout.load(std::memory_order_relaxed); }
 
 void set_copy_everything(bool on, std::uint32_t corrupt_every) noexcept {
     copy_all.store(on, std::memory_order_relaxed);
