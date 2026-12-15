@@ -112,6 +112,42 @@ INFERNIX_REAL_TEST_REPEATABLE(score) {
         std::cerr << "candidate scoring disagrees with the top-token log-probabilities\n";
         return 1;
     }
+    // Whole logits rows at selected scored positions (ScoreOptions::logits_positions; the result is sized once before
+    // the forward and filled tile by tile, candidates RX-306): across the first chunk's end (positions 511 and 512 are
+    // tokens 1,024 and 1,025) and at both ends of the range. Each row's log-softmax at the target equals the scored
+    // log-probability, its largest value is the top token's, and selecting rows leaves every score unchanged.
+    {
+        infernix::ScoreOptions rows_options{.top_k = kTop};
+        rows_options.logits_positions = {0, 1, 2, 5, 62, 63, 64, 65, 66, 511, 512, 1023};
+        const infernix::ScoreResult rows = engine.score_tokens(tokens, 513, rows_options);
+        const std::size_t count          = rows_options.logits_positions.size();
+        if (rows.logprobs != suffix || rows.top_ids != top.top_ids || rows.logits.empty() ||
+            rows.logits.size() % count != 0) {
+            std::cerr << "selected logits rows changed the scores or came back misshapen\n";
+            return 1;
+        }
+        const std::size_t vocab = rows.logits.size() / count;
+        double worst            = 0.0;
+        for (std::size_t j = 0; j < count; ++j) {
+            const std::size_t position = rows_options.logits_positions[j];
+            const float* row           = rows.logits.data() + j * vocab;
+            const float* largest       = std::max_element(row, row + vocab);
+            double sum                 = 0.0;
+            for (std::size_t v = 0; v < vocab; ++v) { sum += std::exp(static_cast<double>(row[v]) - *largest); }
+            const double lse    = static_cast<double>(*largest) + std::log(sum);
+            const auto target   = static_cast<std::size_t>(tokens[513 + position]);
+            const double diff =
+                std::fabs(static_cast<double>(row[target]) - lse - static_cast<double>(suffix[position]));
+            worst               = std::max(worst, diff);
+            const auto top_id   = static_cast<std::size_t>(top.top_ids[position * kTop]);
+            if (diff > 1e-3 || row[top_id] != *largest) {
+                std::cerr << "logits row " << j << " (scored position " << position
+                          << ") disagrees with the scores: |dlogp| " << diff << "\n";
+                return 1;
+            }
+        }
+        std::cout << "logits rows: " << count << " of " << vocab << " words, worst |dlogp| " << worst << "\n";
+    }
     const auto rejects = [&](infernix::ScoreOptions invalid) {
         try {
             (void)engine.score_tokens(tokens, 513, std::move(invalid));
