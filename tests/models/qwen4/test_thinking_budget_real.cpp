@@ -108,6 +108,7 @@ Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) 
     options.kv_cache        = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_context     = 4096;
     options.max_concurrency = arm_options.lanes;
+    options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(arm_options.lanes * 4096U); // each lane's context
     if (arm_options.message) { options.thinking_budget_message = kMessage; }
     if (arm_options.drafter == Drafter::Mtp) {
         options.speculative.backend           = infernix::SpeculativeBackend::Mtp;

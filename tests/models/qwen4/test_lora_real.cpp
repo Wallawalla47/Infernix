@@ -551,6 +551,7 @@ INFERNIX_REAL_TEST(lora) {
             infernix::EngineOptions probe;
             common(probe);
             probe.max_context = kMaxContext;
+            probe.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(kMaxContext);
             const std::string architecture = infernix::Engine::plan(probe).architecture;
             if (architecture != "Qwen4MoeForCausalLM") {
                 std::printf("SKIP: --lora's Qwen4 real test runs on Qwen4-35B-A3B (this artifact is %s)\n",

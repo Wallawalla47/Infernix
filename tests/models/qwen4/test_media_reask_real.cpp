@@ -81,6 +81,7 @@ INFERNIX_REAL_TEST(media_reask) {
         options.enable_vision   = true;
         options.max_context     = 8192;
         options.max_concurrency = 1;
+        options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(8192); // the whole context
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         infernix::Engine engine(options, infernix::test::engine_host());
 

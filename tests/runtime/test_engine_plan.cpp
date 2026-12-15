@@ -272,6 +272,12 @@ int main() {
         failures += check(!refused(base, KvCapacityMode::Explicit, 1024, 4096, true),
                           "an automatic context is capped by the pool, not refused");
         failures += check(!refused(base, KvCapacityMode::Automatic, 0, 4096, false), "an automatic pool is not judged");
+        // Causal scoring sizes its own window's KV: infernix-perplexity's 4,096-token window beside the 2,048-token
+        // default pool (EngineOptions) is accepted.
+        EngineOptions scoring;
+        scoring.purpose = EnginePurpose::CausalScoring;
+        failures += check(!refused(scoring, KvCapacityMode::Explicit, 2048, 4096, false),
+                          "a scoring window larger than the default pool is accepted");
         constexpr std::uint32_t kMost = ~std::uint32_t{0};
         failures += check(!refused(base, KvCapacityMode::Explicit, kMost, kMost, false),
                           "the largest pool is accepted");

@@ -95,8 +95,9 @@ void plan_ram_totals(EnginePlan& plan, std::uint64_t planned) noexcept;
 [[nodiscard]] std::uint32_t kv_pool_page_groups(std::uint64_t tokens, std::uint32_t page_tokens);
 
 // A fixed KV pool (--kv-capacity N) is shared by the lanes and holds at least one request's whole context: refused
-// when smaller than an explicit --max-context (an automatic context is capped by the pool instead), and when its
-// page count is not representable. Qwen4's direct options; the other models check the same in their own starts.
+// when smaller than an explicit --max-context for generation (an automatic context is capped by the pool instead;
+// causal scoring sizes its own window's KV), and when its page count is not representable. Qwen4's direct options;
+// the other models check the same in their own starts.
 void validate_fixed_kv_pool(const EngineOptions& options);
 
 // The largest context in [1, upper] that `fits`, by bisection from `hint`; a context the options cannot

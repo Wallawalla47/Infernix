@@ -123,7 +123,11 @@ std::uint32_t kv_pool_page_groups(std::uint64_t tokens, std::uint32_t page_token
 
 void validate_fixed_kv_pool(const EngineOptions& options) {
     if (options.kv_capacity.mode != KvCapacityMode::Explicit) { return; }
-    if (!options.max_context_auto && options.kv_capacity.explicit_tokens < options.max_context) {
+    // Causal scoring runs one window at a time and sizes its own KV for it (as Qwen3.5 and Inkling 2 do), so the
+    // generation pool is not compared with its window: infernix-perplexity's 4,096-token default window beside
+    // EngineOptions' 2,048-token default pool.
+    if (options.purpose != EnginePurpose::CausalScoring && !options.max_context_auto &&
+        options.kv_capacity.explicit_tokens < options.max_context) {
         throw std::invalid_argument("kv_capacity must hold one request's whole context (max_context)");
     }
     (void)kv_pool_page_groups(options.kv_capacity.explicit_tokens, static_cast<std::uint32_t>(kPagedKVPageSize));

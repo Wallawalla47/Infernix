@@ -621,6 +621,7 @@ INFERNIX_REAL_TEST(ngram_tree) {
             plan.artifact_path = artifact;
             if (ngram != nullptr) { plan.ngram_volume_path = ngram; }
             plan.max_context = kContext;
+            plan.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(kContext);
             if (!infernix::test::resident_experts(plan)) { tree_drafts = 3; }
         }
         if (const char* drafts = ::infernix::test::test_env("INFERNIX_QWEN4_TREE_DRAFTS"); drafts != nullptr && *drafts != '\0') {

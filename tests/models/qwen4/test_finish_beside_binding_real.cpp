@@ -87,6 +87,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram, 
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
     options.max_context     = 8192;
     options.max_concurrency = 2;
+    options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(2 * 8192); // each lane's whole context
     options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
     options.fast_paths      = fast_paths;
     return options;
