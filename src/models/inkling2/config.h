@@ -183,7 +183,8 @@ struct Config {
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 // The DFlash2 companion's config (one dflash2 component, no text), checked against the target it binds to.
 [[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target);
-// Whether `companion` is a DFlash2 drafter of the Inkling 2 model of `target` (the Engine's companion discovery).
+// Whether `companion` is a DFlash2 drafter of the Inkling 2 model of `target` that loads (the Engine's companion
+// discovery): it parses against the target and fits require_dflash2_kernel_geometry.
 [[nodiscard]] bool dflash2_companion_of(const artifact::Directory& companion, const artifact::Directory& target);
 // Refuses a drafter outside the fused DFlash2 Ops' registered geometry (execution/dflash2.cpp): 5 sliding layers, 32
 // query and 8 KV heads of 128, MLP 6912, window 2048, block 8, two taps of groups of 16, top 16 of rank 256, eps 1e-6.

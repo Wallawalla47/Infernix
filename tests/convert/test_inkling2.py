@@ -84,7 +84,7 @@ def _bytes(*shape, high, generator) -> torch.Tensor:
     return torch.randint(0, high, shape, generator=generator, dtype=torch.uint8)
 
 
-def _checkpoint(tmp_path, *, zero_amax: bool = False):
+def _checkpoint(tmp_path, *, zero_amax: bool = False, last_tap=8):
     g = torch.Generator().manual_seed(7)
     t, p = {}, "model.llm."
     t[p + "embed.weight"] = _bf16(PADDED, H, generator=g)
@@ -168,7 +168,9 @@ def _checkpoint(tmp_path, *, zero_amax: bool = False):
     d[mk + "rnn_proj.bias"] = _bf16(3 * MARKOV, generator=g)
     save_file(d, str(tmp_path / "mtp.safetensors"))
 
-    (tmp_path / "config.json").write_text(json.dumps(_config()), encoding="utf-8")
+    config = _config()
+    config["mtp_config"]["target_layer_ids"][-1] = last_tap
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (tmp_path / "tokenizer.json").write_text(json.dumps(_tokenizer()), encoding="utf-8")
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|content_model_end_sampling|>",
                                                                 "pad_token": "<|endoftext|>"}), encoding="utf-8")
@@ -324,6 +326,18 @@ def test_the_independent_verifier_accepts_a_text_only_artifact(tmp_path):
 def test_a_nonpositive_amax_is_refused(tmp_path):
     with pytest.raises(ValueError, match="finite and positive"):
         _convert(tmp_path, zero_amax=True)
+
+
+def test_a_floating_point_final_dspark_visit_is_refused_before_publishing(tmp_path):
+    # The engine types every target_layer_ids entry as an integer; 8.0 equals 8 numerically but is not one.
+    (tmp_path / "float").mkdir()
+    (tmp_path / "integer").mkdir()
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        _convert(tmp_path / "float", last_tap=8.0)
+    assert not (tmp_path / "float" / "model.infernix").exists()
+    _, _, _, out = _convert(tmp_path / "integer", last_tap=8)
+    with Artifact(out) as artifact:
+        assert artifact.directory.components["dspark"]["config"]["target_layer_ids"] == [1, 3, 5, 8]
 
 
 VH, VHEADS, VLAYERS, VPATCH, VMERGE, VGRID, VPROJ = 16, 2, 2, 2, 2, 4, 24

@@ -151,8 +151,8 @@ def dspark_config(source: Mapping, text: Mapping) -> dict:
     visits = (text["loop"]["core_end"] - text["loop"]["core_start"]) * (text["loop"]["passes"] - 1) + \
         text["num_hidden_layers"]
     targets = raw.get("target_layer_ids")
-    _require(isinstance(targets, list) and len(targets) >= 2 and targets[-1] == visits
-             and all(type(v) is int and 0 <= v < visits for v in targets[:-1]),
+    _require(isinstance(targets, list) and len(targets) >= 2 and all(type(v) is int for v in targets)
+             and targets[-1] == visits and all(0 <= v < visits for v in targets[:-1]),
              "mtp_config.target_layer_ids must be visit inputs and then the final state")
     return {
         "architectures": [DSPARK_ARCHITECTURE],

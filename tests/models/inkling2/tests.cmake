@@ -176,6 +176,11 @@ infernix_add_test(infernix_inkling2_dspark_config_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_config.cpp"
   LIBRARIES infernix_model_loading)
 
+# Automatic DFlash2 companion discovery counts only loadable companions; DSpark visits are integers (host only).
+infernix_add_test(infernix_inkling2_companion_discovery_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_companion_discovery.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 # --lora: a PEFT adapter's modules bound to the text configuration, and every refusal (host only).
 infernix_add_test(infernix_inkling2_lora_binding_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"

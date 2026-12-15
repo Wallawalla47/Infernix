@@ -332,7 +332,9 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
 
 bool dflash2_companion_of(const artifact::Directory& companion, const artifact::Directory& target) {
     try {
-        (void)parse_dflash2_config(companion, text(target.component("text").config));
+        // Loadable, not only well-formed: a companion the fused Ops are not built for would fail the load.
+        const TextConfig target_text = text(target.component("text").config);
+        require_dflash2_kernel_geometry(parse_dflash2_config(companion, target_text), target_text);
         return true;
     } catch (...) {
         return false;
