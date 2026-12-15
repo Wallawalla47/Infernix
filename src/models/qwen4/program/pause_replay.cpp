@@ -27,6 +27,8 @@ void ProgramImpl::save_request(const Lane& lane, ResumeStateImpl& r) const {
     r.constraint_trace        = lane.constraint_trace;
     r.cache_at_admission      = lane.cache_at_admission;
     r.cpu_served_at_admission = lane.cpu_served_at_admission;
+    r.tier_at_admission       = lane.tier_at_admission;
+    r.losses_at_admission     = lane.losses_at_admission;
     r.ngram                   = lane.ngram;
     r.gate                    = lane.gate;
     r.ablation                = lane.ablation;
@@ -57,6 +59,8 @@ void ProgramImpl::restore_request(Lane& lane, const ResumeStateImpl& r) {
     lane.constraint_trace        = r.constraint_trace;
     lane.cache_at_admission      = r.cache_at_admission;
     lane.cpu_served_at_admission = r.cpu_served_at_admission;
+    lane.tier_at_admission       = r.tier_at_admission;
+    lane.losses_at_admission     = r.losses_at_admission;
     lane.ngram                   = r.ngram;
     lane.gate                    = r.gate;
     lane.ablation                = r.ablation;

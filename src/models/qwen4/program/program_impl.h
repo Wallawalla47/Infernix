@@ -556,6 +556,8 @@ struct ResumeStateImpl {
     std::vector<ConstrainedDraw> constraint_trace;
     ExpertResidency::Stats cache_at_admission;
     std::uint64_t cpu_served_at_admission = 0;
+    HostExpertTier::Stats tier_at_admission{}; // SSD tier mode: the request's baselines travel with it (RX-436)
+    expert_cache::HostTier::Losses losses_at_admission{};
     NgramVolume::Counters ngram;
     GateTraffic gate;
     AblationGate ablation; // --dynamic-ablation: the request's gate (its decision survives the pause)
