@@ -345,9 +345,96 @@ void test_concurrent_upserts() {
     std::filesystem::remove_all(directory);
 }
 
+// A member name given twice in one object is refused with the file, the object and the key (RX-463): the DOM
+// parse would keep the last value, and the next upsert would rewrite the file without the other.
+void test_duplicate_members() {
+    const auto coefficients = [](const std::string& chunk) {
+        return R"({"schema_version":3,"artifact_type":"ninfer_context_cost_presets","machines":[{)"
+               R"("hardware_class":"m","transfer":null,"prefill":[{"prefill_signature":"s","coefficients":{)" +
+               chunk +
+               R"("token_ns_q32":1,"attention_pair_ns_q32":1,"vision_item_ns":1,"vision_patch_ns_q32":1}}]}]})";
+    };
+    const std::string duplicated = coefficients(R"("chunk_ns":14,"chunk_ns":21,)");
+    std::string message;
+    try {
+        (void)infernix::runtime::parse_context_cost_presets(duplicated, "hand-edited.json");
+    } catch (const std::exception& error) { message = error.what(); }
+    expect(message.find("hand-edited.json.machines[0].prefill[0].coefficients") != std::string::npos &&
+               message.find("'chunk_ns'") != std::string::npos,
+           "a repeated coefficient was not refused with its file, object and key");
+    // The same names in distinct objects (and a single chunk_ns) remain valid.
+    expect(infernix::runtime::parse_context_cost_presets(coefficients(R"("chunk_ns":14,)"), "ok.json")
+                   .at(0)
+                   .prefill.at(0)
+                   .cost.chunk_ns == 14,
+           "a registry without a repeated member was refused");
+
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() /
+        ("infernix-context-cost-dup-" + std::to_string(test_process_id()));
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    try {
+        const std::filesystem::path path = directory / "dup.json";
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << duplicated;
+        }
+        expect_throw(
+            [&] {
+                infernix::runtime::upsert_context_prefill_cost_atomic(
+                    path, {.hardware_class = "m", .prefill_signature = "other"}, prefill(), R"({"run":1})");
+            },
+            "an upsert accepted a registry with a repeated member");
+        expect(read_file(path) == duplicated, "an upsert rewrote a registry with a repeated member");
+    } catch (...) {
+        std::filesystem::remove_all(directory);
+        throw;
+    }
+    std::filesystem::remove_all(directory);
+}
+
+// A close that fails after the buffered write succeeded must not publish: the last good registry stays byte for
+// byte, no temporary is left, and the next upsert runs (RX-464).
+void test_close_failure_keeps_registry() {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() /
+        ("infernix-context-cost-close-" + std::to_string(test_process_id()));
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    try {
+        const std::filesystem::path path = directory / "registry.json";
+        infernix::runtime::upsert_context_transfer_cost_atomic(path, "machine", transfer(5), R"({"run":1})");
+        const std::string before = read_file(path);
+        infernix::runtime::fail_next_context_cost_close_for_test();
+        expect_throw(
+            [&] {
+                infernix::runtime::upsert_context_transfer_cost_atomic(path, "machine", transfer(9),
+                                                                       R"({"run":2})");
+            },
+            "an upsert reported success after its close failed");
+        expect(read_file(path) == before, "a failed close replaced the last good registry");
+        std::size_t files = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            (void)entry;
+            ++files;
+        }
+        expect(files == 2, "a failed close left a temporary file beside the registry"); // registry + .lock
+        infernix::runtime::upsert_context_transfer_cost_atomic(path, "machine", transfer(6), R"({"run":3})");
+        expect(infernix::runtime::parse_context_cost_presets(read_file(path), "after")[0].transfer->at(0).batch_ns == 6,
+               "an upsert after a failed close did not run");
+    } catch (...) {
+        std::filesystem::remove_all(directory);
+        throw;
+    }
+    std::filesystem::remove_all(directory);
+}
+
 } // namespace
 
 int main() {
+    test_duplicate_members();
+    test_close_failure_keeps_registry();
     test_hardware_class();
     test_schema_validation();
     test_resolution_and_atomic_upserts();

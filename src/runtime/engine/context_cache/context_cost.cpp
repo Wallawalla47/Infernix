@@ -2,18 +2,20 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/temporary_sibling.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cctype>
-#include <chrono>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
-#    include <process.h>
 #    ifndef NOMINMAX
 #        define NOMINMAX
 #    endif
@@ -36,6 +38,9 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults();
 namespace {
 
 using Json = nlohmann::json;
+
+// Test seam: makes the next registry write report a close failure after its buffered write succeeded.
+std::atomic<bool> g_fail_next_close{false};
 
 void require_object(const Json& value, std::string_view context) {
     if (!value.is_object()) {
@@ -172,8 +177,78 @@ std::string read_text_file(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
+// Refuses a member name repeated within one object, in one pass over the text. The DOM parse keeps
+// only the last of the repeated values, so a hand-edited coefficient given twice would silently
+// take the later one and the next calibration upsert would rewrite the file without the other. Each
+// object is its own scope: the same name in distinct objects is ordinary.
+class DuplicateMemberCheck {
+  public:
+    explicit DuplicateMemberCheck(std::string_view source_name) : source_(source_name) {}
+
+    bool null() { return value(); }
+    bool boolean(bool) { return value(); }
+    bool number_integer(Json::number_integer_t) { return value(); }
+    bool number_unsigned(Json::number_unsigned_t) { return value(); }
+    bool number_float(Json::number_float_t, const Json::string_t&) { return value(); }
+    bool string(Json::string_t&) { return value(); }
+    bool binary(Json::binary_t&) { return value(); }
+    bool start_object(std::size_t) {
+        frames_.push_back(Frame{.is_array = false, .path = next_path()});
+        return true;
+    }
+    bool key(Json::string_t& name) {
+        Frame& frame = frames_.back();
+        if (!frame.keys.insert(name).second) {
+            throw std::invalid_argument("invalid context-cost preset JSON in " + source_ + ": " +
+                                        frame.path + " repeats member '" + name + "'");
+        }
+        frame.current = name;
+        return true;
+    }
+    bool end_object() { return end(); }
+    bool start_array(std::size_t) {
+        frames_.push_back(Frame{.is_array = true, .path = next_path()});
+        return true;
+    }
+    bool end_array() { return end(); }
+    // The DOM parse that follows reports a syntax error with its position.
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) {
+        return false;
+    }
+
+  private:
+    struct Frame {
+        bool is_array = false;
+        std::string path;
+        std::unordered_set<std::string> keys;
+        std::string current;
+        std::size_t index = 0;
+    };
+
+    // The path of the value that starts now, and the parent's position moved past it.
+    std::string next_path() {
+        if (frames_.empty()) { return source_; }
+        Frame& parent = frames_.back();
+        return parent.is_array ? parent.path + "[" + std::to_string(parent.index++) + "]"
+                               : parent.path + "." + parent.current;
+    }
+    bool value() {
+        if (!frames_.empty() && frames_.back().is_array) { ++frames_.back().index; }
+        return true;
+    }
+    bool end() {
+        frames_.pop_back();
+        return true;
+    }
+
+    std::string source_;
+    std::vector<Frame> frames_;
+};
+
 Json parse_document(std::string_view text, std::string_view source_name) {
     try {
+        DuplicateMemberCheck check(source_name);
+        (void)Json::sax_parse(text.begin(), text.end(), &check);
         return Json::parse(text.begin(), text.end());
     } catch (const Json::exception& error) {
         throw std::invalid_argument("invalid context-cost preset JSON in " +
@@ -280,36 +355,30 @@ void write_document_atomic(const std::filesystem::path& path, const Json& docume
     (void)parse_context_cost_presets(serialized, "generated context-cost presets");
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
 
-    std::filesystem::path temporary = path;
-#ifdef _WIN32
-    const long process_id = _getpid();
-#else
-    const long process_id = ::getpid();
-#endif
-    temporary += ".tmp." + std::to_string(static_cast<long long>(process_id)) + "." +
-                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    try {
-        {
-            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            if (!output) {
-                throw std::runtime_error("failed to open temporary context-cost preset: " +
-                                         temporary.string());
-            }
-            output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-            if (!output) {
-                throw std::runtime_error("failed to write temporary context-cost preset: " +
-                                         temporary.string());
-            }
+    // The temporary is removed by its destructor unless the rename published it.
+    TemporarySibling temporary(path);
+    {
+        std::ofstream output(temporary.path(), std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("failed to open temporary context-cost preset: " +
+                                     temporary.path().string());
         }
-        std::filesystem::rename(temporary, path);
-    } catch (...) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        throw;
+        output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        // Closed and checked before the rename: a flush or close that fails after a successful
+        // buffered write would otherwise publish a short file over the last good registry (RX-132
+        // is the same failure class in the prefix cache's saves).
+        output.close();
+        if (output.fail() || g_fail_next_close.exchange(false)) {
+            throw std::runtime_error("failed to write temporary context-cost preset: " +
+                                     temporary.path().string());
+        }
     }
+    temporary.publish();
 }
 
 } // namespace
+
+void fail_next_context_cost_close_for_test() noexcept { g_fail_next_close.store(true); }
 
 ContextCostRegistryLock::ContextCostRegistryLock(const std::filesystem::path& registry_path) {
     if (registry_path.empty()) { throw std::invalid_argument("context-cost preset output is empty"); }

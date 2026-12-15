@@ -98,6 +98,10 @@ class ContextCostRegistryLock {
     std::intptr_t handle_ = -1;
 };
 
+// Test seam: the next registry write fails at its close, after the buffered write succeeded, as a late flush
+// error would.
+void fail_next_context_cost_close_for_test() noexcept;
+
 // Calibration updates one independently measurable component and preserves every other component. Each upsert is
 // serialized per registry file by ContextCostRegistryLock.
 void upsert_context_transfer_cost_atomic(const std::filesystem::path& path,
