@@ -656,6 +656,101 @@ void cancelled_turn_keeps_committed_sources() {
     require(next && copied(*next->snapshot(), third), "a declined input was not retained at publication");
 }
 
+// RX-453: binding a request to read (no input) reserves its request and view bookkeeping from free room only, so a
+// bind the allowance cannot hold is declined and a bind dropped without publication leaves the committed source.
+// The allowance is swept in 64-byte steps across the point where the committed source fills it, under a session cap
+// and under an Engine cap; an allocation refusal at every failpoint likewise keeps the source.
+void read_bind_keeps_committed_sources() {
+    const std::vector<TokenId> first = text(16384, 100000);
+    std::size_t used = 0;
+    {
+        NgramArchive probe(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+        require(probe.publish(begin(probe, "a", first)), "probe publication");
+        used = probe.bytes();
+    }
+    for (const bool session_cap : {true, false}) {
+        bool declined = false, bound = false;
+        for (std::size_t allowance = 64; allowance <= used + 524288; allowance += 64) {
+            std::unique_ptr<NgramArchive> owner;
+            try {
+                owner = std::make_unique<NgramArchive>(session_cap ? NgramArchiveLimits{allowance, 512ULL << 20, 4, 64}
+                                                                   : NgramArchiveLimits{allowance, allowance, 4, 64});
+            } catch (const std::invalid_argument&) { continue; } // an allowance below the archive's own base
+            NgramArchive& archive = *owner;
+            auto seed = begin(archive, "a", first);
+            if (!seed || !archive.publish(std::move(seed)) || archive.stats("a").sources != 1) { continue; }
+            const auto generation = archive.stats("a").generation;
+            // Binds that only read: the session's own, a new session's, and one whose bookkeeping outgrows the
+            // headroom a publication leaves free (declined under pressure). Each is dropped without publication.
+            const std::vector<TokenId> boundaries(262144, 1);
+            for (int kind = 0; kind < 3; ++kind) {
+                auto reader = kind == 0   ? archive.begin("a", {})
+                              : kind == 1 ? archive.begin("b", {})
+                                          : archive.begin("a", {}, boundaries);
+                if (kind == 0) {
+                    require(reader != nullptr, "a publication left no room for the next read bind");
+                    bound = true;
+                }
+                if (kind == 2 && !reader) { declined = true; }
+                reader.reset();
+                require(archive.stats("a").generation == generation && archive.stats("a").sources == 1,
+                        "a read bind erased the committed source");
+            }
+            auto resumed = archive.begin("a", {});
+            require(resumed && copied(*resumed->snapshot(), first), "the committed source no longer proposes");
+        }
+        require(declined && bound, "the allowance sweep did not cover a declined and an admitted bind");
+    }
+    for (long long fail = 0; fail < 64; ++fail) {
+        NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+        require(archive.publish(begin(archive, "a", first)), "the committed publication");
+        g_fail_after = fail;
+        auto reader = archive.begin("a", {});
+        g_fail_after = -1;
+        reader.reset();
+        require(archive.stats("a").sources == 1, "an allocation refusal erased the committed source");
+    }
+}
+
+// RX-453: a fork inherits only into free room, so a fork dropped without publication (RX-37) has erased neither the
+// parent's nor another session's committed source. The Engine's allowance is swept in 256-byte steps from where two
+// sources fit; a fork bind is admitted with its inherited source where the room is free and without it where not.
+void dropped_fork_keeps_committed_sources() {
+    const std::vector<TokenId> first = text(16384, 100000), second = text(16384, 200000);
+    std::size_t used = 0;
+    {
+        NgramArchive probe(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+        require(probe.publish(begin(probe, "p", first)), "probe publication");
+        used = probe.bytes();
+    }
+    bool inherited = false, declined = false;
+    for (std::size_t allowance = used; allowance <= 2 * used + 524288; allowance += 256) {
+        std::unique_ptr<NgramArchive> owner;
+        try {
+            owner = std::make_unique<NgramArchive>(NgramArchiveLimits{allowance, allowance, 4, 64});
+        } catch (const std::invalid_argument&) { continue; }
+        NgramArchive& archive = *owner;
+        auto seed = begin(archive, "p", first);
+        if (!seed || !archive.publish(std::move(seed)) || archive.stats("p").sources != 1) { continue; }
+        seed = begin(archive, "o", second);
+        if (!seed || !archive.publish(std::move(seed)) || archive.stats("o").sources != 1 ||
+            archive.stats("p").sources != 1) {
+            continue;
+        }
+        const auto parent = archive.stats("p"), other = archive.stats("o");
+        auto fork = archive.begin("f", {}, {}, "p", parent.generation);
+        if (fork) { (fork->snapshot()->source_count() == 1 ? inherited : declined) = true; }
+        fork.reset(); // dropped without publication
+        require(archive.stats("p").sources == 1 && archive.stats("p").generation == parent.generation,
+                "a dropped fork erased the parent's committed source");
+        require(archive.stats("o").sources == 1 && archive.stats("o").generation == other.generation,
+                "a dropped fork erased another session's committed source");
+        auto resumed = archive.begin("o", {});
+        require(resumed && copied(*resumed->snapshot(), second), "the other session no longer proposes");
+    }
+    require(inherited && declined, "the sweep did not cover an inheriting and a declining fork");
+}
+
 // RX-408: at the session limit the least recently used inactive session leaves only when its replacement is bound.
 // A replacement refused for its request bookkeeping (a session allowance it cannot meet) or by an allocation failure
 // leaves the old session, its generation and (pinned or not) its view; a bound replacement revokes the old one.
@@ -680,7 +775,7 @@ void refused_replacement_keeps_the_old_session() {
             NgramArchive archive(limits);
             const auto view = old_session(archive, pinned);
             const auto generation = archive.stats("old").generation;
-            const std::vector<TokenId> boundaries(8192, 1); // the request's bookkeeping alone exceeds the allowance
+            const std::vector<TokenId> boundaries(262144, 1); // the request's bookkeeping alone exceeds the allowance
             require(archive.begin("new", {}, boundaries) == nullptr, "an oversized replacement was admitted");
             require(archive.stats("old").generation == generation && archive.stats("old").sources == 1,
                     "a refused replacement lost the old session");
@@ -735,6 +830,8 @@ void bound_replacement_revokes_the_lru_session() {
 int main() {
     try {
         cancelled_turn_keeps_committed_sources();
+        read_bind_keeps_committed_sources();
+        dropped_fork_keeps_committed_sources();
         refused_replacement_keeps_the_old_session();
         bound_replacement_revokes_the_lru_session();
         snapshot_charge_covers_its_allocations();

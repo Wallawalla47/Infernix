@@ -450,6 +450,21 @@ struct NgramArchive::Impl {
     Charge charge;
     std::vector<std::shared_ptr<Session>> sessions;
     std::uint64_t clock = 0, next_source = 1, publication = 0;
+    // Room every reservation but a bind's own leaves free (RX-453): a bind's session, request and view bookkeeping
+    // (boundaries aside) for one session, and for every session the archive admits, so a full archive still admits a
+    // read without erasing a committed source.
+    std::size_t read_headroom_local = 0, read_headroom_global = 0;
+
+    static std::size_t request_bytes(std::size_t sources) {
+        return sizeof(Request) + sizeof(Request::Impl) + sources * sizeof(Entry) + 4 * allocation_overhead;
+    }
+    static std::size_t view_bytes(std::size_t entries) {
+        return sizeof(NgramSnapshot) + sizeof(NgramSnapshot::Impl) +
+               entries * (sizeof(Entry) + sizeof(NgramSnapshot::Impl::Probe)) + 5 * allocation_overhead;
+    }
+    static std::size_t session_bytes(std::size_t sources) {
+        return sizeof(Session) + sizeof(Budget) + sources * sizeof(Entry) + 4 * allocation_overhead;
+    }
 
     explicit Impl(NgramArchiveLimits limits)
         : limits(limits), budget(std::make_shared<Budget>(limits.total_bytes)) {
@@ -466,6 +481,10 @@ struct NgramArchive::Impl {
         charge.global   = std::move(reserved->global);
         charge.physical = std::exchange(reserved->physical, 0);
         sessions.reserve(limits.sessions + 1);
+        read_headroom_local  = request_bytes(limits.sources) + view_bytes(limits.sources) +
+                              limits.sources * sizeof(Entry) + allocation_overhead; // a fork's reference copy
+        read_headroom_global =
+            limits.sessions * (session_bytes(limits.sources) + read_headroom_local);
     }
 
     std::shared_ptr<Session> find(std::string_view key) const {
@@ -481,10 +500,16 @@ struct NgramArchive::Impl {
     // false when even every eligible entry would not make the room: both budgets are judged before the first erasure,
     // so a reservation the Engine's budget cannot take leaves the owner's committed sources alone (RX-300). The owner's
     // erasures count toward the Engine's room, which global_releasable already includes.
-    // Without `evict` (optional staging for a request that may still be cancelled, RX-407) it only reports whether
-    // the room is free now: committed entries are erased only by a reservation that commits.
+    // Without `evict` (optional staging for a request that may still be cancelled, RX-407; the bookkeeping of a bind
+    // that only reads, RX-453) it only reports whether the room is free now: committed entries are erased only by a
+    // reservation that commits. Every reservation but a bind's own leaves the read headroom free (`reserve`), so a full
+    // archive can still admit a bind without erasing anything.
     bool room(const std::shared_ptr<Session>& owner, std::size_t physical, std::size_t logical,
-              NgramSourceKind priority = NgramSourceKind::Tool, bool evict = true) {
+              NgramSourceKind priority = NgramSourceKind::Tool, bool evict = true, bool reserve = true) {
+        if (reserve) {
+            physical += read_headroom_global;
+            if (owner) { logical += read_headroom_local; }
+        }
         if (!evict) { return (!owner || Charge::fits(owner->budget, logical)) && Charge::fits(budget, physical); }
         if (owner && !Charge::fits(owner->budget, logical) &&
             !fits_after(owner->budget, local_releasable(*owner, priority), logical)) {
@@ -535,9 +560,8 @@ struct NgramArchive::Impl {
             }
             if (!victim) { return {}; }
         }
-        const auto bytes = sizeof(Session) + sizeof(Budget) + limits.sources * sizeof(Entry) +
-                           4 * allocation_overhead;
-        if (bytes > limits.session_bytes || !room({}, bytes, 0)) { return {}; }
+        const auto bytes = session_bytes(limits.sources);
+        if (bytes > limits.session_bytes || !room({}, bytes, 0, NgramSourceKind::Tool, false, false)) { return {}; }
         auto local    = std::make_shared<Budget>(limits.session_bytes);
         auto reserved = Charge::acquire(budget, local, bytes, bytes);
         if (!reserved) { return {}; }
@@ -680,21 +704,26 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
             // A fixed copy of references is sufficient: sources themselves are immutable.
             const auto temporary_bytes =
                 ancestor->entries.size() * sizeof(Entry) + allocation_overhead;
-            if (!impl_->room(session, temporary_bytes, temporary_bytes)) { return {}; }
+            if (!impl_->room(session, temporary_bytes, temporary_bytes, NgramSourceKind::Tool, false, false)) { return {}; }
             auto temporary_charge =
                 Charge::acquire(impl_->budget, session->budget, temporary_bytes, temporary_bytes);
             if (!temporary_charge) { return {}; }
             const auto entries = ancestor->entries;
             for (const auto& entry : entries) {
-                if (auto inherited = impl_->own(session, entry.source, entry.kind)) {
+                // Free room only (the headroom stays): a fork that never publishes is dropped, and must not have erased
+                // another session's committed source. An entry that does not fit is not inherited.
+                if (auto inherited = impl_->own(session, entry.source, entry.kind, false)) {
                     session->entries.push_back(std::move(*inherited));
                 }
             }
         }
+        // The request's and the view's bookkeeping reserve only free room (as staging does): merely binding to read
+        // never erases a committed source, so a bind that does not fit is declined and the session is as it was
+        // (RX-453). A request that publishes frees and evicts under the usual rules.
         const auto bytes = sizeof(Request) + sizeof(Request::Impl) +
                            impl_->limits.sources * sizeof(Entry) + boundaries.size_bytes() +
                            4 * allocation_overhead;
-        if (!impl_->room(session, bytes, bytes)) { return {}; }
+        if (!impl_->room(session, bytes, bytes, NgramSourceKind::Tool, false, false)) { return {}; }
         auto charge = Charge::acquire(impl_->budget, session->budget, bytes, bytes);
         if (!charge) { return {}; }
         auto request    = std::unique_ptr<Request>(new Request(std::make_unique<Request::Impl>(
@@ -709,7 +738,7 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
         const auto view_bytes = sizeof(NgramSnapshot) + sizeof(NgramSnapshot::Impl) +
                                 session->entries.size() * (sizeof(Entry) + sizeof(NgramSnapshot::Impl::Probe)) +
                                 5 * allocation_overhead;
-        if (!impl_->room(session, view_bytes, view_bytes)) { return {}; }
+        if (!impl_->room(session, view_bytes, view_bytes, NgramSourceKind::Tool, false, false)) { return {}; }
         auto view_charge = Charge::acquire(impl_->budget, session->budget, view_bytes, view_bytes);
         if (!view_charge) { return {}; }
         request->impl_->snapshot = std::shared_ptr<const NgramSnapshot>(new NgramSnapshot(
