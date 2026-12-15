@@ -14,6 +14,12 @@ infernix_add_test(infernix_inkling2_output_session_real_test GPU
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_inkling2_output_session_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The output session's stop strings across adjacent answer blocks, the thinking cap's licensed width and the finish
+# reason when the thinking close does not fit, on a synthetic tokenizer (CPU only, no artifact).
+infernix_add_test(infernix_inkling2_output_session_stops_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_output_session_stops.cpp"
+  LIBRARIES infernix_model_runtime infernix_text infernix::json)
+
 # The prompt's ids (template + literal spans) against Hugging Face's, and client text that spells markers (CPU only):
 # skips without INFERNIX_TEST_INKLING_TOKENIZER_DIR.
 infernix_add_test(infernix_inkling2_prompt_real_test GPU

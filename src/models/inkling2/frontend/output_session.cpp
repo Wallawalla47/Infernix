@@ -518,13 +518,16 @@ public:
         feed_channel(state, channel, text, s.policy, emitted, committed, best);
     }
 
+    // `flush`: publish what the channel held for a stop string's start. An answer block's close keeps it: the blocks
+    // join without a separator, so a stop string spans the seam (it flushes at a reasoning or call block, a notation
+    // block, and the turn's end).
     void close_text(State& state, OutputChannel channel, PublishedOutput& emitted, std::uint32_t committed,
-                    StopMatch* best) const {
+                    StopMatch* best, bool flush = true) const {
         if (!state.utf8_pending.empty()) { // the close cuts a code point
             state.utf8_pending.clear();
             feed_channel(state, channel, kUtf8Replacement, s.policy, emitted, committed, best);
         }
-        flush_channel(state, channel, emitted);
+        if (flush) { flush_channel(state, channel, emitted); }
     }
 
     // A call that is not one becomes the turn's text, unmatched (a call's bytes are the tool's data).
@@ -681,16 +684,19 @@ public:
         switch (state.phase) {
         case Phase::Between:
             if (token == s.markers.thinking) {
+                flush_channel(state, OutputChannel::Content, emitted); // reasoning ends the adjacent answer text
                 state.phase = Phase::Reasoning;
             } else if (content_opener(token)) {
                 state.phase          = Phase::Content;
                 state.opened_content = true;
                 if (notation && token == s.markers.content[0]) { // a <|content_text|> block
+                    flush_channel(state, OutputChannel::Content, emitted); // its text is held apart
                     state.notation = State::Notation::Open;
                     state.notation_text.clear();
                     state.notation_output.clear();
                 }
             } else if (token == s.markers.tool_call) {
+                flush_channel(state, OutputChannel::Content, emitted); // a call ends the adjacent answer text
                 state.phase                   = Phase::Call;
                 state.opened_call             = true;
                 state.diagnostics.marker_seen = true;
@@ -706,7 +712,7 @@ public:
                     feed_held(state, {}, true, emitted, committed, best);
                     close_notation(state, emitted);
                 } else {
-                    close_text(state, channel, emitted, committed, best);
+                    close_text(state, channel, emitted, committed, best, channel != OutputChannel::Content);
                 }
                 state.phase = Phase::Between;
                 return;
@@ -871,7 +877,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const std::uint64_t remaining = total_budget_remaining - count;
         if (remaining < m.s.thinking_control->size() + 1U) {
             m.terminalize(state, m.preview_output);
-            return complete(count, FinishReason::OutputLimit);
+            return complete(count, limit_reason);
         }
         state.control_pending = true;
         return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
@@ -887,9 +893,10 @@ std::uint32_t OutputSession::model_token_budget_remaining(std::uint32_t total_bu
     if (!budget || state.applied || state.spent || impl_->raw) { return total_budget_remaining; }
     // A round may open a thinking block (its opener is not a thinking token) and then fill what is left of the
     // budget: the budget is reached at a round's last token at the latest.
+    // (wide: the opener's extra position on a budget of 2^32 - 1 must not wrap to a zero licence)
     const std::uint32_t left = *budget - std::min(*budget, state.model_thinking_tokens);
-    const std::uint32_t cap  = state.phase == Phase::Reasoning ? left : left + 1U;
-    return std::min(total_budget_remaining, cap);
+    const std::uint64_t cap  = state.phase == Phase::Reasoning ? left : std::uint64_t{left} + 1U;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(total_budget_remaining, cap));
 }
 
 std::span<const TokenId> OutputSession::pending_control_tokens() const noexcept {
