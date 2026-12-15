@@ -25,9 +25,7 @@
 #include <vector>
 
 #ifdef _WIN32
-#    define WIN32_LEAN_AND_MEAN
-#    define NOMINMAX
-#    include <windows.h>
+#    include <windows.h> // WIN32_LEAN_AND_MEAN and NOMINMAX come from the build
 #    undef near // the header's legacy macros collide with the test's names
 #    undef far
 #endif

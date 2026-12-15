@@ -66,7 +66,6 @@ constexpr int kCodePitch       = kCodeRowBytes + 16;  // rows g and g + 8 of a q
 constexpr int kScaleRowBytes   = kKGroups * 2;        // 160
 constexpr int kStageCodeBytes  = kItemRows * kCodePitch;
 constexpr int kStageBytes      = kStageCodeBytes + kItemRows * kScaleRowBytes;
-constexpr int kScreenCodeBytes = kCodeRowBytes;       // a screen row's code bytes
 static_assert(kKGroups % kWarps == 0 && kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
 
 constexpr int kPassTiles    = 4;              // 8-column tiles a screen pass holds
