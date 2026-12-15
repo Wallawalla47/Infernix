@@ -327,6 +327,11 @@ private:
 
 } // namespace
 
+std::chrono::steady_clock::time_point score_wait_end(std::chrono::steady_clock::time_point now,
+                                                     std::chrono::steady_clock::time_point deadline) noexcept {
+    return std::min(now + std::chrono::milliseconds(10), deadline);
+}
+
 ScoreAdmission wait_for_score_turn(ScoreQueue& queue, std::chrono::steady_clock::time_point deadline,
                                    const std::function<bool()>& is_cancelled) {
     std::unique_lock lock(queue.mutex);
@@ -346,7 +351,7 @@ ScoreAdmission wait_for_score_turn(ScoreQueue& queue, std::chrono::steady_clock:
             owned.admit();
             return ScoreAdmission::Admitted;
         }
-        queue.turn.wait_for(lock, std::chrono::milliseconds(10));
+        queue.turn.wait_until(lock, score_wait_end(std::chrono::steady_clock::now(), deadline));
     }
 }
 

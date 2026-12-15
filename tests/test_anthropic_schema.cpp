@@ -2844,6 +2844,56 @@ int test_multi_round_cache_creation() {
                           gated.ablation_gate->threshold == 0.5 && gated.ablation_gate->cut_prefill_tokens == 30 &&
                           gated.ablation_gate->stock_prefill_tokens == 10 && gated.ablation_gate->turn == 1U,
                       "server tool rounds kept only the last generation's ablation gate decision");
+    // RX-428: the first public output is the earliest generation's that emitted one (its snapshot whole), the
+    // scheduling and vision-offload counters are every generation's sum.
+    {
+        GenerationOutcome first, quiet, last;
+        first.timings.first_token_seconds = 0.100;
+        first.first_output_timing         = infernix::GenerationFirstOutputTiming{.elapsed_seconds = 0.150};
+        first.first_output_timing->scheduling.preemptions = 2;
+        first.scheduling = {.preemptions = 3, .snapshot_restores = 1, .replay_restores = 2, .replayed_tokens = 99,
+                            .paused_ns = 40};
+        first.timings.vision_offload_window_seconds  = 0.2;
+        first.timings.vision_offload_evict_seconds   = 0.05;
+        first.timings.vision_offload_restore_seconds = 0.04;
+        first.timings.vision_offload_evicted_bytes   = 1 << 20;
+        first.timings.vision_offload_staged_bytes    = 2 << 20;
+        last.first_output_timing = infernix::GenerationFirstOutputTiming{.elapsed_seconds = 0.650};
+        last.scheduling = {.preemptions = 1, .snapshot_restores = 0, .replay_restores = 1, .replayed_tokens = 5,
+                           .paused_ns = 2};
+        last.timings.vision_offload_window_seconds = 0.1;
+        last.timings.vision_offload_evicted_bytes  = 1 << 10;
+        // An earlier publishing turn, a turn with no output, a final turn that published too.
+        const std::vector<ServerToolRound> publishing{ServerToolRound{.outcome = first},
+                                                      ServerToolRound{.outcome = quiet}};
+        const GenerationOutcome merged = combine_round_outcomes(publishing, last);
+        failures += check(merged.first_output_timing && merged.first_output_timing->elapsed_seconds == 0.150 &&
+                              merged.first_output_timing->scheduling.preemptions == 2 &&
+                              merged.timings.first_token_seconds == 0.100,
+                          "the response's first output is not the earliest publishing generation's");
+        failures += check(merged.scheduling.preemptions == 4 && merged.scheduling.snapshot_restores == 1 &&
+                              merged.scheduling.replay_restores == 3 && merged.scheduling.replayed_tokens == 104 &&
+                              merged.scheduling.paused_ns == 42,
+                          "the response's scheduling counters are not the generations' sum");
+        failures += check(std::abs(merged.timings.vision_offload_window_seconds - 0.3) < 1e-12 &&
+                              std::abs(merged.timings.vision_offload_evict_seconds - 0.05) < 1e-12 &&
+                              std::abs(merged.timings.vision_offload_restore_seconds - 0.04) < 1e-12 &&
+                              merged.timings.vision_offload_evicted_bytes == (1U << 20) + (1U << 10) &&
+                              merged.timings.vision_offload_staged_bytes == (2U << 20),
+                          "the response's vision-offload time and traffic are not the generations' sum");
+        // Earlier turns without output: the first one that emits is the response's.
+        GenerationOutcome middle = quiet;
+        middle.first_output_timing = infernix::GenerationFirstOutputTiming{.elapsed_seconds = 0.300};
+        const std::vector<ServerToolRound> late{ServerToolRound{.outcome = quiet}, ServerToolRound{.outcome = middle}};
+        const GenerationOutcome later = combine_round_outcomes(late, last);
+        failures += check(later.first_output_timing && later.first_output_timing->elapsed_seconds == 0.300,
+                          "the response's first output skipped an earlier generation that emitted");
+        // No earlier turn emitted: the final one's snapshot stands.
+        const std::vector<ServerToolRound> silent{ServerToolRound{.outcome = quiet}};
+        const GenerationOutcome only_last = combine_round_outcomes(silent, last);
+        failures += check(only_last.first_output_timing && only_last.first_output_timing->elapsed_seconds == 0.650,
+                          "the final generation's first output was lost when no earlier one emitted");
+    }
     return failures;
 }
 

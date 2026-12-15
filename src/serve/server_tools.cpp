@@ -101,6 +101,18 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         fold_gate(earlier.ablation_gate);
         total.timings.prepare_seconds += earlier.timings.prepare_seconds;
         total.timings.vision_seconds += earlier.timings.vision_seconds;
+        // Vision-offload time and traffic are per-generation work, so the response's are the sums.
+        total.timings.vision_offload_window_seconds  += earlier.timings.vision_offload_window_seconds;
+        total.timings.vision_offload_evict_seconds   += earlier.timings.vision_offload_evict_seconds;
+        total.timings.vision_offload_restore_seconds += earlier.timings.vision_offload_restore_seconds;
+        total.timings.vision_offload_evicted_bytes   += earlier.timings.vision_offload_evicted_bytes;
+        total.timings.vision_offload_staged_bytes    += earlier.timings.vision_offload_staged_bytes;
+        // Scheduling counters are request-owned totals of events, all additive across generations.
+        total.scheduling.preemptions       += earlier.scheduling.preemptions;
+        total.scheduling.snapshot_restores += earlier.scheduling.snapshot_restores;
+        total.scheduling.replay_restores   += earlier.scheduling.replay_restores;
+        total.scheduling.replayed_tokens   += earlier.scheduling.replayed_tokens;
+        total.scheduling.paused_ns         += earlier.scheduling.paused_ns;
         total.timings.prefill_seconds += earlier.timings.prefill_seconds;
         total.timings.decode_seconds += earlier.timings.decode_seconds;
         total.timings.decode_share_seconds += earlier.timings.decode_share_seconds;
@@ -151,6 +163,14 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
     total.ablation_gate = gate;
     // The response's first token came from the first generation.
     total.timings.first_token_seconds = rounds.front().outcome.timings.first_token_seconds;
+    // The first public output is the earliest generation's that emitted one: its snapshot (Engine-submission clock,
+    // its own scheduling at that moment) stands whole, else the final generation's.
+    for (const ServerToolRound& round : rounds) {
+        if (round.outcome.first_output_timing) {
+            total.first_output_timing = round.outcome.first_output_timing;
+            break;
+        }
+    }
     generated.insert(generated.end(), total.generated_token_ids.begin(),
                      total.generated_token_ids.end());
     total.generated_token_ids = std::move(generated);

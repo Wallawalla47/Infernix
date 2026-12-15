@@ -176,9 +176,20 @@ void throwing_check_leaves_no_ticket() {
     }
 }
 
+// A queued wait ends at the next cancellation poll, or at the deadline when that is nearer, so an expired waiter is
+// not held a poll past it (candidates RX-429).
+void wait_ends_at_the_deadline() {
+    const auto now = Clock::time_point{} + 1000s;
+    check(score_wait_end(now, now + 2ms) == now + 2ms, "a deadline nearer than the poll ends the wait");
+    check(score_wait_end(now, now + 60s) == now + 10ms, "a far deadline leaves the poll interval");
+    check(score_wait_end(now, now + 10ms) == now + 10ms, "a deadline at the poll ends the wait there");
+    check(score_wait_end(now, now - 1ms) == now - 1ms, "an expired deadline ends the wait at once");
+}
+
 } // namespace
 
 int main() {
+    wait_ends_at_the_deadline();
     empty_queue();
     cancelled_before_promotion();
     expired_before_promotion();

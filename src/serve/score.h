@@ -113,6 +113,11 @@ struct ScoreQueue {
 
 enum class ScoreAdmission { Admitted, Cancelled, Expired };
 
+// The end of one queued wait started at `now`: the next cancellation poll, or the request's deadline when that comes
+// first, so an expired waiter leaves at its deadline and not up to a poll later (candidates RX-429).
+[[nodiscard]] std::chrono::steady_clock::time_point score_wait_end(std::chrono::steady_clock::time_point now,
+                                                                   std::chrono::steady_clock::time_point deadline) noexcept;
+
 // Joins the queue and waits for this request's turn. Cancellation (`is_cancelled`, may be empty) and `deadline` are
 // checked while it waits and once more at the moment it would start, so a request that expired or was abandoned
 // before it reached the front, or before it entered an empty queue, never starts (candidates RX-134). Admitted: the
