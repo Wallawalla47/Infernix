@@ -13,14 +13,20 @@
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <atomic>
 #include <mutex>
+#include <new>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace infernix::text {
 namespace {
+std::atomic<bool> g_fail_enqueue{false};
+std::atomic<bool> g_fail_worker{false};
+
 class WorkTimer {
 public:
     WorkTimer(bool enabled, double& seconds) : seconds_(enabled ? &seconds : nullptr) {
@@ -290,10 +296,30 @@ public:
             // Another request may have taken the key while this one built its grammar.
             if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second, true}; }
             if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
-            running.emplace(key, result);
+            // The key, the queue entry and a worker to take it are one transaction: a failure leaves no key naming a
+            // compile that never runs, or a queued compile no worker will take.
+            if (g_fail_enqueue.exchange(false)) { throw std::bad_alloc(); }
             jobs.push_back(std::move(job));
+            try {
+                running.emplace(key, result);
+            } catch (...) {
+                jobs.pop_back();
+                throw;
+            }
             if (workers.size() < kWorkers && jobs.size() > idle) {
-                workers.emplace_back([this] { work(); });
+                try {
+                    if (g_fail_worker.exchange(false)) {
+                        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+                    }
+                    workers.emplace_back([this] { work(); });
+                } catch (...) {
+                    // An existing worker takes the queued compile; with none, nobody would.
+                    if (workers.empty()) {
+                        running.erase(key);
+                        jobs.pop_back();
+                        throw;
+                    }
+                }
             }
         }
         jobs_ready.notify_one();
@@ -922,3 +948,8 @@ void GrammarSession::discard() {
     if (impl_->companion) { impl_->companion->discard(); }
 }
 } // namespace infernix::text
+
+namespace infernix::testing {
+void fail_next_grammar_enqueue(bool armed) noexcept { text::g_fail_enqueue.store(armed); }
+void fail_next_grammar_worker_launch(bool armed) noexcept { text::g_fail_worker.store(armed); }
+} // namespace infernix::testing

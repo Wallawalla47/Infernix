@@ -250,3 +250,11 @@ private:
 };
 
 } // namespace infernix::text
+
+namespace infernix::testing {
+// Fault injection for tests: the next deferred compile that reaches the compiler's queue throws std::bad_alloc where
+// the queue grows (`enqueue`), or the next launch of a compiler worker throws std::system_error (`worker_launch`),
+// as a host allocation or thread creation failing under memory pressure does; each fires once, false disarms.
+void fail_next_grammar_enqueue(bool armed) noexcept;
+void fail_next_grammar_worker_launch(bool armed) noexcept;
+} // namespace infernix::testing

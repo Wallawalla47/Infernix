@@ -442,6 +442,38 @@ void check_deferred_compile() {
     std::cout << "grammar: deferred compiles: " << unrun << " of " << orphans.size()
               << " sessions met a compile the shutdown dropped\n";
 }
+
+// A deferred compile whose queue growth or first worker launch fails (RX-425) fails its own request and leaves no
+// key behind: the same grammar and another one compile afterwards on the same compiler.
+void check_deferred_enqueue_failure() {
+    using Compile = infernix::text::GrammarCompiler::Compile;
+    std::vector<std::string> vocabulary;
+    for (int byte = 0; byte < 128; ++byte) { vocabulary.emplace_back(1, static_cast<char>(byte)); }
+    const int eos = static_cast<int>(vocabulary.size());
+    vocabulary.emplace_back();
+    for (int fault = 0; fault < 2; ++fault) {
+        infernix::text::GrammarCompiler compiler(vocabulary, {eos}, 4 * 1024 * 1024);
+        const auto same  = infernix::OutputConstraint::grammar("root ::= \"s\" [a-z]{1,4}");
+        const auto other = infernix::OutputConstraint::grammar("root ::= \"t\" [a-z]{1,4}");
+        if (fault == 0) {
+            infernix::testing::fail_next_grammar_enqueue(true);
+        } else {
+            infernix::testing::fail_next_grammar_worker_launch(true);
+        }
+        bool failed = false;
+        try {
+            (void)compiler.compile(same, {}, {}, Compile::Deferred);
+        } catch (const std::exception&) { failed = true; }
+        infernix::testing::fail_next_grammar_enqueue(false);
+        infernix::testing::fail_next_grammar_worker_launch(false);
+        require(failed, "an injected enqueue or worker launch failure did not fail the request");
+        for (const bool first : {true, false}) {
+            auto session = compiler.compile(first ? same : other, {}, {}, Compile::Deferred);
+            consume(*session, first ? "s" : "t");
+            require(session->failure() == nullptr, "a request after a failed enqueue did not compile");
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -452,6 +484,7 @@ int main() {
         check_mid_token_exclusion();
         check_draft_lookahead();
         check_deferred_compile();
+        check_deferred_enqueue_failure();
         std::vector<std::string> vocab;
         for (int byte = 0; byte < 256; ++byte) { vocab.emplace_back(1, static_cast<char>(byte)); }
         vocab.emplace_back();                        // EOS
