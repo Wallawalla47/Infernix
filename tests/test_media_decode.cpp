@@ -589,6 +589,49 @@ void test_estimated_frame_count() {
     }
 }
 
+// RX-422: the decoded-video pixel limit judges the pictures retained, not a provisional count. The Matroska clip has five
+// 16x16 pictures (ffprobe 8.1.1: nb_read_frames 5) and an estimated 91; with 2 fps sampling (4-768 frames) it keeps
+// four, 1,024 pixels, so a 1,024 or 1,280 limit admits it and 1,023 does not. The anamorphic MP4 (two stored pictures,
+// 16x16 coded, 32x16 displayed) is judged on its displayed area.
+void expect_video_budget(const std::vector<std::uint8_t>& bytes, std::uint64_t limit, double fps, int min_frames,
+                         int max_frames, std::size_t expected_frames, const std::string& what) {
+    namespace md = infernix::media::decode;
+    md::Policy policy;
+    policy.max_decoded_video_pixels = limit;
+    for (const bool decode : {false, true}) {
+        const std::string label = what + (decode ? " decode" : " inspect");
+        try {
+            const std::size_t kept = decode ? md::decode_video(bytes, policy, fps, min_frames, max_frames).frames.size()
+                                            : md::inspect_video(bytes, policy, fps, min_frames, max_frames).indices.size();
+            if (expected_frames == 0) { throw std::runtime_error(label + ": over-budget clip was accepted"); }
+            if (kept != expected_frames) {
+                throw std::runtime_error(label + ": kept " + std::to_string(kept) + " frames, expected " +
+                                         std::to_string(expected_frames));
+            }
+        } catch (const md::Error& error) {
+            if (expected_frames != 0 || error.kind() != md::ErrorKind::BudgetExceeded) {
+                throw std::runtime_error(label + ": " + error.what());
+            }
+        }
+    }
+}
+
+void test_estimated_video_pixel_budget() {
+    const auto mkv = decode_base64(video_png_fixtures::vfr_mkv);
+    const auto mp4 = decode_base64(video_png_fixtures::vfr_mp4);
+    expect_video_budget(mkv, 1280, 2.0, 4, 768, 4, "vfr mkv 1280");
+    expect_video_budget(mkv, 1024, 2.0, 4, 768, 4, "vfr mkv 1024");
+    expect_video_budget(mkv, 1023, 2.0, 4, 768, 0, "vfr mkv 1023");
+    // All five pictures wanted: 1,280 pixels fit, 1,279 do not, estimated (mkv) or stored (mp4) alike.
+    expect_video_budget(mkv, 1280, 100.0, 5, 16, 5, "vfr mkv all 1280");
+    expect_video_budget(mkv, 1279, 100.0, 5, 16, 0, "vfr mkv all 1279");
+    expect_video_budget(mp4, 1280, 100.0, 5, 16, 5, "vfr mp4 all 1280");
+    expect_video_budget(mp4, 1279, 100.0, 5, 16, 0, "vfr mp4 all 1279");
+    const auto anamorphic = decode_base64(video_png_fixtures::anamorphic_mp4);
+    expect_video_budget(anamorphic, 1024, 2.0, 2, 4, 2, "anamorphic 1024");
+    expect_video_budget(anamorphic, 1023, 2.0, 2, 4, 0, "anamorphic 1023");
+}
+
 // RX-269: 16x16 coded pictures with a 2:1 sample aspect ratio display 32x16, in inspect and decode alike.
 void test_anamorphic_geometry() {
     namespace md = infernix::media::decode;
@@ -1080,6 +1123,7 @@ int main() {
         };
         attempt("vfr_presentation_times", test_vfr_presentation_times);
         attempt("estimated_frame_count", test_estimated_frame_count);
+        attempt("estimated_video_pixel_budget", test_estimated_video_pixel_budget);
         attempt("anamorphic_geometry", test_anamorphic_geometry);
         attempt("yuv_matrix_tags", test_yuv_matrix_tags);
         attempt("display_matrix_orientations", test_display_matrix_orientations);

@@ -763,7 +763,11 @@ struct VideoPlan {
 
 void plan_indices(VideoPlan& plan, const Policy& policy) {
     plan.indices = sample_indices(plan.total_frames, plan.fps, plan.target_fps, plan.min_frames, plan.max_frames);
-    if (plan.coded_pixels != 0 && plan.indices.size() > policy.max_decoded_video_pixels / plan.coded_pixels) {
+    // The coded area is a lower bound of the displayed one, so a stored or counted frame count is refused here before
+    // any decoding. An estimated count is not: a variable-rate clip's exceeds its real one, and the scan holds the
+    // frames it retains to the limit (candidates RX-422).
+    if (!plan.estimated && plan.coded_pixels != 0 &&
+        plan.indices.size() > policy.max_decoded_video_pixels / plan.coded_pixels) {
         throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
     }
     plan.minimum_frames = std::min(plan.min_frames, plan.total_frames);
@@ -825,6 +829,7 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
     std::uint64_t retained_pixels = 0;
     std::int64_t origin           = AV_NOPTS_VALUE;
     bool real_times               = true;
+    bool over_budget              = false;
     std::vector<double> times;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -840,8 +845,14 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
                 static_cast<std::uint64_t>(info.width) * static_cast<std::uint64_t>(info.height);
             if (retained_pixels > policy.max_decoded_video_pixels ||
                 pixels > policy.max_decoded_video_pixels - retained_pixels) {
-                throw Error(ErrorKind::BudgetExceeded,
-                            "sampled source video pixels exceed processor limit");
+                if (!plan.estimated) {
+                    throw Error(ErrorKind::BudgetExceeded,
+                                "sampled source video pixels exceed processor limit");
+                }
+                // An estimated plan may sample more frames than the stream has: stop retaining and count on, so the
+                // replan on the real count decides (candidates RX-422).
+                over_budget = true;
+                return true;
             }
             retained_pixels += pixels;
             if (wanted == 0) { scan.first_frame = info; }
@@ -859,6 +870,9 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
     scan.reached_end = wanted != plan.indices.size();
     // An estimated count the stream fell short of is replanned by scan_video, not judged here.
     if (plan.estimated && scan.reached_end && scan.decoded_frames < plan.total_frames) { return scan; }
+    if (over_budget) {
+        throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
+    }
     if (wanted < static_cast<std::size_t>(plan.minimum_frames)) {
         throw_invalid_media("video decoder produced fewer than the minimum sampled frames");
     }
