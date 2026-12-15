@@ -202,7 +202,9 @@ folder levels deep, reading file headers only:
   Qwen3.8-27B.
 - **N-gram volumes**: `.ngram` files of Qwen3.8-Flash-Next, matched to the models that can read them:
   a model's own table first, then FP8, NVFP4, IQ4_NL and BF16 (an FP8 table without a recorded scale
-  serves only its own artifact).
+  serves only its own artifact). A model is started without `--ngram-volume` only when the file beside
+  it (`<artifact>.ngram`) holds its own table, its format and volume ID, as `infernix-serve` requires of
+  that file; another table there is named with `--ngram-volume` like any other volume.
 - **LoRA adapters** ([`--lora`](lora.md)): a folder holding a Hugging Face PEFT adapter's
   `adapter_config.json` and `adapter_model.safetensors`, named by the folder, with the base model,
   rank and modules its config names. It is matched to the models of that base (an adapter of

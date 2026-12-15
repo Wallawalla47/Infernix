@@ -752,6 +752,17 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
             if (*rank == 0) { volume.own_for.push_back(model.key); }
         }
     }
+    // A model's <artifact>.ngram is its own volume only when it holds the artifact's table (its format and volume
+    // id): infernix-serve refuses any other file there unless --ngram-volume names it (candidates RX-329), so such a
+    // model launches with a volume named instead. A model whose directory states no table keeps its sibling.
+    for (ScannedModel& model : scan.models) {
+        if (!model.own_ngram_volume || !model.ngram_table) { continue; }
+        std::error_code ignored;
+        const auto sibling = g_cache.find(path_utf8(std::filesystem::weakly_canonical(*model.own_ngram_volume, ignored)));
+        if (sibling == g_cache.end() || !sibling->second.volume || ngram_rank(model, *sibling->second.volume) != 0) {
+            model.own_ngram_volume.reset();
+        }
+    }
     for (ScannedAdapter& adapter : scan.adapters) {
         for (const ScannedModel& model : scan.models) {
             if (adapter_matches(model, adapter)) { adapter.compatible_models.push_back(model.key); }

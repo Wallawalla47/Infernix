@@ -920,6 +920,52 @@ void test_option_support() {
     check(library_row["context_auto"].get<bool>() && library_row["unsupported"].is_array(), "the form's view");
 }
 
+// A v3 entry file holding `directory`, its artifact id 01 02 .. 10 and 1,000 payload bytes.
+void write_test_entry(const std::filesystem::path& path, const Json& directory) {
+    const std::string text = directory.dump();
+    std::string entry(32, '\0');
+    std::memcpy(entry.data(), "NINFER\0\x03", 8);
+    for (int i = 0; i < 8; ++i) { entry[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
+    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(i + 1); }
+    entry += text;
+    entry.resize((entry.size() + 4095) / 4096 * 4096 + 1000, '\0');
+    std::ofstream(path, std::ios::binary) << entry;
+}
+
+// <artifact>.ngram is the model's own volume (launched without --ngram-volume) only when it holds the artifact's
+// table, as infernix-serve requires of that sibling (candidates RX-329); another table there is left to be named.
+void test_library_own_volume() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "infernix-launcher-test-own-volume";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    { std::ofstream(root / "Next-00002-of-00002.infernix", std::ios::binary) << std::string(4096 + 2000, 'x'); }
+    write_test_entry(root / "Next-00001-of-00002.infernix", flash_next_directory());
+    const std::filesystem::path sibling = root / "Next-00001-of-00002.infernix.ngram";
+    const std::uint8_t own_id[16]   = {0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D,
+                                       0x8F, 0xAF, 0x0A, 0x80, 0x0B, 0x8F, 0x23, 0x01};
+    const std::uint8_t other_id[16] = {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7};
+    std::size_t pad = 0; // each file a size of its own: the scan's cache keys a file's facts by size and time
+    const auto own_volume = [&](const std::string& header) -> std::optional<std::filesystem::path> {
+        std::filesystem::remove(sibling, ignored);
+        { std::ofstream(sibling, std::ios::binary) << header << std::string(++pad, '\0'); }
+        const LibraryScan scan = scan_library({root}, 1);
+        const auto model       = std::find_if(scan.models.begin(), scan.models.end(), [](const ScannedModel& m) {
+            return m.key == "0102030405060708090a0b0c0d0e0f10";
+        });
+        check(model != scan.models.end(), "the test artifact is scanned");
+        return model != scan.models.end() ? model->own_ngram_volume : std::nullopt;
+    };
+    check(own_volume(volume_header(160, own_id, 0, 0)).has_value(), "the artifact's own table beside it is its own");
+    check(!own_volume(volume_header(160, own_id, 0, 3 /* BF16 */)).has_value() &&
+              !own_volume(volume_header(90, own_id, 0, 0)).has_value(),
+          "the artifact's volume id in another format beside it is not its own");
+    check(!own_volume(volume_header(160, other_id, 0, 1)).has_value() &&
+              !own_volume(volume_header(90, other_id, 0, 0)).has_value(),
+          "another table beside it is not its own");
+    std::filesystem::remove_all(root, ignored);
+}
+
 // A part file an artifact header names outside the artifact's folder (audit 2026-11-17 LN-10: an absolute path or
 // "..") is reported missing and is not one of the model's files, which "Delete model files" deletes.
 void test_library_part_paths() {
@@ -936,14 +982,7 @@ void test_library_part_paths() {
                                       {{"path", "Next-00002-of-00002.infernix"}, {"payload_bytes", 2000}},
                                       {{"path", "../outside.bin"}, {"payload_bytes", 100}},
                                       {{"path", path_utf8(outside)}, {"payload_bytes", 100}}});
-    const std::string text = directory.dump();
-    std::string entry(32, '\0');
-    std::memcpy(entry.data(), "NINFER\0\x03", 8);
-    for (int i = 0; i < 8; ++i) { entry[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
-    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(i + 1); }
-    entry += text;
-    entry.resize((entry.size() + 4095) / 4096 * 4096 + 1000, '\0');
-    { std::ofstream(models / "Next-00001-of-00002.infernix", std::ios::binary) << entry; }
+    write_test_entry(models / "Next-00001-of-00002.infernix", directory);
 
     const LibraryScan scan = scan_library({models}, 2);
     const auto model = std::find_if(scan.models.begin(), scan.models.end(),
@@ -2779,6 +2818,7 @@ int main(int argc, char** argv) {
     test_library();
     test_option_support();
     test_library_part_paths();
+    test_library_own_volume();
     test_scan_folder();
     test_library_adapters();
     test_library_sidecars();
