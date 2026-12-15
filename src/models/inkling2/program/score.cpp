@@ -1,4 +1,5 @@
 #include "models/inkling2/program/program_impl.h"
+#include "models/score_logits.h"
 
 namespace infernix::models::inkling2::detail {
 
@@ -28,6 +29,14 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         images = std::make_shared<const std::vector<PromptImage>>(std::move(data->images));
     }
     ScoreResult out;
+    // ScoreOptions::logits_positions' rows (the Engine has checked them) are sized once for each window pass, so
+    // consume's appends never grow the result (candidates RX-306). A request that selects none allocates nothing for the field.
+    const auto size_logits = [&] {
+        if (!options.logits_positions.empty()) {
+            out.logits.reserve(score_logits_words(options.logits_positions.size(), static_cast<std::size_t>(vocab_)));
+        }
+    };
+    size_logits();
     std::vector<float> row(static_cast<std::size_t>(vocab_));
     std::size_t next_logits = 0;
     // Position `position`'s logits (a device row of vocab_ FP32), predicting token position + 1.
@@ -104,6 +113,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     for (bool window_done = false; !window_done;) {
     window_done     = true;
     out             = ScoreResult{};
+    size_logits();
     next_logits     = 0;
     hidden_captured = false;
     CUDA_CHECK(cudaMemsetAsync(images_.p, 0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));

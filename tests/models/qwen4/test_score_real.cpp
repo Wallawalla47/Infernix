@@ -11,8 +11,10 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=v.ngram] [INFERNIX_EXPERT_RAM_MIB=N]
 //   infernix_qwen4_score_real_test @TOKENS REFERENCE.bin [--chunk N] [--top-k K] [--no-fast-paths]
-//                                      [--fast-path NAME]... [--without-fast-path NAME]... [--reserve-fault]
+//                                      [--fast-path NAME]... [--without-fast-path NAME]... [--reserve-fault] [--logits-rows] [--bf16-logits]
 // --reserve-fault replaces the comparison with the result-reserve failure case (RX-302): see check_reserve_fault.
+// --logits-rows replaces it with the selected logits rows' check against the result's own scores: see check_logits_rows.
+// These two read no REFERENCE (any path holds its place).
 // --fast-path runs the Forward's kernels plus the named paths alone, --without-fast-path the default route less them
 // (the attribution arms of a default-route excess); the run prints the paths it ran and those that apply.
 //
@@ -50,6 +52,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -199,6 +202,66 @@ bool check_reserve_fault(const infernix::EngineOptions& base, const std::vector<
 
 } // namespace
 
+namespace {
+
+// --logits-rows (RX-306): ScoreOptions::logits_positions' rows against the same result's own scores, on one Engine. The
+// selection is sparse and adjacent around the 64-column tile edges of a window scoring every position, so it needs 70
+// or more ids. Each selected row, taken from the result at its place, must give the scored token's log-probability
+// (FP64 log-softmax of the row against the token the window continues with) and, where top-k is requested, name the
+// top-1 token as its largest value: a row copied to the wrong place, the wrong column of a tile, or a stale word breaks
+// both.
+bool check_logits_rows(const infernix::EngineOptions& base, const std::vector<infernix::TokenId>& ids, std::uint32_t top_k) {
+    if (ids.size() < 70) {
+        std::printf("FAIL: --logits-rows needs at least 70 ids\n");
+        return false;
+    }
+    infernix::Engine engine(base);
+    infernix::ScoreOptions options;
+    options.top_k = top_k;
+    const std::size_t scored = ids.size() - 1;
+    for (const std::uint32_t position : {0U, 1U, 2U, 5U, 62U, 63U, 64U, 65U, 66U}) {
+        if (position < scored) { options.logits_positions.push_back(position); }
+    }
+    if (scored > 100) { options.logits_positions.push_back(static_cast<std::uint32_t>(scored - 1)); }
+    const infernix::ScoreResult result = engine.score_tokens(ids, 1, options);
+    const std::size_t rows = options.logits_positions.size();
+    if (result.logits.empty() || result.logits.size() % rows != 0 || result.logprobs.size() != scored) {
+        std::printf("FAIL: %zu selected rows came back as %zu words, %zu scored positions\n", rows, result.logits.size(),
+                    result.logprobs.size());
+        return false;
+    }
+    const std::size_t vocab = result.logits.size() / rows;
+    bool ok                 = true;
+    double worst            = 0.0;
+    for (std::size_t j = 0; j < rows; ++j) {
+        const std::size_t position = options.logits_positions[j];
+        const float* row           = result.logits.data() + j * vocab;
+        double maximum             = -std::numeric_limits<double>::infinity();
+        std::size_t largest        = 0;
+        for (std::size_t v = 0; v < vocab; ++v) {
+            maximum = std::max(maximum, static_cast<double>(row[v]));
+            if (row[v] > row[largest]) { largest = v; }
+        }
+        double sum = 0.0;
+        for (std::size_t v = 0; v < vocab; ++v) { sum += std::exp(static_cast<double>(row[v]) - maximum); }
+        const double lse = maximum + std::log(sum);
+        // Scored position p (first_target 1) predicts ids[p + 1].
+        const auto target = static_cast<std::size_t>(ids[position + 1]);
+        const double diff = std::fabs(static_cast<double>(row[target]) - lse - static_cast<double>(result.logprobs[position]));
+        worst             = std::max(worst, diff);
+        const bool top_ok = top_k == 0 || row[static_cast<std::size_t>(result.top_ids[position * top_k])] == row[largest];
+        if (diff > 1e-3 || !top_ok) {
+            std::printf("FAIL: row %zu (position %zu): |logprob - (row[target] - lse)| %.3g%s\n", j, position, diff,
+                        top_ok ? "" : ", the top-1 token is not the row's largest value");
+            ok = false;
+        }
+    }
+    std::printf("%zu selected rows of %zu words each, worst |dlogp| %.3g\n", rows, vocab, worst);
+    return ok;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
@@ -208,7 +271,7 @@ int main(int argc, char** argv) {
     }
     std::uint32_t chunk = 256, top_k = 8;
     std::string blocks_path;
-    bool fast_paths = true, reserve_fault = false;
+    bool fast_paths = true, reserve_fault = false, logits_rows = false, bf16_logits = false;
     std::vector<infernix::FastPath> alone, without;
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
@@ -218,6 +281,14 @@ int main(int argc, char** argv) {
         }
         if (option == "--reserve-fault") { // RX-302 only: no reference comparison
             reserve_fault = true;
+            continue;
+        }
+        if (option == "--bf16-logits") { // the head's logits rounded to BF16 (EngineOptions::logits_dtype)
+            bf16_logits = true;
+            continue;
+        }
+        if (option == "--logits-rows") { // RX-306 only: no reference comparison
+            logits_rows = true;
             continue;
         }
         if (i + 1 >= argc) { break; }
@@ -239,13 +310,8 @@ int main(int argc, char** argv) {
     if (!alone.empty()) { fast_paths = false; }
     try {
         const auto ids = read_ids(argv[1]);
-        std::ifstream reference(argv[2], std::ios::binary);
-        std::int32_t header[2] = {0, 0};
-        reference.read(reinterpret_cast<char*>(header), sizeof(header));
-        const std::int32_t vocab = header[0], rows = header[1];
-        if (!reference || ids.size() < 2 || rows < static_cast<std::int32_t>(ids.size()) - 1) {
-            std::printf("FAIL: the reference does not hold a row per scored position (%d rows, %zu ids)\n", rows,
-                        ids.size());
+        if (ids.size() < 2) {
+            std::printf("FAIL: fewer than two ids to score\n");
             return 1;
         }
 
@@ -258,12 +324,28 @@ int main(int argc, char** argv) {
         options.prefill_chunk = chunk;
         options.kv_cache      = infernix::KvCacheStorage::Int8Group64;
         options.fast_paths    = fast_paths;
+        if (bf16_logits) { options.logits_dtype = infernix::LogitsDtype::BF16; }
         options.fast_path_candidates = alone;
         options.fast_path_exclusions = without;
         if (reserve_fault) {
             const bool ok = check_reserve_fault(options, ids, top_k);
             std::printf("%s\n", ok ? "OK reserve faults" : "FAIL: a failed result reserve left the Engine changed");
             return ok ? 0 : 1;
+        }
+        if (logits_rows) {
+            const bool ok = check_logits_rows(options, ids, top_k);
+            std::printf("%s\n", ok ? "OK logits rows" : "FAIL: a selected logits row disagrees with the scored position");
+            return ok ? 0 : 1;
+        }
+        // The comparison against the dump (the cases above read no reference).
+        std::ifstream reference(argv[2], std::ios::binary);
+        std::int32_t header[2] = {0, 0};
+        reference.read(reinterpret_cast<char*>(header), sizeof(header));
+        const std::int32_t vocab = header[0], rows = header[1];
+        if (!reference || ids.size() < 2 || rows < static_cast<std::int32_t>(ids.size()) - 1) {
+            std::printf("FAIL: the reference does not hold a row per scored position (%d rows, %zu ids)\n", rows,
+                        ids.size());
+            return 1;
         }
         infernix::Engine engine(options);
         {

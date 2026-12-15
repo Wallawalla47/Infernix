@@ -5,6 +5,7 @@
 #include "models/qwen3_5/execution/lossless.h"
 #include "core/startup.h"
 #include "core/device.h"
+#include "models/score_logits.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
 
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -575,6 +577,20 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
     output.top_ids.reserve(scored_positions * top_k);
     output.top_logprobs.reserve(scored_positions * top_k);
     output.candidate_logprobs.reserve(scored_positions * per_position);
+    // ScoreOptions::logits_positions' rows are sized once and written through a cursor (candidates RX-306). The Engine
+    // has checked the positions; the cursor relies on that order, so a Program caller is held to it too.
+    const auto logits_vocab = static_cast<std::size_t>(dimension(parameters.model.config().text.vocab_size));
+    if (!std::ranges::is_sorted(options.logits_positions, std::ranges::less_equal{}) ||
+        (!options.logits_positions.empty() && options.logits_positions.back() >= scored_positions)) {
+        throw std::invalid_argument("causal score logits positions must be strictly ascending scored positions");
+    }
+    if (!options.logits_positions.empty()) {
+        output.logits.reserve(score_logits_words(options.logits_positions.size(), logits_vocab));
+    }
+    ScoreLogitsCursor logits_cursor(options.logits_positions);
+    std::vector<ScoreLogitsRun> logits_runs;
+    // The host memory a tile's logits copies write: it outlives the unwind's stream synchronization.
+    std::vector<std::pair<std::size_t, std::vector<std::uint16_t>>> bf16_columns; // a column each
     std::vector<TokenId> staged_targets;
     staged_targets.reserve(kCausalScoreTile);
     std::uint32_t staged_columns = 0;
@@ -691,23 +707,25 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
             }
             // ScoreOptions::logits_positions in this tile: the whole logits column as scoring computed it
             // (BF16 logits widened exactly).
+            // Each selected column is written to the preallocated result's row where the cursor stands; BF16 columns
+            // copy to host first and widen exactly after the stream completes.
             const std::size_t vocab  = static_cast<std::size_t>(logits.ne[0]);
             const bool bf16_logits   = logits.dtype == DType::BF16;
-            std::vector<std::pair<std::size_t, std::vector<std::uint16_t>>> bf16_columns;
-            for (const std::uint32_t position : options.logits_positions) {
-                if (position < first_position || position >= first_position + staged_columns) { continue; }
-                const std::size_t column = position - first_position;
-                const std::size_t base   = output.logits.size();
-                output.logits.resize(base + vocab);
-                if (bf16_logits) {
+            bf16_columns.clear();
+            logits_cursor.tile(first_position, staged_columns, logits_runs);
+            for (const ScoreLogitsRun& run : logits_runs) {
+                const std::size_t base = run.row * vocab;
+                if (output.logits.size() != base) { throw std::logic_error("causal score logits cursor is out of step"); }
+                output.logits.resize(base + vocab); // inside the reserved capacity
+                if (!bf16_logits) {
+                    CUDA_CHECK(cudaMemcpyAsync(output.logits.data() + base,
+                                               static_cast<const float*>(logits.data) + run.column * vocab,
+                                               vocab * sizeof(float), cudaMemcpyDeviceToHost, device.stream));
+                } else {
                     bf16_columns.emplace_back(base, std::vector<std::uint16_t>(vocab));
                     CUDA_CHECK(cudaMemcpyAsync(bf16_columns.back().second.data(),
-                                               static_cast<const std::uint16_t*>(logits.data) + column * vocab,
+                                               static_cast<const std::uint16_t*>(logits.data) + run.column * vocab,
                                                vocab * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, device.stream));
-                } else {
-                    CUDA_CHECK(cudaMemcpyAsync(output.logits.data() + base,
-                                               static_cast<const float*>(logits.data) + column * vocab,
-                                               vocab * sizeof(float), cudaMemcpyDeviceToHost, device.stream));
                 }
             }
             device.synchronize();

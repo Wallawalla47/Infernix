@@ -43,11 +43,37 @@ public:
 
     ScoreOutcome score(const ScoreRequest& request, std::function<bool()>) override {
         last_continuation = request.continuation;
+        return canned_outcome(request);
+    }
+
+    // The flat result the route serializes: the first target twice (a repeated token names one string), top_k
+    // alternatives per position that repeat ids across positions, a token whose bytes are not UTF-8 (a fragment), one
+    // with characters the JSON escapes, hidden states and a gate decision on request.
+    static ScoreOutcome canned_outcome(const ScoreRequest& request) {
         ScoreOutcome outcome;
         outcome.top_k         = request.top_k;
         outcome.prompt_tokens = 5;
-        outcome.positions.push_back(ScoredPosition{
-            .id = 11, .text = " Paris", .logprob = -0.25F, .top = {}});
+        outcome.target_ids    = {11, 12, 11};
+        outcome.logprobs      = {-0.25F, -3.0F, -0.1F};
+        outcome.texts.set(11, " Paris");
+        outcome.texts.set(12, "say \"hi\"\n\xC3");
+        outcome.texts.set(13, "caf\xC3\xA9 \xF0\x9F\x98\x80");
+        outcome.texts.set(14, "\\ \x01 \xE2\x82");
+        for (std::size_t position = 0; position < outcome.target_ids.size(); ++position) {
+            for (std::uint32_t k = 0; k < request.top_k; ++k) {
+                outcome.top_ids.push_back(static_cast<infernix::TokenId>(11 + (position + k) % 4));
+                outcome.top_logprobs.push_back(-0.5F * static_cast<float>(k + 1));
+            }
+        }
+        if (request.hidden_states) {
+            outcome.hidden_states       = {0.5F, -1.25F, 0.0078125F, 3.0F, -0.375F, 1024.0F};
+            outcome.hidden_state_layers = 2;
+        }
+        if (request.apply_chat_template) {
+            outcome.chat_template_applied = true;
+            outcome.enable_thinking       = false;
+            outcome.ablation_gate         = infernix::AblationGateDecision{.score = 1.5, .threshold = 2.0, .cut = false};
+        }
         return outcome;
     }
 
@@ -156,10 +182,29 @@ void test_scoring_server() {
     const Json answer            = body_of(scored);
     check(scored && scored->status == 200, "/v1/score on a scoring server answers 200");
     check(answer.is_object() && answer.value("object", std::string()) == "score" &&
-              answer["positions"].size() == 1 && answer["positions"][0]["token"] == " Paris" &&
-              answer["usage"]["prompt_tokens"] == 5 && answer["usage"]["continuation_tokens"] == 1,
+              answer["positions"].size() == 3 && answer["positions"][0]["token"] == " Paris" &&
+              answer["positions"][2]["token"] == " Paris" && answer["positions"][1]["token_id"] == 12 &&
+              answer["usage"]["prompt_tokens"] == 5 && answer["usage"]["continuation_tokens"] == 3,
           "/v1/score returns the backend's positions and usage");
     check(backend.last_continuation == " Paris", "/v1/score passes the continuation through");
+
+    // The response carries the flat result's content: repeated targets and alternatives, escaping, UTF-8 fragments
+    // replaced by U+FFFD, hidden layers and the ablation gate.
+    Json rich        = score_body();
+    rich["top_k"]    = 3;
+    rich["hidden_states"] = true;
+    const httplib::Result rich_result = server.post("/v1/score", rich);
+    check(rich_result && rich_result->status == 200, "/v1/score's top_k and hidden-state request answers 200");
+    const Json rich_answer = body_of(rich_result);
+    check(rich_answer.is_object() && rich_answer["positions"][1]["token"] == "say \"hi\"\n\xEF\xBF\xBD" &&
+              rich_answer["positions"][1]["top_logprobs"].size() == 3 && rich_answer["hidden_states"].size() == 2 &&
+              !rich_answer.contains("ablation_gate"),
+          "/v1/score escapes, replaces an invalid byte and keeps the requested widths");
+    Json templated        = Json{{"model", kModel}, {"apply_chat_template", true}, {"prompt", "hello"},
+                                 {"continuation", "Hi"}, {"top_k", 1}};
+    const httplib::Result templated_result = server.post("/v1/score", templated);
+    check(templated_result && templated_result->status == 200 && body_of(templated_result).contains("ablation_gate"),
+          "/v1/score's templated response carries the gate decision");
 
     Json unknown        = score_body();
     unknown["logprobs"] = true;

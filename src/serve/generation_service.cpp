@@ -1026,17 +1026,21 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     const auto text = [this](infernix::TokenId id) {
         return engine_->detokenize_bytes(std::span<const infernix::TokenId>(&id, 1));
     };
-    outcome.positions.reserve(scored.size());
-    for (std::size_t i = 0; i < scored.size(); ++i) {
-        ScoredPosition position{.id = scored[i], .text = text(scored[i]), .logprob = result.logprobs[i], .top = {}};
-        position.top.reserve(request.top_k);
-        for (std::size_t k = 0; k < request.top_k; ++k) {
-            const std::size_t at = i * request.top_k + k;
-            position.top.push_back(ScoredAlternative{
-                .id = result.top_ids[at], .text = text(result.top_ids[at]), .logprob = result.top_logprobs[at]});
-        }
-        outcome.positions.push_back(std::move(position));
+    // The Engine's flat arrays are the outcome; each distinct token the response names is detokenized once, here after
+    // the GPU turn (candidates RX-308).
+    if (result.logprobs.size() != scored.size() || result.top_ids.size() != scored.size() * request.top_k ||
+        result.top_logprobs.size() != result.top_ids.size()) {
+        throw std::logic_error("the scoring Engine returned arrays that do not match the continuation");
     }
+    outcome.target_ids   = scored;
+    outcome.logprobs     = std::move(result.logprobs);
+    outcome.top_ids      = std::move(result.top_ids);
+    outcome.top_logprobs = std::move(result.top_logprobs);
+    const auto name = [&](infernix::TokenId id) {
+        if (!outcome.texts.contains(id)) { outcome.texts.set(id, text(id)); }
+    };
+    for (const infernix::TokenId id : outcome.target_ids) { name(id); }
+    for (const infernix::TokenId id : outcome.top_ids) { name(id); }
     outcome.hidden_states       = std::move(result.hidden_states);
     outcome.hidden_state_layers = result.hidden_state_layers;
     outcome.ablation_gate       = result.ablation_gate;

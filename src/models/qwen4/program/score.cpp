@@ -11,11 +11,13 @@
 #include "models/ablate/turns.h"
 
 #include "models/qwen4/program/prefix/test_taps.h"
+#include "models/score_logits.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -99,8 +101,25 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     reserve(output.top_ids, scored * top_k);
     reserve(output.top_logprobs, scored * top_k);
     reserve(output.candidate_logprobs, scored * per_position);
+    // ScoreOptions::logits_positions' rows are sized once, with the other outputs, and written through a cursor
+    // (candidates RX-306). The Engine has checked the positions; the cursor relies on that order, so a Program caller is
+    // held to it too.
+    const auto vocab_size = static_cast<std::size_t>(vocab_);
+    if (!std::ranges::is_sorted(options.logits_positions, std::ranges::less_equal{}) ||
+        (!options.logits_positions.empty() && options.logits_positions.back() >= scored)) {
+        throw std::invalid_argument("causal score logits positions must be strictly ascending scored positions");
+    }
+    if (!options.logits_positions.empty()) {
+        reserve(output.logits, score_logits_words(options.logits_positions.size(), vocab_size));
+    }
+    ScoreLogitsCursor logits_cursor(options.logits_positions);
+    std::vector<ScoreLogitsRun> logits_runs;
+    // The host memory the tile's logits copies write: it outlives the unwind's stream synchronization below.
+    std::vector<std::pair<std::size_t, std::vector<std::uint16_t>>> bf16_columns; // a column each
 
-    // The prompt binds and prefills as a one-token greedy request whose token is discarded.
+    // The prompt binds and prefills with no generated token (candidates RX-304): a scored prompt's calls project no head
+    // and its final call samples nothing; the lossless route keeps the sampled one-token prefill, whose token is
+    // discarded.
     runtime::ResolvedExecutionOptions execution;
     execution.requested_output_tokens = 1;
     execution.allow_prefix_reuse      = false;
@@ -117,7 +136,18 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     }
     const SequenceHandle sequence = *bound.sequence;
 
-    std::optional<PendingBatch> pending;
+    std::optional<PendingBatch> pending; // only the lossless route's prefill samples (every other route is headless)
+    // The bound sequence is released exactly once, on success or failure: a sampled prompt's pending token is discarded
+    // with its lane, one that sampled nothing is aborted.
+    bool released = false;
+    const auto release_sequence = [&]() noexcept {
+        if (std::exchange(released, true)) { return; }
+        if (pending) {
+            (void)discard(std::move(*pending));
+        } else {
+            (void)abort(sequence);
+        }
+    };
     try {
         scoring_ = true;
         // ScoreOptions::prompt_hidden_states: the call holding the last prompt position captures it (set_hidden_capture).
@@ -199,21 +229,24 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             }
             CUDA_CHECK(cudaMemcpyAsync(host, io, score_io_.bytes, cudaMemcpyDeviceToHost, s));
             // ScoreOptions::logits_positions in this tile: the whole logits column (BF16 widened exactly).
-            const auto vocab = static_cast<std::size_t>(vocab_);
-            std::vector<std::pair<std::size_t, std::vector<std::uint16_t>>> bf16_columns;
-            for (const std::uint32_t position : options.logits_positions) {
-                if (position < done || position >= done + static_cast<std::size_t>(columns)) { continue; }
-                const std::size_t base = output.logits.size();
-                output.logits.resize(base + vocab);
-                if (bf16) {
+            // The tile's selected columns, each written to the preallocated result's row where the cursor stands. BF16
+            // columns copy to host first and widen exactly after the stream completes.
+            const std::size_t vocab = vocab_size;
+            bf16_columns.clear();
+            logits_cursor.tile(done, static_cast<std::size_t>(columns), logits_runs);
+            for (const ScoreLogitsRun& run : logits_runs) {
+                const std::size_t base = run.row * vocab;
+                if (output.logits.size() != base) { throw std::logic_error("Qwen4: the logits cursor is out of step"); }
+                output.logits.resize(base + vocab); // inside the reserved capacity
+                if (!bf16) {
+                    CUDA_CHECK(cudaMemcpyAsync(output.logits.data() + base,
+                                               static_cast<const float*>(score_logits_.p) + run.column * vocab,
+                                               vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
+                } else {
                     bf16_columns.emplace_back(base, std::vector<std::uint16_t>(vocab));
                     CUDA_CHECK(cudaMemcpyAsync(bf16_columns.back().second.data(),
-                                               static_cast<const std::uint16_t*>(score_logits16_.p) + (position - done) * vocab,
+                                               static_cast<const std::uint16_t*>(score_logits16_.p) + run.column * vocab,
                                                vocab * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, s));
-                } else {
-                    CUDA_CHECK(cudaMemcpyAsync(output.logits.data() + base,
-                                               static_cast<const float*>(score_logits_.p) + (position - done) * vocab,
-                                               vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
                 }
             }
             device_.synchronize();
@@ -232,21 +265,15 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             output.candidate_logprobs.insert(output.candidate_logprobs.end(), floats + candidate_logprobs_at,
                                              floats + candidate_logprobs_at + static_cast<std::size_t>(columns) * per_position);
         }
+        release_sequence();
     } catch (...) {
         scoring_               = false;
         score_hidden_position_ = -1;
-        if (pending) {
-            (void)discard(std::move(*pending));
-        } else {
-            (void)abort(sequence);
-        }
+        // A tile's logits copies may still be in flight into the result and the staging above, which outlive this
+        // block: the stream finishes (or its error is already the one thrown) before the lane goes.
+        try { device_.synchronize(); } catch (...) {}
+        release_sequence();
         throw;
-    }
-    // The prompt's sampled token is not part of the score; discarding it releases the lane.
-    if (pending) {
-        (void)discard(std::move(*pending));
-    } else {
-        (void)abort(sequence);
     }
     return output;
 }

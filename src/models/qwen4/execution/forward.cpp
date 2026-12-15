@@ -629,8 +629,11 @@ Forward::AttentionShape Forward::attention_shape(const AttentionCall& call) {
 }
 
 void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap) {
-    begin_call(batch, &logits);
-    run_impl(work_, &batch, call_shape(batch), finish_shape(batch, &logits), &logits, tap);
+    // RX-304: a logits tensor without data is no head: the call exports its residuals and MTP cells and projects no
+    // logits (finish_impl's null-logits finish, as a layer walk's chunks run it). Only a scored prompt's calls pass one.
+    Tensor* const out = logits.data != nullptr ? &logits : nullptr;
+    begin_call(batch, out);
+    run_impl(work_, &batch, call_shape(batch), finish_shape(batch, out), out, tap);
 }
 
 template <class A>

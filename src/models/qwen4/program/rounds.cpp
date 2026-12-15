@@ -88,7 +88,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
         }
         embed_gathered_ = gathered; // forward_call takes the rows (and clears it)
         try {
-            run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
+            run(1, width, scoring_ && !c_.lossless ? 0 : 1, chunk ? &*chunk : nullptr, vision, streamed);
         } catch (...) {
             embed_gathered_ = false;
             throw;
@@ -228,10 +228,23 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
     if (last) {
         const std::uint32_t lanes[] = {index};
         const std::int32_t positions[] = {begin + width - 1};
-        // The readout reads the logits before the sampler's constraints mask them.
-        if (!lane.readout.empty()) { out.readout = read_prompt_frontier(lane); }
-        build_proposer(lane); // while the device runs the prompt's last call (sample waits for it)
-        sample(lanes, positions);
+        // A scored prompt generates nothing, and its calls need neither the head's logits nor a sampled token: their
+        // final residuals are exported and the score tiles project them (candidates RX-304); the lossless route keeps
+        // the sampled prefill. The sample's stream completion and device-error check come first all the same: the
+        // routes, the residency and the hidden states below are read only once the call has run.
+        const bool headless = scoring_ && !c_.lossless;
+        if (headless) {
+            {
+                const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+                device_.synchronize();
+            }
+            check_device_error();
+        } else {
+            // The readout reads the logits before the sampler's constraints mask them.
+            if (!lane.readout.empty()) { out.readout = read_prompt_frontier(lane); }
+            build_proposer(lane); // while the device runs the prompt's last call (sample waits for it)
+            sample(lanes, positions);
+        }
         {
             const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
                                                     static_cast<std::uint64_t>(width));
@@ -249,11 +262,13 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
         const SequenceHandle rows[] = {handle(index)};
         out.timing.submit_host_ns = elapsed_ns(start);
         lane.prefill_ns += out.timing.submit_host_ns;
-        out.pending.emplace(ContractAccess::make_pending(this, ++next_transaction_, rows,
-                                                         {pending_tokens_.data(), 1}, out.timing));
-        mark_row_failures(*out.pending, {});
-        plain_round_ = false;
-        pending_transaction_ = next_transaction_;
+        if (!headless) { // a scored prompt leaves no pending transaction: its lane is released by abort
+            out.pending.emplace(ContractAccess::make_pending(this, ++next_transaction_, rows,
+                                                             {pending_tokens_.data(), 1}, out.timing));
+            mark_row_failures(*out.pending, {});
+            plain_round_ = false;
+            pending_transaction_ = next_transaction_;
+        }
     } else {
         out.timing.submit_host_ns = elapsed_ns(start);
         lane.prefill_ns += out.timing.submit_host_ns;

@@ -380,7 +380,9 @@ public:
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
 
-    // FP32 logits [V, n] of batch.logit_columns (or BF16 on the lossless route: head_logits_dtype).
+    // FP32 logits [V, n] of batch.logit_columns (or BF16 on the lossless route: head_logits_dtype). A logits
+    // tensor without data projects no head: the call exports its residuals and MTP cells only (a scored prompt's
+    // calls, which keep no generated token; candidates RX-304).
     void run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap = nullptr);
 
     // The steps run() composes, for a layer walk over a prefill span (design §19.3.8 F4): the

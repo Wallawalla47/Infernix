@@ -91,7 +91,7 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
         publish_pinned_word(gate_ready(), word);
     });
     try {
-        run(1, width, 1, chunk, vision, streamed, &gate);
+        run(1, width, scoring_ && !c_.lossless ? 0 : 1, chunk, vision, streamed, &gate);
     } catch (...) {
         reader.join();
         if (done != nullptr) { done->record(device_.stream); }

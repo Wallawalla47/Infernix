@@ -576,8 +576,11 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
     if (dflash2_) { dflash2_walk_features(first, end, l, residual); }
     if (l + 1 < L) { return; }
     const bool prompt_end = walk_.end_call == lanes_[walk_.lane].calls.size();
+    // A scored prompt keeps no generated token: its last chunk projects no head either (the lossless route keeps it;
+    // candidates RX-304).
+    const bool headless = scoring_ && !c_.lossless;
     for (std::size_t c = first; c < end; ++c) {
-        const bool logits_here = prompt_end && c + 1 == walk_.widths.size();
+        const bool logits_here = prompt_end && c + 1 == walk_.widths.size() && !headless;
         Tensor logits                 = head_logits(1);
         execution::ForwardBatch chunk = walk_batch(c);
         Tensor chunk_residual         = walk_residual(c, c + 1);

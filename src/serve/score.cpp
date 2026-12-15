@@ -6,10 +6,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace infernix::serve {
 namespace {
@@ -147,43 +152,148 @@ ScoreRequest parse_score_request(const Json& body) {
     return request;
 }
 
-RequestJson make_score_response(const std::string& model, const ScoreOutcome& outcome) {
-    Json positions = Json::array();
-    for (const ScoredPosition& position : outcome.positions) {
-        Json top = Json::array();
-        for (const ScoredAlternative& alternative : position.top) {
-            top.push_back(Json{{"token_id", alternative.id},
-                               {"token", alternative.text},
-                               {"logprob", alternative.logprob}});
-        }
-        positions.push_back(Json{{"token_id", position.id},
-                                 {"token", position.text},
-                                 {"logprob", position.logprob},
-                                 {"top_logprobs", std::move(top)}});
+void ScoreTokenTexts::set(infernix::TokenId id, std::string_view bytes) {
+    Span& span  = index_[id];
+    span.offset = arena_.size();
+    span.length = bytes.size();
+    arena_.append(bytes);
+}
+
+std::string_view ScoreTokenTexts::at(infernix::TokenId id) const {
+    const auto found = index_.find(id);
+    if (found == index_.end()) { throw std::out_of_range("score response names a token with no bytes"); }
+    return std::string_view(arena_).substr(found->second.offset, found->second.length);
+}
+
+namespace {
+
+constexpr auto kReplace = Json::error_handler_t::replace;
+
+void check_shape(const ScoreOutcome& outcome) {
+    const std::size_t positions = outcome.target_ids.size();
+    if (outcome.logprobs.size() != positions || outcome.top_ids.size() != positions * outcome.top_k ||
+        outcome.top_logprobs.size() != positions * outcome.top_k) {
+        throw std::logic_error("score outcome arrays do not match its position count and top_k");
     }
-    Json body;
-    body["object"]                = "score";
-    body["model"]                 = model;
-    body["chat_template_applied"] = outcome.chat_template_applied;
-    body["enable_thinking"] = outcome.enable_thinking ? Json(*outcome.enable_thinking) : Json(nullptr);
-    body["top_k"]           = outcome.top_k;
-    body["max_top_k"]       = infernix::kMaximumScoreTopTokens;
-    body["positions"]       = std::move(positions);
+}
+
+// The bytes the JSON dump writes for one number or string value, a token string escaped once and then reused.
+class ResponseWriter {
+public:
+    ResponseWriter(std::string& out, const ScoreTokenTexts& texts) : out_(out), texts_(texts) {}
+
+    void raw(std::string_view text) { out_.append(text); }
+    void integer(std::uint64_t value) {
+        std::array<char, 24> digits{};
+        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr;
+        out_.append(digits.data(), end);
+    }
+    void integer(std::int64_t value) {
+        std::array<char, 24> digits{};
+        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr;
+        out_.append(digits.data(), end);
+    }
+    // A float as the tree holds it (widened to double) and nlohmann's dump writes it.
+    void real(double value) {
+        if (!std::isfinite(value)) {
+            out_.append("null");
+            return;
+        }
+        std::array<char, 64> digits{};
+        const char* end = nlohmann::detail::to_chars(digits.data(), digits.data() + digits.size(), value);
+        out_.append(digits.data(), static_cast<std::size_t>(end - digits.data()));
+    }
+    // The quoted, escaped bytes of the token's string (invalid UTF-8 replaced), computed on the token's first use.
+    void token(infernix::TokenId id) {
+        const auto [at, inserted] = escaped_.try_emplace(id);
+        if (inserted) {
+            const std::string quoted = Json(std::string(texts_.at(id))).dump(-1, ' ', false, kReplace);
+            at->second               = {arena_.size(), quoted.size()};
+            arena_.append(quoted);
+        }
+        out_.append(arena_, at->second.first, at->second.second);
+    }
+    void value(const Json& json) { out_.append(json.dump(-1, ' ', false, kReplace)); }
+
+private:
+    std::string& out_;
+    const ScoreTokenTexts& texts_;
+    std::unordered_map<infernix::TokenId, std::pair<std::size_t, std::size_t>> escaped_;
+    std::string arena_;
+};
+
+} // namespace
+
+std::string serialize_score_response(const std::string& model, const ScoreOutcome& outcome) {
+    check_shape(outcome);
+    const std::size_t positions = outcome.target_ids.size(), top_k = outcome.top_k;
+    // Each position and alternative is about 60 bytes of keys and numbers plus its token's bytes: sized once, so the
+    // buffer is not copied while it grows.
+    const std::size_t entries = positions + positions * top_k;
+    const std::size_t average = outcome.texts.size() == 0 ? 0 : outcome.texts.bytes() / outcome.texts.size() + 2;
+    std::string out;
+    out.reserve(512 + model.size() + entries * (60 + average) + outcome.hidden_states.size() * 24);
+    ResponseWriter w(out, outcome.texts);
+    w.raw("{\"object\":\"score\",\"model\":");
+    w.value(Json(model));
+    w.raw(",\"chat_template_applied\":");
+    w.raw(outcome.chat_template_applied ? "true" : "false");
+    w.raw(",\"enable_thinking\":");
+    w.raw(outcome.enable_thinking ? (*outcome.enable_thinking ? "true" : "false") : "null");
+    w.raw(",\"top_k\":");
+    w.integer(std::uint64_t{outcome.top_k});
+    w.raw(",\"max_top_k\":");
+    w.integer(std::uint64_t{infernix::kMaximumScoreTopTokens});
+    w.raw(",\"positions\":[");
+    for (std::size_t i = 0; i < positions; ++i) {
+        if (i != 0) { w.raw(","); }
+        w.raw("{\"token_id\":");
+        w.integer(std::int64_t{outcome.target_ids[i]});
+        w.raw(",\"token\":");
+        w.token(outcome.target_ids[i]);
+        w.raw(",\"logprob\":");
+        w.real(static_cast<double>(outcome.logprobs[i]));
+        w.raw(",\"top_logprobs\":[");
+        for (std::size_t k = 0; k < top_k; ++k) {
+            const std::size_t at = i * top_k + k;
+            if (k != 0) { w.raw(","); }
+            w.raw("{\"token_id\":");
+            w.integer(std::int64_t{outcome.top_ids[at]});
+            w.raw(",\"token\":");
+            w.token(outcome.top_ids[at]);
+            w.raw(",\"logprob\":");
+            w.real(static_cast<double>(outcome.top_logprobs[at]));
+            w.raw("}");
+        }
+        w.raw("]}");
+    }
+    w.raw("]");
     if (outcome.hidden_state_layers != 0) {
         // One row per layer (hidden_size values each), as Engine::score_tokens returns them.
         const std::size_t width = outcome.hidden_states.size() / outcome.hidden_state_layers;
-        Json rows               = Json::array();
+        w.raw(",\"hidden_states\":[");
         for (std::size_t layer = 0; layer < outcome.hidden_state_layers; ++layer) {
-            const auto first = outcome.hidden_states.begin() + static_cast<std::ptrdiff_t>(layer * width);
-            rows.push_back(Json(std::vector<float>(first, first + static_cast<std::ptrdiff_t>(width))));
+            if (layer != 0) { w.raw(","); }
+            w.raw("[");
+            for (std::size_t i = 0; i < width; ++i) {
+                if (i != 0) { w.raw(","); }
+                w.real(static_cast<double>(outcome.hidden_states[layer * width + i]));
+            }
+            w.raw("]");
         }
-        body["hidden_states"] = std::move(rows);
+        w.raw("]");
     }
     // --dynamic-ablation on: the templated prompt's gate (present only then): with cut true the scores are the cut's.
-    if (outcome.ablation_gate) { body["ablation_gate"] = ablation_gate_json<Json>(*outcome.ablation_gate); }
-    body["usage"]["prompt_tokens"]       = outcome.prompt_tokens;
-    body["usage"]["continuation_tokens"] = outcome.positions.size();
-    return body;
+    if (outcome.ablation_gate) {
+        w.raw(",\"ablation_gate\":");
+        w.value(ablation_gate_json<Json>(*outcome.ablation_gate));
+    }
+    w.raw(",\"usage\":{\"prompt_tokens\":");
+    w.integer(std::uint64_t{outcome.prompt_tokens});
+    w.raw(",\"continuation_tokens\":");
+    w.integer(std::uint64_t{positions});
+    w.raw("}}");
+    return out;
 }
 
 namespace {

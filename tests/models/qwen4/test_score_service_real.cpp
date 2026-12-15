@@ -66,11 +66,8 @@ Result run(GenerationService& service, std::size_t& reads, const std::function<b
 }
 
 bool same_scores(const ScoreOutcome& a, const ScoreOutcome& b) {
-    if (a.positions.size() != b.positions.size() || a.positions.empty()) { return false; }
-    for (std::size_t i = 0; i < a.positions.size(); ++i) {
-        if (a.positions[i].id != b.positions[i].id || a.positions[i].logprob != b.positions[i].logprob) { return false; }
-    }
-    return true;
+    if (a.target_ids.size() != b.target_ids.size() || a.target_ids.empty()) { return false; }
+    return a.target_ids == b.target_ids && a.logprobs == b.logprobs;
 }
 
 } // namespace
@@ -92,7 +89,7 @@ int main() {
 
         std::size_t reads  = 0;
         const Result control = run(service, reads, [](std::size_t) { return false; });
-        check(control.status == 200 && !control.outcome.positions.empty(), "control: an uncancelled score completes");
+        check(control.status == 200 && !control.outcome.target_ids.empty(), "control: an uncancelled score completes");
         check(reads >= 4, "control: the predicate is read before, between and after the preparation and by the queue (" +
                               std::to_string(reads) + " reads)");
 

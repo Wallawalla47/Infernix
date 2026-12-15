@@ -13,6 +13,7 @@
 #include "models/qwen4/program/graph_first_use.h"
 #include "models/qwen4/program/program_impl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -456,7 +457,10 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
         const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
         fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
     }
-    Tensor logits = head_logits(logit_columns);
+    // RX-304: a scored prompt's call (logit_columns 0, set only with scoring_) exports its residuals and projects no
+    // head: an empty logits tensor is Forward::run's null-logits finish.
+    if (logit_columns == 0 && !scoring_) { throw std::logic_error("Qwen4: only a scored prompt's call runs without logits"); }
+    Tensor logits = logit_columns > 0 ? head_logits(logit_columns) : Tensor{};
     forward_->run(fb, logits);
     round_logits(logit_columns, device_.stream);
 }
@@ -471,7 +475,7 @@ execution::ForwardBatch ProgramImpl::io_batch(std::byte* base, std::int32_t batc
     fb.block_start_rope = Tensor(base + io_layout_.block_rope, DType::I32, {batch, 3});
     fb.slots         = Tensor(base + io_layout_.slots, DType::I32, {batch});
     fb.table_rows    = Tensor(base + io_layout_.rows, DType::I32, {batch});
-    fb.logit_columns = Tensor(base + io_layout_.columns, DType::I32, {logit_columns});
+    fb.logit_columns = Tensor(base + io_layout_.columns, DType::I32, {std::max(logit_columns, 1)}); // 0: none is read
     fb.ngram_rows    = Tensor(base + io_layout_.ngram, DType::U8,
                               {dim(ngram_table().row_bytes), dim(hash_.heads()), cols});
     fb.ngram_format  = ngram_table().format;

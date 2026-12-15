@@ -19,6 +19,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace infernix::serve {
@@ -43,26 +45,46 @@ struct ScoreRequest {
     bool hidden_states_at_last_user_end = false;
 };
 
-struct ScoredAlternative {
-    infernix::TokenId id = 0;
-    std::string text;
-    float logprob = 0.0F;
+// The bytes of the distinct tokens one response names, each detokenized once (RX-308): a flat arena and an index, so a
+// response of thousands of positions and hundreds of alternatives each owns one string per distinct token, not one per
+// occurrence. Bytes are kept as the tokenizer returned them (invalid UTF-8 included): the serializer replaces invalid
+// sequences as it escapes.
+class ScoreTokenTexts {
+public:
+    // Stores the token's bytes (a token added again takes the new bytes).
+    void set(infernix::TokenId id, std::string_view bytes);
+    [[nodiscard]] bool contains(infernix::TokenId id) const { return index_.contains(id); }
+    // The token's bytes; std::out_of_range when it was never added.
+    [[nodiscard]] std::string_view at(infernix::TokenId id) const;
+    [[nodiscard]] std::size_t size() const noexcept { return index_.size(); }
+    [[nodiscard]] std::size_t bytes() const noexcept { return arena_.size(); }
+    void reserve(std::size_t tokens) { index_.reserve(tokens); }
+
+private:
+    struct Span {
+        std::size_t offset = 0;
+        std::size_t length = 0;
+    };
+    std::unordered_map<infernix::TokenId, Span> index_;
+    std::string arena_;
 };
 
-struct ScoredPosition {
-    infernix::TokenId id = 0;
-    std::string text;
-    float logprob = 0.0F;
-    std::vector<ScoredAlternative> top; // descending
-};
-
+// POST /v1/score's result, flat as Engine::score_tokens returns it (RX-308): the response is serialized one position at
+// a time from these arrays, with no per-position objects in between.
 struct ScoreOutcome {
     bool chat_template_applied = false;
     // The template's thinking switch as rendered; unset without a template.
     std::optional<bool> enable_thinking;
     std::uint32_t top_k            = 0;
     std::uint32_t prompt_tokens    = 0;
-    std::vector<ScoredPosition> positions;
+    // One entry per scored position: the continuation's token and its log-probability.
+    std::vector<infernix::TokenId> target_ids;
+    std::vector<float> logprobs;
+    // top_k entries per position, position-major, each position's descending.
+    std::vector<infernix::TokenId> top_ids;
+    std::vector<float> top_logprobs;
+    // The bytes of every token the response names (the targets and the alternatives).
+    ScoreTokenTexts texts;
     // ScoreRequest::hidden_states: [layers][hidden_size] layer-major (ScoreResult::hidden_states); empty otherwise.
     std::vector<float> hidden_states;
     std::uint32_t hidden_state_layers = 0;
@@ -74,7 +96,10 @@ struct ScoreOutcome {
 // out-of-range top_k is a 400, never a narrowed answer.
 [[nodiscard]] ScoreRequest parse_score_request(const RequestJson& body);
 
-[[nodiscard]] RequestJson make_score_response(const std::string& model, const ScoreOutcome& outcome);
+// The response body, written one position at a time into one buffer (RX-308): compact JSON with invalid UTF-8
+// replaced, token strings escaped once per distinct token. Throws std::logic_error when the outcome's arrays disagree
+// with its position count and top_k.
+[[nodiscard]] std::string serialize_score_response(const std::string& model, const ScoreOutcome& outcome);
 
 // POST /v1/score's turn (GenerationService::score): the scoring Engine runs one call at a time, so requests wait here
 // in arrival order, where one whose client disconnects or that outlives --pending-timeout-ms still gives up. A score
