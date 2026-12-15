@@ -19,6 +19,7 @@ infernix_add_op_bench(infernix_gdn_replay_bench SOURCES "${CMAKE_CURRENT_LIST_DI
 infernix_add_op_bench(infernix_rope_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/rope_bench.cu")
 infernix_add_op_bench(infernix_rmsnorm_rope_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/rmsnorm_rope_bench.cu")
 infernix_add_op_bench(infernix_add_bias_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/add_bias_bench.cu")
+infernix_add_op_bench(infernix_bias_residual_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/bias_residual_add_bench.cu")
 infernix_add_op_bench(infernix_gelu_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gelu_bench.cu")
 infernix_add_op_bench(infernix_layer_norm_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/layer_norm_bench.cu")
 infernix_add_op_bench(infernix_vision_pos_embed_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/vision_pos_embed_bench.cu")

@@ -1,5 +1,6 @@
 set(infernix_op_tests
   add_bias
+  bias_residual_add
   gelu
   silu_mul
   residual_add
@@ -34,6 +35,7 @@ set(infernix_op_tests
   ple
   loop)
 set(infernix_op_family_add_bias elementwise)
+set(infernix_op_family_bias_residual_add elementwise)
 set(infernix_op_family_gelu elementwise)
 set(infernix_op_family_silu_mul elementwise)
 set(infernix_op_family_residual_add elementwise)

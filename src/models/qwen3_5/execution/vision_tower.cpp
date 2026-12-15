@@ -4,10 +4,10 @@
 #include "core/nvtx.h"
 #include "models/qwen3_5/execution/vision_weight_stream.h"
 #include "infernix/ops/add_bias.h"
+#include "infernix/ops/bias_residual_add.h"
 #include "infernix/ops/gelu.h"
 #include "infernix/ops/layer_norm.h"
 #include "infernix/ops/linear.h"
-#include "infernix/ops/residual_add.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/softmax_attention.h"
 #include "infernix/ops/vision_patches.h"
@@ -123,8 +123,7 @@ void vision_layer(DeviceExecutionView execution, const VisionConfig& config, con
         }
         Tensor projected(buffers.qkv.data, DType::BF16, {H, patches});
         project(attended, block.output, projected, buffers.projection_scratch, stream);
-        ops::add_bias(block.output_bias, projected, stream);
-        ops::residual_add(projected, x, stream);
+        ops::bias_residual_add(projected, block.output_bias, x, stream);
     }
     {
         nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, 0);
@@ -138,8 +137,7 @@ void vision_layer(DeviceExecutionView execution, const VisionConfig& config, con
         ops::add_bias(block.fc1_bias, up, stream);
         ops::gelu(up, ops::GeluMode::Tanh, stream);
         project(up, block.fc2, down, buffers.down_scratch, stream);
-        ops::add_bias(block.fc2_bias, down, stream);
-        ops::residual_add(down, x, stream);
+        ops::bias_residual_add(down, block.fc2_bias, x, stream);
     }
 }
 
