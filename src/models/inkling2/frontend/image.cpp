@@ -74,12 +74,12 @@ ImageCells image_cells(std::int32_t width, std::int32_t height, const VisionConf
     return out;
 }
 
-MediaGeometry image_geometry(const OwnedMedia& media) {
+MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint) {
     if (media.kind != MediaKind::Image) {
         throw RequestError(RequestErrorKind::InvalidMedia, "Inkling 2 takes images, not video");
     }
     try {
-        const media::decode::ImageInfo info = media::decode::inspect_image(media.bytes, decode_policy({}));
+        const media::decode::ImageInfo info = media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
         return {info.width, info.height};
     } catch (const media::decode::Error& error) {
         refuse(error);

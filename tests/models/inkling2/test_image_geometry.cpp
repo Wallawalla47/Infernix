@@ -1,0 +1,86 @@
+// Inkling 2's image geometry probe (frontend/image.h): its checkpoint runs through the decoder's JPEG scanline and
+// native PNG chunk walks, so a cancellation after the caller's own per-image check stops the probe (candidates RX-423),
+// and an unthrowing checkpoint leaves the geometry as the uncontrolled call's (CPU only).
+
+#include "models/inkling2/frontend/image.h"
+
+#include "fixtures/media/jpeg.h"
+
+#include <cstdint>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "png_fixtures_generated.h"
+
+namespace {
+
+namespace ink = infernix::models::inkling2;
+
+struct Cancelled {};
+
+std::vector<std::uint8_t> decode_base64(std::string_view text) {
+    static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::vector<std::uint8_t> out;
+    std::uint32_t buffer = 0;
+    int bits             = 0;
+    for (const char c : text) {
+        const auto at = alphabet.find(c);
+        if (at == std::string::npos) { continue; }
+        buffer = (buffer << 6) | static_cast<std::uint32_t>(at);
+        if ((bits += 6) >= 8) { out.push_back(static_cast<std::uint8_t>((buffer >> (bits -= 8)) & 0xFF)); }
+    }
+    return out;
+}
+
+void require(bool ok, const std::string& what) {
+    if (!ok) { throw std::runtime_error(what); }
+}
+
+infernix::OwnedMedia image_of(std::vector<std::uint8_t> bytes) {
+    infernix::OwnedMedia media;
+    media.kind  = infernix::MediaKind::Image;
+    media.bytes = std::move(bytes);
+    return media;
+}
+
+void check_probe(const char* name, const infernix::OwnedMedia& media, int width, int height) {
+    // The uncontrolled call and a counting checkpoint give the same geometry; the probe reads the checkpoint more than
+    // once (the entry's, then the walk's).
+    const infernix::MediaGeometry plain = ink::image_geometry(media);
+    require(plain.width == width && plain.height == height, std::string(name) + ": geometry");
+    int reads = 0;
+    const infernix::MediaGeometry counted = ink::image_geometry(media, [&] { ++reads; });
+    require(counted.width == width && counted.height == height, std::string(name) + ": geometry under a checkpoint");
+    require(reads >= 3, std::string(name) + ": the probe walk reads the checkpoint (" + std::to_string(reads) + ")");
+
+    // A cancellation raised after the entry's check (the second read) ends the probe.
+    int seen = 0;
+    try {
+        (void)ink::image_geometry(media, [&] {
+            if (++seen == 2) { throw Cancelled{}; }
+        });
+        throw std::runtime_error(std::string(name) + ": a cancellation inside the probe was ignored");
+    } catch (const Cancelled&) {}
+    require(seen == 2, std::string(name) + ": the probe stopped at the cancelling read");
+}
+
+} // namespace
+
+int main() {
+    try {
+        const auto& jpeg = jpeg_fixtures::cases[0];
+        check_probe("jpeg", image_of(decode_base64(jpeg.encoded)), jpeg.width, jpeg.height);
+#ifdef INFERNIX_MEDIA_NATIVE_PNG
+        check_probe("png", image_of({std::begin(png_rgb8), std::end(png_rgb8)}), 4, 2);
+#endif
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << "\n";
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}

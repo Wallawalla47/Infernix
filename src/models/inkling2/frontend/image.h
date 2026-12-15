@@ -42,7 +42,8 @@ struct ImageCells {
 [[nodiscard]] ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config, std::uint32_t max_cells,
                                            const std::function<void()>& checkpoint = {});
 
-// The geometry of an image without decoding its pixels.
-[[nodiscard]] MediaGeometry image_geometry(const OwnedMedia& media);
+// The geometry of an image without decoding its pixels; `checkpoint` (it may throw) runs through the probe's chunk and
+// scanline walk.
+[[nodiscard]] MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint = {});
 
 } // namespace infernix::models::inkling2

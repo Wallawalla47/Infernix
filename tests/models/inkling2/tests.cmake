@@ -36,6 +36,11 @@ infernix_add_test(infernix_inkling2_frontend_real_test GPU
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_inkling2_frontend_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The image geometry probe's checkpoint through the JPEG scanline and PNG chunk walks (CPU only).
+infernix_add_test(infernix_inkling2_image_geometry_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_image_geometry.cpp"
+  LIBRARIES infernix_model_runtime infernix_media_decode)
+
 # The constrained route (content constraints, tool policies, both) through the frontend and the output session: seeded
 # walks over the masks end in the declared language, refusals, and the masks' cost (CPU only); skips without
 # INFERNIX_TEST_INKLING_TOKENIZER_DIR.

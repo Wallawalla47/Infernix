@@ -463,6 +463,35 @@ int main() {
             parts.insert(parts.begin(), {.kind = infernix::MessagePartKind::Media, .media = media_of(0)}); // 2 x 3 cells
             parts.push_back({.text = "and <|unused_200054|> typed"});
             parts.push_back({.kind = infernix::MessagePartKind::Media, .media = media_of(1)}); // 2 x 5 cells
+            // Candidates RX-423: a cancellation read after the per-image check also stops the geometry probe (the
+            // control reaches the decoder's checkpoints). The checks an image adds are counted against the same prompt
+            // with its image left out; the last one of the image's own is a probe checkpoint.
+            {
+                int checks = 0;
+                int stop_at = 0;
+                const infernix::PreparationControl counting{
+                    .deadline     = {},
+                    .cancellation = infernix::CancellationView([&] { return ++checks == stop_at; })};
+                PromptInput one = question;
+                one.messages.back().parts.insert(one.messages.back().parts.begin(),
+                                                 {.kind = infernix::MessagePartKind::Media, .media = media_of(0)});
+                const std::uint32_t full = seeing.count_tokens(one, counting);
+                const int with_image     = checks;
+                checks                   = 0;
+                (void)seeing.count_tokens(question, counting);
+                const int without = checks;
+                check(with_image - without >= 3, "the geometry probe reads the preparation control (RX-423)");
+                checks = 0, stop_at = with_image;
+                bool cancelled = false;
+                try {
+                    (void)seeing.count_tokens(one, counting);
+                } catch (const infernix::RequestError& error) {
+                    cancelled = error.kind() == infernix::RequestErrorKind::Cancelled;
+                }
+                check(cancelled, "a cancellation inside the geometry probe stops count_tokens (RX-423)");
+                checks = 0, stop_at = 0;
+                check(seeing.count_tokens(one, counting) == full, "an uncancelled control gives the same count (RX-423)");
+            }
             const ink::PreparedPrompt prepared = seeing.prepare(pictures);
             const auto ids                     = prepared.token_ids();
             const TokenId image_token          = tokenizer->find_added_token("<|unused_200054|>")->id;

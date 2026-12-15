@@ -302,7 +302,9 @@ struct Frontend::Impl {
         std::vector<std::int32_t> out;
         for (const OwnedMedia* item : media) {
             check_control(control, "image geometry");
-            const MediaGeometry g = image_geometry(*item);
+            const MediaGeometry g = image_geometry(
+                *item, control == nullptr ? std::function<void()>{}
+                                          : std::function<void()>([control] { check_control(control, "image geometry"); }));
             const ImageCells c    = image_cells(g.width, g.height, *vision, max_cells, item->image_max_long_side);
             if (c.over_budget && item->image_resize_policy == ImageResizePolicy::RejectOversized) {
                 throw RequestError(RequestErrorKind::MediaBudgetExceeded,
