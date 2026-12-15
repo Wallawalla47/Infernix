@@ -181,6 +181,14 @@ void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::f
         if (mass > 1.0 + kTopMassOvershoot) {
             refuse("the top tokens' probabilities sum to " + std::to_string(mass) + ", above 1");
         }
+        // The target is one token, so it cannot be more probable than the recorded winner (candidates RX-413). The
+        // target's id is not stored, so this is the whole check; the allowance is the log-probability one
+        // (kLogProbabilityOvershoot): both scores are FP32 roundings of a logit minus a log-sum-exp, and a tied
+        // winner may differ in the last places.
+        if (static_cast<double>(window.target_logprobs[row]) > static_cast<double>(scores[0]) + kLogProbabilityOvershoot) {
+            refuse("the target log-probability " + std::to_string(window.target_logprobs[row]) +
+                   " is above the most probable token's " + std::to_string(scores[0]));
+        }
         ids.assign(top, top + top_k);
         std::sort(ids.begin(), ids.end());
         if (const auto repeat = std::adjacent_find(ids.begin(), ids.end()); repeat != ids.end()) {
@@ -247,6 +255,16 @@ PositionDivergence position_divergence(std::span<const float> reference_logprobs
                                        float reference_target, float evaluated_target) {
     if (reference_logprobs.empty() || reference_logprobs.size() != evaluated_logprobs.size()) {
         throw std::logic_error("divergence needs one evaluated log-probability per top token");
+    }
+    // The two targets obey the same rule as the top scores (candidates RX-412): a finite impossible or NaN target
+    // otherwise became a spurious or NaN change in NLL beside a correct KL.
+    if (!is_valid_logprob(reference_target)) {
+        throw std::runtime_error("divergence received an invalid reference target log-probability " +
+                                 std::to_string(reference_target));
+    }
+    if (!is_valid_logprob(evaluated_target)) {
+        throw std::runtime_error("divergence received an invalid evaluated target log-probability " +
+                                 std::to_string(evaluated_target));
     }
     double kl             = 0.0;
     double reference_mass = 0.0;

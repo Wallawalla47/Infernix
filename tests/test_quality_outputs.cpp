@@ -8,11 +8,13 @@
 //    naming one file, and unrelated files.
 // 3. ReferenceReader's row checks (candidates RX-74): close ties read unchanged; a NaN target, a repeated id, an
 //    inverted score order, a negative id and a bad row late in a later window are refused naming the window and
-//    position.
+//    position; a target more probable than the recorded winner is refused (RX-413), and the divergence refuses an
+//    invalid target on either side (RX-412).
 
 #include "output_paths.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -143,7 +145,7 @@ fs::path rows_reference(const fs::path& dir, const std::string& name, std::uint3
     for (std::uint32_t w = 0; w < windows; ++w) {
         ReferenceWindow row{.stream_index = w, .target_begin = 1, .target_end = 1 + positions, .input_hash = 7};
         for (std::uint64_t p = 0; p < positions; ++p) {
-            row.target_logprobs.push_back(-1.0F);
+            row.target_logprobs.push_back(-1.5F);
             row.top_ids.insert(row.top_ids.end(), {10, 11, 12});
             row.top_logprobs.insert(row.top_logprobs.end(), {-1.25F, -1.25F, -2.0F});
         }
@@ -220,6 +222,37 @@ void reference_rows() {
             (void)position_divergence(impossible, fine, true, -0.25F, -1.0F);
         } catch (const std::runtime_error&) { divergence_refused = true; }
         require(divergence_refused, "the divergence of top probabilities summing above 1 is refused");
+    }
+    // RX-413: a target more probable than the recorded winner (0.8 against 0.4, runner-up 0.3) is refused naming the
+    // position; a coherent target, a target tied with the winner and one inside the rounding allowance read.
+    const auto winner = [](ReferenceWindow& w) { w.top_logprobs = {std::log(0.4F), std::log(0.3F), -3.0F}; };
+    refused_late(rows_reference(dir.path, "outrank.ref", 1, 1, 0,
+                                [&](ReferenceWindow& w) {
+                                    winner(w);
+                                    w.target_logprobs[0] = std::log(0.8F);
+                                }),
+                 1, "window 0 position 1: the target log-probability", "a target more probable than the winner");
+    for (const float target : {std::log(0.2F), std::log(0.4F), std::log(0.4F) + 5.0e-4F}) {
+        ReferenceReader reader(rows_reference(dir.path, "coherent.ref", 1, 1, 0, [&](ReferenceWindow& w) {
+            winner(w);
+            w.target_logprobs[0] = target;
+        }));
+        require(reader.next().target_logprobs[0] == target, "a target not above the winner reads");
+        reader.finish();
+    }
+    // RX-412: position_divergence applies the target rule to both targets, whichever side is bad.
+    {
+        const std::array<float, 2> top{-1.0F, -2.0F};
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        require(position_divergence(top, top, true, -1.0F, -1.0F).delta_nll == 0.0, "valid targets give a zero change");
+        for (const float bad : {0.25F, nan, std::numeric_limits<float>::infinity()}) {
+            refused([&] { (void)position_divergence(top, top, true, bad, -1.0F); }, "invalid reference target",
+                    "a bad reference target");
+            refused([&] { (void)position_divergence(top, top, true, -1.0F, bad); }, "invalid evaluated target",
+                    "a bad evaluated target");
+        }
+        require(position_divergence(top, top, true, 1.0e-7F, -1.0F).delta_nll > 0.0,
+                "a target FP32 rounding puts just above 0 is used as it is");
     }
     // RX-362: bytes after the end marker are refused by finish() and by the try_next iteration (certify's reader),
     // told apart from a missing marker; a clean file and an early stop still read.

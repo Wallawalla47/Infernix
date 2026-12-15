@@ -670,6 +670,18 @@ struct RowWriter {
             << (d.top1_match ? 0 : 1) << ',' << d.delta_nll << '\n';
         ++rows;
     }
+    // The divergence of one position, a refusal naming the window and position (candidates RX-412).
+    static perplexity::PositionDivergence divergence(std::uint32_t window, std::uint64_t position,
+                                                     std::span<const float> reference_top,
+                                                     std::span<const float> evaluated_top, bool top1,
+                                                     float reference_target, float evaluated_target) {
+        try {
+            return perplexity::position_divergence(reference_top, evaluated_top, top1, reference_target, evaluated_target);
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("window " + std::to_string(window) + " position " + std::to_string(position) + ": " +
+                                     error.what());
+        }
+    }
     void finish() {
         out.flush();
         const bool written = static_cast<bool>(out);
@@ -719,7 +731,8 @@ int run_reference(const Options& options) {
                 window.tokens, 1, infernix::ScoreOptions{.top_k = kTop, .candidates_per_position = kTop, .candidates = base.top_ids});
             for (std::size_t r = 0; r < scored.logprobs.size(); ++r) {
                 compare_rows->add(window.index, -1, r + 1,
-                                  perplexity::position_divergence(
+                                  RowWriter::divergence(
+                                      window.index, r + 1,
                                       std::span<const float>(base.top_logprobs.data() + r * kTop, kTop),
                                       std::span<const float>(scored.candidate_logprobs.data() + r * kTop, kTop),
                                       top1_agrees(scored.top_ids[r * kTop], base.top_ids[r * kTop],
@@ -957,10 +970,10 @@ int run_prefill(const Options& options) {
             const std::span<const float> reference_top(ref.top_logprobs.data() + r * kTop, kTop);
             const std::span<const float> evaluated(scored.candidate_logprobs.data() + r * kTop, kTop);
             rows.add(windows[w].index, -1, r + 1,
-                     perplexity::position_divergence(reference_top, evaluated,
-                                                     top1_agrees(scored.top_ids[r], ref.top_ids[r * kTop], evaluated[0],
-                                                                 scored.top_logprobs[r]),
-                                                     ref.target_logprobs[r], scored.logprobs[r]));
+                     RowWriter::divergence(windows[w].index, r + 1, reference_top, evaluated,
+                                           top1_agrees(scored.top_ids[r], ref.top_ids[r * kTop], evaluated[0],
+                                                       scored.top_logprobs[r]),
+                                           ref.target_logprobs[r], scored.logprobs[r]));
         }
         std::cerr << "prefill window " << w + 1 << "/" << windows.size() << '\n';
     }
@@ -1122,8 +1135,9 @@ int run_decode(const Options& options) {
             // top1_agrees without ids: the step reports log-probabilities only (the observed list is the reference's).
             const bool top1 = !draw.observed_logprobs.empty() && draw.observed_logprobs[0] >= draw.top_logprob;
             rows.add(windows[segment.window].index, segment.index, segment.start + k,
-                     perplexity::position_divergence(reference_top, draw.observed_logprobs, top1, ref.target_logprobs[row],
-                                                     static_cast<float>(std::log(std::max(static_cast<double>(draw.mass), 1.0e-37)))));
+                     RowWriter::divergence(windows[segment.window].index, segment.start + k, reference_top,
+                                           draw.observed_logprobs, top1, ref.target_logprobs[row],
+                                           static_cast<float>(std::log(std::max(static_cast<double>(draw.mass), 1.0e-37)))));
         }
     }
     rows.finish();

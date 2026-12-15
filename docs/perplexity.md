@@ -183,7 +183,10 @@ perplexity = exp(mean_nll)
 A scored log-probability must be finite and not above 0 by more than 1e-3: FP32 rounding can put a
 log-probability a few units in the last place above 0, which is used as it is, but anything larger is no
 probability and the run stops with an error naming it, rather than reporting an NLL below 0 or a perplexity
-below 1 (candidates RX-361). The same tolerance applies to the rows of a `--kl-reference` file. `mean_nll` is
+below 1 (candidates RX-361). The same tolerance applies to the rows of a `--kl-reference` file and to both target log-probabilities of
+every divergence (the reference's and the evaluated one; candidates RX-412). A reference row whose target is
+more probable than its recorded top-1 token by more than the same 1e-3 in log-probability is refused too,
+since a single token cannot outrank the most probable one (candidates RX-413). `mean_nll` is
 the log-perplexity and is always finite. When `exp(mean_nll)` exceeds the largest double (`mean_nll` above
 about 709.78) the report has `"perplexity": null` and `"perplexity_overflow": true` beside the finite
 `mean_nll` (in every aggregate: overall, stream, domain and window), and the console shows `inf`
