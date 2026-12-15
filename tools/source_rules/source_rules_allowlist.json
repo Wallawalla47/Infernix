@@ -22,6 +22,8 @@
     {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/frontend/prepared_prompt.h", "reason": "frontend"},
     {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/execution/vision_tower.h", "reason": "vision"},
     {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/execution/vision_weight_stream.h", "reason": "vision"},
-    {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/program/vision_control.h", "reason": "vision"}
+    {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/program/vision_control.h", "reason": "vision"},
+    {"file": "src/models/qwen4/program/vision_window.h", "include": "models/qwen3_5/config.h", "reason": "vision"},
+    {"file": "src/models/qwen4/program/vision_window.h", "include": "models/qwen3_5/execution/vision_tower.h", "reason": "vision"}
   ]
 }

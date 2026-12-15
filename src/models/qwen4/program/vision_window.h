@@ -8,6 +8,9 @@
 // workspace in one admission step; placement L lends one run of frames for handoff and pass and
 // runs the pass in steps of several layers, so other lanes keep decoding between them.
 
+#include "models/qwen3_5/config.h"
+#include "models/qwen3_5/execution/vision_tower.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -26,7 +29,16 @@ struct VisionWindowItem {
     std::uint32_t token_begin = 0, token_end = 0; // the item's visual tokens [begin, end) of the prompt
     std::uint32_t patches     = 0;                // P_i
     std::uint32_t merged      = 0;                // V_i = P_i / merge^2
+    // Query-key pairs the tower's attention scores in each layer: it runs per temporal group, so a video of G
+    // groups of S spatial patches costs G * S^2 = P * S pairs (vision_attention_pairs), a still P^2.
+    std::uint64_t attention_pairs = 0;
 };
+
+// G independent temporal groups of S spatial patches: G * S^2 pairs (a still is one group).
+[[nodiscard]] constexpr std::uint64_t vision_attention_pairs(std::uint64_t temporal_groups,
+                                                             std::uint64_t spatial_patches) noexcept {
+    return temporal_groups * spatial_patches * spatial_patches;
+}
 
 struct VisionWindowPlan {
     std::vector<std::uint32_t> items; // indices of the encoded items (token_end > reused)
@@ -50,8 +62,25 @@ struct VisionWindowPlan {
                                                   std::size_t work_capacity, std::uint64_t frame_bytes,
                                                   std::uint32_t out, std::uint32_t hidden, std::uint32_t depth);
 
-// The estimated tower time of items with these patch counts.
-[[nodiscard]] double vision_seconds(std::span<const std::uint32_t> patches, std::uint32_t hidden);
+// The estimated tower time of items with these patch counts and attention pairs (per layer; `depth` layers).
+[[nodiscard]] double vision_seconds(std::uint64_t patches, std::uint64_t attention_pairs, std::uint32_t hidden,
+                                    std::uint32_t depth);
+
+// The largest pass arena (plan_vision_pass bytes) any prompt the frontend admits can need: items of at most
+// `item_tokens` merged tokens whose sum is at most `aggregate_tokens`. Each item keeps a residual and position ids
+// (each allocation aligned) for the whole pass and the largest item sizes the stage scratch, so the worst mix is one
+// item of the cap beside one-token items filling the aggregate (the dearest alignment per token).
+[[nodiscard]] std::size_t vision_pass_bound(const qwen3_5::VisionConfig& config,
+                                            const qwen3_5::execution::VisionPassGeometry& geometry,
+                                            std::uint64_t item_tokens, std::uint64_t aggregate_tokens);
+
+// The resident encode window for that mix: the handoff of `aggregate_tokens` (256-byte aligned, `out` wide BF16
+// columns), then `staging_bytes` (an offloaded tower's aligned staging) and vision_pass_bound. It covers every
+// plan_vision_window lease_bytes of an admissible mix.
+[[nodiscard]] std::uint64_t resident_vision_window_bound(const qwen3_5::VisionConfig& config,
+                                                         const qwen3_5::execution::VisionPassGeometry& geometry,
+                                                         std::uint32_t out, std::uint64_t staging_bytes,
+                                                         std::uint64_t item_tokens, std::uint64_t aggregate_tokens);
 
 // The visual tokens of a lane: every encoded item's visual token positions, ascending; handoff
 // column c holds the embedding of token visual[c].

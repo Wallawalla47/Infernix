@@ -25,10 +25,15 @@ std::shared_ptr<const VisionAdmission> ProgramImpl::plan_vision(const qwen3_5::P
     items.reserve(out->control.items.size());
     for (std::size_t i = 0; i < out->control.items.size(); ++i) {
         const auto& plan = out->control.items[i];
-        items.push_back({.token_begin = plan.token_begin,
-                         .token_end   = plan.token_end,
-                         .patches     = static_cast<std::uint32_t>(prompt.vision_items[i].patch_count),
-                         .merged      = static_cast<std::uint32_t>(plan.merged_count)});
+        // The tower attends within each temporal group (a still is one group of its h x w patches).
+        const auto& grid = prompt.vision_items[i].grid;
+        items.push_back({.token_begin     = plan.token_begin,
+                         .token_end       = plan.token_end,
+                         .patches         = static_cast<std::uint32_t>(prompt.vision_items[i].patch_count),
+                         .merged          = static_cast<std::uint32_t>(plan.merged_count),
+                         .attention_pairs = vision_attention_pairs(static_cast<std::uint64_t>(grid.temporal),
+                                                                   static_cast<std::uint64_t>(grid.height) *
+                                                                       static_cast<std::uint64_t>(grid.width))});
     }
     // The pass encodes only the items ending past the reused prefix.
     std::vector<std::size_t> patches;

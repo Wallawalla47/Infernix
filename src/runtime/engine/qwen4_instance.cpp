@@ -22,6 +22,7 @@
 #include "runtime/expert_offload/memory_plan.h"
 #include "models/qwen4/program/fast_paths.h"
 #include "models/qwen4/program/ngram_volume.h"
+#include "models/qwen4/program/vision_window.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/expert_offload/vram_monitor.h"
 #include "models/registry.h"
@@ -158,7 +159,8 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
             .loop_fixed_depth         = !options.loop_adapter_path.empty()};
 }
 
-std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::uint32_t max_context);
+std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::uint32_t max_context,
+                                     std::uint32_t vision_max_merged_tokens);
 
 // What a start's allocations take of free VRAM before the expert frames (planned_offload_start_device_bytes): those it
 // makes apart before its Program (`beside`: the weights', the 8-bit parent copies, the adapters'), the Program's block
@@ -240,7 +242,9 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         trial.max_context                       = context;
         if (kv_follows) { trial.kv_capacity_tokens = context; }
         // A resident Program's vision window grows with the context below 32,768 tokens, as the start sizes it.
-        if (program_options.resident_experts) { trial.resident_vision_window_bytes = resident_vision_window(load, context); }
+        if (program_options.resident_experts) {
+            trial.resident_vision_window_bytes = resident_vision_window(load, context, options.vision_max_merged_tokens);
+        }
         return models::qwen4::Program::plan_device(trial, config, public_tokens);
     };
     const auto fits = [&](std::uint32_t context) {
@@ -424,15 +428,30 @@ bool resident_expert_banks(const EngineOptions& options, const models::qwen4::Lo
 // A resident Program's Vision encode window at a context (design §15B): the handoff of a prompt's aggregate vision
 // envelope, the pass of the largest item the frontend admits, and an offloaded tower's staging, from the vision linears
 // as they will run; nothing without a tower. No item or prompt holds more visual tokens than the context.
-std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::uint32_t max_context) {
+std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::uint32_t max_context,
+                                     std::uint32_t vision_max_merged_tokens) {
     const auto geometry = plan.vision_pass_geometry();
     if (!geometry) { return 0; }
-    const std::uint64_t item_tokens = std::min<std::uint64_t>(models::qwen3_5::kMaximumVisionItemTokens, max_context);
-    const std::size_t largest[]     = {static_cast<std::size_t>(item_tokens * models::qwen3_5::kRawPatchesPerVisionToken)};
-    const std::uint64_t pass = models::qwen3_5::execution::plan_vision_pass(*plan.config().vision, *geometry, largest).bytes;
+    // The frontend's item cap (--vision-max-merged, 0 = the compiled limit) and aggregate envelope, each within the context.
+    const std::uint64_t compiled    = models::qwen3_5::kMaximumVisionItemTokens;
+    const std::uint64_t capped      = vision_max_merged_tokens == 0 ? compiled
+                                                                    : std::min<std::uint64_t>(compiled, vision_max_merged_tokens);
+    const std::uint64_t item_tokens = std::min<std::uint64_t>(capped, max_context);
     const std::uint64_t tokens  = std::min<std::uint64_t>(models::qwen3_5::kMaximumPromptVisionTokens, max_context);
-    const std::uint64_t handoff = (2ULL * plan.config().text.hidden_size * tokens + 255) / 256 * 256;
-    return handoff + models::qwen3_5::execution::vision_staging_align(plan.vision_staging_bytes()) + pass;
+    const std::uint64_t staging = models::qwen3_5::execution::vision_staging_align(plan.vision_staging_bytes());
+    const std::uint32_t out     = plan.config().text.hidden_size;
+    // What an admissible mix of items can need (candidates RX-86): every encoded item's residual and positions beside
+    // the largest item's stage scratch, so a smaller --vision-max-merged reserves less (and leaves the KV the rest).
+    // The single-item window stays the ceiling: at the compiled 16,384-token cap the bound is 148 MiB more on the 35B,
+    // which every start (text alone included) would take from the KV for one mix, two 16,384-token items in a prompt,
+    // that the window refuses cleanly instead (design §15B).
+    const std::uint64_t bound =
+        models::qwen4::resident_vision_window_bound(*plan.config().vision, *geometry, out, staging, item_tokens, tokens);
+    const std::size_t largest[] = {static_cast<std::size_t>(std::min<std::uint64_t>(compiled, max_context) *
+                                                            models::qwen3_5::kRawPatchesPerVisionToken)};
+    const std::uint64_t single  = (2ULL * out * tokens + 255) / 256 * 256 + staging +
+                                  models::qwen3_5::execution::plan_vision_pass(*plan.config().vision, *geometry, largest).bytes;
+    return std::min(bound, single);
 }
 } // namespace
 
@@ -687,7 +706,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.cpu_expert_jobs   = 0;
         program_options.cpu_assist_jobs   = 0;
         program_options.packed_embedding  = plan.packed_embedding();
-        program_options.resident_vision_window_bytes = resident_vision_window(plan, options.max_context);
+        program_options.resident_vision_window_bytes = resident_vision_window(plan, options.max_context, options.vision_max_merged_tokens);
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the
     // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and rounds of
@@ -1106,7 +1125,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             models::qwen4::ProgramOptions trial = program_options;
             trial.max_context                       = context;
             trial.kv_capacity_tokens                = explicit_kv ? options.kv_capacity.explicit_tokens : context;
-            trial.resident_vision_window_bytes      = resident_vision_window(plan, context);
+            trial.resident_vision_window_bytes      = resident_vision_window(plan, context, options.vision_max_merged_tokens);
             return models::qwen4::Program::plan_device(trial, plan.config(), plan.public_token_count());
         };
         const auto fits = [&](std::uint32_t context) {
@@ -1123,7 +1142,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         options.max_context                          = *found;
         program_options.max_context                  = *found;
         program_options.kv_capacity_tokens           = explicit_kv ? options.kv_capacity.explicit_tokens : *found;
-        program_options.resident_vision_window_bytes = resident_vision_window(plan, *found);
+        program_options.resident_vision_window_bytes = resident_vision_window(plan, *found, options.vision_max_merged_tokens);
         // At the ceiling: the native positions (Qwen4-35B-A3B's 1,048,576 already are the engine's most, which no
         // YaRN factor raises) or the ones a YaRN factor adds to a shorter native context.
         const auto& text       = plan.config().text;

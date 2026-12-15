@@ -5455,7 +5455,9 @@ IoLayout: ids | positions | rope [3·columns_] | block_rope [3·lanes] | slots |
 
 Items to encode are those with `token_end > reused`, and a window is always **one** pass. Window
 bytes `W_ws = (offload ? staging 135,886,912 : 0) + pass_bytes`, handoff `5,120·V_encoded` B,
-estimated GPU time `t = Σ_i [842 MFLOP·P_i / R_gemm + 27·4·P_i²·1152 / R_attn]`, at least 32.5 ms
+estimated GPU time `t = Σ_i [842 MFLOP·P_i / R_gemm + depth·4·A_i·1152 / R_attn]`, with `A_i` the
+item's attention pairs (a still `P_i²`; a video of `G` temporal groups of `S` spatial patches
+`G·S²`, as the tower attends per group; `vision_attention_pairs`), at least 32.5 ms
 with offload (`R_gemm`, `R_attn` measured in VM2, documented in code). Two placements:
 
 - **W (workspace).** If `W_ws ≤ work_capacity_` and `t ≤ kVisionStepSeconds`, the whole window is

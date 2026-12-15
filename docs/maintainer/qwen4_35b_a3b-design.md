@@ -1690,8 +1690,15 @@ Follows `docs/maintainer/op-development.md`:
     `--max-context auto` therefore leave room for it, and `Engine::plan` reports it.
   - **Size.**
     - The handoff of the 32,768-token aggregate envelope (2 × 2,048 × 32,768 B = 128 MiB).
-    - The largest item's pass: 16,384 merged tokens = 65,536 patches.
-    - Both are capped by `--max-context`, since no item or prompt holds more visual tokens than the context.
+    - The pass of the worst admissible mix (`resident_vision_window_bound`): every encoded item keeps a residual and
+      position ids for the whole pass (each allocation 256-byte aligned) beside the stage scratch of the largest item,
+      so the worst mix is one item at the item cap (`--vision-max-merged`, at most 16,384 merged tokens = 65,536
+      patches) with one-token items filling the aggregate. The window the start allocates is the smaller of this and
+      the single-largest-item pass it reserved before (RX-86, 2026-12-14): a smaller item cap reserves less and leaves
+      the KV the rest (a 4,096 cap: 593.6 MiB instead of 954.5 on the 35B). At the default cap the bound would be
+      148 MiB more, taken from the KV of every start, text alone included, for one mix (two 16,384-token items in a
+      prompt) that the window refuses cleanly instead; the old size stays the ceiling.
+    - All are capped by `--max-context`, since no item or prompt holds more visual tokens than the context.
     - The offloaded tower's staging region when `--vision-offload on`.
   - **Computed before load.** The pass bytes come from the vision weights' stored formats, through a form of
     `plan_vision_pass` that takes the weight geometries rather than bound parameters. The Program then checks the
