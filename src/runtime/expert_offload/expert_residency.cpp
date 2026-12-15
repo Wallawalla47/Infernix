@@ -1206,8 +1206,12 @@ std::uint64_t ExpertResidency::lend_pitch() const noexcept { return pools_.empty
 
 std::uint64_t ExpertResidency::lend_capacity_bytes() const noexcept {
     if (pools_.empty()) { return 0; }
-    const Pool& pool = pools_[lend_pool()];
-    return static_cast<std::uint64_t>(pool.frames - pool.frames / 4) * pool.pitch;
+    // Over every pool, not the one lend_pool now ranks first by its free run: a lease in the largest pool must not
+    // lower the quote of what fits once it is returned.
+    std::vector<LendPoolShape> shapes;
+    shapes.reserve(pools_.size());
+    for (const Pool& pool : pools_) { shapes.push_back({pool.frames, pool.pitch}); }
+    return expert_offload::lend_capacity_bytes(shapes);
 }
 
 ExpertResidency::LendCapacity ExpertResidency::lend_capacity(std::uint32_t frames) const {
@@ -1249,6 +1253,7 @@ std::uint32_t ExpertResidency::apply_moves(Pool& pool, cudaStream_t compute) {
 ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStream_t compute,
                                                   std::span<const cudaStream_t> writers) {
     if (pools_.empty()) { throw std::logic_error("expert residency: no frames to lend"); }
+    if (lend_broken_) { throw std::runtime_error("expert residency: an earlier frame loan failed and could not be recovered"); }
     const std::size_t p = lend_pool();
     Pool& pool          = pools_[p];
     const auto count    = static_cast<std::uint32_t>((bytes + pool.pitch - 1) / pool.pitch);
@@ -1270,22 +1275,46 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStrea
     if (tier_ != nullptr) { stats_.shadows_at_loan = tier_->controller().shadow_count(); }
     const expert_cache::LfruPolicy::Admissible* first_victims = tier_ != nullptr ? &admissible_ : nullptr;
     stats_.lend_evictions += pool.controller->lend(*first, count, pool.commands, first_victims);
-    report_evictions(pool.commands);
-    sync_queue_pins();
-    auto* base                = pool.base();
-    const std::uint32_t moved = apply_moves(pool, compute);
-    stats_.lend_relocations += moved;
-    if (table_dirty_) { upload_table(compute); }
+    // The controller has marked the run lent: it is accounted for now (lent_frames), and the steps below either
+    // complete or return it (run_lend_steps), so a throw never leaves loaned frames without an owner.
+    FrameLease lease{static_cast<std::uint32_t>(p), *first, count,
+                     DeviceSpan{pool.base() + static_cast<std::size_t>(*first) * pool.pitch,
+                                static_cast<std::size_t>(count) * pool.pitch}};
+    stats_.lent_frames += count;
+    bool settled = false;
+    expert_cache::LendSteps steps;
+    steps.report = [&] { report_evictions(pool.commands); };
+    steps.pins   = [&] { sync_queue_pins(); };
+    steps.settle = [&] {
+        const std::uint32_t moved = apply_moves(pool, compute);
+        if (!settled) { stats_.lend_relocations += moved; }
+        settled = true;
+        if (table_dirty_) { upload_table(compute); }
+    };
     // The run's new user writes it only after the moves have read it, and after every round already
     // on `compute` that reads its evicted experts (a run of victims and free frames moves nothing,
     // so the fence does not depend on the moves).
-    if (!writers.empty()) {
+    steps.fence = [&] {
+        if (writers.empty()) { return; }
         CUDA_CHECK(cudaEventRecord(table_ready_, compute));
         for (const cudaStream_t writer : writers) { CUDA_CHECK(cudaStreamWaitEvent(writer, table_ready_, 0)); }
+    };
+    steps.give_back = [&] { give_back(lease, compute); };
+    bool unrecoverable = false;
+    try {
+        expert_cache::run_lend_steps(steps, unrecoverable);
+    } catch (const std::exception& error) {
+        if (!unrecoverable) { throw; }
+        // The run's frames and the device table could not be restored: not an error a request recovery can repair
+        // (RecoverableExecutionError), so the Engine stops (RX-350), and any later loan is refused.
+        lend_broken_ = true;
+        throw std::runtime_error(std::string("expert residency: a frame loan failed and could not be undone: ") +
+                                 error.what());
+    } catch (...) {
+        lend_broken_ = lend_broken_ || unrecoverable;
+        throw;
     }
-    stats_.lent_frames += count;
-    return {static_cast<std::uint32_t>(p), *first, count,
-            DeviceSpan{base + static_cast<std::size_t>(*first) * pool.pitch, static_cast<std::size_t>(count) * pool.pitch}};
+    return lease;
 }
 
 ExpertResidency::FrameLease ExpertResidency::split(FrameLease& lease, std::uint64_t head_bytes) const {

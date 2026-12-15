@@ -366,4 +366,21 @@ private:
     LfruPolicy::Step step_;
 };
 
+// The work that makes a run the controller has marked lent usable, in order (ExpertResidency::lend). From the moment
+// CacheController::lend returned the run is the lender's to account for: if a step throws, the run still has to end
+// consistent. `settle` (the evictions' and relocations' table writes, the moves, the table upload) and `pins` (the
+// tier's queue pins from the controller's queue) are repeatable; `report` (the tier hears the victims) is not.
+struct LendSteps {
+    std::function<void()> report;
+    std::function<void()> pins;
+    std::function<void()> settle;
+    std::function<void()> fence;     // the writers wait for the table and the moves
+    std::function<void()> give_back; // the run goes back to the cache (and its queued experts load into it)
+};
+// Runs the steps; when one throws, finishes what the device table needs (settle, so no frame is reused while a table
+// entry still points into it), gives the run back and rethrows. `unrecoverable` is then set when the lender's state
+// cannot be proven consistent: the tier heard only some victims, or the recovery itself failed; the lender then
+// refuses further loans.
+void run_lend_steps(const LendSteps& steps, bool& unrecoverable);
+
 } // namespace infernix::runtime::expert_offload::expert_cache

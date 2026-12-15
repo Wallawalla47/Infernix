@@ -3,6 +3,8 @@
 #include "core/host_memory.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <exception>
 
 namespace infernix::runtime::expert_offload {
 
@@ -66,7 +68,7 @@ void RamMonitor::set_waker(std::function<void()> wake) {
 }
 
 RamDecision RamMonitor::decide(std::uint64_t shrinkable, std::uint64_t growable) {
-    const std::uint64_t available = read_();
+    const std::uint64_t available = read_available();
     available_.store(available, std::memory_order_relaxed);
     std::lock_guard lock(mutex_);
     due_.store(false, std::memory_order_relaxed);
@@ -79,7 +81,7 @@ RamDecision RamMonitor::decide(std::uint64_t shrinkable, std::uint64_t growable)
 }
 
 std::uint64_t RamMonitor::measure() {
-    const std::uint64_t available = read_();
+    const std::uint64_t available = read_available();
     available_.store(available, std::memory_order_relaxed);
     return available;
 }
@@ -103,7 +105,7 @@ void RamMonitor::set_room(std::uint64_t shrinkable, std::uint64_t growable) {
 }
 
 bool RamMonitor::resized(bool hold, std::uint64_t shrinkable, std::uint64_t growable) {
-    const std::uint64_t available = read_();
+    const std::uint64_t available = read_available();
     available_.store(available, std::memory_order_relaxed);
     std::lock_guard lock(mutex_);
     // A growth that was due and took nothing was refused (the OS page-locks no more now, or the tier could not start
@@ -122,17 +124,42 @@ bool RamMonitor::resized(bool hold, std::uint64_t shrinkable, std::uint64_t grow
     return more;
 }
 
+// One reading; when the reader fails (GlobalMemoryStatusEx refused, /proc unreadable) the last good one stands, so no
+// resize decision is made on a missing value and no exception leaves the monitor thread. The first failure of a run
+// of them is reported once.
+std::uint64_t RamMonitor::read_available() {
+    try {
+        const std::uint64_t available = read_();
+        read_failed_.store(false, std::memory_order_relaxed);
+        return available;
+    } catch (const std::exception& error) {
+        if (!read_failed_.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[engine] the host memory reading failed (%s); the last one stands until it recovers\n",
+                         error.what());
+        }
+    } catch (...) {
+        if (!read_failed_.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[engine] the host memory reading failed; the last one stands until it recovers\n");
+        }
+    }
+    return available_.load(std::memory_order_relaxed);
+}
+
 void RamMonitor::run() {
     std::unique_lock lock(mutex_);
     while (!stopping_) {
         lock.unlock();
-        const std::uint64_t available = read_();
+        const std::uint64_t available = read_available();
         available_.store(available, std::memory_order_relaxed);
         lock.lock();
         if (stopping_) { break; }
         const bool due = control_.observe(available, now());
         if (due) { due_.store(true, std::memory_order_relaxed); }
-        if ((due || busy_.load(std::memory_order_relaxed)) && wake_) { wake_(); } // under mutex_ (poke)
+        if ((due || busy_.load(std::memory_order_relaxed)) && wake_) { // under mutex_ (poke)
+            try {
+                wake_();
+            } catch (...) {} // a failed notification must not end the monitor; the next period wakes again
+        }
         // Close to the pressure point the next reading comes sooner: another program can take the last GiB in
         // well under a second.
         stop_cv_.wait_for(lock, poll_period(available), [this] { return stopping_; });

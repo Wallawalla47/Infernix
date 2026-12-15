@@ -53,11 +53,12 @@ public:
     // Bytes of the idle chunks: page-locked memory a start may count as its own.
     [[nodiscard]] std::uint64_t idle_bytes() const;
     [[nodiscard]] std::size_t idle_chunks() const;
-    // The artifact's read rate a startup fill measured (bytes a second) over its records: a later fill that reads
-    // fewer (a reused pool's) takes the rate of the largest instead of its own (read_rate: nothing when no fill read
-    // more than `records`).
-    void note_read_rate(double bytes_per_second, std::size_t records);
-    [[nodiscard]] std::optional<double> read_rate(std::size_t records) const;
+    // The read rate a startup fill measured (bytes a second) over its records, for one source `key` (the artifact's
+    // records, the files that hold them and their size: another artifact or other files are another key): a later
+    // fill of the same source that reads fewer (a reused pool's) takes the rate of the largest instead of its own
+    // (read_rate: nothing when no fill of that source read more than `records`).
+    void note_read_rate(std::string key, double bytes_per_second, std::size_t records);
+    [[nodiscard]] std::optional<double> read_rate(std::string_view key, std::size_t records) const;
     // The CPU expert team's settled rates a start measured on a quiet machine, for one configuration `key` (the
     // artifact, the team's workers and CPUs, its arithmetic and the records it reads): a later start of the same
     // configuration takes them instead of reading them again, since settling takes 4-8 s (a reading, a 4 s pause and
@@ -81,8 +82,12 @@ private:
     std::function<void(void*)> release_;
     mutable std::mutex mutex_;
     std::vector<Idle> idle_;
-    double read_rate_          = 0;
-    std::size_t rate_records_  = 0;
+    struct ReadRate {
+        std::string key;
+        double bytes_per_second = 0;
+        std::size_t records     = 0;
+    };
+    std::vector<ReadRate> read_rates_;
     std::vector<std::pair<std::string, CpuRates>> cpu_rates_;
 };
 

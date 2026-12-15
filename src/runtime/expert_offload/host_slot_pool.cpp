@@ -63,18 +63,26 @@ std::size_t HostSlotPool::idle_chunks() const {
     return idle_.size();
 }
 
-void HostSlotPool::note_read_rate(double bytes_per_second, std::size_t records) {
+void HostSlotPool::note_read_rate(std::string key, double bytes_per_second, std::size_t records) {
+    if (!(bytes_per_second > 0)) { return; }
     std::lock_guard lock(mutex_);
-    if (bytes_per_second > 0 && records > rate_records_) {
-        read_rate_    = bytes_per_second;
-        rate_records_ = records;
+    for (ReadRate& held : read_rates_) {
+        if (held.key != key) { continue; }
+        if (records > held.records) {
+            held.bytes_per_second = bytes_per_second;
+            held.records          = records;
+        }
+        return;
     }
+    read_rates_.push_back({std::move(key), bytes_per_second, records});
 }
 
-std::optional<double> HostSlotPool::read_rate(std::size_t records) const {
+std::optional<double> HostSlotPool::read_rate(std::string_view key, std::size_t records) const {
     std::lock_guard lock(mutex_);
-    if (rate_records_ <= records || read_rate_ <= 0) { return std::nullopt; }
-    return read_rate_;
+    for (const ReadRate& held : read_rates_) {
+        if (held.key == key && held.records > records) { return held.bytes_per_second; }
+    }
+    return std::nullopt;
 }
 
 void HostSlotPool::note_cpu_rates(std::string key, CpuRates rates) {

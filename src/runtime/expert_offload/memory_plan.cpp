@@ -228,6 +228,14 @@ std::uint32_t pool_slack_frames(std::size_t pools, std::uint64_t chunk_bytes, st
     return static_cast<std::uint32_t>(pools * chunk_bytes / frame_bytes);
 }
 
+std::uint64_t lend_capacity_bytes(std::span<const LendPoolShape> pools) noexcept {
+    std::uint64_t best = 0;
+    for (const LendPoolShape& pool : pools) {
+        best = std::max(best, static_cast<std::uint64_t>(pool.frames - pool.frames / 4) * pool.pitch);
+    }
+    return best;
+}
+
 LendCapacity lend_capacity(std::span<const std::uint64_t> strides, std::uint32_t experts, std::uint32_t frames) {
     std::map<std::uint64_t, std::uint32_t> layers_of; // pitch -> its layers, as ExpertResidency groups them
     for (const std::uint64_t stride : strides) { ++layers_of[stride]; }

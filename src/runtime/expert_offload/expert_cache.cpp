@@ -800,4 +800,26 @@ void CacheController::give_back(std::uint32_t first, std::uint32_t count, std::v
     if (frames_.loaned_count() == 0) { lent_victims_.clear(); }
 }
 
+void run_lend_steps(const LendSteps& steps, bool& unrecoverable) {
+    unrecoverable = false;
+    bool reported = false;
+    try {
+        steps.report();
+        reported = true;
+        steps.pins();
+        steps.settle();
+        steps.fence();
+    } catch (...) {
+        // The tier's victims reported only in part: its record states cannot be reconciled from here.
+        unrecoverable = !reported;
+        try {
+            steps.settle(); // the device table and the moves, as the controller already holds them
+            steps.give_back();
+        } catch (...) {
+            unrecoverable = true;
+        }
+        throw;
+    }
+}
+
 } // namespace infernix::runtime::expert_offload::expert_cache

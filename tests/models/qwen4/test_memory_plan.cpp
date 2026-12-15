@@ -914,6 +914,15 @@ void test_nominal_and_lend() {
     const auto split = lend_capacity(two, 256, 4800);
     require(split.frames == 3000 && split.pitch == 4 * kMiB, "two pools: the one that lends the most bytes");
     require(!LendCapacity{}.lends(1), "an empty cache lends nothing");
+
+    // RX-348: a built cache's quote is the largest nominal capacity of any pool (frames above the quarter each keeps,
+    // at its pitch), so it does not depend on which pool the leases now out leave the longest free run in.
+    const std::vector<LendPoolShape> pools{{100, 8}, {100, 4}, {40, 12}};
+    require(lend_capacity_bytes(pools) == 75 * 8, "two pools: the quote is the largest pool's nominal bytes (600)");
+    const std::vector<LendPoolShape> narrow{{100, 4}, {40, 24}}; // the largest pool (100 frames, pitch 8) absent
+    require(lend_capacity_bytes(narrow) == 30 * 24, "a smaller pool's nominal bytes when it is the largest (720)");
+    require(lend_capacity_bytes(std::vector<LendPoolShape>{}) == 0, "no pools, no quote");
+    require(lend_capacity_bytes(std::vector<LendPoolShape>{{3, 8}}) == 24, "a pool of three frames keeps none of them back");
 }
 
 // The RAM tiers' resize law (--ram-resize auto) for the reserve R (--ram-free-mib): below the pressure point
@@ -1024,6 +1033,51 @@ void test_ram_control() {
             "R = 8 GiB: near the pressure point below 8 GiB available");
 }
 
+// RX-352: a failed host-memory reading (or a throwing waker) neither ends the process nor the monitor: the last good
+// reading stands, the monitor keeps reading and recovers on the next good one, and stopping still joins promptly.
+void test_ram_monitor_reader_failure() {
+    std::atomic<std::uint64_t> available{20 * kGiB};
+    std::atomic<bool> fail{false};
+    std::atomic<int> reads{0}, failures{0};
+    const auto wait_for = [](const auto& done) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done() && std::chrono::steady_clock::now() < until) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        return done();
+    };
+    const auto begin = std::chrono::steady_clock::now();
+    {
+        RamMonitor monitor(8 * kGiB, -1,
+                           [&]() -> std::uint64_t {
+                               ++reads;
+                               if (fail.load()) {
+                                   ++failures;
+                                   throw std::runtime_error("GlobalMemoryStatusEx failed");
+                               }
+                               return available.load();
+                           },
+                           std::chrono::milliseconds(2));
+        monitor.set_room(10 * kGiB, 0);
+        std::atomic<int> wakes{0};
+        monitor.set_waker([&] {
+            ++wakes;
+            throw std::runtime_error("waker failed"); // a failed notification stays inside the monitor too
+        });
+        require(wait_for([&] { return reads.load() >= 2; }) && monitor.available() == 20 * kGiB,
+                "reader failure: a good reading is held");
+        fail = true;
+        available = 3 * kGiB; // what a later good reading will show
+        require(wait_for([&] { return failures.load() >= 3; }), "reader failure: the monitor keeps reading after a failure");
+        require(monitor.available() == 20 * kGiB && !monitor.due(),
+                "reader failure: the last good reading stands, no resize is made due from a missing one");
+        require(monitor.measure() == 20 * kGiB && monitor.decide(10 * kGiB, 0).release == 0,
+                "reader failure: the engine thread's reading holds the last good one too");
+        fail = false;
+        require(wait_for([&] { return monitor.available() == 3 * kGiB && monitor.due() && wakes.load() > 0; }),
+                "reader failure: the monitor recovers on the next good reading and a throwing waker does not stop it");
+    }
+    require(std::chrono::steady_clock::now() - begin < std::chrono::seconds(3), "reader failure: stopping joins promptly");
+}
+
 // The monitor wakes the engine when a reading finds a resize due, which due() reports until decide() takes it, and
 // every period while a resize is in flight (set_busy), within the band too; its worker runs jobs one at a time in the
 // order posted, a job's exception lands in its future, and the destructor runs what is still queued.
@@ -1131,6 +1185,7 @@ int main() {
         test_nominal_and_lend();
         test_ram_control();
         test_ram_monitor();
+        test_ram_monitor_reader_failure();
         test_full_mode_boundary();
         test_reserve_applied_once();
         test_planned_terms();

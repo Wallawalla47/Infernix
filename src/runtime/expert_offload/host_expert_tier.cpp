@@ -327,6 +327,12 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const Plan& plan, const Options
     return out;
 }
 
+std::string HostExpertTier::read_rate_key(const std::string& identity, const ExpertStore& store) {
+    std::string key = identity + "|record " + std::to_string(store.record_bytes());
+    for (const auto& file : store.files()) { key += "|" + file.generic_string(); }
+    return key;
+}
+
 HostExpertTier::PoolFill HostExpertTier::fill_pool(const ExpertStore& store, Options raw,
                                                    std::span<const std::uint32_t> order, HostSlotPool& pool,
                                                    const std::string& identity) {
@@ -528,7 +534,7 @@ HostExpertTier::PoolFill HostExpertTier::fill_pool(const ExpertStore& store, Opt
     if (pin_error) { std::rethrow_exception(pin_error); }
     // The tier's fill then reads few records: the rate its refills are timed by is this read's.
     if (read_seconds > 0 && out.records > 0) {
-        pool.note_read_rate(static_cast<double>(read_bytes) / read_seconds, out.records);
+        pool.note_read_rate(read_rate_key(identity, store), static_cast<double>(read_bytes) / read_seconds, out.records);
     }
     out.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return out;
@@ -950,8 +956,10 @@ std::uint32_t HostExpertTier::prefill(std::span<const std::uint32_t> ranked,
     const auto jobs                 = slot_jobs(ranked, skip);
     const auto kept                 = static_cast<std::uint32_t>(stats_.kept - kept_before);
     // A reused pool's fill reads few records, too few to measure the drive: the rate of the largest fill it saw.
+    // (of this artifact's records on these files: another source's rate is no estimate of this one's).
+    const std::string rate_key = options_.pool ? read_rate_key(options_.pool_identity, store_) : std::string();
     if (options_.pool && read_rate_ <= 0) {
-        if (const auto rate = options_.pool->read_rate(jobs.size())) { read_rate_ = *rate; }
+        if (const auto rate = options_.pool->read_rate(rate_key, jobs.size())) { read_rate_ = *rate; }
     }
     if (jobs.empty()) { return kept; }
     const auto start = std::chrono::steady_clock::now();
@@ -959,8 +967,8 @@ std::uint32_t HostExpertTier::prefill(std::span<const std::uint32_t> ranked,
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (seconds > 0) {
         const double rate = static_cast<double>(jobs.size()) * static_cast<double>(store_.record_bytes()) / seconds;
-        if (!options_.pool || !options_.pool->read_rate(jobs.size())) { read_rate_ = rate; }
-        if (options_.pool) { options_.pool->note_read_rate(rate, jobs.size()); }
+        if (!options_.pool || !options_.pool->read_rate(rate_key, jobs.size())) { read_rate_ = rate; }
+        if (options_.pool) { options_.pool->note_read_rate(rate_key, rate, jobs.size()); }
     }
     return kept + static_cast<std::uint32_t>(jobs.size());
 }
@@ -1293,19 +1301,25 @@ std::uint64_t HostExpertTier::begin_growth(std::uint64_t bytes, HostMemoryWorker
         growth_ = worker.post([allocate = options_.allocate, release = options_.release, chunks = std::move(chunks),
                                buffer = unpinned_.get(), ranges = std::move(ranges)] {
             Growth out;
-            for (const auto& [index, length] : chunks) {
-                auto* p = static_cast<std::byte*>(allocate(static_cast<std::size_t>(length)));
-                if (p == nullptr) { break; } // the OS refuses to page-lock more now
-                if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
-                    release(p);
-                    for (const auto& chunk : out.chunks) { release(chunk.second); } // none is linked
-                    throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+            // Every chunk obtained is in out.chunks before anything else can throw (the bookkeeping is reserved first),
+            // and a failure anywhere gives all of them back: none is linked yet, so nothing else owns them.
+            try {
+                out.chunks.reserve(chunks.size());
+                for (const auto& [index, length] : chunks) {
+                    auto* p = static_cast<std::byte*>(allocate(static_cast<std::size_t>(length)));
+                    if (p == nullptr) { break; } // the OS refuses to page-lock more now
+                    out.chunks.emplace_back(index, p);
+                    if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
+                        throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+                    }
                 }
-                out.chunks.emplace_back(index, p);
-            }
-            for (const Range& range : ranges) {
-                if (!buffer->recommit(range.offset, range.length)) { break; } // the OS refuses to commit more now
-                out.records += range.records;
+                for (const Range& range : ranges) {
+                    if (!buffer->recommit(range.offset, range.length)) { break; } // the OS refuses to commit more now
+                    out.records += range.records;
+                }
+            } catch (...) {
+                for (const auto& chunk : out.chunks) { release(chunk.second); }
+                throw;
             }
             return out;
         });

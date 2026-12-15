@@ -217,6 +217,14 @@ struct LendCapacity {
     // Whether one run lends `bytes` with a frame to spare.
     [[nodiscard]] bool lends(std::uint64_t bytes) const noexcept { return pitch != 0 && (bytes + pitch - 1) / pitch < frames; }
 };
+// The most bytes any one pool of a built cache lends with no lease out (ExpertResidency::lend_capacity_bytes): the
+// largest nominal capacity (frames above the quarter each keeps, at the pool's pitch), whichever pool the leases now
+// out leave the longest free run in. A request larger than this can never be lent; one that fits waits for the leases.
+struct LendPoolShape {
+    std::uint32_t frames = 0;
+    std::uint64_t pitch  = 0;
+};
+[[nodiscard]] std::uint64_t lend_capacity_bytes(std::span<const LendPoolShape> pools) noexcept;
 // The same for a cache not built yet of `frames` frames, over the pools these per-layer record strides form
 // with `experts` experts a layer, split among them as ExpertResidency::resize splits them (a pool's arena
 // taken to hold its limit): the Engine's prefill-chunk fit for the offloaded Qwen3.5, at start and in

@@ -188,6 +188,9 @@ public:
     };
     [[nodiscard]] static PoolFill fill_pool(const ExpertStore& store, Options options, std::span<const std::uint32_t> order,
                                             HostSlotPool& pool, const std::string& identity);
+    // What a pool files a read-rate measurement under (HostSlotPool::note_read_rate): the pool identity (the artifact's
+    // records), the files that hold them and their size, so another artifact or other files measure afresh.
+    [[nodiscard]] static std::string read_rate_key(const std::string& identity, const ExpertStore& store);
 
     HostExpertTier(const HostExpertTier&)            = delete;
     HostExpertTier& operator=(const HostExpertTier&) = delete;

@@ -201,7 +201,8 @@ public:
     // The pitch of the pool a lease comes from (the one with the most lendable bytes), and its layers.
     [[nodiscard]] std::uint64_t lend_pitch() const noexcept;
     [[nodiscard]] std::uint32_t lend_layers() const noexcept;
-    // What serving never gives up aside, the most bytes that pool lends with no lease out.
+    // What serving never gives up aside, the most bytes any one pool lends with no lease out (independent of the leases
+    // now out, which change the pool lendable_bytes ranks first).
     [[nodiscard]] std::uint64_t lend_capacity_bytes() const noexcept;
     // The same were the cache `frames` frames, split among the pools as resize splits them (a cache
     // the KV pool's growth has shrunk): the most frames one pool lends with no lease out, and its pitch.
@@ -520,6 +521,8 @@ private:
     // request see the same hits and misses.
     std::int64_t freeze_after_ = -1;
     bool frozen_               = false;
+    // A frame loan failed in a way the tier and the table cannot be reconciled from (run_lend_steps): no more are made.
+    bool lend_broken_ = false;
     // VramPolicy::Adaptive (candidates §7.6 D12, the replay's TierSim._adaptive_step; the GGUF imports' default):
     // Basalt's adaptive tier decides the promotions. Every key's live route count
     // decays by DECAY each round; a non-resident key counted FLOOR or more is a candidate; the pool's free room

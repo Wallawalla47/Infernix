@@ -39,6 +39,7 @@
 #include <fstream>
 #include <iostream>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -48,6 +49,22 @@
 #ifdef _WIN32
 #    include <windows.h>
 #endif
+
+// Fault injection for the host allocations of a worker thread (test_growth_faults): while armed, the next ordinary
+// operator new of that thread throws std::bad_alloc. Over-aligned allocations (the test's page-locked chunks) are
+// separate functions and unaffected.
+thread_local bool g_fail_next_allocation = false;
+
+void* operator new(std::size_t bytes) {
+    if (g_fail_next_allocation) {
+        g_fail_next_allocation = false;
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(bytes == 0 ? 1 : bytes)) { return p; }
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -1090,6 +1107,95 @@ void test_resize(const ExpertStore& store) {
     check(calls.released == calls.allocated, "resize: every chunk allocated is released once");
 }
 
+// RX-351: a growth whose worker fails after it obtained page-locked chunks gives every one of them back: the
+// allocator throwing at its first or a later chunk, the result bookkeeping itself failing to allocate right after a
+// chunk was obtained (a replaced operator new that fails one allocation of that thread), and a chunk the OS refuses
+// after others were locked (those are linked, none lost). Each growth fails or lands whole, the tier stays consistent
+// and a later growth takes the chunks.
+void test_growth_faults(const ExpertStore& store) {
+    struct Calls {
+        int allocated = 0, released = 0, throw_at = -1, fail_bookkeeping_after = -1, refuse_after = -1;
+    } calls;
+    auto o     = options();
+    o.allocate = [&calls](std::size_t bytes) -> void* {
+        g_fail_next_allocation = false; // a failure armed for the bookkeeping of the previous chunk ends here
+        if (calls.throw_at >= 0 && calls.allocated >= calls.throw_at) { throw std::runtime_error("page-lock refused hard"); }
+        if (calls.refuse_after >= 0 && calls.allocated >= calls.refuse_after) { return nullptr; }
+        ++calls.allocated;
+        void* p = ::operator new(bytes, std::align_val_t{4096});
+        if (calls.fail_bookkeeping_after == calls.allocated) { g_fail_next_allocation = true; }
+        return p;
+    };
+    o.release = [&calls](void* p) {
+        ++calls.released;
+        ::operator delete(p, std::align_val_t{4096});
+    };
+    {
+        HostExpertTier tier(store, o);
+        auto& host = tier.controller();
+        std::vector<std::uint32_t> ranked(kKeys);
+        for (std::uint32_t k = 0; k < kKeys; ++k) { ranked[k] = k; }
+        check(tier.prefill(ranked) == 50, "growth faults: the tier fills");
+        for (std::uint32_t k = 0; k < 50; ++k) {
+            const std::vector<std::uint32_t> one{k};
+            tier.record_uses(0, one, static_cast<double>(k + 1));
+        }
+        check(shrink(tier, ~0ULL) == 3 * 16 * kRecord && tier.growable_bytes() == 3 * 16 * kRecord,
+              "growth faults: three chunks given back");
+        const int base = calls.allocated - calls.released; // the chunk that stays pinned
+        // One growth as the engine runs it, up to the link; whether it failed.
+        const auto run_growth = [&] {
+            bool threw = false;
+            if (tier.begin_growth(~0ULL, ram_worker()) != 0) {
+                while (!tier.growth_landed()) { std::this_thread::yield(); }
+                try {
+                    (void)tier.link_growth();
+                } catch (const std::exception&) { threw = true; }
+            }
+            settle_worker();
+            return threw;
+        };
+        const auto failing_growth = [&](const char* what) {
+            const bool threw = run_growth();
+            check(threw, std::string("growth faults: ") + what + ": the growth fails");
+            check(calls.allocated - calls.released == base && tier.pinned_slots() == 16 &&
+                      tier.growable_bytes() == 3 * 16 * kRecord,
+                  std::string("growth faults: ") + what + ": every chunk obtained is released, none is linked");
+            host.check();
+        };
+        calls.throw_at = calls.allocated; // the first chunk's allocation throws
+        failing_growth("the allocator throws at the first chunk");
+        calls.throw_at = calls.allocated + 1; // the second
+        failing_growth("the allocator throws at a later chunk");
+        // The allocation right after the first chunk (the result's bookkeeping) fails: the growth either lands whole or
+        // fails with every chunk returned, never with a pinned chunk nothing owns.
+        calls.throw_at               = -1;
+        calls.fail_bookkeeping_after = calls.allocated + 1;
+        (void)run_growth();
+        calls.fail_bookkeeping_after = -1;
+        g_fail_next_allocation       = false;
+        const int linked_chunks = static_cast<int>(tier.pinned_slots() - 16) / 16;
+        check(calls.allocated - calls.released == base + linked_chunks,
+              "growth faults: a failed bookkeeping allocation leaves no pinned chunk without an owner");
+        host.check();
+        if (linked_chunks > 0) {
+            check(shrink(tier, ~0ULL) == static_cast<std::uint64_t>(linked_chunks) * 16 * kRecord &&
+                      calls.allocated - calls.released == base,
+                  "growth faults: the linked chunks go back again");
+        }
+
+        // The OS refuses the third chunk: two are linked, none lost.
+        calls.refuse_after = calls.allocated + 2;
+        check(grow(tier, ~0ULL) == 32 * kRecord && tier.pinned_slots() == 48 && tier.growable_bytes() == 16 * kRecord,
+              "growth faults: a refusal after two chunks links them");
+        calls.refuse_after = -1;
+        check(grow(tier, ~0ULL) == 16 * kRecord && tier.pinned_slots() == 64 && tier.growable_bytes() == 0,
+              "growth faults: the next growth takes the last chunk");
+        host.check();
+    }
+    check(calls.released == calls.allocated, "growth faults: every chunk allocated is released once");
+}
+
 // A RAM resize of the unpinned records: the pinned chunks cannot go (chunk 0 holds min_slots, chunk 1 the bounce
 // slots), so shrink gives back the lowest-ranked held keys' records (their pages decommitted), and growth commits them
 // again and refills them with the best-ranked keys without a host copy.
@@ -1569,7 +1675,7 @@ void test_fill_pool(const ExpertStore& store) {
         auto pool       = std::make_shared<HostSlotPool>(release);
         const auto fill = HostExpertTier::fill_pool(store, pooled(nullptr), ranked, *pool, "A");
         check(fill.chunks == 4 && fill.records == 50 && fill.failed == 0 && fill.bytes == 64 * kRecord && calls.allocated == 4 &&
-                  pool->idle_chunks() == 4 && pool->read_rate(1).has_value(),
+                  pool->idle_chunks() == 4 && pool->read_rate(HostExpertTier::read_rate_key("A", store), 1).has_value(),
               "fill_pool: four chunks page-locked, the 50 resident slots read, the read rate noted");
         {
             HostExpertTier tier(store, pooled(pool));
@@ -1829,6 +1935,21 @@ void test_slot_pool(const ExpertStore& store) {
     check(a && a->experts == 19'000.0 && a->columns == 59'000.0 && a->note == "again",
           "pool: a configuration's latest CPU rates stand");
     check(!rates.cpu_rates("b") && !rates.cpu_rates("c"), "pool: another configuration, or a zero rate, has none");
+
+    // RX-349: read rates are kept per source. The same source reuses the largest fill's rate for a smaller fill and
+    // keeps it over a later smaller sample; another artifact or other files have none, and measure their own.
+    infernix::runtime::expert_offload::HostSlotPool reads([](void*) {});
+    const std::string fast = HostExpertTier::read_rate_key("A", store);
+    reads.note_read_rate(fast, 10e9, 1000);
+    reads.note_read_rate(fast, 1e9, 800);
+    check(reads.read_rate(fast, 800) == std::optional<double>(10e9) && !reads.read_rate(fast, 1000),
+          "pool: a source's largest fill's rate stands for smaller fills, a later smaller sample does not replace it");
+    check(!reads.read_rate(HostExpertTier::read_rate_key("B", store), 100),
+          "pool: another artifact does not inherit the rate");
+    reads.note_read_rate(HostExpertTier::read_rate_key("B", store), 1e9, 50);
+    check(reads.read_rate(fast, 800) == std::optional<double>(10e9) &&
+              reads.read_rate(HostExpertTier::read_rate_key("B", store), 10) == std::optional<double>(1e9),
+          "pool: each source keeps its own");
 }
 
 // ---- CSF slots (HostExpertTier::Options::csf): Flash-Next records whose scales cluster per row as converted experts'
@@ -2153,6 +2274,7 @@ int main(int argc, char** argv) {
         }
         test_unpinned(store);
         test_resize(store);
+        test_growth_faults(store);
         test_resize_unpinned(store);
         test_record_fills(store);
         test_failed_fill(store);

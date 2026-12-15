@@ -145,6 +145,8 @@ public:
 
 private:
     void run();
+    // read_ with a failure held back: the last good reading (the monitor thread and the engine thread both read).
+    [[nodiscard]] std::uint64_t read_available();
     [[nodiscard]] double now() const noexcept;
 
     std::function<std::uint64_t()> read_;
@@ -159,6 +161,7 @@ private:
     std::atomic<std::uint64_t> available_{0};
     std::atomic<bool> due_{false};
     std::atomic<bool> busy_{false};
+    std::atomic<bool> read_failed_{false}; // the last reading failed (reported once per run of failures)
     HostMemoryWorker worker_;
     std::thread thread_;
 };

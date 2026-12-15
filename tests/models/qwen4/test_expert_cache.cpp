@@ -568,6 +568,91 @@ void test_lending() {
     check(threw, "a frame is given back only while lent");
 }
 
+// RX-350: the steps after CacheController::lend (the tier's reports, the queue pins, the moves and table upload, the
+// writer fences) leave the run accounted for whichever one throws. A device model applies the controller's commands as
+// the residency does: after a failure in the pins, the settle or the fences the run is back in the cache and no table
+// entry points into a frame another expert could take; a failure while the tier hears the victims also returns the
+// run but marks the lender unrecoverable; a settle that cannot be retried keeps the run lent and marks it too.
+void test_lend_step_faults() {
+    constexpr std::uint32_t kKeys = 64, kFrames = 8, kFirst = 5, kCount = 3;
+    enum class Fault { kNone, kReport, kPins, kSettleOnce, kSettleAlways, kFence };
+    for (const Fault fault : {Fault::kNone, Fault::kReport, Fault::kPins, Fault::kSettleOnce, Fault::kSettleAlways, Fault::kFence}) {
+        const std::string name = "lend fault " + std::to_string(static_cast<int>(fault)) + ": ";
+        CacheController cache(kKeys, kFrames, 0, 1);
+        std::vector<CacheController::Command> cmds;
+        std::vector<std::uint32_t> device(kKeys, ~0U); // the device table: the frame each key reads
+        const auto apply_to_device = [&] {
+            for (const auto& c : cmds) {
+                if (c.kind == CacheController::Command::Kind::kCopy || c.kind == CacheController::Command::Kind::kRelocate) {
+                    device[c.key] = c.frame;
+                }
+                if (c.kind == CacheController::Command::Kind::kWriteEntry &&
+                    ResidencyEntry::decode(c.word).state == ResidencyState::kAbsent) {
+                    device[c.key] = ~0U;
+                }
+            }
+        };
+        std::uint64_t round = 0;
+        for (std::uint32_t k = 0; k < kFrames; ++k) {
+            for (std::uint32_t use = 0; use <= k; ++use) {
+                const std::uint32_t group[] = {k};
+                cache.on_route(group, ++round, cmds);
+                cache.on_quiescent(cmds);
+                apply_to_device();
+                cmds.clear();
+            }
+        }
+        cache.lend(kFirst, kCount, cmds);
+        int settles = 0;
+        LendSteps steps;
+        steps.report = [&] {
+            if (fault == Fault::kReport) { throw std::runtime_error("the read agent has stopped"); }
+        };
+        steps.pins = [&] {
+            if (fault == Fault::kPins) { throw std::runtime_error("queue pin"); }
+        };
+        steps.settle = [&] {
+            ++settles;
+            if (fault == Fault::kSettleAlways || (fault == Fault::kSettleOnce && settles == 1)) {
+                throw std::runtime_error("table upload");
+            }
+            apply_to_device();
+        };
+        steps.fence = [&] {
+            if (fault == Fault::kFence) { throw std::runtime_error("writer fence"); }
+        };
+        steps.give_back = [&] {
+            cmds.clear();
+            cache.give_back(kFirst, kCount, cmds);
+            apply_to_device();
+        };
+        bool unrecoverable = true;
+        bool threw         = false;
+        try {
+            run_lend_steps(steps, unrecoverable);
+        } catch (const std::runtime_error&) { threw = true; }
+        if (fault == Fault::kNone) {
+            check(!threw && !unrecoverable && cache.loaned_frames() == kCount, name + "the lend completes and the run stays lent");
+            continue;
+        }
+        check(threw, name + "the original exception reaches the caller");
+        const bool returned = fault != Fault::kSettleAlways;
+        check(cache.loaned_frames() == (returned ? 0U : kCount),
+              name + (returned ? "the run is back in the cache" : "the run stays lent (its table is not settled)"));
+        check(unrecoverable == (fault == Fault::kReport || fault == Fault::kSettleAlways),
+              name + "unrecoverable only where the tier or the table cannot be reconciled");
+        if (returned) {
+            bool consistent = true;
+            for (std::uint32_t k = 0; k < kKeys; ++k) {
+                if (device[k] == ~0U) { continue; }
+                consistent &= cache.entry(k).state == ResidencyState::kReady && cache.entry(k).frame == device[k] &&
+                              cache.frame_key(device[k]) == std::optional<std::uint32_t>(k);
+            }
+            check(consistent, name + "every device table entry names the frame that holds its expert");
+        }
+    }
+}
+
 // The SSD tier's lends and shrinks (design §19.3.7): with first_victims, the experts it accepts (those
 // with a RAM copy) leave first, lowest score first, then the others; without, the lowest scores leave.
 void test_lending_prefers_host_copies() {
@@ -971,6 +1056,7 @@ int main() {
     test_controller_resize();
     test_load_serials();
     test_lending();
+    test_lend_step_faults();
     test_lending_prefers_host_copies();
     test_seed();
     test_prompt_credit();
