@@ -132,8 +132,10 @@ void throwing_check_leaves_no_ticket() {
             (void)wait_for_score_turn(queue, Clock::now() + 60s, []() -> bool { throw std::runtime_error("check"); });
         } catch (const std::runtime_error&) { caught = true; }
         check(caught && waiting(queue) == 0, "a throwing check on an empty queue leaves no ticket");
-        check(wait_for_score_turn(queue, Clock::now() + 30ms, {}) == ScoreAdmission::Admitted,
-              "the next request, with little time left, starts at once");
+        // Two seconds: a ticket left behind would hold it until that deadline (Expired), and no load on the machine
+        // delays an empty queue's admission that long (30 ms failed under a parallel CTest run).
+        check(wait_for_score_turn(queue, Clock::now() + 2s, {}) == ScoreAdmission::Admitted,
+              "the next request starts at once, behind no ticket");
         finish_score_turn(queue);
     }
     {
