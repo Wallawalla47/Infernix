@@ -4,6 +4,7 @@
 // position's most probable tokens, and a later run of the same corpus windows measures its
 // KL divergence from them.
 
+#include "evaluation.h"
 #include "infernix/types.h"
 
 #include <nlohmann/json.hpp>
@@ -22,11 +23,10 @@ namespace infernix::perplexity {
 // so the KL lower bound resolves as much of the distribution as scoring can.
 inline constexpr std::uint32_t kReferenceTopTokens = kMaximumScoreTopTokens;
 
-// FP32 rounding can put a log-probability a little above 0 and a row's top mass a little above 1 (a few units in the
-// last place); more than these is no distribution (candidates RX-178): the reader refuses such a reference row and the
-// divergence such a pair of rows.
-inline constexpr double kLogProbabilityOvershoot = 1.0e-3;
-inline constexpr double kTopMassOvershoot        = 1.0e-3;
+// FP32 rounding can put a log-probability a little above 0 (kLogProbabilityOvershoot, evaluation.h) and a row's top
+// mass a little above 1 (a few units in the last place); more than these is no distribution (candidates RX-178): the
+// reader refuses such a reference row and the divergence such a pair of rows.
+inline constexpr double kTopMassOvershoot = 1.0e-3;
 
 // The scoring a reference describes; a comparison must repeat it exactly.
 struct ReferenceHeader {
@@ -71,15 +71,20 @@ public:
     [[nodiscard]] const ReferenceHeader& header() const noexcept { return header_; }
     // The next window; throws when the reference has no more windows.
     [[nodiscard]] ReferenceWindow next();
-    // The next window, or nothing at the end of the reference (which then needs no finish()). Every row is checked
+    // The next window, or nothing at the end of the reference (which then needs no finish()); reaching the end
+    // marker throws if any byte follows it. Every row is checked
     // before it is returned: a finite target log-probability, finite top scores most probable first (equal scores
     // kept in their stored order), and distinct non-negative ids; a bad row throws naming the file, window and
     // position (candidates RX-74). Token ids are not checked against a vocabulary, which the file does not record.
     [[nodiscard]] std::optional<ReferenceWindow> try_next();
-    // Throws unless every window has been read.
+    // Throws unless every window has been read and the end marker is the end of the file (a missing marker, more
+    // windows and trailing bytes are told apart). A caller that stops early on purpose does not call it.
     void finish();
 
 private:
+    void verify_end();
+
+    bool ended_ = false;
     std::filesystem::path path_;
     std::ifstream in_;
     ReferenceHeader header_;

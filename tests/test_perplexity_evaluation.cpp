@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -72,6 +73,42 @@ int main() {
     failures += require(std::abs(a.total_nll - 6.0) < 1e-12, "aggregate accumulates FP64 NLL");
     failures += require(std::abs(a.mean_nll() - 2.0) < 1e-12, "aggregate computes mean NLL");
     failures += require(std::abs(a.ppl() - std::exp(2.0)) < 1e-12, "aggregate computes perplexity");
+
+    // RX-361: a log-probability above 0 by more than FP32 rounding is refused before the aggregate changes; tiny
+    // overshoot and exact 0 are used as they are.
+    const auto refuses = [](const std::vector<float>& values) {
+        infernix::perplexity::ScoreAggregate aggregate;
+        aggregate.add(std::vector<float>{-1.0F});
+        try {
+            aggregate.add(values);
+        } catch (const std::runtime_error&) {
+            return aggregate.scored_tokens == 1 && aggregate.total_nll == 1.0;
+        }
+        return false;
+    };
+    const float inf = std::numeric_limits<float>::infinity();
+    failures += require(refuses({-1.0F, 0.25F}), "a materially positive log-probability is refused");
+    failures += require(refuses({0.25F, 0.25F}), "two +0.25 log-probabilities are refused");
+    failures += require(refuses({-2.0F, std::numeric_limits<float>::quiet_NaN()}), "NaN is refused");
+    failures += require(refuses({-2.0F, inf}) && refuses({-inf}), "an infinite log-probability is refused");
+    failures += require(refuses({0.01F}), "a value just beyond the tolerance is refused");
+    {
+        infernix::perplexity::ScoreAggregate tolerated;
+        tolerated.add(std::vector<float>{0.0F, 1.0e-7F, -1.0F});
+        failures += require(tolerated.scored_tokens == 3 && std::abs(tolerated.total_nll - (1.0 - 1.0e-7F)) < 1e-12,
+                            "zero and FP32-rounding overshoot are accepted as they are");
+    }
+
+    // RX-363: exp(mean_nll) on both sides of the double boundary (ln DBL_MAX = 709.78...).
+    {
+        infernix::perplexity::ScoreAggregate fits;
+        fits.add(std::vector<float>{-709.0F});
+        failures += require(!fits.ppl_overflows() && std::isfinite(fits.ppl()), "mean NLL 709 is representable");
+        infernix::perplexity::ScoreAggregate over;
+        over.add(std::vector<float>{-720.0F});
+        failures += require(over.ppl_overflows() && std::isinf(over.ppl()) && over.mean_nll() == 720.0,
+                            "mean NLL 720 overflows while mean_nll stays finite");
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " perplexity_evaluation\n";
     return failures == 0 ? 0 : 1;

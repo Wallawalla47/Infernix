@@ -116,7 +116,8 @@ the number of tokens before the predicted one, in buckets `[0,1K)`, `[1K,2K)`, `
 Each stream and each window carries its own `kl_divergence` (a window's has the overall statistics
 without quantiles or buckets), so stream- and window-level paired comparisons are possible. The
 evaluator refuses a reference recorded for a different corpus, mode, context or stride, or whose
-windows hold different tokens. It reads `--kl-reference` before it creates `--save-top-tokens`, and
+windows hold different tokens, or that has any byte after its end marker (an appended or concatenated
+file; `infernix-certify` refuses the same, candidates RX-362). It reads `--kl-reference` before it creates `--save-top-tokens`, and
 refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`) that is the same file
 as an input or as the other output (another spelling of the path or a link included), so such a
 command leaves the reference as it was. `infernix-certify` checks its `--out` files the same way
@@ -178,6 +179,15 @@ The reported metric is therefore fixed-window, truncated-context causal perplexi
 mean_nll = -sum(logprob) / scored_tokens
 perplexity = exp(mean_nll)
 ```
+
+A scored log-probability must be finite and not above 0 by more than 1e-3: FP32 rounding can put a
+log-probability a few units in the last place above 0, which is used as it is, but anything larger is no
+probability and the run stops with an error naming it, rather than reporting an NLL below 0 or a perplexity
+below 1 (candidates RX-361). The same tolerance applies to the rows of a `--kl-reference` file. `mean_nll` is
+the log-perplexity and is always finite. When `exp(mean_nll)` exceeds the largest double (`mean_nll` above
+about 709.78) the report has `"perplexity": null` and `"perplexity_overflow": true` beside the finite
+`mean_nll` (in every aggregate: overall, stream, domain and window), and the console shows `inf`
+(candidates RX-363); a `null` perplexity with `"perplexity_overflow": false` does not occur.
 
 The first window scores `[1,min(context,N))`. Each later window advances by `stride` targets while
 retaining up to `context-stride` preceding tokens as local context. Streams never share history.

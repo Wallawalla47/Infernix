@@ -221,6 +221,42 @@ void reference_rows() {
         } catch (const std::runtime_error&) { divergence_refused = true; }
         require(divergence_refused, "the divergence of top probabilities summing above 1 is refused");
     }
+    // RX-362: bytes after the end marker are refused by finish() and by the try_next iteration (certify's reader),
+    // told apart from a missing marker; a clean file and an early stop still read.
+    {
+        const fs::path clean = rows_reference(dir.path, "clean.ref", 2, 2, 0, nullptr);
+        const std::vector<char> original = bytes_of(clean);
+        const auto variant = [&](const std::string& name, const std::function<void(std::vector<char>&)>& edit) {
+            std::vector<char> data = original;
+            edit(data);
+            const fs::path path = dir.path / name;
+            std::ofstream out(path, std::ios::binary);
+            out.write(data.data(), static_cast<std::streamsize>(data.size()));
+            return path;
+        };
+        const fs::path suffix = variant("suffix.ref", [](std::vector<char>& d) { d.insert(d.end(), {'x', 'y'}); });
+        const fs::path doubled = variant("doubled.ref", [&](std::vector<char>& d) { d.insert(d.end(), original.begin(), original.end()); });
+        const fs::path unmarked = variant("unmarked.ref", [](std::vector<char>& d) { d.resize(d.size() - 4); });
+        for (const fs::path& path : {suffix, doubled}) {
+            const std::string label = path.filename().string();
+            refused([&] { ReferenceReader r(path); (void)r.next(); (void)r.next(); r.finish(); },
+                    "bytes after its end marker", label + " through finish");
+            refused([&] { ReferenceReader r(path); while (r.try_next()) {} },
+                    "bytes after its end marker", label + " through try_next");
+        }
+        refused([&] { ReferenceReader r(unmarked); (void)r.next(); (void)r.next(); r.finish(); },
+                "truncated top-token reference", "a missing end marker through finish");
+        refused([&] { ReferenceReader r(unmarked); while (r.try_next()) {} },
+                "truncated top-token reference", "a missing end marker through try_next");
+        refused([&] { ReferenceReader r(clean); (void)r.next(); r.finish(); }, "more windows", "an unread window");
+        ReferenceReader iterated(clean);
+        int count = 0;
+        while (iterated.try_next()) { ++count; }
+        require(count == 2 && !iterated.try_next(), "a clean reference iterates to its end");
+        iterated.finish();
+        ReferenceReader partial(suffix); // an explicit early stop never reaches the marker
+        (void)partial.next();
+    }
     // A bad row late in a later window: the windows before it read, then the third window is refused at its last row.
     refused_late(rows_reference(dir.path, "late.ref", 3, 64, 2,
                                 [&](ReferenceWindow& w) { w.top_logprobs[63 * 3 + 2] = nan; }),

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace infernix::perplexity {
 
@@ -42,15 +43,21 @@ std::vector<WindowPlan> plan_windows(std::size_t tokens, std::uint32_t context,
 }
 
 void ScoreAggregate::add(std::span<const float> logprobs) {
+    if (logprobs.size() > std::numeric_limits<std::uint64_t>::max() - scored_tokens) {
+        throw std::overflow_error("perplexity scored-token count overflowed");
+    }
+    double nll = 0.0;
     for (const float logprob : logprobs) {
         if (!std::isfinite(logprob)) {
             throw std::runtime_error("causal scoring returned a non-finite logprob");
         }
-        total_nll -= static_cast<double>(logprob);
+        if (!is_valid_logprob(logprob)) {
+            throw std::runtime_error("causal scoring returned a target log-probability above 0: " +
+                                     std::to_string(logprob));
+        }
+        nll -= static_cast<double>(logprob);
     }
-    if (logprobs.size() > std::numeric_limits<std::uint64_t>::max() - scored_tokens) {
-        throw std::overflow_error("perplexity scored-token count overflowed");
-    }
+    total_nll += nll;
     scored_tokens += static_cast<std::uint64_t>(logprobs.size());
 }
 
@@ -65,5 +72,7 @@ double ScoreAggregate::mean_nll() const {
 }
 
 double ScoreAggregate::ppl() const { return std::exp(mean_nll()); }
+
+bool ScoreAggregate::ppl_overflows() const { return !std::isfinite(ppl()); }
 
 } // namespace infernix::perplexity

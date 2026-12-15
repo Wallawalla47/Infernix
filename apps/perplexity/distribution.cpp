@@ -202,8 +202,12 @@ ReferenceWindow ReferenceReader::next() {
 
 std::optional<ReferenceWindow> ReferenceReader::try_next() {
     ReferenceWindow window;
+    if (ended_) { return std::nullopt; }
     window.stream_index = read_pod<std::uint32_t>(in_, path_);
-    if (window.stream_index == kEndMarker) { return std::nullopt; }
+    if (window.stream_index == kEndMarker) {
+        verify_end();
+        return std::nullopt;
+    }
     window.target_begin = read_pod<std::uint64_t>(in_, path_);
     window.target_end   = read_pod<std::uint64_t>(in_, path_);
     window.input_hash   = read_pod<std::uint64_t>(in_, path_);
@@ -219,11 +223,23 @@ std::optional<ReferenceWindow> ReferenceReader::try_next() {
     return window;
 }
 
+// The end marker is the file's last word (candidates RX-362): try_next and finish both end here, so no consumer
+// accepts a reference with an appended or concatenated suffix.
+void ReferenceReader::verify_end() {
+    if (in_.peek() != std::ifstream::traits_type::eof()) {
+        throw std::runtime_error("top-token reference has bytes after its end marker: " + path_.string());
+    }
+    if (in_.bad()) { throw std::runtime_error("cannot read top-token reference: " + path_.string()); }
+    ended_ = true;
+}
+
 void ReferenceReader::finish() {
+    if (ended_) { return; }
     if (read_pod<std::uint32_t>(in_, path_) != kEndMarker) {
         throw std::runtime_error("top-token reference has more windows than this run: " +
                                  path_.string());
     }
+    verify_end();
 }
 
 PositionDivergence position_divergence(std::span<const float> reference_logprobs,

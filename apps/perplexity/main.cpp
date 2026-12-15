@@ -360,10 +360,14 @@ double seconds_since(Clock::time_point begin) {
 }
 
 json aggregate_json(const ScoreAggregate& value) {
+    // exp(mean_nll) beyond the largest double is reported as perplexity null with perplexity_overflow true; mean_nll
+    // stays the finite log-perplexity (candidates RX-363).
+    const bool overflow = value.ppl_overflows();
     return json{{"scored_tokens", value.scored_tokens},
                 {"total_nll", value.total_nll},
                 {"mean_nll", value.mean_nll()},
-                {"perplexity", value.ppl()}};
+                {"perplexity", overflow ? json(nullptr) : json(value.ppl())},
+                {"perplexity_overflow", overflow}};
 }
 
 struct EvaluationStream {
