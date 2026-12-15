@@ -114,6 +114,15 @@ __device__ __forceinline__ unsigned long long sampling_sort_key(float v, int idx
     return score_id_order_key(v, idx);
 }
 
+// Greedy NaN policy (RX-426): a NaN score never wins, as in sampling_better. sampling_sort_key orders a positive NaN
+// above +inf and a negative NaN below -inf; a greedy key outside [-inf, +inf] becomes the sentinel 0, so a row with no
+// non-NaN score reduces to key 0 (NaN) and is reported non-finite like the single-block route's. Finite keys are unchanged.
+__device__ __forceinline__ unsigned long long sampling_greedy_key(unsigned long long key) {
+    constexpr unsigned int kLowest = 0x007FFFFFu; // ordered_score_bits(-inf)
+    constexpr unsigned int kHighest = 0xFF800000u; // ordered_score_bits(+inf)
+    return (static_cast<unsigned int>(key >> 32) - kLowest) <= (kHighest - kLowest) ? key : 0ull;
+}
+
 __device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat16 v,
                                                                     int tile_index) {
     unsigned int bits = __bfloat16_as_ushort(v);
@@ -121,6 +130,11 @@ __device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat1
     const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
     return (ordered << kSamplingTileIndexBits) |
            (kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
+}
+
+// sampling_greedy_key for the 32-bit BF16 tile key (16 ordered value bits above the tile index).
+__device__ __forceinline__ unsigned int sampling_greedy_bf16_tile_key(unsigned int key) {
+    return ((key >> kSamplingTileIndexBits) - 0x007Fu) <= (0xFF80u - 0x007Fu) ? key : 0u;
 }
 
 __device__ __forceinline__ unsigned long long sampling_expand_bf16_tile_sort_key(unsigned int key,

@@ -649,6 +649,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
                                (cfg.mask.words[col * cfg.mask.stride + v / 32] & (1u << (v % 32)))))
                                            ? sampling_bf16_tile_sort_key(logits[base + v], tile_index)
                                            : 0u;
+                if (greedy) { keys[item] = sampling_greedy_bf16_tile_key(keys[item]); }
             }
             sampling_store_bf16_tile_topk(keys, cap, tile_start, workspace, col, partial,
                                           topk_storage.bf16);
@@ -671,10 +672,11 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         }
     }
     if (greedy) {
-        unsigned long long best = keys[0];
+        unsigned long long best = sampling_greedy_key(keys[0]);
 #pragma unroll
         for (int item = 1; item < kSamplerItemsPerThread; ++item) {
-            if (keys[item] > best) { best = keys[item]; }
+            const unsigned long long key = sampling_greedy_key(keys[item]);
+            if (key > best) { best = key; }
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
         if (threadIdx.x == 0) {
@@ -1465,10 +1467,11 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sampling_parti
         }
     }
     if (greedy) {
-        unsigned long long best = keys[0];
+        unsigned long long best = sampling_greedy_key(keys[0]);
 #pragma unroll
         for (int item = 1; item < kSamplerItemsPerThread; ++item) {
-            if (keys[item] > best) { best = keys[item]; }
+            const unsigned long long key = sampling_greedy_key(keys[item]);
+            if (key > best) { best = key; }
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
         if (threadIdx.x == 0) {

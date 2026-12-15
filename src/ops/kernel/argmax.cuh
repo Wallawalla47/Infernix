@@ -21,6 +21,9 @@ namespace infernix::ops {
 inline constexpr int kArgmaxBlock          = 512;
 inline constexpr int kArgmaxItemsPerThread = 16; // rows per thread: two 8-row vector loads
 
+// The larger value wins, ties to the lower row. A NaN `value` never wins (both comparisons are false); a NaN best is
+// never held: the column kernel does not start from one and the tiled kernel's merge replaces one (candidates RX-426:
+// a NaN of either sign never wins, as on the sampler's greedy routes, and a column of NaNs gives row 0).
 __device__ __forceinline__ bool argmax_better(float value, std::int32_t index, float best_value,
                                               std::int32_t best_index) {
     return value > best_value || (value == best_value && index < best_index);
@@ -67,8 +70,14 @@ __launch_bounds__(kArgmaxBlock) __global__
     const std::int32_t t    = static_cast<std::int32_t>(blockIdx.x);
     const std::int64_t base = static_cast<std::int64_t>(t) * physical_rows;
 
+    // Row 0 as the start (an all -inf column gives it), unless it is a NaN: then no row yet, and a column of NaNs
+    // gives row 0 at the end.
     float best_value        = argmax_logit(logits[base]);
     std::int32_t best_index = 0;
+    if (best_value != best_value) {
+        best_value = -CUDART_INF_F;
+        best_index = INT32_MAX;
+    }
     for (std::int32_t v = static_cast<std::int32_t>(threadIdx.x); v < valid_rows; v += blockDim.x) {
         const float value = argmax_logit(logits[base + v]);
         if (argmax_better(value, v, best_value, best_index)) {
@@ -96,7 +105,7 @@ __launch_bounds__(kArgmaxBlock) __global__
         __syncthreads();
     }
 
-    if (threadIdx.x == 0) { out[t] = indices[0]; }
+    if (threadIdx.x == 0) { out[t] = indices[0] == INT32_MAX ? 0 : indices[0]; }
 }
 
 // argmax_with_probability: the running argmax of the rows seen with its softmax denominator,
@@ -320,8 +329,9 @@ __launch_bounds__(kArgmaxBlock) __global__
 
     int current = out[t];
     while (true) {
+        // The result starts at row 0, which may be a NaN: any other value replaces one.
         const float current_value = argmax_logit(logits[base + current]);
-        if (!argmax_better(best_value, best_index, current_value, current)) { break; }
+        if (current_value == current_value && !argmax_better(best_value, best_index, current_value, current)) { break; }
         const int observed = atomicCAS(reinterpret_cast<int*>(out + t), current, best_index);
         if (observed == current) { break; }
         current = observed;

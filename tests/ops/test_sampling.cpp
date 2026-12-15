@@ -993,6 +993,138 @@ int nonfinite_contract() {
     return failures;
 }
 
+// RX-426: greedy NaN policy. A NaN score never wins; among the other scores the larger wins, ties to the lowest id,
+// +inf above every finite value and -inf below; a row whose best non-NaN score is not finite (no non-NaN score, or an
+// infinity) publishes token 0 and sets its nonfinite flag. The same rows give the same tokens alone (the multi-block
+// route at this vocabulary) and in a 17-row launch (the single-block route), for both logit dtypes, with either NaN sign,
+// and through a grammar mask and penalties.
+struct NanCase {
+    const char* label;
+    float fill;
+    std::vector<std::pair<int, float>> sets;
+    int stripes = 0; // 1: every third token is a NaN of alternating sign before `sets` apply
+    std::vector<int> allowed; // a grammar mask of exactly these tokens when not empty
+    float presence  = 0.0f;
+    std::vector<int> counted; // tokens with a count of 1
+};
+
+int nan_policy_contract() {
+    constexpr int physical_rows = 248320;
+    constexpr int token_domain  = 248077;
+    const float pos_nan = std::numeric_limits<float>::quiet_NaN();
+    const float neg_nan = [] {
+        const std::uint32_t bits = 0xffc00000u;
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<NanCase> cases = {
+        {"+NaN beside finite", -4.0f, {{0, pos_nan}, {100, 1.0f}, {200, 0.5f}}},
+        {"-NaN beside finite", -4.0f, {{0, neg_nan}, {248076, neg_nan}, {100, 1.0f}, {200, 0.5f}}},
+        {"NaN stripes, finite tie", -4.0f, {{200001, 6.0f}, {150000, 6.0f}, {248074, 6.0f}}, 1},
+        {"finite tie after a NaN", -4.0f, {{299, pos_nan}, {300, 3.0f}, {70000, 3.0f}}},
+        {"+inf beside NaN", -4.0f, {{5, pos_nan}, {1234, inf}, {2000, 9.0f}}},
+        {"-inf field, one finite", -inf, {{5, pos_nan}, {70001, neg_nan}, {777, -1000.0f}}},
+        {"all NaN", pos_nan, {{3, neg_nan}, {248076, neg_nan}, {70000, neg_nan}}},
+        {"-inf field and NaN", -inf, {{5, pos_nan}, {248076, neg_nan}}},
+        {"NaN at the domain's last token", -4.0f, {{248076, pos_nan}, {248075, 2.0f}}},
+        {"zeros tie beside NaN", -4.0f, {{5, pos_nan}, {900, 0.0f}, {400, -0.0f}}},
+        {"mask: NaN and finite allowed", -4.0f, {{5, pos_nan}, {100, 1.0f}, {200, 2.0f}, {300, 50.0f}}, 0, {5, 100, 200}},
+        {"mask: only a NaN allowed", -4.0f, {{5, neg_nan}, {100, 1.0f}}, 0, {5}},
+        {"penalty: NaN and finite", -4.0f, {{5, pos_nan}, {100, 3.0f}, {200, 2.5f}}, 0, {}, 1.0f, {100}},
+    };
+
+    struct Expected {
+        int token;
+        int flag;
+    };
+    const auto build = [&](const NanCase& c) {
+        std::vector<float> column(static_cast<std::size_t>(physical_rows), c.fill);
+        for (int v = 0; v < token_domain; ++v) {
+            if (c.stripes != 0 && v % 3 != 2) { column[static_cast<std::size_t>(v)] = v % 3 == 0 ? pos_nan : neg_nan; }
+        }
+        for (const auto& [token, value] : c.sets) { column[static_cast<std::size_t>(token)] = value; }
+        for (int v = token_domain; v < physical_rows; ++v) { column[static_cast<std::size_t>(v)] = 100.0f; }
+        round_to_bf16(column);
+        return column;
+    };
+    // The independent oracle: scan the non-NaN scores, larger wins, the lowest id on a tie.
+    const auto oracle = [&](const NanCase& c, const std::vector<float>& column) {
+        int best    = -1;
+        double top  = 0.0;
+        for (int v = 0; v < token_domain; ++v) {
+            double score = column[static_cast<std::size_t>(v)];
+            if (!c.allowed.empty() && std::find(c.allowed.begin(), c.allowed.end(), v) == c.allowed.end()) {
+                score = -std::numeric_limits<double>::infinity();
+            } else if (std::find(c.counted.begin(), c.counted.end(), v) != c.counted.end()) {
+                score -= c.presence;
+            }
+            if (std::isnan(score)) { continue; }
+            if (best < 0 || score > top) {
+                best = v;
+                top  = score;
+            }
+        }
+        return best >= 0 && std::isfinite(top) ? Expected{best, 0} : Expected{0, 1};
+    };
+
+    int failures = 0;
+    for (const DType dtype : {DType::FP32, DType::BF16}) {
+        const char* dtype_name = dtype == DType::FP32 ? "FP32" : "BF16";
+        for (const int rows : {1, 17}) {
+            // 1: each case alone; 17: the cases cycled over 17 rows of one launch.
+            const int launches = rows == 1 ? static_cast<int>(cases.size()) : 1;
+            for (int launch = 0; launch < launches; ++launch) {
+                std::vector<float> logits;
+                std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(rows));
+                std::vector<std::vector<int>> counts(static_cast<std::size_t>(rows),
+                                                     std::vector<int>(static_cast<std::size_t>(token_domain), 0));
+                std::vector<DeviceBuffer> masks;
+                std::vector<Expected> expected;
+                GuardedDeviceBuffer flags(static_cast<std::size_t>(rows) * sizeof(std::int32_t));
+                const std::vector<int> zeros(static_cast<std::size_t>(rows), 0);
+                flags.copy_from_host(zeros.data(), zeros.size() * sizeof(std::int32_t));
+                masks.reserve(static_cast<std::size_t>(rows));
+                for (int r = 0; r < rows; ++r) {
+                    const NanCase& c = cases[static_cast<std::size_t>(rows == 1 ? launch : r % static_cast<int>(cases.size()))];
+                    const std::vector<float> column = build(c);
+                    logits.insert(logits.end(), column.begin(), column.end());
+                    expected.push_back(oracle(c, column));
+                    ops::SamplingConfig& config = configs[static_cast<std::size_t>(r)];
+                    config.nonfinite            = static_cast<std::int32_t*>(flags.data()) + r;
+                    config.presence_penalty     = c.presence;
+                    for (const int token : c.counted) { counts[static_cast<std::size_t>(r)][static_cast<std::size_t>(token)] = 1; }
+                    if (!c.allowed.empty()) {
+                        std::vector<std::uint32_t> words((token_domain + 31) / 32, 0);
+                        for (const int token : c.allowed) { words[static_cast<std::size_t>(token / 32)] |= 1u << (token % 32); }
+                        masks.push_back(to_device(words));
+                        config.mask = {static_cast<const std::uint32_t*>(masks.back().p), static_cast<int>(words.size())};
+                    }
+                }
+                std::vector<int> positions(static_cast<std::size_t>(rows));
+                for (int r = 0; r < rows; ++r) { positions[static_cast<std::size_t>(r)] = 3 + r; }
+                const RunResult result = run_batch(logits, physical_rows, token_domain, configs, positions,
+                                                   ops::kSamplePurposeDecode, counts, dtype);
+                failures += result.integrity_failures;
+                std::vector<int> want_tokens;
+                std::vector<int> want_flags;
+                for (const Expected& e : expected) {
+                    want_tokens.push_back(e.token);
+                    want_flags.push_back(e.flag);
+                }
+                std::ostringstream label;
+                label << "sample greedy NaN policy " << dtype_name << ' ' << rows << " row(s)";
+                if (rows == 1) { label << ": " << cases[static_cast<std::size_t>(launch)].label; }
+                failures += verify_exact((label.str() + " tokens").c_str(), result.tokens, want_tokens);
+                failures += verify_exact((label.str() + " flags").c_str(), from_device<int>(flags.data(), rows), want_flags);
+                failures += flags.verify_guards("sample NaN policy flags");
+            }
+        }
+    }
+    return failures;
+}
+
 int workspace_route_rng_contract() {
     std::vector<float> column(257, -100.0f);
     for (int i = 0; i < 4; ++i) { column[i] = static_cast<float>(i) * 0.25f; }
@@ -1207,8 +1339,32 @@ int full_vocabulary_contract() {
         config.nonfinite       = static_cast<std::int32_t*>(flag.data());
         const RunResult r = run_batch(column, 4096, 4096, {config}, {5}, ops::kSamplePurposeDecode);
         failures += r.integrity_failures;
-        failures += verify_exact("full vocabulary: a NaN logit publishes token 0", r.tokens, std::vector<int>{0});
-        failures += verify_exact("full vocabulary: a NaN logit sets the flag", from_device<int>(flag.data(), 1),
+        // RX-426: a NaN never wins, so the draw is a finite token and the row is not flagged; 17 identical rows
+        // (the single-block route) draw the same token as one row (the multi-block route).
+        if (r.tokens.size() != 1 || r.tokens[0] == 17 || r.tokens[0] < 0 || r.tokens[0] >= 4096) {
+            std::cerr << "full vocabulary: a NaN logit won the draw\n";
+            ++failures;
+        }
+        failures += verify_exact("full vocabulary: a NaN logit leaves the flag clear", from_device<int>(flag.data(), 1),
+                                 std::vector<int>{0});
+        const RunResult wide = run_batch(repeat_column(column, 17), 4096, 4096,
+                                         std::vector<ops::SamplingConfig>(17, config), std::vector<int>(17, 5),
+                                         ops::kSamplePurposeDecode);
+        failures += wide.integrity_failures;
+        failures += verify_exact("full vocabulary: a NaN logit, 17 rows as one", wide.tokens,
+                                 std::vector<int>(17, r.tokens.empty() ? -1 : r.tokens[0]));
+        // A row with no non-NaN logit is reported on either route.
+        const std::vector<float> all_nan(4096, std::numeric_limits<float>::quiet_NaN());
+        flag.copy_from_host(&zero, sizeof(zero));
+        for (const int rows : {1, 17}) {
+            const RunResult dead = run_batch(repeat_column(all_nan, rows), 4096, 4096,
+                                             std::vector<ops::SamplingConfig>(static_cast<std::size_t>(rows), config),
+                                             std::vector<int>(static_cast<std::size_t>(rows), 5), ops::kSamplePurposeDecode);
+            failures += dead.integrity_failures;
+            failures += verify_exact("full vocabulary: an all-NaN row publishes token 0", dead.tokens,
+                                     std::vector<int>(static_cast<std::size_t>(rows), 0));
+        }
+        failures += verify_exact("full vocabulary: an all-NaN row sets the flag", from_device<int>(flag.data(), 1),
                                  std::vector<int>{1});
     }
     {
@@ -1426,6 +1582,7 @@ INFERNIX_OP_TEST(sampling) {
     failures += increment_licensed_counts_contract();
     failures += grammar_mask_contract();
     failures += nonfinite_contract();
+    failures += nan_policy_contract();
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -228,6 +229,79 @@ int run_case(std::int32_t physical_rows, std::int32_t valid_rows, std::int32_t t
     return failures;
 }
 
+// NaN logits (candidates RX-426): a NaN of either sign never wins; among the other values the largest wins, ties to
+// the lowest row, and a column of NaNs gives row 0. Independent oracle: a scan that skips NaNs. Columns: a NaN at row 0
+// (each sign) before finite rows, NaN stripes, all NaN, a NaN in the last row, -inf rows after a NaN at row 0.
+int nan_case(std::int32_t physical_rows, std::int32_t valid_rows, DType dtype) {
+    constexpr std::int32_t kColumns = 6;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * kColumns, 0.0f);
+    const auto at = [&](std::int32_t column, std::int32_t row) -> float& {
+        return logits[static_cast<std::size_t>(column) * physical_rows + static_cast<std::size_t>(row)];
+    };
+    for (std::int32_t column = 0; column < kColumns; ++column) {
+        for (std::int32_t row = 0; row < physical_rows; ++row) {
+            at(column, row) = static_cast<float>((row * 37 + column * 11) % 64) * 0.0625f - 2.0f;
+        }
+    }
+    const std::int32_t peak = valid_rows / 3 + 1;
+    at(0, 0) = nan;
+    at(0, peak) = 7.5f;
+    at(1, 0) = std::copysign(nan, -1.0f);
+    at(1, peak) = 7.5f;
+    for (std::int32_t row = 0; row < valid_rows; row += 2) { at(2, row) = row % 4 == 0 ? nan : std::copysign(nan, -1.0f); }
+    at(2, valid_rows - 2) = 6.0f; // the finite peak, between NaN rows (valid_rows is odd)
+    for (std::int32_t row = 0; row < physical_rows; ++row) { at(3, row) = nan; }
+    at(4, valid_rows - 1) = nan;
+    at(4, peak) = 7.5f;
+    for (std::int32_t row = 0; row < physical_rows; ++row) { at(5, row) = -inf; }
+    at(5, 0) = nan;
+    const auto bytes = logit_bytes(logits, dtype);
+
+    std::vector<std::int32_t> expected(kColumns, 0);
+    for (std::int32_t column = 0; column < kColumns; ++column) {
+        const std::vector<std::uint8_t> one =
+            logit_bytes(std::vector<float>(logits.begin() + static_cast<std::ptrdiff_t>(column) * physical_rows,
+                                           logits.begin() + static_cast<std::ptrdiff_t>(column + 1) * physical_rows),
+                        dtype);
+        bool found = false;
+        float best = 0.0f;
+        for (std::int32_t row = 0; row < valid_rows; ++row) {
+            float value = 0.0f;
+            if (dtype == DType::FP32) {
+                std::memcpy(&value, one.data() + static_cast<std::size_t>(row) * sizeof(float), sizeof(float));
+            } else {
+                std::uint16_t bits = 0;
+                std::memcpy(&bits, one.data() + static_cast<std::size_t>(row) * sizeof(bits), sizeof(bits));
+                value = bf16_to_f32(bits);
+            }
+            if (std::isnan(value)) { continue; }
+            if (!found || value > best) {
+                found = true;
+                best = value;
+                expected[static_cast<std::size_t>(column)] = row;
+            }
+        }
+    }
+
+    GuardedDeviceBuffer device_logits(bytes.size());
+    GuardedDeviceBuffer device_output(static_cast<std::size_t>(kColumns) * sizeof(std::int32_t));
+    device_logits.copy_from_host(bytes.data(), bytes.size());
+    device_output.fill(0xcd);
+    Tensor logits_tensor(device_logits.data(), dtype, {physical_rows, kColumns});
+    Tensor output_tensor(device_output.data(), DType::I32, {kColumns});
+    ops::argmax(logits_tensor, output_tensor, valid_rows, nullptr);
+    cuda_synchronize();
+    const auto actual = from_device<std::int32_t>(device_output.data(), static_cast<std::size_t>(kColumns));
+    const std::string label = std::string("argmax NaN ") + (dtype == DType::FP32 ? "FP32" : "BF16") +
+                              " rows=" + std::to_string(physical_rows) + " valid=" + std::to_string(valid_rows);
+    int failures = verify_exact(label.c_str(), actual, expected);
+    failures += device_logits.verify_guards((label + " logits").c_str());
+    failures += device_output.verify_guards((label + " output").c_str());
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(argmax) {
@@ -260,6 +334,11 @@ INFERNIX_OP_TEST(argmax) {
     failures += run_case(131072, 131072, 120, DType::FP32);
     failures += run_case(248318, 248077, 8, DType::FP32);
     failures += run_case(4096, 4093, 3, DType::FP32);
+    // NaN logits on the column route (one block of rows) and the tiled route (the full vocabulary).
+    for (const DType dtype : {DType::BF16, DType::FP32}) {
+        failures += nan_case(512, 509, dtype);
+        failures += nan_case(248320, 248077, dtype);
+    }
     // The MTP draft head's shapes (full vocabulary, the 131,072-row proposal head) at its batch sizes,
     // with confidences across the extent policy's buckets; and a domain of one block (column route).
     for (const auto& [physical, valid] : {std::pair{248320, 248077}, std::pair{131072, 131072}, std::pair{512, 509}}) {

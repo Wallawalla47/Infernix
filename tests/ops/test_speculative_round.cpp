@@ -1653,6 +1653,44 @@ int nonfinite_column_case(int token_domain) {
     return failures;
 }
 
+// RX-426: a NaN logit of either sign never wins a greedy column (the general route, which selects from the logits), on
+// the single-block (64) and multi-block (257) routes; the row's flag stays clear and every column is verified.
+int nan_beside_finite_column_case(int token_domain) {
+    constexpr int k = 2;
+    const std::vector<std::int32_t> drafts{1, 7};
+    const std::vector<std::int32_t> raw_targets{1, 7, 9};
+    const float pos_nan = std::numeric_limits<float>::quiet_NaN();
+    const float neg_nan = -pos_nan;
+    std::vector<float> logits(static_cast<std::size_t>(token_domain) * (k + 1), -20.0F);
+    const auto at = [&](int column, int token) -> float& {
+        return logits[static_cast<std::size_t>(column) * token_domain + token];
+    };
+    at(0, 0) = pos_nan;
+    at(0, 1) = 5.0F;
+    at(1, 0) = pos_nan;
+    at(1, 2) = neg_nan;
+    at(1, 7) = 5.0F;
+    at(2, 0) = neg_nan;
+    at(2, 9) = 3.0F;
+    std::vector<std::uint16_t> bits(logits.size());
+    for (std::size_t index = 0; index < logits.size(); ++index) { bits[index] = f32_to_bf16(logits[index]); }
+
+    GuardedDeviceBuffer flag(sizeof(std::int32_t));
+    initialize(flag, std::vector<std::int32_t>{0});
+    ops::SamplingConfig config{};
+    config.temperature      = 0.0F;
+    config.presence_penalty = 1.0F; // the general route, which selects from the logits
+    config.nonfinite        = static_cast<std::int32_t*>(flag.data());
+    const std::vector<std::int32_t> counts(static_cast<std::size_t>(token_domain), 0);
+    const auto expected     = accept_state_oracle(drafts, 2, 9, 100);
+    const std::string label = "speculative NaN beside finite token-domain=" + std::to_string(token_domain);
+    int failures = execute_accept_case(label, raw_targets, bits, token_domain, drafts, 100, token_domain, config,
+                                       counts, expected);
+    failures += verify_exact((label + " flag").c_str(), read<std::int32_t>(flag, 1), {0});
+    failures += flag.verify_guards((label + " flag guards").c_str());
+    return failures;
+}
+
 // The raw greedy route takes its targets as given (ops::argmax publishes row 0 for an all-NaN
 // column). A reached column whose target's logit is NaN sets the row's flag with the tokens
 // unchanged; the same NaN column left unreached by an earlier rejection, and a finite round, do
@@ -3192,6 +3230,8 @@ INFERNIX_OP_TEST(speculative_round) {
     }
     failures += nonfinite_column_case(64);
     failures += nonfinite_column_case(257);
+    failures += nan_beside_finite_column_case(64);
+    failures += nan_beside_finite_column_case(257);
     failures += raw_greedy_nonfinite_case(64);
     failures += raw_greedy_nonfinite_case(257);
     failures += sparse_raw_greedy_nonfinite_case();

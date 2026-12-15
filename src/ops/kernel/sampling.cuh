@@ -169,7 +169,8 @@ __device__ __forceinline__ void sampling_partial_topk_body(const Logit* logits, 
                 if (v < token_domain) {
                     const float raw = sampling_logit(logits[base + v]);
                     const float x   = (penalties || cfg.mask.words) ? sampling_adjusted_logit(raw, v, cfg) : raw;
-                    const unsigned long long key = sampling_sort_key(sampling_full_score(x, cfg, produced, v), v);
+                    const unsigned long long key =
+                        sampling_greedy_key(sampling_sort_key(sampling_full_score(x, cfg, produced, v), v));
                     if (key > best) { best = key; }
                 }
             }
@@ -194,10 +195,11 @@ __device__ __forceinline__ void sampling_partial_topk_body(const Logit* logits, 
         }
     }
     if (greedy) {
-        unsigned long long best = keys[0];
+        unsigned long long best = sampling_greedy_key(keys[0]);
 #pragma unroll
         for (int item = 1; item < kSamplerItemsPerThread; ++item) {
-            if (keys[item] > best) { best = keys[item]; }
+            const unsigned long long key = sampling_greedy_key(keys[item]);
+            if (key > best) { best = key; }
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
         if (threadIdx.x == 0) {
