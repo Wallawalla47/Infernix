@@ -10,7 +10,7 @@
 //   - the request slots come back: more requests than --max-pending-requests (4) complete one after another.
 // Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact.
 //
-//   INFERNIX_QWEN4_ARTIFACT=out.infernix infernix_qwen4_score_service_real_test
+//   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=v.ngram] infernix_qwen4_score_service_real_test
 
 #include "real_test_env.h"
 #include "serve/generation_service.h"
@@ -83,6 +83,10 @@ int main() {
         std::vector<std::string> arguments{"infernix-serve",       artifact,           "--causal-scoring",
                                            "--max-context",        "256",              "--pending-timeout-ms",
                                            "1000",                 "--max-pending-requests", "4"};
+        // A table-backed artifact (the 35B, Flash-Next) needs its n-gram volume, as the other Qwen4 real tests pass it.
+        if (const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
+            arguments.insert(arguments.end(), {"--ngram-volume", ngram});
+        }
         std::vector<char*> argv;
         for (std::string& argument : arguments) { argv.push_back(argument.data()); }
         GenerationService service(parse_serve_options(static_cast<int>(argv.size()), argv.data()));
