@@ -171,9 +171,10 @@ void lora_alpha_case(const char* artifact, infernix::EngineHost& host, const Tok
         scale_lora_alpha(copy / "adapter_config.json", 2.0);
         const Tokens edited = greedy(options, &host, &reused);
         check(!reused, "a changed lora_alpha (" + name + " form) does not take the kept model");
-        check(edited == greedy(options, nullptr, nullptr),
-              "the " + name + " form's tokens after the alpha edit equal a fresh Engine's (" +
-                  first_difference(edited, greedy(options, nullptr, nullptr)) + ")");
+        host.release(); // the host keeps the edited start's model: a fresh Engine beside it would not fit
+        const Tokens fresh = greedy(options, nullptr, nullptr);
+        check(edited == fresh, "the " + name + " form's tokens after the alpha edit equal a fresh Engine's (" +
+                                   first_difference(edited, fresh) + ")");
         check(edited != first, "doubling lora_alpha changes the adapted tokens (the case discriminates)");
     }
     fs::remove_all(copy);
