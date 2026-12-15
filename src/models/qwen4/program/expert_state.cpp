@@ -207,7 +207,7 @@ std::uint32_t ProgramImpl::warm_start_frames(const expert_cache::ExpertStateLoad
         diagnostic(!options_.expert_seed ? "expert cache: --expert-state off, so it starts empty and fills as requests arrive"
                                          : "expert cache: no saved state yet, so it starts empty and fills as requests arrive");
         if (!load.message.empty()) { diagnostic("expert cache starts empty: " + load.message, DiagnosticLevel::Debug); }
-        expert_state_saved_ = std::chrono::steady_clock::now();
+        expert_state_.attempted = std::chrono::steady_clock::now();
         return 0;
     }
     const auto start           = std::chrono::steady_clock::now();
@@ -233,8 +233,7 @@ std::uint32_t ProgramImpl::warm_start_frames(const expert_cache::ExpertStateLoad
                   residency_->frames(),
                   source == SeedSource::Saved ? options_.expert_state.string().c_str() : "the calibrated order");
     diagnostic(line, DiagnosticLevel::Debug);
-    expert_state_saved_  = std::chrono::steady_clock::now();
-    expert_state_routed_ = residency_->stats().routed;
+    expert_state_.mark_clean(std::chrono::steady_clock::now(), residency_->stats().routed);
     return loaded;
 }
 
@@ -290,12 +289,14 @@ void ProgramImpl::check_device_error() {
 
 void ProgramImpl::save_expert_state() noexcept {
     if (options_.expert_state.empty() || !residency_ || residency_->frames() == 0) { return; }
+    expert_state_.attempted = std::chrono::steady_clock::now(); // a failed save is retried after the interval
     try {
+        const std::uint64_t routed = residency_->stats().routed;
         const std::string error =
             expert_cache::save_expert_state(options_.expert_state, options_.expert_state_identity, residency_->saved_state());
-        if (!error.empty()) { diagnostic("expert state not saved: " + error, DiagnosticLevel::Warning); }
-        expert_state_saved_  = std::chrono::steady_clock::now();
-        expert_state_routed_ = residency_->stats().routed;
+        if (!expert_state_.finish(std::chrono::steady_clock::now(), routed, error).empty()) {
+            diagnostic("expert state not saved: " + error, DiagnosticLevel::Warning);
+        }
     } catch (const std::exception& error) {
         diagnostic(std::string("expert state not saved: ") + error.what(), DiagnosticLevel::Warning);
     } catch (...) {}

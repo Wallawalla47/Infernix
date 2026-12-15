@@ -498,8 +498,7 @@ private:
     bool pressure_warned_ = false, low_frames_warned_ = false;
 
     // Saved state.
-    Clock::time_point state_saved_{};
-    std::uint64_t state_routed_ = 0;
+    expert_cache::StateSaveSchedule state_schedule_;
 
     std::unique_ptr<RouteTrace> trace_;
 };

@@ -7,6 +7,7 @@
 #include "core/host_memory.h"
 #include "core/temporary_sibling.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -74,7 +75,20 @@ std::string cpu_rate_machine_key() {
            std::to_string(gib) + " GiB";
 }
 
+namespace {
+// A rate field: a finite positive number the whole field spells.
+std::optional<double> parse_rate(const std::string& field) {
+    try {
+        std::size_t used = 0;
+        const double value = std::stod(field, &used);
+        if (used == field.size() && std::isfinite(value) && value > 0.0) { return value; }
+    } catch (...) {}
+    return std::nullopt;
+}
+} // namespace
+
 // The file: one line a key, "<key>\t<experts/s>\t<expert columns/s>\t<date>". Keys hold no tab or line break.
+// A malformed row is skipped; a later valid row for the key still counts.
 std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::path& path, const std::string& key) {
     try {
         std::ifstream in(path);
@@ -86,8 +100,8 @@ std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::p
                 !std::getline(fields, columns, '\t') || !std::getline(fields, when)) {
                 continue;
             }
-            CpuRateReference out{.experts = std::stod(experts), .columns = std::stod(columns), .when = when};
-            if (out.experts > 0.0 && out.columns > 0.0) { return out; }
+            const std::optional<double> e = parse_rate(experts), c = parse_rate(columns);
+            if (e && c) { return CpuRateReference{.experts = *e, .columns = *c, .when = when}; }
         }
     } catch (...) {}
     return std::nullopt;
@@ -95,7 +109,8 @@ std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::p
 
 void save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
     if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 ||
-        key.find_first_of("\t\n\r") != std::string::npos) {
+        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.experts) || !std::isfinite(rates.columns) ||
+        rates.experts <= 0.0 || rates.columns <= 0.0) {
         return;
     }
     try {

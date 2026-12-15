@@ -13,7 +13,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -170,6 +173,31 @@ int main() {
         check(loaded && loaded->experts == 21'000.0 && other_key && other_key->experts == 9'000.0,
               "a later full settle replaces its key's reference and keeps the others");
         std::filesystem::remove(file);
+    }
+    // RX-431: a malformed row (infinite, trailing text, not a number, non-positive) is skipped, a later valid row for
+    // the key still loads, and with no valid row there is no reference (the start measures).
+    {
+        using infernix::runtime::expert_offload::load_cpu_rate_reference;
+        using infernix::runtime::expert_offload::save_cpu_rate_reference;
+        const std::filesystem::path file = std::filesystem::temp_directory_path() / "infernix_cpu_rates_bad.cpu-rates";
+        const auto write                 = [&](const std::string& text) {
+            std::ofstream out(file, std::ios::trunc);
+            out << text;
+        };
+        write("a\tinf\t48000\t2026-12-01\na\t4200x\t48000\t2026-12-02\na\tabc\t48000\t2026-12-03\n"
+              "a\t100\t-5\t2026-12-04\na\t100\tnan\t2026-12-05\n");
+        check(!load_cpu_rate_reference(file, "a"), "only malformed rows: no reference");
+        write("a\tinf\t48000\t2026-12-01\na\t4200x\t48000\t2026-12-02\na\t18000\t47000\t2026-12-06\n");
+        const auto loaded = load_cpu_rate_reference(file, "a");
+        check(loaded && loaded->experts == 18'000.0 && loaded->columns == 47'000.0 && loaded->when == "2026-12-06",
+              "a valid row after malformed ones is read");
+        std::filesystem::remove(file);
+        SettledCpuRates bad;
+        bad.experts  = std::numeric_limits<double>::infinity();
+        bad.columns  = 48'000.0;
+        bad.readings = {1.0};
+        save_cpu_rate_reference(file, "a", bad);
+        check(!std::filesystem::exists(file), "a non-finite rate is not saved");
     }
     check(!infernix::runtime::expert_offload::cpu_rate_machine_key().empty(), "the machine key names the machine");
 

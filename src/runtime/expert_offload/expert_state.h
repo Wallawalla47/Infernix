@@ -7,6 +7,7 @@
 
 #include "runtime/expert_offload/expert_cache.h"
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -26,7 +27,32 @@ struct ExpertStateLoad {
 [[nodiscard]] std::string save_expert_state(const std::filesystem::path& path, std::string_view identity,
                                             const SavedState& state);
 
-// Reads a state saved for `identity` with `keys` keys.
+// When a program saves its state again: `routed` is the route count the file on disk reflects (moved only by a
+// successful save or a warm start), `attempted` the last try, so a save that fails is retried every interval
+// while routing continues or stands, without spinning or flooding the log. Both offload routes use it.
+struct StateSaveSchedule {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point attempted{};
+    std::uint64_t routed = 0;
+
+    // The state is clean: just loaded, or empty with nothing routed.
+    void mark_clean(Clock::time_point now, std::uint64_t routed_now) {
+        attempted = now;
+        routed    = routed_now;
+    }
+    [[nodiscard]] bool due(Clock::time_point now, std::uint64_t routed_now, Clock::duration interval) const {
+        return routed_now != routed && now - attempted >= interval;
+    }
+    // Records one try; `error` is save_expert_state's result. Returns it.
+    const std::string& finish(Clock::time_point now, std::uint64_t routed_now, const std::string& error) {
+        attempted = now;
+        if (error.empty()) { routed = routed_now; }
+        return error;
+    }
+};
+
+// Reads a state saved for `identity` with `keys` keys. A repeated key in the ranking is damage (it would cost a
+// seed slot), so the file is refused and the caller falls back to the calibrated order.
 [[nodiscard]] ExpertStateLoad load_expert_state(const std::filesystem::path& path, std::string_view identity,
                                                 std::uint32_t keys);
 

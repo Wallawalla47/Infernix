@@ -1313,9 +1313,9 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
                               seeded, gib, seconds);
             }
             diagnostic(line);
-            state_routed_ = residency_->stats().routed;
+            state_schedule_.routed = residency_->stats().routed;
         }
-        state_saved_ = Clock::now();
+        state_schedule_.attempted = Clock::now();
     }
     if (!tier_) { return; }
     // The seeds are in VRAM: their RAM copies (shadows) give their slots to the next keys of the fill
@@ -1368,12 +1368,14 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
 
 void ExpertOffload::save_state() noexcept {
     if (options_.expert_state.empty() || !residency_ || residency_->frames() == 0) { return; }
+    state_schedule_.attempted = Clock::now(); // a failed save is retried after the interval, not every call
     try {
+        const std::uint64_t routed = residency_->stats().routed;
         const std::string error =
             expert_cache::save_expert_state(options_.expert_state, options_.expert_state_identity, residency_->saved_state());
-        if (!error.empty()) { diagnostic("expert state not saved: " + error, DiagnosticLevel::Warning); }
-        state_saved_  = Clock::now();
-        state_routed_ = residency_->stats().routed;
+        if (!state_schedule_.finish(Clock::now(), routed, error).empty()) {
+            diagnostic("expert state not saved: " + error, DiagnosticLevel::Warning);
+        }
     } catch (const std::exception& error) {
         diagnostic(std::string("expert state not saved: ") + error.what(), DiagnosticLevel::Warning);
     } catch (...) {}
@@ -1381,8 +1383,8 @@ void ExpertOffload::save_state() noexcept {
 
 void ExpertOffload::maintain(cudaStream_t compute) {
     apply_vram_target(compute, true);
-    if (options_.expert_state.empty() || !residency_ || residency_->stats().routed == state_routed_) { return; }
-    if (Clock::now() - state_saved_ < kStateInterval) { return; }
+    if (options_.expert_state.empty() || !residency_) { return; }
+    if (!state_schedule_.due(Clock::now(), residency_->stats().routed, kStateInterval)) { return; }
     save_state();
 }
 

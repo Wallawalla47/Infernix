@@ -1414,8 +1414,8 @@ public:
     void save_expert_state() noexcept;
     // Between requests: saves when rounds ran since the last save and 10 minutes have passed.
     void maintain_expert_state() noexcept {
-        if (options_.expert_state.empty() || !residency_ || residency_->stats().routed == expert_state_routed_) { return; }
-        if (std::chrono::steady_clock::now() - expert_state_saved_ < kExpertStateInterval) { return; }
+        if (options_.expert_state.empty() || !residency_) { return; }
+        if (!expert_state_.due(std::chrono::steady_clock::now(), residency_->stats().routed, kExpertStateInterval)) { return; }
         save_expert_state();
     }
 
@@ -1430,8 +1430,7 @@ private:
     // experts); the rest stay free for the fill phase's landing (S4), so a workload unlike the saved state
     // still fills quickly.
     static constexpr std::chrono::minutes kExpertStateInterval{10};
-    std::chrono::steady_clock::time_point expert_state_saved_{};
-    std::uint64_t expert_state_routed_ = 0;
+    expert_cache::StateSaveSchedule expert_state_;
 
 public:
     // Prefill calls up to this width are CPU-assisted (design §19.3.1 P7); wider chunks route nearly

@@ -105,11 +105,13 @@ ExpertStateLoad load_expert_state(const std::filesystem::path& path, std::string
         out.message = "the expert state file is truncated";
         return out;
     }
+    std::vector<bool> seen(keys, false);
     for (const std::uint32_t key : state.ranked) {
-        if (key >= keys) {
+        if (key >= keys || seen[key]) {
             out.message = "the expert state file is damaged";
             return out;
         }
+        seen[key] = true;
     }
     out.state = std::move(state);
     return out;

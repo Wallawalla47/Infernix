@@ -24,6 +24,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#    define WIN32_LEAN_AND_MEAN
+#    define NOMINMAX
+#    include <windows.h>
+#    undef near // the header's legacy macros collide with the test's names
+#    undef far
+#endif
+
 #ifndef INFERNIX_SOURCE_DIR
 #    define INFERNIX_SOURCE_DIR "."
 #endif
@@ -827,6 +835,81 @@ void test_state_file() {
     check(infernix::test::temporary_siblings(path).empty(), "no temporary file is left behind");
 }
 
+// RX-432: a repeated key in the saved ranking is damage: the file is refused (the start falls back to the calibrated
+// order) instead of seeding one expert fewer. A short ranking of distinct keys stays valid.
+void test_state_duplicates() {
+    const auto path = infernix::test::unique_temp_path("infernix_expert_state_dup.bin");
+    SavedState state;
+    state.counts = {5, 0, 9, 1};
+    state.ranked = {2, 2, 3}; // the duplicate sits before a later unique key
+    check(save_expert_state(path, "artifact A", state).empty(), "a duplicate ranking is written");
+    const ExpertStateLoad dup = load_expert_state(path, "artifact A", 4);
+    check(!dup.state && !dup.message.empty(), "a ranking with a repeated key is refused with a reason");
+    SavedState calibrated;
+    calibrated.counts = {1, 2, 3, 4};
+    calibrated.ranked = {3, 2, 1, 0};
+    const WarmStartSeed fell_back = choose_warm_start(path, "artifact A", 4, true, &calibrated);
+    check(fell_back.source == WarmStartSource::Calibrated && fell_back.state && fell_back.state->ranked == calibrated.ranked,
+          "a duplicate ranking falls back to the calibrated order");
+    state.ranked = {2, 3};
+    check(save_expert_state(path, "artifact A", state).empty(), "a short ranking is written");
+    const ExpertStateLoad shorter = load_expert_state(path, "artifact A", 4);
+    check(shorter.state && shorter.state->ranked == state.ranked, "a short ranking of distinct keys loads");
+    std::filesystem::remove(path);
+}
+
+// RX-430: a failed save leaves the route watermark where it was, so maintenance retries with unchanged routing, once
+// per interval (never every call); a successful one clears it. The target is blocked as a held-open file blocks a
+// replacement (Windows: opened without delete sharing) or, elsewhere, by a directory in its place.
+void test_save_retry_after_failure() {
+    using Clock = StateSaveSchedule::Clock;
+    const auto path = infernix::test::unique_temp_path("infernix_expert_state_retry.bin");
+    SavedState state;
+    state.counts = {5, 0, 9, 1};
+    state.ranked = {2, 0, 3};
+    const auto interval = std::chrono::minutes(10);
+    const auto t0       = Clock::now();
+
+    // One maintenance call, as the programs make it: returns whether a save was attempted.
+    StateSaveSchedule schedule;
+    std::string last_error;
+    const auto maintain = [&](Clock::time_point now, std::uint64_t routed) {
+        if (!schedule.due(now, routed, interval)) { return false; }
+        schedule.attempted = now;
+        last_error         = schedule.finish(now, routed, save_expert_state(path, "artifact A", state));
+        return true;
+    };
+
+    check(save_expert_state(path, "artifact A", state).empty(), "the first state saves");
+    schedule.mark_clean(t0, 100);
+    check(!maintain(t0 + interval * 2, 100), "unchanged routing is clean");
+    check(maintain(t0 + interval, 150) && last_error.empty() && schedule.routed == 150, "routing since the save saves");
+
+#ifdef _WIN32
+    HANDLE held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "the saved file can be held open");
+    const auto release = [&] { CloseHandle(held); };
+#else
+    std::filesystem::remove(path);
+    std::filesystem::create_directories(path / "kept");
+    const auto release = [&] { std::filesystem::remove_all(path); };
+#endif
+    const auto t1 = t0 + interval * 3;
+    check(maintain(t1, 200) && !last_error.empty(), "a blocked target fails the save");
+    check(schedule.routed == 150, "a failed save keeps the route watermark");
+    check(!maintain(t1 + std::chrono::minutes(1), 200), "a failed save is not retried before the interval");
+    check(!maintain(t1 + interval - std::chrono::seconds(1), 200), "nor just before it");
+    check(maintain(t1 + interval, 200) && !last_error.empty() && schedule.routed == 150,
+          "after the interval it retries with unchanged routing, and fails again while blocked");
+    release();
+    check(maintain(t1 + interval * 2, 200) && last_error.empty() && schedule.routed == 200,
+          "unblocked, the retry saves with unchanged routing");
+    check(!maintain(t1 + interval * 4, 200), "and the state is clean again");
+    const ExpertStateLoad loaded = load_expert_state(path, "artifact A", 4);
+    check(loaded.state && loaded.state->ranked == state.ranked, "the retried file loads");
+    std::filesystem::remove(path);
+}
+
 // The calibrated orders, the seed of a start without a saved state, looked up by the model's geometry: every layer
 // ranks each of its experts once, counts reverse the ranks, and the ranked list interleaves the layers by rank.
 void check_calibrated_order(const ExpertOrderShape& shape, const char* name) {
@@ -1062,6 +1145,8 @@ int main() {
     test_prompt_credit();
     test_landing();
     test_state_file();
+    test_state_duplicates();
+    test_save_retry_after_failure();
     test_calibrated_order();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
