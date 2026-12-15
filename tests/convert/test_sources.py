@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import struct
 
 import pytest
@@ -211,6 +212,21 @@ def test_shard_replaced_after_descriptor_eviction_is_refused(tmp_path):
         _replace_shard(tmp_path, "s0.safetensors", {"t0": torch.tensor([9, 9], dtype=torch.int32)})
         with pytest.raises(ValueError, match="shard changed"):
             store.read_flat("t0")
+
+
+def test_shard_rewritten_in_place_under_a_warm_descriptor_is_refused(tmp_path):
+    path = tmp_path / "model.safetensors"
+    save_file({"x": torch.tensor([10, 20], dtype=torch.int32)}, str(path))
+    with SafetensorsSource(tmp_path) as store:
+        assert store.read_flat("x").tolist() == [10, 20]  # the descriptor is now cached
+        before = path.stat()
+        data = bytearray(path.read_bytes())
+        data[-8:] = torch.tensor([30, 40], dtype=torch.int32).numpy().tobytes()  # same length, same inode
+        with path.open("r+b") as stream:
+            stream.write(data)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 5_000_000_000))
+        with pytest.raises(ValueError, match="shard changed"):
+            store.read_flat("x")
 
 
 def test_unchanged_shards_read_through_eviction_and_reopen(tmp_path):

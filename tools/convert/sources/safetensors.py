@@ -181,6 +181,11 @@ class SafetensorsSource:
             # invalidate this descriptor underneath us.
             fd = self._file(info.file)
             raw = os.pread(fd, count, offset)
+            # The identity is checked when a descriptor is opened, but a cached descriptor stays valid for
+            # a shard edited in place. One fstat after every read (a metadata call, no I/O) refuses a shard
+            # that changed since its header was read, whether between reads or during this one.
+            if _identity(os.fstat(fd)) != self._identities[info.file]:
+                raise ValueError(f"{info.file}: shard changed after its header was read")
             if len(raw) != count:
                 raise ValueError(f"{name}: short source read")
             self.bytes_read += count

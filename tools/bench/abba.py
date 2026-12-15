@@ -559,7 +559,11 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
     summary = {"noisy": noisy, **results}
     if noise:
         summary["noise"] = {"arm": noise, "measured": noise_measured, "noisy": noisy}
-    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    # The acceptance inventory decides which samples join_reports admits, so publish it whole or not at all:
+    # an interrupted write must not leave a truncated summary.json beside the reports.
+    pending = out / "summary.json.tmp"
+    pending.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    os.replace(pending, out / "summary.json")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tools.bench import join_reports
 
 
@@ -269,6 +271,28 @@ def test_join_without_an_inventory_uses_the_summarys_excluded_list_and_ignores_s
                             width=16)
     reports, notes = join_reports.load_runs([("b", second)], ["decode_output_tok_s"], ["warmup"])
     assert [r.path.stem for r in reports] == ["b00-0-new"] and any("b07-0-new" in note for note in notes)
+    capsys.readouterr()
+
+
+def test_join_refuses_an_unreadable_abba_summary_instead_of_admitting_its_samples(tmp_path, capsys):
+    summary = {"samples": [{"tag": "b00-0-base", "arm": "base", "block": 0, "accepted": True},
+                           {"tag": "b00-1-new", "arm": "new", "block": 0, "accepted": False}]}
+    intact = abba_directory(tmp_path, "intact", summary, {"b00-0-base": 100.0, "b00-1-new": 900.0})
+    reports, _ = join_reports.load_runs([("a", intact)], ["decode_output_tok_s"], ["warmup"])
+    assert [r.path.stem for r in reports] == ["b00-0-base"]
+
+    text = (intact / "summary.json").read_text(encoding="utf-8")
+    for damaged in (text[: len(text) // 2], "[]", ""):  # truncated mid-write, wrong shape, empty
+        (intact / "summary.json").write_text(damaged, encoding="utf-8")
+        with pytest.raises(SystemExit, match="summary.json"):
+            join_reports.load_runs([("a", intact)], ["decode_output_tok_s"], ["warmup"])
+    (intact / "summary.json").write_bytes(text.encode("utf-8")[:-3] + b"\xe2\x82")  # cut inside a character
+    with pytest.raises(SystemExit, match="summary.json"):
+        join_reports.load_runs([("a", intact)], ["decode_output_tok_s"], ["warmup"])
+
+    # Joining everything is still available, knowingly.
+    reports, _ = join_reports.load_runs([("a", intact)], ["decode_output_tok_s"], ["warmup"], include_rejected=True)
+    assert sorted(r.path.stem for r in reports) == ["b00-0-base", "b00-1-new"]
     capsys.readouterr()
 
 

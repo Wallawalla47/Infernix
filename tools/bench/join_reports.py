@@ -164,7 +164,7 @@ def report_entries(directory: Path) -> list[tuple[Path, dict[str, Any]]]:
     for path in sorted(root.glob("*.json")):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, ValueError) as error:  # ValueError: invalid JSON or a text cut inside a character
             print(f"join_reports: {path}: unreadable, skipped ({error})", file=sys.stderr)
             continue
         if is_report(payload):
@@ -241,14 +241,28 @@ def rejected_by_abba(directory: Path, stem: str) -> bool:
 
     abba.py's summary.json lists every sample it ran with whether it was accepted (`samples`), and the ones it
     excluded (`excluded`, by arm and block). A tagged report the inventory does not accept, or that the exclusion
-    list names, is not a measurement; the files of a directory without a summary (a run script's) all are."""
-    try:
-        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
+    list names, is not a measurement; the files of a directory without a summary (a run script's) all are.
+    A summary that exists but cannot be read as that inventory is an error, not an absent one: the samples it
+    would have rejected must not be admitted by default (`--include-rejected` joins them knowingly)."""
     tag = ABBA_TAG.match(stem)
-    if tag is None or not isinstance(summary, dict):
+    if tag is None:
         return False
+    summary_path = directory / "summary.json"
+    try:
+        text = summary_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeDecodeError) as error:
+        raise SystemExit(f"join_reports: {summary_path}: unreadable ABBA summary ({error}); fix it or pass "
+                         "--include-rejected to join every sample knowingly")
+    try:
+        summary = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"join_reports: {summary_path}: not valid JSON, so its acceptance inventory is unknown "
+                         f"({error}); fix it or pass --include-rejected to join every sample knowingly")
+    if not isinstance(summary, dict):
+        raise SystemExit(f"join_reports: {summary_path}: not an ABBA summary object; fix it or pass "
+                         "--include-rejected to join every sample knowingly")
     if isinstance(summary.get("samples"), list):
         return stem not in {s.get("tag") for s in summary["samples"] if s.get("accepted")}
     block, arm = int(tag.group(1)), ABBA_TAG.sub("", stem)

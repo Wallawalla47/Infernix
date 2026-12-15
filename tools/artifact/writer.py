@@ -6,8 +6,8 @@ from bisect import bisect_left, bisect_right
 from copy import deepcopy
 from pathlib import Path
 import os
+import sys
 import tempfile
-import warnings
 from typing import Iterable, Sequence
 from uuid import uuid4
 
@@ -105,6 +105,18 @@ class _Coverage:
         if index < len(self.ranges) and self.ranges[index][0] == end:
             end = self.ranges.pop(index)[1]
         self.ranges.insert(index, (begin, end))
+
+
+def _report_cleanup(message: str) -> None:
+    """Name a staging file that could not be removed, on stderr.
+
+    Cleanup runs while another outcome (a published artifact or the publication error) is being decided, so
+    reporting must never raise: a warnings filter that turns warnings into errors would otherwise replace
+    that outcome and stop the removal of the files after it."""
+    try:
+        print(f"ArtifactWriter: {message}", file=sys.stderr)
+    except (OSError, ValueError):
+        pass
 
 
 class ArtifactWriter:
@@ -280,7 +292,7 @@ class ArtifactWriter:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError as error:
-                warnings.warn(f"artifact {self.path} is published; its staging file {temporary} was not removed: {error}")
+                _report_cleanup(f"artifact {self.path} is published; its staging file {temporary} was not removed: {error}")
         self._temporary.clear()
         return self.directory
 
@@ -299,7 +311,7 @@ class ArtifactWriter:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as error:
-                    warnings.warn(f"artifact {self.path}: {path} was not removed after a failed write: {error}")
+                    _report_cleanup(f"artifact {self.path}: {path} was not removed after a failed write: {error}")
         self._temporary.clear()
         self._published.clear()
         self._failed = True

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import warnings
 
 import pytest
 
@@ -364,13 +365,16 @@ def _locked_unlink(monkeypatch, locked):
     monkeypatch.setattr(Path, "unlink", unlink)
 
 
-def test_a_blocked_staging_deletion_after_publication_keeps_the_published_artifact(tmp_path, monkeypatch):
+def test_a_blocked_staging_deletion_after_publication_keeps_the_published_artifact(tmp_path, monkeypatch, capsys):
     path = tmp_path / "large.ninfer"
     writer = _sharded_writer(path)
     _locked_unlink(monkeypatch, lambda p: p.name.endswith(".tmp"))
 
-    with pytest.warns(UserWarning, match="staging file"):
+    # Reporting is independent of the warnings filter: even warnings-as-errors must not fail a published artifact.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         writer.finish()
+    assert "staging file" in capsys.readouterr().err
     assert writer.committed
     writer.abort()  # a later cleanup (the with block's, a caller's) must not remove what is published
 
@@ -380,7 +384,7 @@ def test_a_blocked_staging_deletion_after_publication_keeps_the_published_artifa
     assert len(list(tmp_path.glob("*.tmp"))) == 4  # only the hidden staging names remain, reported above
 
 
-def test_a_failure_before_publication_removes_every_owned_file_and_keeps_the_error(tmp_path, monkeypatch):
+def test_a_failure_before_publication_removes_every_owned_file_and_keeps_the_error(tmp_path, monkeypatch, capsys):
     path = tmp_path / "large.ninfer"
     writer = _sharded_writer(path)
     real_link = os.link
@@ -396,9 +400,13 @@ def test_a_failure_before_publication_removes_every_owned_file_and_keeps_the_err
     first = writer._temporary[0]
     _locked_unlink(monkeypatch, lambda p: p == first)
 
-    with pytest.warns(UserWarning, match="was not removed"):
+    # Under warnings-as-errors the cleanup report must neither replace the publication error nor stop the removal
+    # of the files after the one that is locked.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         with pytest.raises(OSError, match="no more links"):
             writer.finish()
+    assert "was not removed" in capsys.readouterr().err
     assert not writer.committed
 
     # Everything but the locked staging name is gone, the published shards included.
