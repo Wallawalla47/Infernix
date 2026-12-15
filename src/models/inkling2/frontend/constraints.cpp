@@ -243,7 +243,11 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
     }
     const auto build = [&] {
         std::optional<xgrammar::Grammar> answer;
-        if (calls && content && !tools->required) { answer = text::build_json_grammar(*content); }
+        if (calls && content) {
+            // A required turn never answers, but its supplied schema is still the request's: validated, no masks.
+            auto grammar = text::build_json_grammar(*content);
+            if (!tools->required) { answer = std::move(grammar); }
+        }
         try {
             return TurnBuilder(markers).tool_turn(*tools, answer);
         } catch (const xgrammar::LogFatalError& error) {

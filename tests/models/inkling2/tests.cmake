@@ -210,3 +210,9 @@ infernix_add_test(infernix_inkling2_load_plan_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_load_plan_real.cpp"
   LIBRARIES infernix_model_loading)
 set_tests_properties(infernix_inkling2_load_plan_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The turn grammar validates a supplied JSON answer schema under every tool policy, a required (or named) one included
+# (RX-424), on a synthetic vocabulary (CPU only, no artifact).
+infernix_add_test(infernix_inkling2_constraints_schema_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_constraints_schema.cpp"
+  LIBRARIES infernix_model_runtime infernix_text infernix::json)
