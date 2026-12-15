@@ -207,6 +207,61 @@ void test_auto_tier_beside_cap() {
             "a plan without a cap keeps none");
 }
 
+// RX-457: the automatic Host tier beside weights that stay in VRAM and pin RAM (Inkling 2's vision tower offload). The
+// weights' pins are charged once: a plan reads RAM before the load and charges them; a start reads it after, where the
+// available RAM, the commit left and the process's page-lock use already hold them, so charging them again took the
+// weights from the tier twice. The same machine before and after the load must size the same tier (to a 256 MiB
+// step: the lock overhead of the charged pins is not in a reading), bound by RAM, by the commit limit or by the
+// page-lock room, and the double-charged demand must be visibly smaller (a test that cannot tell them apart is void).
+void test_resident_weights_host_tier() {
+    EngineOptions options;
+    options.ram_free_bytes = 2 * kGiB;
+    const auto tier_of = [&](std::uint64_t pinned, bool loaded, std::uint64_t available, std::uint64_t commit,
+                             std::uint64_t shared_system) {
+        VramSnapshot vram;
+        vram.shared_system  = shared_system;
+        // This process's page-lock use: the weights' pins once they are taken.
+        vram.nonlocal_usage = loaded ? pinned : 0;
+        const HostMemoryDemand demand = runtime::resident_weights_ram_demand(options, pinned, loaded, vram);
+        const std::uint64_t reading   = loaded ? available - pinned : available; // RAM the pins have already taken
+        const std::uint64_t committed = loaded ? commit - pinned : commit;
+        return runtime::auto_host_context_bytes(plan_host_memory(snapshot(reading, committed), demand));
+    };
+    const auto charged_twice = [&](std::uint64_t pinned, std::uint64_t available, std::uint64_t commit,
+                                   std::uint64_t shared_system) {
+        VramSnapshot vram;
+        vram.shared_system  = shared_system;
+        vram.nonlocal_usage = pinned;
+        const HostMemoryDemand demand = runtime::expert_ram_demand(options, {.other_pinned = pinned}, 0, vram);
+        return runtime::auto_host_context_bytes(plan_host_memory(snapshot(available - pinned, commit - pinned), demand));
+    };
+    const auto near = [](std::uint64_t a, std::uint64_t b) { return (a > b ? a - b : b - a) <= 256 * kMiB; };
+    constexpr std::uint64_t kWeights = 2 * kGiB;
+
+    // (available RAM, commit left, shared system memory, name): physical-bound, commit-bound, pin-room-bound.
+    struct Bound {
+        std::uint64_t available, commit, shared;
+        const char* name;
+    };
+    for (const Bound& bound : {Bound{40 * kGiB, 200 * kGiB, 0, "physical RAM"},
+                               Bound{100 * kGiB, 30 * kGiB, 0, "the commit limit"},
+                               Bound{100 * kGiB, 200 * kGiB, 16 * kGiB, "the page-lock room"}}) {
+        const std::uint64_t plan  = tier_of(kWeights, false, bound.available, bound.commit, bound.shared);
+        const std::uint64_t start = tier_of(kWeights, true, bound.available, bound.commit, bound.shared);
+        require(near(plan, start), std::string("a start after the load sizes the plan's tier when bound by ") +
+                                       bound.name + ": plan " + std::to_string(plan >> 20) + " MiB, start " +
+                                       std::to_string(start >> 20) + " MiB");
+        const std::uint64_t twice = charged_twice(kWeights, bound.available, bound.commit, bound.shared);
+        require(plan >= twice + kWeights - 256 * kMiB && start > twice,
+                std::string("charging the weights again must shrink the tier by about their size when bound by ") +
+                    bound.name + ": once " + std::to_string(start >> 20) + " MiB, twice " + std::to_string(twice >> 20) +
+                    " MiB");
+    }
+    // No pinned weights: nothing to charge, either way.
+    require(tier_of(0, false, 40 * kGiB, 200 * kGiB, 0) == tier_of(0, true, 40 * kGiB, 200 * kGiB, 0),
+            "zero pinned weights change the tier");
+}
+
 // The page-locking limit (Windows: the GPU's shared system memory): the other pins draw on it first,
 // the experts pin what is left, and the rest of their RAM stays unpinned; it never shrinks the RAM
 // the experts get. Without a known limit nothing changes.
@@ -1193,6 +1248,7 @@ int main() {
         test_starved_and_describe();
         test_expert_cap();
         test_auto_tier_beside_cap();
+        test_resident_weights_host_tier();
         test_pin_room();
         test_display_headroom();
         test_internal_reserve();

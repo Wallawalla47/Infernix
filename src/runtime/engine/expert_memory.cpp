@@ -61,6 +61,11 @@ expert_offload::HostMemoryDemand expert_ram_demand(const EngineOptions& options,
     return demand;
 }
 
+expert_offload::HostMemoryDemand resident_weights_ram_demand(const EngineOptions& options, std::uint64_t pinned_bytes,
+                                                             bool weights_pinned, const VramSnapshot& vram) {
+    return expert_ram_demand(options, {.other_pinned = weights_pinned ? 0U : pinned_bytes}, 0, vram);
+}
+
 HostTierSize auto_host_tier(const EngineOptions& options, const HostMemorySnapshot& snapshot,
                             const expert_offload::HostMemoryDemand& demand, bool report) {
     const expert_offload::HostMemoryLedger ledger = expert_offload::plan_host_memory(snapshot, demand);

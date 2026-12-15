@@ -45,6 +45,17 @@ struct ExpertPinnedTerms {
                                                                  std::uint64_t prefix_cache_bytes,
                                                                  const VramSnapshot& vram);
 
+// The RAM ledger's demand of a model whose weights stay resident in VRAM and pin `pinned_bytes` of RAM (a family's
+// automatic Host tier is sized beside it): expert_ram_demand without routed experts or a tier. `weights_pinned`: the
+// pins are already taken (a start after the load, or a Model the host kept), so the snapshots the ledger reads count
+// them: the RAM available is already short of them and the process's page-lock use (VramSnapshot::nonlocal_usage)
+// already holds them, and charging them again as `other_pinned` would shrink the tier by the weights a second time.
+// A plan before the load (`weights_pinned` false) reads snapshots without them, so they are charged once, here.
+[[nodiscard]] expert_offload::HostMemoryDemand resident_weights_ram_demand(const EngineOptions& options,
+                                                                           std::uint64_t pinned_bytes,
+                                                                           bool weights_pinned,
+                                                                           const VramSnapshot& vram);
+
 struct ExpertRamPlan {
     expert_offload::HostMemoryDemand demand;
     expert_offload::HostMemoryLedger ledger;

@@ -208,10 +208,11 @@ std::uint64_t pool_tokens(std::uint32_t pages) {
 // --host-context-mib auto: the Host tier takes the RAM the plan (its pinned weights and the frontend's caches) leaves
 // beyond --ram-free-mib, as the other models' tiers do (auto_host_tier). A start (`start`) reports it and, as Qwen3.5's
 // resident weights do, asks Windows to keep the process's pageable growth resident: the tier page-locks RAM down to
-// the reserve.
+// the reserve. A plan reads RAM before the weights are pinned and charges their pins; a start reads it after them (or
+// beside a Model the host kept), so the reading already holds them and they are not charged again (RX-457).
 HostTierSize cache_host_tier(const EngineOptions& options, std::uint64_t pinned_bytes, const VramSnapshot& vram, bool start) {
     if (options.context_cache.host_capacity_bytes) { return {*options.context_cache.host_capacity_bytes, 0}; }
-    const expert_offload::HostMemoryDemand demand = expert_ram_demand(options, {.other_pinned = pinned_bytes}, 0, vram);
+    const expert_offload::HostMemoryDemand demand = resident_weights_ram_demand(options, pinned_bytes, start, vram);
     const HostTierSize out = auto_host_tier(options, host_memory_snapshot(), demand, start);
     if (start) { reserve_expert_working_set(options, demand); }
     return out;
