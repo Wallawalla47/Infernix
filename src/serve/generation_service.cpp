@@ -942,7 +942,14 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     outcome.top_k                 = request.top_k;
     std::vector<infernix::TokenId> tokens;
     bool prompt_thinking = false;
+    // Preparation honours the client's disconnect and the pending deadline as a generation's does: checked before the
+    // work, after the prompt (which also ends before the continuation starts) and after the continuation, never inside
+    // one tokenization. The turn's own check (wait_for_score_turn) follows; its FIFO starts there, at ready time.
+    const auto check_control = [&] {
+        check_preparation_control(lifetime->deadline, is_cancelled, queue_retry_after_seconds());
+    };
     try {
+        check_control();
         if (request.apply_chat_template) {
             // The prompt /v1/chat/completions would prefill for the same turns, generation prompt
             // included: the same semantics, translation and Engine::prepare.
@@ -954,11 +961,16 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             infernix::PromptInput input = to_prompt_input(request.chat, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
                 throw std::invalid_argument("scoring takes text only");
             });
-            const infernix::PreparedPrompt prepared = engine_->prepare(std::move(input));
+            const PreparationControl control{
+                .deadline     = lifetime->deadline,
+                .cancellation = CancellationView(is_cancelled),
+            };
+            const infernix::PreparedPrompt prepared = engine_->prepare(std::move(input), control);
             tokens.assign(prepared.token_ids().begin(), prepared.token_ids().end());
         } else {
             tokens = engine_->tokenize_text(request.prompt);
         }
+        check_control();
     } catch (const ApiException&) { throw; } catch (const infernix::RequestError& exception) {
         throw_request_error(exception, "structured_outputs.grammar", {}, queue_retry_after_seconds());
     } catch (const std::invalid_argument& exception) {
@@ -967,6 +979,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     if (tokens.empty()) { bad_request("the prompt encodes to no tokens", "prompt", "empty_prompt"); }
     outcome.prompt_tokens                       = static_cast<std::uint32_t>(tokens.size());
     const std::vector<infernix::TokenId> scored = engine_->tokenize_text(request.continuation);
+    check_control();
     if (scored.empty()) {
         bad_request("the continuation encodes to no tokens", "continuation", "continuation_required");
     }

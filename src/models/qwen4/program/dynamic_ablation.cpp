@@ -81,12 +81,6 @@ std::vector<GateTurn> ProgramImpl::gate_turns(const qwen3_5::PreparedPromptData&
     return out;
 }
 
-std::optional<std::uint32_t> ProgramImpl::last_user_end(const qwen3_5::PreparedPromptData& prompt) const {
-    if (options_.gate_open_token < 0) { return std::nullopt; }
-    const std::vector<GateTurn> turns = gate_turns(prompt);
-    return turns.empty() ? std::nullopt : std::optional<std::uint32_t>(turns.back().position);
-}
-
 void ProgramImpl::ablation_plan(BasePlanImpl& base, const qwen3_5::PreparedPromptData& prompt,
                                 const runtime::ResolvedExecutionOptions& options) {
     AblationGate& g = base.ablation;

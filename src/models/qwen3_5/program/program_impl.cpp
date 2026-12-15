@@ -602,11 +602,14 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                 throw std::invalid_argument(
                     "hidden states at the last user message's end need a templated prompt's hidden states");
             }
-            const std::vector<ablate::GateTurn> turns = gate_turns(prompt);
-            if (turns.empty() || turns.back().position + 1U >= first_target) {
+            // Only the prompt before first_target counts: a user turn of the continuation is no prompt message.
+            const std::optional<std::uint32_t> end = ablate::last_user_end_in_prompt(
+                std::span<const TokenId>(prompt.token_ids), first_target, gate_tokens_, {},
+                [](std::uint64_t cumulative, std::uint64_t) { return cumulative; }); // a text window has no media
+            if (!end) {
                 throw std::invalid_argument("hidden states at the last user message's end: the prompt has no user message");
             }
-            hidden_sink->position = turns.back().position;
+            hidden_sink->position = *end;
         }
     } else if (options.hidden_states_at_last_user_end) {
         throw std::invalid_argument("hidden states at the last user message's end need the prompt's hidden states");

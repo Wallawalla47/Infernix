@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -99,6 +100,80 @@ void cancelled_front_wakes_the_next() {
     check(waiting(queue) == 0, "the queue is empty after C");
 }
 
+// The caller polls the transport outside the lock; the lock is then taken by someone else past the deadline, so the
+// request gets it back only after it expired. It must be judged at that moment, not by the clock read before.
+void expiry_is_read_after_the_relock() {
+    ScoreQueue queue;
+    const auto deadline = Clock::now() + 150ms;
+    std::atomic<bool> take{false}, held{false};
+    std::thread holder([&] {
+        while (!take) { std::this_thread::sleep_for(1ms); }
+        std::unique_lock lock(queue.mutex);
+        held = true;
+        std::this_thread::sleep_until(deadline + 25ms);
+    });
+    const ScoreAdmission result = wait_for_score_turn(queue, deadline, [&] {
+        take = true;
+        while (!held) { std::this_thread::sleep_for(1ms); }
+        return false; // returns long before the deadline
+    });
+    holder.join();
+    check(result == ScoreAdmission::Expired, "a request past its deadline when it gets the lock back does not start");
+    check(waiting(queue) == 0, "and leaves the queue");
+}
+
+// A cancellation check that throws leaves no ticket behind, at the front or in the middle, and the requests behind it
+// are served in order.
+void throwing_check_leaves_no_ticket() {
+    {
+        ScoreQueue queue;
+        bool caught = false;
+        try {
+            (void)wait_for_score_turn(queue, Clock::now() + 60s, []() -> bool { throw std::runtime_error("check"); });
+        } catch (const std::runtime_error&) { caught = true; }
+        check(caught && waiting(queue) == 0, "a throwing check on an empty queue leaves no ticket");
+        check(wait_for_score_turn(queue, Clock::now() + 30ms, {}) == ScoreAdmission::Admitted,
+              "the next request, with little time left, starts at once");
+        finish_score_turn(queue);
+    }
+    {
+        // A scores; B (ticket 1) throws once it is at the front or, in the second run, while it is in the middle; C
+        // waits behind it and starts after A.
+        for (const bool at_front : {false, true}) {
+            ScoreQueue queue;
+            check(wait_for_score_turn(queue, Clock::now() + 60s, {}) == ScoreAdmission::Admitted, "A starts");
+            std::atomic<bool> boom{false};
+            bool b_threw = false;
+            std::thread second([&] {
+                try {
+                    (void)wait_for_score_turn(queue, Clock::now() + 60s, [&]() -> bool {
+                        if (!boom) { return false; }
+                        std::lock_guard lock(queue.mutex);
+                        if (at_front && queue.waiting.front() != 1) { return false; }
+                        throw std::runtime_error("check");
+                    });
+                } catch (const std::runtime_error&) { b_threw = true; }
+            });
+            check(settle(queue, 2), "B waits behind A");
+            ScoreAdmission c = ScoreAdmission::Expired;
+            std::thread third([&] { c = wait_for_score_turn(queue, Clock::now() + 3s, [] { return false; }); });
+            check(settle(queue, 3), "C waits behind B");
+            boom = true;
+            if (!at_front) {
+                second.join();
+                check(b_threw && waiting(queue) == 2, "B in the middle leaves the queue by its throw");
+            }
+            finish_score_turn(queue);
+            if (at_front) { second.join(); }
+            third.join();
+            check(b_threw, "B's check threw");
+            check(c == ScoreAdmission::Admitted, "C starts after A and B's removal");
+            finish_score_turn(queue);
+            check(waiting(queue) == 0, "the queue is empty afterwards");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -106,6 +181,8 @@ int main() {
     cancelled_before_promotion();
     expired_before_promotion();
     cancelled_front_wakes_the_next();
+    expiry_is_read_after_the_relock();
+    throwing_check_leaves_no_ticket();
     if (failures == 0) { std::cout << "score queue: all checks passed\n"; }
     return failures == 0 ? 0 : 1;
 }

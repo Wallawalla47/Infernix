@@ -186,26 +186,56 @@ RequestJson make_score_response(const std::string& model, const ScoreOutcome& ou
     return body;
 }
 
+namespace {
+
+// Owns a waiting ticket until it is admitted: on any other exit, a return or a throwing cancellation callback, the ticket
+// leaves the queue (taking the lock if the exit is outside it) and a successor of a removed front is woken.
+class WaitingTicket {
+public:
+    WaitingTicket(ScoreQueue& queue, std::unique_lock<std::mutex>& lock, std::uint64_t ticket) noexcept
+        : queue_(queue), lock_(lock), ticket_(ticket) {}
+    WaitingTicket(const WaitingTicket&)            = delete;
+    WaitingTicket& operator=(const WaitingTicket&) = delete;
+    ~WaitingTicket() {
+        if (!owned_) { return; }
+        if (!lock_.owns_lock()) { lock_.lock(); }
+        const auto at = std::find(queue_.waiting.begin(), queue_.waiting.end(), ticket_);
+        if (at == queue_.waiting.end()) { return; }
+        const bool front = at == queue_.waiting.begin();
+        queue_.waiting.erase(at);
+        if (front) { queue_.turn.notify_all(); }
+    }
+    // The ticket is the running score's: finish_score_turn ends it.
+    void admit() noexcept { owned_ = false; }
+
+private:
+    ScoreQueue& queue_;
+    std::unique_lock<std::mutex>& lock_;
+    std::uint64_t ticket_;
+    bool owned_ = true;
+};
+
+} // namespace
+
 ScoreAdmission wait_for_score_turn(ScoreQueue& queue, std::chrono::steady_clock::time_point deadline,
                                    const std::function<bool()>& is_cancelled) {
     std::unique_lock lock(queue.mutex);
     const std::uint64_t ticket = queue.next++;
     queue.waiting.push_back(ticket);
+    WaitingTicket owned(queue, lock, ticket);
     for (;;) {
-        // Outside the queue's lock (the transport's cancellation check takes its own), then decided under it: the
-        // request leaves the queue if it is cancelled or past its deadline, wherever it stands, its turn included;
-        // otherwise it starts only from the front.
+        // The transport's cancellation check runs outside the queue's lock (it takes its own); the clock is read after
+        // the lock is held again, at the decision itself: the request leaves the queue if it is cancelled or past its
+        // deadline, wherever it stands, its turn included; otherwise it starts only from the front.
         lock.unlock();
         const bool cancelled = is_cancelled && is_cancelled();
-        const bool expired   = std::chrono::steady_clock::now() >= deadline;
         lock.lock();
-        if (cancelled || expired) {
-            const bool front = queue.waiting.front() == ticket;
-            queue.waiting.erase(std::find(queue.waiting.begin(), queue.waiting.end(), ticket));
-            if (front) { queue.turn.notify_all(); }
-            return cancelled ? ScoreAdmission::Cancelled : ScoreAdmission::Expired;
+        const bool expired = std::chrono::steady_clock::now() >= deadline;
+        if (cancelled || expired) { return cancelled ? ScoreAdmission::Cancelled : ScoreAdmission::Expired; }
+        if (queue.waiting.front() == ticket) {
+            owned.admit();
+            return ScoreAdmission::Admitted;
         }
-        if (queue.waiting.front() == ticket) { return ScoreAdmission::Admitted; }
         queue.turn.wait_for(lock, std::chrono::milliseconds(10));
     }
 }

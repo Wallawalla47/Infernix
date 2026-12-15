@@ -11,7 +11,8 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=v.ngram] [INFERNIX_EXPERT_RAM_MIB=N]
 //   infernix_qwen4_score_real_test @TOKENS REFERENCE.bin [--chunk N] [--top-k K] [--no-fast-paths]
-//                                      [--fast-path NAME]... [--without-fast-path NAME]...
+//                                      [--fast-path NAME]... [--without-fast-path NAME]... [--reserve-fault]
+// --reserve-fault replaces the comparison with the result-reserve failure case (RX-302): see check_reserve_fault.
 // --fast-path runs the Forward's kernels plus the named paths alone, --without-fast-path the default route less them
 // (the attribution arms of a default-route excess); the run prints the paths it ran and those that apply.
 //
@@ -38,6 +39,7 @@
 
 #include "real_test_env.h"
 #include "infernix/engine.h"
+#include "models/qwen4/program/prefix/test_taps.h"
 
 #include <algorithm>
 #include <cmath>
@@ -152,6 +154,49 @@ bool check_hidden_states(infernix::Engine& engine, const std::vector<infernix::T
     return ok;
 }
 
+// --reserve-fault (RX-302): each of the four result vectors' reserves fails once with std::bad_alloc before the lane
+// binds. The error reaches the caller exactly once, the Engine then scores the same window, and its scores equal a
+// fresh Engine's (no lane, page or capture stays behind; the next score is not refused as busy).
+bool check_reserve_fault(const infernix::EngineOptions& base, const std::vector<infernix::TokenId>& all_ids,
+                         std::uint32_t top_k) {
+    const std::vector<infernix::TokenId> ids(all_ids.begin(),
+                                             all_ids.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(all_ids.size(), 64)));
+    infernix::ScoreOptions score;
+    score.top_k = top_k;
+    infernix::ScoreResult after;
+    bool ok = true;
+    {
+        infernix::Engine engine(base);
+        for (std::uint32_t nth = 1; nth <= 4; ++nth) {
+            infernix::models::qwen4::testing::set_score_reserve_fault(nth);
+            int thrown = 0;
+            try {
+                (void)engine.score_tokens(ids, 1, score);
+            } catch (const std::bad_alloc&) {
+                ++thrown;
+            } catch (const std::exception& error) {
+                std::printf("FAIL: reserve %u: another error: %s\n", nth, error.what());
+                ok = false;
+            }
+            infernix::models::qwen4::testing::set_score_reserve_fault(0);
+            std::printf("reserve %u: bad_alloc delivered %d time(s)\n", nth, thrown);
+            ok = ok && thrown == 1;
+            try {
+                after = engine.score_tokens(ids, 1, score);
+            } catch (const std::exception& error) {
+                std::printf("FAIL: reserve %u: the next score failed: %s\n", nth, error.what());
+                return false;
+            }
+        }
+    }
+    infernix::Engine fresh(base);
+    const infernix::ScoreResult reference = fresh.score_tokens(ids, 1, score);
+    const bool same = after.logprobs == reference.logprobs && after.top_ids == reference.top_ids &&
+                      after.top_logprobs == reference.top_logprobs && !after.logprobs.empty();
+    std::printf("after the failures the same window scores %s a fresh Engine's\n", same ? "identically to" : "DIFFERENTLY from");
+    return ok && same;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -163,12 +208,16 @@ int main(int argc, char** argv) {
     }
     std::uint32_t chunk = 256, top_k = 8;
     std::string blocks_path;
-    bool fast_paths = true;
+    bool fast_paths = true, reserve_fault = false;
     std::vector<infernix::FastPath> alone, without;
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--no-fast-paths") { // the Forward's kernels: the dump runs none of the default fast paths
             fast_paths = false;
+            continue;
+        }
+        if (option == "--reserve-fault") { // RX-302 only: no reference comparison
+            reserve_fault = true;
             continue;
         }
         if (i + 1 >= argc) { break; }
@@ -211,6 +260,11 @@ int main(int argc, char** argv) {
         options.fast_paths    = fast_paths;
         options.fast_path_candidates = alone;
         options.fast_path_exclusions = without;
+        if (reserve_fault) {
+            const bool ok = check_reserve_fault(options, ids, top_k);
+            std::printf("%s\n", ok ? "OK reserve faults" : "FAIL: a failed result reserve left the Engine changed");
+            return ok ? 0 : 1;
+        }
         infernix::Engine engine(options);
         {
             const infernix::LoadSummary load = engine.load_summary();

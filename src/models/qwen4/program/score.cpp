@@ -8,13 +8,36 @@
 
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
+#include "models/ablate/turns.h"
+
+#include "models/qwen4/program/prefix/test_taps.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+namespace infernix::models::qwen4 {
+
+namespace {
+std::atomic<std::uint32_t> score_reserve_countdown{0};
+} // namespace
+
+namespace testing {
+void set_score_reserve_fault(std::uint32_t nth) noexcept { score_reserve_countdown.store(nth); }
+bool take_score_reserve_fault() noexcept {
+    std::uint32_t left = score_reserve_countdown.load(std::memory_order_relaxed);
+    while (left != 0) {
+        if (score_reserve_countdown.compare_exchange_weak(left, left - 1)) { return left == 1; }
+    }
+    return false;
+}
+} // namespace testing
+
+} // namespace infernix::models::qwen4
 
 namespace infernix::models::qwen4::detail {
 
@@ -49,12 +72,33 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         if (!options.prompt_hidden_states || !options.prompt_templated) {
             throw std::invalid_argument("hidden states at the last user message's end need a templated prompt's hidden states");
         }
-        const std::optional<std::uint32_t> end = last_user_end(data);
-        if (!end || *end + 1 >= first_target) {
+        // Only the prompt before first_target counts: a user turn of the continuation is no prompt message. A text window
+        // has no media items.
+        const ablate::TurnTokens turn_tokens{.open = options_.gate_open_token,
+                                             .user = options_.gate_user_token,
+                                             .end  = options_.gate_end_token,
+                                             .tool = options_.gate_tool_token};
+        const std::optional<std::uint32_t> end =
+            options_.gate_open_token < 0
+                ? std::nullopt
+                : ablate::last_user_end_in_prompt(std::span<const TokenId>(data.token_ids), first_target, turn_tokens, {},
+                                                  [](std::uint64_t cumulative, std::uint64_t) { return cumulative; });
+        if (!end) {
             throw std::invalid_argument("hidden states at the last user message's end: the prompt has no user message");
         }
         hidden_position = *end;
     }
+
+    // Every allocation that can fail comes before the lane binds: a throw after it must unwind through the cleanup below.
+    ScoreResult output;
+    const auto reserve = [](auto& vector, std::size_t count) {
+        if (testing::take_score_reserve_fault()) { throw std::bad_alloc(); }
+        vector.reserve(count);
+    };
+    reserve(output.logprobs, scored);
+    reserve(output.top_ids, scored * top_k);
+    reserve(output.top_logprobs, scored * top_k);
+    reserve(output.candidate_logprobs, scored * per_position);
 
     // The prompt binds and prefills as a one-token greedy request whose token is discarded.
     runtime::ResolvedExecutionOptions execution;
@@ -73,11 +117,6 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     }
     const SequenceHandle sequence = *bound.sequence;
 
-    ScoreResult output;
-    output.logprobs.reserve(scored);
-    output.top_ids.reserve(scored * top_k);
-    output.top_logprobs.reserve(scored * top_k);
-    output.candidate_logprobs.reserve(scored * per_position);
     std::optional<PendingBatch> pending;
     try {
         scoring_ = true;

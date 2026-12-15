@@ -3240,8 +3240,6 @@ private:
     // The table as the prefix cache file keeps it (empty without the option), and back.
     [[nodiscard]] std::vector<std::byte> ablation_scores() const;
     void take_ablation_scores(std::span<const std::byte> bytes) noexcept;
-    // The last user message's end of a templated prompt (ScoreOptions::hidden_states_at_last_user_end), or none.
-    [[nodiscard]] std::optional<std::uint32_t> last_user_end(const qwen3_5::PreparedPromptData& prompt) const;
 
 public:
     ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);

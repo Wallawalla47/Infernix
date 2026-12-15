@@ -37,6 +37,13 @@ void set_restore_fault() noexcept;
 void set_ablation_restart_fault() noexcept;
 [[nodiscard]] bool take_ablation_restart_fault() noexcept;
 
+// The `nth` result vector reserved by the next causal score (1: log-probabilities, 2: top ids, 3: top log-probabilities,
+// 4: candidates' log-probabilities) fails with std::bad_alloc, before the lane is bound
+// (infernix_qwen4_score_real_test: the error is delivered once and the Engine scores on). 0: off.
+// take_score_reserve_fault is the Program's: it counts one reserve and reports whether this one fails. For tests only.
+void set_score_reserve_fault(std::uint32_t nth) noexcept;
+[[nodiscard]] bool take_score_reserve_fault() noexcept;
+
 // Whole drains of the prefix cache's transfer and restore streams (PrefixCache::drain) since the process started: a
 // test reads the count around an operation that must not wait for every transfer. count_drain is the cache's.
 // Blocks whose Host write started when a tap was taken (continuous write-through), not at their lane's release,

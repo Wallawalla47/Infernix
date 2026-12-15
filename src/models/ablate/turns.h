@@ -5,7 +5,9 @@
 
 #include "infernix/types.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -71,6 +73,20 @@ template <class Accumulate>
         out.push_back({static_cast<std::uint32_t>(i), key});
     }
     return out;
+}
+
+// The end of the last user message inside the prompt part of a scored window (ScoreOptions::hidden_states_at_last_user_end):
+// the scan covers the tokens before `first_target` only, so a user turn in the teacher-forced continuation is neither a
+// turn nor a way to hide the prompt's own. An end at first_target - 1 (the prompt's last position) counts. None when the
+// prompt holds no user message.
+template <class Accumulate>
+[[nodiscard]] std::optional<std::uint32_t> last_user_end_in_prompt(std::span<const TokenId> tokens, std::size_t first_target,
+                                                                   const TurnTokens& t, std::span<const TurnMedia> media,
+                                                                   const Accumulate& accumulate) {
+    const std::vector<UserTurnEnd> ends =
+        user_turn_ends(tokens.first(std::min(first_target, tokens.size())), t, media, accumulate);
+    if (ends.empty()) { return std::nullopt; }
+    return ends.back().position;
 }
 
 } // namespace infernix::models::ablate

@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -199,6 +200,31 @@ void turns() {
     check(ab::user_turn_ends(tools, t, {}, none).size() == 3, "without a tool token every user message counts");
 }
 
+// A scored window's last user end (ScoreOptions::hidden_states_at_last_user_end) is read from the prompt before
+// first_target only: the teacher-forced continuation never adds, hides or moves it.
+void last_user_end_in_prompt() {
+    using T = infernix::TokenId;
+    const ab::TurnTokens t{.open = 1, .user = 2, .end = 3, .tool = 4};
+    const auto none = [](std::uint64_t c, std::uint64_t k) { return c ^ k; };
+    const std::vector<T> prompt{1, 2, 7, 3, 1, 5, 6}; // user message ends at 3; an assistant opener follows
+    const auto end_of = [&](const std::vector<T>& suffix) {
+        std::vector<T> window = prompt;
+        window.insert(window.end(), suffix.begin(), suffix.end());
+        return ab::last_user_end_in_prompt(window, prompt.size(), t, {}, none);
+    };
+    const std::optional<std::uint32_t> reference = ab::last_user_end_in_prompt(prompt, prompt.size(), t, {}, none);
+    check(reference == 3U, "the prompt's last user end is its closing token");
+    check(end_of({1, 2, 8, 3}) == reference, "a complete user turn in the continuation is not the last user end");
+    check(end_of({9}) == reference && end_of({1, 2, 4, 3}) == reference && end_of({1, 2, 8}) == reference,
+          "other continuations leave the prompt's last user end");
+    check(!ab::last_user_end_in_prompt(std::vector<T>{1, 5, 6, 1, 2, 8, 3}, 3, t, {}, none),
+          "a prompt without a user message has none, whatever the continuation holds");
+    check(!ab::last_user_end_in_prompt(std::vector<T>{1, 2, 7, 3}, 3, t, {}, none),
+          "a user message still open at first_target has no end in the prompt");
+    check(ab::last_user_end_in_prompt(std::vector<T>{1, 2, 7, 3, 9}, 4, t, {}, none) == 3U,
+          "the closing token just before first_target is the prompt's last position and counts");
+}
+
 // A request's gate (models/ablate/request_gate.h): planned from the table, advanced by probes, reported. Thresholds 1.0
 // (thinking off) and 2.0 (thinking on).
 void request_gate() {
@@ -274,6 +300,7 @@ int main() {
     persistence();
     cut_keys();
     turns();
+    last_user_end_in_prompt();
     request_gate();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

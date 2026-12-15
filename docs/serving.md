@@ -2282,11 +2282,16 @@ configuration (`--max-concurrency`, a drafter, `--prefix-cache-file`) that this 
 takes a fixed `--max-context N` (the longest prompt plus continuation it scores): `--max-context auto`
 sizes a generation server and is refused, and the launcher's preview says so when the switch is on.
 
-Requests wait for their turn in arrival order. At most `--max-pending-requests` wait beside the one
-being scored (more are refused as the generation queue refuses them), and a request not yet started
-when its client disconnects (`499`) or when `--pending-timeout-ms` passes (`503`
-`request_queue_timeout`) leaves the queue without starting, whether it was waiting behind another or
-reached its turn at that moment. A score that has started runs to its end.
+A request is prepared (chat template and tokenization) concurrently with the others and then waits
+for its turn in the order its preparation finished, not the order it was admitted: a request with a
+short prompt can start scoring before an earlier one with a long prompt. At most
+`--max-pending-requests` hold a slot beside the one being scored, from admission through
+preparation and waiting (more are refused as the generation queue refuses them), and a request not
+yet started when its client disconnects (`499`) or when `--pending-timeout-ms` passes (`503`
+`request_queue_timeout`) gives up without starting. That is checked before its preparation, between
+its prompt and its continuation, after them, while it waits, and at the moment it would start,
+whether it was waiting behind another or reached its turn at that moment. A score that has started
+runs to its end.
 
 Uses: KL divergence between two models or settings over the same prompts (each response carries
 the distribution at every position, not only the target token's probability), and the

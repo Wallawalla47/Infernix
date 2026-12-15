@@ -107,6 +107,13 @@ infernix_add_test(infernix_qwen4_score_real_test GPU
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_score_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+# GenerationService::score's preparation control on a real causal-scoring server (cancellation and deadline during
+# preparation, RX-307). Skips without INFERNIX_QWEN4_ARTIFACT.
+infernix_add_test(infernix_qwen4_score_service_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_score_service_real.cpp"
+  LIBRARIES infernix_serve infernix_engine)
+set_tests_properties(infernix_qwen4_score_service_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
+
 # The lossless route on the real artifact (docs/maintainer/lossless-route.md): deterministic, width- and
 # selection-invariant scores. Skips without INFERNIX_QWEN4_ARTIFACT.
 infernix_add_real_case(infernix_qwen4_lossless_real_test
