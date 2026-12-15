@@ -459,7 +459,6 @@ def main(argv=None):
         # The artifact embeds the volume's id, so it is published only once the volume exists: the volume is
         # written when every object is ready, just before the model's files are published. A failure of
         # either leaves neither behind.
-        volume_written = False
         before_publish = None
         if is_qwen4 and ngram_out is not None:
             table = model.config["ngram_table"]
@@ -468,36 +467,32 @@ def main(argv=None):
                 print(f"[ngram {index+1}/{total}]", flush=True)
 
             def before_publish():
-                nonlocal volume_written
                 qwen4.write_ngram_volume(
                     table_of(),
                     ngram_out,
                     bytes.fromhex(table["volume_id"]),
                     progress=ngram_progress,
                 )
-                volume_written = True
                 print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
 
-        try:
-            report = convert(
-                model,
-                recipe,
-                args.out,
-                name=args.name,
-                provenance=provenance,
-                device=args.device,
-                rows_per_chunk=args.rows_per_chunk,
-                workers=args.workers,
-                max_buffered_bytes=args.max_buffered_bytes,
-                max_file_bytes=args.max_file_bytes,
-                progress=progress,
-                grafts=grafts,
-                before_publish=before_publish,
-            )
-        except BaseException:
-            if volume_written:
-                ngram_out.unlink(missing_ok=True)  # written by this run, for a model that was not published
-            raise
+        # convert() calls this only for a volume this run wrote and a model that was not published.
+        rollback_publish = (lambda: ngram_out.unlink(missing_ok=True)) if before_publish is not None else None
+        report = convert(
+            model,
+            recipe,
+            args.out,
+            name=args.name,
+            provenance=provenance,
+            device=args.device,
+            rows_per_chunk=args.rows_per_chunk,
+            workers=args.workers,
+            max_buffered_bytes=args.max_buffered_bytes,
+            max_file_bytes=args.max_file_bytes,
+            progress=progress,
+            grafts=grafts,
+            before_publish=before_publish,
+            rollback_publish=rollback_publish,
+        )
         print(
             f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
             flush=True,

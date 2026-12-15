@@ -365,3 +365,52 @@ def configure(model, recipe, sources):
             artifact.directory.bindings["text/layers/0/mlp/up"], artifact.by_id
         )[0][0]
         assert gate != up
+
+
+def test_cli_refresh_inherits_only_a_report_that_is_the_artifacts_own(tmp_path):
+    source = _tiny_qwen3_5_source(tmp_path)
+    (source / "chat_template.jinja").write_text("{{ messages }}")
+    draft = _tiny_dflash2_source(tmp_path)
+    recipe = tmp_path / "recipe.py"
+    recipe.write_text(_VALUES_RECIPE, encoding="utf-8")
+    common = ["--model", str(source), "--device", "cpu", "--components", "text,dflash2", "--source", f"dflash2={draft}",
+              "--recipe", str(recipe)]
+    existing = tmp_path / "existing.infernix"
+    assert _convert([*common, "--out", str(existing)]).returncode == 0
+    report_path = Path(str(existing) + ".conversion.json")
+    original = json.loads(report_path.read_text(encoding="utf-8"))
+    kept = next(m["object"] for m in original["methods"] if not m["parameters"][0].startswith("dflash2/"))
+
+    def refreshed_report(name, report):
+        if report is None:
+            report_path.unlink()
+        else:
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+        out = tmp_path / f"{name}.infernix"
+        result = _convert([*common, "--refresh", f"dflash2={existing}", "--out", str(out)])
+        assert result.returncode == 0, result.stderr
+        with Artifact(out) as artifact:
+            artifact_id = artifact.artifact_id.hex()
+        new = json.loads(Path(str(out) + ".conversion.json").read_text(encoding="utf-8"))
+        assert new["artifact_id"] == artifact_id
+        return new, {m["object"]: m["method"] for m in new["methods"]}
+
+    marked = json.loads(json.dumps(original))
+    for m in marked["methods"]:
+        if m["object"] == kept:
+            m["method"] = "marker"
+
+    # Its own report: the kept objects' history is inherited.
+    new, methods = refreshed_report("matched", marked)
+    assert methods[kept] == "marker" and "history_unavailable" not in new
+    # Another artifact's leftover, one without an identity, an unreadable one and none: nothing is inherited.
+    foreign = {**marked, "artifact_id": "00" * 16}
+    legacy = {k: v for k, v in marked.items() if k != "artifact_id"}
+    for name, report in (("foreign", foreign), ("legacy", legacy), ("missing", None)):
+        new, methods = refreshed_report(name, report)
+        assert kept not in methods and "marker" not in methods.values(), name
+        assert "history_unavailable" in new and set(methods) == set(new["refresh"]["objects"]), name
+    report_path.write_text("{not json", encoding="utf-8")
+    result = _convert([*common, "--refresh", f"dflash2={existing}", "--out", str(tmp_path / "garbled.infernix")])
+    assert result.returncode == 0, result.stderr
+    assert "history_unavailable" in json.loads(Path(str(tmp_path / "garbled.infernix") + ".conversion.json").read_text())

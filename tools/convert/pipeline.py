@@ -139,11 +139,14 @@ def convert(
     progress: Callable[[int, int, WeightJob], None] | None = None,
     grafts: Sequence[Graft] = (),
     before_publish: Callable[[], None] | None = None,
+    rollback_publish: Callable[[], None] | None = None,
 ) -> dict:
     """``grafts``: components copied byte for byte from other artifacts (tools/convert/graft.py), after
     the prepared objects. ``before_publish``: called once every object is written and the report is staged, just
     before the artifact's files are published; if it raises, nothing is published (a Qwen4 artifact's n-gram
-    volume, which the artifact names by id, is written there)."""
+    volume, which the artifact names by id, is written there). ``rollback_publish`` undoes ``before_publish``'s
+    output when the artifact was then not published (it is not called once the artifact is committed, nor when
+    ``before_publish`` itself fails: it cleans up after itself)."""
     path = Path(output)
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
@@ -316,12 +319,17 @@ def convert(
         # Staged before the writer publishes the model on leaving this block, so a report that cannot be
         # written never leaves a published model behind.
         staged = stage_report(report_path, report, _json_default)
+        prepared_publish = False
         try:
             if before_publish is not None:
                 before_publish()
+            prepared_publish = True
             writer.finish()
         except BaseException:
             staged.unlink(missing_ok=True)
+            # Only an artifact that was not published gives up what it needed; a committed one keeps it.
+            if rollback_publish is not None and prepared_publish and not writer.committed:
+                rollback_publish()
             raise
     publish_report(staged, report_path, path)
     return report

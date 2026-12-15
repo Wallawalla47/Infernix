@@ -38,6 +38,21 @@ def _json_default(value):
     raise TypeError(f"refresh report cannot serialize {type(value).__name__}")
 
 
+def _verified_report(existing: Artifact) -> dict | None:
+    """The conversion report beside ``existing``, if it is that artifact's own record; else None."""
+    path = Path(str(existing.path) + ".conversion.json")
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, dict) or report.get("artifact_id") != existing.artifact_id.hex():
+        return None
+    methods = report.get("methods")
+    if not isinstance(methods, list) or not all(isinstance(m, dict) and "object" in m for m in methods):
+        return None
+    return report
+
+
 def _object_ids(binding: dict) -> list[str]:
     if "object" in binding:
         return [binding["object"]]
@@ -142,9 +157,19 @@ def refresh(
     }
     provenance = dict(old.provenance)
     provenance["refreshed"] = [*provenance.get("refreshed", []), record]
-    # The existing report, when present, carries the full conversion's record; the refresh adds its own.
-    old_report_path = Path(str(existing.path) + ".conversion.json")
-    report = json.loads(old_report_path.read_text(encoding="utf-8")) if old_report_path.exists() else {}
+    # The existing report carries the full conversion's record, and the refresh adds its own, only when the file
+    # beside the artifact is verifiably that artifact's (its artifact_id). A missing, unreadable or foreign
+    # one (a leftover of another artifact, an older format without the id) is not inherited.
+    report = _verified_report(existing)
+    if report is None:
+        report = {
+            "components": old.components,
+            "name": old.metadata.get("name"),
+            "objects": len(specs),
+            "methods": [],
+            "history_unavailable": f"no conversion report verified as {existing.artifact_id.hex()}'s existed beside "
+                                   f"{existing.path}; only the refreshed objects' methods are recorded",
+        }
     methods = {
         job.spec.id: {
             "object": job.spec.id,
@@ -158,8 +183,8 @@ def refresh(
         }
         for job in jobs
     }
-    if "methods" in report:
-        report["methods"] = [methods.get(m["object"], m) for m in report["methods"]]
+    kept_methods = [methods.get(m["object"], m) for m in report["methods"]]
+    report["methods"] = kept_methods + [m for i, m in methods.items() if i not in {k["object"] for k in kept_methods}]
     with ArtifactWriter(
         path,
         specs,

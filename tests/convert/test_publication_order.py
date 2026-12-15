@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 
@@ -57,3 +59,101 @@ def test_colliding_output_paths_are_refused_before_conversion(tmp_path, model, v
     with pytest.raises(ValueError, match="same file"):
         refuse_output_collisions(tmp_path / model, tmp_path / volume)
     refuse_output_collisions(tmp_path / "model.infernix", tmp_path / "volume.ngram")
+
+
+def _convert_with_volume(tmp_path):
+    volume = tmp_path / "model.infernix.ngram"
+    model, recipe = _model()
+    return convert(
+        model,
+        recipe,
+        tmp_path / "model.infernix",
+        device="cpu",
+        before_publish=lambda: volume.write_bytes(b"volume"),
+        rollback_publish=lambda: volume.unlink(missing_ok=True),
+    ), volume
+
+
+def _fail_link_to(monkeypatch, suffix):
+    real = os.link
+
+    def link(source, target, *args, **kwargs):
+        if str(target).endswith(suffix):
+            raise OSError("link refused")
+        return real(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+
+
+def test_a_published_model_keeps_its_volume_when_the_report_cannot_be_published(tmp_path, monkeypatch):
+    _fail_link_to(monkeypatch, ".conversion.json")
+    with pytest.raises(OSError, match="was written, but its report could not be published"):
+        _convert_with_volume(tmp_path)
+
+    assert (tmp_path / "model.infernix").is_file() and (tmp_path / "model.infernix.ngram").is_file()
+    assert len(list(tmp_path.glob("model.infernix.conversion.json.*.tmp"))) == 1  # the kept report
+
+
+def test_an_unpublished_model_gives_up_its_volume(tmp_path, monkeypatch):
+    _fail_link_to(monkeypatch, "model.infernix")
+    with pytest.raises(OSError, match="link refused"):
+        _convert_with_volume(tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_successful_conversion_keeps_its_volume(tmp_path):
+    report, volume = _convert_with_volume(tmp_path)
+
+    assert volume.read_bytes() == b"volume" and (tmp_path / "model.infernix").is_file()
+    assert report["objects"] == 1
+
+
+class _Base:
+    """Stands for the checkpoint source: only what the CLI reads of it."""
+
+    config = {}
+    path = "checkpoint"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _run_qwen4_cli(tmp_path, monkeypatch):
+    """The CLI's Qwen4 route with an n-gram volume, its model, table and volume writer reduced to stand-ins."""
+    from tools.convert import __main__ as cli
+
+    def build_model(base, **kwargs):
+        model, _ = _model()
+        model.components["text"]["config"]["ngram_table"] = {"blocks": 1}
+        return model
+
+    def write_volume(table, path, volume_id, progress=None):
+        path.write_bytes(b"volume")
+
+    monkeypatch.setattr(cli, "SafetensorsSource", lambda path: _Base())
+    monkeypatch.setattr(cli.qwen4, "is_qwen4", lambda config: True)
+    monkeypatch.setattr(cli.qwen4, "build_model", build_model)
+    monkeypatch.setattr(cli.qwen4, "ngram_table", lambda base, config: None)
+    monkeypatch.setattr(cli.qwen4, "write_ngram_volume", write_volume)
+    monkeypatch.setattr(cli, "_function", lambda value: (lambda model, recipe, sources: None))
+    cli.main(["--model", str(tmp_path), "--recipe", "unused", "--device", "cpu", "--out", str(tmp_path / "model.infernix")])
+
+
+def test_cli_keeps_the_volume_of_a_published_model_whose_report_cannot_be_published(tmp_path, monkeypatch):
+    _fail_link_to(monkeypatch, ".conversion.json")
+    with pytest.raises(OSError, match="was written, but its report could not be published"):
+        _run_qwen4_cli(tmp_path, monkeypatch)
+
+    assert (tmp_path / "model.infernix").is_file() and (tmp_path / "model.infernix.ngram").read_bytes() == b"volume"
+
+
+def test_cli_removes_the_volume_of_a_model_that_was_not_published(tmp_path, monkeypatch):
+    _fail_link_to(monkeypatch, "model.infernix")
+    with pytest.raises(OSError, match="link refused"):
+        _run_qwen4_cli(tmp_path, monkeypatch)
+
+    assert list(tmp_path.iterdir()) == []

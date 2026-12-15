@@ -337,3 +337,71 @@ def test_compare_uses_without_activation_policy(tmp_path):
     with Artifact(tmp_path / "bare.infernix") as bare, Artifact(tmp_path / "policy.infernix") as policy:
         assert compare_artifacts(bare, policy)["differing_uses"] == ["text/a@text/input"]
         assert compare_artifacts(policy, bare)["differing_uses"] == ["text/a@text/input"]
+
+
+def _sharded_writer(path: Path) -> ArtifactWriter:
+    payload = bytes(range(251)) * 110
+    writer = ArtifactWriter(
+        path,
+        [ResourceSpec("data", len(payload))],
+        components={"text": {"config": {}, "resources": {"data": "data"}}},
+        bindings={},
+        max_file_bytes=12288,
+    )
+    writer.write_object("data", payload)
+    return writer
+
+
+def _locked_unlink(monkeypatch, locked):
+    """Path.unlink refuses the names ``locked`` accepts, like a scanner holding them open."""
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if locked(self):
+            raise PermissionError(13, "locked", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_a_blocked_staging_deletion_after_publication_keeps_the_published_artifact(tmp_path, monkeypatch):
+    path = tmp_path / "large.ninfer"
+    writer = _sharded_writer(path)
+    _locked_unlink(monkeypatch, lambda p: p.name.endswith(".tmp"))
+
+    with pytest.warns(UserWarning, match="staging file"):
+        writer.finish()
+    assert writer.committed
+    writer.abort()  # a later cleanup (the with block's, a caller's) must not remove what is published
+
+    monkeypatch.undo()
+    with Artifact(path) as reader:
+        assert reader.read_object("data") == bytes(range(251)) * 110
+    assert len(list(tmp_path.glob("*.tmp"))) == 4  # only the hidden staging names remain, reported above
+
+
+def test_a_failure_before_publication_removes_every_owned_file_and_keeps_the_error(tmp_path, monkeypatch):
+    path = tmp_path / "large.ninfer"
+    writer = _sharded_writer(path)
+    real_link = os.link
+    links = []
+
+    def link(source, target, *args, **kwargs):
+        if len(links) == 2:  # the entry file, linked last
+            raise OSError("no more links")
+        links.append(target)
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    first = writer._temporary[0]
+    _locked_unlink(monkeypatch, lambda p: p == first)
+
+    with pytest.warns(UserWarning, match="was not removed"):
+        with pytest.raises(OSError, match="no more links"):
+            writer.finish()
+    assert not writer.committed
+
+    # Everything but the locked staging name is gone, the published shards included.
+    assert sorted(p.name for p in tmp_path.iterdir()) == [first.name]
+    monkeypatch.undo()
+    first.unlink()

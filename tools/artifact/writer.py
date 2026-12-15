@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 import os
 import tempfile
+import warnings
 from typing import Iterable, Sequence
 from uuid import uuid4
 
@@ -269,21 +270,36 @@ class ArtifactWriter:
                 target = self._destinations[index]
                 os.link(self._temporary[index], target)
                 self._published.append(target)
-            for temporary in self._temporary:
-                temporary.unlink()
-            self._temporary.clear()
-            self._finished = True
-            return self.directory
         except BaseException:
             self.abort()
             raise
+        # The first file, linked last, makes the artifact visible: it is committed from here on and a failure
+        # below must not remove it. Leftover staging names are not part of it.
+        self._finished = True
+        for temporary in self._temporary:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as error:
+                warnings.warn(f"artifact {self.path} is published; its staging file {temporary} was not removed: {error}")
+        self._temporary.clear()
+        return self.directory
+
+    @property
+    def committed(self) -> bool:
+        """True once every file is published; the artifact then stays whatever happens afterwards."""
+        return self._finished
 
     def abort(self) -> None:
         while self._fds:
             os.close(self._fds.pop())
         if not self._finished:
-            for path in (*self._temporary, *self._published):
-                path.unlink(missing_ok=True)
+            # Each owned file is removed on its own: one that cannot be does not keep the others, and the
+            # failure that led here is not replaced. The first file (the artifact's name) goes first.
+            for path in (*reversed(self._published), *self._temporary):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as error:
+                    warnings.warn(f"artifact {self.path}: {path} was not removed after a failed write: {error}")
         self._temporary.clear()
         self._published.clear()
         self._failed = True
