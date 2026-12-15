@@ -77,7 +77,8 @@ struct GenerationOutcome {
     std::optional<infernix::ExpertCacheStats> expert_cache;
     // With the request JSONL: the output's token 4-grams and those that also occur in the prompt
     // (the room copy proposals from the prompt would have); unset without the log or a prompt
-    // 4-gram.
+    // 4-gram. A hosted-tool response sums its generations' counts, each measured against its own prompt, and leaves
+    // them unset when any generation of four or more tokens was unmeasured (combine_round_outcomes).
     std::optional<std::uint64_t> output_4grams;
     std::optional<std::uint64_t> output_4grams_in_prompt;
     // Why a large re-prefill missed the prefix cache (prefix_miss.h).
@@ -367,7 +368,12 @@ public:
     // Generates, so a causal-scoring Engine (ServeOptions::causal_scoring) skips it.
     void warmup();
 
-    void stop() noexcept override { engine_->stop(); }
+    // Closes the score queue first, so queued scores answer the shutdown instead of being promoted to an Engine that
+    // no longer accepts them (RX-461); a score already running finishes.
+    void stop() noexcept override {
+        if (score_queue_) { close_score_queue(*score_queue_); }
+        engine_->stop();
+    }
 
 private:
     enum class CacheParticipation : std::uint8_t {

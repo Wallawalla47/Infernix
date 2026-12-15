@@ -346,6 +346,9 @@ ScoreAdmission wait_for_score_turn(ScoreQueue& queue, std::chrono::steady_clock:
         const bool cancelled = is_cancelled && is_cancelled();
         lock.lock();
         const bool expired = std::chrono::steady_clock::now() >= deadline;
+        // A stopped server answers the shutdown, not a disconnect or timeout, and admits nobody, a promoted front
+        // ticket included: the scoring Engine no longer accepts a call.
+        if (queue.closed) { return ScoreAdmission::Closed; }
         if (cancelled || expired) { return cancelled ? ScoreAdmission::Cancelled : ScoreAdmission::Expired; }
         if (queue.waiting.front() == ticket) {
             owned.admit();
@@ -359,6 +362,19 @@ void finish_score_turn(ScoreQueue& queue) {
     std::lock_guard lock(queue.mutex);
     queue.waiting.pop_front();
     queue.turn.notify_all();
+}
+
+void close_score_queue(ScoreQueue& queue) noexcept {
+    {
+        std::lock_guard lock(queue.mutex);
+        queue.closed = true;
+    }
+    queue.turn.notify_all();
+}
+
+bool score_queue_closed(ScoreQueue& queue) noexcept {
+    std::lock_guard lock(queue.mutex);
+    return queue.closed;
 }
 
 } // namespace infernix::serve

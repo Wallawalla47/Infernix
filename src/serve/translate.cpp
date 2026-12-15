@@ -521,11 +521,13 @@ SettledThinking settle_thinking(const GenerationRequest& request, const ServeOpt
         return out;
     }
     if (semantics.enable_thinking == false) {
-        // Thinking off on a model that opens reasoning in its output: its lowest effort (the frontend renders `none`)
-        // may still think, so the turn takes a thinking request's controls. Otherwise nothing changes.
-        if (!prompt.opens_reasoning) { return out; }
+        // Thinking off, yet the turn can think: a model that opens reasoning in its output (its lowest effort, which
+        // the frontend renders `none`, may still think), or a template that opened the thinking block in the prompt
+        // itself (a custom template that ignores the switch). Either way the turn takes a thinking request's controls
+        // and the same ceiling and answer room (RX-465); the effort is only named for the first.
+        if (!prompt.opens_reasoning && !prompt.starts_in_reasoning) { return out; }
         out.controls = thinking_controls(request, server);
-        if (!out.effort) { out.effort = infernix::ReasoningEffort::None; }
+        if (prompt.opens_reasoning && !out.effort) { out.effort = infernix::ReasoningEffort::None; }
     }
     // The answer room follows the limit the request actually has: a prompt that leaves less context than max_tokens
     // would otherwise think to the end of the context.

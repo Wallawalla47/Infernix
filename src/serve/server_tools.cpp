@@ -70,6 +70,33 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
             }
         }
     }
+    // Prompt-copy room (RX-459): each generation measures its output 4-grams against its own prompt, so the response's
+    // counts are the sums over the generations, never the last one's alone. A generation that produced four or more
+    // tokens but was not measured (no prompt 4-gram) has unknown counts, so the response reports none rather than a
+    // partial sum; a shorter generation has no 4-gram and adds nothing.
+    {
+        const auto has_grams = [](const GenerationOutcome& outcome) { return outcome.generated_token_ids.size() >= 4; };
+        std::uint64_t grams = 0, in_prompt = 0;
+        bool measured = false, complete = true;
+        const auto fold = [&](const GenerationOutcome& outcome) {
+            if (outcome.output_4grams && outcome.output_4grams_in_prompt) {
+                measured = true;
+                grams += *outcome.output_4grams;
+                in_prompt += *outcome.output_4grams_in_prompt;
+            } else if (has_grams(outcome)) {
+                complete = false;
+            }
+        };
+        for (const ServerToolRound& round : rounds) { fold(round.outcome); }
+        fold(total);
+        if (measured && complete) {
+            total.output_4grams           = grams;
+            total.output_4grams_in_prompt = in_prompt;
+        } else {
+            total.output_4grams.reset();
+            total.output_4grams_in_prompt.reset();
+        }
+    }
     for (const ServerToolRound& round : rounds) {
         const GenerationOutcome& earlier = round.outcome;
         total.prompt_tokens += earlier.prompt_tokens;

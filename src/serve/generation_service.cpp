@@ -1011,6 +1011,10 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
                                         .message = "client disconnected while the score waited for its turn",
                                         .code    = "client_disconnected"});
         }
+        if (admission == ScoreAdmission::Closed) {
+            throw_request_error(infernix::RequestError(RequestErrorKind::Unavailable, "the server is stopping"),
+                                "structured_outputs.grammar", {}, queue_retry_after_seconds());
+        }
         if (admission == ScoreAdmission::Expired) {
             throw_request_error(infernix::RequestError(RequestErrorKind::QueueTimeout,
                                                        "the score waited past --pending-timeout-ms for its turn"),
@@ -1024,6 +1028,12 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             result = engine_->score_tokens(std::move(tokens), outcome.prompt_tokens, score_options);
         } catch (const std::invalid_argument& exception) {
             bad_request(exception.what(), {}, "invalid_score_request");
+        } catch (const std::runtime_error&) {
+            // A stop between this ticket's admission and the Engine's acceptance: the Engine refuses the call, which
+            // is the shutdown, not a server fault.
+            if (!score_queue_closed(queue)) { throw; }
+            throw_request_error(infernix::RequestError(RequestErrorKind::Unavailable, "the server is stopping"),
+                                "structured_outputs.grammar", {}, queue_retry_after_seconds());
         }
     }
     const auto text = [this](infernix::TokenId id) {

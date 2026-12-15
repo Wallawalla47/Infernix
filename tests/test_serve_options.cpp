@@ -1645,9 +1645,21 @@ int main() {
         settled = settle(turn, large_default, qwen_plain);
         failures += check(!settled.enabled && !settled.controls.budget,
                           "a Qwen prompt that cannot think kept a thinking budget");
+        // Thinking off, but the (custom) template opened the thinking block in the prompt (RX-465): the turn thinks, so
+        // it settles the answer room and the server's ceiling as a thinking request does, with no effort named; the
+        // normal off render (qwen_plain) starts outside reasoning and takes no budget.
         settled = settle(off, defaults, qwen_thinking);
-        failures += check(settled.enabled && !settled.controls.budget && !settled.effort,
-                          "a Qwen request with thinking off took thinking controls");
+        failures += check(settled.enabled && settled.controls.budget == 6144U && !settled.effort,
+                          "a template-opened thinking block with thinking off took no answer room");
+        {
+            const auto ceiling_12 = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "12"});
+            settled = settle(off, ceiling_12, qwen_thinking);
+            failures += check(settled.enabled && settled.controls.budget == 12U,
+                              "a template-opened thinking block with thinking off skipped --max-thinking-budget");
+            settled = settle(off, ceiling_12, qwen_plain);
+            failures += check(!settled.enabled && !settled.controls.budget,
+                              "a Qwen request with thinking off and a closed block took a thinking budget");
+        }
         settled = settle(turn, defaults, inkling);
         failures += check(settled.enabled && settled.controls.budget == 6144U && !settled.effort,
                           "an Inkling 2 request did not get the answer room");

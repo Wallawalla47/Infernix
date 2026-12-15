@@ -947,7 +947,9 @@ tokens for every thinking-enabled request.
 `--max-thinking-budget N` (off by default) is a ceiling over every thinking request's budget, the
 client's own included: a request that sends more than N (Claude Code sends `budget_tokens` 31,999)
 thinks for at most N, and so does one with no budget or a larger `--default-thinking-budget`. A
-request's own budget below N, and the answer room below, still apply.
+request's own budget below N, and the answer room below, still apply. A request with thinking off
+whose chat template nevertheless opens the thinking block in the prompt thinks, so it takes the same
+ceiling and answer room.
 
 `max_tokens` counts the thinking, as in the OpenAI and Anthropic APIs, so a request that thinks
 for its whole output limit ends with no answer (a harness that sends `max_completion_tokens: 8192`
@@ -3037,7 +3039,9 @@ length per round); empty for other backends. `round_steps` lists every verified 
 counts those rounds by accepted drafts (Qwen3.5-family MTP and DFlash, Qwen3.8-Flash-Next; empty
 for other models). With the request log, `output_4grams` counts the output's token 4-grams and
 `output_4grams_in_prompt` those that also occur in the prompt (`null` for an output or prompt
-shorter than four tokens). Rates can be derived downstream from raw token counts and seconds
+shorter than four tokens). A response of several generations (hosted tools) sums them over its
+generations, each measured against its own prompt, and reports `null` when a generation of four or
+more tokens could not be measured. Rates can be derived downstream from raw token counts and seconds
 instead of rounded stderr strings.
 `generation.scheduling` records preemptions, snapshot/replay restores, replayed tokens and paused
 time. Replay rebuilds committed state without adding new output usage.

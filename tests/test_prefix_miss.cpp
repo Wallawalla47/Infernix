@@ -325,6 +325,20 @@ int main() {
               "the contexts kept through concurrent settles no longer explain a divergence");
     }
 
+    // RX-469: a request for zero output tokens is answered at submission (no prefill: nothing reused or computed),
+    // so it is neither diagnosed nor kept as an earlier context the next real prefill lost.
+    {
+        PrefixMissTracker tracker(PrefixMissTracker::Detokenize{}, 16, 4096, 4);
+        const auto prompt = run(1000, 8192);
+        const auto zero   = tracker.settle(0, prompt, {}, 0, 0, true);
+        check(!zero.miss && !zero.diagnostic_failed, "a request that ran no prefill was diagnosed");
+        const auto real = tracker.settle(7, prompt, {}, 0, 8192, true).miss;
+        check(!real, "a zero-output request's prompt was reported as an evicted earlier context");
+        // The control: a real earlier run of the same prompt is the context a second cold prefill lost.
+        const auto again = tracker.settle(8, prompt, {}, 0, 8192, true).miss;
+        check(again && again->kind == PrefixMiss::Kind::Evicted, "a real earlier run no longer explains an eviction");
+    }
+
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " prefix_miss (" << failures << " failures)\n";
     return failures == 0 ? 0 : 1;
 }

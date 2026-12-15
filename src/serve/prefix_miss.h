@@ -81,7 +81,9 @@ public:
     // `cache_participated` is whether the request could read and write the prefix cache. A request
     // that bypassed it (--no-prefix-reuse, the startup warm-up) had no reuse to lose: it is neither
     // diagnosed nor kept as an earlier context (the cache holds nothing of it for a later request to
-    // have reused), and its settlement is empty.
+    // have reused), and its settlement is empty. So is one that neither reused nor computed a prompt token: it ran
+    // no prefill (a request for zero output tokens is answered at submission), so the cache holds nothing of it
+    // either and it had nothing to miss.
     [[nodiscard]] PrefixMissSettlement settle(std::uint64_t engine_request_id,
                                               std::span<const infernix::TokenId> prompt,
                                               std::span<const infernix::TokenId> output,

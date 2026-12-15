@@ -2831,6 +2831,35 @@ int test_multi_round_cache_creation() {
     const GenerationOutcome filled = combine_round_outcomes(filled_rounds, c);
     failures += check(filled.prefilled_tokens == 1380 + 40 + 25 && filled.ablated,
                       "server tool rounds did not sum their prefilled tokens or keep the cut");
+    // RX-459: the output 4-gram counts are the sum over the generations, each measured against its own prompt, not the
+    // last generation's alone; an unmeasured generation of four or more tokens leaves them unset.
+    {
+        GenerationOutcome first, last;
+        first.generated_token_ids = std::vector<infernix::TokenId>(15, 1);
+        first.output_4grams = 12;
+        first.output_4grams_in_prompt = 7;
+        const std::vector<ServerToolRound> one{ServerToolRound{.outcome = first}};
+        last.generated_token_ids = std::vector<infernix::TokenId>(3, 1); // too short to measure
+        const GenerationOutcome short_final = combine_round_outcomes(one, last);
+        failures += check(short_final.output_4grams == 12 && short_final.output_4grams_in_prompt == 7,
+                          "a short final generation dropped the earlier generation's 4-gram counts");
+        last.generated_token_ids = std::vector<infernix::TokenId>(7, 1);
+        last.output_4grams = 4;
+        last.output_4grams_in_prompt = 1;
+        const GenerationOutcome two = combine_round_outcomes(one, last);
+        failures += check(two.output_4grams == 16 && two.output_4grams_in_prompt == 8,
+                          "the 4-gram counts were not the sum over the generations");
+        last.output_4grams.reset();
+        last.output_4grams_in_prompt.reset();
+        const GenerationOutcome unmeasured = combine_round_outcomes(one, last);
+        failures += check(!unmeasured.output_4grams && !unmeasured.output_4grams_in_prompt,
+                          "an unmeasured generation still reported a partial 4-gram count");
+        GenerationOutcome single = last;
+        single.output_4grams = 4;
+        single.output_4grams_in_prompt = 1;
+        failures += check(combine_round_outcomes({}, single).output_4grams == 4,
+                          "a single generation's 4-gram count changed");
+    }
     // --dynamic-ablation on: the response's gate decision is every generation's, not the last one's: a stock first
     // round, a cut second (its turn), a stock last round with no finite score.
     a.ablation_gate = infernix::AblationGateDecision{.score = 0.2, .threshold = 0.5, .cut = false};

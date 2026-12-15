@@ -109,9 +109,12 @@ struct ScoreQueue {
     std::condition_variable turn;
     std::deque<std::uint64_t> waiting; // tickets in arrival order; the front one scores
     std::uint64_t next = 0;
+    // Set once by close_score_queue when the server stops: no ticket is admitted afterwards, so the scoring Engine,
+    // which refuses calls from then on, is never handed one (RX-461).
+    bool closed = false;
 };
 
-enum class ScoreAdmission { Admitted, Cancelled, Expired };
+enum class ScoreAdmission { Admitted, Cancelled, Expired, Closed };
 
 // The end of one queued wait started at `now`: the next cancellation poll, or the request's deadline when that comes
 // first, so an expired waiter leaves at its deadline and not up to a poll later (candidates RX-429).
@@ -127,5 +130,10 @@ enum class ScoreAdmission { Admitted, Cancelled, Expired };
                                                  const std::function<bool()>& is_cancelled);
 // Ends the front request's turn and wakes the next.
 void finish_score_turn(ScoreQueue& queue);
+// The server is stopping: every waiting request, and any that arrives later, answers Closed at once without waiting
+// for the running score, which is not interrupted and runs to its end. Idempotent.
+void close_score_queue(ScoreQueue& queue) noexcept;
+// Whether close_score_queue ran.
+[[nodiscard]] bool score_queue_closed(ScoreQueue& queue) noexcept;
 
 } // namespace infernix::serve

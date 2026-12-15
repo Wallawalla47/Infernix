@@ -186,9 +186,38 @@ void wait_ends_at_the_deadline() {
     check(score_wait_end(now, now - 1ms) == now - 1ms, "an expired deadline ends the wait at once");
 }
 
+// RX-461: closing the queue (the server stopping) ends every waiting request and refuses a later arrival at once,
+// without waiting for the running score, which is not interrupted; a front ticket promoted after the close is not
+// admitted.
+void close_ends_the_waiters() {
+    ScoreQueue queue;
+    check(wait_for_score_turn(queue, Clock::now() + 60s, {}) == ScoreAdmission::Admitted, "A starts");
+    ScoreAdmission b = ScoreAdmission::Admitted, c = ScoreAdmission::Admitted;
+    std::thread first([&] { b = wait_for_score_turn(queue, Clock::now() + 60s, {}); });
+    check(settle(queue, 2), "B waits behind A");
+    std::thread second([&] { c = wait_for_score_turn(queue, Clock::now() + 60s, {}); });
+    check(settle(queue, 3), "C waits behind B");
+    check(!score_queue_closed(queue), "the queue is open");
+    close_score_queue(queue);
+    first.join(); // returns while A still holds its turn
+    second.join();
+    check(b == ScoreAdmission::Closed && c == ScoreAdmission::Closed, "the waiters answer Closed with A still running");
+    check(waiting(queue) == 1, "only the running score stays in the queue");
+    check(wait_for_score_turn(queue, Clock::now() + 60s, {}) == ScoreAdmission::Closed,
+          "an arrival after the close is refused");
+    check(wait_for_score_turn(queue, Clock::now() - 1ms, [] { return true; }) == ScoreAdmission::Closed,
+          "the shutdown outranks a deadline or a disconnect");
+    check(waiting(queue) == 1, "refused arrivals leave no ticket");
+    finish_score_turn(queue); // A, which was never interrupted, ends its own turn
+    check(waiting(queue) == 0, "the queue is empty afterwards");
+    close_score_queue(queue); // idempotent
+    check(score_queue_closed(queue), "the queue stays closed");
+}
+
 } // namespace
 
 int main() {
+    close_ends_the_waiters();
     wait_ends_at_the_deadline();
     empty_queue();
     cancelled_before_promotion();

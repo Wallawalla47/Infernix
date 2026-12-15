@@ -116,7 +116,7 @@ PrefixMissSettlement PrefixMissTracker::settle(std::uint64_t engine_request_id,
                                                std::uint32_t computed_prefill_tokens,
                                                bool cache_participated,
                                                std::span<const infernix::PromptMediaItem> media) {
-    if (!cache_participated) { return {}; }
+    if (!cache_participated || (reused_tokens == 0 && computed_prefill_tokens == 0)) { return {}; }
     std::lock_guard lock(mutex_);
     // The diagnosis is optional: whatever it cannot establish costs its record and sets the flag,
     // and the settled request's own context still joins the others for the requests that follow.
