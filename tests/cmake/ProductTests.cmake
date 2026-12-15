@@ -55,6 +55,12 @@ infernix_add_test(infernix_cli_options_test CPU NEEDS_SOURCE_DIR
 
 target_include_directories(infernix_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
 
+infernix_add_test(infernix_cli_answer_sink_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_answer_sink.cpp"
+  LIBRARIES infernix_core)
+
+target_include_directories(infernix_cli_answer_sink_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
+
 infernix_add_test(infernix_openai_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_schema.cpp"
   LIBRARIES infernix_serve)

@@ -1,4 +1,5 @@
 #include "infernix_build_id.h"
+#include "answer_sink.h"
 #include "options.h"
 #include "product/config/config_file.h"
 #include "product/logging/logging.h"
@@ -147,48 +148,6 @@ void print_metric(std::string_view label, std::string_view value) {
     for (std::size_t i = label.size(); i < label_width; ++i) { std::cerr << ' '; }
     std::cerr << colorize(value, label) << '\n';
 }
-
-class StreamingSink final : public infernix::OutputSink {
-public:
-    void start(infernix::GenerationStart) override {}
-
-    void progress(infernix::PromptProgress) override {}
-
-    void timing(infernix::GenerationTimingObservation) override {}
-
-    void tool_call(infernix::ToolCallDelta) override {}
-
-    void publish(infernix::OutputDelta delta) override {
-        std::ostream& output =
-            delta.channel == infernix::OutputChannel::Reasoning ? std::cerr : std::cout;
-        output << delta.text;
-        output.flush();
-        if (delta.channel == infernix::OutputChannel::Reasoning) {
-            reasoning_seen_ = reasoning_seen_ || !delta.text.empty();
-            if (!delta.text.empty()) { reasoning_ends_in_newline_ = delta.text.back() == '\n'; }
-        } else {
-            content_seen_ = content_seen_ || !delta.text.empty();
-            if (!delta.text.empty()) { content_ends_in_newline_ = delta.text.back() == '\n'; }
-        }
-    }
-
-    void finish_streams(bool successful = true) {
-        if (finished_) { return; }
-        finished_ = true;
-        if ((successful && !content_seen_) || (content_seen_ && !content_ends_in_newline_)) {
-            std::cout << '\n';
-        }
-        std::cout.flush();
-        if (reasoning_seen_ && !reasoning_ends_in_newline_) { std::cerr << '\n'; }
-    }
-
-private:
-    bool content_seen_              = false;
-    bool content_ends_in_newline_   = false;
-    bool reasoning_seen_            = false;
-    bool reasoning_ends_in_newline_ = false;
-    bool finished_                  = false;
-};
 
 void print_generation_summary(const infernix::GenerationResult& result,
                               const infernix::ResolvedSamplingParameters& sampling,
@@ -475,18 +434,28 @@ int main(int argc, char** argv) {
                                         "thinking is off");
         }
 
-        StreamingSink sink;
+        if (cli.raw_output) { infernix::cli::prepare_raw_stdout(); }
+        infernix::cli::AnswerSink sink(std::cout, std::cerr, cli.raw_output);
         infernix::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),
                                                             infernix::OutputConsumerMode::Streaming);
         const infernix::ResolvedSamplingParameters sampling = generation.resolved_sampling();
         infernix::GenerationResult result;
+        const auto delivery_error = [] {
+            return std::runtime_error("writing the answer to stdout failed; the output is incomplete");
+        };
         try {
-            result = generation.wait(&sink);
-            sink.finish_streams();
+            // A failed write to stdout stops the generation: nothing more can be delivered.
+            result = generation.wait(&sink, infernix::CancellationView([&sink] { return sink.delivery_failed(); }));
+            sink.finish_streams(true, result.tool_calls);
         } catch (...) {
+            // A write that failed first cancelled the generation: that is the cause. An error the Engine raised
+            // first stays the error, whatever finishing the streams then meets.
+            const bool delivery_first = sink.delivery_failed();
             sink.finish_streams(false);
+            if (delivery_first) { throw delivery_error(); }
             throw;
         }
+        if (sink.delivery_failed()) { throw delivery_error(); }
 
         std::cerr << "phase       detail                      elapsed/progress\n";
         if (cli.print_token_ids) {

@@ -20,7 +20,12 @@ The examples use Qwen3.8-27B NVFP4 with FP8 KV storage.
 Exactly one of `--prompt` and `--messages` is required. The CLI normally omits `--kv-capacity`, so
 the shared Main Text KV pool follows the example's 32,768-token `--max-context`.
 
-Answer content is streamed to stdout. Human-readable startup milestones and runtime errors are
+Answer content is streamed to stdout, ended by one newline if it lacks one. When the model makes tool
+calls (tools supplied in `--messages`), each completed call follows the content as one JSON line on
+stdout, `{"type":"function","function":{"name":"...","arguments":"<arguments JSON as a string>"}}`
+(the OpenAI chat shape without an id, which `tool_calls` in `--messages` accepts); the CLI executes no
+tool, and a call cut by the output limit or the context is not written. If writing to stdout fails
+(a full disk, a closed pipe) the generation stops and the CLI exits 1 with an error on stderr. Human-readable startup milestones and runtime errors are
 written to stderr without service timestamps. Reasoning and the CLI result report (timings,
 throughput, GPU memory, token IDs when requested, and speculative-decoding statistics) also use
 stderr as unprefixed product output, so stdout can be redirected independently. On a terminal,
@@ -410,7 +415,9 @@ Frequency penalty is `0` in every registered preset. Task-specific profiles such
 precise-coding profile use explicit sampling overrides.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
-`--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include
+`--raw-output` to expose the frontend's raw output stream (stdout carries exactly its bytes: no added
+terminating newline, and on Windows a redirected stdout is binary, so LF is not turned into CRLF; a
+console keeps its text mode) and `--print-token-ids` to include
 generated token IDs in diagnostics.
 
 Run `./build/apps/infernix --help` for the exact option contract.
