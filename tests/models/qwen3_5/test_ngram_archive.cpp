@@ -596,7 +596,9 @@ void impossible_reservation_keeps_committed_sources() {
     }
     const std::size_t session = base + 2 * per + per / 2;
     NgramArchive archive(NgramArchiveLimits{session, session + base + per / 4, 4, 64});
-    require(archive.publish(begin(archive, "a", first)) && archive.publish(begin(archive, "a", second)),
+    // Separate statements: a publish argument's request lives to the end of its full expression on some ABIs.
+    require(archive.publish(begin(archive, "a", first)), "the first publication");
+    require(archive.publish(begin(archive, "a", second)),
             "the session's publications");
     require(archive.stats("a").sources == 2, "the session did not keep both sources");
     auto fork = archive.begin("b", {}, {}, "a", archive.stats("a").generation);
@@ -626,7 +628,9 @@ void cancelled_turn_keeps_committed_sources() {
         base = one - per;
     }
     NgramArchive archive(NgramArchiveLimits{base + 2 * per + per / 2, 512ULL << 20, 4, 64});
-    require(archive.publish(begin(archive, "a", first)) && archive.publish(begin(archive, "a", second)),
+    // Separate statements: a publish argument's request lives to the end of its full expression on some ABIs.
+    require(archive.publish(begin(archive, "a", first)), "the first publication");
+    require(archive.publish(begin(archive, "a", second)),
             "the session's publications");
     const auto committed = archive.stats("a");
     require(committed.sources == 2, "the session did not keep both sources");

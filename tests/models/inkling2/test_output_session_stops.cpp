@@ -174,7 +174,7 @@ void thinking_cap_width(const std::shared_ptr<const infernix::text::Tokenizer>& 
         for (const TokenId id : fed) {
             const std::vector<TokenId> one{id};
             (void)session.preview_model(one, 1U << 20, FinishReason::OutputLimit);
-            session.commit_preview();
+            (void)session.commit_preview();
         }
         return session.model_token_budget_remaining(total);
     };
