@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 
 namespace infernix::runtime::prefix_cache {
 
@@ -28,11 +29,25 @@ namespace infernix::runtime::prefix_cache {
 // written and empties it (it could never be written otherwise). (Spending at the
 // budget's sustained rate on the most valuable candidates from the start wrote less and kept fewer
 // cache hits: the value ranking favours early taps, which are rarely read back; §16.9.)
+//
+// One budget owns its state file: the constructor takes an exclusive OS lock on `<state_file>.lock` (released when
+// the budget is destroyed or its process ends, however it ends) and throws when another budget holds it, so two
+// SSD tiers never spend and overwrite one directory's level. Refill while running uses the monotonic Clock, so a
+// wall-clock correction adds or removes no credit; the wall clock (WallClock) only estimates the downtime between
+// the saved level and the start, and stamps the saved level.
 class SsdWriteBudget {
 public:
-    using Clock = std::chrono::system_clock;
+    using Clock     = std::chrono::steady_clock;
+    using WallClock = std::chrono::system_clock;
 
-    SsdWriteBudget(std::uint64_t bytes_per_hour, std::filesystem::path state_file, Clock::time_point now);
+    // `wall_now` and `now` are the same instant on the two clocks. Throws std::invalid_argument for a zero hourly
+    // size and std::runtime_error when another budget holds the state file.
+    SsdWriteBudget(std::uint64_t bytes_per_hour, std::filesystem::path state_file, WallClock::time_point wall_now,
+                   Clock::time_point now);
+    ~SsdWriteBudget();
+
+    SsdWriteBudget(const SsdWriteBudget&)            = delete;
+    SsdWriteBudget& operator=(const SsdWriteBudget&) = delete;
 
     // Whether to write a candidate of `bytes` whose expected value is `value` (seconds of prefill saved
     // per byte, any positive scale); `first` records it among the recent candidates (once per offer).
@@ -42,8 +57,9 @@ public:
     std::uint64_t charge(std::uint64_t bytes) noexcept;
     // Gives back bytes taken by charge() and not written (at most a full bucket).
     void refund(std::uint64_t bytes) noexcept;
-    // Writes the level and time to the state file (best effort: a failure keeps serving).
-    void save(Clock::time_point now) const noexcept;
+    // Writes the level as of `now` and the wall time `wall_now` to the state file (best effort: a failure keeps
+    // serving).
+    void save(WallClock::time_point wall_now, Clock::time_point now) const noexcept;
 
     [[nodiscard]] std::uint64_t bytes_per_hour() const noexcept { return bytes_per_hour_; }
     // The bytes that may be written as of `now`: the stored level refilled to that time (the level itself refills
@@ -65,6 +81,8 @@ private:
     double level_                 = 0.0; // bytes that may still be written
     Clock::time_point last_{};
     std::filesystem::path state_file_;
+    struct OwnerLock;
+    std::unique_ptr<OwnerLock> owner_;
     std::array<Offer, kRecent> recent_{};
     std::size_t recent_count_ = 0;
     std::size_t recent_next_  = 0;

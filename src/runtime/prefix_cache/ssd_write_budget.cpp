@@ -9,32 +9,89 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
+#    include <fcntl.h>
+#    include <sys/file.h>
+#    include <unistd.h>
+#endif
+
 namespace infernix::runtime::prefix_cache {
 namespace {
 
 constexpr const char* kStateTag = "infernix-ssd-write-budget";
 constexpr double kHourSeconds   = 3'600.0;
 
-double seconds_between(SsdWriteBudget::Clock::time_point from, SsdWriteBudget::Clock::time_point to) {
+template <class TimePoint> double seconds_between(TimePoint from, TimePoint to) {
     return std::chrono::duration<double>(to - from).count();
 }
 
 } // namespace
 
-SsdWriteBudget::SsdWriteBudget(std::uint64_t bytes_per_hour, std::filesystem::path state_file, Clock::time_point now)
+// The exclusive lock on the sidecar: held while the budget lives, dropped by the OS when the process ends.
+struct SsdWriteBudget::OwnerLock {
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+    explicit OwnerLock(const std::filesystem::path& file) {
+        const std::string busy = "the SSD write budget " + file.string() +
+                                 " is in use by another SSD cache; give each its own --ssd-context-dir";
+#ifdef _WIN32
+        // No sharing: a second open fails with ERROR_SHARING_VIOLATION while this handle lives.
+        handle = ::CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const DWORD error = ::GetLastError();
+            if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) { throw std::runtime_error(busy); }
+            throw std::runtime_error("cannot open " + file.string() + " (Windows error " + std::to_string(error) + ")");
+        }
+#else
+        fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) { throw std::runtime_error("cannot open " + file.string()); }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            throw std::runtime_error(busy);
+        }
+#endif
+    }
+    ~OwnerLock() {
+#ifdef _WIN32
+        ::CloseHandle(handle);
+#else
+        ::close(fd);
+#endif
+    }
+    OwnerLock(const OwnerLock&)            = delete;
+    OwnerLock& operator=(const OwnerLock&) = delete;
+};
+
+SsdWriteBudget::~SsdWriteBudget() = default;
+
+SsdWriteBudget::SsdWriteBudget(std::uint64_t bytes_per_hour, std::filesystem::path state_file, WallClock::time_point wall_now,
+                             Clock::time_point now)
     : bytes_per_hour_(bytes_per_hour), level_(static_cast<double>(bytes_per_hour)), last_(now),
       state_file_(std::move(state_file)) {
     if (bytes_per_hour == 0) { throw std::invalid_argument("an SSD write budget needs a positive hourly size"); }
-    // A saved level refills from the time it was saved; a missing or unreadable file starts full. A time
-    // after `now` (the clock was ahead when it was saved) refills from `now`.
+    owner_ = std::make_unique<OwnerLock>(std::filesystem::path(state_file_) += ".lock");
+    // A saved level refills over the wall time since it was saved (the downtime); a missing or unreadable file
+    // starts full. A time after `wall_now` (the clock was ahead when it was saved) adds nothing.
     std::ifstream in(state_file_);
     std::string tag;
     double level           = 0.0;
     long long saved_millis = 0;
     if (in >> tag >> level >> saved_millis && tag == kStateTag && level >= 0.0) {
         level_ = std::min(level, static_cast<double>(bytes_per_hour_));
-        last_  = Clock::time_point{std::chrono::milliseconds{saved_millis}};
-        refill(now);
+        const double downtime = seconds_between(WallClock::time_point{std::chrono::milliseconds{saved_millis}}, wall_now);
+        if (downtime > 0.0) {
+            level_ = std::min(static_cast<double>(bytes_per_hour_),
+                              level_ + downtime * static_cast<double>(bytes_per_hour_) / kHourSeconds);
+        }
     }
 }
 
@@ -46,8 +103,7 @@ double SsdWriteBudget::level_at(Clock::time_point now) const noexcept {
 
 void SsdWriteBudget::refill(Clock::time_point now) noexcept {
     level_ = level_at(now);
-    // A clock set back refills from its new time rather than waiting for it to pass the old one.
-    last_ = now;
+    if (now > last_) { last_ = now; }
 }
 
 double SsdWriteBudget::threshold(double share) const {
@@ -94,11 +150,12 @@ std::uint64_t SsdWriteBudget::available_bytes(Clock::time_point now) const noexc
     return static_cast<std::uint64_t>(level_at(now));
 }
 
-void SsdWriteBudget::save(Clock::time_point now) const noexcept {
+void SsdWriteBudget::save(WallClock::time_point wall_now, Clock::time_point now) const noexcept {
     try {
-        // The level as of `now` (refill is a pure function of time, so saving it is the same as refilling).
+        // The level as of `now` (refill is a pure function of time, so saving it is the same as refilling), stamped
+        // with the wall time the next start measures its downtime from.
         const double level = level_at(now);
-        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        const auto millis  = std::chrono::duration_cast<std::chrono::milliseconds>(wall_now.time_since_epoch()).count();
         TemporarySibling temporary(state_file_);
         {
             // Closed and checked before the rename: a write or flush that failed keeps the last good state rather than

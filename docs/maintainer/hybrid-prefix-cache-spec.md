@@ -686,7 +686,12 @@ Write policy (2026-11-06/07, the owner's request to cut SSD writes; measurements
   of one hour's bytes that refills continuously at that rate (so it bounds the long-run rate, not each hour:
   from full up to twice the hour's bytes can pass within one hour), whose level is kept across restarts in
   `--ssd-context-dir` (`infernix-ssd-write-budget.txt`, saved every minute and at exit), so model
-  switches do not refill it. While the bucket is at least half full every candidate is written; below
+  switches do not refill it. One budget owns that file: it holds an exclusive OS lock on
+  `infernix-ssd-write-budget.txt.lock` while the tier lives (released at exit or crash), and a second SSD
+  tier with a write budget on the same directory fails to start, naming the directory (RX-419, 2026-12-15:
+  two owners had spent and overwritten one level). Refill while running uses the monotonic clock, so a wall
+  clock correction adds no credit; the wall clock only estimates the downtime between the saved level and
+  the next start and stamps the saved level (RX-420). While the bucket is at least half full every candidate is written; below
   that, a candidate is written when its expected value is within the best (2 x fill) share, by bytes,
   of the last 256 offered, and never when it is larger than what is left, unless the bucket is full (a candidate larger than
   an hour's bytes is then written and empties it; it could never be written otherwise). Its expected value is its

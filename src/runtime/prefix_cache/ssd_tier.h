@@ -176,6 +176,8 @@ private:
         // A write-back's bytes taken from the write budget at admission and not yet settled (issue_write settles
         // them to the bytes it writes; a job that ends unwritten gives them back).
         std::uint64_t budget_taken = 0;
+        // A packed image's SSD bytes saved against the kept image, counted once the write completes.
+        std::uint64_t packed_saved_bytes = 0;
         // Codec-thread tasks of a promotion still running: its decode parts and the zero fill of the image
         // slabs its SSD copy leaves out. It lands once its reads are done (`read_done`) and none is left.
         std::atomic<std::uint32_t> parts{0};
@@ -269,6 +271,9 @@ namespace testing {
 // The next `count` posts to any SSD tier's codec workers throw std::bad_alloc, as a full heap would: an encode not
 // posted writes the image raw, a zeroing not posted leaves the landing to fill the slabs.
 void refuse_ssd_codec_posts(std::uint32_t count) noexcept;
+// The next `refused` SSD write submissions of any tier throw (as a file that refuses the transfer), and the next
+// `failed` write completions report a failed I/O.
+void fail_ssd_writes(std::uint32_t refused, std::uint32_t failed) noexcept;
 } // namespace testing
 
 } // namespace infernix::runtime::prefix_cache

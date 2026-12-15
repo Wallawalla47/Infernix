@@ -39,10 +39,24 @@ constexpr std::chrono::seconds kBudgetSaveInterval{60};
 constexpr std::size_t kSpareStaging = 1;
 
 std::atomic<std::uint32_t> g_refused_codec_posts{0}; // testing::refuse_ssd_codec_posts
+std::atomic<std::uint32_t> g_refused_writes{0};      // testing::fail_ssd_writes
+std::atomic<std::uint32_t> g_failed_writes{0};
+
+// Takes one of an injected count, if any is left.
+bool take_injected(std::atomic<std::uint32_t>& count) noexcept {
+    std::uint32_t left = count.load();
+    while (left != 0 && !count.compare_exchange_weak(left, left - 1U)) {}
+    return left != 0;
+}
 
 } // namespace
 
 void testing::refuse_ssd_codec_posts(std::uint32_t count) noexcept { g_refused_codec_posts.store(count); }
+
+void testing::fail_ssd_writes(std::uint32_t refused, std::uint32_t failed) noexcept {
+    g_refused_writes.store(refused);
+    g_failed_writes.store(failed);
+}
 
 // The codec's worker threads: a FIFO of tasks, and a wait for all of them.
 class SsdTier::Workers {
@@ -161,7 +175,8 @@ SsdTier::SsdTier(const std::filesystem::path& directory, std::uint32_t slabs, st
         unverified_.assign(slabs, 0U);
     }
     if (write_bytes_per_hour != 0) {
-        budget_.emplace(write_bytes_per_hour, directory / kBudgetFile, SsdWriteBudget::Clock::now());
+        budget_.emplace(write_bytes_per_hour, directory / kBudgetFile, SsdWriteBudget::WallClock::now(),
+                        SsdWriteBudget::Clock::now());
         last_budget_save_ = std::chrono::steady_clock::now();
     }
     if (codec) {
@@ -173,7 +188,7 @@ SsdTier::SsdTier(const std::filesystem::path& directory, std::uint32_t slabs, st
 SsdTier::~SsdTier() {
     if (workers_) { workers_->wait_idle(); }
     file_.wait_idle();
-    if (budget_) { budget_->save(SsdWriteBudget::Clock::now()); }
+    if (budget_) { budget_->save(SsdWriteBudget::WallClock::now(), SsdWriteBudget::Clock::now()); }
 }
 
 void SsdTier::set_waker(std::function<void()> waker) {
@@ -386,14 +401,15 @@ void SsdTier::issue_write(PrefixCacheIndex& index, std::uint64_t tag, Job& job) 
         const std::uint32_t kept = index.ssd_image_slab_count();
         if (stream_slabs < kept) {
             index.pack_ssd_write(job.job, stream_slabs);
-            ++counters_.packed_images;
-            counters_.packed_saved_bytes += static_cast<std::uint64_t>(kept - stream_slabs) * slab_bytes_;
+            // Counted when the write completes (a refused or failed write saved nothing).
+            job.packed_saved_bytes = static_cast<std::uint64_t>(kept - stream_slabs) * slab_bytes_;
         } else {
             give_staging(std::move(job.staging));
             packed_write_busy_ = false;
         }
     }
     try {
+        if (take_injected(g_refused_writes)) { throw std::runtime_error("injected SSD write refusal"); }
         file_.submit(batch(tag, DirectScratchFile::Op::Write, job));
     } catch (const std::exception& error) {
         // A transfer the file refuses fails like one the drive fails: the entries stay as they were.
@@ -512,10 +528,14 @@ void SsdTier::apply(PrefixCacheIndex& index) {
             continue; // landed and erased, or it lands through apply_codec
         } else {
             write_finished(job);
-            if (done.ok) {
+            if (done.ok && !take_injected(g_failed_writes)) {
                 counters_.write_bytes += done.bytes;
                 counters_.block_writes += job.job.nodes.size();
                 counters_.image_writes += job.job.image ? 1U : 0U;
+                if (job.packed_saved_bytes != 0) {
+                    ++counters_.packed_images;
+                    counters_.packed_saved_bytes += job.packed_saved_bytes;
+                }
                 if (done.bytes >= kRateBatchBytes && seconds > 0.0) {
                     counters_.write_bytes_per_second = static_cast<double>(done.bytes) / seconds;
                 }
@@ -597,11 +617,10 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
         for (std::size_t k = 0; k < kinds.size(); ++k) {
             read_share[k] = (static_cast<double>(kinds[k].first_reads) + 1.0) / (static_cast<double>(kinds[k].writes) + 2.0);
         }
-        const auto wall = SsdWriteBudget::Clock::now();
-        admit = [&, wall](const SsdWriteCandidate& candidate) {
+        admit = [&, now](const SsdWriteCandidate& candidate) {
             const double value = candidate.value * read_share[static_cast<std::size_t>(candidate.kind)];
             const bool admitted =
-                budget_->admit(value, static_cast<std::uint64_t>(candidate.slabs) * slab_bytes_, candidate.first_offer, wall);
+                budget_->admit(value, static_cast<std::uint64_t>(candidate.slabs) * slab_bytes_, candidate.first_offer, now);
             if (!admitted) { ++declined; }
             return admitted;
         };
@@ -697,7 +716,7 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
 bool SsdTier::poll(PrefixCacheIndex& index) {
     apply(index);
     if (budget_ && std::chrono::steady_clock::now() - last_budget_save_ >= kBudgetSaveInterval) {
-        budget_->save(SsdWriteBudget::Clock::now());
+        budget_->save(SsdWriteBudget::WallClock::now(), SsdWriteBudget::Clock::now());
         last_budget_save_ = std::chrono::steady_clock::now();
     }
     const bool landed = std::exchange(promotion_landed_, false);
