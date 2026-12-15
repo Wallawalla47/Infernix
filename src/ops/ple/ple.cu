@@ -238,6 +238,126 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// Warp-xor sums of two values, published to `scratch` (2 * warps floats) behind the caller's one barrier; each total
+// takes block_sum's operations in block_sum's order (the same bits). No trailing barrier: every phase of
+// gate_h2048_kernel owns its scratch, and a scratch is rewritten only after a later phase's barrier.
+__device__ __forceinline__ void publish2(float a, float b, float* scratch) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a += __shfl_xor_sync(0xFFFFFFFFU, a, offset);
+        b += __shfl_xor_sync(0xFFFFFFFFU, b, offset);
+    }
+    if (threadIdx.x % 32 == 0) {
+        scratch[threadIdx.x / 32]                    = a;
+        scratch[kThreads / 32 + threadIdx.x / 32] = b;
+    }
+}
+
+__device__ __forceinline__ float2 total2(const float* scratch) {
+    float2 total{0.0F, 0.0F};
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) {
+        total.x += scratch[w];
+        total.y += scratch[kThreads / 32 + w];
+    }
+    return total;
+}
+
+// gate_kernel for BF16 norms at the 35B's geometry (four streams of 2,048, kThreads threads: eight elements a thread
+// at d = threadIdx.x + 256 j). The same operations in the same order and the same bits as gate_kernel; key, residual,
+// value and the three norms are loaded once, the key and query sums share their reductions, and each of the three
+// reduction barriers has its own scratch (so none is needed to recycle one).
+constexpr int kPleHidden = 2048;
+constexpr int kPleItems  = kPleHidden / kThreads;
+
+__global__ void __launch_bounds__(kThreads)
+    gate_h2048_kernel(const bf16* __restrict__ key, const bf16* __restrict__ value,
+                      const bf16* __restrict__ residual, const bf16* __restrict__ key_norm,
+                      const bf16* __restrict__ query_norm, const bf16* __restrict__ conv_norm, int width,
+                      int columns, float eps, bf16* __restrict__ gated, bf16* __restrict__ normalized) {
+    constexpr int hidden = kPleHidden;
+    __shared__ float scratch_norms[2 * (kThreads / 32)];
+    __shared__ float scratch_dot[2 * (kThreads / 32)];
+    __shared__ float scratch_gated[2 * (kThreads / 32)];
+    __shared__ double scratch64[kThreads / 32];
+    const int s = blockIdx.x;
+    float nk[kPleItems], nq[kPleItems], nc[kPleItems];
+#pragma unroll
+    for (int j = 0; j < kPleItems; ++j) {
+        const std::size_t c = static_cast<std::size_t>(s) * hidden + threadIdx.x + kThreads * j;
+        nk[j]               = __bfloat162float(key_norm[c]);
+        nq[j]               = __bfloat162float(query_norm[c]);
+        nc[j]               = __bfloat162float(conv_norm[c]);
+    }
+    for (int t = blockIdx.y; t < columns; t += gridDim.y) {
+        const std::size_t base = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden;
+        float kr[kPleItems], qr[kPleItems], vr[kPleItems];
+        float key_sq = 0.0F, query_sq = 0.0F;
+#pragma unroll
+        for (int j = 0; j < kPleItems; ++j) {
+            const int d = threadIdx.x + kThreads * j;
+            kr[j]       = __bfloat162float(key[base + d]);
+            qr[j]       = __bfloat162float(residual[base + d]);
+            vr[j]       = __bfloat162float(value[static_cast<std::size_t>(t) * hidden + d]);
+            key_sq += kr[j] * kr[j];
+            query_sq += qr[j] * qr[j];
+        }
+        publish2(key_sq, query_sq, scratch_norms);
+        __syncthreads();
+        const float2 sq       = total2(scratch_norms);
+        const float key_inv   = rsqrtf(sq.x / static_cast<float>(hidden) + eps);
+        const float query_inv = rsqrtf(sq.y / static_cast<float>(hidden) + eps);
+        float dot = 0.0F, magnitude = 0.0F;
+#pragma unroll
+        for (int j = 0; j < kPleItems; ++j) {
+            const float k = kr[j] * key_inv * (1.0F + nk[j]);
+            const float q = qr[j] * query_inv * (1.0F + nq[j]);
+            dot           = __fmaf_rn(k, q, dot);
+            magnitude     = __fadd_rn(magnitude, fabsf(__fmul_rn(k, q)));
+        }
+        publish2(dot, magnitude, scratch_dot);
+        __syncthreads();
+        const float2 sums   = total2(scratch_dot);
+        const float root_h  = sqrtf(static_cast<float>(hidden));
+        float g             = sums.x / root_h;
+        const float dg      = sums.y / root_h * 0x1p-19F;
+        const float trusted = fmaxf(2.0F * dg, 0x1p17F * dg * dg);
+        if (fabsf(g) < trusted) { // the CTA's common sums: every thread takes the same branch
+            double exact = 0.0;
+#pragma unroll
+            for (int j = 0; j < kPleItems; ++j) {
+                const double k = static_cast<double>(kr[j]) * (1.0 + static_cast<double>(nk[j]));
+                const double q = static_cast<double>(qr[j]) * (1.0 + static_cast<double>(nq[j]));
+                exact          = fma(k, q, exact);
+            }
+            exact = block_sum_double(exact, scratch64);
+            g     = static_cast<float>(exact * static_cast<double>(key_inv) * static_cast<double>(query_inv) /
+                                       sqrt(static_cast<double>(hidden)));
+        }
+        g = g == 0.0F ? 0.0F : copysignf(sqrtf(fmaxf(fabsf(g), 1.0e-6F)), g);
+        const float gate = sigmoidf(g);
+        float gated_sq   = 0.0F;
+        float gv[kPleItems];
+#pragma unroll
+        for (int j = 0; j < kPleItems; ++j) {
+            gv[j] = gate * vr[j];
+            gated[base + threadIdx.x + kThreads * j] = __float2bfloat16_rn(gv[j]);
+            gated_sq += gv[j] * gv[j];
+        }
+        // block_sum's order: the warp sums, then their sequential total.
+        for (int offset = 16; offset > 0; offset >>= 1) { gated_sq += __shfl_xor_sync(0xFFFFFFFFU, gated_sq, offset); }
+        if (threadIdx.x % 32 == 0) { scratch_gated[threadIdx.x / 32] = gated_sq; }
+        __syncthreads();
+        float gated_total = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kThreads / 32; ++w) { gated_total += scratch_gated[w]; }
+        const float gated_inv = rsqrtf(gated_total / static_cast<float>(hidden) + eps);
+#pragma unroll
+        for (int j = 0; j < kPleItems; ++j) {
+            normalized[base + threadIdx.x + kThreads * j] = __float2bfloat16_rn(gv[j] * gated_inv * (1.0F + nc[j]));
+        }
+    }
+}
+
 // One thread per (channel, column): reads the pre-update history.
 __global__ void conv_kernel(const bf16* __restrict__ gated, const bf16* __restrict__ normalized,
                             const bf16* __restrict__ weight, int taps, int dilation, int span,
@@ -389,7 +509,13 @@ void ple_gate(const Tensor& key, const Tensor& value, const Tensor& residual,
             static_cast<const Norm*>(query_norm.data), static_cast<const Norm*>(conv_norm.data), hidden, width,
             columns, eps, static_cast<bf16*>(gated.data), static_cast<bf16*>(normalized.data));
     };
-    if (norm == DType::FP32) {
+    if (norm == DType::BF16 && hidden == kPleHidden && streams == 4) {
+        gate_h2048_kernel<<<dim3(streams, grid_rows(columns)), kThreads, 0, stream>>>(
+            static_cast<const bf16*>(key.data), static_cast<const bf16*>(value.data),
+            static_cast<const bf16*>(residual.data), static_cast<const bf16*>(key_norm.data),
+            static_cast<const bf16*>(query_norm.data), static_cast<const bf16*>(conv_norm.data), width, columns, eps,
+            static_cast<bf16*>(gated.data), static_cast<bf16*>(normalized.data));
+    } else if (norm == DType::FP32) {
         launch.template operator()<float>();
     } else {
         launch.template operator()<bf16>();
