@@ -322,7 +322,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
     // is its draft length; a longer n-gram copy proposal replaces its drafts), so the round's
     // width, and with it every row's n-gram landing columns, is known while it drafts.
     std::array<std::int32_t, kMaximumConcurrency> extents{};
-    std::int32_t width = 1;
+    std::int32_t width    = 1;
+    std::int32_t budgeted = 0; // the drafter's longest extent within the rows' output budgets (RX-70)
     for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
         Lane& lane = lanes_[lanes[b]];
         drafts_[b].clear();
@@ -335,6 +336,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(pair_k)); }
         if (drafter_live(lane) && wanted[b] > 0) {
             extents[b] = static_cast<std::int32_t>(std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(wanted[b])));
+            budgeted   = std::max(budgeted, extents[b]);
         }
         ngram_bucket_[b] = -1;
         if (speculate && lane.proposer) {
@@ -359,6 +361,11 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         }
         width = std::max(width, 1 + extents[b]);
     }
+    // MTP steps past every row's budgeted extent draft tokens no row can verify (a row may draft one token fewer than
+    // it may still emit): the drafter runs only the budgeted steps, none with one output left (its zero-step path
+    // still writes a pending cell), and the round's cost is charged at the steps it ran. A row whose drafts an n-gram
+    // copy replaces still counts its budgeted extent (skipping those drafts was measured separately; RX-70).
+    if (max_width_ > 1) { steps = std::min(steps, budgeted); }
     if (batch == 1 && mtp_ && !from_ngram_[0]) { last_round_steps_ = steps; }
     // Columns of each verification row whose n-gram rows are already staged: the drafter's
     // wait reads every committed-token column (the anchor's) and all of a copy row's.
