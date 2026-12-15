@@ -15,7 +15,10 @@ namespace {
 std::mutex g_mutex;
 std::uint64_t g_pending = 0; // reserved and not yet page-locked (or refused)
 std::function<std::pair<std::uint64_t, std::uint64_t>()> g_view;
-std::unique_ptr<VramBudgetSource> g_source;
+// Never destroyed: the exit handlers would release its adapter after the OS library's own teardown, and WSL's libdxcore
+// aborts the process then (every WSL process that page-locked a large buffer ended in SIGABRT, exit status 134). The OS
+// reclaims its handles with the process.
+VramBudgetSource* g_source = nullptr;
 int g_device                = -1;
 std::uint64_t g_generation  = 0; // vram_budget_source_generation() when g_source was opened
 
@@ -31,7 +34,9 @@ std::pair<std::uint64_t, std::uint64_t> read_view() {
     // group's vram_pressure left one whose captures were gone, and the next case's pin crashed in it).
     const std::uint64_t generation = vram_budget_source_generation();
     if (g_source == nullptr || g_device != device || g_generation != generation) {
-        g_source     = open_vram_budget_source(device, false);
+        std::unique_ptr<VramBudgetSource> fresh = open_vram_budget_source(device, false);
+        delete g_source;
+        g_source     = fresh.release();
         g_device     = device;
         g_generation = generation;
     }

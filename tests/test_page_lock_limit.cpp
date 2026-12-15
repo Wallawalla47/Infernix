@@ -2,20 +2,37 @@
 // page-locked memory now plus the bytes other reservations hold plus its own would pass the shared system memory
 // less kPageLockMarginBytes; a hold returns its bytes when it goes; no shared size (native Linux) refuses nothing; and
 // a Host buffer past the limit fails cleanly before any CUDA call (the driver's own refusal would lose the context).
-// CPU only: the adapter is replaced by testing::set_page_lock_view.
+// CPU only: the adapter is replaced by testing::set_page_lock_view. The source the limit keeps lives as long as the
+// process: one destroyed by the exit handlers released its adapter after WSL's libdxcore had torn down, which aborted
+// every WSL process that page-locked a large buffer (exit status 134).
 
 #include "core/host_memory.h"
 #include "core/page_lock_limit.h"
 #include "core/vram_budget.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace {
 
 constexpr std::uint64_t kGiB = 1ULL << 30;
+
+// Set once main has returned: a fake source's capture destroyed after that was destroyed by the exit handlers.
+std::atomic<bool> g_exiting{false};
+struct ExitCheck {
+    ~ExitCheck() {
+        if (g_exiting.load()) {
+            std::fprintf(stderr, "FAIL: the exit handlers destroyed the page-lock limit's kept VRAM source\n");
+            std::fflush(stderr);
+            std::_Exit(2);
+        }
+    }
+};
 
 void require(bool ok, const std::string& what) {
     if (!ok) { throw std::runtime_error(what); }
@@ -88,7 +105,9 @@ int main() {
         };
         infernix::testing::set_vram_budget_source(fake(12 * kGiB, 0));
         require(!refused(9 * kGiB), "the first fake source leaves 11 GiB of room");
-        infernix::testing::set_vram_budget_source(fake(12 * kGiB, 10 * kGiB));
+        // The second fake's capture reports its destruction after main returns (below): the limit keeps it to the end.
+        infernix::testing::set_vram_budget_source(
+            [at_exit = std::make_shared<ExitCheck>(), read = fake(12 * kGiB, 10 * kGiB)] { return read(); });
         require(refused(2 * kGiB), "a fake set later is the one read (1 GiB of room)");
         require(!refused(1 * kGiB), "...to its exact room");
         infernix::testing::set_vram_budget_source({});
@@ -97,5 +116,7 @@ int main() {
         return 1;
     }
     std::printf("page-lock limit checks passed\n");
+    std::fflush(stdout);
+    g_exiting.store(true);
     return 0;
 }
