@@ -4,6 +4,7 @@
 // delayed completions, cancel_all and destruction with reads in flight. CPU and disk only.
 #include "test_temp_path.h"
 #include "core/direct_read_queue.h"
+#include "core/read_only_file.h"
 
 #include <algorithm>
 #include <chrono>
@@ -358,6 +359,44 @@ void test_cancel(const std::filesystem::path& path) {
 
 } // namespace
 
+// RX-385: a path reopened for reading must still name the file whose identity was recorded from the handle that
+// validated it: unchanged loads; a file renamed over the path, or rewritten in place, fails naming the file.
+void test_identity_checked_open() {
+    const auto base = infernix::test::unique_temp_path("infernix_direct_read_queue_identity");
+    std::filesystem::create_directories(base);
+    const auto path  = base / "part.bin";
+    const auto write = [](const std::filesystem::path& to, char fill, std::size_t bytes) {
+        std::ofstream f(to, std::ios::binary | std::ios::trunc);
+        f << std::string(bytes, fill);
+    };
+    write(path, 1, 2 * kBlock);
+    const infernix::FileIdentity recorded = infernix::ReadOnlyFile(path, infernix::FileMapping::None).identity();
+    // 1: opened; 0: refused with an error naming the file; 2: refused otherwise.
+    const auto attempt = [&](const infernix::FileIdentity& expected) {
+        DirectReadQueue queue;
+        try {
+            (void)queue.open(path, expected);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("part.bin") != std::string::npos ? 0 : 2;
+        }
+        return 1;
+    };
+    check(attempt(recorded) == 1, "an unchanged file was refused");
+    write(base / "other.bin", 2, 2 * kBlock);
+    std::filesystem::rename(base / "other.bin", path);
+    check(attempt(recorded) == 0, "a file renamed over the path was opened, or its error did not name the file");
+    const infernix::FileIdentity current = infernix::ReadOnlyFile(path, infernix::FileMapping::None).identity();
+    check(current != recorded, "a replaced file kept its identity");
+    check(attempt(current) == 1, "the replacement's own identity was refused");
+    {
+        std::ofstream append(path, std::ios::binary | std::ios::app);
+        append << std::string(kBlock, 3);
+    }
+    check(attempt(current) == 0, "a file rewritten in place was opened");
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+}
+
 int main() {
     try {
         const auto path = make_file();
@@ -366,6 +405,7 @@ int main() {
         test_faults(path);
         test_scatter(path);
         test_cancel(path);
+        test_identity_checked_open();
         std::error_code ec;
         std::filesystem::remove(path, ec);
     } catch (const std::exception& e) {

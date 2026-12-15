@@ -54,6 +54,11 @@ ReadOnlyFile open_read_only(const std::filesystem::path& path) {
 InputFile::InputFile(std::filesystem::path path)
     : path_(std::move(path)), file_(open_read_only(path_)) {
     bytes_ = file_.current_bytes();
+    try {
+        identity_ = file_.identity();
+    } catch (const std::exception&) {
+        throw ArtifactError(path_.string() + ": cannot identify the opened file");
+    }
 }
 #endif
 
@@ -76,7 +81,8 @@ InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
         fd_ = -1;
         throw ArtifactError(path_.string() + ": expected a regular file");
     }
-    bytes_ = static_cast<std::uint64_t>(status.st_size);
+    bytes_    = static_cast<std::uint64_t>(status.st_size);
+    identity_ = file_identity_of(fd_, path_);
 }
 #endif
 
@@ -155,6 +161,20 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
             direct_fd_ = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
         }
         if (direct_fd_ < 0) { fail(path_, "open direct"); }
+        // The path was opened again: it must still name the file validated at the first open.
+        FileIdentity reopened;
+        try {
+            reopened = file_identity_of(direct_fd_, path_);
+        } catch (const std::exception& error) {
+            ::close(direct_fd_);
+            direct_fd_ = -1;
+            throw ArtifactError(error.what());
+        }
+        if (reopened != identity_) {
+            ::close(direct_fd_);
+            direct_fd_ = -1;
+            throw ArtifactError(path_.string() + ": the file was replaced or modified after it was validated");
+        }
     }
     // One pread may return less than requested before the end of the file (FUSE and network
     // filesystems cap a read at their own maximum), so read until the range is full or the file

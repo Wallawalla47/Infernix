@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/schema.h"
+#include "core/file_identity.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
@@ -94,6 +95,8 @@ struct FileSegment {
 class StreamSource {
 public:
     [[nodiscard]] std::span<const std::filesystem::path> files() const noexcept { return files_; }
+    // The identity of each file as the Reader validated it: a reader that opens a path again compares its handle.
+    [[nodiscard]] std::span<const FileIdentity> identities() const noexcept { return identities_; }
     [[nodiscard]] bool contains(ObjectHandle object) const noexcept;
     [[nodiscard]] std::uint64_t object_bytes(ObjectHandle object) const;
     // The file segments of [offset, offset + bytes) of a streamed object.
@@ -107,6 +110,7 @@ private:
         std::vector<FileSegment> segments; // the whole object, `at` from its start
     };
     std::vector<std::filesystem::path> files_;
+    std::vector<FileIdentity> identities_; // of each file, from the handle the Reader validated
     std::vector<std::optional<Object>> objects_;
 };
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/file_identity.h"
 #include "core/read_only_file.h"
 
 #include <cstddef>
@@ -21,6 +22,8 @@ public:
     InputFile& operator=(const InputFile&) = delete;
 
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+    // The identity of the file this handle opened, taken from the handle at open.
+    [[nodiscard]] const FileIdentity& identity() const noexcept { return identity_; }
 
     void read_exact(std::uint64_t offset, std::span<std::byte> destination) const;
     [[nodiscard]] std::size_t read_direct(std::uint64_t offset,
@@ -35,6 +38,7 @@ private:
     mutable int direct_fd_ = -1;
 #endif
     std::uint64_t bytes_   = 0;
+    FileIdentity identity_;
 };
 
 } // namespace infernix::artifact

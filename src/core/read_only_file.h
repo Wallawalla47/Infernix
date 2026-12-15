@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/file_identity.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -32,6 +34,8 @@ public:
     // Size of the file on disk now; external truncation or extension after open is observed,
     // matching the short-read behavior of positional pread on POSIX.
     [[nodiscard]] std::uint64_t current_bytes() const noexcept;
+    // The identity of the file this handle opened (its own handle, not a probe of the path).
+    [[nodiscard]] FileIdentity identity() const;
     // Unbuffered read of `destination` (4 KiB-aligned offset, size and address) from `offset`;
     // returns the bytes read contiguously from `offset` (fewer only at the end of the file). On
     // Windows a read of more than 8 MiB keeps up to 16 such blocks in flight. On a POSIX filesystem

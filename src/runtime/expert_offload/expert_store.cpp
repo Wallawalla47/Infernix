@@ -39,7 +39,7 @@ void check_multipliers(const std::vector<std::vector<float>>& multipliers, std::
 ExpertStore::ExpertStore(const artifact::StreamSource& source, std::span<const artifact::ObjectHandle> banks,
                          std::vector<std::uint64_t> record_strides, std::uint32_t experts,
                          std::vector<std::vector<float>> multipliers)
-    : files_(source.files().begin(), source.files().end()), layers_(static_cast<std::uint32_t>(banks.size())),
+    : files_(source.files().begin(), source.files().end()), identities_(source.identities().begin(), source.identities().end()), layers_(static_cast<std::uint32_t>(banks.size())),
       experts_(experts), strides_(std::move(record_strides)), multipliers_(std::move(multipliers)) {
     max_stride_ = check_strides(strides_, banks.size(), "streamed expert records need a 4 KiB-aligned pitch per layer");
     check_multipliers(multipliers_, banks.size(), experts_);
@@ -70,9 +70,12 @@ ExpertStore::ExpertStore(const artifact::StreamSource& source, std::span<const a
 
 ExpertStore::ExpertStore(std::vector<std::filesystem::path> files, std::vector<std::uint64_t> record_strides,
                          std::uint32_t experts, const std::vector<std::vector<Segment>>& records,
-                         std::vector<std::vector<float>> multipliers)
-    : files_(std::move(files)), layers_(static_cast<std::uint32_t>(record_strides.size())), experts_(experts),
+                         std::vector<std::vector<float>> multipliers,
+                         std::vector<std::optional<FileIdentity>> identities)
+    : files_(std::move(files)), identities_(std::move(identities)), layers_(static_cast<std::uint32_t>(record_strides.size())), experts_(experts),
       strides_(std::move(record_strides)), multipliers_(std::move(multipliers)) {
+    if (identities_.size() > files_.size()) { throw artifact::ArtifactError("expert store: more file identities than files"); }
+    identities_.resize(files_.size());
     max_stride_ = check_strides(strides_, strides_.size(), "expert store: inconsistent explicit records");
     check_multipliers(multipliers_, layers_, experts_);
     if (records.size() != static_cast<std::size_t>(layers_) * experts) {
@@ -178,6 +181,9 @@ ExpertStore with_stripe(const ExpertStore& base, const ExpertStripe& stripe, con
     }
     std::vector<std::filesystem::path> files(base.files().begin(), base.files().end());
     files.push_back(stripe.path);
+    std::vector<std::optional<FileIdentity>> identities;
+    for (std::size_t i = 0; i < base.files().size(); ++i) { identities.push_back(base.identity(i)); }
+    identities.emplace_back(); // the stripe: no artifact Reader validated it
     const auto tail_file = static_cast<std::uint32_t>(files.size() - 1);
     std::vector<std::uint64_t> strides;
     std::vector<std::vector<float>> multipliers;
@@ -204,7 +210,8 @@ ExpertStore with_stripe(const ExpertStore& base, const ExpertStripe& stripe, con
             records.push_back(std::move(record));
         }
     }
-    return ExpertStore(std::move(files), std::move(strides), base.experts(), records, std::move(multipliers));
+    return ExpertStore(std::move(files), std::move(strides), base.experts(), records, std::move(multipliers),
+                       std::move(identities));
 }
 
 } // namespace infernix::runtime::expert_offload

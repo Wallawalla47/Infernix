@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -38,9 +39,13 @@ public:
     // segments, which cover its layer's stride; the same alignment rules apply.
     ExpertStore(std::vector<std::filesystem::path> files, std::vector<std::uint64_t> record_strides,
                 std::uint32_t experts, const std::vector<std::vector<Segment>>& records,
-                std::vector<std::vector<float>> multipliers);
+                std::vector<std::vector<float>> multipliers,
+                std::vector<std::optional<FileIdentity>> identities = {});
 
     [[nodiscard]] std::span<const std::filesystem::path> files() const noexcept { return files_; }
+    // The identity the artifact Reader validated for file `i` (none for an explicit location or an expert stripe): the
+    // reader that opens the path compares its handle to it before any read.
+    [[nodiscard]] const std::optional<FileIdentity>& identity(std::size_t i) const { return identities_.at(i); }
     [[nodiscard]] std::uint32_t layers() const noexcept { return layers_; }
     [[nodiscard]] std::uint32_t experts() const noexcept { return experts_; }
     // The largest record pitch: the size of a slot that holds any record.
@@ -66,6 +71,7 @@ private:
         std::uint8_t count = 0;
     };
     std::vector<std::filesystem::path> files_;
+    std::vector<std::optional<FileIdentity>> identities_; // per file
     std::uint32_t layers_ = 0, experts_ = 0, straddling_ = 0;
     std::vector<std::uint64_t> strides_; // per layer
     std::uint64_t max_stride_ = 0;

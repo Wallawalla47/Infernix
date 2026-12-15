@@ -425,7 +425,7 @@ HostExpertTier::PoolFill HostExpertTier::fill_pool(const ExpertStore& store, Opt
         DirectReadQueue queue(io);
         queue.set_faults(options.io_faults);
         std::vector<std::uint32_t> files;
-        for (const auto& path : store.files()) { files.push_back(queue.open(path)); }
+        for (std::size_t i = 0; i < store.files().size(); ++i) { files.push_back(queue.open(store.files()[i], store.identity(i))); }
         std::vector<DirectReadQueue::Completion> done;
         for (;;) {
             Landed chunk;
@@ -645,7 +645,7 @@ HostExpertTier::HostExpertTier(const ExpertStore& store, Options options)
     if (!deferred.empty()) { tier_.defer_free(deferred); }
     queue_ = std::make_unique<DirectReadQueue>(options_.io);
     queue_->set_faults(options_.io_faults);
-    for (const auto& path : store_.files()) { files_.push_back(queue_->open(path)); }
+    for (std::size_t i = 0; i < store_.files().size(); ++i) { files_.push_back(queue_->open(store_.files()[i], store_.identity(i))); }
     // A layer call reads each of its experts once, so a round demands at most its layer calls'
     // experts (every key once when a round calls each layer once), and each layer call's request
     // may leave Options::ahead read-ahead tickets unadopted.

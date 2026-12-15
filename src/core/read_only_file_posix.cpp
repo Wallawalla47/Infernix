@@ -131,6 +131,8 @@ std::span<const std::byte> ReadOnlyFile::mapped_bytes() const noexcept {
     return {impl_->data, impl_->data != nullptr ? impl_->size : 0}; // FileMapping::None: empty
 }
 
+FileIdentity ReadOnlyFile::identity() const { return file_identity_of(impl_->fd, {}); }
+
 std::uint64_t ReadOnlyFile::current_bytes() const noexcept {
     struct stat status{};
     if (::fstat(impl_->fd, &status) != 0 || status.st_size < 0) {

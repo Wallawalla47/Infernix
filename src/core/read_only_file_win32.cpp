@@ -127,6 +127,16 @@ struct ReadOnlyFile::Impl {
             throw std::system_error(static_cast<int>(error), std::system_category(),
                                     "CreateFileW direct " + path.string());
         }
+        // The two handles open the path separately: both must be the one file.
+        if (mapping_file != nullptr && mapping_file != INVALID_HANDLE_VALUE &&
+            file_identity_of(mapping_file, path) != file_identity_of(direct_file, path)) {
+            if (data != nullptr) { ::UnmapViewOfFile(data); }
+            data = nullptr;
+            close_handle(mapping);
+            close_handle(direct_file);
+            close_handle(mapping_file);
+            throw std::runtime_error(path.string() + ": the file was replaced while it was opened");
+        }
     }
 
     ~Impl() {
@@ -146,6 +156,11 @@ ReadOnlyFile& ReadOnlyFile::operator=(ReadOnlyFile&&) noexcept = default;
 
 std::span<const std::byte> ReadOnlyFile::mapped_bytes() const noexcept {
     return {impl_->data, impl_->data != nullptr ? impl_->size : 0}; // FileMapping::None: empty
+}
+
+FileIdentity ReadOnlyFile::identity() const {
+    const bool buffered = impl_->mapping_file != nullptr && impl_->mapping_file != INVALID_HANDLE_VALUE;
+    return file_identity_of(buffered ? impl_->mapping_file : impl_->direct_file, {});
 }
 
 std::uint64_t ReadOnlyFile::current_bytes() const noexcept {

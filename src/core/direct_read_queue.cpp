@@ -214,7 +214,7 @@ struct DirectReadQueue::Impl {
     }
 
     // ---- platform
-    std::uint32_t open_file(const std::filesystem::path& path) {
+    std::uint32_t open_file(const std::filesystem::path& path, const std::optional<FileIdentity>& expected) {
         File f;
 #ifdef _WIN32
         // No write sharing: an in-place rewrite of the artifact fails while it is read. Delete
@@ -232,6 +232,14 @@ struct DirectReadQueue::Impl {
             throw std::system_error(static_cast<int>(error), std::system_category(), "DirectReadQueue: open " + path.string());
         }
         f.bytes = static_cast<std::uint64_t>(size.QuadPart);
+        if (expected) {
+            try {
+                require_same_file(file_identity_of(f.handle, path), *expected, path);
+            } catch (...) {
+                ::CloseHandle(f.handle);
+                throw;
+            }
+        }
 #else
         int flags = O_RDONLY | O_CLOEXEC;
 #    ifdef O_DIRECT
@@ -251,6 +259,14 @@ struct DirectReadQueue::Impl {
             throw std::system_error(error, std::generic_category(), "DirectReadQueue: fstat " + path.string());
         }
         f.bytes = static_cast<std::uint64_t>(st.st_size);
+        if (expected) {
+            try {
+                require_same_file(file_identity_of(f.fd, path), *expected, path);
+            } catch (...) {
+                ::close(f.fd);
+                throw;
+            }
+        }
 #endif
         files.push_back(f);
         return static_cast<std::uint32_t>(files.size() - 1);
@@ -672,7 +688,9 @@ DirectReadQueue::~DirectReadQueue() {
     }
 }
 
-std::uint32_t DirectReadQueue::open(const std::filesystem::path& path) { return impl_->open_file(path); }
+std::uint32_t DirectReadQueue::open(const std::filesystem::path& path, const std::optional<FileIdentity>& expected) {
+    return impl_->open_file(path, expected);
+}
 
 std::uint64_t DirectReadQueue::file_bytes(std::uint32_t file) const {
     if (file >= impl_->files.size()) { throw std::invalid_argument("DirectReadQueue: unknown file"); }

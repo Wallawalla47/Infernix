@@ -1,10 +1,13 @@
 #pragma once
 
+#include "core/file_identity.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <vector>
 
@@ -101,8 +104,9 @@ public:
     DirectReadQueue& operator=(const DirectReadQueue&) = delete;
 
     // Opens a file for unbuffered reads (no write sharing; buffered on a POSIX filesystem that
-    // refuses O_DIRECT); throws std::system_error.
-    std::uint32_t open(const std::filesystem::path& path);
+    // refuses O_DIRECT); throws std::system_error. With `expected`, the opened handle's identity must equal it
+    // (before any read): the path must still name the file the caller validated, else std::runtime_error names it.
+    std::uint32_t open(const std::filesystem::path& path, const std::optional<FileIdentity>& expected = std::nullopt);
     [[nodiscard]] std::uint64_t file_bytes(std::uint32_t file) const;
 
     // Queues a read; throws std::invalid_argument for an unknown file, a misaligned or empty range,

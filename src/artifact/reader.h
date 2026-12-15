@@ -2,6 +2,7 @@
 
 #include "artifact/framing.h"
 #include "artifact/schema.h"
+#include "core/file_identity.h"
 #include "core/weight_view.h"
 
 #include <filesystem>
@@ -45,6 +46,10 @@ public:
                                           std::span<std::byte> destination) const;
     // The path of file `file_index` (0: the entry), after its header is validated.
     [[nodiscard]] std::filesystem::path file_path(std::size_t file_index) const;
+    // The identity of file `file_index` (0: the entry) read from the handle the Reader validated.
+    // A reader that reopens the path later (the streamed expert tier) compares the file it opened to this and fails the
+    // load on a mismatch, so it never reads offsets validated on another file.
+    [[nodiscard]] const FileIdentity& identity(std::size_t file_index) const;
 
 private:
     struct Impl;

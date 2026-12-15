@@ -342,6 +342,7 @@ void MaterializedArtifact::locate_streamed(const Reader& reader, const Materiali
             if (index < 0) {
                 index = static_cast<std::int32_t>(source.files_.size());
                 source.files_.push_back(reader.file_path(segment.file_index));
+                source.identities_.push_back(reader.identity(segment.file_index));
             }
             streamed.segments.push_back({static_cast<std::uint32_t>(index), segment.file_offset,
                                          segment.destination_offset, segment.bytes});

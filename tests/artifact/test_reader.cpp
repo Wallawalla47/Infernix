@@ -2,6 +2,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
+#include "core/direct_read_queue.h"
 #include "core/weight_view.h"
 
 #include <algorithm>
@@ -276,6 +277,41 @@ void invalid_directories() {
 #endif
 }
 
+// RX-385: the identity a Reader records for each file comes from the handle it validated, and it is what the streamed
+// expert tier compares when it opens the same path again: unchanged files open, a continuation replaced after the
+// Reader validated it (a new file renamed over the path) is refused naming the file.
+void replaced_continuation_is_detected() {
+    Fixture fixture;
+    fixture.write(true);
+    const auto part = fixture.directory / "weights-second.bin";
+    std::vector<FileIdentity> validated;
+    {
+        Reader reader(fixture.entry);
+        (void)reader.read_object(reader.find("q5")); // opens the entry and the continuation
+        validated = {reader.identity(0), reader.identity(1)};
+    }
+    {
+        Reader again(fixture.entry);
+        (void)again.read_object(again.find("q5"));
+        require(again.identity(0) == validated[0] && again.identity(1) == validated[1], "an unchanged file changed identity");
+    }
+    {
+        DirectReadQueue queue;
+        (void)queue.open(fixture.entry, validated[0]);
+        (void)queue.open(part, validated[1]); // unchanged files open
+    }
+    const auto replacement = fixture.directory / "weights-second.bin.new";
+    std::filesystem::copy_file(part, replacement);
+    std::filesystem::rename(replacement, part);
+    DirectReadQueue queue;
+    rejects<std::runtime_error>([&] { (void)queue.open(part, validated[1]); },
+                                "a continuation replaced after validation was opened by the streamed reader");
+    (void)queue.open(fixture.entry, validated[0]); // the entry was not replaced
+    Reader replaced(fixture.entry);
+    (void)replaced.read_object(replaced.find("q5"));
+    require(replaced.identity(1) != validated[1], "a replaced continuation kept its identity in a new Reader");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -297,6 +333,7 @@ int main(int argc, char** argv) {
         file_set_and_bindings();
         geometry_and_views();
         invalid_directories();
+        replaced_continuation_is_detected();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);
