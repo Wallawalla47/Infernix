@@ -414,6 +414,13 @@ struct NgramArchive::Request::Impl {
     std::uint64_t epoch;
     std::shared_ptr<const NgramSnapshot> snapshot;
     std::vector<Entry> staged;
+    // Input chunks begin could not stage as sources without evicting; publication retries them.
+    struct Held {
+        std::optional<Charge> charge;
+        std::vector<TokenId> tokens;
+        NgramSourceKind kind;
+    };
+    std::vector<Held> held;
     std::vector<TokenId> boundaries;
 
     Impl(Charge charge, std::shared_ptr<Session> session, std::span<const TokenId> boundaries,
@@ -450,7 +457,7 @@ struct NgramArchive::Impl {
             limits.sessions > 1024 || limits.session_bytes > limits.total_bytes) {
             throw std::invalid_argument("invalid ngram archive bounds");
         }
-        const auto base = sizeof(Impl) + sizeof(Budget) + limits.sessions * sizeof(sessions[0]) +
+        const auto base = sizeof(Impl) + sizeof(Budget) + (limits.sessions + 1) * sizeof(sessions[0]) +
                           kNgramRequestSourceCapacity * sizeof(NgramSourceView) +
                           3 * allocation_overhead;
         auto reserved = Charge::acquire(budget, {}, base, 0);
@@ -458,7 +465,7 @@ struct NgramArchive::Impl {
         // Charge is move-only so allocation accounting cannot be duplicated.
         charge.global   = std::move(reserved->global);
         charge.physical = std::exchange(reserved->physical, 0);
-        sessions.reserve(limits.sessions);
+        sessions.reserve(limits.sessions + 1);
     }
 
     std::shared_ptr<Session> find(std::string_view key) const {
@@ -474,8 +481,11 @@ struct NgramArchive::Impl {
     // false when even every eligible entry would not make the room: both budgets are judged before the first erasure,
     // so a reservation the Engine's budget cannot take leaves the owner's committed sources alone (RX-300). The owner's
     // erasures count toward the Engine's room, which global_releasable already includes.
+    // Without `evict` (optional staging for a request that may still be cancelled, RX-407) it only reports whether
+    // the room is free now: committed entries are erased only by a reservation that commits.
     bool room(const std::shared_ptr<Session>& owner, std::size_t physical, std::size_t logical,
-              NgramSourceKind priority = NgramSourceKind::Tool) {
+              NgramSourceKind priority = NgramSourceKind::Tool, bool evict = true) {
+        if (!evict) { return (!owner || Charge::fits(owner->budget, logical)) && Charge::fits(budget, physical); }
         if (owner && !Charge::fits(owner->budget, logical) &&
             !fits_after(owner->budget, local_releasable(*owner, priority), logical)) {
             return false;
@@ -511,19 +521,19 @@ struct NgramArchive::Impl {
         sessions.erase(it);
     }
 
-    // A new session for `key`; at the session limit the least recently used inactive one leaves first, never `keep`
-    // (a fork's ancestor: evicting it would leave the fork nothing to retry against, RX-299). Null when none may leave.
-    std::shared_ptr<Session> create(std::string_view key, const std::shared_ptr<Session>& keep = {}) {
-        if (sessions.size() == limits.sessions) {
-            auto victim = sessions.end();
-            for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-                if (!(*it)->active && *it != keep && (victim == sessions.end() || (*it)->seen < (*victim)->seen)) {
-                    victim = it;
+    // A new session for `key`; at the session limit the least recently used inactive one is named in `victim`, never
+    // `keep` (a fork's ancestor: evicting it would leave the fork nothing to retry against, RX-299). Null when none may
+    // leave. The victim stays admitted and unrevoked: the caller drops it once the replacement is ready (RX-408), so a
+    // refused replacement keeps it. The session list has one spare slot for the pair.
+    std::shared_ptr<Session> create(std::string_view key, const std::shared_ptr<Session>& keep,
+                                    std::shared_ptr<Session>& victim) {
+        if (sessions.size() >= limits.sessions) {
+            for (const auto& session : sessions) {
+                if (!session->active && session != keep && (!victim || session->seen < victim->seen)) {
+                    victim = session;
                 }
             }
-            if (victim == sessions.end()) { return {}; }
-            ++(*victim)->epoch;
-            sessions.erase(victim);
+            if (!victim) { return {}; }
         }
         const auto bytes = sizeof(Session) + sizeof(Budget) + limits.sources * sizeof(Entry) +
                            4 * allocation_overhead;
@@ -538,16 +548,18 @@ struct NgramArchive::Impl {
     }
 
     std::optional<Entry> own(const std::shared_ptr<Session>& session,
-                             std::shared_ptr<const Source> source, NgramSourceKind kind) {
+                             std::shared_ptr<const Source> source, NgramSourceKind kind, bool evict = true) {
         const auto bytes = Source::bytes(source->size) + allocation_overhead;
-        if (!room(session, allocation_overhead, bytes, kind)) { return std::nullopt; }
+        if (!room(session, allocation_overhead, bytes, kind, evict)) { return std::nullopt; }
         auto reserved = Charge::acquire(budget, session->budget, allocation_overhead, bytes);
         if (!reserved) { return std::nullopt; }
         return Entry{std::move(source), std::make_shared<Charge>(std::move(*reserved)), ++clock,
                      kind};
     }
 
-    void stage(Request::Impl& request, std::span<const TokenId> tokens, NgramSourceKind kind) {
+    // `evict` is false for a request's input at begin (it may be cancelled): a source that does not fit the free room
+    // is not retained, and committed sources stay. Publication evicts as before (RX-407).
+    void stage(Request::Impl& request, std::span<const TokenId> tokens, NgramSourceKind kind, bool evict) {
         if (tokens.size() < 4 || request.staged.size() == limits.sources) { return; }
         const auto digest = hash(tokens, tokens.size());
         auto find_source  = [&](std::vector<Entry>& entries) {
@@ -570,19 +582,31 @@ struct NgramArchive::Impl {
             return;
         }
         const auto bytes = Source::bytes(tokens.size());
-        if (!room(request.session, bytes + allocation_overhead, bytes + allocation_overhead,
-                  kind)) {
-            return;
+        if (room(request.session, bytes + allocation_overhead, bytes + allocation_overhead, kind, evict)) {
+            if (auto reserved = Charge::acquire(budget, {}, bytes, 0)) {
+                auto source = std::make_shared<Source>(std::move(*reserved), next_source++, tokens);
+                if (auto entry = own(request.session, std::move(source), kind, evict)) {
+                    request.staged.push_back(std::move(*entry));
+                    return;
+                }
+            }
         }
-        auto reserved = Charge::acquire(budget, {}, bytes, 0);
-        if (!reserved) { return; }
-        auto source = std::make_shared<Source>(std::move(*reserved), next_source++, tokens);
-        if (auto entry = own(request.session, std::move(source), kind)) {
-            request.staged.push_back(std::move(*entry));
-        }
+        if (!evict) { hold(request, tokens, kind); }
     }
 
-    void stage(Request::Impl& request, std::span<const NgramSourceView> sources) {
+    // Keeps a copy of an input chunk the free room could not take as a source, charged as plain tokens (about a fifth
+    // of a source) and only if that fits without eviction: publication stages it again under its own eviction rules
+    // (RX-407), a cancelled request releases it.
+    void hold(Request::Impl& request, std::span<const TokenId> tokens, NgramSourceKind kind) {
+        if (request.staged.size() + request.held.size() >= limits.sources) { return; }
+        const auto bytes = tokens.size_bytes() + allocation_overhead;
+        if (!room(request.session, bytes, bytes, kind, false)) { return; }
+        auto charge = Charge::acquire(budget, request.session->budget, bytes, bytes);
+        if (!charge) { return; }
+        request.held.push_back({std::move(charge), {tokens.begin(), tokens.end()}, kind});
+    }
+
+    void stage(Request::Impl& request, std::span<const NgramSourceView> sources, bool evict) {
         // Under pressure retain reusable tool/code before generated chatter.
         for (int priority = static_cast<int>(NgramSourceKind::Tool); priority >= 0; --priority) {
             for (const auto& source : sources) {
@@ -600,7 +624,7 @@ struct NgramArchive::Impl {
                     while (end < source.tokens.size() && !boundary(source.tokens[end])) { ++end; }
                     for (auto offset = begin; offset < end;) {
                         const auto count = std::min(chunk_tokens, end - offset);
-                        stage(request, source.tokens.subspan(offset, count), source.kind);
+                        stage(request, source.tokens.subspan(offset, count), source.kind, evict);
                         if (count == end - offset) { break; }
                         offset += count - chunk_overlap;
                     }
@@ -644,10 +668,11 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
             return {};
         }
         const bool created = !session;
-        if (created) { session = impl_->create(key, ancestor); }
+        std::shared_ptr<Session> victim; // the session a created one replaces at the session limit
+        if (created) { session = impl_->create(key, ancestor, victim); }
         if (!session) { return {}; }
         // A session this call created leaves again unless the call returns its request: a failed bind (a refusal or
-        // an allocation) leaves the key as it found it, so the same fork can be retried.
+        // an allocation) leaves the key as it found it, so the same fork can be retried, and the victim untouched.
         Rollback undo{[&]() noexcept {
             if (created) { impl_->drop(session); }
         }};
@@ -676,7 +701,8 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
             std::move(*charge), session, boundaries, impl_->limits.sources)));
         session->active = true;
         session->seen   = ++impl_->clock;
-        impl_->stage(*request->impl_, input);
+        // The view comes before the input is staged: staging reserves only free room and never changes the committed
+        // entries, so a request cancelled after it leaves the session as it was (RX-407).
         // The view's five allocations (the snapshot, its Impl, the shared_ptr's control block and its two arrays) and
         // both arrays: a copied Entry and a lookup Probe a source (RX-36: the probes went uncharged, about 40 bytes a
         // source on top of the entry's 48).
@@ -688,7 +714,12 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
         if (!view_charge) { return {}; }
         request->impl_->snapshot = std::shared_ptr<const NgramSnapshot>(new NgramSnapshot(
             std::make_unique<NgramSnapshot::Impl>(std::move(*view_charge), session)));
+        // Staging is optional: an allocation failure costs the retention, not the request.
+        try {
+            impl_->stage(*request->impl_, input, false);
+        } catch (const std::bad_alloc&) {}
         undo.armed = false;
+        if (victim) { impl_->drop(victim); } // the replacement is ready: only now is the old session revoked
         return request;
     } catch (const std::bad_alloc&) { return {}; }
 }
@@ -706,7 +737,16 @@ bool NgramArchive::publish(std::unique_ptr<Request> request,
     }
     pending.snapshot.reset();
     try {
-        impl_->stage(pending, output);
+        // The turn is committed: its declined input is retained under the same eviction rules as its output, oldest
+        // first, each copy released before its source is staged.
+        auto held = std::move(pending.held);
+        pending.held.clear();
+        for (auto& chunk : held) {
+            chunk.charge.reset();
+            impl_->stage(pending, chunk.tokens, chunk.kind, true);
+        }
+        held.clear();
+        impl_->stage(pending, output, true);
     } catch (const std::bad_alloc&) {
         // Retention is optional; already staged validated sources can still commit.
     }

@@ -343,6 +343,15 @@ std::size_t retained_count(infernix::runtime::speculative::NgramArchive& archive
     return count;
 }
 
+// Commits `tokens` as the output of a turn: publication, unlike the input a bind stages, may evict for its room.
+bool commit_source(infernix::runtime::speculative::NgramArchive& archive, std::string_view key,
+                   std::span<const TokenId> tokens) {
+    auto request = archive.begin(key, {});
+    if (!request) { return false; }
+    const infernix::runtime::speculative::NgramSourceView output{tokens, infernix::runtime::speculative::NgramSourceKind::Tool};
+    return archive.publish(std::move(request), std::span(&output, 1));
+}
+
 void pinned_entries_are_not_evicted_for_nothing() {
     using infernix::runtime::speculative::NgramSourceKind;
     const infernix::runtime::speculative::NgramArchiveLimits limits{1 << 20, 1 << 20, 4, 256};
@@ -360,8 +369,7 @@ void pinned_entries_are_not_evicted_for_nothing() {
         std::vector<TokenId> big = text(16384, 500000);
         for (int turn = 0; turn < 4; ++turn) {
             big[0] = static_cast<TokenId>(900000 + turn);
-            auto request = begin(archive, "big", big);
-            if (request) { (void)archive.publish(std::move(request)); }
+            (void)commit_source(archive, "big", big);
             require(archive.bytes() <= limits.total_bytes, "the archive escaped its bound");
         }
         const std::size_t small = retained_count(archive, "small");
@@ -391,8 +399,7 @@ void pinned_entries_are_not_evicted_for_nothing() {
     require(archive.publish(std::move(big_request)), "big pin publication");
     for (int turn = 0; turn < 3; ++turn) {
         std::vector<TokenId> bigger = text(32768, 2000000 + static_cast<TokenId>(turn) * 100000);
-        auto request = begin(archive, "big", bigger);
-        if (request) { (void)archive.publish(std::move(request)); }
+        (void)commit_source(archive, "big", bigger);
     }
     require(retained_count(archive, "small") == 32, "a refused admission erased pinned entries");
     require(copied(*big_pin, text(16384, 500000)), "the pinned snapshot lost its source");
@@ -604,8 +611,128 @@ void impossible_reservation_keeps_committed_sources() {
     require(copied(*pin, first) && copied(*pin, second), "the pinned snapshot lost a source");
 }
 
+// RX-407: staging a request's input never erases committed sources, so a turn cancelled after its bind leaves the
+// session's generation, its sources and what they propose as they were. The session budget here holds two sources and
+// the request's bookkeeping but not a third source.
+void cancelled_turn_keeps_committed_sources() {
+    const std::vector<TokenId> first = text(16384, 100000), second = text(16384, 200000), third = text(16384, 300000);
+    std::size_t base = 0, per = 0;
+    {
+        NgramArchive probe(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 64});
+        require(probe.publish(begin(probe, "a", first)), "probe publication");
+        const std::size_t one = probe.bytes();
+        require(probe.publish(begin(probe, "a", second)), "second probe publication");
+        per  = probe.bytes() - one;
+        base = one - per;
+    }
+    NgramArchive archive(NgramArchiveLimits{base + 2 * per + per / 2, 512ULL << 20, 4, 64});
+    require(archive.publish(begin(archive, "a", first)) && archive.publish(begin(archive, "a", second)),
+            "the session's publications");
+    const auto committed = archive.stats("a");
+    require(committed.sources == 2, "the session did not keep both sources");
+    auto request = begin(archive, "a", third);
+    require(request != nullptr && request->snapshot()->source_count() == 2, "the second turn's bind");
+    require(archive.stats("a").sources == 2, "binding a turn evicted a committed source");
+    request.reset(); // cancelled before its publication
+    const auto after = archive.stats("a");
+    require(after.generation == committed.generation && after.sources == 2,
+            "a cancelled turn removed a committed source");
+    auto resumed = archive.begin("a", {});
+    require(resumed && copied(*resumed->snapshot(), first) && copied(*resumed->snapshot(), second),
+            "the original generation no longer proposes from its original tokens");
+    require(archive.publish(std::move(resumed)), "the resumed turn's publication");
+
+    // The input the bind declined is retained when the turn publishes (older committed sources yield, as for output)
+    // and the next turn proposes from it.
+    auto turn = begin(archive, "a", third);
+    require(turn != nullptr && archive.stats("a").sources == 2, "the committing turn's bind");
+    require(archive.publish(std::move(turn)), "the committing turn's publication");
+    require(archive.stats("a").sources == 2, "the published turn exceeded the session's source room");
+    auto next = archive.begin("a", {});
+    require(next && copied(*next->snapshot(), third), "a declined input was not retained at publication");
+}
+
+// RX-408: at the session limit the least recently used inactive session leaves only when its replacement is bound.
+// A replacement refused for its request bookkeeping (a session allowance it cannot meet) or by an allocation failure
+// leaves the old session, its generation and (pinned or not) its view; a bound replacement revokes the old one.
+void refused_replacement_keeps_the_old_session() {
+    const std::vector<TokenId> source = text(64, 7000);
+    const NgramArchiveLimits limits{24 * 1024, 64ULL << 20, 1, 64};
+    const auto old_session = [&](NgramArchive& archive, bool pinned) {
+        auto request = begin(archive, "old", source);
+        require(request != nullptr, "the old session's bind");
+        require(archive.publish(std::move(request)), "the old session's publication");
+        require(archive.stats("old").sources == 1, "the old session did not retain its source");
+        std::shared_ptr<const NgramSnapshot> view;
+        if (pinned) {
+            auto reader = archive.begin("old", {});
+            require(reader && reader->snapshot()->source_count() == 1, "the old session's view");
+            view = reader->snapshot();
+        }
+        return view;
+    };
+    for (const bool pinned : {false, true}) {
+        {
+            NgramArchive archive(limits);
+            const auto view = old_session(archive, pinned);
+            const auto generation = archive.stats("old").generation;
+            const std::vector<TokenId> boundaries(8192, 1); // the request's bookkeeping alone exceeds the allowance
+            require(archive.begin("new", {}, boundaries) == nullptr, "an oversized replacement was admitted");
+            require(archive.stats("old").generation == generation && archive.stats("old").sources == 1,
+                    "a refused replacement lost the old session");
+            require(!pinned || (view->valid() && view->source_count() == 1), "a refused replacement revoked the view");
+            auto resumed = archive.begin("old", {});
+            require(resumed && resumed->snapshot()->source_count() == 1, "the old session did not resume");
+        }
+        bool refused = false, bound = false;
+        for (long long fail = 0; fail < 1000 && !bound; ++fail) {
+            NgramArchive archive(limits);
+            const auto view = old_session(archive, pinned);
+            const auto generation = archive.stats("old").generation;
+            g_fail_after = fail;
+            auto attempt = archive.begin("new", {});
+            g_fail_after = -1;
+            if (attempt == nullptr) {
+                refused = true;
+                if (archive.stats("old").generation != generation || archive.stats("old").sources != 1 ||
+                    (pinned && !view->valid())) {
+                    std::cerr << "fault at allocation " << fail << "\n";
+                    require(false, "an allocation failure lost the old session");
+                }
+            } else {
+                bound = true;
+                require(archive.stats("old").sources == 0 && (!pinned || !view->valid()),
+                        "a bound replacement left the old session");
+            }
+        }
+        require(refused && bound, "the allocation failpoints did not cover refusal and success");
+    }
+}
+
+// The victim is still the least recently used inactive session, and a replacement that binds revokes exactly it.
+void bound_replacement_revokes_the_lru_session() {
+    NgramArchive archive(NgramArchiveLimits{64ULL << 20, 256ULL << 20, 2, 64});
+    const std::vector<TokenId> a = text(256, 1000), b = text(256, 5000);
+    require(archive.publish(begin(archive, "a", a)), "a's publication");
+    require(archive.publish(begin(archive, "b", b)), "b's publication");
+    auto read_b = archive.begin("b", {});
+    const auto pin_b = read_b->snapshot();
+    require(archive.publish(std::move(read_b)), "b's resumed publication");
+    auto read_a = archive.begin("a", {}); // a is now the more recent
+    const auto pin_a = read_a->snapshot();
+    require(archive.publish(std::move(read_a)), "a's resumed publication");
+    auto replacement = archive.begin("c", {});
+    require(replacement != nullptr, "the replacement was refused");
+    require(!pin_b->valid() && archive.stats("b").sources == 0, "the least recently used session was not revoked");
+    require(pin_a->valid() && archive.stats("a").sources == 1, "a more recent session was revoked");
+    require(archive.publish(std::move(replacement)), "the replacement's publication");
+}
+
 int main() {
     try {
+        cancelled_turn_keeps_committed_sources();
+        refused_replacement_keeps_the_old_session();
+        bound_replacement_revokes_the_lru_session();
         snapshot_charge_covers_its_allocations();
         failed_fork_is_retryable();
         fork_at_session_limit_keeps_its_ancestor();
