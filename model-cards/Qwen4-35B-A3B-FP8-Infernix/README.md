@@ -30,6 +30,10 @@ tags:
 > card were made with AI (mostly Claude Opus 5.5). It is hobby work and is likely to be neither
 > complete nor entirely accurate.
 
+> [!NOTE]
+> **Recommended (since 2026-12-15)** for Qwen's official weights, beside [Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix), the recommended NVFP4 artifact,
+> whose experts all fit in VRAM.
+
 > [!IMPORTANT]
 > **Updated 2026-12-07 with Qwen's new MTP drafting heads.** On 2026-12-07 Qwen republished Qwen4-35B-A3B's MTP (multi-token prediction) module, which it says improves generation speed, and kept every other weight. This artifact now carries the new MTP drafter from [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (commit `aeea6b313e`, "Update MTP weights and model card (1207)"), stored in the same formats as before (projections 8-bit `q8_g32_fp16`, routed experts 4-bit `q4_g64_fp16`). Every other object - the text model, the vision tower, the DFlash2 drafter, the proposal head and the head screens - is byte for byte the previous upload, so the text model's weights are unchanged and only MTP drafting (`--spec mtp`) behaves differently. Measured on 2026-12-08 (release windows-2026.12.07, one request, greedy, 512 tokens, INT8 KV, RTX 5090, three short prompts - a word problem, Python code and a quadratic - each run twice), `--spec mtp --draft-tokens auto` with the CLI's default expert placement (about 6,100 experts in RAM, 8,300 in VRAM) accepted 3.38-4.55 tokens a round and decoded 286-351 tok/s on this artifact, after a first run at 224 tok/s that relearned the expert cache (the previous drafter was not measured this way). DFlash2 with the proposal head still decodes faster (433-577 tok/s in the same runs), so `--spec auto` keeps taking it. The loop-adapter speed quoted further down was measured with the previous MTP drafter. If you downloaded this artifact before 2026-12-07, download it again to get the new drafter (its `artifact_id` is now `5acdac87027a475f833e65df64723959`).
 
@@ -57,9 +61,10 @@ volume; this repository holds the checkpoint's own FP8 table.
 ([What is stored](#what-is-stored)). Only the drafters, which never change a lone request's output, are
 re-quantized.
 
-> **Faster alternatives:** [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix)
+> **Faster alternatives:** [Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix) (recommended) and [Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix) hold NVIDIA's NVFP4 quantization;
+> [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix)
 > and [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix)
-> hold RadixArk's NVFP4 quantization, whose experts all fit in VRAM. This artifact keeps Qwen's own FP8 weights at
+> hold RadixArk's. Their experts all fit in VRAM. This artifact keeps Qwen's own FP8 weights at
 > the cost of serving the experts VRAM does not hold from RAM.
 
 ## Files
@@ -89,6 +94,7 @@ volume on an NVMe drive. Any of the published volumes runs any Qwen4-35B-A3B art
 |---|---|---:|---|
 | **Qwen FP8**, one BF16 scale for the table: the table this checkpoint stores, word for word | `Qwen4-35B-A3B-FP8-Infernix.ngram` | 20,480,462,848 | this repository |
 | **BF16 P12**: Qwen's unquantized BF16 table, every value bit for bit, packed losslessly into 12 bits | `Qwen4-35B-A3B-BF16-P12.ngram` | 34,493,411,328 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix/blob/main/Qwen4-35B-A3B-BF16-P12.ngram) |
+| **FP8 (RadixArk's and NVIDIA's)**: the table RadixArk's and NVIDIA's NVFP4 checkpoints store, byte for byte | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/blob/main/Qwen4-35B-A3B-NVFP4-Infernix.ngram) |
 
 ```text
 hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix Qwen4-35B-A3B-BF16-P12.ngram --local-dir <nvme dir>
@@ -347,7 +353,7 @@ implementation is independent of the adapter's authors and not endorsed by them.
   chain of at most 3 drafts (`--draft-tokens auto`; a fixed length above 3 verifies chains); its speed here is not
   measured.
 - Not supported: 4-bit expert activations (`--expert-a4-activations`): the FP4 tensor-core rate needs both operands in
-  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters.
+  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. `--lora FOLDER` applies a Hugging Face PEFT LoRA adapter at runtime ([LoRA adapters](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#qwen4-35b-a3b)).
 
 ## What is stored
 

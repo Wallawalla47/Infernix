@@ -29,6 +29,14 @@ tags:
 > card were made with AI (mostly Claude Opus 5.5). It is hobby work and is likely to be neither
 > complete nor entirely accurate.
 
+> [!NOTE]
+> **Recommended Qwen4-35B-A3B artifacts (since 2026-12-15):** [Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix), NVIDIA's own NVFP4 quantization of the same
+> model converted the same way, and [Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-FP8-Infernix) for Qwen's official FP8 weights. This artifact stays available: NVIDIA's
+> checkpoint and RadixArk's differ only in the routed experts' calibration, and in my measurements RadixArk's were
+> slightly closer to Qwen's official model (KL 0.7-2.5 % lower on the same routes) at the same plain decode speed.
+> The FP8 n-gram volume in the RadixArk Dense8 repository is also the table NVIDIA's checkpoint stores, byte for byte,
+> and serves the NVIDIA artifacts too.
+
 > [!IMPORTANT]
 > **Updated 2026-12-07 with Qwen's new MTP drafting heads.** On 2026-12-07 Qwen republished Qwen4-35B-A3B's MTP (multi-token prediction) module, which it says improves generation speed, and kept every other weight. This artifact now carries the new MTP drafter from [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (commit `b5e5f103d0`, which synced Qwen's BF16 MTP tensors bit for bit from Qwen/Qwen4-35B-A3B commit `e45bb9529f`), stored in the same formats as before (projections 8-bit `q8_g32_fp16`, routed experts 4-bit `q4_g64_fp16`). Every other object - the text model, the vision tower, the DFlash2 drafter, the proposal head and the head screens - is byte for byte the previous upload, so the text model's weights are unchanged and only MTP drafting (`--spec mtp`) behaves differently. Measured on 2026-12-08 (release windows-2026.12.07, one request, greedy, 512 tokens, INT8 KV, RTX 5090, three short prompts - a word problem, Python code and a quadratic - each run twice), `--spec mtp --draft-tokens auto` accepted 3.19-4.73 tokens a round and decoded 405-481 tok/s on this artifact (the previous drafter was not measured on it). DFlash2 with the proposal head still decodes faster (764-918 tok/s in the same runs), so `--spec auto` keeps taking it. If you downloaded this artifact before 2026-12-07, download it again to get the new drafter (its `artifact_id` is now `a02b496189da4e44b921954583789f6b`).
 
@@ -74,13 +82,14 @@ hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix --local-dir <nvme dir>
 ## PLE n-gram tables
 
 Qwen4-35B-A3B's per-layer embeddings read a 160,003,584-row n-gram table. It is not in the artifact: Infernix reads
-it from a volume file in random 4 KiB blocks, given with `--ngram-volume`. Put the volume on an NVMe drive. Two
-volumes of the table are published, and either runs either Qwen4-35B-A3B artifact:
+it from a volume file in random 4 KiB blocks, given with `--ngram-volume`. Put the volume on an NVMe drive. Three
+volumes of the table are published, and any of them runs any Qwen4-35B-A3B artifact:
 
 | Table | File | Bytes | Where |
 |---|---|---:|---|
 | **BF16 P12**: Qwen's unquantized BF16 table, every value bit for bit, packed losslessly into 12 bits | `Qwen4-35B-A3B-BF16-P12.ngram` | 34,493,411,328 | this repository |
-| **FP8**, one scale for the table: the table RadixArk's checkpoint stores, bit-exact to this artifact's checkpoint | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/blob/main/Qwen4-35B-A3B-NVFP4-Infernix.ngram) |
+| **FP8**, one scale for the table: the table RadixArk's checkpoint stores (and NVIDIA's, byte for byte), bit-exact to this artifact's checkpoint | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/blob/main/Qwen4-35B-A3B-NVFP4-Infernix.ngram) |
+| **Qwen FP8**: Qwen's own FP8 quantization of the same table (the same scale; it divides in BF16, so 2.8 % of values sit one FP8 step away) | `Qwen4-35B-A3B-FP8-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-FP8-Infernix/blob/main/Qwen4-35B-A3B-FP8-Infernix.ngram) |
 
 ```text
 hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix Qwen4-35B-A3B-BF16-P12.ngram --local-dir <nvme dir>
@@ -331,7 +340,8 @@ implementation is independent of the adapter's authors and not endorsed by them.
 - **DFlash2 trees** (`--draft-tree-nodes auto`, opt-in): a one-request round may verify a tree of the drafter's
   branches in place of its chain when the request's learned gain and the measured round times make it faster;
   measured no faster than chains on the Dense8 artifact, so off by default.
-- Not supported yet: LoRA adapters, int8 (W4A8) expert activations. Rounds of five or more requests
+- **`--lora FOLDER`:** a Hugging Face PEFT LoRA adapter applied at runtime ([LoRA adapters](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#qwen4-35b-a3b)).
+- Not supported yet: int8 (W4A8) expert activations. Rounds of five or more requests
   decode without drafting.
 
 The [guide's routes section](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md#routes-and-precision)

@@ -39,7 +39,7 @@ bool fp4_local(const ScannedModel& model) {
     return contains_text(text, "fp4-local") || contains_text(text, "fp4_local") || contains_text(text, "fp4local");
 }
 
-// Qwen4-35B-A3B's NVFP4 artifacts (RadixArk's experts), not the FP8 artifact's block-FP8 experts: the routed experts
+// Qwen4-35B-A3B's NVFP4 artifacts (RadixArk's or NVIDIA's experts), not the FP8 artifact's block-FP8 experts: the routed experts
 // hold most of the model's parameters, so the quantization label names their format.
 bool qwen4_35b_nvfp4(const ScannedModel& model) {
     return model.family == "qwen4-35b-a3b" && contains_text(lower(model.quantization.value_or("")), "nvfp4");
