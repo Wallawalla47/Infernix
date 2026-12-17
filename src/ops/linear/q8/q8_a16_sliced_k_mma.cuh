@@ -295,6 +295,34 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     const int b_rin     = lane & 7;
     const int b_koff    = ((lane >> 3) & 1) << 3;
     const int warp_koff = k_split * kTileK;
+    // DirectEarly: lanes 0-1 of each quad hold every K block's scale pair of their row (the Direct address), loaded before
+    // the producer wait (the scales are immutable weights), so no block's scale load waits behind its barrier (the same
+    // words, so the same bits).
+    constexpr bool kEarlyScales = Schedule::kScaleAccess == Q8ScaleAccess::DirectEarly;
+    constexpr int kEarlyBlocks  = kEarlyScales ? Schedule::kStaticK / kGroupK : 1;
+    static_assert(!kEarlyScales || (Schedule::kStaticK > 0 && Schedule::kStages > 2 && kRowTiles == 1 &&
+                                    Schedule::kStaticK % kGroupK == 0),
+                  "early scales need a static K, the multi-block pipeline and one row tile");
+    [[maybe_unused]] unsigned early_scale[kRowTiles][kEarlyBlocks];
+    const auto load_early_scales = [&] {
+        if constexpr (kEarlyScales) {
+#pragma unroll
+            for (int tile = 0; tile < kRowTiles; ++tile) {
+#pragma unroll
+                for (int block = 0; block < kEarlyBlocks; ++block) {
+                    unsigned word = 0;
+                    if (lid < 2) {
+                        const int group_k0 = block * kGroupK;
+                        const int scale_row = row_policy.weight_row(cta_row0, tile * 16 + gid + lid * 8);
+                        if (FullWeights || (scale_row < operands.rows && group_k0 + warp_koff < padded_k))
+                            word = load_ldg<unsigned>(scales + static_cast<std::int64_t>(scale_row) * (padded_k / 16) +
+                                                      (group_k0 + warp_koff) / 16);
+                    }
+                    early_scale[tile][block] = word;
+                }
+            }
+        }
+    };
     float acc[kRowTiles][kNt][4];
 #pragma unroll
     for (int tile = 0; tile < kRowTiles; ++tile) {
@@ -321,7 +349,9 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         for (int tile = 0; tile < kRowTiles; ++tile) {
             unsigned lane_scale_pair = 0;
             if (lid < 2) {
-                if constexpr (Schedule::kScaleAccess == Q8ScaleAccess::Shared) {
+                if constexpr (kEarlyScales) {
+                    lane_scale_pair = early_scale[tile][group_index];
+                } else if constexpr (Schedule::kScaleAccess == Q8ScaleAccess::Shared) {
                     const int scale_row = tile * 16 + gid + lid * 8;
                     lane_scale_pair     = *reinterpret_cast<const unsigned*>(
                         &scale_shared[scale_row][warp_koff / 16]);
@@ -452,6 +482,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         // per block, empty past the last, so block i is complete once at most Stages - 1 groups are pending.
         // Every prologue block's weights are issued before the wait, then their x (block 0's commit group holds every
         // prologue weight copy: complete with it).
+        load_early_scales();
 #pragma unroll
         for (int stage = 0; stage < Schedule::kStages; ++stage) {
             if (stage < kGroups) { stage_codes(stage, stage * kGroupK); }

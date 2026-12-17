@@ -12,7 +12,10 @@ using Stage    = Q8ActivationStage;
 // same hashes, 2026-12-04): 10.85 -> 8.80-9.34 us at 1-8 columns; Qwen4-35B-A3B Dense8 (its GDN and QSA output
 // projections), INT8 KV, 16 x (512 + 256), two runs each: plain decode 15.30-15.31 -> 15.23-15.24 s, DFlash2 one
 // request 9.44-9.45 -> 9.36-9.39, four requests 4.971 -> 4.943-4.967. (Two stages measured level with one.)
-using C4 = Q8A16SlicedKMmaSchedule<8, 16, 3, 1, Access::Direct, Cache::cg, Cache::cg, Stage::RuntimeActive>;
+// Every K block's scale pair is loaded into registers before the producer wait (DirectEarly: the same words, so the
+// same bits), so no scale load waits behind a block's barrier. Op bench (graph, cold L2, RTX 5090, same hashes, 2026-12-17,
+// widths 1-4): 0.897 of the Direct kernel's time summed over the four widths; Qwen4-35B-A3B Dense8 decode ABBA +0.2 %.
+using C4 = Q8A16SlicedKMmaSchedule<8, 16, 3, 1, Access::DirectEarly, Cache::cg, Cache::cg, Stage::RuntimeActive>;
 using C8 = Q8A16SlicedKMmaSchedule<8, 16, 3, 1, Access::Shared, Cache::ca, Cache::cg, Stage::RuntimeActive>;
 using C40 =
     Q8A16SlicedKMmaSchedule<40, 8, 1, 2, Access::Shared, Cache::cg, Cache::cg, Stage::ActiveOnly>;

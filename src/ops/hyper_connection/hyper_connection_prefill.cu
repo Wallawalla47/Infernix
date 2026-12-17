@@ -1030,8 +1030,17 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
         // The tokens-as-A TMA kernel, 64 weight rows x 128 tokens a CTA (hyper_connection_bench, RTX 5090, 2026-12-07,
         // the whole mix: 4,096 columns 245.6 -> 227.7 us against the cp.async ring of 128 x 64 tiles, 128 x 64 TMA
         // 229.3; 1,024: 104.8 -> 84.5; 8,192: 509 -> 474; the same bits).
-        launch_q8_int8_tma<Q8Int8TmaTileT<2, 4, 32, 32>>(operands, o.planes.view(), HcMixCodes{codes},
-                                                          HcEncodeMixEpilogue{}, 0, T, stream);
+        // Where 64-token tiles make at most one wave (128 CTAs of 64 rows x 64 tokens at 2,048 columns) they replace the
+        // 64 x 128 tile, which fills only 64 of the 170 SMs there (hyper_connection_bench, RTX 5090, 2026-12-17: the down
+        // GEMM 0.976 of the 128-token tile, end to end +1.0 %; every output's K chain is the same whatever the tile, so
+        // the same bits).
+        if (kRank / 64 * div_up(T, 64) <= sm_count()) {
+            launch_q8_int8_tma<Q8Int8TmaTileT<2, 4, 32, 16>>(operands, o.planes.view(), HcMixCodes{codes},
+                                                              HcEncodeMixEpilogue{}, 0, T, stream);
+        } else {
+            launch_q8_int8_tma<Q8Int8TmaTileT<2, 4, 32, 32>>(operands, o.planes.view(), HcMixCodes{codes},
+                                                              HcEncodeMixEpilogue{}, 0, T, stream);
+        }
         if (fp32_norm) {
             launch_up_int8(up, codes, T, HcCollapseEpilogue<float>{nullptr, o.residual, o.inverses,
                                                                    static_cast<const float*>(norm_weight.data),

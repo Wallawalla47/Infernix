@@ -143,7 +143,9 @@ struct Q8A16MmaSchedule {
     static_assert(kSharedBytes <= 99 * 1024);
 };
 
-enum class Q8ScaleAccess : std::uint8_t { Direct, Shared };
+// DirectEarly: Direct with every K block's scale pair loaded into registers before the producer wait (static K, the
+// multi-block pipeline only), so no scale load waits behind a block.
+enum class Q8ScaleAccess : std::uint8_t { Direct, Shared, DirectEarly };
 enum class Q8ActivationStage : std::uint8_t {
     ActiveOnly,    // Stage the compile-time capacity, zero filling inactive tokens.
     PaddedZero,    // Also initialize MMA columns beyond the capacity.
