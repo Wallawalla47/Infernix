@@ -20,6 +20,7 @@ import argparse
 import csv
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import shlex
 import subprocess
@@ -28,7 +29,28 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BENCH = REPO_ROOT / "build/bench/infernix_bench"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.bench.artifact_parts import declared_parts  # noqa: E402
+from tools.bench.make_bench_corpus import parse_ids_text  # noqa: E402
+
+# The build trees the repository produces (CMake presets: build/, build_native.bat: build-windows/) and the
+# per-configuration directory a multi-config generator (Visual Studio) adds below the target's directory.
+BUILD_TREES = ("build", "build-windows")
+CONFIG_DIRS = ("Release", "RelWithDebInfo", "MinSizeRel", "Debug")
+BENCH_NAME = "infernix_bench.exe" if sys.platform == "win32" else "infernix_bench"
+
+
+def default_bench() -> Path:
+    """The bench binary the repository's own build produces on this platform: .exe on Windows, and the
+    configuration directory when the build tree is multi-config. The first that exists, else the first candidate."""
+    candidates = [REPO_ROOT / tree / "bench" / config / BENCH_NAME
+                  for tree in BUILD_TREES for config in ("", *CONFIG_DIRS)]
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+DEFAULT_BENCH = default_bench()
 DEFAULT_WEIGHTS = REPO_ROOT / "out/qwen3_6_27b.ninfer"
 DEFAULT_CORPUS = REPO_ROOT / "bench/fixtures/bench_corpus.ids"
 
@@ -76,9 +98,10 @@ def utc_stamp() -> str:
 
 
 def count_corpus_tokens(path: Path) -> int:
+    """The corpus' token count under infernix_bench's own grammar (ASCII decimal ids in a signed int, at least one)."""
     if not path.is_file():
         raise SystemExit(f"corpus file not found: {path}")
-    return len(path.read_text(encoding="utf-8").split())
+    return len(parse_ids_text(path.read_text(encoding="utf-8")))
 
 
 def add_repetition_args(
@@ -228,6 +251,9 @@ def max_prompt_in_cases(cases: Sequence[BenchCase]) -> int:
     max_prompt = 0
     for case in cases:
         args = list(case.args)
+        for flag in ("-n", "--n-gen"):
+            if flag in args:  # a pure-decode test is seeded with one corpus token
+                max_prompt = max(max_prompt, 1)
         for flag in ("-p", "--n-prompt"):
             if flag in args:
                 raw = args[args.index(flag) + 1]
@@ -261,18 +287,43 @@ def load_bench_report(report_path: Path) -> dict[str, Any]:
 
 
 def file_fingerprint(path: Path) -> dict[str, Any]:
-    stat = path.stat()
+    """The file's size and modification time; an absent file is recorded as absent (not an error), so a sidecar
+    that appears or disappears changes the identity."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {"path": str(path), "absent": True}
     return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
+def corpus_manifest_path(corpus: Path) -> Path:
+    """The provenance sidecar infernix_bench loads beside the corpus (bench/inference/infernix_bench_support.cpp)."""
+    base = corpus.with_suffix("") if corpus.suffix == ".ids" else corpus
+    return base.with_name(base.name + ".manifest.json")
+
+
 def run_identity(command: Sequence[str], args: argparse.Namespace) -> dict[str, Any]:
-    """What a report was produced from: the effective command and the executable, weights and corpus files."""
+    """What a report was produced from: the effective command and the executable, weights (with the continuation
+    parts the entry declares), corpus and corpus-manifest files."""
+    parts = declared_parts(args.weights)
     return {
         "command": [str(part) for part in command],
         "bench": file_fingerprint(args.bench),
         "weights": file_fingerprint(args.weights),
+        "weight_parts": None if parts is None else [file_fingerprint(part) for part in parts],
         "corpus": file_fingerprint(args.corpus),
+        "corpus_manifest": file_fingerprint(corpus_manifest_path(args.corpus)),
     }
+
+
+def has_measurements(report: dict[str, Any]) -> bool:
+    """A report counts as a result only if it recorded at least one test row."""
+    tests = report.get("tests")
+    return isinstance(tests, list) and bool(tests) and all(isinstance(test, dict) for test in tests)
+
+
+def report_digest(report_path: Path) -> str:
+    return hashlib.sha256(report_path.read_bytes()).hexdigest()
 
 
 def identity_path(report_path: Path) -> Path:
@@ -280,13 +331,15 @@ def identity_path(report_path: Path) -> Path:
 
 
 def report_is_reusable(report_path: Path, identity: dict[str, Any]) -> bool:
-    """A report is reusable only if it is valid and was produced from this very identity."""
+    """A report is reusable only if it is valid, holds measurements, and is the very report (its bytes) that was
+    produced from this identity: the sidecar binds both."""
     try:
         recorded = json.loads(identity_path(report_path).read_text(encoding="utf-8"))
-        load_bench_report(report_path)
+        report = load_bench_report(report_path)
+        digest = report_digest(report_path)
     except (json.JSONDecodeError, OSError, TypeError, ValueError):
         return False
-    return recorded == identity
+    return has_measurements(report) and recorded == {**identity, "report_sha256": digest}
 
 
 def report_rows(report_path: Path, case: BenchCase) -> list[dict[str, Any]]:
@@ -399,6 +452,21 @@ def write_summary(rows: Sequence[dict[str, Any]], out_dir: Path) -> None:
     (out_dir / "summary.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
 
+def build_command(bench: Path) -> list[str]:
+    """The command that rebuilds exactly the `bench` binary that will run: its own build tree (the nearest
+    ancestor holding CMakeCache.txt), and its configuration when the generator is multi-config."""
+    for tree in bench.parents:
+        if (tree / "CMakeCache.txt").is_file():
+            command = ["cmake", "--build", str(tree), "-j", "--target", "infernix_bench"]
+            if bench.parent.name in CONFIG_DIRS:
+                command += ["--config", bench.parent.name]
+            return command
+    raise SystemExit(
+        f"{bench} is not inside a CMake build tree, so there is nothing to rebuild for it; pass --no-build to "
+        "run an external binary as it is"
+    )
+
+
 def run_command(command: Sequence[str], stdout_path: Path, stderr_path: Path) -> int:
     with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open(
         "w", encoding="utf-8"
@@ -462,7 +530,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="write commands but do not execute")
     parser.add_argument("--resume", action="store_true", help="skip cases with an existing valid JSON report")
     parser.add_argument(
-        "--no-build", action="store_true", help="do not build build/bench/infernix_bench"
+        "--no-build", action="store_true",
+        help="do not build the bench first (required for a binary outside a CMake build tree)",
     )
     return parser.parse_args(argv)
 
@@ -546,11 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.no_build:
         build_stdout = log_dir / "build.stdout.txt"
         build_stderr = log_dir / "build.stderr.txt"
-        rc = run_command(
-            ["cmake", "--build", "build", "-j", "--target", "infernix_bench"],
-            build_stdout,
-            build_stderr,
-        )
+        rc = run_command(build_command(args.bench), build_stdout, build_stderr)
         if rc != 0:
             failures.append(
                 {
@@ -569,12 +634,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.bench.is_file():
         raise SystemExit(f"bench binary not found after build: {args.bench}")
 
+    succeeded: set[str] = set()  # the cases whose report is a result: reused, or written by a child that succeeded
     for index, record in enumerate(command_records, start=1):
         case = cases[index - 1]
         report_path = Path(record["report"])
         identity = run_identity(record["command"], args)
         if args.resume and report_is_reusable(report_path, identity):
             print(f"[{index}/{len(cases)}] skip {case.name} (existing report, same command and inputs)")
+            succeeded.add(case.name)
             continue
         # No earlier result may stand in for this run, whether it fails or succeeds.
         report_path.unlink(missing_ok=True)
@@ -610,13 +677,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             )
         else:
-            identity_path(report_path).write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+            try:
+                measured = has_measurements(load_bench_report(report_path))
+            except (json.JSONDecodeError, OSError, TypeError, ValueError):
+                measured = True  # unparsable: reported with its parse error when the summary reads it
+            if not measured:
+                failures.append(
+                    {
+                        "suite": case.suite,
+                        "case": case.name,
+                        "returncode": rc,
+                        "error": "report records no measurement (no test rows)",
+                        "report": str(report_path),
+                    }
+                )
+                continue
+            identity_path(report_path).write_text(
+                json.dumps({**identity, "report_sha256": report_digest(report_path)}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            succeeded.add(case.name)
 
     rows: list[dict[str, Any]] = []
     for record, case in zip(command_records, cases, strict=True):
         report_path = Path(record["report"])
-        if not report_path.is_file():
-            continue
+        if case.name not in succeeded or not report_path.is_file():
+            continue  # a failed child's report is never summarized
         try:
             rows.extend(report_rows(report_path, case))
         except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError) as exc:
@@ -636,6 +722,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"completed with {len(failures)} failure(s); see {out_dir / 'failures.json'}")
         return 1
+    # This run's failure list is empty: an earlier run's failures.json in the same folder is obsolete.
+    (out_dir / "failures.json").unlink(missing_ok=True)
 
     print(f"completed {len(cases)} cases")
     print(f"summary: {out_dir / 'summary.csv'}")

@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace infernix;
@@ -30,6 +32,11 @@ __global__ void scatter_payload_control_x8(const uint4* source, uint4* destinati
 }
 
 void run(std::int32_t d, std::int32_t vision_tokens, bool control, bool profile_once) {
+    // The control moves whole 16-byte vectors (eight BF16 each): a width that is not a multiple of eight would drop
+    // its tail and shift the columns after it. The production scatter takes any contiguous width.
+    if (control && d % 8 != 0) {
+        throw std::invalid_argument("--control needs D to be a multiple of 8, got " + std::to_string(d));
+    }
     const std::int32_t prompt_tokens = vision_tokens + 2;
     const std::size_t n              = static_cast<std::size_t>(d) * vision_tokens;
     DeviceBuffer source              = make_bf16(n, 101U);
@@ -53,7 +60,9 @@ void run(std::int32_t d, std::int32_t vision_tokens, bool control, bool profile_
 
     if (profile_once) {
         launch(nullptr);
-        cudaDeviceSynchronize();
+        // A failed launch or a failed synchronization is not a profiled run.
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
         std::printf("scatter %s profile D=%d V=%d grid=%d block=%d\n",
                     control ? "control" : "production", d, vision_tokens, vision_tokens, kBlock);
         return;
@@ -96,6 +105,15 @@ int main(int argc, char** argv) {
         }
     }
     if (vision_tokens.empty()) { vision_tokens = {1, 2, 64, 1024, 12288, 16384}; }
-    for (const std::int32_t v : vision_tokens) { run(d, v, control, profile_once); }
+    try {
+        if (d <= 0) { throw std::invalid_argument("--d must be positive"); }
+        for (const std::int32_t v : vision_tokens) {
+            if (v <= 0) { throw std::invalid_argument("--vision must be positive"); }
+            run(d, v, control, profile_once);
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "infernix_scatter_bench: %s\n", error.what());
+        return 1;
+    }
     return 0;
 }

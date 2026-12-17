@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Sequence
@@ -144,9 +145,10 @@ def _global_runtime_observations(events: Sequence[dict[str, Any]]) -> dict[str, 
     intervals = [event for event in events if event.get("event") == "throughput"]
     if not intervals:
         return {"status": "unavailable", "reason": "runtime_intervals_missing"}
-    servers = {event.get("server_instance_id") for event in events}
-    if len(servers) != 1 or not all(isinstance(server, str) and server for server in servers):
+    identities = [event.get("server_instance_id") for event in events]
+    if not all(isinstance(server, str) and server for server in identities) or len(set(identities)) != 1:
         return {"status": "unavailable", "reason": "ambiguous_server_instance"}
+    servers = set(identities)
     if any(event.get("schema_version") != REQUEST_LOG_SCHEMA_VERSION for event in intervals):
         return {"status": "unavailable", "reason": "unsupported_runtime_schema"}
 
@@ -222,6 +224,7 @@ def _scheduling_observations(
                    for work in ("prefill", "decode", "replayed"))
     intervals = []
     incomplete_requests = []
+    incompatible = 0
     unavailable = False
     supported = any(event.get("schema_version") == REQUEST_LOG_SCHEMA_VERSION for event in events)
     for request in requests:
@@ -232,11 +235,16 @@ def _scheduling_observations(
             incomplete_requests.append({"request_role": request.get("role"),
                                         "reason": "terminal_diagnostics_unavailable"})
             continue
-        selected = [event for event in events
-                    if event.get("event") == "request_scheduling"
-                    and event.get("server_instance_id") == diagnostic.get("server_instance_id")
-                    and event.get("engine_request_id") == engine_id
-                    and event.get("request", {}).get("request_id") == diagnostic.get("service_request_id")]
+        of_request = [event for event in events
+                      if event.get("event") == "request_scheduling"
+                      and event.get("server_instance_id") == diagnostic.get("server_instance_id")
+                      and event.get("engine_request_id") == engine_id
+                      and event.get("request", {}).get("request_id") == diagnostic.get("service_request_id")]
+        # Each transition must carry the schema the terminal record was judged by: an older or newer one (a
+        # stale or rotated log of another build) is discarded, and the report says how many.
+        selected = [event for event in of_request if event.get("schema_version") == REQUEST_LOG_SCHEMA_VERSION]
+        if len(selected) != len(of_request):
+            incompatible += len(of_request) - len(selected)
         request["diagnostics"]["scheduling_transitions"] = sorted(
             selected, key=lambda event: event.get("steady_ns", -1))
         episodes: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -290,6 +298,7 @@ def _scheduling_observations(
     return {
         "status": "available" if supported and not unavailable else "unavailable",
         "incomplete_requests": incomplete_requests,
+        "incompatible_scheduling_events": incompatible,
         "replay_intervals": intervals,
         "mechanisms": {"replay_with_other_progress": "observed" if observed else
                        "unavailable" if not supported or unavailable else "not_observed"},
@@ -298,16 +307,36 @@ def _scheduling_observations(
 
 def _log_segments(path: Path) -> list[Path]:
     """The request log and its retained rotations, oldest first (Serve keeps them as PATH.N, N=1 newest)."""
-    rotated = sorted(
-        (int(candidate.suffix[1:]), candidate)
-        for candidate in path.parent.glob(f"{path.name}.*")
-        if candidate.suffix[1:].isdigit() and candidate.is_file()
-    )
+    # Children are enumerated literally (the name may hold glob characters such as `[2]`) and only ASCII
+    # rotation numbers count (`str.isdigit` also accepts superscripts that `int` cannot read).
+    rotated = []
+    try:
+        for candidate in path.parent.iterdir():
+            number = candidate.name[len(path.name) + 1:]
+            if (candidate.name.startswith(path.name + ".") and re.fullmatch(r"[0-9]+", number)
+                    and candidate.is_file()):
+                rotated.append((int(number), candidate))
+    except OSError:
+        pass  # an unreadable directory leaves only the base log, which the parse below reports
+    rotated.sort()
     return [candidate for _, candidate in reversed(rotated)] + ([path] if path.is_file() else [])
 
 
 def attach_generation_diagnostics(run: dict[str, Any], path: Path | None) -> str | None:
-    """Join one isolated server log using wire identities, never submission order or time."""
+    """Join one isolated server log using wire identities, never submission order or time. Optional telemetry
+    never costs the run: a failure in the analysis leaves the requests' diagnostics unavailable and is returned
+    as the error text, so the report that was asked for is still published."""
+    try:
+        return _attach_generation_diagnostics(run, path)
+    except Exception as error:  # noqa: BLE001 - diagnostics are best-effort evidence beside the measurement
+        run["global_diagnostics"] = {"status": "unavailable", "reason": "diagnostics_failed"}
+        for request in run.get("requests", []):
+            if isinstance(request, dict):
+                request["diagnostics"] = unavailable_diagnostics("diagnostics_failed")
+        return f"request-log analysis failed: {type(error).__name__}: {error}"
+
+
+def _attach_generation_diagnostics(run: dict[str, Any], path: Path | None) -> str | None:
     requests = run.get("requests", [])
     run["global_diagnostics"] = {"status": "unavailable", "reason": "request_log_missing"}
     segments = _log_segments(path) if path is not None else []

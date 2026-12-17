@@ -159,15 +159,63 @@ def _prose(rng, n_words):
     return " ".join(rng.choice(_PROSE) for _ in range(n_words))
 
 
+def _argument_value(name, schema, i):
+    """A plausible value for one declared parameter of the tool being called."""
+    kind = schema.get("type")
+    if kind == "integer":
+        return 200
+    if kind == "array":
+        return ["task_%d" % i]
+    if name in ("path", "directory"):
+        return "/repo/src/module_%d.py" % i
+    if name == "command":
+        return "pytest tests/test_module_%d.py" % i
+    if name == "url":
+        return "https://example.com/docs/module_%d" % i
+    if name == "pattern":
+        return "module_%d" % i
+    return "task_%d" % i
+
+
+def _tool_arguments(fn, i):
+    """Arguments of a call to `fn` (a tool definition's function dict): every required parameter, from
+    the tool's own schema, plus its other declared parameters."""
+    params = fn["parameters"]
+    props = params.get("properties", {})
+    return {name: _argument_value(name, props[name], i) for name in props}
+
+
 def _assistant_toolcall(rng, i, tools):
-    fn = rng.choice(tools)["function"]["name"]
+    fn = rng.choice(tools)["function"]
     return {"role": "assistant",
-            "content": "I'll use %s to inspect module_%d and confirm the current state." % (fn, i),
+            "content": "I'll use %s to inspect module_%d and confirm the current state." % (fn["name"], i),
             "tool_calls": [{"id": "call_%04d" % i, "type": "function",
-                            "function": {"name": fn,
-                                         "arguments": json.dumps({"arg": "task_%d" % i,
-                                                                  "path": "/repo/src/module_%d.py" % i,
-                                                                  "limit": 200})}}]}
+                            "function": {"name": fn["name"],
+                                         "arguments": json.dumps(_tool_arguments(fn, i))}}]}
+
+
+def validate_history(msgs, tools):
+    """Raises ValueError unless every historical tool call names a declared tool, carries every required
+    argument of that tool's schema (and no undeclared one), and is answered by the tool message that follows."""
+    declared = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
+    pending = {}
+    for n, m in enumerate(msgs):
+        for tc in m.get("tool_calls") or []:
+            name = tc["function"]["name"]
+            if name not in declared:
+                raise ValueError("message %d calls undeclared tool %s" % (n, name))
+            args = json.loads(tc["function"]["arguments"])
+            props = declared[name].get("properties", {})
+            missing = [r for r in declared[name].get("required", []) if r not in args]
+            extra = [a for a in args if a not in props]
+            if missing or extra:
+                raise ValueError("message %d: %s call lacks %s / has undeclared %s" % (n, name, missing, extra))
+            pending[tc["id"]] = n
+        if m.get("role") == "tool":
+            if pending.pop(m.get("tool_call_id"), None) is None:
+                raise ValueError("message %d answers no pending tool call" % n)
+    if pending:
+        raise ValueError("tool calls never answered: %s" % sorted(pending))
 
 
 def _tool_result(rng, i):
@@ -222,12 +270,12 @@ def make_request(rid, msgs, tools, max_tokens, temperature=1.0, top_p=0.95):
 
 
 def _extend(rng, tools, base, target_tokens, start_idx, query):
-    """base + initial user query, extended with agentic turns to ~target_tokens, ending with
-    a final user query (the turn that elicits the response)."""
-    chars = target_tokens * CHARS_PER_TOKEN
+    """base, extended with agentic turns to ~target_tokens, then the final user query (the turn that
+    elicits the response): the measured request is always the last message."""
+    chars = target_tokens * CHARS_PER_TOKEN - len(query)
     msgs = list(base)
-    msgs.append({"role": "user", "content": query})
     _fill(rng, tools, msgs, chars, start_idx)
+    msgs.append({"role": "user", "content": query})
     return msgs
 
 
@@ -286,6 +334,11 @@ def generate_workloads(seed=42):
         s5.append(make_request(500 + k, msgs, tools, max_tokens=8192))
     groups.append(s5)
 
+    for group in groups:
+        for r in group:
+            validate_history(r["messages"], tools)
+            if r["messages"][-1]["role"] != "user":
+                raise ValueError("request %d does not end with its user turn" % r["id"])
     return groups
 
 

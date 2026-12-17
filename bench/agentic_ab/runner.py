@@ -64,10 +64,20 @@ TREATMENT_EXE = os.environ.get("AB_TREATMENT_EXE",
 CONTROL_EXE = os.environ.get("AB_CONTROL_EXE",
                              os.path.join(HERE, "control", "build", "apps", "Release",
                                           "ninfer-serve.exe"))
+def split_args(text):
+    """The words of a command-line string: whitespace separates them, a double-quoted run keeps its
+    spaces (a model path such as "D:\\Model Library\\x.infernix", or --name="a b"), and backslashes are
+    literal (Windows paths)."""
+    words = []
+    for w in re.findall(r'(?:[^\s"]|"[^"]*")+', text or ""):
+        words.append(w.replace('"', ""))
+    return words
+
+
 # Flags one arm adds to (or, with a value, sets over) the launch bat's: "--switch --name=value ...".
 def _extra_flags(name):
     return [(item.partition("=")[0], item.partition("=")[2] if "=" in item else None)
-            for item in os.environ.get(name, "").split()]
+            for item in split_args(os.environ.get(name, ""))]
 
 
 def apply_extras(flags, extras):
@@ -90,7 +100,7 @@ ALT_EXE = os.environ.get("AB_ALT_EXE") or TREATMENT_EXE
 # INFERNIX_TMP_* switch; every arm's serve starts without the INFERNIX_TMP_* variables it does not set.
 def _arm_env(name):
     pairs = {}
-    for item in os.environ.get(name, "").split():
+    for item in split_args(os.environ.get(name, "")):
         key, sep, value = item.partition("=")
         if not sep or not key:
             raise SystemExit("%s entries must be NAME=VALUE: %r" % (name, item))
@@ -111,21 +121,21 @@ EXTERNAL = CONTROL_KIND in ("strata", "basalt", "ignis", "llama", "sglang")
 # serve.sh sglang-replay`), whose server must listen on AB_PORT (SGLang's usage reports the cached prompt tokens
 # with --enable-cache-report). Stopping it runs `wsl -d Ubuntu -e pkill -TERM -f AB_SGLANG_STOP` (default
 # `sglang.launch_server`) first, as killing the wsl.exe client leaves the server running.
-SGLANG_CMD = os.environ.get("AB_SGLANG_CMD", "").split()
+SGLANG_CMD = split_args(os.environ.get("AB_SGLANG_CMD", ""))
 SGLANG_STOP = os.environ.get("AB_SGLANG_STOP", "sglang.launch_server")
 # llama.cpp: `AB_LLAMA_EXE` (llama-server) with AB_LLAMA_ARGS (whitespace-separated flags) and `--host HOST --port PORT`.
 LLAMA_EXE = os.environ.get("AB_LLAMA_EXE")
-LLAMA_ARGS = os.environ.get("AB_LLAMA_ARGS", "").split()
+LLAMA_ARGS = split_args(os.environ.get("AB_LLAMA_ARGS", ""))
 # Ignis: `AB_IGNIS_EXE` with AB_IGNIS_ARGS (whitespace-separated flags) and `--server-bind HOST:PORT`.
 IGNIS_EXE = os.environ.get("AB_IGNIS_EXE")
-IGNIS_ARGS = os.environ.get("AB_IGNIS_ARGS", "").split()
+IGNIS_ARGS = split_args(os.environ.get("AB_IGNIS_ARGS", ""))
 # Ignis's refusal of prompt + max_tokens past its context: "request needs N tokens (prompt + max_tokens), over the
 # model's M-token context".
 CONTEXT_OVERFLOW = re.compile(r"request needs (\d+) tokens \(prompt \+ max_tokens\), over the model's (\d+)-token context")
 STRATA_DIR = os.environ.get("AB_STRATA_DIR")
 STRATA_CONFIG = os.environ.get("AB_STRATA_CONFIG") or (
     os.path.join(STRATA_DIR, "strata-unsloth-ud-q4_k_xl.json") if STRATA_DIR else None)
-STRATA_EXTRA_ARGS = os.environ.get("AB_STRATA_EXTRA_ARGS", "").split()
+STRATA_EXTRA_ARGS = split_args(os.environ.get("AB_STRATA_EXTRA_ARGS", ""))
 # The checkout's .venv Python unless AB_STRATA_PYTHON names another (a release's bundled interpreter).
 STRATA_PYTHON = os.environ.get("AB_STRATA_PYTHON") or (
     os.path.join(STRATA_DIR, ".venv", "Scripts", "python.exe") if STRATA_DIR else None)
@@ -177,21 +187,22 @@ def parse_bat(path):
     """(model_path, [(flag, value|None), ...]) from the serve line of a launch bat (deploy folders
     from before the Infernix rename still start ninfer-serve)."""
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if re.search(r"(?:infernix|ninfer)-serve", line) and \
-                    not line.lstrip().lower().startswith("rem"):
-                toks = [a if a else b for a, b in re.findall(r'"([^"]*)"|(\S+)', line)]
-                model = toks[1]
-                flags, i = [], 2
-                while i < len(toks):
-                    name = toks[i]
-                    val = None
-                    if i + 1 < len(toks) and not toks[i + 1].startswith("--"):
-                        val = toks[i + 1]
-                        i += 1
-                    flags.append((name, val))
+        text = f.read()
+    # A command continued over lines with a trailing caret is one command line.
+    for line in re.sub(r"\^[ \t]*\r?\n", " ", text).splitlines():
+        if re.search(r"(?:infernix|ninfer)-serve", line) and not line.lstrip().lower().startswith("rem"):
+            toks = [a if a else b for a, b in re.findall(r'"([^"]*)"|(\S+)', line)]
+            model = toks[1]
+            flags, i = [], 2
+            while i < len(toks):
+                name = toks[i]
+                val = None
+                if i + 1 < len(toks) and not toks[i + 1].startswith("--"):
+                    val = toks[i + 1]
                     i += 1
-                return model, flags
+                flags.append((name, val))
+                i += 1
+            return model, flags
     raise SystemExit("no serve command line in %s" % path)
 
 
@@ -200,6 +211,10 @@ def help_flags(exe):
         raise SystemExit("missing serve executable: %s (set AB_CONTROL_EXE / AB_TREATMENT_EXE)"
                          % exe)
     out = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=60)
+    if out.returncode != 0:
+        # A failing executable's message must not be read as a supported subset of flags.
+        raise SystemExit("%s --help failed (exit %s); the arm's flags cannot be derived from it"
+                         % (exe, out.returncode))
     return set(re.findall(r"--[A-Za-z0-9][A-Za-z0-9-]*", (out.stdout or "") + (out.stderr or "")))
 
 
@@ -230,24 +245,51 @@ def port_open():
         return False
 
 
-def gpu_memory_mib():
+def select_gpu_row(rows, visible=None, device=0):
+    """The nvidia-smi row (index, uuid, memory.used MiB) of the card an arm runs on: the `device`-th of
+    CUDA_VISIBLE_DEVICES when it is set (indices or GPU-/MIG- uuids), else the `device`-th card."""
+    if visible is not None and visible.strip():
+        ids = [v.strip() for v in visible.split(",") if v.strip()]
+        if device >= len(ids):
+            return None
+        want = ids[device]
+        for index, uuid, used in rows:
+            if want == str(index) or (want.startswith(("GPU-", "MIG-")) and uuid.startswith(want)):
+                return used
+        return None
+    return rows[device][2] if device < len(rows) else None
+
+
+def gpu_memory_mib(env=None, device=0):
+    """Memory in use on the card the serve will use (None when it cannot be read)."""
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,memory.used",
                               "--format=csv,noheader,nounits"], capture_output=True, text=True,
                              timeout=15)
-        return int(out.stdout.strip().splitlines()[0])
+        rows = []
+        for ln in out.stdout.strip().splitlines():
+            index, uuid, used = [x.strip() for x in ln.split(",")]
+            rows.append((int(index), uuid, int(used)))
+        visible = (env if env is not None else os.environ).get("CUDA_VISIBLE_DEVICES")
+        return select_gpu_row(rows, visible, device)
     except Exception:
         return None
 
 
-def wait_gpu_idle(timeout=240, threshold=1500):
+def flag_device(flags):
+    """The --device a serve's flags select (0 when absent)."""
+    value = dict(flags or []).get("--device")
+    return int(value) if value and value.isdigit() else 0
+
+
+def wait_gpu_idle(timeout=240, threshold=1500, env=None, device=0):
     """Until the previous server's VRAM is released (the display keeps a few hundred MiB): a server
     started earlier sizes itself against the leftover, and NInfer's minimum reservation then fails
     (2026-10-11: 9.5 GB free 13 s after an Infernix arm stopped)."""
     deadline = time.time() + timeout
     mib = None
     while time.time() < deadline:
-        mib = gpu_memory_mib()
+        mib = gpu_memory_mib(env, device)
         if mib is not None and mib < threshold:
             return
         time.sleep(3)
@@ -312,7 +354,7 @@ def read_server_start(path):
                 o = json.loads(ln)
             except ValueError:
                 continue
-            if o.get("event") == "server_start":
+            if isinstance(o, dict) and o.get("event") == "server_start":
                 return o
     return None
 
@@ -362,10 +404,14 @@ class Serve:
         self.env.update(env or {})
         self.proc = None
 
+    def wait_idle(self):
+        """Until the card this serve runs on (its CUDA_VISIBLE_DEVICES and --device) is idle."""
+        wait_gpu_idle(env=getattr(self, "env", None), device=flag_device(getattr(self, "flags", None)))
+
     def start(self, load_timeout=600):
         if port_open():
             raise SystemExit("port %d is already in use; stop the other server first" % PORT)
-        wait_gpu_idle()
+        self.wait_idle()
         if os.path.exists(self.request_log):
             os.remove(self.request_log)
         reset_expert_state(self.model, self.flags, os.path.dirname(self.request_log))
@@ -413,7 +459,7 @@ class Serve:
                 self.proc.wait(timeout=90)
             except Exception:
                 self.proc.kill()
-        wait_gpu_idle()
+        self.wait_idle()
         wait_ram_released()
 
 
@@ -423,6 +469,8 @@ class ExternalServe:
     config (AB_BASALT_CONFIG). Neither writes a request log of this kind, so after the arm the
     client's own rows (usage, the engine's per-request `timings`, the client clock) are written into
     request_log.jsonl in the serve's format (write_client_log)."""
+
+    wait_idle = Serve.wait_idle
 
     def __init__(self, arm_dir):
         self.arm_dir = arm_dir
@@ -467,7 +515,7 @@ class ExternalServe:
     def start(self, load_timeout=1800):
         if port_open():
             raise SystemExit("port %d is already in use; stop the other server first" % PORT)
-        wait_gpu_idle()
+        self.wait_idle()
         args, cwd = self.command()
         log("launch: %s" % subprocess.list2cmdline(args))
         with open(self.serve_log, "w", encoding="utf-8") as sf:
@@ -527,7 +575,8 @@ def write_client_log(arm_dir):
     out = [{"event": "server_start", "server": {}, "engine": {}, "memory": {},
             "environment": {"gpu_name": None}, "source": "%s client rows" % CONTROL_KIND}]
     matched = 0
-    for o in rows:
+    pairing = pair_ignis_events(rows, done) if not all(o.get("timings") for o in rows) else {}
+    for n, o in enumerate(rows):
         u = o.get("usage") or {}
         t = o.get("timings")
         rounds_known = bool(t)
@@ -535,36 +584,62 @@ def write_client_log(arm_dir):
             prompt = u.get("prompt_tokens") or 0
             cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
             t = {"cache_n": cached, "prompt_n": max(0, prompt - cached)}
-            tokens = u.get("completion_tokens") or 0
-            near = [e for e in done if not e["used"] and e["tokens"] == tokens
-                    and abs(e["t"] - o["t_done"]) < 10.0]
-            if near:
-                e = min(near, key=lambda e: abs(e["t"] - o["t_done"]))
-                e["used"] = True
+            e = pairing.get(n)
+            if e is not None:
                 matched += 1
                 t.update(draft_n=e["drafted"], draft_n_accepted=e["accepted"])
                 rounds_known = True
         completion = u.get("completion_tokens") or t.get("predicted_n") or 0
         accepted = t.get("draft_n_accepted") or 0
-        rounds = max(0, completion - accepted) if rounds_known else 0
+        # A round count the engine did not report is left out (None), not written as zero rounds.
+        rounds = max(0, completion - accepted) if rounds_known else None
+        # Prompt size: the usage's, else the engine's own cached + prefilled counters.
+        prompt_tokens = u.get("prompt_tokens")
+        if not prompt_tokens and o.get("timings") and t.get("cache_n") is not None \
+                and t.get("prompt_n") is not None:
+            prompt_tokens = t["cache_n"] + t["prompt_n"]
         stamp = int(o["t_done"] * 1000)
         out.append({"event": "request_done", "timestamp_unix_ms": stamp,
                     "request": {"sampling": {"seed": o["seed"]}},
-                    "result": {"prompt_tokens": u.get("prompt_tokens") or 0,
+                    "result": {"prompt_tokens": prompt_tokens or 0,
                                "prefix_cache_hit_tokens": t.get("cache_n") or 0,
                                "computed_prefill_tokens": t.get("prompt_n") or 0,
                                "completion_tokens": completion,
                                "model_thinking_tokens": (u.get("completion_tokens_details") or {})
                                .get("reasoning_tokens") or 0,
                                "prefix_reuse_path": CONTROL_KIND, "finish_reason": o.get("finish")},
-                    "speculative": {"accepted_tokens": accepted,
-                                    "drafted_tokens": t.get("draft_n") or 0, "rounds": rounds}})
+                    "speculative": dict({"accepted_tokens": accepted,
+                                         "drafted_tokens": t.get("draft_n") or 0},
+                                        **({"rounds": rounds} if rounds is not None else {}))})
     with open(os.path.join(arm_dir, "request_log.jsonl"), "w", encoding="utf-8") as f:
         for o in out:
             f.write(json.dumps(o) + "\n")
     log("%s request log: %d requests from the client rows%s" % (
         CONTROL_KIND, len(rows),
         ", %d matched to its log's draft counts" % matched if CONTROL_KIND == "ignis" else ""))
+
+
+def pair_ignis_events(rows, done, window=10.0):
+    """Row index -> the Ignis done event of that request, for the rows that pair unambiguously: the event has
+    the row's completion length, finished within `window` seconds of the row's end, and no other row or
+    event is a candidate for either. Equal-length requests that finish together stay unpaired (their
+    draft counts are unknown) rather than taking each other's observations."""
+    cand = {}
+    for n, o in enumerate(rows):
+        if o.get("timings"):
+            continue
+        tokens = (o.get("usage") or {}).get("completion_tokens") or 0
+        cand[n] = [k for k, e in enumerate(done) if e["tokens"] == tokens and abs(e["t"] - o["t_done"]) < window]
+    taken = {}
+    for n, ks in cand.items():
+        if len(ks) == 1:
+            taken.setdefault(ks[0], []).append(n)
+    out = {}
+    for k, ns in taken.items():
+        if len(ns) == 1 and not done[k]["used"]:
+            done[k]["used"] = True
+            out[ns[0]] = done[k]
+    return out
 
 
 def ignis_done_events(serve_log):
@@ -618,6 +693,19 @@ class Sequencer:
             while self._next in self._released:
                 self._next += 1
             self._cv.notify_all()
+
+
+def ignis_lanes():
+    """AB_IGNIS_LANES, the places of the Ignis arm's client queue: a whole number, at least 1 (a gate with
+    no place could never admit a request)."""
+    text = os.environ.get("AB_IGNIS_LANES", "2")
+    try:
+        lanes = int(text)
+    except ValueError:
+        lanes = 0
+    if lanes < 1:
+        raise SystemExit("AB_IGNIS_LANES must be a whole number of at least 1: %r" % text)
+    return lanes
 
 
 class FifoGate:
@@ -691,7 +779,10 @@ class Result:
         self.usage = None
         self.timings = None  # llama.cpp-style per-request timings (Strata)
         self.error = None
-        self.t_send = self.t_first = self.t_done = None
+        self.t_send = self.t_first = self.t_done = None   # wall clock (matches external logs)
+        # The same instants on the monotonic clock, which the analysis uses for every duration, and the
+        # last model-bearing frame (the end of the stream, before any trailing usage/terminal frame).
+        self.m_send = self.m_first = self.m_done = self.m_last = None
         self.max_tokens_retry = None  # the lowered max_tokens of a retry after a context-overflow 400
 
     def assistant_message(self):
@@ -719,8 +810,7 @@ class ArmClient:
         self.sequencer = Sequencer()
         # Ignis refuses a request beyond its lanes (503 engine_full): its arm queues in the client instead, as many
         # places as its lanes (AB_IGNIS_LANES, default 2: the other engines' two lanes).
-        self.gate = FifoGate(int(os.environ.get("AB_IGNIS_LANES", "2"))) \
-            if arm == "control" and CONTROL_KIND == "ignis" else None
+        self.gate = FifoGate(ignis_lanes()) if arm == "control" and CONTROL_KIND == "ignis" else None
 
     def signal(self, name):
         with self.sig_lock:
@@ -748,10 +838,12 @@ class ArmClient:
         r = Result()
         conn = http.client.HTTPConnection(HOST, PORT, timeout=REQUEST_TIMEOUT_S)
         timer = None
+        cut_fired = threading.Event()   # the planned abort actually cut the connection
         calls = {}
         gated = False
+        terminal = False                # [DONE] or a finish_reason arrived
         try:
-            r.t_send = time.time()
+            r.t_send, r.m_send = time.time(), time.monotonic()
             if self.gate is not None:
                 # Queued in arrival order as a server queue holds it: the next request in the send order may follow
                 # now, and this one's clock (TTFT, abort) runs from here, the wait included.
@@ -760,7 +852,7 @@ class ArmClient:
                     self.sequencer.release(order)
                 self.gate.wait(ticket)
                 gated = True
-            waited = time.time() - r.t_send
+            waited = time.monotonic() - r.m_send
             if abort_after and waited >= abort_after:
                 r.status, r.error = "aborted", "aborted by the client while queued"
                 return r
@@ -768,6 +860,7 @@ class ArmClient:
                          headers={"Content-Type": "application/json"})
             if abort_after:
                 def cut():
+                    cut_fired.set()
                     try:
                         conn.sock.shutdown(socket.SHUT_RDWR)
                     except Exception:
@@ -814,6 +907,7 @@ class ArmClient:
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
+                    terminal = True
                     break
                 ev = json.loads(payload)
                 if ev.get("usage"):
@@ -822,9 +916,10 @@ class ArmClient:
                     r.timings = ev["timings"]
                 for ch in ev.get("choices") or []:
                     d = ch.get("delta") or {}
-                    if (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")) \
-                            and r.t_first is None:
-                        r.t_first = time.time()
+                    if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"):
+                        r.m_last = time.monotonic()
+                        if r.t_first is None:
+                            r.t_first, r.m_first = time.time(), r.m_last
                     r.content += d.get("content") or ""
                     r.reasoning += d.get("reasoning_content") or ""
                     for tc in d.get("tool_calls") or []:
@@ -836,13 +931,21 @@ class ArmClient:
                         e["arguments"] += fn.get("arguments") or ""
                     if ch.get("finish_reason"):
                         r.finish = ch["finish_reason"]
+                        terminal = True
             r.tool_calls = [calls[k] for k in sorted(calls)]
-            r.status = "ok"
+            if terminal:
+                r.status = "ok"
+            elif cut_fired.is_set():
+                r.status, r.error = "aborted", "stream cut by the planned abort"
+            else:
+                # The stream ended with neither [DONE] nor a finish reason: a cut connection, not an answer.
+                r.status, r.error = "error", "stream ended without a terminal event"
         except Exception as e:  # noqa: BLE001 - every failure is recorded, never raised
-            r.status = "aborted" if abort_after else "error"
+            # Only the abort that fired is an abort; any other failure of an abort-planned request is a real one.
+            r.status = "aborted" if cut_fired.is_set() else "error"
             r.error = "%s: %s" % (type(e).__name__, e)
         finally:
-            r.t_done = time.time()
+            r.t_done, r.m_done = time.time(), time.monotonic()
             if timer:
                 timer.cancel()
             conn.close()
@@ -860,6 +963,7 @@ class ArmClient:
                "copy": bool(step.get("copy")), "seed": seed, "status": res.status,
                "error": res.error, "finish": res.finish, "usage": res.usage, "timings": res.timings,
                "t_send": res.t_send, "t_first": res.t_first, "t_done": res.t_done,
+               "m_send": res.m_send, "m_first": res.m_first, "m_done": res.m_done, "m_last": res.m_last,
                "messages": len(messages), "tool_calls": len(res.tool_calls),
                "content_chars": len(res.content), "reasoning_chars": len(res.reasoning),
                "tool_argument_chars": sum(len(t["arguments"]) for t in res.tool_calls)}
@@ -922,11 +1026,14 @@ class ArmClient:
             self._run_steps(actor)
         finally:
             # Whatever this actor did not send (a crash, a skipped retry) must not hold up the
-            # requests after it in the send order.
+            # requests after it in the send order, and a signal it never reached must not leave the
+            # actors waiting for it blocked for ever (the run is marked failed by the crash itself).
             for step in actor["steps"]:
                 for key in ("order", "abort_order"):
                     if key in step:
                         self.sequencer.release(step[key])
+                if step["op"] == "signal":
+                    self.signal(step["name"]).set()
 
     def _run_steps(self, actor):
         persona = self.personas[actor["persona"]]
@@ -1051,7 +1158,7 @@ def calibrate_ctx(model, ctrl_flags, bat_ctx, run_dir):
 
 def run_arm(name, exe, model, flags, plan, run_dir, ctx):
     arm_dir = os.path.join(run_dir, name)
-    os.makedirs(arm_dir, exist_ok=True)
+    claim_arm_dir(arm_dir)
     external = name == "control" and EXTERNAL
     label = "%s %s" % (CONTROL_KIND, {"strata": STRATA_CONFIG, "ignis": IGNIS_EXE,
                                       "llama": LLAMA_EXE, "sglang": " ".join(SGLANG_CMD)}.get(CONTROL_KIND, BASALT_CONFIG))
@@ -1062,13 +1169,17 @@ def run_arm(name, exe, model, flags, plan, run_dir, ctx):
     else:
         serve = Serve(exe, model, flags, os.path.join(arm_dir, "request_log.jsonl"),
                       os.path.join(arm_dir, "serve.log"), ARM_ENV[name]).start()
-    start = read_server_start(serve.request_log)
-    wall, client = None, None
+    wall, client, start, prime = None, None, None, None
     try:
+        start = read_server_start(serve.request_log)
         client = ArmClient(name, plan, serve.model_id, arm_dir, ctx)
         # One trivial request primes the arm (CUDA graphs, allocator); it is excluded from
-        # the metrics because it carries no workload seed.
-        client.post([{"role": "user", "content": "Reply with the single word: ok"}], [], 8, 1)
+        # the metrics because it carries no workload seed. A prime that did not complete leaves the
+        # arm cold, so the arm is refused instead of entering the comparison.
+        res = client.post([{"role": "user", "content": "Reply with the single word: ok"}], [], 8, 1)
+        prime = {"status": res.status, "finish": res.finish, "error": res.error}
+        if res.status != "ok":
+            raise RuntimeError("arm %s: the priming request failed (%s)" % (name, res.error))
         wall = client.run()
         log("=== arm %s: workload finished in %.0fs (%d client failures)"
             % (name, wall, len(client.failures)))
@@ -1078,7 +1189,7 @@ def run_arm(name, exe, model, flags, plan, run_dir, ctx):
         write_client_log(arm_dir)
     with open(os.path.join(arm_dir, "arm.json"), "w", encoding="utf-8") as f:
         json.dump({"arm": name, "exe": exe, "flags": flags, "env": ARM_ENV[name], "wall_seconds": wall,
-                   "failures": client.failures if client else []}, f, indent=1)
+                   "prime": prime, "failures": client.failures if client else []}, f, indent=1)
     return start, (client.failures if client else [("arm", "did not run")])
 
 
@@ -1086,7 +1197,7 @@ def run_seed(seed, plan, run_dir, arms, model, flags, config, ctx):
     """Every selected arm on one workload seed, then that seed's report."""
     with open(os.path.join(run_dir, "plan.json"), "w", encoding="utf-8") as f:
         json.dump(plan, f)
-    log("=== seed %d: %s" % (seed, workload.summarize(plan).splitlines()[-1]))
+    log("=== seed %d: %s" % (seed, workload.summarize(plan).splitlines()[-1]))   # logical turns, sends, planned aborts
     config = dict(config, seed=seed, corpus_commit=plan["corpus_commit"], max_context=ctx)
     t0 = time.time()
     failures = []
@@ -1110,12 +1221,26 @@ def run_seed(seed, plan, run_dir, arms, model, flags, config, ctx):
     with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=1)
     log("=== seed %d: all arms finished in %.1f min" % (seed, config["total_seconds"] / 60))
-    if "control" in arms and len(arms) > 1:
+    if failures:
+        # An invalid run gets no headline report: its raw logs stay for diagnosis (python analyze.py
+        # <run_dir> still reads them), but nothing comparable is published.
+        log("no report: seed %d is invalid (%d client request failure(s)); the raw logs are in %s"
+            % (seed, len(failures), run_dir))
+    elif "control" in arms and len(arms) > 1:
         import analyze
         analyze.main([run_dir])
     else:
         log("no report: analyze.py compares arms with a control arm in the same run directory")
     return failures
+
+
+def claim_arm_dir(arm_dir):
+    """Creates an arm's directory for a fresh run. An arm directory that already holds a client log is
+    refused: the client log is appended to and the server log truncated, so a rerun would pair old client
+    rows with new server observations. (Arms may still be run one at a time into one run directory.)"""
+    if os.path.exists(os.path.join(arm_dir, "client.jsonl")):
+        raise SystemExit("%s already holds a client log: use a new --out directory" % arm_dir)
+    os.makedirs(arm_dir, exist_ok=True)
 
 
 def main():
@@ -1240,7 +1365,7 @@ def main():
                              config, ctx)
         run_dirs.append(run_dir)
     log("all seeds finished in %.1f min" % ((time.time() - t0) / 60))
-    if len(seeds) > 1 and "control" in arms and len(arms) > 1:
+    if len(seeds) > 1 and "control" in arms and len(arms) > 1 and not failures:
         import analyze
         analyze.aggregate(out_dir, run_dirs)
     if failures:

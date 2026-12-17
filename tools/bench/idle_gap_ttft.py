@@ -9,9 +9,12 @@ Against a running `infernix-serve` (prefix cache on, one request at a time), eac
               tokens: the document is a cache hit, so the request prefills only the question
 and the time from sending request 2 to its first streamed token is the measurement. A GPU that has
 dropped to a low-power clock state pays the climb back inside it. Gaps are shuffled within every repeat.
-Inside a gap the client reads the serving GPU's (--gpu) performance state and SM clock from nvidia-smi; a gap of
-0.5 s or less is read right after request 2 so the probe never delays it. Every row records the measured idle time
-(idle_s). A pair counts only if both streams finished with output and request 2 reused at least half of request 1's
+Inside a gap longer than 0.5 s the client reads the serving GPU's (--gpu) performance state and SM clock from
+nvidia-smi (state_phase "before_request2"); a shorter gap is waited out without a probe, and its reading is taken
+right after request 2 so the probe never delays it (state_phase "after_request2", not the state request 2 found, and
+not counted as a P-state in the summary). Every row records the measured idle time (idle_s) and its experiment
+(model, sizes, corpus); a non-empty --out is refused unless --append adds to the same experiment, and the summary
+never pools rows of different experiments. The run exits 1 when a requested gap has no accepted pair. A pair counts only if both streams finished with output and request 2 reused at least half of request 1's
 prompt tokens (the usage chunk's cached_tokens); any other pair is written with ttft2 null and a "rejected" reason.
 
   idle_gap_ttft.py run --url http://127.0.0.1:8095 [--model NAME] --corpus docs.txt --out arm.jsonl
@@ -34,6 +37,12 @@ import urllib.request
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.streaming_http.sse import SseDecoder  # noqa: E402
 
 CHARS_PER_TOKEN = 3.6  # English prose and markdown; the server's own counts are in its request log
 MIN_CACHED_FRACTION = 0.5  # of the seed's prompt tokens the continuation must reuse to count as a warm-prefix sample
@@ -60,24 +69,29 @@ def post_stream(url: str, body: dict, timeout: float = 900.0) -> StreamResult:
     first = None
     done = False
     prompt_tokens = cached_tokens = None
+    decoder = SseDecoder()
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        for raw in response:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                done = True
+        # Frames are complete only at their blank line: a [DONE] line without it is a truncated stream.
+        while not done:
+            data = response.read1(65536)
+            now = time.perf_counter()
+            events = decoder.feed(data, 0) if data else decoder.finish(0)
+            for event in events:
+                if event.data.strip() == "[DONE]":
+                    done = True
+                    break
+                chunk = json.loads(event.data)
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    prompt_tokens = usage.get("prompt_tokens")
+                    cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                for choice in chunk.get("choices", ()):
+                    delta = choice.get("delta") or {}
+                    if first is None and (delta.get("content") or delta.get("reasoning_content")
+                                          or delta.get("tool_calls")):
+                        first = now - start
+            if not data:
                 break
-            chunk = json.loads(payload)
-            usage = chunk.get("usage")
-            if isinstance(usage, dict):
-                prompt_tokens = usage.get("prompt_tokens")
-                cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-            for choice in chunk.get("choices", ()):
-                delta = choice.get("delta") or {}
-                if first is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")):
-                    first = time.perf_counter() - start
     return StreamResult(first, time.perf_counter() - start, done, prompt_tokens, cached_tokens)
 
 
@@ -149,6 +163,17 @@ def run(args: argparse.Namespace) -> int:
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    # What a row measured: rows of different workloads must never be pooled into one baseline.
+    experiment = {"model": model, "doc_tokens": args.doc_tokens, "question_tokens": args.question_tokens,
+                  "corpus": Path(args.corpus).name, "corpus_bytes": Path(args.corpus).stat().st_size}
+    if out.exists() and out.stat().st_size > 0:
+        if not args.append:
+            raise SystemExit(f"{out} already has rows: write a new file, or pass --append to add to it")
+        for line in out.read_text(encoding="utf-8").splitlines():
+            if line.strip() and json.loads(line).get("experiment") != experiment:
+                raise SystemExit(f"{out} holds rows of another experiment than {experiment}: "
+                                 "--append only adds to the same workload")
+    accepted: dict[float, int] = {gap: 0 for gap in gaps}
     with out.open("a", encoding="utf-8") as sink:
         # One discarded pair first: the first request after a server start is slow.
         for repeat in range(-1, args.repeats):
@@ -160,11 +185,16 @@ def run(args: argparse.Namespace) -> int:
                 seed = post_stream(args.url, body([{"role": "user", "content": document}]))
                 idle_start = time.perf_counter()
                 state: dict = {}
+                state_phase, state_at = None, None
                 if gap > 0.5:
                     # The probe runs inside the gap; the wait ends at the gap, or when the probe does if it ran over.
                     time.sleep(gap - 0.3)
                     state = gpu_state(args.gpu)
+                    if state:
+                        state_phase, state_at = "before_request2", time.perf_counter() - idle_start
                     time.sleep(max(0.0, gap - (time.perf_counter() - idle_start)))
+                elif gap > 0:
+                    time.sleep(gap)  # too short for a probe inside it, but still an idle gap
                 idle_s = time.perf_counter() - idle_start
                 follow = post_stream(args.url, body([
                     {"role": "user", "content": document},
@@ -172,16 +202,32 @@ def run(args: argparse.Namespace) -> int:
                     {"role": "user", "content": question},
                 ]))
                 if not state:
-                    state = gpu_state(args.gpu)  # a (near) zero gap is not delayed by the probe: read right after
+                    # A (near) zero gap is not delayed by the probe, so it is read right after request 2. That
+                    # reading is the device after the request (which can itself wake it), and the row says so.
+                    state = gpu_state(args.gpu)
+                    if state:
+                        state_phase, state_at = "after_request2", None
                 if repeat >= 0:
                     why = rejection(seed, follow)
-                    row = {"repeat": repeat, "gap": gap, "idle_s": round(idle_s, 3), "ttft1": seed.first,
-                           "ttft2": follow.first if why is None else None, "total2": follow.total,
-                           "prompt_tokens": seed.prompt_tokens, "cached_tokens": follow.cached_tokens, **state}
+                    row = {"experiment": experiment, "repeat": repeat, "gap": gap, "idle_s": round(idle_s, 3),
+                           "ttft1": seed.first, "ttft2": follow.first if why is None else None,
+                           "total2": follow.total, "prompt_tokens": seed.prompt_tokens,
+                           "cached_tokens": follow.cached_tokens, **state}
+                    if state_phase is not None:
+                        row["state_phase"] = state_phase
+                        if state_at is not None:
+                            row["state_idle_s"] = round(state_at, 3)
                     if why is not None:
                         row["rejected"] = why
+                    else:
+                        accepted[gap] += 1
                     sink.write(json.dumps(row) + "\n")
                     sink.flush()
+    empty = sorted(gap for gap, count in accepted.items() if count == 0)
+    if empty:
+        print("idle_gap_ttft: no accepted pair at gap(s) " + ", ".join(f"{g:g}" for g in empty)
+              + " s (every pair was rejected; the rows are kept with their reasons)", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -198,21 +244,30 @@ def summary(paths: list[str]) -> int:
     status = 0
     for path in paths:
         rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
-        by_gap: dict[float, list[dict]] = {}
+        # Rows of different workloads are never pooled: each experiment has its own baseline.
+        experiments: dict[str, list[dict]] = {}
         for row in rows:
-            if row.get("ttft2") is not None:
-                by_gap.setdefault(row["gap"], []).append(row)
-        base = statistics.median([r["ttft2"] for r in by_gap[0]]) if 0 in by_gap else None
-        if base is None:
-            print(f"{Path(path).name[:32]:32} no measured gap-0 pair: no baseline for the excess")
-            status = 1
-        for gap in sorted(by_gap):
-            ttfts = [r["ttft2"] for r in by_gap[gap]]
-            states = Counter(r.get("pstate", "?") for r in by_gap[gap])
-            median = statistics.median(ttfts)
-            excess = f"{1000 * (median - base):>10.1f}" if base is not None else f"{'-':>10}"
-            print(f"{Path(path).name[:32]:32} {gap:>6g} {len(ttfts):>3} {1000 * median:>10.1f} {1000 * p90(ttfts):>8.1f} "
-                  f"{excess}  {dict(states)}")
+            experiments.setdefault(json.dumps(row.get("experiment"), sort_keys=True), []).append(row)
+        for experiment, members in experiments.items():
+            if len(experiments) > 1:
+                print(f"{Path(path).name[:32]:32} experiment {experiment}")
+            by_gap: dict[float, list[dict]] = {}
+            for row in members:
+                if row.get("ttft2") is not None:
+                    by_gap.setdefault(row["gap"], []).append(row)
+            base = statistics.median([r["ttft2"] for r in by_gap[0]]) if 0 in by_gap else None
+            if base is None:
+                print(f"{Path(path).name[:32]:32} no measured gap-0 pair: no baseline for the excess")
+                status = 1
+            for gap in sorted(by_gap):
+                ttfts = [r["ttft2"] for r in by_gap[gap]]
+                # Only a reading taken inside the gap, before request 2, is the state request 2 found.
+                states = Counter(r.get("pstate", "?") if r.get("state_phase") == "before_request2" else "?"
+                                 for r in by_gap[gap])
+                median = statistics.median(ttfts)
+                excess = f"{1000 * (median - base):>10.1f}" if base is not None else f"{'-':>10}"
+                print(f"{Path(path).name[:32]:32} {gap:>6g} {len(ttfts):>3} {1000 * median:>10.1f} "
+                      f"{1000 * p90(ttfts):>8.1f} {excess}  {dict(states)}")
     return status
 
 
@@ -229,6 +284,9 @@ def main() -> int:
     runner.add_argument("--doc-tokens", type=int, default=20000)
     runner.add_argument("--question-tokens", type=int, default=200)
     runner.add_argument("--gpu", default="0", help="the serving GPU's nvidia-smi index (default 0)")
+    runner.add_argument("--append", action="store_true",
+                        help="add to an existing --out of the same experiment (model, document and question sizes, "
+                             "corpus); by default a non-empty --out is refused")
     runner.add_argument("--seed", type=int, default=20261026)
     runner.add_argument("--startup-seconds", type=float, default=600.0)
     reporter = sub.add_parser("summary")

@@ -390,8 +390,11 @@ std::vector<TextCase> text_cases(std::uint32_t chunk) {
         {.prefix = 4 * chunk, .suffix = chunk / 8, .validation = false},
         {.prefix = 4 * chunk, .suffix = chunk, .validation = false},
         {.prefix = 0, .suffix = 3 * chunk / 4, .validation = true},
-        {.prefix = 2 * chunk, .suffix = chunk / 4, .validation = true},
-        {.prefix = 2 * chunk, .suffix = 3 * chunk / 2, .validation = true},
+        // A validation case's suffix time is the difference of two root prefill measurements, so its prefix is a whole
+        // number of chunks (the model's chunk feature counts the suffix's chunks) and the roots it uses (3c, 13c/4 and
+        // 9c/2) are measured only for validation: no training case's measurement noise is in it.
+        {.prefix = 3 * chunk, .suffix = chunk / 4, .validation = true},
+        {.prefix = 3 * chunk, .suffix = 3 * chunk / 2, .validation = true},
         {.prefix = 6 * chunk, .suffix = chunk / 2, .validation = true},
     };
 }

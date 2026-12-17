@@ -29,6 +29,7 @@
 // (csf::unit_scales_sse, the CPU walks' per-unit decode) over that record's gate/up row groups, in ns a unit; run it
 // pinned to a P-core and an E-core to compare them.
 
+#include "bench_io.h"
 #include "ops/offloaded_sparse_moe/cpu/fp8_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
@@ -264,12 +265,20 @@ int run_records(const std::string& format, int records, int threads, int reps, i
             (void)run(true);
             std::vector<double> plain, csf_rate;
             std::uint64_t plain_hash = 0, csf_hash = 0;
+            // Every timed pair is checked, not only the last: the outputs of the expanded and the CSF run must agree
+            // in each trial, and every trial must give the first trial's outputs.
+            std::vector<int> bad_trials;
+            std::uint64_t first_hash = 0;
             for (int i = 0; i < trials; ++i) { // alternating, so drift falls on both
                 plain.push_back(run(false));
                 plain_hash = hash();
                 csf_rate.push_back(run(true));
                 csf_hash = hash();
+                if (i == 0) { first_hash = plain_hash; }
+                if (plain_hash != csf_hash || plain_hash != first_hash) { bad_trials.push_back(i); }
             }
+            std::string mismatch;
+            for (const int trial : bad_trials) { mismatch += (mismatch.empty() ? " MISMATCH in trial(s) " : ",") + std::to_string(trial); }
             std::sort(plain.begin(), plain.end());
             std::sort(csf_rate.begin(), csf_rate.end());
             const double a = plain[plain.size() / 2], b = csf_rate[csf_rate.size() / 2];
@@ -277,8 +286,8 @@ int run_records(const std::string& format, int records, int threads, int reps, i
                         "(min %.4f max %.4f) | fnv1a %016llx %016llx%s\n",
                         isa_name(isa), n, a, a * static_cast<double>(bytes) / 1e9, b, b / a, csf_rate.front() / plain.back(),
                         csf_rate.back() / plain.front(), static_cast<unsigned long long>(plain_hash),
-                        static_cast<unsigned long long>(csf_hash), plain_hash == csf_hash ? "" : " MISMATCH");
-            if (plain_hash != csf_hash) { return 1; }
+                        static_cast<unsigned long long>(csf_hash), mismatch.c_str());
+            if (!bad_trials.empty()) { return 1; }
         }
     }
     return 0;
@@ -336,24 +345,38 @@ int main(int argc, char** argv) {
     bool encode_only         = false;
     std::vector<int> columns = {1, 2, 3, 4, 5, 6, 7, 8};
     bool decode_only = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string key = argv[i];
-        // Bare flags anywhere; every other option takes the next argument.
-        if (key == "--decode-only") { decode_only = true; continue; }
-        if (key == "--encode") { encode_only = true; continue; }
-        if (i + 1 >= argc) { break; }
-        const std::string value = argv[++i];
-        if (key == "--reps") { reps = std::stoi(value); }
-        else if (key == "--trials") { trials = std::stoi(value); }
-        else if (key == "--columns") { columns = parse_list(value); }
-        else if (key == "--format") { format = value; }
-        else if (key == "--records") { records = std::stoi(value); }
-        else if (key == "--threads") { threads = std::stoi(value); }
-        else if (key == "--isa") { isa = value; }
-        else if (key == "--csf") { hot_csf = std::stoi(value); }
-        else if (key == "--activations") { g_activations = value; }
-        else if (key == "--matrix") { which = value; }
-        else if (key == "--call-rgs") { call_rgs = std::stoi(value); }
+    // Every option name and value is validated before anything runs: an unknown name, a missing value or a value that is
+    // not a whole number is an error, not a run on the defaults.
+    try {
+        const auto number = [](const std::string& key, const std::string& text, std::uint64_t minimum) {
+            return static_cast<int>(bench_io::parse_count(text, key, minimum, 1U << 30));
+        };
+        for (int i = 1; i < argc; ++i) {
+            const std::string key = argv[i];
+            // Bare flags anywhere; every other option takes the next argument.
+            if (key == "--decode-only") { decode_only = true; continue; }
+            if (key == "--encode") { encode_only = true; continue; }
+            if (i + 1 >= argc) { throw std::invalid_argument(key + " needs a value"); }
+            const std::string value = argv[++i];
+            if (key == "--reps") { reps = number(key, value, 1); }
+            else if (key == "--trials") { trials = number(key, value, 1); }
+            else if (key == "--columns") { columns = parse_list(value); }
+            else if (key == "--format") { format = value; }
+            else if (key == "--records") { records = number(key, value, 0); }
+            else if (key == "--threads") { threads = number(key, value, 1); }
+            else if (key == "--isa") { isa = value; }
+            else if (key == "--csf") { hot_csf = number(key, value, 0); }
+            else if (key == "--activations") { g_activations = value; }
+            else if (key == "--matrix") {
+                if (value != "gate_up" && value != "down") { throw std::invalid_argument("--matrix: gate_up or down"); }
+                which = value;
+            }
+            else if (key == "--call-rgs") { call_rgs = number(key, value, 0); }
+            else { throw std::invalid_argument("unknown option " + key); }
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "infernix_cpu_rows_bench: %s\n", error.what());
+        return 2;
     }
     if (decode_only) { return run_decode_only(reps, trials); }
     if (records > 0) {
@@ -472,6 +495,11 @@ int main(int argc, char** argv) {
         };
         kernel.hash = [&] { return fnv1a(sums.data(), sums.size() * sizeof(std::int64_t)); };
     } else if (format == "fp8") {
+        // The FP8 kernel timed here is the gate/up one: asking for the down matrix would label its time as the down's.
+        if (down) {
+            std::fprintf(stderr, "--format fp8 measures the gate/up kernel only: --matrix gate_up\n");
+            return 2;
+        }
         // The record: gate, up and down codes (E4M3FN, NaN codes avoided), then the BF16 128 x 128 tile scales.
         const std::size_t matrix_bytes = static_cast<std::size_t>(moe::kIntermediate) * moe::kHidden;
         const std::size_t tiles        = 3 * static_cast<std::size_t>(moe::kIntermediate / 128) * (moe::kHidden / 128);
@@ -497,8 +525,11 @@ int main(int argc, char** argv) {
             moe::fp8_gate_up(isa, moe::kFlashNextShape, matrix.data(), limb_ptrs.data(), emax.data(), n, 0, moe::kIntermediate, h_ptrs.data());
         };
         kernel.hash = [&] {
+            // Each column's hash goes in at its index and in order: swapped columns differ, equal columns do not cancel.
             std::uint64_t value = 0;
-            for (const auto& column : h) { value ^= fnv1a(column.data(), column.size() * 2) + 0x9E3779B97F4A7C15ULL; }
+            for (std::size_t c = 0; c < h.size(); ++c) {
+                value = (value ^ (fnv1a(h[c].data(), h[c].size() * 2) + 0x9E3779B97F4A7C15ULL * (c + 1))) * 1099511628211ULL;
+            }
             return value;
         };
     } else {

@@ -12,6 +12,8 @@ import copy
 import hashlib
 import json
 import math
+import os
+import shutil
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -42,7 +44,10 @@ def _sha256(path: Path) -> str:
 
 
 def _relative(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    path = path.resolve()
+    if _STAGE is not None and path.is_relative_to(_STAGE[0].resolve()):
+        path = _STAGE[1].resolve() / path.relative_to(_STAGE[0].resolve())
+    return path.relative_to(REPO_ROOT.resolve()).as_posix()
 
 
 def _load_tokenizer(path: Path) -> Any:
@@ -433,8 +438,17 @@ def build_state_working_set(tokenizer: Any, source_ids: Sequence[int]) -> dict[s
     return records
 
 
-def _existing_case(case_name: str, prompt_tokens: int, max_output_tokens: int) -> dict[str, Any]:
+def _existing_case(
+    tokenizer: Any, case_name: str, prompt_tokens: int, max_output_tokens: int
+) -> dict[str, Any]:
+    """The record of an existing CLI example used at an exact prompt shape. The example is the repository's own
+    file and may have been edited since the shape was frozen, so its tokens are counted again here."""
     path = REPO_ROOT / "examples" / "cli" / "messages" / f"{case_name}.json"
+    actual = _prompt_tokens(tokenizer, json.loads(path.read_text(encoding="utf-8")))
+    if actual != prompt_tokens:
+        raise RuntimeError(
+            f"{_relative(path)} renders {actual} prompt tokens, but its fixture shape claims {prompt_tokens}"
+        )
     return _file_record(
         path,
         prompt_tokens=prompt_tokens,
@@ -442,7 +456,49 @@ def _existing_case(case_name: str, prompt_tokens: int, max_output_tokens: int) -
     )
 
 
+# While a build is staged: (the staging fixture root, the real one). Paths recorded in the manifest always name
+# the real location.
+_STAGE: tuple[Path, Path] | None = None
+
+
+def _actual(relative: str) -> Path:
+    """The file a manifest path names, in the staging tree while one is being built."""
+    path = REPO_ROOT / relative
+    if _STAGE is not None:
+        try:
+            return _STAGE[0] / path.relative_to(_STAGE[1])
+        except ValueError:
+            pass
+    return path
+
+
 def build(tokenizer_path: Path) -> None:
+    """Build the whole fixture set in a staging tree, verify all of it there, and only then replace the
+    published files, the manifest last: a failure at any point leaves the previous corpus untouched."""
+    global FIXTURE_ROOT, TEXT_ROOT, MEDIA_ROOT, _STAGE
+    final = FIXTURE_ROOT
+    stage_root = final.parent / f".{final.name}-stage-{os.getpid()}"
+    shutil.rmtree(stage_root, ignore_errors=True)
+    staged = stage_root / final.name
+    staged.mkdir(parents=True)
+    saved = (FIXTURE_ROOT, TEXT_ROOT, MEDIA_ROOT, _STAGE)
+    FIXTURE_ROOT, TEXT_ROOT, MEDIA_ROOT, _STAGE = staged, staged / "text", staged / "media", (staged, final)
+    try:
+        try:
+            _build(tokenizer_path)
+            check()
+        finally:
+            FIXTURE_ROOT, TEXT_ROOT, MEDIA_ROOT, _STAGE = saved
+        files = sorted(path for path in staged.rglob("*") if path.is_file() and path.name != "manifest.json")
+        for path in [*files, staged / "manifest.json"]:
+            destination = final / path.relative_to(staged)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, destination)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def _build(tokenizer_path: Path) -> None:
     tokenizer = _load_tokenizer(tokenizer_path)
     source_ids = _source_ids(tokenizer)
     TEXT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -603,16 +659,16 @@ def build(tokenizer_path: Path) -> None:
             "add_generation_prompt": True,
         },
         "shapes": {
-            "short-32": _existing_case("text_smoke_zh", 30, 32),
-            "long-8k-16": _existing_case("long_niah_8k", 7680, 16),
-            "long-8k-32": _existing_case("long_niah_8k", 7680, 32),
+            "short-32": _existing_case(tokenizer, "text_smoke_zh", 30, 32),
+            "long-8k-16": _existing_case(tokenizer, "long_niah_8k", 7680, 16),
+            "long-8k-32": _existing_case(tokenizer, "long_niah_8k", 7680, 32),
             "long-8k-independent-32": _file_record(
                 independent_8k_path,
                 prompt_tokens=7680,
                 max_output_tokens=32,
                 seed_common_prefix_tokens=independent_8k_common,
             ),
-            "long-64k-32": _existing_case("long_niah_64k", 64512, 32),
+            "long-64k-32": _existing_case(tokenizer, "long_niah_64k", 64512, 32),
             "long-64k-independent-32": _file_record(
                 independent_64k_path,
                 prompt_tokens=64512,
@@ -630,9 +686,9 @@ def build(tokenizer_path: Path) -> None:
                 )
                 for index, path in enumerate(rotation_55k_paths)
             },
-            "long-256k-32": _existing_case("long_niah_256k", 260096, 32),
-            "interferer-256": _existing_case("scenario_story_zh_scifi", 127, 256),
-            "holder-4096": _existing_case("scenario_story_zh_scifi", 127, 4096),
+            "long-256k-32": _existing_case(tokenizer, "long_niah_256k", 260096, 32),
+            "interferer-256": _existing_case(tokenizer, "scenario_story_zh_scifi", 127, 256),
+            "holder-4096": _existing_case(tokenizer, "scenario_story_zh_scifi", 127, 4096),
             "context-exact": _file_record(
                 exact_path, prompt_tokens=8129, max_output_tokens=64
             ),
@@ -748,7 +804,7 @@ def check() -> None:
     records.extend(manifest["media"]["source-files"])
     records.extend(manifest["media"]["load-images"])
     for record in records:
-        path = REPO_ROOT / record["path"]
+        path = _actual(record["path"])
         if not path.is_file():
             raise RuntimeError(f"missing TTFT fixture: {record['path']}")
         actual = _sha256(path)
@@ -790,7 +846,7 @@ def check() -> None:
         raise RuntimeError("55K rotation fixtures are not byte-distinct")
     original_labels: list[str] = []
     for record in rotation:
-        messages = json.loads((REPO_ROOT / record["path"]).read_text(encoding="utf-8"))
+        messages = json.loads(_actual(record["path"]).read_text(encoding="utf-8"))
         system = messages[0].get("content") if isinstance(messages, list) and messages else None
         original, separator, _ = system.partition(" ") if isinstance(system, str) else ("", "", "")
         if not original or not separator:

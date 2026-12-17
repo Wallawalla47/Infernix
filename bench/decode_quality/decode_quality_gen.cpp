@@ -40,9 +40,18 @@
 //                                  [route-trace=FILE] (offloaded experts' route trace, route_trace.h)
 //                                  [debug] (every Engine diagnostic to stderr, Debug included: the rounds' measured
 //                                  costs and widths; not NInfer)
-// Output, one line per segment: <corpus token offset> <prompt_tokens> <generated ids...>
+// Output: a header line (the generator's context, prefill chunk, new_tokens and temperature), then one line per segment:
+// <corpus token offset> <prompt_tokens> <prompt digest> <generated ids...> (decode_quality_file.h). The file is written
+// to a sibling and renamed into place only when every segment finished at its output limit with new_tokens tokens
+// (a run in which one did not, or whose output could not be written completely, exits non-zero and leaves any earlier
+// file as it was). The output may not be the corpus, the artifact or another input.
+//
+// The NInfer build also needs decode_quality_file.h and ../common/bench_io.h beside this source.
 
 #include "infernix/engine.h"
+
+#include "bench_io.h"
+#include "decode_quality_file.h"
 
 #include <algorithm>
 #include <atomic>
@@ -343,6 +352,10 @@ int main(int argc, char** argv) {
         }
 #endif
         if (!ngram_volume.empty()) { options.ngram_volume_path = ngram_volume; }
+        // The output is opened (as a sibling of its final path) before the model loads: an unwritable destination fails
+        // now, and it is not any file this run reads.
+        bench_io::refuse_alias(argv[3], {argv[1], argv[2], ngram_volume, draft_model, route_trace}, "output");
+        bench_io::StagedOutput out(argv[3]);
         infernix::Engine engine(options);
 #if !defined(INFERNIX_DECODE_QUALITY_NINFER)
         if (ngram_auto) {
@@ -363,11 +376,8 @@ int main(int argc, char** argv) {
         // segment s continues prompt s modulo their count (at most prompt_tokens tokens each).
         std::vector<std::vector<infernix::TokenId>> records;
         if (prompt_records) {
-            const std::string all = text.str();
-            const std::string end = "\n<<<END>>>\n";
-            for (std::size_t begin = 0, at = all.find(end); at != std::string::npos;
-                 begin = at + end.size(), at = all.find(end, begin)) {
-                records.push_back(engine.tokenize_text(std::string_view(all).substr(begin, at - begin)));
+            for (const std::string& record : decode_quality::prompt_records(text.str())) {
+                records.push_back(engine.tokenize_text(record));
                 if (records.back().empty() || records.back().size() > prompt_tokens) {
                     std::cerr << "prompt " << records.size() - 1 << " has " << records.back().size()
                               << " tokens, outside 1.." << prompt_tokens << '\n';
@@ -405,7 +415,6 @@ int main(int argc, char** argv) {
             return request;
         };
 
-        std::ofstream out(argv[3]);
         const auto started      = std::chrono::steady_clock::now();
         std::uint64_t generated = 0;
         infernix::SpeculativeStats speculative;
@@ -448,20 +457,36 @@ int main(int argc, char** argv) {
                 next = segments;
             }
         };
-        {
-            std::vector<std::thread> workers;
-            for (std::uint32_t w = 0; w < concurrency; ++w) { workers.emplace_back(worker); }
-            for (std::thread& thread : workers) { thread.join(); }
-        }
+        // A worker that cannot be started stops the others (they take no further segment) and is joined before the error
+        // leaves; a joinable thread destroyed by the unwind would terminate the process.
+        bench_io::run_workers(concurrency, worker, [&] { next = segments; });
         if (failure) { std::rethrow_exception(failure); }
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        // Every segment must have run to its output limit: a cancelled or capacity-limited one is a shorter sample of
+        // the model, not the dataset asked for.
+        for (std::uint32_t segment = 0; segment < segments; ++segment) {
+            const infernix::GenerationResult& result = results[segment];
+            if (result.finish_reason != infernix::FinishReason::OutputLimit || result.generated_token_ids.size() != new_tokens) {
+                throw std::runtime_error("segment " + std::to_string(segment) + " generated " +
+                                         std::to_string(result.generated_token_ids.size()) + " of " +
+                                         std::to_string(new_tokens) + " tokens and did not finish at its output limit; " +
+                                         std::string(argv[3]) + " was not written");
+            }
+        }
+        out.stream() << decode_quality::format_header(
+            {.max_context = options.max_context, .prefill_chunk = options.prefill_chunk, .new_tokens = new_tokens,
+             .temperature = temperature});
         for (std::uint32_t segment = 0; segment < segments; ++segment) {
             const infernix::GenerationResult& result = results[segment];
             const std::size_t offset                 = segment_offset(segment);
-            out << offset << ' ' << (prompt_records ? records[offset].size() : prompt_tokens);
-            for (const infernix::TokenId id : result.generated_token_ids) { out << ' ' << id; }
-            out << '\n';
+            const std::vector<infernix::TokenId>& source = prompt_records ? records[offset] : tokens;
+            const std::size_t first                      = prompt_records ? 0 : offset;
+            const auto prompt_length                     = static_cast<std::uint32_t>(prompt_records ? records[offset].size() : prompt_tokens);
+            out.stream() << decode_quality::format_row<infernix::TokenId>(
+                {.offset = offset, .prompt_tokens = prompt_length,
+                 .prompt_digest = decode_quality::prompt_digest(source, first, prompt_length),
+                 .generated = result.generated_token_ids});
             generated += result.generated_token_ids.size();
 #if !defined(INFERNIX_DECODE_QUALITY_NINFER)
             prefill_seconds += result.timings.prefill_seconds;
@@ -497,6 +522,7 @@ int main(int argc, char** argv) {
             speculative.ngram_tree_side_accepted_tokens += result.speculative.ngram_tree_side_accepted_tokens;
 #endif
         }
+        out.commit(); // flush, close and check every write, then publish the file
         std::cerr << "generated " << generated << " tokens in " << seconds << " s\n";
         std::cerr << "speculative: " << speculative.rounds << " rounds, " << speculative.fallback_steps
                   << " plain steps, accepted " << speculative.accepted_tokens << " of " << speculative.drafted_tokens

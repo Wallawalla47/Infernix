@@ -372,8 +372,10 @@ int main(int argc, char** argv) {
         kGeometry.heads = options.heads;
         g_iq_mix        = options.iq_mix;
         std::printf("heads %d, iq mix %.2f\n", kGeometry.heads, static_cast<double>(g_iq_mix));
-        std::printf("storage context width v2 sh   total_us  select_us  attention_us  (median of %d, cold L2, graph)\n",
+        std::printf("storage context width v2 sh   total_us  select_alone_us  (median of %d, cold L2, graph; the "
+                    "difference is not the attention's time)\n",
                     options.repeat);
+        int measured = 0; // cases that produced a timing
         for (const auto storage : options.storages) {
             for (const int context : options.contexts) {
                 for (const int width : options.widths) {
@@ -394,6 +396,7 @@ int main(int argc, char** argv) {
                                         "warm_us %9.2f",
                                         storage_name(storage), context, width, data.max_context, options.bound ? 1 : 0,
                                         select.median_us, warm_us);
+                            ++measured;
                             if (options.digest) {
                                 std::printf("  digest %016llx",
                                             static_cast<unsigned long long>(data.selection_digest(stream)));
@@ -404,15 +407,21 @@ int main(int argc, char** argv) {
                         }
                         for (const int variant : options.prompt_v2) {
                           for (const int shared : options.shared) {
+                            // One arm of the case: an arm the shape does not support is reported and the others still
+                            // run; the forced kernel choices are put back after each.
+                            try {
                             ops::detail::qsa_prompt_force(variant);
                             ops::detail::qsa_prompt_shared_force(shared == 0 ? 0 : -1);
                             const bool v2 = ops::detail::qsa_prompt_split(storage);
                             const bool sh = ops::detail::qsa_prompt_shared_supported(data.layer, kGeometry);
                             const auto total = time(flush, stream, options.warmup, options.repeat,
                                                     [&](cudaStream_t s) { data.attention(s); });
-                            std::printf("%-7s %7d %5d %2d %2d %10.2f %10.2f %13.2f\n", storage_name(storage), context,
-                                        width, v2 ? 1 : 0, sh ? 1 : 0, total.median_us, select.median_us,
-                                        total.median_us - select.median_us);
+                            // The whole call and the selection alone are separate measurements: the call's own
+                            // selection can take another route (a bounded dense call skips it) or extent, so their
+                            // difference is not the attention's time.
+                            std::printf("%-7s %7d %5d %2d %2d %10.2f %10.2f\n", storage_name(storage), context,
+                                        width, v2 ? 1 : 0, sh ? 1 : 0, total.median_us, select.median_us);
+                            ++measured;
                             if (options.digest) {
                                 data.attention(stream);
                                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -424,10 +433,14 @@ int main(int argc, char** argv) {
                                             v2 ? 1 : 0, sh ? 1 : 0, static_cast<unsigned long long>(hash));
                             }
                             std::fflush(stdout);
+                            } catch (const std::invalid_argument& e) {
+                                std::printf("%-7s %7d %5d variant %d shared %d unsupported: %s\n", storage_name(storage),
+                                            context, width, variant, shared, e.what());
+                            }
+                            ops::detail::qsa_prompt_force(-1);
+                            ops::detail::qsa_prompt_shared_force(-1);
                           }
                         }
-                        ops::detail::qsa_prompt_force(-1);
-                        ops::detail::qsa_prompt_shared_force(-1);
                     } catch (const std::invalid_argument& e) {
                         std::printf("%-7s %7d %5d unsupported: %s\n", storage_name(storage), context, width,
                                     e.what());
@@ -437,6 +450,11 @@ int main(int argc, char** argv) {
             }
         }
         CUDA_CHECK(cudaStreamDestroy(stream));
+        if (measured == 0) {
+            // Every requested case was unavailable: that is not a completed run.
+            std::fprintf(stderr, "infernix_qsa_attention_bench: no requested case could be measured\n");
+            return 3;
+        }
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "infernix_qsa_attention_bench: %s\n", error.what());

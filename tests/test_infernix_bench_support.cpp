@@ -1,5 +1,7 @@
 #include "infernix_bench_support.h"
 
+#include "bench_io.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -567,8 +569,9 @@ int test_report_contract() {
     Json report;
     try {
         report = Json::parse(qb::format_json(env,
-                                             "infernix_bench --weights model.ninfer --spec mtp "
-                                             "--draft-tokens 5 --ngram-draft-tokens 31",
+                                             std::vector<std::string>{"infernix_bench", "--weights", "model.ninfer",
+                                                                      "--spec", "mtp", "--draft-tokens", "5",
+                                                                      "--ngram-draft-tokens", "31"},
                                              results));
     } catch (const nlohmann::json::exception& error) {
         return fail(std::string("invalid benchmark JSON: ") + error.what());
@@ -592,7 +595,7 @@ int test_report_contract() {
     lora_env.memory.adapter_bytes      = 318767104ULL;
     lora_env.memory.draft_screen_bytes = 357600000ULL;
     lora_env.memory.cuda_graph_measured_bytes = 31457280ULL;
-    const Json lora = Json::parse(qb::format_json(lora_env, "infernix_bench --lora C:/adapters/pi", results));
+    const Json lora = Json::parse(qb::format_json(lora_env, std::vector<std::string>{"infernix_bench", "--lora", "C:/adapters/pi"}, results));
     failures += expect(lora.at("config").at("lora") == "C:/adapters/pi" &&
                            lora.at("load").at("lora_adapter") == lora_env.load.lora_adapter &&
                            lora.at("memory").at("adapter_bytes") == 318767104ULL &&
@@ -608,7 +611,8 @@ int test_report_contract() {
     auto ablate_env                = env;
     ablate_env.ablate_sidecar_path = "C:/sidecars/refusal-cut.safetensors";
     ablate_env.load.ablate_sidecar = "C:/sidecars/refusal-cut.safetensors: v3, one shared direction";
-    const Json ablate = Json::parse(qb::format_json(ablate_env, "infernix_bench --ablate C:/sidecars/refusal-cut.safetensors", results));
+    const Json ablate = Json::parse(qb::format_json(
+        ablate_env, std::vector<std::string>{"infernix_bench", "--ablate", "C:/sidecars/refusal-cut.safetensors"}, results));
     failures += expect(ablate.at("config").at("ablate") == "C:/sidecars/refusal-cut.safetensors" &&
                            ablate.at("load").at("ablate_sidecar") == ablate_env.load.ablate_sidecar,
                        "report records the ablation sidecar and what the Engine applied");
@@ -630,7 +634,7 @@ int test_report_contract() {
     machine_env.machine.h2d_bytes_per_second      = 27.5e9;
     machine_env.machine.ram_read_bytes_per_second = 70.31e9;
     machine_env.machine.ram_read_threads          = 32;
-    const Json machine = Json::parse(qb::format_json(machine_env, "infernix_bench", results)).at("machine");
+    const Json machine = Json::parse(qb::format_json(machine_env, std::vector<std::string>{"infernix_bench"}, results)).at("machine");
     failures += expect(machine.at("pcie_generation") == 5 && machine.at("pcie_width") == 8 &&
                            machine.at("pcie_max_width") == 16 &&
                            std::abs(machine.at("h2d_gbps").get<double>() - 27.5) < 1e-6 &&
@@ -651,7 +655,7 @@ int test_report_contract() {
         after.decode_by_batch[1] = {.count = 2, .total_ns = 8'000'000, .max_ns = 5'000'000};
         auto timed               = results;
         timed[0].execution       = qb::execution_delta(before, after);
-        const Json e             = Json::parse(qb::format_json(env, "infernix_bench", timed))
+        const Json e             = Json::parse(qb::format_json(env, std::vector<std::string>{"infernix_bench"}, timed))
                                        .at("tests")
                                        .at(0)
                                        .at("execution");
@@ -679,7 +683,7 @@ int test_report_contract() {
     failures += expect(report.at("config").at("spec_min_p").is_null(), "unset --spec-min-p reports null");
     auto gated_env                    = env;
     gated_env.speculative.draft_min_p = 0.25F;
-    failures += expect(Json::parse(qb::format_json(gated_env, "infernix_bench", results))
+    failures += expect(Json::parse(qb::format_json(gated_env, std::vector<std::string>{"infernix_bench"}, results))
                                .at("config")
                                .at("spec_min_p") == 0.25,
                        "report records --spec-min-p");
@@ -807,7 +811,7 @@ int test_constrained_batch_metrics() {
     failures += expect_near(decode.at(0), 10.0, "grammar EOS counts actual decode outputs");
     failures +=
         expect_near(decode.at(1), 10.0, "per-request rate stays separate from batch throughput");
-    const auto report = Json::parse(qb::format_json(sample_environment(), "bench", {result}));
+    const auto report = Json::parse(qb::format_json(sample_environment(), std::vector<std::string>{"bench"}, {result}));
     failures += expect(report["tests"][0]["reps"][1]["row"] == 1,
                        "report retains concurrent request identity");
     failures += expect_throws<std::invalid_argument>(
@@ -818,7 +822,7 @@ int test_constrained_batch_metrics() {
          {infernix::OutputConstraint::choice({"", "a|b", "\"\\\n你好", std::string("a\0b", 3)}),
           infernix::OutputConstraint::regex(R"(a\d{2})")}) {
         env.constraint    = constraint;
-        const auto config = Json::parse(qb::format_json(env, "bench", {result}))["config"];
+        const auto config = Json::parse(qb::format_json(env, std::vector<std::string>{"bench"}, {result}))["config"];
         failures += expect(
             config["constraint_choices"] == constraint.choices &&
                 config["constraint_source"] == constraint.source &&
@@ -883,7 +887,62 @@ int test_row_prompts() {
                                qb::corpus_tokenizer_label(std::nullopt, other, false) == "unverified" &&
                                qb::corpus_tokenizer_label(probe, probe->ids, true) == "prompt_ids",
                            "the corpus tokenizer label is wrong");
+        // The probe vouches for the committed ids file itself: the digest of the ids read is the manifest's.
+        std::string sha;
+        (void)qb::load_corpus_ids(std::string(qb::kDefaultCorpusPath), &sha);
+        failures += expect(!probe->ids_sha256.empty() && sha == probe->ids_sha256,
+                           "the committed corpus's ids do not hash to its manifest's ids_sha256");
     }
+    return failures;
+}
+
+// Provenance and identity of what a report says it measured.
+int test_report_provenance() {
+    int failures                   = 0;
+    const qb::BenchEnvironment env = sample_environment();
+    const auto results             = sample_results();
+    // Two argument vectors whose space-joined texts are the same stay distinct in the report, and the display line
+    // quotes the argument that holds a space.
+    const Json a = Json::parse(qb::format_json(env, std::vector<std::string>{"infernix_bench", "--weights", "C:/Model Library/m.ninfer"}, results));
+    const Json b = Json::parse(qb::format_json(env, std::vector<std::string>{"infernix_bench", "--weights", "C:/Model", "Library/m.ninfer"}, results));
+    failures += expect(a.at("argv") != b.at("argv") && a.at("argv").size() == 3 && b.at("argv").size() == 4,
+                       "the report keeps the argument vector");
+    failures += expect(a.at("command") != b.at("command") &&
+                           a.at("command") == "infernix_bench --weights \"C:/Model Library/m.ninfer\"",
+                       "the display command quotes an argument with a space");
+    failures += expect_string(qb::quote_argument("a\"b"), "\"a\\\"b\"", "a quote inside an argument is escaped");
+    failures += expect_string(qb::quote_argument("C:\\dir with space\\"), "\"C:\\dir with space\\\\\"",
+                              "a trailing backslash is doubled before the closing quote");
+    failures += expect_string(qb::quote_argument(""), "\"\"", "an empty argument is quoted");
+
+    // Priming: requested and observed output tokens are reported apart.
+    auto env_short                            = env;
+    env_short.decode_graph_primed             = false;
+    env_short.decode_graph_prime_output_tokens = 17;
+    env_short.decode_graph_prime_observed_tokens = 5;
+    const Json prime = Json::parse(qb::format_json(env_short, std::vector<std::string>{"b"}, results)).at("config").at("decode_graph_prime");
+    failures += expect(prime.at("primed") == false && prime.at("output_tokens") == 17 && prime.at("observed_output_tokens") == 5,
+                       "the report separates the requested and the observed priming");
+
+    // The manifest's digest is bound to the ids that were read.
+    failures += expect_string(bench_io::sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                              "sha256 of abc");
+    failures += expect_string(bench_io::sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                              "sha256 of nothing");
+    qb::CorpusProbe probe;
+    probe.ids        = {1, 2, 3};
+    probe.ids_sha256 = "aaaa";
+    const std::optional<std::vector<infernix::TokenId>> same = probe.ids;
+    failures += expect(qb::corpus_tokenizer_label(probe, same, false, "aaaa") == "matched" &&
+                           qb::corpus_tokenizer_label(probe, same, false, "bbbb") == "corpus_changed" &&
+                           qb::corpus_tokenizer_label(probe, same, false) == "matched",
+                       "a probe only vouches for the ids file its manifest hashed");
+
+    // Distinct rows over a corpus shorter than the rows no longer all start at the first token.
+    failures += expect(qb::row_prompt_start(8, 3, 4, true) == 6, "a whole share per row when the corpus is long enough");
+    std::vector<std::size_t> starts;
+    for (std::uint32_t row = 0; row < 8; ++row) { starts.push_back(qb::row_prompt_start(3, row, 8, true)); }
+    failures += expect(starts == std::vector<std::size_t>({0, 1, 2, 0, 1, 2, 0, 1}), "rows spread over a short corpus");
     return failures;
 }
 
@@ -891,6 +950,7 @@ int test_row_prompts() {
 
 int main() {
     int failures = 0;
+    failures += test_report_provenance();
     failures += test_constrained_batch_metrics();
     failures += test_cli_contract();
     failures += test_row_prompts();

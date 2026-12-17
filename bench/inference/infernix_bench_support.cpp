@@ -1,4 +1,5 @@
 #include "infernix_bench_support.h"
+#include "bench_io.h"
 #include "product/constraint_observation.h"
 #include "product/speculative_options.h"
 #include "product/kv_window_options.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -977,9 +979,21 @@ void validate_prompt_lengths(const std::vector<BenchTest>& tests, std::size_t co
     }
 }
 
-std::vector<TokenId> load_corpus_ids(const std::string& path) {
-    std::ifstream input(existing_read_path(path));
-    if (!input) { throw std::runtime_error("failed to open corpus ids file: " + path); }
+std::vector<TokenId> load_corpus_ids(const std::string& path, std::string* sha256) {
+    std::ifstream file(existing_read_path(path), std::ios::binary);
+    if (!file) { throw std::runtime_error("failed to open corpus ids file: " + path); }
+    std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad()) { throw std::runtime_error("failed to read corpus ids file: " + path); }
+    if (sha256 != nullptr) {
+        std::string text;
+        text.reserve(bytes.size());
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            if (bytes[i] == '\r' && i + 1 < bytes.size() && bytes[i + 1] == '\n') { continue; }
+            text += bytes[i];
+        }
+        *sha256 = bench_io::sha256_hex(text);
+    }
+    std::istringstream input(bytes);
     std::vector<TokenId> ids;
     std::string word;
     while (input >> word) {
@@ -1014,7 +1028,12 @@ std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prom
 }
 
 std::size_t row_prompt_start(std::size_t corpus_tokens, std::uint32_t row, std::uint32_t rows, bool distinct) {
-    return distinct && rows > 1 ? static_cast<std::size_t>(row) * (corpus_tokens / rows) : 0;
+    if (!distinct || rows <= 1) { return 0; }
+    const std::size_t share = corpus_tokens / rows;
+    // A corpus shorter than the rows has no whole share each: the rows then start at consecutive tokens (as many
+    // distinct starts as the corpus has tokens) instead of all at the first.
+    return share == 0 ? static_cast<std::size_t>(row) % std::max<std::size_t>(corpus_tokens, 1)
+                      : static_cast<std::size_t>(row) * share;
 }
 
 std::string corpus_manifest_path(const std::string& corpus_path) {
@@ -1039,6 +1058,7 @@ std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path) {
         out.tokenizer_model_id = manifest.value("tokenizer_model_id", std::string());
         out.text               = probe->at("text").get<std::string>();
         out.ids                = probe->at("ids").get<std::vector<TokenId>>();
+        out.ids_sha256         = manifest.value("ids_sha256", std::string());
         if (out.text.empty() || out.ids.empty()) { throw std::invalid_argument("an empty probe"); }
         return out;
     } catch (const std::exception& e) {
@@ -1047,9 +1067,12 @@ std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path) {
 }
 
 std::string corpus_tokenizer_label(const std::optional<CorpusProbe>& probe,
-                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids) {
+                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids,
+                                   std::string_view corpus_sha256) {
     if (prompt_ids) { return "prompt_ids"; }
     if (!probe || !artifact_ids) { return "unverified"; }
+    // The probe vouches for the ids file the manifest hashed; another file beside it proves nothing.
+    if (!probe->ids_sha256.empty() && !corpus_sha256.empty() && probe->ids_sha256 != corpus_sha256) { return "corpus_changed"; }
     return *artifact_ids == probe->ids ? "matched" : "mismatched";
 }
 
@@ -1301,8 +1324,44 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
     return out.str();
 }
 
-std::string format_json(const BenchEnvironment& env, const std::string& command,
+std::string quote_argument(std::string_view argument) {
+    if (!argument.empty() && argument.find_first_of(" \t\"") == std::string_view::npos) {
+        return std::string(argument);
+    }
+    // Windows' rule: backslashes are literal unless they precede a quote, where they are doubled.
+    std::string out = "\"";
+    std::size_t backslashes = 0;
+    for (const char c : argument) {
+        if (c == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == '"') {
+            out.append(backslashes * 2 + 1, '\\');
+        } else {
+            out.append(backslashes, '\\');
+        }
+        backslashes = 0;
+        out += c;
+    }
+    out.append(backslashes * 2, '\\');
+    return out + '"';
+}
+
+std::string format_json(const BenchEnvironment& env, const std::vector<std::string>& argv,
                         const std::vector<TestResult>& results) {
+    std::ostringstream argv_json;
+    std::string command;
+    argv_json << '[';
+    for (std::size_t i = 0; i < argv.size(); ++i) {
+        if (i != 0) {
+            argv_json << ", ";
+            command += ' ';
+        }
+        argv_json << '"' << json_escape(argv[i]) << '"';
+        command += quote_argument(argv[i]);
+    }
+    argv_json << ']';
     std::ostringstream formats;
     formats << '[';
     for (std::size_t i = 0; i < env.load.weight_formats.size(); ++i) {
@@ -1316,6 +1375,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "  \"schema_version\": " << kSchemaVersion << ",\n"
         << "  \"artifact_type\": \"" << kArtifactType << "\",\n"
         << "  \"tool\": \"infernix_bench\",\n"
+        << "  \"argv\": " << argv_json.str() << ",\n"
         << "  \"command\": \"" << json_escape(command) << "\",\n"
         << "  \"environment\": {\"gpu_name\": \"" << json_escape(env.gpu_name)
         << "\", \"cuda_runtime_version\": \"" << json_escape(env.cuda_runtime_version)
@@ -1432,7 +1492,8 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "\",\n"
         << "    \"decode_graph_prime\": {\"primed\": "
         << (env.decode_graph_primed ? "true" : "false")
-        << ", \"output_tokens\": " << env.decode_graph_prime_output_tokens << "},\n"
+        << ", \"output_tokens\": " << env.decode_graph_prime_output_tokens
+        << ", \"observed_output_tokens\": " << env.decode_graph_prime_observed_tokens << "},\n"
         << "    \"repetitions\": " << env.repetitions << ",\n"
         << "    \"warmup\": " << env.warmup << ",\n"
         << "    \"corpus_path\": \"" << json_escape(env.corpus_path) << "\",\n"
@@ -1718,16 +1779,38 @@ double measure_ram_read_bytes_per_second(std::size_t bytes, std::uint32_t thread
     run([&](std::uint64_t&, std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) { data[i] = i; }
     });
+    // The timed interval is the reading only: every worker is started and waiting before the clock starts, and it
+    // ends at the last worker's own finish (thread creation and joining are outside it).
+    const auto timed = [&](auto&& work) {
+        std::atomic<std::uint32_t> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::chrono::steady_clock::time_point> finished(threads);
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (std::uint32_t t = 0; t < threads; ++t) {
+            const std::size_t begin = words * t / threads;
+            const std::size_t end   = words * (t + 1) / threads;
+            workers.emplace_back([&, t, begin, end] {
+                ready.fetch_add(1);
+                while (!go.load()) { std::this_thread::yield(); }
+                work(sums[t * 8], begin, end);
+                finished[t] = std::chrono::steady_clock::now();
+            });
+        }
+        while (ready.load() < threads) { std::this_thread::yield(); }
+        const auto started = std::chrono::steady_clock::now();
+        go.store(true);
+        for (std::thread& worker : workers) { worker.join(); }
+        const auto last = *std::max_element(finished.begin(), finished.end());
+        return std::chrono::duration<double>(last - started).count();
+    };
     double best = 0.0;
     for (int pass = 0; pass < 3; ++pass) {
-        const auto started = std::chrono::steady_clock::now();
-        run([&](std::uint64_t& sum, std::size_t begin, std::size_t end) {
+        const double seconds = timed([&](std::uint64_t& sum, std::size_t begin, std::size_t end) {
             std::uint64_t local = 0;
             for (std::size_t i = begin; i < end; ++i) { local += data[i]; }
             sum = local;
         });
-        const double seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         if (seconds > 0.0) {
             best = std::max(best, static_cast<double>(words * sizeof(std::uint64_t)) / seconds);
         }

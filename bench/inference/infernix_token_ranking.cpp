@@ -4,10 +4,16 @@
 //   infernix_token_ranking <artifact> --corpus train.jsonl --output PREFIX --vocab V [--context N]
 //
 // The corpus is tools/freq_corpus/prepare_corpus.py's JSONL. Writes PREFIX.counts.i64 (int64 LE; row 0 = total[V], rows
-// 1..5 = strata[V] in the order below) and PREFIX.manifest.json. It saves its counts every five minutes and resumes from
-// PREFIX.state.json, so a stopped run loses at most those minutes.
+// 1..5 = strata[V] in the order below) and PREFIX.manifest.json, both only when the whole corpus was read and at least
+// one position was ranked. Every five minutes (and at the end) it saves PREFIX.checkpoint, one file holding the
+// counts, the progress and what they were measured from (artifact, corpus prefix, vocabulary, context): a stopped run
+// resumes from it, and a checkpoint of other inputs is refused. A second run on the same PREFIX is refused while one
+// holds PREFIX.lock.
 
 #include "infernix/engine.h"
+
+#include "bench_io.h"
+#include "bench_lock.h"
 
 #include <nlohmann/json.hpp>
 
@@ -15,6 +21,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +40,7 @@ using nlohmann::json;
 namespace fs = std::filesystem;
 
 constexpr std::array<std::string_view, 5> kStrata{"en_chat", "zh_chat", "other_chat", "code", "math"};
+constexpr std::string_view kMagic = "TKRKCHK1";
 
 struct Options {
     fs::path artifact, corpus, output, ngram_volume;
@@ -43,6 +52,9 @@ struct Progress {
     std::uint64_t lines = 0, used = 0, skipped = 0, truncated = 0, windows = 0, forwarded = 0, emitted = 0, hits = 0;
     std::array<std::uint64_t, kStrata.size()> strata{};
     double seconds = 0;
+    // The corpus lines [0, lines) as bytes (each followed by one LF), hashed: the identity of the consumed prefix.
+    std::uint64_t corpus_hash = 14695981039346656037ULL;
+    std::string first_skip; // why the first conversation was skipped
 };
 
 Options parse(int argc, char** argv) {
@@ -58,9 +70,9 @@ Options parse(int argc, char** argv) {
         } else if (key == "--output") {
             out.output = value;
         } else if (key == "--vocab") {
-            out.vocab = std::stoi(value);
+            out.vocab = static_cast<std::int32_t>(bench_io::parse_count(value, "--vocab", 1, INT32_MAX));
         } else if (key == "--context") {
-            out.context = static_cast<std::uint32_t>(std::stoul(value));
+            out.context = static_cast<std::uint32_t>(bench_io::parse_count(value, "--context", 128, UINT32_MAX));
         } else if (key == "--ngram-volume") {
             out.ngram_volume = value; // Qwen3.8-Flash-Next
         } else {
@@ -108,29 +120,27 @@ void keep_turns_in_model_form(const infernix::Engine& engine, infernix::ChatToke
     }
 }
 
+// The roles a corpus record may use, each as the chat template renders it. The corpus is text turns: a role this tool
+// cannot render faithfully (a tool result needs its call) is an error, not a different conversation.
+infernix::ChatRole role_of(const std::string& name) {
+    if (name == "user") { return infernix::ChatRole::User; }
+    if (name == "assistant") { return infernix::ChatRole::Assistant; }
+    if (name == "system") { return infernix::ChatRole::System; }
+    if (name == "developer") { return infernix::ChatRole::Developer; }
+    throw std::runtime_error("unsupported message role `" + name + "` (user, assistant, system and developer only)");
+}
+
 infernix::PromptInput prompt_of(const json& record) {
     infernix::PromptInput input;
     for (const json& message : record.at("messages")) {
         infernix::ChatMessage out;
-        out.role = message.at("role").get<std::string>() == "assistant" ? infernix::ChatRole::Assistant
-                                                                        : infernix::ChatRole::User;
+        out.role = role_of(message.at("role").get<std::string>());
         out.parts.push_back(infernix::MessagePart{.kind  = infernix::MessagePartKind::Text,
                                                   .text  = message.at("content").get<std::string>(),
                                                   .media = {}});
         input.messages.push_back(std::move(out));
     }
     return input;
-}
-
-void replace_file(const fs::path& path, const void* data, std::size_t bytes) {
-    fs::path temporary = path;
-    temporary += ".tmp";
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
-        if (!out) { throw std::runtime_error("cannot write " + temporary.string()); }
-    }
-    fs::rename(temporary, path);
 }
 
 json totals(const Progress& p, const std::vector<std::int64_t>& counts, std::int32_t vocab) {
@@ -148,30 +158,97 @@ json totals(const Progress& p, const std::vector<std::int64_t>& counts, std::int
             {"seconds", p.seconds}};
 }
 
-void save(const Options& o, const Progress& p, const std::vector<std::int64_t>& counts) {
-    replace_file(with_suffix(o.output, ".counts.i64"), counts.data(), counts.size() * sizeof(std::int64_t));
-    const std::string state = json{{"lines", p.lines},     {"used", p.used},       {"skipped", p.skipped},
-                                   {"truncated", p.truncated}, {"windows", p.windows}, {"forwarded", p.forwarded},
-                                   {"emitted", p.emitted}, {"hits", p.hits},       {"strata", p.strata},
-                                   {"seconds", p.seconds}}
-                                  .dump();
-    replace_file(with_suffix(o.output, ".state.json"), state.data(), state.size());
+std::string hex(std::uint64_t value) {
+    char text[17];
+    std::snprintf(text, sizeof text, "%016llx", static_cast<unsigned long long>(value));
+    return text;
 }
 
-bool resume(const Options& o, Progress& p, std::vector<std::int64_t>& counts) {
-    const fs::path state_path = with_suffix(o.output, ".state.json"), counts_path = with_suffix(o.output, ".counts.i64");
-    if (!fs::exists(state_path) || !fs::exists(counts_path)) { return false; }
-    if (fs::file_size(counts_path) != counts.size() * sizeof(std::int64_t)) { throw std::runtime_error("the saved counts have another size"); }
-    std::ifstream(counts_path, std::ios::binary).read(reinterpret_cast<char*>(counts.data()), static_cast<std::streamsize>(counts.size() * 8));
-    const json s = json::parse(std::ifstream(state_path));
+// What a checkpoint's counts were measured from (everything but the corpus prefix, which is checked as the prefix is
+// read again): the artifact's size and the hash of its first MiB, the settings that decide what is counted.
+json fingerprint(const Options& o) {
+    std::ifstream artifact(o.artifact, std::ios::binary);
+    std::vector<char> head(1 << 20);
+    artifact.read(head.data(), static_cast<std::streamsize>(head.size()));
+    if (artifact.bad()) { throw std::runtime_error("cannot read " + o.artifact.string()); }
+    const auto got = static_cast<std::size_t>(artifact.gcount());
+    std::error_code ec;
+    return {{"artifact", o.artifact.filename().string()},
+            {"artifact_bytes", fs::file_size(o.artifact, ec)},
+            {"artifact_head_hash", hex(bench_io::fnv1a64(head.data(), got))},
+            {"ngram_volume", o.ngram_volume.filename().string()},
+            {"vocab", o.vocab},
+            {"context", o.context},
+            {"strata", kStrata}};
+}
+
+// One checkpoint file, written whole and renamed into place: magic, the JSON header's size, the header (progress,
+// fingerprint, the counts' size) and the counts. The counts and the position they were counted to cannot come from
+// different saves.
+void save_checkpoint(const Options& o, const Progress& p, const std::vector<std::int64_t>& counts, const json& print) {
+    const std::size_t counts_bytes = counts.size() * sizeof(std::int64_t);
+    const std::string header = json{{"lines", p.lines},         {"used", p.used},       {"skipped", p.skipped},
+                                    {"truncated", p.truncated}, {"windows", p.windows}, {"forwarded", p.forwarded},
+                                    {"emitted", p.emitted},     {"hits", p.hits},       {"strata", p.strata},
+                                    {"seconds", p.seconds},     {"corpus_hash", hex(p.corpus_hash)},
+                                    {"fingerprint", print},     {"counts_bytes", counts_bytes}}
+                                   .dump();
+    bench_io::StagedOutput out(with_suffix(o.output, ".checkpoint"));
+    const std::uint64_t size = header.size();
+    out.stream().write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
+    out.stream().write(reinterpret_cast<const char*>(&size), sizeof size);
+    out.stream().write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.stream().write(reinterpret_cast<const char*>(counts.data()), static_cast<std::streamsize>(counts_bytes));
+    out.commit();
+}
+
+// Loads PREFIX.checkpoint when there is one: every byte it announces must be there, and its fingerprint must be this
+// run's. Returns the corpus hash the first p.lines lines must have.
+bool resume(const Options& o, Progress& p, std::vector<std::int64_t>& counts, const json& print, std::uint64_t& expected_hash) {
+    const fs::path path = with_suffix(o.output, ".checkpoint");
+    if (!fs::exists(path)) { return false; }
+    std::ifstream in(path, std::ios::binary);
+    std::vector<char> bytes(static_cast<std::size_t>(fs::file_size(path)));
+    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!in || static_cast<std::size_t>(in.gcount()) != bytes.size()) { throw std::runtime_error("cannot read all of " + path.string()); }
+    if (bytes.size() < kMagic.size() + 8 || std::memcmp(bytes.data(), kMagic.data(), kMagic.size()) != 0) {
+        throw std::runtime_error(path.string() + " is not a checkpoint of this tool");
+    }
+    std::uint64_t header_size = 0;
+    std::memcpy(&header_size, bytes.data() + kMagic.size(), sizeof header_size);
+    const std::size_t header_at = kMagic.size() + 8;
+    if (header_size > bytes.size() - header_at) { throw std::runtime_error(path.string() + " is truncated"); }
+    const json s = json::parse(std::string_view(bytes.data() + header_at, header_size));
+    const std::size_t counts_bytes = s.at("counts_bytes").get<std::size_t>();
+    if (counts_bytes != counts.size() * sizeof(std::int64_t) || bytes.size() != header_at + header_size + counts_bytes) {
+        throw std::runtime_error(path.string() + " is truncated or was written for another vocabulary");
+    }
+    if (s.at("fingerprint") != print) {
+        throw std::runtime_error(path.string() + " was measured from other inputs (artifact, vocabulary, context or settings): " +
+                                 s.at("fingerprint").dump() + " vs " + print.dump() + "; remove it to start again");
+    }
+    std::memcpy(counts.data(), bytes.data() + header_at + header_size, counts_bytes);
     p.lines = s.at("lines"), p.used = s.at("used"), p.skipped = s.at("skipped"), p.truncated = s.at("truncated");
     p.windows = s.at("windows"), p.forwarded = s.at("forwarded"), p.emitted = s.at("emitted"), p.hits = s.at("hits");
     p.strata  = s.at("strata").get<std::array<std::uint64_t, kStrata.size()>>();
     p.seconds = s.at("seconds");
+    expected_hash = std::stoull(s.at("corpus_hash").get<std::string>(), nullptr, 16);
     return true;
 }
 
+void fold_line(std::uint64_t& hash, const std::string& line) {
+    hash = bench_io::fnv1a64(line.data(), line.size(), hash);
+    hash = bench_io::fnv1a64("\n", 1, hash);
+}
+
 int run(const Options& o) {
+    // Neither the outputs, the checkpoint nor the lock may be a file this run reads.
+    for (const std::string_view suffix : {".counts.i64", ".manifest.json", ".checkpoint", ".lock"}) {
+        bench_io::refuse_alias(with_suffix(o.output, suffix), {o.corpus, o.artifact, o.ngram_volume}, "output");
+    }
+    bench_io::ExclusiveFile lock(with_suffix(o.output, ".lock"));
+    const json print = fingerprint(o);
+
     infernix::EngineOptions engine_options;
     engine_options.artifact_path = o.artifact;
     engine_options.purpose       = infernix::EnginePurpose::CausalScoring;
@@ -183,9 +260,11 @@ int run(const Options& o) {
     const std::size_t rows = kStrata.size() + 1, vocab = static_cast<std::size_t>(o.vocab);
     std::vector<std::int64_t> counts(rows * vocab, 0);
     Progress p;
-    if (resume(o, p, counts)) { std::cout << "resuming after " << p.lines << " conversations" << std::endl; }
+    std::uint64_t expected_hash = 0;
+    if (resume(o, p, counts, print, expected_hash)) { std::cout << "resuming after " << p.lines << " conversations" << std::endl; }
     const std::uint64_t resume_at = p.lines;
     const double earlier          = p.seconds;
+    p.corpus_hash                 = 14695981039346656037ULL;
 
     std::ifstream corpus(o.corpus, std::ios::binary);
     if (!corpus) { throw std::runtime_error("cannot read " + o.corpus.string()); }
@@ -193,22 +272,26 @@ int run(const Options& o) {
     Clock::time_point next_save = started + std::chrono::minutes(5), next_print = started + std::chrono::seconds(30);
     std::string line;
     std::uint64_t index = 0;
-    while (std::getline(corpus, line)) {
-        if (++index <= resume_at) { continue; }
-        p.lines = index;
-        const json record = json::parse(line);
+
+    const auto skip = [&](const std::string& why) {
+        ++p.skipped;
+        if (p.first_skip.empty()) { p.first_skip = "conversation " + std::to_string(index) + ": " + why; }
+    };
+    const auto process = [&](const std::string& text) {
+        const json record = json::parse(text);
         const int stratum = stratum_of(record.at("stratum").get<std::string>());
+        infernix::PromptInput input = prompt_of(record); // an unsupported role stops the run, it is not a skipped conversation
         infernix::ChatTokens chat;
         try {
-            chat = engine.tokenize_chat(prompt_of(record));
-        } catch (const std::exception&) {
-            ++p.skipped;
-            continue;
+            chat = engine.tokenize_chat(std::move(input));
+        } catch (const std::exception& error) {
+            skip(error.what());
+            return;
         }
         const std::size_t n = chat.ids.size();
         if (n < 2) {
-            ++p.skipped;
-            continue;
+            skip("fewer than two tokens");
+            return;
         }
         keep_turns_in_model_form(engine, chat);
         ++p.used;
@@ -242,6 +325,22 @@ int run(const Options& o) {
             }
             position = end;
         }
+    };
+
+    while (std::getline(corpus, line)) {
+        ++index;
+        fold_line(p.corpus_hash, line);
+        if (index <= resume_at) {
+            if (index == resume_at && p.corpus_hash != expected_hash) {
+                throw std::runtime_error("the first " + std::to_string(resume_at) + " lines of " + o.corpus.string() +
+                                         " are not the ones the checkpoint was counted from; remove " +
+                                         with_suffix(o.output, ".checkpoint").string() + " to start again");
+            }
+            continue;
+        }
+        p.lines = index;
+        process(line);
+        // Time-driven, whether or not this line counted anything: a long run of skipped lines is checkpointed too.
         const Clock::time_point now = Clock::now();
         p.seconds = earlier + std::chrono::duration<double>(now - started).count();
         if (now >= next_print) {
@@ -250,16 +349,27 @@ int run(const Options& o) {
             next_print = now + std::chrono::seconds(30);
         }
         if (now >= next_save) {
-            save(o, p, counts);
+            save_checkpoint(o, p, counts, print);
             next_save = now + std::chrono::minutes(5);
         }
     }
+    // The loop also ends when the corpus could not be read: only a stream that reached its end is a whole corpus.
+    if (corpus.bad() || !corpus.eof()) { throw std::runtime_error("reading " + o.corpus.string() + " failed after " + std::to_string(index) + " lines"); }
+    if (resume_at > index) { throw std::runtime_error(o.corpus.string() + " has fewer lines than the checkpoint's " + std::to_string(resume_at)); }
     p.seconds = earlier + std::chrono::duration<double>(Clock::now() - started).count();
-    save(o, p, counts);
+    if (p.emitted == 0) {
+        throw std::runtime_error("no assistant position was ranked: " + std::to_string(p.lines) + " conversations seen, " +
+                                 std::to_string(p.skipped) + " skipped" +
+                                 (p.first_skip.empty() ? "" : " (first: " + p.first_skip + ")") +
+                                 "; nothing was published");
+    }
+    save_checkpoint(o, p, counts, print);
     engine.stop();
 
     json strata = json::object();
     for (std::size_t i = 0; i < kStrata.size(); ++i) { strata[std::string(kStrata[i])] = p.strata[i]; }
+    json final_totals = totals(p, counts, o.vocab);
+    if (p.skipped != 0) { final_totals["first_skip"] = p.first_skip; }
     const json manifest{
         {"artifact_type", "freq_measure_ranking"},
         {"schema_version", 1},
@@ -275,9 +385,10 @@ int run(const Options& o) {
         {"context", o.context},
         {"strata_order", kStrata},
         {"strata_emit_counts", strata},
-        {"totals", totals(p, counts, o.vocab)}};
+        {"totals", final_totals}};
+    bench_io::write_file_atomic(with_suffix(o.output, ".counts.i64"), counts.data(), counts.size() * sizeof(std::int64_t));
     const std::string text = manifest.dump(1);
-    replace_file(with_suffix(o.output, ".manifest.json"), text.data(), text.size());
+    bench_io::write_file_atomic(with_suffix(o.output, ".manifest.json"), text.data(), text.size());
     std::cout << "done: " << manifest.at("totals").dump() << std::endl;
     return 0;
 }

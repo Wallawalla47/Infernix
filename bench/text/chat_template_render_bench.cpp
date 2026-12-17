@@ -6,6 +6,7 @@
 // complete output (text, literal spans, input regions, boundary mappings; for requests also the
 // message, cache and rewrite boundaries) so two builds can be compared byte for byte.
 
+#include "bench_io.h"
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "text/jinja.h"
 
@@ -535,11 +536,24 @@ int main(int argc, char** argv) {
                                              "chat_templates" / (std::string(name) + ".jinja"));
         }
     }
+    // A label names a case in the CSV and in the dump files: two templates under one label would mix their
+    // results and overwrite each other's dumps.
+    for (std::size_t i = 0; i < templates.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (templates[i].first == templates[j].first) {
+                std::cerr << "duplicate template label `" << templates[i].first << "`\n";
+                return usage();
+            }
+        }
+    }
     if (dump) std::filesystem::create_directories(*dump);
     const auto tools = tool_jsons();
+    // A dump file is published only when it was written whole: a full or unwritable directory is an error, not a
+    // missing or truncated comparison file.
     const auto write = [&](const std::string& name, const Json& value) {
-        std::ofstream file(*dump / name, std::ios::binary);
-        file << value.dump(1, ' ', false, Json::error_handler_t::strict) << '\n';
+        bench_io::StagedOutput file(*dump / name);
+        file.stream() << value.dump(1, ' ', false, Json::error_handler_t::strict) << '\n';
+        file.commit();
     };
     try {
         std::cout << "template,messages,prompt_bytes,jinja_render_ms,request_ms,request_per_render,"
@@ -564,6 +578,16 @@ int main(int argc, char** argv) {
                 const auto request    = chat.render(messages, options);
                 if (rendered.text != request.text)
                     throw std::logic_error(name + ": bench context differs from the request's");
+                // The literal spans decide how control-token spellings in the text are read: identical text with other
+                // spans is another prompt.
+                const bool same_spans =
+                    rendered.literal_spans.size() == request.literal_spans.size() &&
+                    std::equal(rendered.literal_spans.begin(), rendered.literal_spans.end(),
+                               request.literal_spans.begin(), [](const auto& a, const auto& b) {
+                                   return a.begin == b.begin && a.end == b.end;
+                               });
+                if (!same_spans)
+                    throw std::logic_error(name + ": bench context's literal spans differ from the request's");
                 if (dump) {
                     const auto stem = name + "-" + std::to_string(size);
                     write(stem + ".render.json", dump_output(rendered));

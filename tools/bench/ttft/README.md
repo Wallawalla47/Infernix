@@ -168,7 +168,9 @@ The raw client JSON owns external measurements. Structured logs own internal wor
 observations. Failed and interrupted campaigns retain their measurements and produce the same
 summary bundle.
 
-Raw runs retain the actual request payload and assembled output text for offline prefix analysis.
+Raw runs retain the actual request payload and assembled output text for offline prefix analysis. A runner
+never writes its report over the request log (or a rotated `PATH.N` segment) it reads, and a failure of the
+optional request-log analysis leaves `diagnostic_error` in the report instead of stopping it.
 After measurement, data URLs are deduplicated by SHA-256 under the adjacent
 `<sample>-media/` directory; the JSON retains each item's type, encoding and relative path.
 
@@ -197,7 +199,13 @@ python3 tools/bench/summarize_serve_ttft.py profiles/bench/candidate \
 The report reads runs declared by the manifest and exposes missing, invalid and unconstructed
 samples; a plan whose raw artifact is already another plan's is refused, rotated request-log
 segments (`PATH.N`) are read oldest first, and a baseline comparison requires equal `kv_dtype`
-for every profile both campaigns ran. The manifest's `completed_runs` counts attempts that exited
+for every profile both campaigns ran (a baseline whose same-named profile ran with other Serve options is
+compared but listed option by option under the comparison qualification). An attempt the campaign recorded in
+`failures.json` keeps its artifacts as diagnostics but reads as unconstructed (`rejected_by_campaign`), so its
+requests never enter the statistics; a non-streaming response counts only with a JSON body of its protocol's
+shape; Anthropic input tokens include cache reads and creations. The workload, phase and request tables carry the
+profile label. The campaign controller reserves its output directory exclusively, stages the artifact's declared
+continuation parts with it, and kills a runner still alive after `--case-timeout-seconds` (default 4 h). The manifest's `completed_runs` counts attempts that exited
 cleanly with a constructed workload; `valid_artifact_count` counts artifacts that identify their model. TTFT groups retain raw samples, median, range and dispersion. Changed request graphs
 use new names or a new `measurement_contract`; mismatched contracts are excluded from numerical
 baseline comparisons. Request classes and workload phases report TTFT, terminal latency and

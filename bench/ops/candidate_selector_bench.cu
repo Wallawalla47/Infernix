@@ -2,6 +2,7 @@
 
 #include "infernix/ops/candidate_selector.h"
 
+#include "bench_io.h"
 #include "infernix_bench_common.h"
 #include "ops/candidate_selector/bf16/candidate_selector_path_plan.h"
 
@@ -53,17 +54,17 @@ Options parse_options(int argc, char** argv) {
             if (index + 1 >= argc) { throw std::invalid_argument(std::string("missing ") + label); }
             return argv[++index];
         };
+        // Whole numbers only: trailing text or a non-number is an error, not a different sweep (0 means every value).
         if (!std::strcmp(argv[index], "--steps")) {
-            options.steps = std::atoi(next("steps"));
+            options.steps = static_cast<int>(bench_io::parse_count(next("steps"), "--steps", 1, 15));
         } else if (!std::strcmp(argv[index], "--batch")) {
-            options.batch_size = std::atoi(next("batch"));
+            options.batch_size = static_cast<std::int32_t>(bench_io::parse_count(next("batch"), "--batch", 1, 8));
         } else if (!std::strcmp(argv[index], "--warmup")) {
-            options.warmup = std::atoi(next("warmup"));
+            options.warmup = static_cast<int>(bench_io::parse_count(next("warmup"), "--warmup", 0, 1U << 20));
         } else if (!std::strcmp(argv[index], "--repeat")) {
-            options.repeat = std::atoi(next("repeat"));
+            options.repeat = static_cast<int>(bench_io::parse_count(next("repeat"), "--repeat", 1, 1U << 20));
         } else if (!std::strcmp(argv[index], "--flush-mib")) {
-            const long mib = std::strtol(next("flush MiB"), nullptr, 10);
-            if (mib <= 0) { throw std::invalid_argument("flush MiB must be positive"); }
+            const std::uint64_t mib = bench_io::parse_count(next("flush MiB"), "--flush-mib", 1, 1U << 20);
             options.flush_bytes = static_cast<std::size_t>(mib) << 20;
         } else if (!std::strcmp(argv[index], "--help") || !std::strcmp(argv[index], "-h")) {
             std::printf("usage: %s [--steps 1..15] [--batch 1..8] [--warmup N] [--repeat N] "

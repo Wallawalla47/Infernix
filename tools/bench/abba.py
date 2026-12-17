@@ -280,15 +280,19 @@ def option_value(args: list[str], option: str) -> str | None:
 
 
 def check_sample(sample: Sample, arm: Arm, min_link_gbs: float,
-                 expect_width: int | None = None, common_args: list[str] | None = None) -> None:
+                 expect_width: int | None = None, common_args: list[str] | None = None,
+                 common_env: dict[str, str] | None = None, expected_offset: int | None = None,
+                 require_link_reading: bool = False) -> None:
     if sample.returncode != 0 or sample.report is None:
         sample.problems.append(f"exit {sample.returncode} or no report")
         return
     # infernix_bench's JSON report records the run's switches and fast paths in its config object.
     config = sample.report.get("config", {})
     switches = parse_switches(config.get("temporary_switches", ""))
-    # Every INFERNIX_TMP_* value the arm sets must show in the record, as must expect_switches.
-    expected = {k: v for k, v in arm.env.items() if k.startswith("INFERNIX_TMP_")}
+    # Every INFERNIX_TMP_* value the process was given (the common environment, then the arm's own, which
+    # takes precedence) must show in the record, as must expect_switches.
+    expected = {k: v for k, v in (common_env or {}).items() if k.startswith("INFERNIX_TMP_")}
+    expected.update({k: v for k, v in arm.env.items() if k.startswith("INFERNIX_TMP_")})
     expected.update(arm.expect_switches)
     for name, value in expected.items():
         if switches.get(name) != value:
@@ -307,9 +311,31 @@ def check_sample(sample: Sample, arm: Arm, min_link_gbs: float,
     if observed is not None or requested is not None:
         if observed != (requested or "auto"):
             sample.problems.append(f"ngram_residency {observed or 'absent'} (requested {requested or 'auto'})")
+    # The paired corpus offset is the runner's to set; a report that shows another one ran another workload.
+    if expected_offset is not None:
+        reported = config.get("corpus_offset")
+        if reported is not None and reported != expected_offset:
+            sample.problems.append(f"corpus offset {reported} (the block's paired offset is {expected_offset})")
+    # The throughput floor reads the engine's logged link rate. Only a floor asked for explicitly also reads the
+    # report's own machine probe when the log has no such line, and refuses a run that shows neither: by default
+    # a run whose engine logs no link (a resident model, which does not stream weights over it) is not held to the
+    # floor, as before.
     link = LINK_RE.findall(sample.log_text)
-    if link and float(link[-1]) < min_link_gbs:
-        sample.problems.append(f"link probe {link[-1]} GB/s below {min_link_gbs}")
+    machine = sample.report.get("machine")
+    structured = machine.get("h2d_gbps") if isinstance(machine, dict) else None
+    if link:
+        reading: float | None = float(link[-1])
+    elif require_link_reading and isinstance(structured, (int, float)) and not isinstance(structured, bool) \
+            and math.isfinite(structured):
+        reading = float(structured)
+    else:
+        reading = None
+    if reading is None:
+        if require_link_reading:
+            sample.problems.append(f"no host-to-device throughput reading, so the {min_link_gbs} GB/s floor "
+                                   "cannot be checked")
+    elif reading < min_link_gbs:
+        sample.problems.append(f"link probe {reading:g} GB/s below {min_link_gbs}")
     problem = link_problem(link_of(sample.report), expect_width)
     if problem:
         sample.problems.append(problem)
@@ -327,8 +353,11 @@ def apply_link_guard(samples: list[Sample], expect_width: int | None) -> dict[st
     """
     pairs = [(s, link_of(s.report)) for s in samples]
     widths = [link.width for _, link in pairs if link.width is not None]
+    # The run's own width is the majority of the samples still standing: one already excluded for another
+    # reason (a failed switch check, say) is diagnostic evidence and must not outvote the good ones.
+    standing = [link.width for sample, link in pairs if not sample.problems and link.width is not None]
     run_width = expect_width if expect_width is not None else (
-        statistics.mode(widths) if widths else None)
+        statistics.mode(standing) if standing else None)
     run_link = next((link for _, link in pairs if link.width == run_width), None)
     if expect_width is None and run_width is not None:
         for sample, link in pairs:
@@ -362,15 +391,23 @@ def sample_value(sample: Sample, test: str | None, metric: str) -> float | None:
     return metric_value(sample.report, test, metric) if sample.report is not None else None
 
 
-def metric_value(report: dict[str, Any], test: str | None, metric: str) -> float | None:
+def chosen_test(report: dict[str, Any], test: str | None) -> dict[str, Any] | None:
+    """The test row a comparison reads: the one labelled `test`, or the report's first when none is named."""
     tests = report.get("tests", [])
-    if not tests:
+    if not isinstance(tests, list):
         return None
-    chosen = next((t for t in tests if test is None or t.get("label") == test), None)
+    return next((t for t in tests if isinstance(t, dict) and (test is None or t.get("label") == test)), None)
+
+
+def metric_value(report: dict[str, Any], test: str | None, metric: str) -> float | None:
+    chosen = chosen_test(report, test)
     if chosen is None:
         return None
     value = chosen.get(metric + "_mean")
-    return float(value) if isinstance(value, (int, float)) else None
+    # A NaN, an infinity or a Boolean is an unavailable metric, not a number to rank.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -413,10 +450,11 @@ def run_sample(arm: Arm, config: dict[str, Any], out: Path, tag: str, extra: lis
 def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: list[dict[str, Any]],
             test: str | None, cpu_tolerance: float, expect_width: int | None = None) -> dict[str, Any]:
     link = apply_link_guard(samples, expect_width)
-    rates = [r for r in (cpu_rate(s) for s in samples) if r]
+    # The run's median CPU rate comes from the samples still standing; excluded ones are diagnostic only.
+    rates = [r for r in (cpu_rate(s) for s in samples if not s.problems) if r]
     if rates:
         median_rate = statistics.median(rates)
-        for s in samples:
+        for s in [s for s in samples if not s.problems]:
             r = cpu_rate(s)
             if r and abs(r / median_rate - 1.0) > cpu_tolerance:
                 s.problems.append(f"CPU expert rate {r:.0f}/s vs run median {median_rate:.0f}/s")
@@ -438,15 +476,23 @@ def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: 
             if arm == control:
                 continue
             pairs = []
+            mismatched = 0
             for block in sorted(by_block):
                 group = by_block[block]
                 if arm in group and control in group:
+                    if test is None and not name.startswith("replay_"):
+                        # With no test named, each report's first test is read: the two must be the same case.
+                        labels = [(chosen_test(group[x].report, None) or {}).get("label")
+                                  for x in (arm, control) if group[x].report is not None]
+                        if len(set(labels)) > 1:
+                            mismatched += 1
+                            continue
                     a = sample_value(group[arm], test, name)
                     c = sample_value(group[control], test, name)
                     if a is not None and c is not None:
                         pairs.append((a, c))
             if not pairs:
-                rows.append({"arm": arm, "pairs": 0})
+                rows.append({"arm": arm, "pairs": 0, "mismatched_cases": mismatched})
                 p_values.append(1.0)
                 continue
             differences = [a - c for a, c in pairs]
@@ -461,6 +507,7 @@ def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: 
             rows.append({
                 "arm": arm,
                 "pairs": len(pairs),
+                "mismatched_cases": mismatched,
                 "better": better,
                 "worse": worse,
                 "ties": len(pairs) - better - worse,
@@ -529,7 +576,11 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
                   "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for row in metric["arms"]:
             if not row.get("pairs"):
-                lines.append(f"| {row['arm']} | 0 | | | | | | | | | | no valid pairs |")
+                note = ""
+                if row.get("mismatched_cases"):
+                    note = (f" ({row['mismatched_cases']} block(s) read different cases in the arm and the "
+                            "control; name one with \"test\")")
+                lines.append(f"| {row['arm']} | 0 | | | | | | | | | | no valid pairs{note} |")
                 continue
             v = verdict(row, higher, alpha)
             if row["arm"] == noise:
@@ -562,7 +613,7 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
     # The acceptance inventory decides which samples join_reports admits, so publish it whole or not at all:
     # an interrupted write must not leave a truncated summary.json beside the reports.
     pending = out / "summary.json.tmp"
-    pending.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    pending.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     os.replace(pending, out / "summary.json")
 
 
@@ -572,8 +623,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--blocks", type=int, default=6)
     parser.add_argument("--timeout", type=float, default=1800.0, help="seconds per process")
-    parser.add_argument("--min-link-gbs", type=float, default=20.0,
-                        help="the measured host-to-device rate every process must at least reach")
+    parser.add_argument("--min-link-gbs", type=float, default=None,
+                        help="the measured host-to-device rate every process must at least reach (default "
+                             "20; a process with no reading at all is refused only when this is given)")
     parser.add_argument("--expect-width", type=int, default=None, metavar="N",
                         help="refuse to start, and drop any sample whose report shows another width, "
                              "unless every report's PCIe probe reads xN (8, 16, ...)")
@@ -589,13 +641,24 @@ def main(argv: list[str] | None = None) -> int:
     if control not in arms:
         raise SystemExit(f"control arm {control!r} is not in the arm file")
     expect_width = args.expect_width if args.expect_width is not None else config.get("expect_width")
+    offsets = config.get("corpus_offsets", [])
+    if offsets:
+        # The rotating offset is each block's paired workload: the bench takes the last --corpus-offset it
+        # is given, so one an arm or the common arguments carry would silently replace it.
+        for owner, owned in [("common_args", config.get("common_args", [])),
+                             *((f"arm {a.name!r}", a.args) for a in arms.values())]:
+            if "--corpus-offset" in owned:
+                raise SystemExit(f"{owner} sets --corpus-offset, which corpus_offsets owns for every arm")
     noise = None
     if not args.no_noise_arm:
         noise = control + "-again"
+        if noise in arms:
+            raise SystemExit(f"arm {noise!r} collides with the noise arm (the control again) this run adds; "
+                             "rename it or pass --no-noise-arm")
         base = arms[control]
         arms[noise] = Arm(noise, dict(base.env), list(base.args), base.bench, dict(base.expect_switches))
     args.out.mkdir(parents=True, exist_ok=True)
-    offsets = config.get("corpus_offsets", [])
+    min_link_gbs = 20.0 if args.min_link_gbs is None else args.min_link_gbs
 
     if not args.no_warmup:
         print("warm-up process (discarded)", flush=True)
@@ -614,7 +677,9 @@ def main(argv: list[str] | None = None) -> int:
             tag = sample_tag(block, position, name)
             sample = run_sample(arms[name], config, args.out, tag, extra, args.timeout)
             sample.block, sample.order = block, position
-            check_sample(sample, arms[name], args.min_link_gbs, expect_width, config.get("common_args", []))
+            check_sample(sample, arms[name], min_link_gbs, expect_width, config.get("common_args", []),
+                         config.get("env", {}), offsets[block % len(offsets)] if offsets else None,
+                         args.min_link_gbs is not None)
             samples.append(sample)
             status = "ok" if not sample.problems else "; ".join(sample.problems)
             print(f"block {block} {name}: {sample.seconds:.0f} s, {status}", flush=True)

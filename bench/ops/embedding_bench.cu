@@ -278,6 +278,8 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("bundles require Graph and no profiling");
     if (o.profile && (o.profiles.size() != 1 || o.tokens.size() != 1))
         throw std::invalid_argument("profile one format and one shape");
+    // Profiling runs one launch and returns without a timing row: a CSV would be truncated to its header.
+    if (o.profile && !o.csv.empty()) throw std::invalid_argument("--profile writes no CSV: drop --csv-out");
     return o;
 }
 

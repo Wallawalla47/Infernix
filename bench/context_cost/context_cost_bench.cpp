@@ -1,6 +1,7 @@
 #include "context_cost_measure.h"
 #include "model_context_fixture.h"
 
+#include "bench_io.h"
 #include "core/device.h"
 #include "runtime/engine/context_cache/context_cost.h"
 
@@ -174,8 +175,16 @@ Options parse_options(int argc, char** argv) {
         options.measurement.prefill_repetitions <= 0) {
         throw std::invalid_argument("measurement repetitions must be positive");
     }
-    if (!options.preset_output.empty() && options.preset_output == options.json_output) {
+    // Different files, whatever the spelling (`out.json` and `./out.json`, a relative and an absolute path, a hard link).
+    if (!options.preset_output.empty() && !options.json_output.empty() &&
+        bench_io::same_file(options.preset_output, options.json_output)) {
         throw std::invalid_argument("--preset-out and --json must be different files");
+    }
+    // Neither output may be a file this run reads (the artifact it measures, the prompt corpus).
+    for (const std::filesystem::path& output : {options.json_output, options.preset_output}) {
+        if (output.empty()) { continue; }
+        bench_io::refuse_alias(output, {options.measurement.artifact, options.measurement.corpus},
+                               output == options.json_output ? "--json" : "--preset-out");
     }
     return options;
 }
@@ -330,10 +339,9 @@ void write_report(const std::filesystem::path& path, const std::string& text) {
         return;
     }
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
-    std::ofstream output(path);
-    if (!output) { throw std::runtime_error("failed to open report path: " + path.string()); }
-    output << text << '\n';
-    if (!output) { throw std::runtime_error("failed to write report path: " + path.string()); }
+    bench_io::StagedOutput output(path, std::ios::out);
+    output.stream() << text << '\n';
+    output.commit();
     std::cerr << "wrote " << path.string() << '\n';
 }
 

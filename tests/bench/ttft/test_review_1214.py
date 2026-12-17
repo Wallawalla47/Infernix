@@ -85,7 +85,7 @@ def _run_main(
                         lambda source: (tmp_path / "staged.ninfer", {"source": str(source)}))
     monkeypatch.setattr(campaign, "RunningServe", lambda *_a: nullcontext())
 
-    def run_client(command: list[str], _progress: Path) -> int:
+    def run_client(command: list[str], _progress: Path, _deadline: float | None = None) -> int:
         raw = Path(command[command.index("--output") + 1])
         raw.parent.mkdir(parents=True, exist_ok=True)
         if artifact is not None:

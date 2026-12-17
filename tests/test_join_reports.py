@@ -198,6 +198,7 @@ def test_join_reads_an_abba_out_directory_and_pairs_its_blocks(tmp_path, capsys)
                                                           encoding="utf-8")
     other = tmp_path / "abba-x16"
     other.mkdir()
+    (other / "summary.json").write_text(json.dumps({"noisy": False}), encoding="utf-8")
     for block, decode in enumerate([110.0, 114.0]):
         (other / f"b{block:02d}-0-base.json").write_text(json.dumps(report(width=16, decode=decode)),
                                                          encoding="utf-8")
@@ -402,3 +403,97 @@ def test_both_invocation_routes_import_and_share_one_abba():
          "print(packaged.abba is join_reports.abba)"],
         cwd=repo_root, capture_output=True, text=True)
     assert shared.stdout.strip() == "True", f"two copies of abba: {shared.stderr}"
+
+
+def join_markdown(tmp_path, *argv):
+    out = tmp_path / "join"
+    code = join_reports.main([*argv, "--out", str(out)])
+    markdown, payload = read_out(out)
+    return code, markdown, payload
+
+
+def test_damaged_reports_are_named_and_skipped_without_losing_the_good_ones(tmp_path, capsys):
+    """RX-486, DR-356, DR-357: a null test row, a repeated metric label and a NaN each cost only their report."""
+    nulled = report(width=8, decode=100.0)
+    nulled["tests"] = [None]
+    repeated = report(width=8, decode=100.0)
+    repeated["tests"] = [dict(repeated["tests"][0], decode_output_tok_s_mean=100.0),
+                         dict(repeated["tests"][0], decode_output_tok_s_mean=200.0)]
+    not_finite = report(width=8, decode=float("nan"))
+    write_run(tmp_path, "x8", {"010_plain": report(width=8, decode=100.0), "020_null": nulled,
+                               "030_twice": repeated, "040_nan": not_finite})
+    write_run(tmp_path, "x16", {"010_plain": report(width=16, decode=110.0)})
+
+    code, markdown, payload = join_markdown(tmp_path, str(tmp_path))
+
+    assert code == 0
+    assert "020_null.json: tests[0] is not an object" in markdown
+    assert "030_twice.json: decode_output_tok_s is recorded twice for test 'tg512'" in markdown
+    assert "040_nan.json: tests[0].decode_output_tok_s_mean is nan" in markdown
+    decoded = [r for r in payload["rows"] if r["metric"] == "decode_output_tok_s"]
+    assert {(r["arm"], r["group"], r["reports"]) for r in decoded} == {
+        ("010_plain", "gen5 x8", 1), ("010_plain", "gen5 x16", 1)}
+    capsys.readouterr()
+
+
+def test_one_directory_under_two_labels_is_refused(tmp_path, capsys):
+    """DR-364: the same physical run twice would pool one observation as n=2 with zero spread."""
+    run = write_run(tmp_path, "run", {"010_plain": report(width=8)})
+    with pytest.raises(SystemExit, match="same directory"):
+        join_reports.main(["--run", f"a={run}", "--run", f"b={run / 'report'}"])
+    capsys.readouterr()
+
+
+def test_a_pcie_generation_change_at_constant_width_is_a_mixed_link(tmp_path, capsys):
+    """DR-359: gen4 x16 and gen5 x16 in one run are not one link."""
+    write_run(tmp_path, "moved", {"010_plain": report(width=16, generation=4, decode=90.0),
+                                  "020_mtp": report(width=16, generation=5, decode=110.0)})
+    write_run(tmp_path, "clean", {"010_plain": report(width=8, decode=100.0)})
+
+    _, markdown, payload = join_markdown(tmp_path, str(tmp_path))
+
+    assert "gen4 x16, gen5 x16" in markdown and "the whole run is dropped" in markdown
+    assert {r["group"] for r in payload["rows"]} <= {"gen5 x8"}
+    capsys.readouterr()
+
+
+def test_abba_samples_without_a_summary_are_refused_unless_partial_is_asked_for(tmp_path, capsys):
+    """DR-360: an interrupted ABBA run has no summary.json, so its acceptance is unknown."""
+    interrupted = tmp_path / "abba"
+    interrupted.mkdir()
+    (interrupted / "b00-0-base.json").write_text(json.dumps(report(width=8)), encoding="utf-8")
+    with pytest.raises(SystemExit, match="no summary.json"):
+        join_reports.main(["--run", f"a={interrupted}"])
+    capsys.readouterr()
+
+    code, markdown, _ = join_markdown(tmp_path, "--run", f"a={interrupted}", "--include-rejected")
+    assert code == 0 and "a partial, non-authoritative view" in markdown
+    capsys.readouterr()
+
+
+def test_matching_arms_are_compared_even_when_the_field_varies_between_arms(tmp_path, capsys):
+    """DR-358: BF16 plain + FP8 second arm against an FP8 plain arm changed the KV format of `010_plain`."""
+    write_run(tmp_path, "a", {"010_plain": report(width=8, kv="bf16"), "020_mtp": report(width=8, kv="fp8")})
+    write_run(tmp_path, "b", {"010_plain": report(width=8, kv="fp8")})
+
+    _, markdown, _ = join_markdown(tmp_path, "--group-by", "run", str(tmp_path))
+
+    assert "- kv cache (in 010_plain C1): a `bf16`, b `fp8`" in markdown
+    assert "020_mtp" not in markdown.split("Fields that differ")[1].split("`±`")[0]
+    capsys.readouterr()
+
+
+def test_probe_ratios_use_the_chosen_base_and_missing_metrics_are_reported(tmp_path, capsys):
+    """DR-870, DR-871."""
+    write_run(tmp_path, "alpha", {"010_plain": report(width=8, h2d=10.0)})
+    write_run(tmp_path, "zulu", {"010_plain": report(width=8, h2d=20.0)})
+
+    _, markdown, _ = join_markdown(tmp_path, "--group-by", "run", "--base", "zulu", str(tmp_path))
+    assert "`alpha` 10 GB/s (0.50x), `zulu` 20 GB/s" in markdown
+    capsys.readouterr()
+
+    code, markdown, _ = join_markdown(tmp_path, "--group-by", "run", "--metric", "no_such_metric",
+                                      str(tmp_path))
+    assert code == 1
+    assert "requested metric(s) found in no joined report: no_such_metric" in markdown
+    assert "nothing was compared" in capsys.readouterr().err

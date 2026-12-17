@@ -70,7 +70,7 @@ def _event_metadata(event: ProtocolEvent) -> dict[str, Any]:
                 "index": choice.get("index"),
                 "finish_reason": choice.get("finish_reason"),
                 "channels": [
-                    key for key in ("content", "reasoning_content", "tool_calls")
+                    key for key in ("content", "reasoning_content", "reasoning", "tool_calls")
                     if isinstance(choice.get("delta"), dict) and choice["delta"].get(key)
                 ],
             }
@@ -79,17 +79,62 @@ def _event_metadata(event: ProtocolEvent) -> dict[str, Any]:
     return metadata
 
 
+CACHE_INPUT_COUNTERS = ("cache_read_input_tokens", "cache_creation_input_tokens")
+
+
 def _usage_counts(protocol: str, usage: dict[str, Any]) -> dict[str, int]:
+    """The usage counters a stream reports, under their wire names where they have no common meaning."""
     names = (
         ("prompt_tokens", "completion_tokens")
         if protocol == "openai_chat"
         else ("input_tokens", "output_tokens")
     )
-    return {
+    counts = {
         target: usage[source]
         for target, source in zip(("input_tokens", "output_tokens"), names)
         if type(usage.get(source)) is int and usage[source] >= 0
     }
+    if protocol == "anthropic_messages":
+        counts.update({name: usage[name] for name in CACHE_INPUT_COUNTERS
+                       if type(usage.get(name)) is int and usage[name] >= 0})
+    return counts
+
+
+def _prompt_size(protocol: str, counters: dict[str, int]) -> dict[str, int]:
+    """The counters as recorded. Anthropic's `input_tokens` excludes the cache reads and creations (the native
+    final usage subtracts them), so the prompt size is the sum of all three; the raw counters stay beside it."""
+    if protocol != "anthropic_messages" or not any(name in counters for name in CACHE_INPUT_COUNTERS):
+        return dict(counters)
+    result = {name: value for name, value in counters.items() if name not in ("input_tokens", *CACHE_INPUT_COUNTERS)}
+    if "input_tokens" in counters:
+        result["input_tokens"] = counters["input_tokens"] + sum(counters.get(name, 0) for name in CACHE_INPUT_COUNTERS)
+        result["uncached_input_tokens"] = counters["input_tokens"]
+    result.update({name: counters[name] for name in CACHE_INPUT_COUNTERS if name in counters})
+    return result
+
+
+# The envelope a non-streaming 2xx response must carry per protocol: a proxy page, an empty 204 or a JSON body of
+# another shape is not a generation.
+NONSTREAM_ENVELOPE = {
+    "openai_chat": lambda body: isinstance(body.get("choices"), list) and bool(body["choices"]),
+    "openai_responses": lambda body: isinstance(body.get("output"), list),
+    "anthropic_messages": lambda body: body.get("type") == "message" and isinstance(body.get("content"), list),
+}
+
+
+def _nonstream_problem(protocol: str, http: Any) -> str | None:
+    """Why a successful-status non-streaming response is not a response of this protocol, or None."""
+    media_type = http.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        return f"non-streaming response Content-Type is not application/json: {media_type or '<missing>'}"
+    try:
+        body = json.loads(http.body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        return f"non-streaming response body is not JSON: {error}"
+    check = NONSTREAM_ENVELOPE.get(protocol)
+    if not isinstance(body, dict) or check is None or not check(body):
+        return f"non-streaming response is not a {protocol} response object"
+    return None
 
 
 class RequestHandle:
@@ -112,6 +157,7 @@ class RequestHandle:
         self._thread_error: str | None = None
         self._event_trace: list[dict[str, Any]] = []
         self._output_parts: list[str] = []
+        self._usage_raw: dict[str, int] = {}
         self._usage: dict[str, int] = {}
         self._wire_request_id: str | None = None
 
@@ -124,6 +170,7 @@ class RequestHandle:
         self.ended_ns: int | None = None
         self.cancel_ns: int | None = None
         self.response_id: str | None = None
+        self.progress_error: str | None = None  # the first exception a progress callback raised
 
         self._sent = threading.Event()
         self._body_sent = threading.Event()
@@ -142,11 +189,17 @@ class RequestHandle:
     ) -> None:
         if self._on_progress is None:
             return
-        self._on_progress(
-            stage,
-            occurred_ns if occurred_ns is not None else time.perf_counter_ns(),
-            {"role": self.role, "order": self.order, **fields},
-        )
+        # Progress is a diagnostic: a callback that raises must not stop a request from starting, finishing or
+        # settling its completion events.
+        try:
+            self._on_progress(
+                stage,
+                occurred_ns if occurred_ns is not None else time.perf_counter_ns(),
+                {"role": self.role, "order": self.order, **fields},
+            )
+        except Exception as error:  # noqa: BLE001
+            if self.progress_error is None:
+                self.progress_error = f"{type(error).__name__}: {error}"
 
     @property
     def is_done(self) -> bool:
@@ -198,7 +251,8 @@ class RequestHandle:
             usage = metadata.get("usage")
             if isinstance(usage, dict):
                 # Protocol usage counters are cumulative, including Anthropic message_delta.
-                self._usage.update(_usage_counts(self.protocol, usage))
+                self._usage_raw.update(_usage_counts(self.protocol, usage))
+                self._usage = _prompt_size(self.protocol, self._usage_raw)
             if event.kind != "model_output" or is_output:
                 self._event_trace.append(
                     {
@@ -313,13 +367,15 @@ class RequestHandle:
         with self._lock:
             if self._thread is not None:
                 raise CaseExecutionError(f"request {self.role} was started twice")
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._run,
                 args=(gate,),
                 name=f"ttft-{self.order}-{self.role}",
             )
             self._progress("request.started", gated=gate is not None)
-            self._thread.start()
+            thread.start()
+            # Only a thread that really started makes the request "started": cancel() settles one that never did.
+            self._thread = thread
 
     def cancel(self, *, only_if_unrequested: bool = False) -> int | None:
         with self._lock:
@@ -452,7 +508,7 @@ class RequestHandle:
         if result.protocol_error is not None:
             return "protocol_error"
         if not self.stream:
-            return "nonstream_success"
+            return "protocol_error" if _nonstream_problem(self.protocol, http) else "nonstream_success"
         if result.error_code is not None or any(event.kind == "error" for event in result.events):
             return "failed_before_first" if first is None else "stream_error"
         if first is None:
@@ -524,7 +580,13 @@ class RequestHandle:
             "error_code": result.error_code if result is not None else None,
             "error_message": result.error_message if result is not None else None,
             "transport_error": http.error if http is not None else None,
-            "protocol_error": result.protocol_error if result is not None else thread_error,
+            "protocol_error": (
+                (result.protocol_error
+                 or (_nonstream_problem(self.protocol, http)
+                     if not self.stream and http.status is not None and 200 <= http.status < 300
+                     and http.error is None and not http.cancelled else None))
+                if result is not None else thread_error
+            ),
             "events": event_trace,
         }
 

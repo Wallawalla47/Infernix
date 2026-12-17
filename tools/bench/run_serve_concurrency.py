@@ -31,6 +31,8 @@ from tools.bench import run_serve_corpus as corpus  # noqa: E402
 SUITES = ("decode-saturation", "corpus-makespan")
 STATS_INTERVAL_MS = 1000
 PENDING_TIMEOUT_MS = 24 * 60 * 60 * 1000
+# The request_done finish reasons of a request that did the work it was given (output limit, or the model stopped).
+COMPLETED_FINISH_REASONS = frozenset({"output_limit", "stop_token", "stop_string"})
 SATURATION_FIXTURE = "long_decode_aime26_15"
 SATURATION_SEEDS = (
     7632647173703958409,
@@ -92,6 +94,7 @@ class ClientResult:
     prompt_tokens: int
     completion_tokens: int
     finish_reason: str
+    response_id: str = ""
 
     @property
     def elapsed_seconds(self) -> float:
@@ -180,7 +183,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+# The infernix-serve options this tool sets itself for every point (server_command): a --serve-arg repeating one
+# would be the last assignment and silently change the workload the point's name and validation describe.
+CONTROLLED_SERVE_OPTIONS = frozenset({
+    "--host", "--port", "--model-id", "--max-context", "--kv-capacity", "--max-concurrency",
+    "--max-pending-requests", "--pending-timeout-ms", "--prefill-chunk", "--log-stats-interval-ms", "--device",
+    "--request-log-jsonl", "--kv-dtype", "--no-prefix-reuse", "--spec", "--draft-tokens", "--lm-head-draft",
+    "--greedy", "--temperature", "--top-p", "--top-k", "--min-p", "--presence-penalty", "--frequency-penalty",
+})
+
+
 def validate_args(args: argparse.Namespace) -> None:
+    for token in args.serve_arg:
+        if token.split("=", 1)[0] in CONTROLLED_SERVE_OPTIONS:
+            raise corpus.CampaignError(
+                f"--serve-arg {token} repeats an option this tool sets for every point; "
+                "use the tool's own option instead"
+            )
     if args.port < 1 or args.port > 65535:
         raise corpus.CampaignError("--port must be in [1, 65535]")
     if args.device < 0:
@@ -426,6 +445,9 @@ def parse_client_response(
         prompt_tokens = int(usage["prompt_tokens"])
         completion_tokens = int(usage["completion_tokens"])
         finish_reason = str(choices[0]["finish_reason"])
+        response_id = response["id"]
+        if not isinstance(response_id, str) or not response_id:
+            raise ValueError(f"response id is {response_id!r}")
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise corpus.CampaignError(f"invalid Chat Completions response: {exc}") from exc
     return ClientResult(
@@ -435,6 +457,7 @@ def parse_client_response(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         finish_reason=finish_reason,
+        response_id=response_id,
     )
 
 
@@ -522,8 +545,18 @@ def run_clients(
         threading.Thread(target=worker, name=f"bench-client-{index}")
         for index in range(point.concurrency)
     ]
-    for thread in threads:
-        thread.start()
+    started: list[threading.Thread] = []
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+    except BaseException:
+        # Workers already waiting for the start gate must be released and joined, or they outlive the failure.
+        failed.set()
+        start_event.set()
+        for thread in started:
+            thread.join()
+        raise
 
     readiness_errors = [error for error in (ready.get() for _ in threads) if error is not None]
     if readiness_errors:
@@ -696,6 +729,15 @@ def steady_metrics(
             f"concurrency {concurrency} produced no recovery-free full-batch decode interval; "
             "increase --decode-tokens or --kv-capacity, or reduce concurrency"
         )
+    for event in selected:
+        interval = event["interval_seconds"]
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or interval <= 0.0
+        ):
+            raise corpus.CampaignError(f"steady throughput interval has duration {interval!r}")
     duration = sum(float(event["interval_seconds"]) for event in selected)
     tokens = sum(int(event["tokens"]["committed_decode"]) for event in selected)
     rounds = sum(int(event["decode_batch"]["rounds"]) for event in selected)
@@ -756,6 +798,17 @@ def analyze_point(
             f"server recorded {len(request_done)} completed request(s), expected {len(results)}"
         )
 
+    done_requests = [event.get("request", {}) for event in request_done]
+    request_ids = [request.get("request_id") for request in done_requests]
+    if len(set(request_ids)) != len(request_ids) or any(not isinstance(value, int) for value in request_ids):
+        raise corpus.CampaignError("request_done events do not have unique request ids")
+    logged_responses = sorted(str(request.get("response_id")) for request in done_requests)
+    client_responses = sorted(result.response_id for result in results)
+    if client_responses != logged_responses or len(set(client_responses)) != len(client_responses):
+        raise corpus.CampaignError(
+            "client response ids do not match the server's request_done response ids one to one"
+        )
+
     done_totals = sum_request_done(request_done)
     runtime_totals = sum_throughput(throughput)
     client_prompt = sum(result.prompt_tokens for result in results)
@@ -772,6 +825,16 @@ def analyze_point(
     makespan = campaign_end - campaign_start
     if makespan <= 0.0:
         raise corpus.CampaignError("campaign makespan is not positive")
+    # Every request must have finished its workload: one cut short by the context capacity (or cancelled) did
+    # not do the work its tokens would be counted as.
+    unfinished = sorted({
+        str(event.get("result", {}).get("finish_reason")) for event in request_done
+        if event.get("result", {}).get("finish_reason") not in COMPLETED_FINISH_REASONS
+    })
+    if unfinished:
+        raise corpus.CampaignError(
+            f"request(s) ended with finish_reason {', '.join(unfinished)}, not a completed workload"
+        )
     metrics: dict[str, Any]
     if point.suite == "decode-saturation":
         if any(

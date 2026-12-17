@@ -112,7 +112,7 @@ void run(int tokens, int candidate_block, bench::L2FlushBuffer* flush, int warmu
     };
     const double bytes  = static_cast<double>(tokens * 2 + 1) * sizeof(std::int32_t);
     const Result result = flush == nullptr
-                              ? bench_loop(launch, bytes)
+                              ? bench_loop(launch, bytes, warmup, repeat) // repeat is a minimum: also at least 500 ms
                               : bench_cold_graph(launch, bytes, *flush, warmup, repeat);
 
     const int block = candidate_block == 0 ? 256 : candidate_block;

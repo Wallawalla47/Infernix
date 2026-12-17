@@ -3,6 +3,8 @@
 import json
 import math
 
+import pytest
+
 from tools.bench import abba
 
 
@@ -411,3 +413,91 @@ def test_the_summary_lists_every_sample_and_whether_it_was_accepted(tmp_path):
     results = abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], None, 0.15)
     assert results["samples"] == [{"tag": "b00-0-base", "arm": "base", "block": 0, "accepted": True},
                                   {"tag": "b00-1-new", "arm": "new", "block": 0, "accepted": False}]
+
+
+def test_samples_already_rejected_do_not_set_the_run_link_or_cpu_median():
+    """DR-045: three samples rejected for another reason (and on another link, at another CPU rate) must not
+    outvote the two good ones."""
+    arms = {"base": abba.Arm("base"), "new": abba.Arm("new")}
+    cpu = "CPU expert team: 8 workers, x, {} experts/s\n"
+    samples = []
+    for block in range(1):
+        samples += [abba.Sample("base", block, 0, machine_report(width=16, decode=100.0), cpu.format(1000), 0, 1.0),
+                    abba.Sample("new", block, 1, machine_report(width=16, decode=104.0), cpu.format(1000), 0, 1.0)]
+    for block in range(1, 4):
+        bad = abba.Sample("base", block, 0, machine_report(width=8, decode=50.0), cpu.format(10), 0, 1.0)
+        bad.problems.append("switch X absent")
+        samples.append(bad)
+    results = abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], None, 0.15)
+    assert results["link"]["width"] == 16
+    accepted = [s["tag"] for s in results["samples"] if s["accepted"]]
+    assert len(accepted) == 2
+    assert results["metrics"]["decode_output_tok_s"]["arms"][0]["pairs"] == 1
+
+
+def test_default_case_must_agree_and_nonfinite_metrics_are_unavailable():
+    """DR-046, DR-047: tg32 against tg256 is not a pair; a NaN or Boolean metric is not a number."""
+    def report(label, value):
+        return {"tests": [{"label": label, "decode_output_tok_s_mean": value}]}
+
+    arms = {"base": abba.Arm("base"), "new": abba.Arm("new")}
+    samples = [abba.Sample("base", 0, 0, report("tg32", 100.0), "", 0, 1.0),
+               abba.Sample("new", 0, 1, report("tg256", 120.0), "", 0, 1.0)]
+    row = abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], None, 0.15)[
+        "metrics"]["decode_output_tok_s"]["arms"][0]
+    assert row["pairs"] == 0 and row["mismatched_cases"] == 1
+    named = abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], "tg32", 0.15)
+    assert named["metrics"]["decode_output_tok_s"]["arms"][0]["pairs"] == 0  # tg32 is absent in `new`
+
+    for bad in (float("nan"), float("inf"), True):
+        samples = [abba.Sample("base", 0, 0, report("t", 100.0), "", 0, 1.0),
+                   abba.Sample("new", 0, 1, report("t", bad), "", 0, 1.0)]
+        row = abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], None, 0.15)[
+            "metrics"]["decode_output_tok_s"]["arms"][0]
+        assert row["pairs"] == 0
+
+
+def test_check_sample_enforces_the_floor_from_the_report_probe_and_the_common_settings():
+    """DR-361, DR-362, DR-363."""
+    arm = abba.Arm("base")
+    slow = abba.Sample("base", 0, 0, {"machine": {"h2d_gbps": 2.0}, "config": {}}, "", 0, 1.0)
+    abba.check_sample(slow, arm, 20.0, require_link_reading=True)
+    assert any("link probe 2 GB/s below 20" in p for p in slow.problems)
+    # By default only the engine's logged link counts: a resident model's run (no link line) on a slow probe is
+    # not excluded, as before the explicit floor existed.
+    resident = abba.Sample("base", 0, 0, {"machine": {"h2d_gbps": 2.0}, "config": {}}, "", 0, 1.0)
+    abba.check_sample(resident, arm, 20.0)
+    assert resident.problems == []
+    logged = abba.Sample("base", 0, 0, {"config": {}}, "PCIe link to the GPU: 2.0 GB/s", 0, 1.0)
+    abba.check_sample(logged, arm, 20.0)
+    assert any("link probe 2 GB/s below 20" in p for p in logged.problems)
+    unknown = abba.Sample("base", 0, 0, {"config": {}}, "", 0, 1.0)
+    abba.check_sample(unknown, arm, 20.0)
+    assert unknown.problems == []  # the default floor is best-effort
+    abba.check_sample(unknown, arm, 20.0, require_link_reading=True)
+    assert any("no host-to-device throughput reading" in p for p in unknown.problems)
+
+    ignored = abba.Sample("base", 0, 0, {"config": {"temporary_switches": "", "corpus_offset": 0}}, "", 0, 1.0)
+    abba.check_sample(ignored, arm, 0.0, common_env={"INFERNIX_TMP_GATE": "1"}, expected_offset=4096)
+    assert any("switch INFERNIX_TMP_GATE=absent (expected 1)" in p for p in ignored.problems)
+    assert any("corpus offset 0 (the block's paired offset is 4096)" in p for p in ignored.problems)
+    # An arm's own value takes precedence over the common one.
+    override = abba.Arm("o", env={"INFERNIX_TMP_GATE": "2"})
+    fine = abba.Sample("o", 0, 0, {"config": {"temporary_switches": "INFERNIX_TMP_GATE=2"}}, "", 0, 1.0)
+    abba.check_sample(fine, override, 0.0, common_env={"INFERNIX_TMP_GATE": "1"})
+    assert fine.problems == []
+
+
+def test_an_arm_cannot_collide_with_the_noise_arm_or_override_the_paired_offset(tmp_path):
+    """DR-048, DR-362."""
+    def arms_file(**extra):
+        path = tmp_path / "arms.json"
+        path.write_text(json.dumps({"bench": "b", "control": "base", "metrics": [{"name": "decode_output_tok_s"}],
+                                    **extra}), encoding="utf-8")
+        return path
+
+    with pytest.raises(SystemExit, match="collides with the noise arm"):
+        abba.main([str(arms_file(arms=[{"name": "base"}, {"name": "base-again"}])), "--out", str(tmp_path / "o1")])
+    with pytest.raises(SystemExit, match="sets --corpus-offset"):
+        abba.main([str(arms_file(arms=[{"name": "base"}, {"name": "new", "args": ["--corpus-offset", "7"]}],
+                                 corpus_offsets=[0, 4096])), "--out", str(tmp_path / "o2")])

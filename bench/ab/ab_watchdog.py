@@ -46,6 +46,26 @@ def port_open(host, port, timeout=2.0):
         return False
 
 
+def kill_tree(proc):
+    """Ends the process and everything it started (the runner's serve processes): killing the Python
+    parent alone would skip its cleanup and leave a serve holding the port and the GPU."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    else:
+        proc.kill()
+    proc.wait()
+
+
+def run_runner(command=None, timeout=None):
+    """Runs the A/B runner; past the timeout its whole process tree is ended before this returns."""
+    proc = subprocess.Popen(command or [sys.executable, RUNNER], cwd=DEPLOY)
+    try:
+        return proc.wait(timeout=RUNNER_TIMEOUT_S if timeout is None else timeout)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        raise
+
+
 def wait_for_manual_restart():
     """The runner does NOT restart production (the user does, manually). Wait for the user's
     restart before re-arming so a failed run doesn't loop re-fires while prod stays down."""
@@ -83,8 +103,8 @@ def main():
         t0 = time.time()
         log("launching: %s %s" % (sys.executable, RUNNER))
         try:
-            proc = subprocess.run([sys.executable, RUNNER], cwd=DEPLOY, timeout=RUNNER_TIMEOUT_S)
-            log("runner exited code=%s after %.0fs" % (proc.returncode, time.time() - t0))
+            returncode = run_runner()
+            log("runner exited code=%s after %.0fs" % (returncode, time.time() - t0))
         except Exception as e:
             log("runner raised: %r after %.0fs" % (e, time.time() - t0))
 

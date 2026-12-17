@@ -51,8 +51,10 @@ struct Options {
     bool force_general = false;
     bool mixed         = false;
     int reject_at      = -1;
-    int warmup         = 8;
-    int repeat         = 60;
+    // -1: the mode's default (DFlash2: 8 warm-up calls and 60 graph samples; --sample/--mtp/--matrix: bench_loop's 20
+    // warm-up launches and at least 100 samples over at least 500 ms). Given, they apply to every mode.
+    int warmup         = -1;
+    int repeat         = -1;
     int graph_calls    = 1;
     int top_k          = 20;
     bool full_vocabulary = false; // --full-vocabulary: --sample rows draw from the whole vocabulary (T 1, top-p 1)
@@ -164,6 +166,8 @@ Options parse_args(int argc, char** argv) {
         throw std::invalid_argument("--extent must be in [0,K]");
     if (options.reject_at < -1 || options.reject_at >= options.drafts)
         throw std::invalid_argument("--reject-at must be in [-1,K)");
+    if (options.warmup == -1) { options.warmup = options.dflash2 ? 8 : 20; }
+    if (options.repeat == -1) { options.repeat = options.dflash2 ? 60 : 100; }
     if (options.warmup < 0 || options.repeat < 1 || options.graph_calls < 1 ||
         options.graph_calls > 64)
         throw std::invalid_argument("invalid timing counts");
@@ -246,7 +250,8 @@ double stochastic_payload_bytes(int cols, bool counts_active) {
 }
 
 void run_sample(DeviceBuffer& logits, DeviceBuffer& counts, int batch, Mode mode,
-                bool counts_active, int top_k, bool full_vocabulary = false, bool declare_full = false) {
+                bool counts_active, int top_k, int warmup, int repeat, bool full_vocabulary = false,
+                bool declare_full = false) {
     fill_bytes(counts.p, 0, counts.bytes);
     DeviceBuffer configs = make_batch_configs(counts, batch, mode, counts_active, top_k, false, full_vocabulary);
     DeviceBuffer out(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
@@ -266,7 +271,7 @@ void run_sample(DeviceBuffer& logits, DeviceBuffer& counts, int batch, Mode mode
             ops::sample(tlogits, tout, kTokenDomain, config_ptr, tpositions,
                         ops::kSamplePurposeDecode, workspace, stream, full_vocabulary || declare_full);
         },
-        bytes);
+        bytes, warmup, repeat);
     const std::string label = std::string("G2 B=") + std::to_string(batch) + " " +
                               (mode == Mode::Greedy ? "greedy" : "stochastic") +
                               (counts_active && mode == Mode::Stochastic ? " counts" : "") +
@@ -276,7 +281,7 @@ void run_sample(DeviceBuffer& logits, DeviceBuffer& counts, int batch, Mode mode
 }
 
 void run_mtp(DeviceBuffer& logits, DeviceBuffer& counts, int k, Mode mode, bool counts_active,
-             int top_k) {
+             int top_k, int warmup, int repeat) {
     fill_bytes(counts.p, 0, counts.bytes);
     DeviceBuffer config = make_config(counts, mode, counts_active, top_k);
     std::vector<std::int32_t> target_host(static_cast<std::size_t>(k + 1));
@@ -317,7 +322,7 @@ void run_mtp(DeviceBuffer& logits, DeviceBuffer& counts, int k, Mode mode, bool 
                                                   ttoken, tsampled, tnum, taccepted, kTokenDomain,
                                                   config_ptr, workspace, stream);
         },
-        bytes);
+        bytes, warmup, repeat);
     const std::string label = std::string("G3 K=") + std::to_string(k) + " " +
                               (mode == Mode::Greedy ? "greedy" : "stochastic") +
                               (counts_active && mode == Mode::Stochastic ? " counts" : "") +
@@ -422,14 +427,17 @@ void run_dflash2(DeviceBuffer& logits, DeviceBuffer& counts, const Options& opti
 
     const bool general = !envelope.all_rows_greedy_without_penalties;
     std::printf("G4 sparse K=%d B=%d P=%d mode=%s route=%s counts=%d reject_at=%d nodes=%zu "
-                "calls=%d workspace=%zu median=%.3f us min=%.3f us p95=%.3f us\n",
+                "calls=%d workspace=%zu median=%.3f us min=%.3f us p95=%.3f us%s\n",
                 kDFlash2Drafts, batch, extent,
                 options.mixed          ? "mixed"
                 : mode == Mode::Greedy ? "greedy"
                                        : "stochastic",
                 general ? "general" : "raw_greedy", counts_active, options.reject_at, graph.nodes(),
                 options.graph_calls, workspace_bytes, timing.median_us / options.graph_calls,
-                timing.min_us / options.graph_calls, timing.p95_us / options.graph_calls);
+                timing.min_us / options.graph_calls, timing.p95_us / options.graph_calls,
+                // The L2 is flushed once per graph launch: with several calls only the first is cold, and the per-call
+                // figures are the batch's average, not a cold single call.
+                options.graph_calls > 1 ? "  (batch average: only the first of the calls is cold)" : "");
 }
 
 } // namespace
@@ -443,13 +451,16 @@ int main(int argc, char** argv) {
 
     try {
         const Options options = parse_args(argc, argv);
-        if (options.dflash2) {
+        {
             int device = 0;
             cudaDeviceProp properties{};
             CUDA_CHECK(cudaGetDevice(&device));
             CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-            std::printf("# gpu=%s cuda_runtime=%d cache_flush_mib=256 warmup=%d repeat=%d\n",
-                        properties.name, CUDART_VERSION, options.warmup, options.repeat);
+            // bench_loop (--sample/--mtp/--matrix) also keeps sampling until 500 ms have passed (and 100 samples
+            // are in): `repeat` is its minimum.
+            std::printf("# gpu=%s cuda_runtime=%d %swarmup=%d repeat=%d%s\n", properties.name, CUDART_VERSION,
+                        options.dflash2 ? "cache_flush_mib=256 " : "", options.warmup, options.repeat,
+                        options.dflash2 ? "" : " (minimum; sampling continues for at least 500 ms)");
         }
         const int max_cols =
             options.matrix
@@ -475,22 +486,23 @@ int main(int argc, char** argv) {
                 1024.0);
         if (options.matrix) {
             for (const int batch : {1, 2, 4, 8}) {
-                run_sample(logits, counts, batch, Mode::Greedy, false, 1);
-                run_sample(logits, counts, batch, Mode::Stochastic, true, 20);
+                run_sample(logits, counts, batch, Mode::Greedy, false, 1, options.warmup, options.repeat);
+                run_sample(logits, counts, batch, Mode::Stochastic, true, 20, options.warmup, options.repeat);
             }
-            run_sample(logits, counts, 1, Mode::Stochastic, false, 20);
+            run_sample(logits, counts, 1, Mode::Stochastic, false, 20, options.warmup, options.repeat);
             for (int k = 1; k <= 5; ++k) {
-                run_mtp(logits, counts, k, Mode::Greedy, false, 1);
-                run_mtp(logits, counts, k, Mode::Stochastic, true, 20);
+                run_mtp(logits, counts, k, Mode::Greedy, false, 1, options.warmup, options.repeat);
+                run_mtp(logits, counts, k, Mode::Stochastic, true, 20, options.warmup, options.repeat);
             }
         } else {
             if (options.sample) {
                 run_sample(logits, counts, options.batch, options.mode, options.counts_active,
-                           options.top_k, options.full_vocabulary, options.declare_full);
+                           options.top_k, options.warmup, options.repeat, options.full_vocabulary,
+                           options.declare_full);
             }
             if (options.mtp) {
                 run_mtp(logits, counts, options.mtp_k, options.mode, options.counts_active,
-                        options.top_k);
+                        options.top_k, options.warmup, options.repeat);
             }
             if (options.dflash2) { run_dflash2(logits, counts, options); }
         }

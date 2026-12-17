@@ -18,7 +18,10 @@ The controller chooses the profile, starts and stops Serve for every sample, run
 client, stages the NVFP4 artifact once in `/dev/shm`, stores raw/progress/Serve artifacts below
 `profiles/bench/ttft/`, records structured per-request Serve diagnostics, and writes Markdown,
 JSON, and CSV summaries. The case catalog, exact profiles, TTFT boundary, and fixture qualification
-are documented in the dedicated README.
+are documented in the dedicated README. The controller reserves its (new or empty) output directory before
+staging, stages the entry and every continuation part its directory declares, kills a runner still alive after
+`--case-timeout-seconds` (default 4 h), and excludes attempts it recorded in `failures.json` from the report's
+statistics (their artifacts stay as diagnostics).
 
 ## Interleaved A/B of switches and fast paths
 
@@ -27,8 +30,9 @@ candidates, options or binaries, one fresh process per sample, in interleaved bl
 rotation for more arms). It discards a warm-up process, adds a noise arm (the control again), varies
 the prompt per block with `--corpus-offset` when the arm file lists offsets, and drops any sample
 whose startup evidence is wrong: an arm's switch missing from the `temporary switches` record, a
-requested fast path (an exact name in the report's list) or n-gram residency the report does not show, a PCIe link probe below `--min-link-gbs`, a CPU expert
-team rate off the run's median, or a report whose PCIe link width is not the one the run is guarded
+requested fast path (an exact name in the report's list) or n-gram residency the report does not show, a PCIe link probe below `--min-link-gbs` (default 20, checked against the engine's logged link line; given explicitly, also against the report's machine
+probe when the log has none, and a sample with neither reading is dropped), a corpus offset other than
+its block's, a CPU expert team rate off the median of the samples still standing, or a report whose PCIe link width is not the one the run is guarded
 to. (The probe and the rate are read from the `[engine]` lines `infernix_bench` writes to stderr,
 which include the Engine's debug diagnostics; the width is read from the report's own machine probe.)
 Per metric and arm it reports the pairs better, worse and tied, the mean paired difference, the median
@@ -68,7 +72,10 @@ arm's metric beside itself in every group, so one table answers "what did the wi
 "what did this build change?". It reads a run script's `<run>/report/<arm>.json` layout and an
 `abba.py --out` directory (whose `b<block>-<position>-<arm>` tags fold back to the arm name, so the
 blocks of one arm pool, at any block number; only the samples that directory's `summary.json` accepted are
-joined, `--include-rejected` joins the rest). A positional ROOT makes its subdirectories the runs in sorted order; repeated
+joined, `--include-rejected` joins the rest, and a directory of tagged reports with no `summary.json` is refused
+unless `--include-rejected` makes it a noted partial view). A report whose shape or numbers cannot be joined (a
+non-object test row, NaN, one metric twice for a test) is named and skipped; one directory cannot be joined under
+two labels. A positional ROOT makes its subdirectories the runs in sorted order; repeated
 `--run LABEL=DIR` is the explicit form and wins. `--group-by link` (default) places every report on the
 PCIe gen/width its own probe recorded, narrowest first, so a ratio reads as the better link over the
 worse one; `--group-by run` groups by run and lists the link without enforcing it. `--metric`
@@ -82,11 +89,15 @@ What makes a ratio defensible, and what the output says when each applies:
 * a run whose reports disagree on width (the card moved, or the link retrained, mid-run) is dropped
   whole unless `--allow-mixed-link` says the split is what you meant to measure;
 * every field that differs between the runs — GPU, driver, KV dtype, context, repetitions, fast paths,
-  temporary switches and the rest — is listed beside the tables, while fields that vary between arms
-  inside one run and the per-run paths (expert state, corpus offset) are not compared;
+  temporary switches and the rest — is listed beside the tables; a field that varies between arms inside
+  a run is compared for each arm and concurrency two runs share, and the line names those arms; the
+  per-run paths (expert state, corpus offset) are not compared;
+* a PCIe generation change at constant width counts as a mixed link, like a width change;
 * arms that are not measurements (`warmup`, `000_*`, overridable with `--exclude`) are left out;
 * `h2d_gbps` and `ram_read_gbps` print as the link's own numbers in their own section, because that is
-  what a width claim rests on (`--no-probes` omits them).
+  what a width claim rests on (`--no-probes` omits them), and their ratios divide by `--base`;
+* a metric named with `--metric` that no report holds is listed, and a join that finds none of its
+  metrics exits 1.
 
 Per metric, key and group it shows `n`, the mean of the joined reports and the spread across them (a
 group with one report can only offer that report's own repetition stddev). Nothing here is paired —
@@ -222,9 +233,12 @@ profiles/bench/infernix-<preset>-<timestamp>/
 
 Use `--resume` to skip completed JSON reports in an existing `--output-dir`, and `--preset smoke`
 for a minimal script/runner check. A report is skipped only when its `.identity.json` file beside it records the same
-effective command and the same size and modification time of the bench executable, weights and corpus; any other
-report is deleted and the case runs again. `--no-build` uses the binary supplied by `--bench` without
-building it.
+effective command, the same size and modification time of the bench executable, weights (and the continuation parts
+their directory declares), corpus and corpus manifest (present or absent), and the SHA-256 of the report itself; any
+other report is deleted and the case runs again. Only cases that exited 0 with at least one test row reach
+`summary.csv`; `failures.json` is rewritten each run and removed when a run has none. Without `--no-build` the
+bench is rebuilt in the CMake build tree it lives in (`--config` taken from its Release/Debug directory); a binary
+outside any build tree needs `--no-build`.
 
 Each raw report must be `infernix_bench_report` schema v30, the version `infernix_bench` writes. The flattened summary and schema-v5 matrix
 manifest carry native facts from the report: architecture, public name, actual formats, prefill signature, artifact,

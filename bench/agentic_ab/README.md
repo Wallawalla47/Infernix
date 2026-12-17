@@ -13,8 +13,10 @@ README-style comparison table covering:
 - **output tok/s** with one request decoding and at the run's own batching, split into engine
   speed (decode rounds/s) and speculative acceptance (tokens per round).
 
-Every time comes from the client's clock (`time.time()` around each streaming request: send, first
-streamed token, last token), the same way for every engine. Engine-internal timers are not used:
+Every time comes from the client's clock (a monotonic clock around each streaming request: send, first
+streamed token, last model-bearing frame), the same way for every engine. An arm directory that already
+holds a client log is refused (use a new `--out`), a run with a failed request writes no report, and
+`analyze.py` refuses a damaged log or duplicate request seeds. Engine-internal timers are not used:
 engines place their boundaries differently (NInfer's prefill timer stopped about 8 ms before
 Infernix's does), so they cannot be compared. Token counts, cache hits and verify rounds come from
 each server's own request log (`--request-log-jsonl`); the client also supplies the request

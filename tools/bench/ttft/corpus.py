@@ -260,18 +260,42 @@ class Corpus:
             return "video/mp4"
         raise CorpusError(f"unsupported fixture media extension: {path.suffix}")
 
+    def _verified_media(self) -> dict[Path, str]:
+        """Every asset the manifest lists, by resolved path, with its sha256."""
+        if not hasattr(self, "_media_digests"):
+            self._media_digests = {self._path(record): record.get("sha256") for record in self._records()}
+        return self._media_digests
+
     def data_url(self, relative: str) -> str:
         cached = self._data_urls.get(relative)
         if cached is not None:
             return cached
         path = self._path(relative)
+        # A fixture may only point at an asset the verified manifest lists, and the bytes embedded are the bytes
+        # that hash to the listed digest: an unlisted or modified image cannot enter a workload unnoticed.
+        expected = self._verified_media().get(path)
+        if expected is None:
+            raise CorpusError(f"fixture media is not listed in the verified corpus manifest: {relative}")
         try:
-            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            data = path.read_bytes()
+            encoded = base64.b64encode(data).decode("ascii")
         except OSError as error:
             raise CorpusError(f"cannot read fixture media {relative}: {error}") from error
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise CorpusError(f"fixture media changed since the corpus was verified: {relative}")
         value = f"data:{self._media_type(path)};base64,{encoded}"
         self._data_urls[relative] = value
         return value
+
+    def _media_source(self, source: Any, kind: str) -> dict[str, Any]:
+        """The request's media object with only its locator replaced by a data URL: `detail` and any other
+        field the fixture sets stay, since they change how the server preprocesses the media."""
+        fields = dict(source) if isinstance(source, dict) else {"url": source}
+        locator = fields.get("url")
+        if not isinstance(locator, str):
+            raise CorpusError(f"{kind} fixture has no source path")
+        fields["url"] = locator if locator.startswith("data:") else self.data_url(locator)
+        return fields
 
     def _inline_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result = copy.deepcopy(messages)
@@ -287,21 +311,11 @@ class Corpus:
                 if part_type == "text":
                     converted.append({"type": "text", "text": part.get("text", "")})
                 elif part_type in {"image", "image_url"}:
-                    source = part.get("image") or part.get("image_url")
-                    if isinstance(source, dict):
-                        source = source.get("url")
-                    if not isinstance(source, str):
-                        raise CorpusError("image fixture has no source path")
-                    url = source if source.startswith("data:") else self.data_url(source)
-                    converted.append({"type": "image_url", "image_url": {"url": url}})
+                    converted.append({"type": "image_url", "image_url": self._media_source(
+                        part.get("image") or part.get("image_url"), "image")})
                 elif part_type in {"video", "video_url"}:
-                    source = part.get("video") or part.get("video_url")
-                    if isinstance(source, dict):
-                        source = source.get("url")
-                    if not isinstance(source, str):
-                        raise CorpusError("video fixture has no source path")
-                    url = source if source.startswith("data:") else self.data_url(source)
-                    converted.append({"type": "video_url", "video_url": {"url": url}})
+                    converted.append({"type": "video_url", "video_url": self._media_source(
+                        part.get("video") or part.get("video_url"), "video")})
                 else:
                     raise CorpusError(f"unsupported fixture content type: {part_type!r}")
             message["content"] = converted

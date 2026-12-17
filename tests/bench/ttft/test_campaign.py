@@ -52,7 +52,7 @@ def test_campaign_records_and_runs_explicit_baseline_commands(
         started.append(command)
         return nullcontext()
 
-    def run_client(command: list[str], _progress: Path) -> int:
+    def run_client(command: list[str], _progress: Path, _deadline: float | None = None) -> int:
         raw = Path(command[command.index("--output") + 1])
         raw.parent.mkdir(parents=True, exist_ok=True)
         raw.write_text(json.dumps({

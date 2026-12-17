@@ -43,12 +43,28 @@ void check(cudaError_t status, const char* what) {
 
 std::mt19937 g_rng(3);
 
+// Every device allocation of one benchmark point, freed together when the point ends: a later shape must not fail for
+// the memory an earlier one left behind.
+std::vector<void*> g_point_allocations;
+
+void* point_malloc(std::size_t bytes) {
+    void* p = nullptr;
+    check(cudaMalloc(&p, bytes), "cudaMalloc");
+    g_point_allocations.push_back(p);
+    return p;
+}
+
+void release_point() {
+    check(cudaDeviceSynchronize(), "point synchronize");
+    for (void* p : g_point_allocations) { check(cudaFree(p), "cudaFree"); }
+    g_point_allocations.clear();
+}
+
 std::uint16_t* random_bf16(std::size_t n, float sd) {
     std::normal_distribution<float> d(0.0F, sd);
     std::vector<std::uint16_t> host(n);
     for (auto& x : host) { x = canon::f32_to_bf16_rn(d(g_rng)); }
-    std::uint16_t* p = nullptr;
-    check(cudaMalloc(&p, n * 2), "cudaMalloc");
+    auto* p = static_cast<std::uint16_t*>(point_malloc(n * 2));
     check(cudaMemcpy(p, host.data(), n * 2, cudaMemcpyHostToDevice), "upload");
     return p;
 }
@@ -64,8 +80,9 @@ Weight bf16_weight(const std::uint16_t* data, int n, int k) {
     return w;
 }
 
-// The matrix packed on the device (ops::bf16_p12_count / bf16_p12_pack) as a P12Rows Weight.
-Weight packed_weight(const std::uint16_t* src, int n, int k) {
+// The matrix packed on the device (ops::bf16_p12_count / bf16_p12_pack) as a P12Rows Weight. `stored_bytes` receives
+// its whole physical size (codes, nibbles, scales and the escape records).
+Weight packed_weight(const std::uint16_t* src, int n, int k, double* stored_bytes) {
     void* scratch = nullptr;
     std::uint32_t* d_escapes = nullptr;
     check(cudaMalloc(&scratch, infernix::ops::bf16_p12_pack_scratch_bytes(n)), "cudaMalloc");
@@ -74,8 +91,8 @@ Weight packed_weight(const std::uint16_t* src, int n, int k) {
     std::uint32_t escapes = 0;
     check(cudaMemcpy(&escapes, d_escapes, 4, cudaMemcpyDeviceToHost), "escapes");
     const infernix::WeightGeometry g = infernix::bf16_p12_geometry(n, k, escapes);
-    std::uint8_t* dst = nullptr;
-    check(cudaMalloc(&dst, g.bytes), "cudaMalloc");
+    *stored_bytes = static_cast<double>(g.bytes);
+    auto* dst = static_cast<std::uint8_t*>(point_malloc(g.bytes));
     infernix::ops::bf16_p12_pack(src, n, k, escapes, scratch, dst, nullptr);
     check(cudaDeviceSynchronize(), "pack");
     cudaFree(scratch);
@@ -124,23 +141,23 @@ struct Shape {
 void projection_set(const char* name, int k, bool fp32, const std::vector<Shape>& shapes, int copies,
                     const std::vector<int>& widths, int repeat, cudaStream_t stream) {
     std::vector<std::vector<Weight>> bf16(copies), p12(copies);
+    // Bytes of storage one launch streams: BF16's 2 bytes an element, and the packed matrices' real size (escapes
+    // included), averaged over the copies (each copy has its own escape count).
     double bytes_bf16 = 0, bytes_p12 = 0;
     for (int c = 0; c < copies; ++c) {
         for (const Shape& s : shapes) {
             const auto* w = random_bf16(static_cast<std::size_t>(s.rows) * k, 0.02F);
+            double stored = 0;
             bf16[c].push_back(bf16_weight(w, s.rows, k));
-            p12[c].push_back(packed_weight(w, s.rows, k));
+            p12[c].push_back(packed_weight(w, s.rows, k, &stored));
+            bytes_p12 += stored / copies;
         }
     }
-    for (const Shape& s : shapes) { bytes_bf16 += 2.0 * s.rows * k, bytes_p12 += 1.5 * s.rows * k; }
+    for (const Shape& s : shapes) { bytes_bf16 += 2.0 * s.rows * k; }
     std::uint16_t* x[3];
     for (auto& p : x) { p = random_bf16(static_cast<std::size_t>(16) * k, 1.0F); }
     std::vector<void*> outs;
-    for (const Shape& s : shapes) {
-        void* o = nullptr;
-        check(cudaMalloc(&o, static_cast<std::size_t>(16) * s.rows * 4), "cudaMalloc");
-        outs.push_back(o);
-    }
+    for (const Shape& s : shapes) { outs.push_back(point_malloc(static_cast<std::size_t>(16) * s.rows * 4)); }
     for (const int T : widths) {
         double times[2];
         for (int packed = 0; packed < 2; ++packed) {
@@ -172,20 +189,23 @@ void projection_set(const char* name, int k, bool fp32, const std::vector<Shape>
         std::printf("  %-34s T=%2d  BF16 %8.2f us (%5.0f GB/s)  p12 %8.2f us (%5.0f GB/s)  p12/BF16 %.3f\n", name, T,
                     times[0], bytes_bf16 / times[0] / 1e3, times[1], bytes_p12 / times[1] / 1e3, times[1] / times[0]);
     }
+    release_point();
 }
 
 // A matrix through ops::linear at BF16 and bf16_p12.
 void linear_shape(const char* name, int n, int k, bool fp32, int copies, const std::vector<int>& widths, int repeat,
                   cudaStream_t stream) {
     std::vector<Weight> bf16, p12;
+    double stored_p12 = 0; // the packed matrix's physical bytes, escapes included (average over the copies)
     for (int c = 0; c < copies; ++c) {
         const auto* w = random_bf16(static_cast<std::size_t>(n) * k, 0.02F);
+        double stored = 0;
         bf16.push_back(bf16_weight(w, n, k));
-        p12.push_back(packed_weight(w, n, k));
+        p12.push_back(packed_weight(w, n, k, &stored));
+        stored_p12 += stored / copies;
     }
     auto* x = random_bf16(static_cast<std::size_t>(16) * k, 1.0F);
-    void* out = nullptr;
-    check(cudaMalloc(&out, static_cast<std::size_t>(16) * n * 4), "cudaMalloc");
+    void* out = point_malloc(static_cast<std::size_t>(16) * n * 4);
     for (const int T : widths) {
         double times[2];
         for (int packed = 0; packed < 2; ++packed) {
@@ -203,9 +223,14 @@ void linear_shape(const char* name, int n, int k, bool fp32, int copies, const s
             };
             times[packed] = time_graph(call, stream, std::max(1, 16 / copies) * copies, repeat);
         }
-        std::printf("  %-34s T=%2d  BF16 %8.2f us (%5.0f GB/s)  p12 %8.2f us (%5.0f GB/s)  p12/BF16 %.3f\n", name, T,
-                    times[0], 2.0 * n * k / times[0] / 1e3, times[1], 1.5 * n * k / times[1] / 1e3, times[1] / times[0]);
+        // The matrix is read once per linear call of at most 8 columns: T = 16 traverses it twice.
+        const double traversals = (T + 7) / 8;
+        std::printf("  %-34s T=%2d  BF16 %8.2f us (%5.0f GB/s)  p12 %8.2f us (%5.0f GB/s)  p12/BF16 %.3f  (%.0f weight "
+                    "pass(es); GB/s = stored bytes x passes / time)\n",
+                    name, T, times[0], traversals * 2.0 * n * k / times[0] / 1e3, times[1],
+                    traversals * stored_p12 / times[1] / 1e3, times[1] / times[0], traversals);
     }
+    release_point();
 }
 
 } // namespace
@@ -215,7 +240,13 @@ int main(int argc, char** argv) {
     std::vector<int> widths = {1, 2, 4, 8, 16};
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--repeat" && i + 1 < argc) { repeat = std::atoi(argv[++i]); }
+        if (arg == "--repeat" && i + 1 < argc) {
+            repeat = std::atoi(argv[++i]);
+            if (repeat < 1) {
+                std::fprintf(stderr, "--repeat must be a positive number\n");
+                return 2;
+            }
+        }
         else {
             std::fprintf(stderr, "usage: %s [--repeat N]\n", argv[0]);
             return 2;

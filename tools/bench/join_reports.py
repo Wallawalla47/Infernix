@@ -45,6 +45,7 @@ import argparse
 import csv
 import fnmatch
 import json
+import math
 import re
 import statistics
 import sys
@@ -139,8 +140,29 @@ class Cell:
         return len(self.values)
 
 
+class ReportError(ValueError):
+    """A stored report whose contents cannot be joined; the report is skipped and named."""
+
+
 def number(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def finite(value: Any, where: str) -> float | None:
+    """`number`, except that a NaN or infinity is a damaged report, not a measurement."""
+    result = number(value)
+    if result is not None and not math.isfinite(result):
+        raise ReportError(f"{where} is {value!r}, not a finite number")
+    return result
+
+
+def section_of(payload: dict[str, Any], name: str) -> dict[str, Any]:
+    section = payload.get(name)
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ReportError(f"{name!r} is not an object")
+    return section
 
 
 def arm_name(path: Path) -> str:
@@ -177,35 +199,59 @@ def discover(directory: Path) -> list[Path]:
 
 
 def read_report(path: Path, run: str, payload: dict[str, Any], metrics: Sequence[str]) -> Report:
-    """One parsed report file as a Report."""
-    tests = payload.get("tests") or []
+    """One parsed report file as a Report. Raises ReportError for a report whose shape or numbers cannot be
+    joined: a metric must have one finite value per test label, because two entries of one report are not
+    two independent measurements."""
+    tests = payload.get("tests")
+    if tests is None:
+        tests = []
+    if not isinstance(tests, list):
+        raise ReportError("'tests' is not a list")
+    for index, test in enumerate(tests):
+        if not isinstance(test, dict):
+            raise ReportError(f"tests[{index}] is not an object")
     values: list[tuple[str, str, float, float | None]] = []
     for metric in metrics:
         measured = False
-        for test in tests:
-            value = number(test.get(f"{metric}_mean"))
+        labels: set[str] = set()
+        for index, test in enumerate(tests):
+            value = finite(test.get(f"{metric}_mean"), f"tests[{index}].{metric}_mean")
             if value is None:
                 continue
+            label = str(test.get("label", ""))
+            if label in labels:
+                raise ReportError(f"{metric} is recorded twice for test {label!r}: one report is one "
+                                  "observation, not several")
+            labels.add(label)
             measured = True
-            values.append((metric, str(test.get("label", "")), value,
-                           number(test.get(f"{metric}_stddev"))))
+            values.append((metric, label, value,
+                           finite(test.get(f"{metric}_stddev"), f"tests[{index}].{metric}_stddev")))
         if measured:
             continue
         # Not a per-test metric: a run-level one (load's seconds, the machine block's probes).
         for section in ("load", "machine"):
-            value = number((payload.get(section) or {}).get(metric))
+            value = finite(section_of(payload, section).get(metric), f"{section}.{metric}")
             if value is not None:
                 values.append((metric, "", value, None))
                 break
     conditions = {}
     for label, (section, key) in CONDITION_FIELDS:
-        raw = (payload.get(section) or {}).get(key)
+        raw = section_of(payload, section).get(key)
         if raw is not None and key not in VOLATILE_FIELDS:
             conditions[label] = str(raw)
-    concurrency = number((payload.get("config") or {}).get("concurrency"))
+    concurrency = finite(section_of(payload, "config").get("concurrency"), "config.concurrency")
+    machine = section_of(payload, "machine")
+    for name in ("pcie_generation", "pcie_width", "pcie_max_generation", "pcie_max_width"):
+        finite(machine.get(name), f"machine.{name}")
     return Report(run=run, path=path, arm=arm_name(path), schema=payload.get("schema_version"),
                   link=abba.link_of(payload), concurrency=int(concurrency) if concurrency else None,
                   conditions=conditions, values=values)
+
+
+def _report_root(directory: Path) -> Path:
+    """The directory a run's reports are read from, in its canonical spelling."""
+    nested = directory / "report"
+    return (nested if nested.is_dir() else directory).resolve()
 
 
 def resolve_runs(root: Path | None, run_args: Sequence[str]) -> list[tuple[str, Path]]:
@@ -221,6 +267,11 @@ def resolve_runs(root: Path | None, run_args: Sequence[str]) -> list[tuple[str, 
                 raise SystemExit(f"run {label!r} has no directory {path}")
             if any(existing == label for existing, _ in runs):
                 raise SystemExit(f"run label {label!r} given twice")
+            # One physical run under two labels would count its reports twice as independent runs.
+            for existing, other in runs:
+                if _report_root(other) == _report_root(path):
+                    raise SystemExit(f"runs {existing!r} and {label!r} are the same directory ({path}): "
+                                     "one run cannot be joined as two")
             runs.append((label, path))
         return runs
     if root is None:
@@ -241,9 +292,10 @@ def rejected_by_abba(directory: Path, stem: str) -> bool:
 
     abba.py's summary.json lists every sample it ran with whether it was accepted (`samples`), and the ones it
     excluded (`excluded`, by arm and block). A tagged report the inventory does not accept, or that the exclusion
-    list names, is not a measurement; the files of a directory without a summary (a run script's) all are.
-    A summary that exists but cannot be read as that inventory is an error, not an absent one: the samples it
-    would have rejected must not be admitted by default (`--include-rejected` joins them knowingly)."""
+    list names, is not a measurement; the untagged files of a run script's directory all are.
+    A tagged report whose summary is absent (an interrupted run) or cannot be read as that inventory is an
+    error, not an unfiltered set: the samples it would have rejected must not be admitted by default
+    (`--include-rejected` joins them knowingly)."""
     tag = ABBA_TAG.match(stem)
     if tag is None:
         return False
@@ -251,7 +303,9 @@ def rejected_by_abba(directory: Path, stem: str) -> bool:
     try:
         text = summary_path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return False
+        raise SystemExit(f"join_reports: {directory} has ABBA-tagged reports but no summary.json, so which "
+                         "samples were accepted is unknown (the run was interrupted, or the summary was "
+                         "removed); pass --include-rejected to join the partial samples knowingly") from None
     except (OSError, UnicodeDecodeError) as error:
         raise SystemExit(f"join_reports: {summary_path}: unreadable ABBA summary ({error}); fix it or pass "
                          "--include-rejected to join every sample knowingly")
@@ -278,12 +332,23 @@ def load_runs(runs: Sequence[tuple[str, Path]], metrics: Sequence[str], excludes
     excluded_arms: set[str] = set()
     for label, directory in runs:
         kept = 0
+        partial = False
         rejected: list[str] = []
         for path, payload in report_entries(directory):
-            if not include_rejected and rejected_by_abba(path.parent, path.stem):
+            if include_rejected:
+                if ABBA_TAG.match(path.stem) and not (path.parent / "summary.json").is_file() \
+                        and not partial:
+                    partial = True
+                    notes.append(f"run {label}: ABBA-tagged reports without a summary.json: a partial, "
+                                 "non-authoritative view (acceptance is unknown)")
+            elif rejected_by_abba(path.parent, path.stem):
                 rejected.append(path.stem)
                 continue
-            report = read_report(path, label, payload, metrics)
+            try:
+                report = read_report(path, label, payload, metrics)
+            except ReportError as error:
+                notes.append(f"run {label}: {path}: {error}; the report is skipped")
+                continue
             if not any(fnmatch.fnmatch(report.arm, pattern) for pattern in excludes):
                 reports.append(report)
                 kept += 1
@@ -311,9 +376,13 @@ def guard_links(reports: Sequence[Report], allow_mixed: bool) -> tuple[list[Repo
         by_run.setdefault(report.run, []).append(report)
     for label in sorted(by_run):
         group = by_run[label]
-        widths = sorted({r.link.width for r in group if r.link.width is not None})
-        if len(widths) > 1:
-            message = (f"run {label} recorded {', '.join(f'x{w}' for w in widths)} across its "
+        probed = [r.link for r in group if r.link.width is not None]
+        widths = sorted({link.width for link in probed})
+        generations = sorted({link.generation for link in probed if link.generation is not None})
+        if len(widths) > 1 or len(generations) > 1:
+            readings = sorted({str(link) for link in probed},
+                              key=lambda text: next(l for l in probed if str(l) == text).order)
+            message = (f"run {label} recorded {', '.join(readings)} across its "
                        f"{len(group)} reports: the card moved, or the link retrained, mid-run")
             if not allow_mixed:
                 notes.append(message + " — the whole run is dropped (--allow-mixed-link to keep it)")
@@ -326,6 +395,11 @@ def guard_links(reports: Sequence[Report], allow_mixed: bool) -> tuple[list[Repo
                          + ", ".join(r.arm for r in unprobed[:5])
                          + (" ..." if len(unprobed) > 5 else ""))
             group = [r for r in group if r.link.width is not None]
+        ungen = [r for r in group if r.link.generation is None]
+        if ungen and generations:
+            notes.append(f"run {label}: {len(ungen)} of {len(group)} report(s) recorded a link width but no "
+                         "generation, so a generation change cannot be ruled out for them: "
+                         + ", ".join(r.arm for r in ungen[:5]) + (" ..." if len(ungen) > 5 else ""))
         kept.extend(group)
     return kept, notes
 
@@ -421,7 +495,7 @@ def render_metric(metric: str, groups: Sequence[str], base: str,
 
 
 def render_probes(reports: Sequence[Report], groups: Sequence[str], by: str,
-                  probes: Sequence[str]) -> list[str]:
+                  probes: Sequence[str], base: str) -> list[str]:
     """The machine probes: the link evidence, kept apart from the arms' results."""
     lines: list[str] = []
     for metric in probes:
@@ -434,13 +508,15 @@ def render_probes(reports: Sequence[Report], groups: Sequence[str], by: str,
             continue
         ordered = [g for g in groups if g in means]
         unit = " GB/s" if metric.endswith("_gbps") else ""
-        first = statistics.fmean(means[ordered[0]])
+        # The ratios divide by the same base group as the arm tables (--base), not by the first column.
+        first = statistics.fmean(means[base]) if base in means else None
         readings = []
         for group in ordered:
             mean = statistics.fmean(means[group])
-            ratio = "" if group == ordered[0] else f" ({mean / first:.2f}x)"
+            ratio = "" if group == base or first is None or not first else f" ({mean / first:.2f}x)"
             readings.append(f"`{group}` {fmt(mean)}{unit}{ratio}")
-        lines.append(f"- {metric}: " + ", ".join(readings))
+        suffix = "" if first is not None else f" (no reading for base `{base}`, so no ratio)"
+        lines.append(f"- {metric} (ratios against `{base}`): " + ", ".join(readings) + suffix)
     if not lines:
         return []
     return ["", "## Machine probes", "",
@@ -455,28 +531,44 @@ def brief(value: str) -> str:
     return value if len(value) <= 56 else value[:56] + " ..."
 
 
-def differing_conditions(reports: Sequence[Report]) -> list[tuple[str, dict[str, str]]]:
-    """The fields that differ between the runs, ignoring those that vary between arms inside one run."""
+def differing_conditions(reports: Sequence[Report]) -> list[tuple[str, dict[str, str], list[str] | None]]:
+    """The fields that differ between the runs, as (field, value per run, arms it was seen differing in).
+
+    A field that is the same inside every run but differs between runs is a run-wide difference (arms None).
+    A field that varies between arms inside a run says nothing about the runs as a whole, but it is compared
+    for every arm and concurrency that two runs share: the same arm under another KV format or build is a
+    changed condition, and the lines name the arms it differs in."""
     per_run: dict[str, dict[str, set[str]]] = {}
+    per_arm: dict[str, dict[tuple[str, int | None], dict[str, set[str]]]] = {}
     for report in reports:
         seen = per_run.setdefault(report.run, {})
         for name, value in report.conditions.items():
             seen.setdefault(name, set()).add(value)
-    found: list[tuple[str, dict[str, str]]] = []
+            per_arm.setdefault(name, {}).setdefault((report.arm, report.concurrency), {}) \
+                .setdefault(report.run, set()).add(value)
+    found: list[tuple[str, dict[str, str], list[str] | None]] = []
     for name in sorted({present for seen in per_run.values() for present in seen}):
-        if any(len(seen.get(name, set())) > 1 for seen in per_run.values()):
-            continue  # it varies between arms inside a run, so it says nothing about the runs
-        across = {run: next(iter(seen[name])) for run, seen in per_run.items() if name in seen}
-        if len(set(across.values())) > 1:
-            found.append((name, across))
+        if not any(len(seen.get(name, set())) > 1 for seen in per_run.values()):
+            across = {run: next(iter(seen[name])) for run, seen in per_run.items() if name in seen}
+            if len(set(across.values())) > 1:
+                found.append((name, across, None))
+            continue
+        by_values: dict[tuple[tuple[str, str], ...], list[str]] = {}
+        for (arm, concurrency), runs in per_arm[name].items():
+            if len(runs) > 1 and len({frozenset(values) for values in runs.values()}) > 1:
+                across = tuple(sorted((run, " / ".join(sorted(values))) for run, values in runs.items()))
+                by_values.setdefault(across, []).append(arm if concurrency is None else f"{arm} C{concurrency}")
+        for across, arms in sorted(by_values.items()):
+            found.append((name, dict(across), sorted(arms)))
     return found
 
 
 def conditions_differ(reports: Sequence[Report]) -> list[str]:
     """Those fields as lines, with a record-shaped field's entry names spelled out."""
     lines = []
-    for name, across in differing_conditions(reports):
-        lines.append(f"- {name}: " + ", ".join(f"{run} `{brief(across[run])}`" for run in sorted(across)))
+    for name, across, arms in differing_conditions(reports):
+        where = "" if arms is None else " (in " + ", ".join(arms[:4]) + (" ..." if len(arms) > 4 else "") + ")"
+        lines.append(f"- {name}{where}: " + ", ".join(f"{run} `{brief(across[run])}`" for run in sorted(across)))
         if not any(" | " in value for value in across.values()):
             continue
         ordered = sorted(across)
@@ -507,7 +599,7 @@ def group_pooling_notes(reports: Sequence[Report], groups: Sequence[str], by: st
         runs = sorted({r.run for r in reports if group_of(r, by) == group})
         if len(runs) < 2:
             continue
-        fields = sorted({name for name, across in differing_conditions(reports)
+        fields = sorted({name for name, across, _ in differing_conditions(reports)
                          if len({across.get(run) for run in runs}) > 1})
         if fields:
             notes.append(f"group `{group}` pools {len(runs)} runs that differ in "
@@ -564,7 +656,7 @@ def render(reports: Sequence[Report], table: dict[str, dict[tuple, dict[str, Cel
         lines += [""] + metric_lines
         flat += metric_flat
         missing += metric_missing
-    lines += render_probes(reports, groups, by, probes)
+    lines += render_probes(reports, groups, by, probes, base)
     if missing:
         lines += ["", "## Not measured in every group", ""] + [f"- {note}" for note in missing]
     return lines, flat, missing
@@ -643,9 +735,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if base not in groups:
         raise SystemExit(f"--base {base!r} is not one of the groups: {', '.join(groups)}")
     guard_notes += group_pooling_notes(reports, groups, args.group_by)
-    lines, flat, missing = render(reports, cells(rows_of(reports, args.group_by, skip=probes)),
-                                  groups, base, args.group_by, metrics, probes, lower, notes,
-                                  guard_notes)
+    table = cells(rows_of(reports, args.group_by, skip=probes))
+    absent = [m for m in metrics if m not in table]
+    if args.metric and absent:  # a metric the caller asked for by name; the defaults are best-effort
+        notes = [*notes, "requested metric(s) found in no joined report: " + ", ".join(absent)]
+    lines, flat, missing = render(reports, table, groups, base, args.group_by, metrics, probes, lower,
+                                  notes, guard_notes)
     if args.out:
         meta = {"group_by": args.group_by, "base": base, "groups": groups, "metrics": metrics,
                 "probes": probes,
@@ -657,6 +752,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("\n".join(lines))
     if args.out:
         print(f"\nwritten: {args.out}/join.md, join.csv, join.json")
+    if len(absent) == len(metrics):
+        print("join_reports: none of the metrics (" + ", ".join(metrics) + ") was found in any joined "
+              "report: nothing was compared", file=sys.stderr)
+        return 1
     return 0
 
 

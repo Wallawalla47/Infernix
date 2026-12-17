@@ -179,9 +179,21 @@ struct Fixture {
             host_slots[b]  = 7 - b;
             for (int i = 0; i < width; ++i) host_positions[b * width + i] = 262140 + 8192 * b + i;
         }
+        // "ragged" lanes must really differ: at some widths the formula above gives every lane the same count (width 6:
+        // (7b + 6) % 7 = 6), which would measure the full-envelope fast path under the ragged label. Those get lanes
+        // alternating between a full and a half count instead.
+        if (mode == "ragged" && batch > 1 &&
+            *std::min_element(host_counts.begin(), host_counts.end()) ==
+                *std::max_element(host_counts.begin(), host_counts.end())) {
+            for (int b = 0; b < batch; ++b) { host_counts[b] = b % 2 == 0 ? width : width / 2; }
+        }
         envelope = {
             static_cast<std::uint32_t>(*std::min_element(host_counts.begin(), host_counts.end())),
             static_cast<std::uint32_t>(*std::max_element(host_counts.begin(), host_counts.end()))};
+        if (mode == "ragged" && batch > 1 && envelope.min_count == envelope.max_count) {
+            throw std::invalid_argument("a ragged case of width " + std::to_string(width) + " and batch " +
+                                        std::to_string(batch) + " has no lanes of different counts");
+        }
         positions.copy_from_host(host_positions.data(), host_positions.size() * 4);
         counts.copy_from_host(host_counts.data(), host_counts.size() * 4);
         slots.copy_from_host(host_slots.data(), host_slots.size() * 4);

@@ -4,6 +4,7 @@
 #include "infernix/ops/softmax_attention.h"
 #include "infernix/ops/kv_cache_append.h"
 
+#include "bench_io.h"
 #include "core/device.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/paged_kv_cache.h"
@@ -59,6 +60,7 @@ struct Options {
     Mode mode                        = Mode::All;
     FullGeometryChoice full_geometry = FullGeometryChoice::All;
     KvChoice kv                      = KvChoice::All;
+    bool kv_set                      = false; // --kv-dtype was given
     LayoutChoice layout              = LayoutChoice::All;
     Execution execution              = Execution::Graph;
     CacheMode cache                  = CacheMode::Cold;
@@ -170,6 +172,7 @@ Options parse_options(int argc, char** argv) {
             else
                 usage("--full-geometry expects d256-kv4, d256-kv2, or all");
         } else if (argument == "--kv-dtype") {
+            options.kv_set = true;
             const std::string_view value(next("--kv-dtype requires a value"));
             if (value == "bf16")
                 options.kv = KvChoice::Bf16;
@@ -280,6 +283,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.graph_calls > 1 && (options.execution != Execution::Graph || options.profile))
         usage("graph bundles require --execution graph and no --profile");
+    // The prefix publication is BF16 D128/KV8 only: a requested KV dtype would otherwise run something else.
+    if (options.kv_set && options.mode == Mode::Prefix)
+        usage("--kv-dtype applies to --mode full (prefix publication is BF16 only)");
     return options;
 }
 
@@ -602,7 +608,13 @@ double full_useful_bytes(const FullGeometry& geometry, KvCacheStorage storage,
     const double input  = 2.0 * kFullHeadDim * geometry.kv_heads * tokens * 2.0;
     const double output = geometry.kv_heads * tokens *
                           (full_vector_bytes(layout.key) + full_vector_bytes(layout.value));
-    return input + output;
+    // The vector-quantized formats' timed append also writes each token's slot of the exact window: K and V int8
+    // codes, their FP16 group scales, and the slot's two I32 tags.
+    const double window = kv_storage_has_exact_window(storage)
+                              ? static_cast<double>(geometry.kv_heads) * tokens *
+                                    (2.0 * kFullHeadDim + 2.0 * kKVWindowGroups * 2.0 + 2.0 * 4.0)
+                              : 0.0;
+    return input + output + window;
 }
 
 double prefix_useful_bytes(std::int32_t committed, std::int32_t batch) {
@@ -646,8 +658,8 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
     if (options.csv_out.empty()) { return; }
     const std::filesystem::path path(options.csv_out);
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
-    std::ofstream output(path);
-    if (!output) { throw std::runtime_error("failed to open CSV output"); }
+    bench_io::StagedOutput staged(path, std::ios::out);
+    std::ofstream& output = staged.stream();
     output << "mode,geometry,kv_dtype,layout,batch,cyclic_capacity,execution,cache,T,committed,max_"
               "count,graph_nodes,graph_calls,"
               "logical_cache_bytes,key_vector_bytes,value_vector_bytes,physical_cache_bytes,"
@@ -664,6 +676,7 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
                << result.useful_bytes << ',' << result.timing.median_us << ','
                << result.timing.min_us << ',' << result.timing.p95_us << '\n';
     }
+    staged.commit(); // the CSV replaces an earlier file only when every row was written
 }
 
 template <class Case>
@@ -744,6 +757,9 @@ void collect_case(Case& data, Mode mode, const char* geometry, KvCacheStorage st
             (options.execution == Execution::Graph && execution != Execution::Graph)) {
             continue;
         }
+        // An empty call launches nothing, so it has no graph: it is reported as the eager call it is, once.
+        if (empty && execution == Execution::Graph && options.execution == Execution::Both) { continue; }
+        const Execution reported = empty ? Execution::Eager : execution;
         for (const CacheState cache : {CacheState::Cold, CacheState::Warm}) {
             if ((options.cache == CacheMode::Cold && cache != CacheState::Cold) ||
                 (options.cache == CacheMode::Warm && cache != CacheState::Warm)) {
@@ -755,7 +771,7 @@ void collect_case(Case& data, Mode mode, const char* geometry, KvCacheStorage st
                           layout,
                           batch,
                           cyclic_capacity,
-                          execution,
+                          reported,
                           cache,
                           tokens,
                           committed,
@@ -861,11 +877,15 @@ int main(int argc, char** argv) {
                     for (const std::int32_t committed : options.counts) {
                         if (committed > tokens ||
                             (options.max_count >= 0 && committed > options.max_count)) {
+                            std::printf("# skipped %s T=%d C=%d: the count exceeds %s\n", cyclic ? "cyclic" : "paged",
+                                        tokens, committed, committed > tokens ? "T" : "--max-count");
                             continue;
                         }
                         if (cyclic && ((options.max_count < 0 ? tokens : options.max_count) >
                                            options.cyclic_capacity ||
                                        committed > options.cyclic_capacity)) {
+                            std::printf("# skipped cyclic T=%d C=%d: the extent exceeds the %d-slot ring\n", tokens,
+                                        committed, options.cyclic_capacity);
                             continue;
                         }
                         PrefixCase data(tokens, committed, cyclic, options.cyclic_capacity,
@@ -884,8 +904,14 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        write_csv(options, results);
         CUDA_CHECK(cudaStreamDestroy(stream));
+        if (results.empty()) {
+            // Every requested combination was inadmissible (see the skipped lines): no point was measured, and no
+            // header-only CSV is written over an earlier one.
+            std::fprintf(stderr, "infernix_kv_cache_append_bench: the requested grid holds no admissible point\n");
+            return 3;
+        }
+        write_csv(options, results);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "infernix_kv_cache_append_bench: %s\n", error.what());

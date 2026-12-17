@@ -147,6 +147,7 @@ class _LiveRequestLog:
         value = context.notes.get("request_log_jsonl")
         self.path = Path(value) if isinstance(value, str) else None
         self.offset = self._record_boundary(self.path)
+        self.identity = self._identity_of(self.path) if self.path is not None else None
         self.samples = 0
         self.error: str | None = None
 
@@ -170,24 +171,58 @@ class _LiveRequestLog:
             return 0
         return 0
 
-    def poll(self) -> list[dict[str, Any]]:
-        if self.path is None or not self.path.is_file() or self.error is not None:
-            return []
-        samples = []
+    @staticmethod
+    def _identity_of(path: Path) -> tuple[int, int] | None:
         try:
-            with self.path.open(encoding="utf-8") as source:
-                source.seek(self.offset)
-                while True:
-                    line = source.readline()
-                    if not line or not line.endswith("\n"):
-                        break
-                    self.offset = source.tell()
-                    event = json.loads(line)
-                    if isinstance(event, dict) and event.get("event") in {
-                        "throughput", "request_scheduling",
-                    }:
-                        self.samples += 1
-                        samples.append({"event": event, "observed_ns": time.perf_counter_ns()})
+            status = path.stat()
+        except OSError:
+            return None
+        return status.st_dev, status.st_ino
+
+    def _rotated_generation(self, identity: tuple[int, int]) -> Path | None:
+        """The retained rotation (PATH.N) that is the file this watcher was reading before it was renamed."""
+        assert self.path is not None
+        for candidate in self.path.parent.iterdir():
+            number = candidate.name[len(self.path.name) + 1:]
+            if (candidate.name.startswith(self.path.name + ".") and number.isascii() and number.isdigit()
+                    and self._identity_of(candidate) == identity):
+                return candidate
+        return None
+
+    def _drain(self, path: Path, offset: int, samples: list[dict[str, Any]]) -> int:
+        """Read the complete records of `path` from `offset`; returns the offset after the last one."""
+        with path.open(encoding="utf-8") as source:
+            source.seek(offset)
+            while True:
+                line = source.readline()
+                if not line or not line.endswith("\n"):
+                    break
+                offset = source.tell()
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get("event") in {"throughput", "request_scheduling"}:
+                    self.samples += 1
+                    samples.append({"event": event, "observed_ns": time.perf_counter_ns()})
+        return offset
+
+    def poll(self) -> list[dict[str, Any]]:
+        if self.path is None or self.error is not None:
+            return []
+        samples: list[dict[str, Any]] = []
+        try:
+            current = self._identity_of(self.path)
+            if current is None:
+                return []  # the base file is absent for a moment while Serve rotates it
+            if self.identity is not None and current != self.identity:
+                # Serve rotated the log: finish the generation this watcher was reading (it is PATH.N now),
+                # then read the new file from its start.
+                previous = self._rotated_generation(self.identity)
+                if previous is not None:
+                    self._drain(previous, self.offset, samples)
+                self.offset = 0
+            elif self.path.stat().st_size < self.offset:
+                self.offset = 0  # truncated in place
+            self.identity = current
+            self.offset = self._drain(self.path, self.offset, samples)
         except (OSError, UnicodeError, ValueError) as error:
             self.error = str(error)
         return samples

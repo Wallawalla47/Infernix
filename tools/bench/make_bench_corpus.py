@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -174,7 +175,7 @@ def sha256_text(text: str) -> str:
 def encode(tokenizer: Any, text: str) -> list[int]:
     ids = tokenizer.encode(text, add_special_tokens=False)
     for value in ids:
-        if not isinstance(value, int) or value < 0:
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= MAX_TOKEN_ID:
             raise SystemExit(f"tokenizer produced an invalid id: {value!r}")
     return ids
 
@@ -217,15 +218,22 @@ def format_ids(ids: Sequence[int], per_line: int = 32) -> str:
     return "\n".join(lines) + "\n"
 
 
+MAX_TOKEN_ID = 2**31 - 1  # infernix_bench reads each id with std::from_chars into a signed int
+
+
 def parse_ids_text(text: str) -> list[int]:
-    tokens = text.split()
+    """The ids as infernix_bench reads them: ASCII decimal digits, at most the signed 32-bit maximum."""
+    tokens = re.findall(r"[^ \t\n\v\f\r]+", text)  # the ASCII whitespace `operator>>` separates words by
     if not tokens:
         raise SystemExit("committed .ids is empty")
     ids = []
     for tok in tokens:
-        if not tok.isdigit():
-            raise SystemExit(f"committed .ids has a non-digit token: {tok!r}")
-        ids.append(int(tok))
+        if not (tok.isascii() and tok.isdigit()):
+            raise SystemExit(f"committed .ids has a token that is not ASCII decimal digits: {tok!r}")
+        value = int(tok)
+        if value > MAX_TOKEN_ID:
+            raise SystemExit(f"committed .ids has an id above {MAX_TOKEN_ID}, which infernix_bench cannot read: {tok}")
+        ids.append(value)
     return ids
 
 
@@ -237,15 +245,30 @@ def build_probe(tokenizer: Any, paragraphs: Sequence[str]) -> dict[str, Any]:
     return {"text": text, "ids": encode(tokenizer, text)}
 
 
+TOKENIZER_BUNDLE_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+                          "added_tokens.json", "special_tokens_map.json")
+
+
+def tokenizer_bundle(tokenizer_path: Path) -> dict[str, str]:
+    """The sha256 of each tokenizer file of the bundle that baked the ids, so the manifest names the bytes it used."""
+    found = {name: hashlib.sha256((tokenizer_path / name).read_bytes()).hexdigest()
+             for name in TOKENIZER_BUNDLE_FILES if (tokenizer_path / name).is_file()}
+    if not found:
+        raise SystemExit(f"no tokenizer file ({', '.join(TOKENIZER_BUNDLE_FILES)}) in {tokenizer_path}")
+    return found
+
+
 def build_manifest(
     ids: Sequence[int], ids_text: str, tokens: int, source_provenance: list[dict[str, str]],
-    probe: dict[str, Any]
+    probe: dict[str, Any], tokenizer_files: dict[str, str] | None = None,
+    tokenizer_model_id: str = TOKENIZER_MODEL_ID,
 ) -> dict[str, Any]:
     return {
         "artifact_type": "infernix_bench_corpus",
         "schema_version": 1,
         "tokenizer_source": "local_hf",
-        "tokenizer_model_id": TOKENIZER_MODEL_ID,
+        "tokenizer_model_id": tokenizer_model_id,
+        "tokenizer_files_sha256": tokenizer_files or {},
         "add_special_tokens": False,
         "chat_template": False,
         "tokens": tokens,
@@ -261,17 +284,34 @@ def build_manifest(
     }
 
 
+def same_file(a: Path, b: Path) -> bool:
+    return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
+
+
 def write_outputs(
     out_path: Path, manifest_path: Path, ids: Sequence[int], tokens: int,
-    source_provenance: list[dict[str, str]], probe: dict[str, Any]
+    source_provenance: list[dict[str, str]], probe: dict[str, Any],
+    tokenizer_files: dict[str, str] | None = None, tokenizer_model_id: str = TOKENIZER_MODEL_ID,
 ) -> None:
+    """Write the ids and their manifest: both destinations are checked and prepared first, both files are
+    staged beside their destinations, and only then replace them, so a failure leaves the old pair intact."""
+    if same_file(out_path, manifest_path):
+        raise SystemExit(f"--out and --manifest are the same file: {out_path}")
     ids_text = format_ids(ids)
-    manifest = build_manifest(ids, ids_text, tokens, source_provenance, probe)
+    manifest = build_manifest(ids, ids_text, tokens, source_provenance, probe, tokenizer_files, tokenizer_model_id)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(ids_text, encoding="utf-8")
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    staged = [(out_path.with_name(out_path.name + ".tmp"), out_path, ids_text),
+              (manifest_path.with_name(manifest_path.name + ".tmp"),
+               manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")]
+    try:
+        for temporary, _, content in staged:
+            temporary.write_text(content, encoding="utf-8")
+        for temporary, destination, _ in staged:
+            os.replace(temporary, destination)
+    finally:
+        for temporary, _, _ in staged:
+            temporary.unlink(missing_ok=True)
 
 
 def check_outputs(out_path: Path, manifest_path: Path) -> int:
@@ -319,6 +359,9 @@ def check_outputs(out_path: Path, manifest_path: Path) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer-path", default=None)
+    parser.add_argument("--tokenizer-model-id", default=TOKENIZER_MODEL_ID,
+                        help="the Hugging Face id the tokenizer directory was downloaded from, recorded in the "
+                             f"manifest beside the files' hashes (default: {TOKENIZER_MODEL_ID})")
     repo_root = Path(__file__).resolve().parents[2]
     parser.add_argument("--out", type=Path, default=repo_root / "bench/fixtures/bench_corpus.ids")
     parser.add_argument("--manifest", type=Path, default=None)
@@ -339,14 +382,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.tokens < 1:
         raise SystemExit("--tokens must be positive")
-    tokenizer = load_tokenizer(resolve_tokenizer_path(args.tokenizer_path))
+    if same_file(args.out, manifest_path):
+        raise SystemExit(f"--out and --manifest are the same file: {args.out}")
+    for source in args.source_text:
+        if same_file(Path(source).expanduser(), args.out) or same_file(Path(source).expanduser(), manifest_path):
+            raise SystemExit(f"--source-text {source} is also an output: it would be overwritten")
+    tokenizer_dir = resolve_tokenizer_path(args.tokenizer_path)
+    tokenizer_files = tokenizer_bundle(tokenizer_dir)
+    tokenizer = load_tokenizer(tokenizer_dir)
     if args.source_text:
         paragraphs, source_provenance = load_source_paragraphs(args.source_text)
     else:
         paragraphs, source_provenance = list(PARAGRAPHS), []
     ids = bake_ids(tokenizer, paragraphs, args.tokens)
 
-    write_outputs(args.out, manifest_path, ids, args.tokens, source_provenance, build_probe(tokenizer, paragraphs))
+    write_outputs(args.out, manifest_path, ids, args.tokens, source_provenance, build_probe(tokenizer, paragraphs),
+                  tokenizer_files, args.tokenizer_model_id)
     print(f"wrote {args.out} ({len(ids)} tokens) and {manifest_path}")
     return 0
 

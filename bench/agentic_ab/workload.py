@@ -57,16 +57,31 @@ def _git(*args):
     return out.stdout.decode("utf-8", "replace")
 
 
+def _resolve_commit(ref):
+    """The full commit id `ref` names now: every later read uses it, so a branch that advances (or a
+    tag that moves) cannot change the input bytes of one plan."""
+    out = subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+                         capture_output=True)
+    if out.returncode != 0:
+        raise SystemExit("corpus commit %s is not in %s: set AB_CORPUS_COMMIT (or AB_CORPUS_REPO)"
+                         % (ref, REPO))
+    return out.stdout.decode("ascii").strip()
+
+
+def _tree_names(commit):
+    """Every file path of the commit, exact: names come NUL-delimited, so git does not quote or
+    escape paths with non-ASCII or special characters."""
+    out = subprocess.run(["git", "-C", REPO, "ls-tree", "-r", "-z", "--name-only", commit],
+                         capture_output=True, check=True)
+    return [n.decode("utf-8", "replace") for n in out.stdout.split(b"\0") if n]
+
+
 class Corpus:
     def __init__(self, commit=CORPUS_COMMIT):
-        if subprocess.run(["git", "-C", REPO, "cat-file", "-e", commit + "^{commit}"],
-                          capture_output=True).returncode != 0:
-            raise SystemExit("corpus commit %s is not in %s: set AB_CORPUS_COMMIT (or AB_CORPUS_REPO)"
-                             % (commit, REPO))
-        self.commit = commit
+        self.commit = _resolve_commit(commit)
         self._files = {}
         self._commits = {}
-        names = _git("ls-tree", "-r", "--name-only", commit).splitlines()
+        names = _tree_names(self.commit)
         self.by_area = {a: sorted(n for n in names if re.match(rx, n))
                         for a, (rx, _) in AREAS.items()}
         for area, files in self.by_area.items():
@@ -932,8 +947,11 @@ def summarize(plan):
                      % (a["name"], a["persona"], base, hist, len(reqs), obs, copy))
     total = sum(1 for a in plan["actors"] for s in a["steps"]
                 if s["op"] in ("request", "side_call", "compact", "retry"))
-    lines.append("TOTAL %d actors, %d requests (seed %d, scale %.2f, corpus %s)"
-                 % (len(plan["actors"]), total, plan["seed"], plan["scale"], plan["corpus_commit"]))
+    # A planned abort sends one more request (the aborted attempt) before the turn's real one.
+    aborts = sum(1 for a in plan["actors"] for s in a["steps"] if s["op"] == "request" and s.get("abort_after"))
+    lines.append("TOTAL %d actors, %d logical turns, %d sends (%d planned aborts) (seed %d, scale %.2f, corpus %s)"
+                 % (len(plan["actors"]), total, total + aborts, aborts, plan["seed"], plan["scale"],
+                    plan["corpus_commit"]))
     return "\n".join(lines)
 
 

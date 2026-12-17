@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import statistics
@@ -118,9 +119,28 @@ def test_of(report: dict[str, Any] | None) -> dict[str, Any] | None:
     return tests[0] if tests else None
 
 
+def required_figures(name: str) -> tuple[str, ...]:
+    """The figures a run of this measurement must have produced to count: the ones its table reports."""
+    if name.startswith("prefill"):
+        return ("prefill_tok_s",)
+    if name.startswith("chart"):
+        return ("prefill_tok_s", "decode_tok_s")
+    return ("decode_tok_s", "decode_seconds", "generated_tokens")
+
+
+def measurement_problem(run: Run) -> str | None:
+    """Why the run has no usable timing result, or None: every required figure a finite positive number."""
+    found = figures(run)
+    missing = [key for key in required_figures(run.name)
+               if not (isinstance(found.get(key), (int, float)) and not isinstance(found.get(key), bool)
+                       and math.isfinite(found[key]) and found[key] > 0)]
+    return f"no usable measurement ({', '.join(missing)} absent or not a positive number)" if missing else None
+
+
 def figures(run: Run) -> dict[str, Any]:
-    """The run's figures: decode/prefill tok/s, generated tokens, decode seconds, tokens per round."""
-    test = test_of(run.report)
+    """The run's figures: decode/prefill tok/s, generated tokens, decode seconds, tokens per round. A run
+    that did not exit 0 has none: whatever report it left behind is not a measurement."""
+    test = test_of(run.report) if run.returncode == 0 else None
     if test is None:
         return {}
     rep = (test.get("reps") or [{}])[0]
@@ -201,6 +221,8 @@ def run_bench(args: argparse.Namespace, suite: str, arm: str, name: str, seed: i
     command += [*args.extra_arg, "-o", "json", "--output-file", str(report_path)]
     env = dict(os.environ)
     env.update(arm_env)
+    # A report on disk afterwards must be this process's: one a previous run of the same tag left is removed.
+    report_path.unlink(missing_ok=True)
     start = time.time()
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
         log.write(" ".join(command) + "\n")
@@ -219,8 +241,13 @@ def run_bench(args: argparse.Namespace, suite: str, arm: str, name: str, seed: i
     run = Run(suite, arm, name, seed, report, code, time.time() - start)
     if code != 0:
         run.problems.append(f"exit {code} (see {log_path.name})")
-    if test_of(report) is None:
-        run.problems.append(f"no measurement in {report_path.name}")
+    if code == 0:
+        if test_of(report) is None:
+            run.problems.append(f"no measurement in {report_path.name}")
+        else:
+            problem = measurement_problem(run)
+            if problem:
+                run.problems.append(f"{problem} in {report_path.name}")
     if name == "struct" and (figures(run).get("generated_tokens") or 0) != STRUCT_EXPECTED_TOKENS:
         run.problems.append(f"struct generated {figures(run).get('generated_tokens')} tokens, Basalt "
                             f"{STRUCT_EXPECTED_TOKENS}: the texts differ")
@@ -232,7 +259,11 @@ def plan(args: argparse.Namespace) -> list[tuple]:
     """(suite, arm, name, seed, prompt, output tokens, temperature, max context, route trace) per run."""
     fixtures = Path(args.fixtures)
     filler = read_ids(fixtures / "prefill.ids")
-    rng = random.Random(20261024)
+    # The same case gets the same prompt in every arm: the random ids come from a generator seeded by the
+    # case, not from one that advances across arms.
+    def case_rng(name: str) -> random.Random:
+        return random.Random(f"20261024/{name}")
+
     jobs = []
     for arm in args.arms:
         if args.suite in ("community", "both"):
@@ -245,14 +276,16 @@ def plan(args: argparse.Namespace) -> list[tuple]:
                     jobs.append(("community", arm, name, seed, prompt, tokens, temperature,
                                  fitted_context(len(prompt), tokens), trace))
             for depth in COMMUNITY_PREFILL_DEPTHS:
-                prompt = filler_prompt(filler, depth, rng)
+                prompt = filler_prompt(filler, depth, case_rng(f"community/prefill{depth}"))
                 jobs.append(("community", arm, f"prefill{depth}", 0, prompt, 1, 0.0, fitted_context(len(prompt), 1),
                              False))
         if args.suite in ("chart", "both"):
             for depth in CHART_DEPTHS:
                 for temperature in (0.0, 1.0):
-                    prompt = filler_prompt(filler, depth - len(filler[0]) - len(filler[2]) - FILLER_RANDOM_IDS, rng)
-                    jobs.append(("chart", arm, f"chart{depth}-t{temperature:g}", 0, prompt, CHART_OUTPUT_TOKENS,
+                    case = f"chart{depth}-t{temperature:g}"
+                    prompt = filler_prompt(filler, depth - len(filler[0]) - len(filler[2]) - FILLER_RANDOM_IDS,
+                                           case_rng(f"chart/{case}"))
+                    jobs.append(("chart", arm, case, 0, prompt, CHART_OUTPUT_TOKENS,
                                  temperature, CHART_MAX_CONTEXT, False))
     return jobs
 
@@ -338,7 +371,7 @@ def exit_code(runs: list[Run]) -> int:
     """0 only when there were runs and each exited 0 with a measurement. A greedy struct text that differs from
     Basalt's stays a note in the report: another quantization than Basalt's gives another text, so it would fail
     every run."""
-    return 0 if runs and all(run.returncode == 0 and test_of(run.report) is not None for run in runs) else 1
+    return 0 if runs and all(run.returncode == 0 and measurement_problem(run) is None for run in runs) else 1
 
 
 if __name__ == "__main__":

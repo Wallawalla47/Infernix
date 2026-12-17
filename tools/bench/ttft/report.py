@@ -702,6 +702,16 @@ def load_campaign(path: Path) -> CampaignData:
                 }
             )
 
+    # The campaign's acceptance set decides what is a measurement: an attempt it recorded as failed (the runner
+    # exited nonzero, or a request outcome was refused) keeps its artifact as a diagnostic, but its requests must
+    # not enter the statistics, so it reads as an unconstructed run.
+    failed_sources = {item["raw"] for item in failures if isinstance(item.get("raw"), str)}
+    for run in runs:
+        if run["_source"] in failed_sources:
+            run["_campaign_rejected"] = True
+            if run.get("constructed") is True:
+                run["constructed"] = False
+                run["status"] = "rejected_by_campaign"
     return CampaignData(root, manifest, plans, runs, failures, artifact_errors)
 
 
@@ -1088,6 +1098,42 @@ def _validate_baseline(current: CampaignData, baseline: CampaignData) -> None:
             )
 
 
+def _effective_options(common: Any, profile: Any) -> dict[str, str | None] | None:
+    """A profile's effective Serve options (common arguments, then its own): `--name=value` and `--name value`
+    alike, the last assignment of an option winning; None when the manifest did not record them."""
+    if not isinstance(common, list) or not isinstance(profile, list):
+        return None
+    options: dict[str, str | None] = {}
+    tokens = [str(token) for token in (*common, *profile)]
+    index = 0
+    while index < len(tokens):
+        name, equals, value = tokens[index].partition("=")
+        if not equals and index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
+            value, index = tokens[index + 1], index + 1
+        options[name] = value if (equals or value) else None
+        index += 1
+    options.pop("--log-stats-interval-ms", None)  # the campaign sets one observation cadence for every run
+    return options
+
+
+def _profile_argument_differences(current: CampaignData, baseline: CampaignData) -> list[dict[str, Any]]:
+    """The profiles both campaigns ran whose effective Serve options differ, option by option: a matching profile
+    name does not make a changed context length or prefill chunk the same experiment."""
+    rows = []
+    for profile in sorted(set(current.manifest.get("profile_args") or {}) &
+                          set(baseline.manifest.get("profile_args") or {})):
+        now = _effective_options(current.manifest.get("common_args"), current.manifest["profile_args"][profile])
+        before = _effective_options(baseline.manifest.get("common_args"), baseline.manifest["profile_args"][profile])
+        if now is None or before is None:
+            rows.append({"profile_label": profile, "options": None})
+            continue
+        changed = {name: {"current": now.get(name), "baseline": before.get(name)}
+                   for name in sorted(now.keys() | before.keys()) if now.get(name) != before.get(name)}
+        if changed:
+            rows.append({"profile_label": profile, "options": changed})
+    return rows
+
+
 def _distribution(values: Sequence[int]) -> dict[str, int | float | None]:
     ordered = sorted(values)
     return {
@@ -1142,7 +1188,8 @@ def _phase_metrics(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             complete = bool(roles) and len(requests) == len(roles)
             timed = complete and len(starts) == len(roles) and len(ends) == len(roles)
             rows.append({
-                "case": run["case"], "sample": run["_sample"], "phase": phase,
+                "case": run["case"], "profile_label": run.get("profile_label"), "sample": run["_sample"],
+                "phase": phase, "raw": run.get("_source"),
                 "scope": "selected_client_requests", "constructed": run.get("constructed"),
                 "missing_roles": [role for role in roles if role not in by_role],
                 "duration_ns": max(ends) - min(starts) if timed else None,
@@ -1212,6 +1259,8 @@ def _stream_observations(runs: Sequence[dict[str, Any]]) -> tuple[list[dict[str,
         for request in requests:
             usage = request.get("usage", {})
             tokens = usage.get("output_tokens") if isinstance(usage, dict) else None
+            if type(tokens) is not int or tokens < 0:
+                tokens = None  # a negative or non-integral count is not a measurement: usage is missing, not -20
             diagnostics = request.get("diagnostics", unavailable_diagnostics("request_log_not_loaded"))
             counts = diagnostics.get("scheduling", {})
             server_result = diagnostics.get("result", {})
@@ -1267,7 +1316,10 @@ def _stream_observations(runs: Sequence[dict[str, Any]]) -> tuple[list[dict[str,
         limitation = notes.get("throughput_limitation")
         if run.get("constructed") is not True:
             limitation = "; ".join(filter(None, (
-                limitation, "The requested arrival graph was not constructed.",
+                limitation,
+                "The campaign rejected this attempt (runner failure or a refused request outcome); its "
+                "requests are diagnostics only." if run.get("_campaign_rejected")
+                else "The requested arrival graph was not constructed.",
             )))
         mechanism_coverage = {}
         for name in MECHANISM_COUNTERS:
@@ -1312,6 +1364,7 @@ def _stream_observations(runs: Sequence[dict[str, Any]]) -> tuple[list[dict[str,
         )
         workloads.append({
             "case": run.get("case"),
+            "profile_label": run.get("profile_label"),
             "sample": run.get("_sample"),
             "constructed": run.get("constructed"),
             "arrival_mode": notes.get("arrival_mode", "causal"),
@@ -1546,6 +1599,8 @@ def summarize_campaign(
             "checked": ["model_profile", "profile_kv_dtypes", "measurement_contract"],
             "reason": "Resource geometry, backend, Graph, observation settings and offered inputs "
                       "must be checked before treating these observed TTFT deltas as performance changes.",
+            # Effective Serve options that differ between same-named profiles (an unrecorded set has options None).
+            "profile_argument_differences": _profile_argument_differences(campaign, baseline),
         }
         rejected = _contract_rejections(campaign, baseline)
         rejected_keys = {(row["case"], row["profile_label"]) for row in rejected}

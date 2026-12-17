@@ -36,7 +36,8 @@ def stream(first: float | None, *, done: bool = True, prompt: int | None = 20000
     return idle_gap_ttft.StreamResult(first=first, total=1.0, done=done, prompt_tokens=prompt, cached_tokens=cached)
 
 
-def run_pairs(tmp_path: Path, monkeypatch, replies: list, gaps: str, probe_seconds: float = 0.0) -> list[dict]:
+def run_pairs(tmp_path: Path, monkeypatch, replies: list, gaps: str, probe_seconds: float = 0.0,
+              code: int = 0, **extra) -> list[dict]:
     clock = FakeClock()
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("word " * 20000, encoding="utf-8")
@@ -51,11 +52,10 @@ def run_pairs(tmp_path: Path, monkeypatch, replies: list, gaps: str, probe_secon
         return {"pstate": "P0", "sm_mhz": 2000.0, "watts": 50.0}
 
     monkeypatch.setattr(idle_gap_ttft, "gpu_state", probe)
-    args = Namespace(
-        seed=1, corpus=str(corpus), doc_tokens=100, question_tokens=10, gaps=gaps, url="http://x", model="m",
-        out=str(out), repeats=1, startup_seconds=1.0, gpu="0",
-    )
-    assert idle_gap_ttft.run(args) == 0
+    options = dict(seed=1, corpus=str(corpus), doc_tokens=100, question_tokens=10, gaps=gaps, url="http://x",
+                   model="m", out=str(out), repeats=1, startup_seconds=1.0, gpu="0", append=False)
+    args = Namespace(**{**options, **extra})
+    assert idle_gap_ttft.run(args) == code
     return [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
 
 
@@ -65,7 +65,7 @@ def good_pair() -> list:
 
 def test_a_seed_that_produced_no_output_is_not_a_measured_sample(tmp_path, monkeypatch) -> None:
     replies = [stream(None, done=False), stream(0.05, cached=0)] * 2  # the discarded pair, then the measured one
-    rows = run_pairs(tmp_path, monkeypatch, replies, "0")
+    rows = run_pairs(tmp_path, monkeypatch, replies, "0", code=1)
     assert len(rows) == 1 and rows[0]["ttft2"] is None and "seed" in rows[0]["rejected"]
     out = tmp_path / "arm.jsonl"
     assert idle_gap_ttft.summary([str(out)]) == 1  # no measured gap-0 pair: no baseline
@@ -73,7 +73,7 @@ def test_a_seed_that_produced_no_output_is_not_a_measured_sample(tmp_path, monke
 
 def test_a_continuation_without_a_prefix_hit_is_not_a_warm_sample(tmp_path, monkeypatch) -> None:
     replies = [stream(0.5, prompt=1000), stream(0.05, prompt=1100, cached=0)] * 2
-    rows = run_pairs(tmp_path, monkeypatch, replies, "0")
+    rows = run_pairs(tmp_path, monkeypatch, replies, "0", code=1)
     assert rows[0]["ttft2"] is None and "prefix" in rows[0]["rejected"]
 
 
@@ -90,6 +90,84 @@ def test_the_zero_gap_arm_is_not_delayed_by_the_gpu_probe(tmp_path, monkeypatch)
 def test_the_recorded_idle_time_is_the_measured_one(tmp_path, monkeypatch) -> None:
     rows = run_pairs(tmp_path, monkeypatch, good_pair() * 2, "3", probe_seconds=2.0)
     assert rows[0]["gap"] == 3.0 and rows[0]["idle_s"] == pytest.approx(4.7)  # 2.7 s wait + the 2 s probe
+
+
+def test_a_short_positive_gap_is_waited_out_but_not_probed(tmp_path, monkeypatch) -> None:
+    """RX-535: 0.25 s used to be logged as a 0.25 s gap with zero idle time."""
+    rows = run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0.25", probe_seconds=2.0)
+    assert rows[0]["gap"] == 0.25 and rows[0]["idle_s"] == pytest.approx(0.25)
+    assert rows[0]["state_phase"] == "after_request2"  # not the state request 2 found
+
+
+def test_the_state_before_request_2_is_labelled_and_a_post_request_reading_is_not_counted(
+        tmp_path, monkeypatch, capsys) -> None:
+    """DR-433."""
+    rows = run_pairs(tmp_path, monkeypatch, good_pair() * 2, "3")
+    assert rows[0]["state_phase"] == "before_request2" and rows[0]["state_idle_s"] == pytest.approx(2.7)
+    (tmp_path / "again").mkdir()
+    run_pairs(tmp_path / "again", monkeypatch, good_pair() * 2, "0")
+    assert idle_gap_ttft.summary([str(tmp_path / "arm.jsonl"), str(tmp_path / "again" / "arm.jsonl")]) == 1  # the gap-3 file has no baseline
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.split()[1:2] == ["3"] and "{'P0': 1}" in line for line in lines)
+    assert any(line.split()[1:2] == ["0"] and "{'?': 1}" in line for line in lines)
+
+
+def test_a_run_where_every_pair_was_rejected_fails_but_keeps_the_rows(tmp_path, monkeypatch, capsys) -> None:
+    """DR-906 (the rejected-pair rows are asserted by the two tests above, which now expect exit 1)."""
+    rows = run_pairs(tmp_path, monkeypatch, [stream(0.5, prompt=1000), stream(0.05, cached=None)] * 2, "0", code=1)
+    assert rows and all(row["ttft2"] is None for row in rows)
+    assert "no accepted pair at gap(s) 0 s" in capsys.readouterr().err
+
+
+def test_reruns_do_not_pool_unrelated_workloads(tmp_path, monkeypatch, capsys) -> None:
+    """DR-432."""
+    run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0")
+    with pytest.raises(SystemExit, match="already has rows"):
+        run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0")
+    with pytest.raises(SystemExit, match="another experiment"):
+        run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0", append=True, doc_tokens=200)
+    rows = run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0", append=True)
+    assert len(rows) == 2
+    # Rows of two experiments in one file are summarized apart, each with its own baseline.
+    other = dict(rows[0], experiment=dict(rows[0]["experiment"], doc_tokens=5), ttft2=0.9)
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text("\n".join(json.dumps(r) for r in [rows[0], other]) + "\n", encoding="utf-8")
+    capsys.readouterr()
+    assert idle_gap_ttft.summary([str(mixed)]) == 0
+    printed = capsys.readouterr().out
+    assert printed.count("experiment {") == 2 and "50.0" in printed and "900.0" in printed
+
+
+class FakeSse:
+    """urlopen's response: the stream's bytes, delivered one read1 at a time."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = list(chunks)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+    def read1(self, _size: int) -> bytes:
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+def test_done_counts_only_after_its_frame_is_terminated(monkeypatch) -> None:
+    """RX-536: a newline-terminated [DONE] line without the closing blank line is a truncated stream."""
+    content = b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
+    usage = b'data: {"choices": [], "usage": {"prompt_tokens": 9, "prompt_tokens_details": {"cached_tokens": 4}}}\n\n'
+
+    def read(tail: bytes) -> idle_gap_ttft.StreamResult:
+        monkeypatch.setattr(idle_gap_ttft.urllib.request, "urlopen", lambda *_a, **_k: FakeSse(
+            [content, usage + tail]))
+        return idle_gap_ttft.post_stream("http://x", {})
+
+    assert read(b"data: [DONE]\n").done is False
+    complete = read(b"data: [DONE]\n\n")
+    assert complete.done is True and complete.first is not None
+    assert (complete.prompt_tokens, complete.cached_tokens) == (9, 4)
 
 
 def test_gpu_state_reads_the_serving_gpu_among_several(monkeypatch) -> None:

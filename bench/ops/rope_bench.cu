@@ -685,6 +685,16 @@ int main(int argc, char** argv) {
     }
     try {
         const Options options = parse_options(argc, argv);
+        // The cases the dispatch below runs: the DFlash geometry only has the axes-1 pair and K forms; the 27B and 35B
+        // geometries run every selected form and axes. A selection that reaches none of them measures nothing.
+        const bool text_runs = options.text && !options.tokens.empty() &&
+                               ((options.geometryDflash && options.axes1 && (options.pair || options.single_k)) ||
+                                ((options.geometry27 || options.geometry35) && (options.axes1 || options.axes3) &&
+                                 (options.pair || options.single_q || options.single_k)));
+        const bool vision_runs = options.vision && !options.patches.empty();
+        if (!text_runs && !vision_runs) {
+            throw std::invalid_argument("the selected geometry, axes and form combination runs no case");
+        }
         DeviceContext device;
         const auto execution = device.execution_view();
         if (options.text) {

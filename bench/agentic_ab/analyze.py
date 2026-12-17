@@ -20,12 +20,17 @@ import sys
 # Every arm is compared with the control; `alt` is AB_ALT_EXE (default the treatment build) with
 # AB_ALT_EXTRA_FLAGS; AB_CONTROL_LABEL, AB_TREATMENT_LABEL and AB_ALT_LABEL rename the arms.
 ARMS = ("control", "treatment", "alt")
-LABEL = {"control": "NInfer + Windows port", "treatment": "Infernix", "alt": "Infernix, alternative"}
-SHORT = {"control": "NInfer", "treatment": "Infernix", "alt": "Infernix alt"}
+DEFAULT_LABEL = {"control": "NInfer + Windows port", "treatment": "Infernix", "alt": "Infernix, alternative"}
+DEFAULT_SHORT = {"control": "NInfer", "treatment": "Infernix", "alt": "Infernix alt"}
+LABEL = dict(DEFAULT_LABEL)
+SHORT = dict(DEFAULT_SHORT)
 
 
 def use_labels(cfg):
-    """Arm names the run set (AB_CONTROL_LABEL, AB_TREATMENT_LABEL, AB_ALT_LABEL)."""
+    """Arm names the run set (AB_CONTROL_LABEL, AB_TREATMENT_LABEL, AB_ALT_LABEL); every call starts from
+    the defaults, so a label of an earlier run never carries over."""
+    LABEL.update(DEFAULT_LABEL)
+    SHORT.update(DEFAULT_SHORT)
     for arm in ARMS:
         if cfg.get(arm + "_label"):
             LABEL[arm] = cfg[arm + "_label"]
@@ -50,16 +55,26 @@ CLASS_DOC = [
 
 
 def load_jsonl(path):
+    """The JSON records of a log. Only a last record that the file does not end after (a line without its
+    newline: a write cut off by a stop) is dropped when it cannot be read; damage anywhere else, or a
+    record that is not a JSON object, is an error naming the file and line."""
     rows = []
-    if os.path.exists(path):
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                ln = ln.strip()
-                if ln:
-                    try:
-                        rows.append(json.loads(ln))
-                    except ValueError:
-                        pass
+    if not os.path.exists(path):
+        return rows
+    with open(path, "rb") as f:
+        data = f.read()
+    cut_tail = bool(data) and not data.endswith(b"\n")
+    lines = [(n, raw.strip()) for n, raw in enumerate(data.split(b"\n"), 1) if raw.strip()]
+    for k, (n, raw) in enumerate(lines):
+        try:
+            row = json.loads(raw.decode("utf-8"))
+            if not isinstance(row, dict):
+                raise ValueError("not a JSON object")
+        except ValueError as e:   # includes UnicodeDecodeError and json.JSONDecodeError
+            if k == len(lines) - 1 and cut_tail:
+                continue
+            raise SystemExit("%s line %d is damaged (%s); the log is not trustworthy" % (path, n, e))
+        rows.append(row)
     return rows
 
 
@@ -78,18 +93,38 @@ def load_arm(run_dir, arm):
         if ev == "server_start":
             start = o
         elif ev == "request_done" and seed is not None:
+            if seed in done:
+                raise SystemExit("%s: the server logged request seed %s as done twice (a reused run "
+                                 "directory or a repeated attempt); the timings cannot be joined"
+                                 % (os.path.join(d, "request_log.jsonl"), seed))
             done[seed] = o
         elif ev in ("request_error", "request_rejected") and seed is not None:
             errs[seed] = o
         elif ev == "throughput":
             thr.append(o)
     reqs, events = [], []
+    client_seeds = set()
     for c in client:
         if "event" in c:
             events.append(c)
             continue
+        if c["seed"] in client_seeds:
+            raise SystemExit("%s: request seed %s appears twice in the client log (a reused run "
+                             "directory?)" % (os.path.join(d, "client.jsonl"), c["seed"]))
+        client_seeds.add(c["seed"])
+        # Elapsed times come from the monotonic clock the runner also records (a corrected wall clock
+        # cannot make a duration negative); the wall-clock stamps stay in the row for matching logs.
+        for k in ("send", "first", "done"):
+            if c.get("m_" + k) is not None:
+                c["t_" + k] = c["m_" + k]
+        # The end of the stream is its last model-bearing frame, not the protocol completion after it.
+        c["t_end"] = c["m_last"] if c.get("m_last") is not None else c.get("t_done")
         s = done.get(c["seed"])
         r = dict(c)
+        if s and c["cls"] != "aborted" and c.get("status", "ok") != "ok":
+            # The server finished the work but the client did not receive it: not a completed request.
+            r["server_only"] = c.get("status")
+            s = None
         r["server"] = s
         if s:
             res, t = s.get("result") or {}, s.get("timings_seconds") or {}
@@ -106,12 +141,13 @@ def load_arm(run_dir, arm):
                 # prefill timer stopped ~8 ms before Infernix's does), so only the client clock
                 # measures every engine the same way. Token counts and cache hits are the server's.
                 "ttft": (c["t_first"] - c["t_send"]) if c.get("t_first") and c.get("t_send") else None,
-                "stream_s": (c["t_done"] - c["t_first"]) if c.get("t_first") and c.get("t_done") else None,
+                "stream_s": (c["t_end"] - c["t_first"]) if c.get("t_first") and c.get("t_end") else None,
                 "spec_accepted": spec.get("accepted_tokens") or 0,
                 "spec_drafted": spec.get("drafted_tokens") or 0,
                 "ngram_accepted": spec.get("ngram_accepted_tokens") or 0,
                 "ngram_drafted": spec.get("ngram_drafted_tokens") or 0,
-                "rounds": spec.get("rounds") or 0,
+                # None: the engine reported no round count (not the same as a request of zero rounds).
+                "rounds": spec.get("rounds"),
             })
         reqs.append(r)
     build = "?"
@@ -119,7 +155,8 @@ def load_arm(run_dir, arm):
     if os.path.exists(serve_log):
         with open(serve_log, encoding="utf-8", errors="replace") as f:
             for ln in f:
-                m = re.search(r"build ([0-9a-f]{7,40})", ln)
+                # The whole build identity as the serve logs it (release tag, hash, `-dirty`), not a hash alone.
+                m = re.search(r"\bbuild (?=\S*\d)(\S+)(?: \(CUDA [^)]*\))?\s*$", ln)
                 if m:
                     build = m.group(1)
                     break
@@ -171,18 +208,27 @@ def stream_rate(rows):
                 "tokens_per_row_round": {"value": None, "lo": None, "hi": None}}
     parts = [((x["completion"] - 1), x["stream_s"], x["rounds"], x["completion"]) for x in rows]
     ratios = {"tps": (0, 1), "rounds_per_s": (2, 1), "tokens_per_row_round": (3, 2)}
+    # A request with no round count (None) is left out of the round ratios, numerator and denominator
+    # alike: a missing count is not a request that took zero rounds.
+    uses_rounds = {"rounds_per_s", "tokens_per_row_round"}
     samples = {k: [] for k in ratios}
     rng = random.Random(0)
+
+    def of(k, group):
+        return [p for p in group if k not in uses_rounds or p[2] is not None]
+
     for _ in range(BOOTSTRAP_RESAMPLES if len(parts) >= BOOTSTRAP_MIN_BLOCKS else 0):
         drawn = [parts[rng.randrange(len(parts))] for _ in parts]
         for k, (num, den) in ratios.items():
-            den_sum = sum(p[den] for p in drawn)
+            use = of(k, drawn)
+            den_sum = sum(p[den] for p in use)
             if den_sum:
-                samples[k].append(sum(p[num] for p in drawn) / den_sum)
+                samples[k].append(sum(p[num] for p in use) / den_sum)
     out = {"n": len(parts), "seconds": sum(p[1] for p in parts)}
     for k, (num, den) in ratios.items():
-        total = sum(p[den] for p in parts)
-        out[k] = {"value": sum(p[num] for p in parts) / total if total else None,
+        use = of(k, parts)
+        total = sum(p[den] for p in use)
+        out[k] = {"value": sum(p[num] for p in use) / total if total else None,
                   "lo": pct(samples[k], 0.025), "hi": pct(samples[k], 0.975)}
     return out
 
@@ -195,9 +241,9 @@ def decode_metrics(A, rows):
     least one request was streaming, at the batching the run produced."""
     spans = in_flight(A)
     streams = [x for x in rows if x.get("stream_s") and x["stream_s"] > 0 and x["completion"] > 1]
-    one = [x for x in streams if alone_while(spans, x["seed"], x["t_first"], x["t_done"])]
+    one = [x for x in streams if alone_while(spans, x["seed"], x["t_first"], x["t_end"])]
     union, cur = 0.0, None
-    for t0, t1 in sorted((x["t_first"], x["t_done"]) for x in streams):
+    for t0, t1 in sorted((x["t_first"], x["t_end"]) for x in streams):
         if cur and t0 <= cur[1]:
             cur[1] = max(cur[1], t1)
         else:
@@ -247,6 +293,45 @@ def request_intervals(rows):
             if v is not None:
                 samples[k].append(v)
     return {k: (pct(v, 0.025), pct(v, 0.975)) for k, v in samples.items() if v}
+
+
+def matched_cold_seeds(A, arms):
+    """Seeds of the requests with no cache hit and a real prefill in EVERY arm, with no other request in
+    flight in every arm from their send to their first token (their client TTFT is then prefill)."""
+    served = [{r["seed"]: r for r in A[a]["requests"] if r.get("server")} for a in arms]
+    spans = {a: in_flight(A[a]) for a in arms}
+    return {s for s in served[0]
+            if all(s in d and d[s]["hit"] == 0 and d[s]["computed"] >= 4096 and d[s]["ttft"]
+                   and alone_while(spans[a], s, d[s]["t_send"], d[s]["t_first"])
+                   for a, d in zip(arms, served))}
+
+
+def planned_seeds(run_dir):
+    """Every request seed of the run's plan (plan.json), or None when the plan was not kept."""
+    path = os.path.join(run_dir, "plan.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        plan = json.load(f)
+    return {s[k] for a in plan["actors"] for s in a["steps"] for k in ("seed", "abort_seed") if k in s}
+
+
+def request_identity_problems(A, arms, run_dir):
+    """Validity warnings when the arms did not send the same requests: a shortened client log would
+    otherwise drop the requests that never reach the join instead of counting them as incomplete."""
+    seeds = {a: {r["seed"] for r in A[a]["requests"]} for a in arms}
+    planned = planned_seeds(run_dir)
+    problems = []
+    for a in arms:
+        if planned is not None and seeds[a] != planned:
+            problems.append("%s: client log has %d of the plan's %d request seeds (missing %d, unplanned %d)"
+                            % (a, len(seeds[a] & planned), len(planned), len(planned - seeds[a]),
+                               len(seeds[a] - planned)))
+        elif planned is None and a != arms[0] and seeds[a] != seeds[arms[0]]:
+            problems.append("%s: sent %d request seeds, %s sent %d (%d seeds differ)"
+                            % (a, len(seeds[a]), arms[0], len(seeds[arms[0]]),
+                               len(seeds[a] ^ seeds[arms[0]])))
+    return problems
 
 
 def metrics(A, cold_seeds):
@@ -646,6 +731,19 @@ def flag_str(flags):
                     for n, v in flags)
 
 
+# The settings that define which comparison a run is: runs differing in any of them are different
+# experiments and cannot be pooled under one label.
+POOLING_KEYS = ("model", "control_model", "max_context", "scale", "corpus_commit", "control_kind",
+                "treatment_exe", "control_exe", "alt_exe", "treatment_flags", "control_flags",
+                "alt_flags", "alt_extra_flags", "sampling", "agent_max_tokens",
+                "control_label", "treatment_label", "alt_label")
+
+
+def pooling_differences(configs):
+    """The POOLING_KEYS whose values differ between the runs' configs."""
+    return [k for k in POOLING_KEYS if len({json.dumps(c.get(k), sort_keys=True) for c in configs}) > 1]
+
+
 def aggregate(out_dir, run_dirs):
     """One report over runs of the same arms with different workload seeds.
 
@@ -662,6 +760,13 @@ def aggregate(out_dir, run_dirs):
     if arms[:1] != ["control"] or len(arms) < 2:
         raise SystemExit("aggregate needs a control arm and one other arm in every run")
     seeds = [s["config"]["seed"] for _, s in runs]
+    if len(set(seeds)) != len(seeds):
+        raise SystemExit("aggregate needs distinct workload seeds (a copy of one run is not another "
+                         "observation); got %s" % seeds)
+    differing = pooling_differences([s["config"] for _, s in runs])
+    if differing:
+        raise SystemExit("aggregate pools only runs of one comparison; these settings differ between "
+                         "the runs: %s" % ", ".join(differing))
     L = ["# Agentic A/B over %d workload seeds: %s\n" % (len(runs), " vs ".join(LABEL[a] for a in arms)),
          "Runs: %s\n" % ", ".join("seed %d `%s`" % (seed, d) for seed, (d, _) in zip(seeds, runs))]
     first = runs[0][1]
@@ -730,14 +835,11 @@ def main(argv):
     if arms[:1] != ["control"] or len(arms) < 2:
         raise SystemExit("%s needs a control arm and at least one other arm" % run_dir)
     A = {a: load_arm(run_dir, a) for a in arms}
-    # Matched cold set: requests with no cache hit and a real prefill in EVERY arm, sent while no other
-    # request was in flight in every arm, so their client TTFT is prefill (no queueing behind others).
-    served = [{r["seed"]: r for r in A[a]["requests"] if r.get("server")} for a in arms]
-    spans = {a: in_flight(A[a]) for a in arms}
-    cold = {s for s in served[0]
-            if all(s in d and d[s]["hit"] == 0 and d[s]["computed"] >= 4096 and d[s]["ttft"]
-                   and alone_while(spans[a], s, d[s]["t_send"], d[s]["t_send"] + 1e-6)
-                   for a, d in zip(arms, served))}
+    # Matched cold set: requests with no cache hit and a real prefill in EVERY arm, with no other
+    # request in flight in every arm from their send to their first token, so their client TTFT is
+    # prefill (no queueing behind others and no other request's work inside the interval).
+    cold = matched_cold_seeds(A, arms)
+    mismatched = request_identity_problems(A, arms, run_dir)
     ms = {a: metrics(A[a], cold) for a in arms}
     summary = dict({"config": cfg, "cold_seeds": sorted(cold)}, **ms)
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
@@ -778,6 +880,11 @@ def main(argv):
         if ms[a]["context_guards"]:
             problems.append("%s: the client context guard fired %d time(s)"
                             % (a, ms[a]["context_guards"]))
+        client_failed = sum(1 for r in A[a]["requests"] if r.get("server_only"))
+        if client_failed:
+            problems.append("%s: %d request(s) completed on the server but failed at the client (counted "
+                            "as failed, not measured)" % (a, client_failed))
+    problems += mismatched
     if problems:
         L.append("**Validity warnings:** " + "; ".join(problems) + "\n")
 

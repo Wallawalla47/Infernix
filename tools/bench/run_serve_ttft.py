@@ -132,9 +132,13 @@ def _externalize_media(value: Any, directory: Path) -> Any:
         encoded = value.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
         destination = directory / f"{digest}.data-url"
-        if not destination.exists():
+        # A file left by an interrupted earlier run carries the digest in its name but not its bytes: reuse
+        # it only if it hashes to that digest, otherwise publish the complete data URL over it atomically.
+        if not destination.is_file() or hashlib.sha256(destination.read_bytes()).hexdigest() != digest:
             directory.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(encoded)
+            pending = destination.with_name(destination.name + f".tmp-{os.getpid()}")
+            pending.write_bytes(encoded)
+            os.replace(pending, destination)
         return {"type": "data_url_file", "encoding": "utf-8",
                 "path": f"{directory.name}/{destination.name}", "sha256": digest}
     if isinstance(value, dict):
@@ -155,7 +159,22 @@ def _write(path: Path, value: dict[str, object]) -> None:
             for request in value.get("requests", [])
         ],
     }
-    path.write_text(json.dumps(stored, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending = path.with_name(path.name + f".tmp-{os.getpid()}")
+    try:
+        pending.write_text(json.dumps(stored, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _log_aliases(output: Path, log: Path) -> bool:
+    """Whether writing `output` would overwrite the request log or one of the rotated segments (`LOG.N`) the
+    report reads."""
+    output, log = output.expanduser().resolve(), log.expanduser().resolve()
+    if output == log:
+        return True
+    return output.parent == log.parent and output.name.startswith(log.name + ".") \
+        and output.name[len(log.name) + 1:].isascii() and output.name[len(log.name) + 1:].isdigit()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -173,6 +192,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
+    if args.request_log_jsonl is not None and _log_aliases(args.output, args.request_log_jsonl):
+        parser.error("--output is the request log (or one of its rotated segments): the report would erase "
+                     "the evidence it reads")
 
     definition = get_case(args.case)
     api_key = os.environ.get(args.api_key_env) if args.api_key_env else None

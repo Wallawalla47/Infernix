@@ -42,10 +42,20 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True).stdout
 
 
-def renamed_identifier(text):
-    # Names on include and import lines belong to other files.
+C_LEXEMES = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", re.S)
+PY_LEXEMES = re.compile(
+    r'''\#[^\n]*|\"\"\".*?\"\"\"|\'\'\'.*?\'\'\'|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*\'''', re.S)
+
+
+def code_only(text, python):
+    """The text with comments and string literals blanked: only lexical code identifiers remain."""
+    return (PY_LEXEMES if python else C_LEXEMES).sub(" ", text)
+
+
+def renamed_identifier(text, python=False):
+    # Names on include and import lines belong to other files; prose in comments and strings is not code.
     body = "\n".join(
-        line for line in text.splitlines()
+        line for line in code_only(text, python).splitlines()
         if not line.lstrip().startswith(("#include", "import ", "from "))
     )
     counts = collections.Counter(IDENTIFIER.findall(body))
@@ -77,7 +87,8 @@ def main():
         except UnicodeDecodeError:
             continue
         text = text.replace("\r\n", "\n")
-        if low <= len(text) <= high and "<<<END>>>" not in text and renamed_identifier(text):
+        if low <= len(text) <= high and "<<<END>>>" not in text \
+                and renamed_identifier(text, path.endswith(".py")):
             eligible.append((path, text))
     if len(eligible) < count:
         sys.exit(f"only {len(eligible)} eligible files at {commit}")
@@ -85,7 +96,7 @@ def main():
     with open(out, "w", encoding="utf-8", newline="\n") as file:
         for i in range(count):
             path, text = eligible[int(i * step)]
-            old = renamed_identifier(text)
+            old = renamed_identifier(text, path.endswith(".py"))
             new = old + "_next"
             mark = COMMENT[path[path.rfind("."):]]
             file.write(f"{mark} ===== {path} =====\n{text.rstrip()}\n\n")

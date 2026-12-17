@@ -4,6 +4,7 @@
 // L2-resident, as the forward's are.
 
 #include "infernix/ops/inkling2_visit.h"
+#include "bench_io.h"
 #include "ops/common/canonical_math.h"
 
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <random>
 #include <string>
@@ -90,14 +92,20 @@ double time_graph(const std::function<void(cudaStream_t)>& launch, cudaStream_t 
 
 int main(int argc, char** argv) {
     int T = 1, repeat = 30;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--columns" && i + 1 < argc) { T = std::atoi(argv[++i]); }
-        else if (arg == "--repeat" && i + 1 < argc) { repeat = std::atoi(argv[++i]); }
-        else {
-            std::fprintf(stderr, "usage: %s [--columns T] [--repeat N]\n", argv[0]);
-            return 2;
+    // Validated before any device work: a zero or malformed count would leave no timing to take the median of.
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--columns" && i + 1 < argc) { T = static_cast<int>(bench_io::parse_count(argv[++i], "--columns", 1, 4096)); }
+            else if (arg == "--repeat" && i + 1 < argc) { repeat = static_cast<int>(bench_io::parse_count(argv[++i], "--repeat", 1, 1U << 20)); }
+            else {
+                std::fprintf(stderr, "usage: %s [--columns T] [--repeat N]\n", argv[0]);
+                return 2;
+            }
         }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s: %s\n", argv[0], error.what());
+        return 2;
     }
     cudaStream_t stream = nullptr;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");

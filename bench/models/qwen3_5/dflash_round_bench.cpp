@@ -1,5 +1,6 @@
 #include "runtime/engine/model_instance.h"
 
+#include "bench_io.h"
 #include "core/device.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
@@ -328,8 +329,8 @@ int run(const Options& options) {
         mean_licensed_per_batch / static_cast<double>(options.batch_size);
 
     std::cout << "format,infernix_qwen3_5_dflash_round_bench_v3\n";
-    std::cout << "artifact," << options.artifact.string() << '\n';
-    std::cout << "device," << device.props.name << '\n';
+    std::cout << "artifact," << bench_io::csv_field(options.artifact.string()) << '\n';
+    std::cout << "device," << bench_io::csv_field(device.props.name) << '\n';
     std::cout << "context_tokens," << options.context_tokens << '\n';
     std::cout << "draft_tokens," << options.draft_tokens << '\n';
     std::cout << "batch_size," << options.batch_size << '\n';

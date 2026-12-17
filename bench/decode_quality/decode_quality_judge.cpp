@@ -35,8 +35,13 @@
 
 #include "infernix/engine.h"
 
+#include "bench_io.h"
+#include "decode_quality_file.h"
+#include "decode_quality_report.h"
+
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -48,27 +53,8 @@
 
 namespace {
 
-struct Segment {
-    std::size_t offset          = 0;
-    std::uint32_t prompt_tokens = 0;
-    std::vector<infernix::TokenId> generated;
-};
-
-std::vector<Segment> read_generation(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) { throw std::runtime_error("cannot read " + path); }
-    std::vector<Segment> segments;
-    std::string line;
-    while (std::getline(in, line)) {
-        std::istringstream fields(line);
-        Segment segment;
-        if (!(fields >> segment.offset >> segment.prompt_tokens)) { continue; }
-        infernix::TokenId id = 0;
-        while (fields >> id) { segment.generated.push_back(id); }
-        segments.push_back(std::move(segment));
-    }
-    return segments;
-}
+using Segment = decode_quality::Segment<infernix::TokenId>;
+using File    = decode_quality::File<infernix::TokenId>;
 
 struct SegmentScore {
     std::uint64_t tokens = 0;
@@ -115,10 +101,20 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        if (!report_path.empty()) {
+            std::vector<std::filesystem::path> inputs{argv[1], argv[2], ngram_volume};
+            for (int i = 3; i < argc; ++i) { inputs.emplace_back(argv[i]); }
+            bench_io::refuse_alias(report_path, inputs, "report");
+        }
         std::vector<std::vector<Segment>> runs;
         std::uint32_t longest = 0;
+        std::vector<File> files;
         for (int i = 3; i < argc; ++i) {
-            runs.push_back(read_generation(argv[i]));
+            files.push_back(decode_quality::read_generation<infernix::TokenId>(argv[i]));
+            decode_quality::require_greedy(argv[i], files.back());
+            // The files of one comparison hold the same prompts, in the same order.
+            if (files.size() > 1) { decode_quality::require_same_segments(argv[3], files.front(), argv[i], files.back()); }
+            runs.push_back(files.back().segments);
             for (const Segment& segment : runs.back()) {
                 longest = std::max(longest,
                                    segment.prompt_tokens +
@@ -146,11 +142,8 @@ int main(int argc, char** argv) {
         // `--prompts`: each prompt record tokenized on its own, as the generator does.
         std::vector<std::vector<infernix::TokenId>> records;
         if (prompt_records) {
-            const std::string all = text.str();
-            const std::string end = "\n<<<END>>>\n";
-            for (std::size_t begin = 0, at = all.find(end); at != std::string::npos;
-                 begin = at + end.size(), at = all.find(end, begin)) {
-                records.push_back(engine.tokenize_text(std::string_view(all).substr(begin, at - begin)));
+            for (const std::string& record : decode_quality::prompt_records(text.str())) {
+                records.push_back(engine.tokenize_text(record));
             }
         }
         const std::vector<infernix::TokenId> tokens =
@@ -183,6 +176,12 @@ int main(int argc, char** argv) {
                     sequence.assign(tokens.begin() + static_cast<std::ptrdiff_t>(segment.offset),
                                     tokens.begin() +
                                         static_cast<std::ptrdiff_t>(segment.offset + segment.prompt_tokens));
+                }
+                // The prompt rebuilt from the corpus must be the one the generator continued, not another of its length.
+                if (!files[run].legacy && decode_quality::prompt_digest(sequence, 0, sequence.size()) != segment.prompt_digest) {
+                    throw std::runtime_error(std::string(argv[3 + run]) + " segment " + std::to_string(scores[run].size() - 1) +
+                                             ": its prompt differs from the corpus's tokens at that place (same length, other "
+                                             "content): was it the same corpus, prompt file and artifact tokenizer?");
                 }
                 sequence.insert(sequence.end(), segment.generated.begin(), segment.generated.end());
                 const infernix::ScoreResult scored =
@@ -242,31 +241,21 @@ int main(int argc, char** argv) {
             }
         }
         if (!report_path.empty()) {
-            std::ofstream report(report_path);
-            if (!report) { throw std::runtime_error("cannot write " + report_path); }
-            report << std::setprecision(17) << "{\"reference\": \""
-                   << (stored ? "stored_activations" : default_route ? "default_route" : "lossless")
-                   << "\", \"runs\": [";
+            // Built with the JSON library (a file name may hold any character a path can) and published only when the
+            // whole report was written, flushed and closed without error.
+            std::vector<decode_quality::ReportRun> report_runs;
             for (std::size_t run = 0; run < runs.size(); ++run) {
-                // Generation files are paths the user chose; JSON-escape the two characters a
-                // Windows path may hold that JSON reserves.
-                std::string name;
-                for (const char c : std::string(argv[3 + run])) {
-                    if (c == '\\' || c == '"') { name.push_back('\\'); }
-                    name.push_back(c);
-                }
-                report << (run ? ", " : "") << "{\"file\": \"" << name << "\", \"segments\": [";
+                decode_quality::ReportRun& entry = report_runs.emplace_back();
+                entry.file                       = argv[3 + run];
                 for (std::size_t s = 0; s < scores[run].size(); ++s) {
                     const SegmentScore& score = scores[run][s];
-                    report << (s ? ", " : "") << "{\"offset\": " << runs[run][s].offset
-                           << ", \"tokens\": " << score.tokens << ", \"agree\": " << score.agree
-                           << ", \"logprob\": " << score.logprob << ", \"regret\": " << score.regret
-                           << '}';
+                    entry.segments.push_back({.offset = runs[run][s].offset, .tokens = score.tokens, .agree = score.agree,
+                                              .logprob = score.logprob, .regret = score.regret});
                 }
-                report << "]}";
             }
-            report << "]}\n";
-            if (!report) { throw std::runtime_error("cannot write " + report_path); }
+            decode_quality::write_report(
+                report_path, decode_quality::build_report(stored ? "stored_activations" : default_route ? "default_route" : "lossless",
+                                                          report_runs));
         }
         return 0;
     } catch (const std::exception& error) {

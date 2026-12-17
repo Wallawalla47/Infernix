@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -502,16 +503,35 @@ public:
                                            value_record, gate_record, out, stream, route);
     }
 
+    // Zeroes what a record launch writes (the output and the persistent key/value/gate records), so that a form
+    // that does not write something cannot pass on another form's earlier values.
+    void clear_outputs() {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        key_record_.fill(0);
+        value_record_.fill(0);
+        gate_record_.fill(0);
+        record_out_.fill(0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
     // FNV-1a over the outputs' bytes, to compare two forms' bits across runs.
-    [[nodiscard]] std::uint64_t output_hash() const {
-        std::vector<std::uint8_t> bytes(record_out_.bytes);
-        record_out_.copy_to_host(bytes.data(), bytes.size());
+    [[nodiscard]] std::uint64_t output_hash() const { return hash_of({&record_out_}); }
+
+    // FNV-1a over the persistent key/value/gate records a later replay reads: a wrong record that leaves the output
+    // right still changes it.
+    [[nodiscard]] std::uint64_t records_hash() const { return hash_of({&key_record_, &value_record_, &gate_record_}); }
+
+private:
+    [[nodiscard]] static std::uint64_t hash_of(std::initializer_list<const DeviceBuffer*> buffers) {
         std::uint64_t hash = 1469598103934665603ULL;
-        for (const std::uint8_t byte : bytes) { hash = (hash ^ byte) * 1099511628211ULL; }
+        for (const DeviceBuffer* buffer : buffers) {
+            std::vector<std::uint8_t> bytes(buffer->bytes);
+            buffer->copy_to_host(bytes.data(), bytes.size());
+            for (const std::uint8_t byte : bytes) { hash = (hash ^ byte) * 1099511628211ULL; }
+        }
         return hash;
     }
 
-private:
     [[nodiscard]] static float scale() { return 1.0F / std::sqrt(128.0F); }
 
     [[nodiscard]] std::size_t qk_elements() const {
@@ -650,16 +670,20 @@ void run_tree_point(const Profile& profile, std::int32_t width, std::int32_t bat
                     const Options& options) {
     RecurrentResources resources(profile, width, batch, ValidSelection::Dense);
     for (const auto route : {ops::GdnTreeRecordRoute::Walk, ops::GdnTreeRecordRoute::ClosedForm}) {
+        // The output and the records are zeroed first, so a form that leaves something unwritten does not show the
+        // other form's values.
+        resources.clear_outputs();
         const Measurement measurement =
             measure_component([&](cudaStream_t stream) { resources.launch_tree(stream, route); }, flush,
                               options.warmup, options.repeat);
         CUDA_CHECK(cudaDeviceSynchronize());
         std::printf("component=tree form=%-6s profile=%-8s T=%2d B=%d gpu_warm=%8.2f us gpu_cold=%8.2f us "
-                    "host_submit=%7.2f us per_round_all_layers_cold=%8.1f us out=%016llx\n",
+                    "host_submit=%7.2f us per_round_all_layers_cold=%8.1f us out=%016llx records=%016llx\n",
                     route == ops::GdnTreeRecordRoute::Walk ? "walk" : "closed", profile.name, width, batch,
                     measurement.warm.median_us, measurement.cold.median_us, measurement.host_median_us,
                     measurement.cold.median_us * profile.layers,
-                    static_cast<unsigned long long>(resources.output_hash()));
+                    static_cast<unsigned long long>(resources.output_hash()),
+                    static_cast<unsigned long long>(resources.records_hash()));
     }
 }
 

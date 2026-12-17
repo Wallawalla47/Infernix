@@ -531,6 +531,14 @@ def validate_server_start(event: dict[str, Any], spec: RunSpec, device: int) -> 
     return server_instance_id, prefill_signature
 
 
+def seconds_value(source: Any, key: str) -> float:
+    """A logged duration: a real number (not a Boolean or a string), finite and not negative."""
+    value = source[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{key} is {value!r}, not a finite non-negative number")
+    return float(value)
+
+
 def safe_ratio(numerator: float, denominator: float) -> float | None:
     if denominator <= 0.0:
         return None
@@ -573,28 +581,28 @@ def build_result_record(
     try:
         prompt_tokens = int(result["prompt_tokens"])
         completion_tokens = int(result["completion_tokens"])
-        prepare_seconds = float(timings["prepare"])
-        vision_seconds = float(timings["vision"])
-        prefill_seconds = float(timings["prefill"])
-        ttft_seconds = float(timings["ttft"])
-        decode_seconds = float(timings["decode"])
-        total_seconds = float(timings["total"])
+        prepare_seconds = seconds_value(timings, "prepare")
+        vision_seconds = seconds_value(timings, "vision")
+        prefill_seconds = seconds_value(timings, "prefill")
+        ttft_seconds = seconds_value(timings, "ttft")
+        decode_seconds = seconds_value(timings, "decode")
+        total_seconds = seconds_value(timings, "total")
         backend = str(speculative["backend"])
         speculative_rounds = int(speculative["rounds"])
         drafted_tokens = int(speculative["drafted_tokens"])
         accepted_tokens = int(speculative["accepted_tokens"])
         fallback_steps = int(speculative["fallback_steps"])
-        queue_wait_seconds = float(engine_timing["queue_wait_seconds"])
-        engine_boundary_exposed_seconds = float(host_exposed["engine_boundary"])
-        program_submit_exposed_seconds = float(host_exposed["program_submit"])
-        program_post_exposed_seconds = float(host_exposed["program_post"])
-        engine_commit_output_exposed_seconds = float(host_exposed["engine_commit_output"])
-        engine_maintenance_exposed_seconds = float(host_exposed["engine_maintenance"])
-        engine_host_exposed_seconds = float(host_exposed["total"])
-        device_wait_exposed_seconds = float(engine_timing["device_wait_exposed_seconds"])
-        decode_host_exposed_seconds = float(decode_engine["host_exposed_seconds"])
-        decode_device_wait_exposed_seconds = float(
-            decode_engine["device_wait_exposed_seconds"]
+        queue_wait_seconds = seconds_value(engine_timing, "queue_wait_seconds")
+        engine_boundary_exposed_seconds = seconds_value(host_exposed, "engine_boundary")
+        program_submit_exposed_seconds = seconds_value(host_exposed, "program_submit")
+        program_post_exposed_seconds = seconds_value(host_exposed, "program_post")
+        engine_commit_output_exposed_seconds = seconds_value(host_exposed, "engine_commit_output")
+        engine_maintenance_exposed_seconds = seconds_value(host_exposed, "engine_maintenance")
+        engine_host_exposed_seconds = seconds_value(host_exposed, "total")
+        device_wait_exposed_seconds = seconds_value(engine_timing, "device_wait_exposed_seconds")
+        decode_host_exposed_seconds = seconds_value(decode_engine, "host_exposed_seconds")
+        decode_device_wait_exposed_seconds = seconds_value(
+            decode_engine, "device_wait_exposed_seconds"
         )
         decode_rounds = int(decode_engine["rounds"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -616,6 +624,25 @@ def build_result_record(
         raise CampaignError(
             f"request_done speculative backend {backend!r} != "
             f"{spec.speculative_backend!r}"
+        )
+
+    # The response must be a complete Chat Completions envelope for this request, and the response the server
+    # logged for it: a usage-only object is not a generation.
+    choices = response.get("choices")
+    if (
+        not isinstance(response.get("id"), str)
+        or not response["id"]
+        or response.get("model") != spec.model_id
+        or not isinstance(choices, list)
+        or not choices
+        or not isinstance(choices[0], dict)
+        or not isinstance(choices[0].get("message"), dict)
+    ):
+        raise CampaignError("HTTP response is not a complete Chat Completions response for the request")
+    if request.get("response_id") != response["id"]:
+        raise CampaignError(
+            f"HTTP response id {response['id']!r} differs from request_done response_id "
+            f"{request.get('response_id')!r}"
         )
 
     usage = response.get("usage", {})
@@ -728,6 +755,13 @@ def load_existing_records(
                         f"{path}:{line_number}: unexpected record identity {identity!r}"
                     )
                 key = record_key(record)
+                for name, value in (record.get("metrics") or {}).items():
+                    if value is not None and (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float, str))
+                        or (isinstance(value, float) and not math.isfinite(value))
+                    ):
+                        raise CampaignError(f"{path}:{line_number}: metric {name!r} is {value!r}")
                 if key not in expected_specs:
                     raise CampaignError(f"{path}:{line_number}: result is outside this campaign")
                 if key in records:
@@ -747,8 +781,20 @@ def load_existing_records(
     return records
 
 
+def end_open_line(path: Path) -> None:
+    """Before appending: a last record that was written complete but without its newline gets it, so the next
+    record starts a line of its own instead of extending that one. (load_existing_records has already refused a
+    last line that is not a complete JSON record.)"""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("rb+") as handle:
+        handle.seek(-1, os.SEEK_END)
+        if handle.read(1) != b"\n":
+            handle.write(b"\n")
+
+
 def append_record(handle: Any, record: dict[str, Any]) -> None:
-    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
     handle.flush()
     os.fsync(handle.fileno())
 
@@ -848,6 +894,22 @@ def run_block(
     with RunningServer(command, "127.0.0.1", port, server_log) as server:
         server_start = server.wait_until_ready()
         server_instance_id, prefill_signature = validate_server_start(server_start, first, device)
+        # Earlier results of this target were measured on an artifact with its own signature and size: a file
+        # replaced at the same path is another model, and its rows must not be combined with them.
+        artifact_bytes = server_start.get("artifact", {}).get("size_bytes")
+        changed = sorted({
+            f"{record.get('prefill_signature')} / {record.get('artifact_size_bytes')} bytes"
+            for record in records.values()
+            if record["target"] == first.target and (
+                record.get("prefill_signature") != prefill_signature
+                or record.get("artifact_size_bytes", artifact_bytes) != artifact_bytes)
+        })
+        if changed:
+            raise CampaignError(
+                f"artifact {first.artifact} now has prefill_signature {prefill_signature!r} and "
+                f"{artifact_bytes} bytes, but the existing results of {first.target} were measured with "
+                f"{', '.join(changed)}: use a new output directory"
+            )
 
         connection = http.client.HTTPConnection(
             "127.0.0.1", port, timeout=REQUEST_TIMEOUT_SECONDS
@@ -871,6 +933,7 @@ def run_block(
                     )
                 last_request_id = request_id
                 record = build_result_record(spec, prefill_signature, payload, response, request_done)
+                record["artifact_size_bytes"] = artifact_bytes
                 append_record(run_handle, record)
                 records[spec.key] = record
                 completed = completed_before_block + block_index
@@ -1286,6 +1349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_path = output_dir / "run.jsonl"
     records = load_existing_records(run_path, expected_specs)
     print(f"resume state: {len(records)}/{total} formal request(s) complete", flush=True)
+    end_open_line(run_path)
 
     with run_path.open("a", encoding="utf-8") as run_handle:
         for target, _ in artifacts:

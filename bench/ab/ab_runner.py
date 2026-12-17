@@ -289,6 +289,8 @@ def smoke(model_id):
 
 
 def replay(model_id, groups):
+    """Sends every group; returns the ids of the requests whose HTTP call failed."""
+    failed = []
     for g_i, group in enumerate(groups):
         log("group %d: %d request(s) -> %s" % (g_i, len(group), [r["id"] for r in group]))
         with ThreadPoolExecutor(max_workers=2) as ex:
@@ -301,8 +303,29 @@ def replay(model_id, groups):
                     wall = futs[rid].result()
                     log("  req %d done in %.1fs (client wall)" % (rid, wall))
                 except Exception as e:
+                    failed.append(rid)
                     log("  req %d ERROR: %s" % (rid, e))
         time.sleep(2)
+    return failed
+
+
+def coverage_problems(arm, parsed, expected, client_failed):
+    """Reasons an arm's measurement does not cover the whole workload (empty when it does): the
+    requests the client could not complete, the requests the server rejected, cancelled or never
+    logged."""
+    agg = parsed["aggregates"]
+    problems = []
+    if client_failed:
+        problems.append("%s: %d request(s) failed at the client (ids %s)" % (arm, len(client_failed), client_failed))
+    if agg.get("n_errors"):
+        problems.append("%s: %d request(s) rejected or errored in the server log" % (arm, agg["n_errors"]))
+    if agg.get("n_cancelled"):
+        problems.append("%s: %d request(s) were cancelled" % (arm, agg["n_cancelled"]))
+    seen = agg.get("n_requests", 0)
+    if seen != expected:
+        problems.append("%s: the request log holds %d completed request(s), the workload has %d"
+                        % (arm, seen, expected))
+    return problems
 
 
 def group_ids(group):
@@ -320,8 +343,9 @@ def parse_arm_log(path):
     """Parse a serve request-log.jsonl (same schema as log.json). Return per-request rows + aggregates."""
     rows = []
     errors = []
+    cancelled = []
     if not os.path.exists(path):
-        return {"requests": rows, "errors": errors, "aggregates": {}}
+        return {"requests": rows, "errors": errors, "cancelled": cancelled, "aggregates": {}}
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for ln in f:
             ln = ln.strip()
@@ -342,22 +366,30 @@ def parse_arm_log(path):
             req = o.get("request") or {}
             if (req.get("message_count") or 0) <= 1:
                 continue  # the runner's smoke request is not part of the workload
+            if res.get("finish_reason") == "cancelled":
+                # A cancelled generation is its own outcome, not a completed request: its timings are
+                # not evidence of the engine's speed, and the workload did not apply fully.
+                cancelled.append(req.get("request_id"))
+                continue
             prefill_s = t.get("prefill")
             decode_s = t.get("decode")
             prompt_tok = res.get("prompt_tokens")
             comp_tok = res.get("completion_tokens")
+            # The decode interval starts at the first output token, which the prefill produced: only the
+            # tokens after it were decoded in that time.
+            decode_tok = max(0, comp_tok - 1) if comp_tok else None
             ttft = t.get("ttft")
             # Over the tokens the prefill computed, as serve's prefill_tok_s: a prefix-cache hit's tokens took no prefill
             # time (CU-20). Records without the field count the whole prompt.
             computed_tok = res.get("computed_prefill_tokens")
             prefill_tok = computed_tok if computed_tok is not None else prompt_tok
             prefill_tps = (prefill_tok / prefill_s) if (prefill_s and prefill_tok) else None
-            output_tps = (comp_tok / decode_s) if (decode_s and comp_tok) else None
+            output_tps = (decode_tok / decode_s) if (decode_s and decode_tok) else None
             rows.append({
                 "request_id": req.get("request_id"),
                 "ttft_s": ttft, "prefill_s": prefill_s, "decode_s": decode_s,
                 "total_s": t.get("total"),
-                "prompt_tokens": prompt_tok, "completion_tokens": comp_tok,
+                "prompt_tokens": prompt_tok, "completion_tokens": comp_tok, "decode_tokens": decode_tok,
                 "computed_prefill_tokens": res.get("computed_prefill_tokens"),
                 "prefill_tps": prefill_tps, "output_tps": output_tps,
                 "cache_hit_tokens": res.get("prefix_cache_hit_tokens", 0),
@@ -383,9 +415,15 @@ def parse_arm_log(path):
     #  output_tps_overall  = total completion tokens / total decode wall time
     total_prefill_s = sum(r["prefill_s"] or 0 for r in rows)
     total_decode_s = sum(r["decode_s"] or 0 for r in rows)
+    total_decode_tok = sum(r["decode_tokens"] or 0 for r in rows)
     total_computed = sum(r["computed_prefill_tokens"] or 0 for r in rows)
     prefill_compute_tps = total_computed / total_prefill_s if total_prefill_s > 0 else None
-    output_tps_overall = total_comp / total_decode_s if total_decode_s > 0 else None
+    # Decode rate: the tokens decoded after each request's first, over the decode wall time.
+    output_tps_overall = total_decode_tok / total_decode_s if total_decode_s > 0 else None
+    # Whole-response rate: every completion token (the prefill-produced first one included) over the
+    # request's total time.
+    total_wall_s = sum(r["total_s"] or 0 for r in rows)
+    response_tps_overall = total_comp / total_wall_s if total_wall_s > 0 else None
     # Cache-hit stats by reuse path (e.g. root / private_endpoint / shared_stable_prefix / ...).
     path_stats = {}
     for r in rows:
@@ -395,7 +433,7 @@ def parse_arm_log(path):
         d["hit_tokens"] += r["cache_hit_tokens"] or 0
         d["prompt_tokens"] += r["prompt_tokens"] or 0
     aggregates = {
-        "n_requests": len(rows), "n_errors": len(errors),
+        "n_requests": len(rows), "n_errors": len(errors), "n_cancelled": len(cancelled),
         "ttft_s_median": ttft_med, "ttft_s_mean": ttft_mean,
         "prefill_tps_cold_median": cold_med, "prefill_tps_cold_mean": cold_mean,
         "n_cold_requests": len(cold_ptp),
@@ -406,10 +444,10 @@ def parse_arm_log(path):
         "total_prefill_s": total_prefill_s, "total_decode_s": total_decode_s,
         "total_computed_prefill_tokens": total_computed,
         "prefill_compute_tps": prefill_compute_tps,
-        "output_tps_overall": output_tps_overall,
+        "output_tps_overall": output_tps_overall, "response_tps_overall": response_tps_overall,
         "cache_path_stats": path_stats,
     }
-    return {"requests": rows, "errors": errors, "aggregates": aggregates}
+    return {"requests": rows, "errors": errors, "cancelled": cancelled, "aggregates": aggregates}
 
 
 def _fmt(v, unit=""):
@@ -506,7 +544,8 @@ def readme_block(ctrl, treat, ctrl_flags, treat_flags, dropped, ctx):
     L.append("- Cold (root) prefill = requests that did a full uncached prefill "
              "(n: NInfer %s, Infernix %s).\n"
              % (ca.get("n_cold_requests"), ta.get("n_cold_requests")))
-    L.append("- Output tok/s = total completion tokens / total decode wall time (completion "
+    L.append("- Output tok/s = tokens decoded after each request's first (the one its prefill produced) / "
+             "total decode wall time (completion "
              "tokens: NInfer %s, Infernix %s; thinking on for both arms; per-request decode "
              "rates are comparable — see the per-request tables in the full report).\n"
              % (_tok(ca.get("total_completion_tokens")), _tok(ta.get("total_completion_tokens"))))
@@ -642,11 +681,13 @@ def run_arm(name, exe, flags, log_path, groups, proc=None):
     try:
         mid = get_model_id()
         smoke(mid)
-        replay(mid, groups)
+        client_failed = replay(mid, groups)
     finally:
         stop_serve(proc)
     log("=== ARM %s: parsing %s ===" % (name, os.path.basename(log_path)))
-    return parse_arm_log(log_path)
+    parsed = parse_arm_log(log_path)
+    parsed["client_failed"] = client_failed
+    return parsed
 
 
 def restart_production():
@@ -712,13 +753,12 @@ def main():
         log("report written: %s" % REPORT)
         # A rejected/errored request (e.g. context_length_exceeded) means the workload did not
         # apply fully to an arm — the report is diagnostic only, never an "OK" result.
-        n_bad = ctrl["aggregates"].get("n_errors", 0) + treat["aggregates"].get("n_errors", 0)
-        if n_bad:
-            raise SystemExit(
-                "A/B run INVALID: %d rejected/errored request(s) "
-                "(ctrl=%d, treat=%d); see %s for details and the arm logs for the rejection "
-                "reasons" % (n_bad, ctrl["aggregates"].get("n_errors", 0),
-                             treat["aggregates"].get("n_errors", 0), REPORT))
+        expected = sum(len(g) for g in groups)
+        bad = (coverage_problems("control", ctrl, expected, ctrl.get("client_failed"))
+               + coverage_problems("treatment", treat, expected, treat.get("client_failed")))
+        if bad:
+            raise SystemExit("A/B run INVALID: %s; see %s for details and the arm logs"
+                             % ("; ".join(bad), REPORT))
         write_done("OK")
         log("A/B complete")
     except BaseException as e:

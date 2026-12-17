@@ -53,6 +53,7 @@
 #include "infernix/ops/offloaded_sparse_moe.h"
 
 #include "core/device.h"
+#include "bench_io.h"
 #include "core/ggml_format.h"
 #include "infernix_bench_common.h"
 #include "ops/common/canonical_math.h"
@@ -68,6 +69,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -473,6 +475,12 @@ struct Fixture {
 };
 
 void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2FlushBuffer* flush, cudaStream_t stream) {
+    // Uniform routing gives every used expert exactly C columns only in whole blocks of C columns: a token count that
+    // is not a multiple of C would leave a last block of narrower jobs.
+    if (options.columns_per_expert > 0 && tokens % options.columns_per_expert != 0) {
+        throw std::invalid_argument("--columns-per-expert " + std::to_string(options.columns_per_expert) +
+                                    " does not divide T=" + std::to_string(tokens));
+    }
     std::mt19937 rng(options.seed + static_cast<std::uint32_t>(tokens));
     const int entries = g_geometry.top_k * tokens;
     const auto logits = routing_logits(rng, tokens, options.columns_per_expert);
@@ -553,11 +561,23 @@ void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2Fl
                 samples.push_back(graph.launch_timed(stream));
             }
             timing = bench::summarize_timings(std::move(samples));
+            // One verification run of the measured route on freshly poisoned outputs (below), after the timing.
+            bench::fill_bytes(outputs.p, 0xFF, outputs.bytes);
+            prepare(stream);
+            graph.launch(stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         } else {
             timing = options.cold ? bench::measure_cold_launch(launch, *flush, stream, options.warmup, options.repeat)
                                   : bench::measure_launch(launch, stream, options.warmup, options.repeat);
+            bench::fill_bytes(outputs.p, 0xFF, outputs.bytes);
+            launch(stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
-        const double tflops = g_geometry.expert_flops() * wide_entries / (timing.median_us * 1e-6) / 1e12;
+        // The wide route only runs the jobs the dispatch gives it: W4A4 experts with split input scales stay on the
+        // per-column kernels whatever their column count, so their wide-shaped jobs are not wide-kernel work.
+        const bool wide_route_active = options.a16 || !options.split_scales;
+        const int routed_wide        = wide_route_active ? wide_entries : 0;
+        const double tflops = g_geometry.expert_flops() * routed_wide / (timing.median_us * 1e-6) / 1e12;
         // FNV-1a of the outputs: equal hashes mean bit-identical results across kernel versions.
         std::vector<std::uint8_t> bytes(outputs.bytes);
         bench::read_back(bytes.data(), outputs.p, outputs.bytes);
@@ -565,7 +585,11 @@ void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2Fl
         for (const std::uint8_t b : bytes) { hash = (hash ^ b) * 1099511628211ULL; }
         std::size_t unwritten = 0;
         for (std::size_t i = 0; i + 1 < bytes.size(); i += 2) { unwritten += bytes[i] == 0xFF && bytes[i + 1] == 0xFF; }
-        if (unwritten > 0) { std::printf("T=%5d: %zu output values never written\n", tokens, unwritten); }
+        // The outputs were poisoned just before this one run of the route, so a value still poisoned was not written by it.
+        if (unwritten > 0) {
+            throw std::runtime_error("T=" + std::to_string(tokens) + ": " + std::to_string(unwritten) +
+                                     " output values were never written by the measured route");
+        }
         if (!options.dump.empty()) {
             // int32 header {tokens, entries, experts, top_k, hidden, pass_jobs}, offsets [experts + 1], jobs
             // [experts], entries [entries], then the BF16 outputs [entries][hidden] (by routed entry).
@@ -575,20 +599,22 @@ void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2Fl
             const std::int32_t header[6] = {tokens, entries, g_geometry.experts, g_geometry.top_k, g_geometry.shape.hidden,
                                             options.staging_slots};
             const std::string path = options.dump + "_T" + std::to_string(tokens) + (staged ? "_staged" : "_frames") + ".bin";
-            std::FILE* file = std::fopen(path.c_str(), "wb");
-            if (file == nullptr) { throw std::runtime_error("cannot write " + path); }
-            std::fwrite(header, sizeof header, 1, file);
-            std::fwrite(offsets.data(), sizeof(std::int32_t), offsets.size(), file);
-            std::fwrite(jobs.data(), sizeof(std::int32_t), jobs.size(), file);
-            std::fwrite(order.data(), sizeof(std::int32_t), order.size(), file);
-            std::fwrite(bytes.data(), 1, bytes.size(), file);
-            std::fclose(file);
+            // Staged: the dump appears only when every byte was written and the file closed without error.
+            bench_io::StagedOutput file(path);
+            std::ofstream& out = file.stream();
+            out.write(reinterpret_cast<const char*>(header), sizeof header);
+            out.write(reinterpret_cast<const char*>(offsets.data()), static_cast<std::streamsize>(offsets.size() * sizeof(std::int32_t)));
+            out.write(reinterpret_cast<const char*>(jobs.data()), static_cast<std::streamsize>(jobs.size() * sizeof(std::int32_t)));
+            out.write(reinterpret_cast<const char*>(order.data()), static_cast<std::streamsize>(order.size() * sizeof(std::int32_t)));
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            file.commit();
         }
-        std::printf("T=%5d placement=%-6s experts used %3d (wide %3d, narrow %3d, largest %4d) wide entries %6d of %6d | "
-                    "moe_experts median %9.1f us (min %9.1f, p95 %9.1f) | x48 layers %7.3f s | wide %.1f TFLOP/s | "
+        std::printf("T=%5d placement=%-6s experts used %3d (wide-shaped %3d, narrow %3d, largest %4d) wide-shaped entries "
+                    "%6d of %6d, on the wide route %6d | "
+                    "moe_experts median %9.1f us (min %9.1f, p95 %9.1f) | x48 layers %7.3f s | wide-route %.1f TFLOP/s | "
                     "output fnv1a %016llx\n",
                     tokens, staged ? "staged" : "frames", used, wide_experts, narrow_experts, largest, wide_entries,
-                    entries, timing.median_us, timing.min_us, timing.p95_us, timing.median_us * 48e-6, tflops,
+                    entries, routed_wide, timing.median_us, timing.min_us, timing.p95_us, timing.median_us * 48e-6, tflops,
                     static_cast<unsigned long long>(hash));
     }
 }

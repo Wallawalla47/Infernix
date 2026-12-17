@@ -42,8 +42,9 @@ std::vector<int> parse_list(std::string_view text) {
     return values;
 }
 
+// Returns whether the two kernels gave the same ids and values.
 template <class Logit>
-void run(const char* dtype, const DeviceBuffer& logits, int k, int columns, int warmup, int repeat) {
+bool run(const char* dtype, const DeviceBuffer& logits, int k, int columns, int warmup, int repeat) {
     DeviceBuffer ids_serial(static_cast<std::size_t>(k) * columns * sizeof(std::int32_t));
     DeviceBuffer out_serial(static_cast<std::size_t>(k) * columns * sizeof(float));
     DeviceBuffer ids_select(ids_serial.bytes);
@@ -70,6 +71,7 @@ void run(const char* dtype, const DeviceBuffer& logits, int k, int columns, int 
     const bool same = h1 == h2 && o1 == o2;
     std::printf("%-4s K=%-4d C=%-3d k-pass %9.2f us   radix %9.2f us   radix/k-pass %.3f   %s\n", dtype, k, columns,
                 a.median_us, b.median_us, b.median_us / a.median_us, same ? "same bits" : "DIFFERENT");
+    return same;
 }
 
 } // namespace
@@ -102,16 +104,33 @@ int main(int argc, char** argv) {
         for (const int k : ks) {
             if (k < 1 || k > ops::kTopLogprobsSelectMaximum) throw std::invalid_argument("--k out of range");
         }
+        // Before any device work: an unknown dtype would otherwise run no case and still succeed.
+        if (dtype != "fp32" && dtype != "bf16" && dtype != "both") {
+            throw std::invalid_argument("--dtype must be fp32, bf16 or both");
+        }
         const std::size_t count = static_cast<std::size_t>(kPhysicalRows) * widest;
+        int cases = 0, different = 0;
         if (dtype == "fp32" || dtype == "both") {
             const DeviceBuffer logits = make_f32(count, 1234, -12.0F, 12.0F);
             for (const int k : ks)
-                for (const int c : columns) run<float>("fp32", logits, k, c, warmup, repeat);
+                for (const int c : columns) {
+                    ++cases;
+                    different += run<float>("fp32", logits, k, c, warmup, repeat) ? 0 : 1;
+                }
         }
         if (dtype == "bf16" || dtype == "both") {
             const DeviceBuffer logits = make_bf16(count, 1234, -12.0F, 12.0F);
             for (const int k : ks)
-                for (const int c : columns) run<__nv_bfloat16>("bf16", logits, k, c, warmup, repeat);
+                for (const int c : columns) {
+                    ++cases;
+                    different += run<__nv_bfloat16>("bf16", logits, k, c, warmup, repeat) ? 0 : 1;
+                }
+        }
+        if (cases == 0) { throw std::invalid_argument("no test case was requested"); }
+        if (different != 0) {
+            std::fprintf(stderr, "infernix_top_logprobs_bench: %d of %d cases gave different ids or values\n", different,
+                         cases);
+            return 3;
         }
         return 0;
     } catch (const std::exception& error) {

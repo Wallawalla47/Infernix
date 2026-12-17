@@ -13,3 +13,4 @@ target_compile_definitions(infernix_context_cost_bench PRIVATE
   INFERNIX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(infernix_context_cost_bench PRIVATE
   infernix_engine infernix_core CUDA::cudart infernix::json)
+infernix_stage_runtime_dlls(infernix_context_cost_bench)

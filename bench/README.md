@@ -246,8 +246,16 @@ are in [Model-level numerical quality](../docs/maintainer/model-quality.md).
   (one token per round through the single-column decode kernels). Fast paths run as in
   `infernix-serve`; `reproducible` runs the reproducible route, `a16` and `a8` `--a16-activations` and
   `--a8-activations`, and `path=NAME` also runs a candidate fast path.
-  It writes one line per segment: the corpus token offset, the prompt length and the generated
-  token ids.
+  It writes a header line (the generator's context, prefill chunk, `new_tokens` and temperature),
+  then one line per segment: the corpus token offset, the prompt length, a digest of the prompt's token ids
+  and the generated token ids. The file appears only when every segment ran to its `new_tokens` output limit
+  and every write succeeded (an earlier file is never overwritten by a failed run). The judge and the probe
+  read the file strictly (a malformed row is an error naming its line), check each prompt's digest against the
+  corpus, refuse sampled output (`temperature=` above 0), and the judge requires its files to hold the same
+  segments in the same order. The probe runs the generator's own context (enlarged when its targets need more, with a
+  note) unless `--context` sets it. A file of the earlier format (no header, no digests) still reads, with a warning that
+  its prompt identity cannot be verified; the probe then uses its old default context.
+  A `prompts` corpus may use LF or CRLF line ends.
 - The judge scores any number of generator outputs with one reference: a CausalScoring Engine on
   the lossless route (`EngineOptions::lossless`), BF16 KV, each sequence in one pass. For each build it reports how often the generated token is the reference's most
   probable token given that build's own prefix, the mean reference log-probability and the mean
@@ -300,7 +308,8 @@ infernix_decode_quality_gen model.ninfer copy.txt copy-out.txt 24 2048 512 promp
 ```
 
 Use the same artifact and corpus for every build. The generator uses only Engine API that NInfer
-also has, so for an Infernix-versus-NInfer comparison copy `decode_quality_gen.cpp` into an
+also has, so for an Infernix-versus-NInfer comparison copy `decode_quality_gen.cpp`,
+`decode_quality_file.h` and `common/bench_io.h` into an
 NInfer checkout and build it there with `INFERNIX_DECODE_QUALITY_NINFER` defined (it removes the
 n-gram option), linked to `infernix_engine` like any benchmark. Rounding noise makes builds diverge
 after a few dozen tokens, which is why each build is judged on its own prefixes. Treat agreement
@@ -997,7 +1006,9 @@ cmake --build build --parallel --target infernix_packed_softmax_attention_bench
 a 4 x 128 indexer, budget 2048 in blocks of 4) for one row of W columns at the end of a C-token
 context, in any KV storage:
 - It reports the whole call (selection, attention, merge; for vq2/k4v2 also the Op's own append,
-  with a zeroed exact window) and the selection alone. Their difference is attention and merge.
+  with a zeroed exact window) and the selection alone, as two separate measurements. Their difference is
+  not reported as the attention's time: the call's own selection can take another route (a bounded dense
+  call skips it) or extent. A run in which no requested case could be measured exits with status 3.
 - Every sample is a captured graph launched after an L2 flush.
 - W = 1 is decode, 5 or 8 verification, and 86 or more columns the Tensor Core prompt route.
 
@@ -1037,7 +1048,9 @@ cmake --build build --parallel --target infernix_kv_cache_append_bench
 
 Prefix useful traffic is 8192 bytes per committed token, multiplied by the batch size. `C=0`
 with a positive envelope still exercises device count handling and reports zero useful bytes.
-`--max-count 0 --counts 0` produces no kernels and reports zero GPU time.
+`--max-count 0 --counts 0` produces no kernels and reports zero GPU time, as an eager call (an empty call has no graph).
+A grid in which no point is admissible exits with status 3 and writes no CSV; the skipped combinations are listed.
+`--kv-dtype` applies to `--mode full`/`all` only (prefix publication is BF16).
 
 ## Ragged-prefix preparation Op benchmark
 

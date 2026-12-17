@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import datetime as dt
+import hashlib
 import http.client
 import json
 import os
@@ -13,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -20,6 +22,7 @@ from typing import Any, Sequence
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.bench.artifact_parts import declared_parts
 from tools.bench.ttft.cases import CASES, CaseDefinition
 from tools.bench.ttft.diagnostics import attach_generation_diagnostics
 from tools.bench.ttft.profiles import COMMON_ARGS, PROFILE_ARGS
@@ -137,8 +140,13 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
-def _link_companions(source: Path, stage_dir: Path) -> list[str]:
-    """Link the artifact's n-gram volume and its sibling artifacts (DFlash2 drafters) into the stage."""
+def _symlink(target: Path, link: Path) -> None:
+    os.symlink(target, link)
+
+
+def _link_companions(source: Path, stage_dir: Path, keep: Sequence[str] = ()) -> list[str]:
+    """Link the artifact's n-gram volume and its sibling artifacts (DFlash2 drafters) into the stage, and drop the
+    links of companions that are no longer beside the source."""
 
     names = [f"{source.name}.ngram"] + sorted(
         sibling.name for sibling in source.parent.iterdir()
@@ -150,27 +158,56 @@ def _link_companions(source: Path, stage_dir: Path) -> list[str]:
         if target.is_file():
             link = stage_dir / name
             link.unlink(missing_ok=True)
-            os.symlink(target, link)
+            _symlink(target, link)
             linked.append(name)
+    for stale in stage_dir.iterdir():
+        if stale.name in linked or stale.name in keep:
+            continue
+        if stale.is_symlink() or stale.suffix in {".ngram", ".infernix", ".ninfer"}:
+            stale.unlink(missing_ok=True)  # a companion that has since left the source directory
     return linked
 
 
+def _free_bytes(path: Path) -> int:
+    filesystem = os.statvfs(path)
+    return filesystem.f_bavail * filesystem.f_frsize
+
+
+def _copy_to_stage(source: Path, staging: Path) -> None:
+    command = ["dd", f"if={source}", f"of={staging}", "bs=16M", "iflag=direct", "conv=fsync", "status=progress"]
+    completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
+    if completed.returncode != 0:
+        raise CampaignError(f"artifact tmpfs staging failed with status {completed.returncode}")
+
+
+def _file_identity(status: os.stat_result) -> tuple[int, int, int, int]:
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
+
+
 def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
-    """Materialize the immutable artifact once in tmpfs for all fresh Serve processes."""
+    """Materialize the immutable artifact once in tmpfs for all fresh Serve processes: the entry and every
+    continuation part its directory declares, since the engine cannot load the entry without them."""
 
     source = source.resolve()
     status = source.stat()
     # The container aligns its payload start, not its total file size.
     if status.st_size <= 0:
         raise CampaignError(f"the artifact is empty: {source}")
+    parts = declared_parts(source) or []
+    for part in parts:
+        if not part.is_file():
+            raise CampaignError(f"the artifact's declared continuation part is missing: {part}")
+    files = [source, *parts]
+    statuses = [status, *(part.stat() for part in parts)]
+    total_bytes = sum(item.st_size for item in statuses)
 
-    fingerprint = (
-        f"{status.st_dev:x}-{status.st_ino:x}-{status.st_size:x}-{status.st_mtime_ns:x}"
-    )
+    digest = hashlib.sha256(
+        "\n".join(f"{file.name}:{_file_identity(item)}" for file, item in zip(files, statuses)).encode()
+    ).hexdigest()[:24]
     cache_prefix = f"{source.stem}-"
     # One directory per source identity keeps the artifact's own file name, so Serve's name-derived
     # companions (`<artifact>.ngram`, DFlash2 drafters beside it) resolve exactly as beside the source.
-    identity = f"{cache_prefix}{fingerprint}"
+    identity = f"{cache_prefix}{digest}"
     stage_dir = RAM_WEIGHTS_ROOT / identity
     cached = stage_dir / source.name
     record: dict[str, Any] = {
@@ -181,6 +218,8 @@ def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
         "source_inode": status.st_ino,
         "source_bytes": status.st_size,
         "source_mtime_ns": status.st_mtime_ns,
+        "parts": [part.name for part in parts],
+        "total_bytes": total_bytes,
     }
 
     RAM_WEIGHTS_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -211,65 +250,60 @@ def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
             candidate.unlink(missing_ok=True)  # a flat copy or staging file of an older layout
 
     stage_dir.mkdir(mode=0o700, exist_ok=True)
-    for leftover in stage_dir.glob(f".{cached.name}.staging-*"):
+    for leftover in stage_dir.glob(".*.staging-*"):
         if not leftover.name.rpartition("-")[2].isdigit() or not _process_alive(
             int(leftover.name.rpartition("-")[2])
         ):
             leftover.unlink(missing_ok=True)
-    record["companions"] = _link_companions(source, stage_dir)
-    cache_valid = cached.is_file() and cached.stat().st_size == status.st_size
-    if not cache_valid:
-        cached.unlink(missing_ok=True)
+    record["companions"] = _link_companions(source, stage_dir, [file.name for file in files])
 
-    if cache_valid:
+    # What still has to be copied: every declared file whose staged copy is not there with its source's size.
+    todo = []
+    for file, item in zip(files, statuses):
+        target = stage_dir / file.name
+        if target.is_file() and target.stat().st_size == item.st_size:
+            continue
+        target.unlink(missing_ok=True)
+        todo.append((file, item, target))
+
+    if not todo:
         record["reused"] = True
         record["stage_seconds"] = 0.0
         print(
-            f"artifact cache ready: reuse {cached} ({status.st_size / 1024**3:.2f} GiB)",
+            f"artifact cache ready: reuse {cached} ({total_bytes / 1024**3:.2f} GiB, {len(files)} file(s))",
             flush=True,
         )
         return cached, record
 
-    staging = stage_dir / f".{cached.name}.staging-{os.getpid()}"
-
-    filesystem = os.statvfs(RAM_WEIGHTS_ROOT)
-    available = filesystem.f_bavail * filesystem.f_frsize
-    if available < status.st_size:
+    needed = sum(item.st_size for _, item, _ in todo)
+    available = _free_bytes(RAM_WEIGHTS_ROOT)
+    if available < needed:
         raise CampaignError(
             "insufficient /dev/shm capacity for the selected artifact: "
-            f"need {status.st_size / 1024**3:.2f} GiB, "
+            f"need {needed / 1024**3:.2f} GiB, "
             f"available {available / 1024**3:.2f} GiB"
         )
 
     started = time.monotonic()
-    print(
-        f"artifact cache stage: {source} -> {cached} "
-        f"({status.st_size / 1024**3:.2f} GiB, one SSD read)",
-        flush=True,
-    )
-    command = [
-        "dd",
-        f"if={source}",
-        f"of={staging}",
-        "bs=16M",
-        "iflag=direct",
-        "conv=fsync",
-        "status=progress",
-    ]
-    try:
-        completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
-        if completed.returncode != 0:
-            raise CampaignError(f"artifact tmpfs staging failed with status {completed.returncode}")
-        staged_size = staging.stat().st_size
-        if staged_size != status.st_size:
-            raise CampaignError(
-                f"artifact tmpfs staging produced {staged_size} bytes, expected {status.st_size}"
-            )
-        staging.chmod(0o600)
-        os.replace(staging, cached)
-    except BaseException:
-        staging.unlink(missing_ok=True)
-        raise
+    for file, item, target in todo:
+        staging = stage_dir / f".{target.name}.staging-{os.getpid()}"
+        print(
+            f"artifact cache stage: {file} -> {target} "
+            f"({item.st_size / 1024**3:.2f} GiB, one SSD read)",
+            flush=True,
+        )
+        try:
+            _copy_to_stage(file, staging)
+            staged_size = staging.stat().st_size
+            if staged_size != item.st_size:
+                raise CampaignError(
+                    f"artifact tmpfs staging produced {staged_size} bytes, expected {item.st_size}"
+                )
+            staging.chmod(0o600)
+            os.replace(staging, target)
+        except BaseException:
+            staging.unlink(missing_ok=True)
+            raise
 
     elapsed = time.monotonic() - started
     record["reused"] = False
@@ -478,7 +512,9 @@ def _runner_command(
     ]
 
 
-def _run_client(command: Sequence[str], progress_path: Path) -> int:
+def _run_client(command: Sequence[str], progress_path: Path, deadline_seconds: float | None = None) -> int:
+    """Run the TTFT runner, streaming its progress. A runner still alive after `deadline_seconds` is killed and
+    the case fails: the per-request timeout cannot interrupt a runner that is itself wedged."""
     progress_path.parent.mkdir(parents=True, exist_ok=True)
     with progress_path.open("w", encoding="utf-8") as progress:
         process = subprocess.Popen(
@@ -489,6 +525,17 @@ def _run_client(command: Sequence[str], progress_path: Path) -> int:
             stderr=subprocess.PIPE,
             bufsize=1,
         )
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            if process.poll() is None:
+                process.kill()
+
+        watchdog = threading.Timer(deadline_seconds, expire) if deadline_seconds else None
+        if watchdog is not None:
+            watchdog.daemon = True
+            watchdog.start()
         try:
             if process.stderr is None:
                 raise CampaignError("failed to capture TTFT runner progress")
@@ -497,7 +544,10 @@ def _run_client(command: Sequence[str], progress_path: Path) -> int:
                 progress.flush()
                 sys.stderr.write(line)
                 sys.stderr.flush()
-            return process.wait()
+            returncode = process.wait()
+            if expired.is_set():
+                raise CampaignError(f"TTFT runner exceeded its {deadline_seconds:.0f}s case deadline and was killed")
+            return returncode
         except BaseException:
             if process.poll() is None:
                 process.terminate()
@@ -507,6 +557,9 @@ def _run_client(command: Sequence[str], progress_path: Path) -> int:
                     process.kill()
                     process.wait()
             raise
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
 
 
 def _read_run(path: Path) -> dict[str, Any]:
@@ -563,10 +616,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--startup-timeout-seconds", type=float, default=300.0)
     parser.add_argument("--request-timeout-seconds", type=float, default=600.0)
+    parser.add_argument(
+        "--case-timeout-seconds", type=float, default=4 * 3600.0,
+        help="kill a TTFT runner (and fail its case) that is still alive after this long (default 4 h); "
+             "the per-request timeout cannot interrupt a wedged runner",
+    )
     args = parser.parse_args(argv)
     if args.samples <= 0:
         parser.error("--samples must be positive")
-    if args.startup_timeout_seconds <= 0 or args.request_timeout_seconds <= 0:
+    if args.startup_timeout_seconds <= 0 or args.request_timeout_seconds <= 0 or args.case_timeout_seconds <= 0:
         parser.error("timeouts must be positive")
     if args.selected_cases and len(set(args.selected_cases)) != len(args.selected_cases):
         parser.error("--case must not repeat the same case")
@@ -718,7 +776,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.startup_timeout_seconds,
                 ):
                     phase = "runner"
-                    returncode = _run_client(plan["runner_command"], progress_path)
+                    returncode = _run_client(plan["runner_command"], progress_path, args.case_timeout_seconds)
                 phase = "artifact"
                 run = _read_run(raw_path)
                 diagnostic_error = attach_generation_diagnostics(run, request_log_jsonl)

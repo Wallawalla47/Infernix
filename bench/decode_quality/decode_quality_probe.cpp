@@ -24,10 +24,13 @@
 // the next 12 generated tokens, and every earlier place where the longest suffix of the context (up to 32 tokens)
 // recurs with the token that followed it there (a copying continuation picks one of those sources).
 // --splits defaults to 0,1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256,384 and always adds d = t. --context and
-// --prefill-chunk default to the generator's (its prompt_tokens + new_tokens + 64, rounded up to 128; 4096): pass
-// the generator's --context when it differs, so that the replay runs the generator's options.
+// --prefill-chunk default to the generator's own, which its output file records; an override is reported, and it
+// replays under another context than the generator ran (which can change the route plan). A file generated with
+// sampling (temperature above 0) is refused: its forced tokens differ from the top by design.
 
 #include "infernix/engine.h"
+
+#include "decode_quality_file.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -43,27 +46,7 @@
 
 namespace {
 
-struct Segment {
-    std::size_t offset          = 0;
-    std::uint32_t prompt_tokens = 0;
-    std::vector<infernix::TokenId> generated;
-};
-
-std::vector<Segment> read_generation(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) { throw std::runtime_error("cannot read " + path); }
-    std::vector<Segment> segments;
-    std::string line;
-    while (std::getline(in, line)) {
-        std::istringstream fields(line);
-        Segment segment;
-        if (!(fields >> segment.offset >> segment.prompt_tokens)) { continue; }
-        infernix::TokenId id = 0;
-        while (fields >> id) { segment.generated.push_back(id); }
-        segments.push_back(std::move(segment));
-    }
-    return segments;
-}
+using Segment = decode_quality::Segment<infernix::TokenId>;
 
 std::vector<std::uint32_t> parse_list(const std::string& text) {
     std::vector<std::uint32_t> values;
@@ -94,8 +77,8 @@ int main(int argc, char** argv) {
     bool show                   = false;
     bool cuda_graph             = true;
     std::uint32_t trim = 0, pad = 0;
-    std::uint32_t context       = 0;
-    std::uint32_t prefill_chunk = 4096;
+    std::uint32_t context       = 0; // 0: the generator's own (the generation file's header)
+    std::uint32_t prefill_chunk = 0; // 0: the generator's own
     int at                      = 1;
     for (; at < argc && std::string_view(argv[at]).starts_with("--"); ++at) {
         const std::string option = argv[at];
@@ -133,12 +116,16 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const std::vector<Segment> segments = read_generation(argv[at + 2]);
+        const decode_quality::File<infernix::TokenId> generation =
+            decode_quality::read_generation<infernix::TokenId>(argv[at + 2]);
+        // Forced tokens differing from the top are evidence of a decode fault only for greedy output.
+        decode_quality::require_greedy(argv[at + 2], generation);
+        const std::vector<Segment>& segments = generation.segments;
         struct Target {
             std::uint32_t segment = 0, token = 0;
         };
         std::vector<Target> targets;
-        std::uint32_t longest = 0;
+        std::uint32_t longest = 0, untrimmed_longest = 0;
         for (int i = at + 3; i < argc; ++i) {
             const std::string text = argv[i];
             const std::size_t colon = text.find(':');
@@ -149,13 +136,39 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("target outside the generation file: " + text);
             }
             targets.push_back(target);
-            longest = std::max(longest, segments[target.segment].prompt_tokens + pad + target.token + 1);
+            // The context of the prompt as it will be run: --trim removes tokens and --pad adds them before the
+            // target's position (a --trim of the whole prompt is refused when the prompt is built).
+            const std::uint32_t prompt = segments[target.segment].prompt_tokens;
+            const std::uint32_t kept   = prompt > trim ? prompt - trim : 0;
+            longest                    = std::max(longest, kept + pad + target.token + 1);
+            untrimmed_longest          = std::max(untrimmed_longest, prompt + pad + target.token + 1);
         }
 
         infernix::EngineOptions options;
         options.artifact_path = argv[at];
-        options.max_context   = context != 0 ? context : (longest + 64 + 127) / 128 * 128;
-        if (options.max_context < longest) { throw std::invalid_argument("--context is shorter than a target's context"); }
+        // The generator's own context and prefill chunk unless overridden: another context can change the route plan.
+        // Default context: the generator's own (its file records it), enlarged when this probe's targets need more
+        // (--pad, or --trim with a long target); an earlier format's file records none, so the old rule applies
+        // (the longest target's context + 64, rounded up to 128).
+        const std::uint32_t generator_context = generation.header.max_context;
+        if (prefill_chunk == 0) { prefill_chunk = generation.legacy ? 4096 : generation.header.prefill_chunk; }
+        const std::uint32_t needed_rounded = (generation.legacy ? untrimmed_longest + 64 + 127 : longest + 127) / 128 * 128;
+        if (context != 0) {
+            options.max_context = context;
+            if (!generation.legacy && context != generator_context) {
+                std::cerr << "note: --context " << context << " overrides the generator's " << generator_context << '\n';
+            }
+        } else {
+            options.max_context = generation.legacy ? needed_rounded : std::max(generator_context, needed_rounded);
+            if (!generation.legacy && options.max_context > generator_context) {
+                std::cerr << "note: the context is enlarged to " << options.max_context << " (the generator ran at "
+                          << generator_context << "): the targets need " << longest << "\n";
+            }
+        }
+        if (options.max_context < longest) {
+            throw std::invalid_argument("--context " + std::to_string(options.max_context) + " is shorter than a target's context " +
+                                        std::to_string(longest) + ": pass a larger --context");
+        }
         options.kv_capacity   = infernix::KvCapacityPolicy::explicit_capacity(options.max_context);
         options.kv_cache      = kv_name == "int8"  ? infernix::KvCacheStorage::Int8Group64
                                 : kv_name == "fp8" ? infernix::KvCacheStorage::Fp8E4M3Row256
@@ -178,11 +191,8 @@ int main(int argc, char** argv) {
         text << corpus.rdbuf();
         std::vector<std::vector<infernix::TokenId>> records;
         if (prompt_records) {
-            const std::string all = text.str();
-            const std::string end = "\n<<<END>>>\n";
-            for (std::size_t begin = 0, found = all.find(end); found != std::string::npos;
-                 begin = found + end.size(), found = all.find(end, begin)) {
-                records.push_back(engine.tokenize_text(std::string_view(all).substr(begin, found - begin)));
+            for (const std::string& record : decode_quality::prompt_records(text.str())) {
+                records.push_back(engine.tokenize_text(record));
             }
         }
         const std::vector<infernix::TokenId> tokens =
@@ -246,6 +256,11 @@ int main(int argc, char** argv) {
                 }
                 prompt.assign(tokens.begin() + static_cast<std::ptrdiff_t>(segment.offset),
                               tokens.begin() + static_cast<std::ptrdiff_t>(segment.offset + segment.prompt_tokens));
+            }
+            // The prompt rebuilt from the corpus must be the one the generator continued (same content, not just length).
+            if (!generation.legacy && decode_quality::prompt_digest(prompt, 0, prompt.size()) != segment.prompt_digest) {
+                throw std::runtime_error("a segment's prompt differs from the corpus's tokens at that place: was it the same "
+                                         "corpus, prompt file and artifact tokenizer?");
             }
             if (trim >= prompt.size()) { throw std::invalid_argument("--trim removes the whole prompt"); }
             prompt.erase(prompt.begin(), prompt.begin() + trim);

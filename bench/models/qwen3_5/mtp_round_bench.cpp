@@ -1,5 +1,7 @@
 #include "runtime/engine/model_instance.h"
 
+#include "bench_io.h"
+
 #include "core/device.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
@@ -93,6 +95,7 @@ Options parse_options(int argc, char** argv) {
 struct RoundMeasurement {
     float milliseconds            = 0.0F;
     std::uint32_t licensed_tokens = 0;
+    infernix::SpeculativeStats stats{}; // the sequence's cumulative counters after this round's commit
 };
 
 RoundMeasurement measure_round(qwen::Program& program, infernix::DeviceContext& device,
@@ -114,9 +117,11 @@ RoundMeasurement measure_round(qwen::Program& program, infernix::DeviceContext& 
                                        : static_cast<std::uint32_t>(pending.row_counts().front());
     const std::array<infernix::runtime::CommitDecision, 1> decisions{
         infernix::runtime::CommitDecision{.accepted_tokens = licensed}};
-    (void)program.commit(std::move(pending), decisions);
+    const auto committed     = program.commit(std::move(pending), decisions);
     const float milliseconds = timer.stop_ms();
-    return RoundMeasurement{.milliseconds = milliseconds, .licensed_tokens = licensed};
+    return RoundMeasurement{.milliseconds     = milliseconds,
+                            .licensed_tokens  = licensed,
+                            .stats            = committed.rows.at(0).speculative};
 }
 
 int run(const Options& options) {
@@ -184,9 +189,10 @@ int run(const Options& options) {
     (void)program->commit(std::move(*progress.pending), begin_decision);
     const auto active_sequence = *started;
 
-    constexpr std::uint64_t rounds_before = 0;
+    // The counters after the warm-up rounds (none before the first): what the measured rounds add is the difference.
+    infernix::SpeculativeStats stats_before{};
     for (int iteration = 0; iteration < options.warmup; ++iteration) {
-        (void)measure_round(*program, device, active_sequence, options.draft_tokens);
+        stats_before = measure_round(*program, device, active_sequence, options.draft_tokens).stats;
     }
 
     std::vector<RoundMeasurement> measurements;
@@ -199,8 +205,12 @@ int run(const Options& options) {
     if (aborted.status != infernix::runtime::ConsumeStatus::Consumed) {
         throw std::runtime_error("benchmark could not release its active sequence");
     }
-    const infernix::SpeculativeStats stats = aborted.speculative;
-    if (stats.rounds - rounds_before != measured_rounds || stats.fallback_steps != 0) {
+    // Only the measured repetitions: the abort's totals also cover the warm-up rounds.
+    const infernix::SpeculativeStats& stats_after = measurements.back().stats;
+    const std::uint64_t measured_accepted         = stats_after.accepted_tokens - stats_before.accepted_tokens;
+    if (aborted.speculative.rounds != measured_rounds ||
+        stats_after.rounds - stats_before.rounds != static_cast<std::uint64_t>(options.repetitions) ||
+        aborted.speculative.fallback_steps != 0) {
         throw std::runtime_error("benchmark did not stay on the native MTP proposal/verify path");
     }
 
@@ -217,9 +227,9 @@ int run(const Options& options) {
     const double mean_licensed =
         static_cast<double>(licensed_tokens) / static_cast<double>(measurements.size());
 
-    std::cout << "format,infernix_qwen3_5_mtp_round_bench_v2\n";
-    std::cout << "artifact," << options.artifact.string() << '\n';
-    std::cout << "device," << device.props.name << '\n';
+    std::cout << "format,infernix_qwen3_5_mtp_round_bench_v3\n";
+    std::cout << "artifact," << bench_io::csv_field(options.artifact.string()) << '\n';
+    std::cout << "device," << bench_io::csv_field(device.props.name) << '\n';
     std::cout << "draft_tokens," << options.draft_tokens << '\n';
     std::cout << "proposal_head,"
               << (options.proposal == infernix::ProposalHead::Optimized ? "optimized" : "full")
@@ -231,7 +241,7 @@ int run(const Options& options) {
     std::cout << "mtp_round_min_ms," << *minimum << '\n';
     std::cout << "mtp_round_max_ms," << *maximum << '\n';
     std::cout << "mean_licensed_tokens," << mean_licensed << '\n';
-    std::cout << "accepted_draft_tokens," << stats.accepted_tokens << '\n';
+    std::cout << "accepted_draft_tokens," << measured_accepted << '\n';
     return 0;
 }
 

@@ -20,9 +20,13 @@ set "VCPKG_TARGET_TRIPLET=x64-windows"
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
 if "%AB_CONTROL_SRC%"=="" set "AB_CONTROL_SRC=%~dp0control\src"
 if "%AB_CONTROL_BUILD%"=="" set "AB_CONTROL_BUILD=%~dp0control\build"
-REM Ninja Multi-Config, as Infernix's build_native.bat (the same build\apps\Release layout); a tree configured with
-REM another generator is deleted at configure and built anew.
-if "%~1"=="configure" if exist "%AB_CONTROL_BUILD%\CMakeCache.txt" if not exist "%AB_CONTROL_BUILD%\build.ninja" rmdir /s /q "%AB_CONTROL_BUILD%"
+REM Ninja Multi-Config, as Infernix's build_native.bat (the same build\apps\Release layout). A tree configured with
+REM another generator is never deleted here (AB_CONTROL_BUILD may be a directory of yours): remove it yourself or
+REM set AB_CONTROL_BUILD to a fresh path.
+if "%~1"=="configure" if exist "%AB_CONTROL_BUILD%\CMakeCache.txt" if not exist "%AB_CONTROL_BUILD%\build.ninja" (
+  echo %AB_CONTROL_BUILD% was configured with another generator than Ninja Multi-Config; not deleting it. Remove it or set AB_CONTROL_BUILD to a new directory.
+  exit /b 3
+)
 if "%~1"=="configure" (
   cmake -S "%AB_CONTROL_SRC%" -B "%AB_CONTROL_BUILD%" -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" -DVCPKG_TARGET_TRIPLET=x64-windows -DCMAKE_PREFIX_PATH="C:\vcpkg\installed\x64-windows" -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF
 ) else if "%~1"=="build" (

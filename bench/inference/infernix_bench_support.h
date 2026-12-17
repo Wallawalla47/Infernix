@@ -240,8 +240,11 @@ struct BenchEnvironment {
     LogitsDtype logits_dtype          = LogitsDtype::FP32;
     SpeculativeOptions speculative;
     bool use_cuda_graph                            = true;
+    // The decode-graph priming request: the output tokens it asked for, and those every row of it produced (the graph
+    // counts as primed only when they are equal, i.e. the request ran the whole prime shape).
     bool decode_graph_primed                       = false;
     std::uint32_t decode_graph_prime_output_tokens = 0;
+    std::uint32_t decode_graph_prime_observed_tokens = 0;
     int repetitions                                = 0;
     int warmup                                     = 0;
     std::string corpus_path;
@@ -278,7 +281,9 @@ std::uint32_t resolve_max_context(const std::vector<BenchTest>& tests,
                                   const SpeculativeOptions& speculative, bool use_cuda_graph);
 void validate_prompt_lengths(const std::vector<BenchTest>& tests, std::size_t corpus_tokens);
 
-std::vector<TokenId> load_corpus_ids(const std::string& path);
+// `sha256`, when given, receives the SHA-256 of the bytes that were parsed (CRLF read as LF: the digest the manifest
+// holds), so a manifest can be checked against exactly the ids the benchmark uses.
+std::vector<TokenId> load_corpus_ids(const std::string& path, std::string* sha256 = nullptr);
 // --prompt-ids: comma- or whitespace-separated ids.
 std::vector<TokenId> load_prompt_ids(const std::string& path);
 // The n_prompt tokens from `start` (wrapping round the corpus's end).
@@ -294,14 +299,18 @@ struct CorpusProbe {
     std::string tokenizer_model_id;
     std::string text;
     std::vector<TokenId> ids;
+    // The manifest's SHA-256 of the ids file (its text with LF line ends); empty when the manifest has none.
+    std::string ids_sha256;
 };
 std::string corpus_manifest_path(const std::string& corpus_path);
 // The corpus's probe, or nullopt when it has no manifest or the manifest no probe. Throws on a malformed manifest.
 std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path);
 // "matched" (the artifact's tokenizer gives the probe's ids), "mismatched", "unverified" (no probe) or "prompt_ids"
 // (--prompt-ids: the caller's own ids).
+// "corpus_changed": the manifest's ids_sha256 is not that of the ids file that was read (the probe describes other ids).
 std::string corpus_tokenizer_label(const std::optional<CorpusProbe>& probe,
-                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids);
+                                   const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids,
+                                   std::string_view corpus_sha256 = {});
 RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
@@ -318,8 +327,11 @@ std::vector<double> decode_time_series(const TestResult& result);
 std::vector<double> total_time_series(const TestResult& result);
 
 std::string format_table(const BenchEnvironment& env, const std::vector<TestResult>& results);
-std::string format_json(const BenchEnvironment& env, const std::string& command,
+// `argv`: the command's arguments exactly as received. The report holds them as an array (`argv`, canonical) and as one
+// display line (`command`, each argument quoted when it holds a space, tab or quote).
+std::string format_json(const BenchEnvironment& env, const std::vector<std::string>& argv,
                         const std::vector<TestResult>& results);
+std::string quote_argument(std::string_view argument);
 std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult>& results);
 
 std::string json_escape(std::string_view value);

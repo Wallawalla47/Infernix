@@ -177,6 +177,27 @@ private:
     std::size_t nodes_    = 0;
 };
 
+// Two CUDA events owned for a scope: released whether or not the measurement that uses them completes.
+class EventPair {
+public:
+    EventPair() {
+        CUDA_CHECK(cudaEventCreate(&start));
+        if (const cudaError_t status = cudaEventCreate(&stop); status != cudaSuccess) {
+            cudaEventDestroy(start);
+            CUDA_CHECK(status);
+        }
+    }
+    ~EventPair() {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+    }
+    EventPair(const EventPair&)            = delete;
+    EventPair& operator=(const EventPair&) = delete;
+
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop  = nullptr;
+};
+
 inline ColdTiming summarize_timings(std::vector<double> samples) {
     if (samples.empty()) { throw std::invalid_argument("cannot summarize empty timings"); }
     std::sort(samples.begin(), samples.end());
@@ -195,10 +216,9 @@ ColdTiming measure_launch(Launch&& launch, cudaStream_t stream, int warmup, int 
         throw std::invalid_argument("benchmark requires nonnegative warmup and positive repeat");
     }
 
-    cudaEvent_t start = nullptr;
-    cudaEvent_t stop  = nullptr;
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
+    const EventPair events;
+    const cudaEvent_t start = events.start;
+    const cudaEvent_t stop  = events.stop;
     for (int index = 0; index < warmup; ++index) { launch(stream); }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -214,8 +234,6 @@ ColdTiming measure_launch(Launch&& launch, cudaStream_t stream, int warmup, int 
         samples.push_back(static_cast<double>(milliseconds) * 1000.0);
     }
 
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
     return summarize_timings(std::move(samples));
 }
 
@@ -302,10 +320,9 @@ ColdTiming measure_cold_launch(Launch&& launch, L2FlushBuffer& flush, cudaStream
             "cold benchmark requires nonnegative warmup and positive repeat");
     }
 
-    cudaEvent_t start = nullptr;
-    cudaEvent_t stop  = nullptr;
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
+    const EventPair events;
+    const cudaEvent_t start = events.start;
+    const cudaEvent_t stop  = events.stop;
 
     for (int index = 0; index < warmup; ++index) {
         flush_l2(flush, stream);
@@ -326,8 +343,6 @@ ColdTiming measure_cold_launch(Launch&& launch, L2FlushBuffer& flush, cudaStream
         samples.push_back(static_cast<double>(milliseconds) * 1000.0);
     }
 
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
     return summarize_timings(std::move(samples));
 }
 
@@ -356,9 +371,9 @@ template <class Prepare, class Launch>
 ColdTiming measure_launch_prepared(Prepare&& prepare, Launch&& launch, cudaStream_t stream,
                                    int warmup, int repeat) {
     if (warmup < 0 || repeat <= 0) throw std::invalid_argument("invalid benchmark repetitions");
-    cudaEvent_t start = nullptr, stop = nullptr;
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
+    const EventPair events;
+    const cudaEvent_t start = events.start;
+    const cudaEvent_t stop  = events.stop;
     for (int i = 0; i < warmup; ++i) {
         prepare(stream);
         launch(stream);
@@ -376,8 +391,6 @@ ColdTiming measure_launch_prepared(Prepare&& prepare, Launch&& launch, cudaStrea
         CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
         samples.push_back(double(ms) * 1000.0);
     }
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
     return summarize_timings(std::move(samples));
 }
 
@@ -400,10 +413,9 @@ ColdTiming measure_cold_launch_prepared(Prepare&& prepare, Launch&& launch, L2Fl
             "cold benchmark requires nonnegative warmup and positive repeat");
     }
 
-    cudaEvent_t start = nullptr;
-    cudaEvent_t stop  = nullptr;
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
+    const EventPair events;
+    const cudaEvent_t start = events.start;
+    const cudaEvent_t stop  = events.stop;
 
     for (int index = 0; index < warmup; ++index) {
         prepare(stream);
@@ -426,8 +438,6 @@ ColdTiming measure_cold_launch_prepared(Prepare&& prepare, Launch&& launch, L2Fl
         samples.push_back(static_cast<double>(milliseconds) * 1000.0);
     }
 
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
     return summarize_timings(std::move(samples));
 }
 
@@ -471,23 +481,24 @@ using launch_fn = std::function<void(cudaStream_t)>;
 inline Result bench_loop(const launch_fn& launch, double bytes_moved, int warmup = 20,
                          int repeat = 100, int min_time_ms = 500) {
     cudaStream_t stream = nullptr;
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    // Every CUDA call is checked: a failed event, launch or synchronization is an error, not a zero timing.
+    const EventPair events;
+    const cudaEvent_t a = events.start;
+    const cudaEvent_t b = events.stop;
 
     for (int i = 0; i < warmup; ++i) launch(stream);
-    cudaStreamSynchronize(stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 
     // Auto-size inner_iters so each timed batch is ~500us (amortize sync wait).
     int inner = 0;
     {
         constexpr int probe = 4;
-        cudaEventRecord(a, stream);
+        CUDA_CHECK(cudaEventRecord(a, stream));
         for (int i = 0; i < probe; ++i) launch(stream);
-        cudaEventRecord(b, stream);
-        cudaEventSynchronize(b);
+        CUDA_CHECK(cudaEventRecord(b, stream));
+        CUDA_CHECK(cudaEventSynchronize(b));
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, a, b);
+        CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
         const double per_us = double(ms) * 1000.0 / probe;
         inner = std::max(1, std::min(1024, int(std::ceil(500.0 / std::max(per_us, 1.0)))));
     }
@@ -495,19 +506,18 @@ inline Result bench_loop(const launch_fn& launch, double bytes_moved, int warmup
     std::vector<double> samples;
     long long total_us = 0;
     while (int(samples.size()) < repeat || total_us < (long long)min_time_ms * 1000) {
-        cudaEventRecord(a, stream);
+        CUDA_CHECK(cudaEventRecord(a, stream));
         for (int i = 0; i < inner; ++i) launch(stream);
-        cudaEventRecord(b, stream);
-        cudaEventSynchronize(b);
+        CUDA_CHECK(cudaEventRecord(b, stream));
+        CUDA_CHECK(cudaEventSynchronize(b));
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, a, b);
+        CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
         const double batch_us = double(ms) * 1000.0;
         samples.push_back(batch_us / inner);
         total_us += (long long)batch_us;
         if (samples.size() > 100000) break;
     }
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
+    if (samples.empty()) { throw std::runtime_error("benchmark produced no timing samples"); }
 
     std::vector<double> sorted = samples;
     std::sort(sorted.begin(), sorted.end());
@@ -549,12 +559,29 @@ inline Result bench_loop_prepared(const launch_fn& prepare, const launch_fn& lau
     return result;
 }
 
+// Whether the current device is the RTX 5090 the roofline constants describe.
+inline bool device_is_roofline_reference() {
+    int device = 0;
+    cudaDeviceProp properties{};
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return std::strstr(properties.name, "5090") != nullptr;
+}
+
 inline void print_result(const char* tag, const Result& r) {
-    std::printf(
-        "%-32s median=%8.2f us  min=%8.2f us  p95=%8.2f us  %8.1f GB/s  (%.1f%% of %.0f GB/s "
-        "roofline)\n",
-        tag, r.median_us, r.min_us, r.p95_us, r.gbs, r.gbs / roofline::kDramSpecGBs * 100.0,
-        roofline::kDramSpecGBs);
+    if (device_is_roofline_reference()) {
+        std::printf(
+            "%-32s median=%8.2f us  min=%8.2f us  p95=%8.2f us  %8.1f GB/s  (%.1f%% of %.0f GB/s "
+            "roofline)\n",
+            tag, r.median_us, r.min_us, r.p95_us, r.gbs, r.gbs / roofline::kDramSpecGBs * 100.0,
+            roofline::kDramSpecGBs);
+    } else {
+        // The ceiling is an RTX 5090's: another card has no roofline percentage here.
+        std::printf("%-32s median=%8.2f us  min=%8.2f us  p95=%8.2f us  %8.1f GB/s  (no roofline: not an RTX 5090)\n",
+                    tag, r.median_us, r.min_us, r.p95_us, r.gbs);
+    }
 }
 
 } // namespace infernix::bench

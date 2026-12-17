@@ -125,6 +125,17 @@ def _cross_campaign_markdown(summary: dict[str, Any]) -> list[str]:
         "budgets, backend/Graph settings, observation overhead or generated-dependent inputs.",
         "",
     ]
+    for difference in summary.get("comparison_qualification", {}).get("profile_argument_differences", []):
+        if difference["options"] is None:
+            lines.append(f"- Profile `{difference['profile_label']}`: a campaign did not record its Serve options.")
+            continue
+        changed = ", ".join(
+            f"`{name}` {change['baseline']!r} -> {change['current']!r}"
+            for name, change in difference["options"].items()
+        )
+        lines.append(f"- Profile `{difference['profile_label']}` ran with different Serve options: {changed}.")
+    if summary.get("comparison_qualification", {}).get("profile_argument_differences"):
+        lines.append("")
     lines.extend(
         _table(
             (
@@ -400,9 +411,9 @@ def _lifecycle_markdown(summary: dict[str, Any]) -> list[str]:
                       "Only listed requests contribute to these client measurements. Server-wide work",
                       "and occupancy belong to the entire run and are not attributed to a phase.", ""])
         lines.extend(_table(
-            ("Case", "Sample", "Phase", "Requests", "Missing roles", "Span ms",
+            ("Case", "Profile", "Sample", "Phase", "Requests", "Missing roles", "Span ms",
              "TTFT mean/p50/p95/max ms", "Gap p95/max ms"),
-            ((row["case"], row["sample"], row["phase"], row["requests"],
+            ((row["case"], row["profile_label"], row["sample"], row["phase"], row["requests"],
               ", ".join(row["missing_roles"]) or "—",
               _milliseconds(row["duration_ns"] / 1e6 if row["duration_ns"] is not None else None),
               "/".join(metric(row, "ttft", stat) for stat in ("mean", "median", "p95", "max")),
@@ -425,12 +436,12 @@ def _stream_markdown(summary: dict[str, Any]) -> list[str]:
         value = row.get(key)
         return _milliseconds(value / 1e6 if isinstance(value, (int, float)) else None)
     lines.extend(_table(
-        ("Case", "Sample", "Role", "Constructed", "Outcome", "TTFT ms", "Terminal ms",
+        ("Case", "Profile", "Sample", "Role", "Constructed", "Outcome", "TTFT ms", "Terminal ms",
          "End ms", "P50 gap ms", "P95 gap ms", "Max gap ms", "Terminal tail ms",
          "Unterminated tail ms", "Events", "Input/output tokens"),
         (
-            (row["case"], row["sample"], row["request_role"], row["constructed"], row["outcome"],
-             ms(row, "ttft_ns"), ms(row, "terminal_latency_ns"), ms(row, "transport_duration_ns"),
+            (row["case"], row["profile_label"], row["sample"], row["request_role"], row["constructed"],
+             row["outcome"], ms(row, "ttft_ns"), ms(row, "terminal_latency_ns"), ms(row, "transport_duration_ns"),
              ms(row, "median_output_gap_ns"), ms(row, "p95_output_gap_ns"),
              ms(row, "max_output_gap_ns"), ms(row, "terminal_tail_ns"), ms(row, "unterminated_tail_ns"),
              row.get("output_event_count", "—"), f"{row.get('input_tokens')}/{row.get('output_tokens')}")
@@ -445,9 +456,9 @@ def _stream_markdown(summary: dict[str, Any]) -> list[str]:
         "and dynamic backgrounds; they are not matched-input throughput comparisons.", "",
     ])
     lines.extend(_table(
-        ("Case", "Sample", "Arrival", "Input dependency", "Matched-input eligible", "Success/all", "Outcomes", "Makespan ms", "Completed tokens", "Observed tokens/s", "Limitation"),
+        ("Case", "Profile", "Sample", "Arrival", "Input dependency", "Matched-input eligible", "Success/all", "Outcomes", "Makespan ms", "Completed tokens", "Observed tokens/s", "Limitation"),
         (
-            (row["case"], row["sample"], row["arrival_mode"],
+            (row["case"], row["profile_label"], row["sample"], row["arrival_mode"],
              row["input_dependency"], row["matched_input_eligible"],
              f"{row['successful_requests']}/{row['requests']}",
              json.dumps(row["request_outcomes"], sort_keys=True), ms(row, "duration_ns"),
@@ -464,9 +475,9 @@ def _stream_markdown(summary: dict[str, Any]) -> list[str]:
                       "Drain runs from the last actual send to the last transport end on the client clock.",
                       "A complete drain does not imply success; outcomes and completed token usage are separate.", ""])
         lines.extend(_table(
-            ("Case", "Sample", "Success/scheduled", "Planned send span ms", "Actual send span ms",
+            ("Case", "Profile", "Sample", "Success/scheduled", "Planned send span ms", "Actual send span ms",
              "Max send lateness ms", "Drain ms", "Completed output tokens"),
-            ((row["case"], row["sample"],
+            ((row["case"], row["profile_label"], row["sample"],
               f"{row['scheduled_successful_requests']}/{row['scheduled_requests']}",
               ms(row, "planned_injection_span_ns"), ms(row, "actual_injection_span_ns"),
               ms(row, "max_send_lateness_ns"), ms(row, "drain_ns"),
@@ -478,14 +489,14 @@ def _stream_markdown(summary: dict[str, Any]) -> list[str]:
         for arrival in workload.get("arrivals") or []:
             actual = observed.get(arrival["role"], {})
             arrivals.append((
-                workload["case"], workload["sample"], arrival["role"],
+                workload["case"], workload["profile_label"], workload["sample"], arrival["role"],
                 ms(arrival, "offset_ns"), ms(arrival, "lateness_ns"),
                 actual.get("nominal_input_matched"), actual.get("output_limit_reached"),
             ))
     if arrivals:
         lines.extend(["", "### Fixed arrival schedule", ""])
         lines.extend(_table(
-            ("Case", "Sample", "Role", "Planned offset ms", "Send lateness ms",
+            ("Case", "Profile", "Sample", "Role", "Planned offset ms", "Send lateness ms",
              "Nominal input matched", "Output limit reached"), arrivals,
         ))
     lines.extend([
