@@ -75,6 +75,11 @@ public:
         return backing_.stats();
     }
     [[nodiscard]] const PackedWeights& packed() const noexcept { return packed_; }
+    // Whether execution::Parameters' hc_q8 repack (LoadOptions::hc_q8_repack) has rewritten the hyper-connection
+    // matrices' bytes as Q8: the first Parameters converts them, and a kept Model's later Parameters take them as they
+    // are (RX-1211: a second repack read the Q8 bytes as BF16). Set once, by the Parameters that converted them.
+    [[nodiscard]] bool hc_q8_converted() const noexcept { return hc_q8_converted_; }
+    void mark_hc_q8_converted() const noexcept { hc_q8_converted_ = true; }
     // The device bytes the dense weights hold once loaded: the artifact's device arena, the packed block and the
     // DFlash2 companion's arena.
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
@@ -133,6 +138,7 @@ private:
     artifact::MaterializedArtifact backing_;
     std::optional<artifact::MaterializedArtifact> draft_backing_; // the DFlash2 companion's weights
     PackedWeights packed_;
+    mutable bool hc_q8_converted_ = false;
     std::optional<ExpertStore> expert_store_; // the streamed banks' multipliers back banks_
     Config config_;
     LoadOptions options_;

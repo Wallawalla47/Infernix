@@ -274,9 +274,10 @@ void add_budget(PreprocessStats& stats, const VisionItem& item);
 void enforce_media_item_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 
-// Miss builders run concurrently. Claim their aggregate extent before allocating the retained
-// patch payload so an invalid prompt cannot fill the live-byte account and leave another worker
-// waiting for memory that this same request will never release.
+// Miss builders run concurrently. Claim their aggregate extent, with the cache hits the request
+// already holds, before allocating the retained patch payload so an invalid prompt cannot fill the
+// live-byte account and leave another worker waiting for memory that this same request will never
+// release.
 class ConcurrentMediaBudget {
 public:
     explicit ConcurrentMediaBudget(const ProcessorOptions& options) : options_(options) {}
@@ -1103,6 +1104,9 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         };
     };
     const auto media_phase_started = Clock::now();
+    // Per item: its geometry is in request_budget (a hit's at once, a build's by its builder, any other once it lands).
+    std::vector<bool> claimed;
+    claimed.reserve(parts.size()); // never fails beside pending_items' push
     for (ChatPart* part : parts) {
         try {
             check_preparation_control(control);
@@ -1116,6 +1120,14 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             };
             pending_items.push_back(media_cache_->begin_prepare(source.key, worker_control, builder_for(source)));
             sources.push_back(source);
+            // A hit's payload is held by this request from here on, so it counts against the request's budget before
+            // any miss allocates (RX-975): a miss could otherwise wait for live bytes its own request's hits hold.
+            claimed.push_back(false);
+            if (const PendingMedia& added = pending_items.back();
+                added.disposition == MediaCacheDisposition::Hit && added.ready.payload) {
+                request_budget.claim(added.ready.item);
+                claimed.back() = true;
+            }
         } catch (...) {
             preparation_error = std::current_exception();
             stop_preparation.store(true, std::memory_order_relaxed);
@@ -1141,6 +1153,12 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                                           builder_for(sources[index]));
                 }
             }
+            // Another request's build (a single-flight wait), or a hit found after an abandoned flight: held by this
+            // request from here on, so counted before later items wait for live bytes.
+            if (!claimed[index] && pending.disposition != MediaCacheDisposition::Producer && media.payload) {
+                request_budget.claim(media.item);
+            }
+            claimed[index] = true;
         } catch (...) {
             preparation_error = std::current_exception();
             stop_preparation.store(true, std::memory_order_relaxed);

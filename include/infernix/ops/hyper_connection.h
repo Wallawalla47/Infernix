@@ -148,6 +148,10 @@ void hyper_connection_repack_q8(Weight& w, void* scratch, cudaStream_t stream);
 /// The scratch hyper_connection_repack_q8 needs for `w` (BF16 Contiguous [n, k]); 0 when it cannot repack it.
 [[nodiscard]] std::size_t hyper_connection_repack_q8_scratch_bytes(const Weight& w);
 
+/// What hyper_connection_repack_q8 makes of `w` (BF16 Contiguous [n, k], one it repacks), for bytes it has already
+/// rewritten: a later reader of the same storage (a kept Model's next Parameters) takes the Q8 matrix as it is.
+[[nodiscard]] Weight hyper_connection_q8_view(const Weight& w);
+
 /// Whether hyper_connection_mix takes a bf16_p12 W_down or W_up [n, k] (BF16 packed at load, include/infernix/ops/
 /// bf16_p12.h): its fused route reads them through their codec (the BF16 weights' bits); wider calls decode them into
 /// the workspace for the BF16 steps (the same bits again).

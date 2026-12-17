@@ -609,7 +609,14 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
         }
         std::size_t scratch_bytes = 0;
         for (const Weight* t : targets) { scratch_bytes = std::max(scratch_bytes, ops::hyper_connection_repack_q8_scratch_bytes(*t)); }
-        if (scratch_bytes > 0) {
+        if (source.hc_q8_converted()) {
+            // A kept Model's matrices are Q8 already (an earlier Parameters rewrote them): described, not repacked.
+            for (Weight* t : targets) {
+                if (ops::hyper_connection_repack_q8_scratch_bytes(*t) == 0) { continue; }
+                *t = ops::hyper_connection_q8_view(*t);
+                ++hc_q8_repacked;
+            }
+        } else if (scratch_bytes > 0) {
             DeviceBuffer scratch(scratch_bytes);
             for (Weight* t : targets) {
                 if (ops::hyper_connection_repack_q8_scratch_bytes(*t) == 0) { continue; }
@@ -619,6 +626,7 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
             if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
                 throw std::runtime_error("Qwen4: the hyper-connection Q8 repack failed");
             }
+            source.mark_hc_q8_converted();
         }
     }
     if (c.loops()) {

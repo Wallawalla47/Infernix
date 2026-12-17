@@ -30,6 +30,10 @@ namespace infernix::ops {
 // (qdata the codes, scales the scale plane, padded_shape[1] = padded_k).
 [[nodiscard]] Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaStream_t stream);
 
+// The Weight quantize_bf16_q8_g32(src, codes, scales, ...) returns, for codes and scales it has already written
+// (nothing is read or launched).
+[[nodiscard]] Weight q8_g32_weight(const Weight& src, void* codes, void* scales);
+
 // Whether `w` is a matrix quantize_bf16_q8_g32_tiles16 takes: one quantize_bf16_q8_g32 takes, n a multiple of 16.
 [[nodiscard]] bool q8_g32_tiles16_quantizable(const Weight& w) noexcept;
 
