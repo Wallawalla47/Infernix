@@ -15,8 +15,8 @@ its status beside it) and exits 0 even when a request-invariance or CUDA-graph c
 A work directory belongs to the inputs that produced it: its first run writes WORK/manifest.json (the artifact's files
 by path, size and modification time, the text's SHA-256, infernix-certify's build id from `--version`, or its file
 where that id is `-dirty` or absent, the context, chunks, logits, KV format, companions and twin seeds), and each
-finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments and the files they name outside
-WORK). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
+finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments, the files they name outside
+WORK and the generated reference it was measured against: its metadata's SHA-256 and its base file's size and time). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
 another work directory); a step whose own arguments or files changed is refused the same way. The budget and the
 bootstrap's resamples are the report's and may change. A run whose reference base file was removed is archived: it
 still reports, but does not resume. A directory from before run identities reports only with `report --unverified`,
@@ -244,14 +244,37 @@ def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _reference_fingerprint(config: dict) -> dict:
+    """The generated reference every arm is scored against (RX-704): its metadata's SHA-256 and its base file by size
+    and modification time. The base is None once an archived run removed it."""
+    base = _base(config)
+    sidecar = Path(str(base) + ".json")
+    stat = base.stat() if base.is_file() else None
+    return {"sidecar_sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest() if sidecar.is_file() else None,
+            "base": {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns} if stat else None}
+
+
 def step_identity(config: dict, step: Step) -> dict:
-    """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
+    """A step's identity: the run's manifest, its own resolved arguments and the files they name, and the reference
+    the run measures against (a replaced reference makes every measurement against the earlier one stale)."""
     certify = config["certify"]
     files = _named_files([a for a in step.argv if a != certify], _work(config), config["artifact"])
     if step.engine is not None and step.engine.get("kind") == "positions":
         # An imported arm runs nothing: its rows are the files themselves, read again at report time (RX-142).
         files += [_file_identity(step.engine["prefix"] + suffix) for suffix in (".positions.csv", ".json")]
-    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine}
+    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine,
+            "reference": _reference_fingerprint(config)}
+
+
+def _same_identity(recorded: dict, current: dict) -> bool:
+    """Whether a recorded identity is the current one. An archived run's removed base is not a different reference:
+    its metadata still identifies it (and the run no longer resumes)."""
+    if recorded == current:
+        return True
+    reference = recorded.get("reference")
+    if current.get("reference", {}).get("base") is None and isinstance(reference, dict):
+        return {**recorded, "reference": {**reference, "base": None}} == current
+    return False
 
 
 def _identity_path(config: dict, step: Step) -> Path:
@@ -285,7 +308,7 @@ def _done(config: dict, step: Step) -> bool:
     if not _payload(config, step):
         return False
     path = _identity_path(config, step)
-    return path.exists() and json.loads(path.read_text(encoding="utf-8")) == step_identity(config, step)
+    return path.exists() and _same_identity(json.loads(path.read_text(encoding="utf-8")), step_identity(config, step))
 
 
 def _differences(old: dict, new: dict) -> list[str]:
@@ -317,7 +340,7 @@ def resume_problems(config: dict, steps: list[Step], resuming: bool, unverified:
             problems.append(f"{step.id}: finished without an identity (identity/{step.id}.json)")
             continue
         old = json.loads(identity.read_text(encoding="utf-8"))
-        if old != step_identity(config, step):
+        if not _same_identity(old, step_identity(config, step)):
             problems.append(f"{step.id}: measured with other {', '.join(_differences(old, step_identity(config, step)))}")
     if resuming and not _base(config).exists() and Path(str(_base(config)) + ".json").exists():
         problems.append(f"the reference base {_base(config)} was removed: the run is archived (it reports) and does not "

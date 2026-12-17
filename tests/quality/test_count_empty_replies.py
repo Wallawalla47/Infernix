@@ -61,3 +61,18 @@ def test_each_model_decodes_with_its_own_tokenizer(tmp_path: Path, capsys) -> No
     # a bare tokenizer is fine for a log of one model
     single = log(tmp_path / "s.jsonl", [record("B", [5, 20])])
     assert audit.main([str(single), "--tokenizer-json", str(two)]) == 0
+
+
+def test_published_content_decides_and_an_older_stop_string_reply_is_uncertain(tmp_path: Path) -> None:
+    # RX-703: the committed ids hold the excluded stop string (here "a") that the reply never showed.
+    vocabulary = audit.Vocabulary(tokenizer(tmp_path / "t.json", close=5))
+    hidden = record("m", [5, 1])
+    hidden["result"]["finish_reason"] = "stop_string"
+    assert audit.classify(hidden, vocabulary) == "uncertain"  # a log from before published_content
+    hidden["result"]["published_content"] = False
+    assert audit.classify(hidden, vocabulary) == "empty_content"
+    hidden["result"]["published_content"] = True
+    assert audit.classify(hidden, vocabulary) == "content"
+    shown = record("m", [5, 1, 2])
+    shown["result"]["published_content"] = False  # what was shown decides over the ids
+    assert audit.classify(shown, vocabulary) == "empty_content"

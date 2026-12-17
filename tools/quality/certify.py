@@ -493,8 +493,9 @@ class Planner:
             qwen4 = {c.artifact for c in CONFIGS if c.family == "qwen4"}
             draft = self.local["rc"].get("draft_model") or next(
                 (v.get("draft_model") for k, v in self.local.items() if k in qwen4 and v.get("draft_model")), None)
-            if draft:
-                env["INFERNIX_QWEN4_DFLASH2"] = draft
+            # Always set, blank without a drafter (the tests read blank as unset): an INFERNIX_QWEN4_DFLASH2 in
+            # certify's own environment must not reach the suite unrecorded by its reuse identity (RX-719).
+            env["INFERNIX_QWEN4_DFLASH2"] = draft or ""
             suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
                                                                 "-E", "lossless"], env, 240))
         for name, argv, env, minutes in suites:

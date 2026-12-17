@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import sys
 from pathlib import Path
 
 from tokenizers import Tokenizer
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.file_set import FileSet  # noqa: E402
 
 
 def main() -> None:
@@ -37,9 +43,10 @@ def main() -> None:
         seen = {json.loads(line)["id"] for line in measured}
     tokens = {"a": 0, "b": 0}
     records = {"a": 0, "b": 0}
-    # Both parts are written beside their names and replace them only when the whole larger corpus has been read.
-    stage = {"a": args.out_a.with_name(args.out_a.name + ".tmp"), "b": args.out_b.with_name(args.out_b.name + ".tmp")}
-    try:
+    # Both parts are written to files of their own beside their names (never an existing file, such as an input:
+    # RX-711) and replace them together, or neither does (RX-709), once the whole larger corpus has been read.
+    with FileSet() as files:
+        stage = {"a": files.stage(args.out_a), "b": files.stage(args.out_b)}
         with open(args.larger, encoding="utf-8") as larger, open(stage["a"], "w", encoding="utf-8", newline="\n") as a, \
                 open(stage["b"], "w", encoding="utf-8", newline="\n") as b:
             for line in larger:
@@ -53,11 +60,7 @@ def main() -> None:
                         tokens[part] += len(tokenizer.encode(message["content"], add_special_tokens=False).ids)
                 records[part] += 1
                 (a if part == "a" else b).write(line)
-        os.replace(stage["a"], args.out_a)
-        os.replace(stage["b"], args.out_b)
-    finally:
-        for path in stage.values():
-            path.unlink(missing_ok=True)
+        files.publish()
     print(json.dumps({"conversations": records, "assistant_tokens": tokens}))
 
 

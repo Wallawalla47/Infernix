@@ -85,12 +85,12 @@ def _run_strata(tmp_path, monkeypatch, capsysbinary, mode="ok", work="work", ext
 
 def test_strata_finds_a_relative_work_folder_rows_and_keeps_two_runs_apart(tmp_path, monkeypatch, capsysbinary):
     # RX-607: the child runs in its own cwd, the rows path it receives must not depend on it; DR-311: a second run
-    # in the same --work has its own directory.
+    # in the same --work has its own directory; RX-826: a successful run removes it, its logits dumps included.
     for _ in range(2):
         assert _run_strata(tmp_path, monkeypatch, capsysbinary) == 0
         out = capsysbinary.readouterr().out
         assert len(out) == 2 * 2 * 3 * 4
-    assert len(list((tmp_path / "work").glob("run-*"))) == 2
+    assert list((tmp_path / "work").glob("run-*")) == []
 
 
 def test_strata_fails_when_the_child_exits_badly_or_stalls(tmp_path, monkeypatch, capsysbinary):
@@ -101,6 +101,52 @@ def test_strata_fails_when_the_child_exits_badly_or_stalls(tmp_path, monkeypatch
         _run_strata(tmp_path, monkeypatch, capsysbinary, mode="silent", extra=["--startup-timeout", "1"])
     with pytest.raises(SystemExit, match="answered nothing for 1 s during chunk 0"):
         _run_strata(tmp_path, monkeypatch, capsysbinary, mode="stall", extra=["--request-timeout", "1"])
+
+
+def test_a_phase_has_one_deadline_for_writing_and_reading(tmp_path):
+    # RX-718: other lines do not extend a phase; RX-824: a child that stops reading fails its phase (not a hang).
+    def child(mode):
+        return Child([sys.executable, FAKE], tmp_path / f"{mode}.txt", "fake",
+                     env=dict(os.environ, FAKE_MODE=mode, FAKE_VOCAB="3", FAKE_POSITIONS="3",
+                              STRATA_LOGPOS_ROWS=str(tmp_path / "r.bin")))
+
+    import time
+
+    chatty = child("chatty")
+    try:
+        chatty.read_until(("READY",), "startup", 30)
+        started = time.monotonic()
+        with pytest.raises(ChildFailed, match="answered nothing for 1 s"):
+            chatty.request("GEN 1 1,2", ("DONE", "ERR"), "chunk 0", 1)
+        assert time.monotonic() - started < 10
+    finally:
+        chatty.stop()
+    deaf = child("deaf")
+    try:
+        deaf.read_until(("READY",), "startup", 30)
+        deaf.send("GEN 1 1")  # the child reads this line, then no more
+        started = time.monotonic()
+        with pytest.raises(ChildFailed, match="took no input for 1 s"):
+            deaf.request("GEN 1 " + "7," * 4_000_000, ("DONE", "ERR"), "chunk 1", 1)
+        assert time.monotonic() - started < 10 and deaf.process.poll() is not None
+    finally:
+        deaf.stop()
+
+
+def test_chunk_counts_the_base_cannot_supply_are_refused_before_start(tmp_path, monkeypatch, capsysbinary):
+    # RX-825: the base holds 2 chunks; no engine starts for -1 or 3.
+    for bad in (-1, 3):
+        with pytest.raises(SystemExit, match="the base holds 2 chunks"):
+            _run_strata(tmp_path, monkeypatch, capsysbinary, chunks=bad)
+        assert not (tmp_path / "work").exists() or not list((tmp_path / "work").glob("run-*"))
+
+
+def test_a_failed_run_keeps_its_logs_but_not_the_logits_dump(tmp_path, monkeypatch, capsysbinary):
+    # RX-826
+    with pytest.raises(SystemExit):
+        _run_strata(tmp_path, monkeypatch, capsysbinary, mode="exit7")
+    (run,) = (tmp_path / "work").glob("run-*")
+    assert (run / "strata.stderr.txt").exists() and not (run / "rows.bin").exists()
 
 
 def test_a_child_that_ignores_quit_is_killed_and_reaped(tmp_path):

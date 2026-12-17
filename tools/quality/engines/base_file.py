@@ -27,6 +27,13 @@ class BaseHeader:
     def chunk(self, index: int) -> np.ndarray:
         return self.tokens[index]
 
+    def selected_chunks(self, requested: int) -> int:
+        """The chunks a run scores: `requested` of the base's (0: all), checked before any engine starts (RX-825: a
+        negative count would score nothing and an oversized one would fail after partial output)."""
+        if requested < 0 or requested > self.chunks:
+            raise SystemExit(f"--chunks {requested}: the base holds {self.chunks} chunks (0 scores all of them)")
+        return requested or self.chunks
+
 
 def read_header(path: Path) -> BaseHeader:
     with Path(path).open("rb") as f:

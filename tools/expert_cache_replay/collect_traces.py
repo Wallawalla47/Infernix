@@ -204,6 +204,7 @@ def run_arm(args, arm, flags, tasks):
     creation = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     require_free_port(args.port)
     trace.unlink(missing_ok=True)  # a trace from an earlier run must not stand in for this one
+    co.source_path(trace).unlink(missing_ok=True)
     with open(out / f'{arm}.log', 'wb') as log, open(out / f'{arm}.requests.jsonl', 'w', encoding='utf-8') as rows:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, creationflags=creation)
         try:
@@ -230,6 +231,8 @@ def run_arm(args, arm, flags, tasks):
         raise RuntimeError(f'{trace}: {error}') from error
     if traced == 0:
         raise RuntimeError(f'{trace}: no rounds were traced')
+    # The checkpoint the trace was made with, which calibrated_order matches across traces (RX-710).
+    co.source_path(trace).write_text(json.dumps(co.checkpoint_identity(args.artifact)) + '\n', encoding='utf-8')
     print(f'[{arm}] wrote {trace} ({trace.stat().st_size >> 20} MiB)', flush=True)
 
 

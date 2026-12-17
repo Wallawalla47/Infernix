@@ -292,6 +292,18 @@ def test_the_rc_suite_takes_its_own_families_drafter(tmp_path: Path) -> None:
         "/m/rc-dflash2.infernix"
 
 
+def test_the_rc_suite_without_a_drafter_does_not_inherit_one(tmp_path: Path, monkeypatch) -> None:
+    # RX-719: a drafter in certify's own environment would reach the suite unrecorded by its reuse identity.
+    monkeypatch.setenv("INFERNIX_QWEN4_DFLASH2", "/ambient/dflash2.infernix")
+    (tmp_path / "local.json").write_text(json.dumps({"rc": {"path": "/m/rc.infernix"}}), encoding="utf-8")
+    assert certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / "b"),
+                         "--store", str(tmp_path / "s"), "--out", str(tmp_path / "r"), "--only", "rc"]) == 0
+    steps = json.loads((tmp_path / "r" / "steps.json").read_text(encoding="utf-8"))
+    step = next(s for s in steps if s["name"] == "functional-qwen4-rc")
+    assert step["env"]["INFERNIX_QWEN4_DFLASH2"] == ""  # blank: the real tests read it as no drafter
+    assert dict(certify.os.environ, **step["env"])["INFERNIX_QWEN4_DFLASH2"] == ""  # what run_step hands the child
+
+
 def test_an_interrupted_step_leaves_no_child_running(tmp_path: Path, monkeypatch) -> None:
     # DR-675
     (tmp_path / "logs").mkdir()

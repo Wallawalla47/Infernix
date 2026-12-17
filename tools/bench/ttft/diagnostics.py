@@ -91,7 +91,13 @@ def request_timing_analysis(request: dict[str, Any]) -> dict[str, Any]:
     engine = first.get("engine", {})
     scheduling = first.get("scheduling", {})
     # The preparation before the first output: a hosted-tool response's later generations prepare after it (DR-885).
-    prepare = read_seconds(diagnostics.get("terminal_timings_seconds"), "prepare_first_output")
+    terminal = diagnostics.get("terminal_timings_seconds")
+    prepare = read_seconds(terminal, "prepare_first_output")
+    if prepare is None and diagnostics.get("single_generation") is True and isinstance(terminal, dict) \
+            and "prepare_first_output" not in terminal:
+        # A record from before prepare_first_output (RX-720): one generation's prepare is its first preparation.
+        # Anything else stays missing, since a hosted-tool response's prepare includes later generations.
+        prepare = read_seconds(terminal, "prepare")
     elapsed = read_seconds(first, "elapsed_seconds")
     queue = read_seconds(engine, "queue_wait_seconds")
     binding = read_seconds(first, "initial_binding_seconds")
@@ -449,6 +455,9 @@ def _attach_generation_diagnostics(run: dict[str, Any], path: Path | None) -> st
             },
             "result": event.get("result", {}),
             "terminal_timings_seconds": event.get("timings_seconds"),
+            # A request that offered the model no tools ran one generation (a hosted tool is offered as a tool).
+            "single_generation": isinstance(event.get("request"), dict) and event["request"].get("tool_count") == 0
+                                 and type(event["request"].get("tool_count")) is int,
             "terminal_engine_timing": event.get("engine_timing"),
             "first_output_timing": event.get("first_output_timing"),
         }

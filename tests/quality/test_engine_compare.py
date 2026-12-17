@@ -397,6 +397,21 @@ def test_a_run_from_before_run_identities_is_refused(tmp_path):
     assert engine_compare.run(config) == 2  # and it never resumes
 
 
+def test_a_replaced_reference_makes_the_measurements_against_it_stale(tmp_path):
+    # RX-704: the reference base or its metadata regenerated with other content after the arms were measured.
+    (tmp_path / "reference.kld").write_bytes(b"base")
+    config = _measured(tmp_path)
+    assert engine_compare.report(config, resamples=50)["arms"]
+    (tmp_path / "reference.kld").write_bytes(b"another base")
+    with pytest.raises(ValueError, match="measured with other reference"):
+        engine_compare.report(config, resamples=50)
+    assert engine_compare.run(config) == 2  # refused before any step runs
+    (tmp_path / "reference.kld").unlink()  # the base gone, its metadata regenerated: still another reference
+    _meta(tmp_path, "reference.kld", chunks=41)
+    with pytest.raises(ValueError, match="measured with other reference"):
+        engine_compare.report(config, resamples=50)
+
+
 def test_an_archived_run_reports_but_does_not_resume(tmp_path):
     # Measured with its reference base, then the base removed to save space: the arms still report.
     (tmp_path / "reference.kld").write_bytes(b"base")
@@ -463,9 +478,9 @@ def test_a_companion_model_inside_the_work_directory_is_part_of_a_steps_identity
     out = tmp_path / "reference.kld"
     out.write_bytes(b"x")
     generated = engine_compare.Step("P-y", "default", "P", ["certify.exe", "--llama-base", str(out)], 1)
-    first = engine_compare.step_identity(config, generated)
+    first = engine_compare.step_identity(config, generated)["files"]
     out.write_bytes(b"yy")
-    assert engine_compare.step_identity(config, generated) == first
+    assert engine_compare.step_identity(config, generated)["files"] == first  # (the reference fingerprint is RX-704's)
     # a writer's continuation volume
     artifact = tmp_path / "models" / "m.infernix"
     artifact.parent.mkdir()

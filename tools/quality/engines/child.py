@@ -1,12 +1,14 @@
 """The line protocol of a native engine child (Strata, Basalt): READY after load, then one DONE or ERR line per GEN
-request, QUIT to finish. Reads have a deadline, so a child that stays alive but says nothing fails its phase instead of
-stopping the campaign, and the child is always reaped; its exit status is part of the result."""
+request, QUIT to finish. Each phase has one deadline, which covers writing its request as well as reading the
+answer: a child that stays alive but says nothing, keeps printing other lines, or stops reading its input fails the
+phase instead of stopping the campaign, and the child is always reaped; its exit status is part of the result."""
 
 from __future__ import annotations
 
 import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 
@@ -34,15 +36,24 @@ class Child:
         finally:
             self._lines.put(None)  # the pipe closed
 
-    def read_until(self, prefixes: tuple[str, ...], phase: str, timeout: float) -> str:
-        """The first stdout line starting with one of `prefixes`; ChildFailed when the child ends or stays silent
-        for `timeout` seconds."""
+    def _silent(self, phase: str, timeout: float) -> ChildFailed:
+        return ChildFailed(f"{self.name} answered nothing for {timeout:g} s during {phase}; see {self.stderr_path}")
+
+    def read_until(self, prefixes: tuple[str, ...], phase: str, timeout: float,
+                   deadline: float | None = None) -> str:
+        """The first stdout line starting with one of `prefixes`; ChildFailed when the child ends or the phase's
+        `timeout` (from now, or the `deadline` already set for the phase) passes first. Other lines the child prints
+        meanwhile do not extend the phase (RX-718)."""
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._silent(phase, timeout)
             try:
-                line = self._lines.get(timeout=timeout)
+                line = self._lines.get(timeout=remaining)
             except queue.Empty:
-                raise ChildFailed(f"{self.name} answered nothing for {timeout:g} s during {phase}; "
-                                  f"see {self.stderr_path}") from None
+                raise self._silent(phase, timeout) from None
             if line is None:
                 self._lines.put(None)
                 raise ChildFailed(f"{self.name} ended during {phase} (exit {self.process.poll()}); "
@@ -50,9 +61,40 @@ class Child:
             if line.startswith(prefixes):
                 return line.strip()
 
-    def send(self, line: str) -> None:
-        self.process.stdin.write(line + "\n")
-        self.process.stdin.flush()
+    def _write(self, line: str, phase: str, timeout: float, deadline: float) -> None:
+        """Write one line before `deadline`. A child that stops reading would block the write once its input pipe is
+        full (RX-824): the write runs beside this thread, and the child is killed when the deadline passes first."""
+        failure: list[BaseException] = []
+
+        def write() -> None:
+            try:
+                self.process.stdin.write(line + "\n")
+                self.process.stdin.flush()
+            except BaseException as error:  # noqa: BLE001 - handed to the caller
+                failure.append(error)
+
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(max(0.0, deadline - time.monotonic()))
+        if writer.is_alive():
+            self.stop()  # closes the pipe under the blocked write, which then ends
+            writer.join()
+            raise ChildFailed(f"{self.name} took no input for {timeout:g} s during {phase} (killed); "
+                              f"see {self.stderr_path}")
+        if failure:
+            if isinstance(failure[0], OSError):
+                raise ChildFailed(f"{self.name} ended during {phase} (exit {self.process.poll()}); "
+                                  f"see {self.stderr_path}") from None
+            raise failure[0]
+
+    def send(self, line: str, phase: str = "a request", timeout: float = 600.0) -> None:
+        self._write(line, phase, timeout, time.monotonic() + timeout)
+
+    def request(self, line: str, prefixes: tuple[str, ...], phase: str, timeout: float) -> str:
+        """Send `line`, then read its answer: one `timeout` for both."""
+        deadline = time.monotonic() + timeout
+        self._write(line, phase, timeout, deadline)
+        return self.read_until(prefixes, phase, timeout, deadline)
 
     def stop(self) -> None:
         """Kill the child if it is still running and reap it."""
@@ -62,15 +104,18 @@ class Child:
         self._err.close()
 
     def finish(self, grace: float = 600.0) -> None:
-        """QUIT, then require a clean exit within `grace` seconds."""
+        """QUIT, then require a clean exit within `grace` seconds (writing QUIT included)."""
+        deadline = time.monotonic() + grace
         try:
-            self.send("QUIT")
-            self.process.wait(timeout=grace)
+            self._write("QUIT", "QUIT", grace, deadline)
+            self.process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             self.stop()
             raise ChildFailed(f"{self.name} did not exit {grace:g} s after QUIT (killed)") from None
-        except OSError:
-            pass  # the pipe is gone: the exit status below says why
+        except ChildFailed:
+            if self.process.poll() is None:
+                raise  # it took no QUIT
+            # the pipe is gone: the exit status below says why
         code = self.process.wait()
         self._err.close()
         if code != 0:

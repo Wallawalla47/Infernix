@@ -67,12 +67,18 @@ def populated(seed: int) -> np.ndarray:
     return matrix(rng.integers(1, 20, size=(STRATA, VOCAB)))
 
 
-def tokenizer_file(path: Path, special) -> Path:
-    path.write_text(json.dumps({"added_tokens": [{"id": i, "special": True} for i in special]}), encoding="utf-8")
+def tokenizer_file(path: Path, special, config_special=()) -> Path:
+    """A tokenizer.json of VOCAB tokens whose `special` ids are special added tokens, and beside it a
+    tokenizer_config.json whose added_tokens_decoder marks `config_special` special."""
+    vocabulary = {f"t{i}": i for i in range(VOCAB) if i not in special}
+    added = [{"id": i, "content": f"<s{i}>", "special": True} for i in special]
+    path.write_text(json.dumps({"model": {"vocab": vocabulary}, "added_tokens": added}), encoding="utf-8")
+    decoder = {str(i): {"content": f"t{i}", "special": True} for i in config_special}
+    (path.parent / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": decoder}), encoding="utf-8")
     return path
 
 
-def run_rank(module, monkeypatch, tmp_path, train, heldout, groundtruth=None, special=(0,)):
+def run_rank(module, monkeypatch, tmp_path, train, heldout, groundtruth=None, special=(0,), config_special=()):
     paths = []
     for i, matrix_ in enumerate(train):
         paths.append(write_counts(tmp_path / f"train{i}.i64", matrix_))
@@ -80,7 +86,7 @@ def run_rank(module, monkeypatch, tmp_path, train, heldout, groundtruth=None, sp
     truth = write_counts(tmp_path / "truth.i64", np.arange(VOCAB) if groundtruth is None else groundtruth)
     out = tmp_path / "out"
     argv = ["build_rank", "--train", *map(str, paths), "--heldout", str(held), "--groundtruth", str(truth),
-            "--tokenizer", str(tokenizer_file(tmp_path / "tokenizer.json", special)), "--out", str(out)]
+            "--tokenizer", str(tokenizer_file(tmp_path / "tokenizer.json", special, config_special)), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)
     module.main()
     return out
@@ -119,7 +125,7 @@ def test_rank_builder_refuses_a_missing_final_byte(tmp_path, monkeypatch):
 @pytest.mark.parametrize("special", [[-1], [-1, 0], [1, 2, 6]])
 def test_rank_builder_refuses_special_ids_outside_the_vocabulary(tmp_path, monkeypatch, special):
     module = load_script("build_rank", monkeypatch)
-    with pytest.raises(ValueError, match="special"):
+    with pytest.raises(ValueError, match="special|invalid tokenizer entry"):
         run_rank(module, monkeypatch, tmp_path, [populated(1)], populated(2), special=special)
 
 
@@ -297,3 +303,93 @@ def test_corpus_preparation_keeps_one_prompt_in_one_split(tmp_path, monkeypatch)
     found = {name: [json.loads(line)["id"] for line in (out / name).read_text(encoding="utf-8").splitlines()]
              for name in ("train.jsonl", "heldout.jsonl")}
     assert sum(bool(ids) for ids in found.values()) == 1, found
+
+
+def extension_inputs(tmp_path: Path, larger_name: str = "larger.jsonl") -> tuple[Path, Path]:
+    def record(identifier):
+        return json.dumps({"id": identifier, "stratum": "code", "messages": [
+            {"role": "user", "content": "q"}, {"role": "assistant", "content": "answer"}]})
+
+    measured = tmp_path / "measured.jsonl"
+    measured.write_text(record("old") + "\n", encoding="utf-8")
+    larger = tmp_path / larger_name
+    larger.write_text("\n".join(record(i) for i in ("old", "new", "last")) + "\n", encoding="utf-8")
+    return measured, larger
+
+
+def run_extension(module, monkeypatch, measured, larger, out_a, out_b):
+    monkeypatch.setattr(sys, "argv", ["extend_corpus", "--measured", str(measured), "--larger", str(larger), "--stratum",
+                                      "code", "--tokenizer", "t.json", "--first-tokens", "6", "--out-a", str(out_a),
+                                      "--out-b", str(out_b)])
+    module.main()
+
+
+def test_extension_replaces_both_parts_or_neither(tmp_path, monkeypatch):
+    # RX-709: part b cannot be replaced (a reader holds it), so part a keeps its earlier content too.
+    module = load_script("extend_corpus", monkeypatch)
+    measured, larger = extension_inputs(tmp_path)
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    a.write_text("earlier a\n", encoding="utf-8")
+    b.write_text("earlier b\n", encoding="utf-8")
+    with open(b, "rb"), pytest.raises(OSError):
+        run_extension(module, monkeypatch, measured, larger, a, b)
+    assert a.read_text(encoding="utf-8") == "earlier a\n" and b.read_text(encoding="utf-8") == "earlier b\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.jsonl", "b.jsonl", "larger.jsonl", "measured.jsonl"]
+
+
+def test_extension_staging_never_overwrites_an_input(tmp_path, monkeypatch):
+    # RX-711: an input named like the old staging file of part a (a.jsonl.tmp) stays as it was.
+    module = load_script("extend_corpus", monkeypatch)
+    measured, larger = extension_inputs(tmp_path, "a.jsonl.tmp")
+    before = larger.read_bytes()
+    run_extension(module, monkeypatch, measured, larger, tmp_path / "a.jsonl", tmp_path / "b.jsonl")
+    assert larger.read_bytes() == before
+    assert [json.loads(line)["id"] for line in (tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()] == ["new"]
+
+
+def test_corpus_text_counts_come_from_the_train_split_only(tmp_path, monkeypatch):
+    # RX-772: the counts break the rank's ties and the rank is judged on the held-out split.
+    module = load_script("prepare_corpus", monkeypatch)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "MANIFEST.json").write_text("{}", encoding="utf-8")
+    records = [(f"c{i}", "en_chat", "test", [{"role": "user", "content": f"question {i}"},
+                                              {"role": "assistant", "content": "x" * (i + 1)}]) for i in range(40)]
+    monkeypatch.setattr(sys, "argv", make_corpus_inputs(monkeypatch, module, raw, records) + ["--heldout-fraction", "2"])
+    module.main()
+    out = raw / "out"
+    manifest = json.loads((out / "corpus.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["assistant_tokens"]["en_chat/heldout"] > 0
+    assert int(np.fromfile(out / "groundtruth.counts.i64", dtype="<i8").sum()) == manifest["assistant_tokens"]["en_chat/train"]
+
+
+def test_corpus_preparation_replaces_all_four_files_or_none(tmp_path, monkeypatch):
+    # RX-773: the manifest cannot be replaced (a reader holds it), so the splits and counts stay as they were.
+    module = load_script("prepare_corpus", monkeypatch)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "MANIFEST.json").write_text("{}", encoding="utf-8")
+    out = raw / "out"
+    out.mkdir()
+    names = ("train.jsonl", "heldout.jsonl", "groundtruth.counts.i64", "corpus.manifest.json")
+    for name in names:
+        (out / name).write_bytes(b"old " + name.encode())
+    monkeypatch.setattr(sys, "argv", make_corpus_inputs(monkeypatch, module, raw, [conversation("a"), conversation("b")]))
+    with open(out / "corpus.manifest.json", "rb"), pytest.raises(OSError):
+        module.main()
+    for name in names:
+        assert (out / name).read_bytes() == b"old " + name.encode()
+    assert sorted(p.name for p in out.iterdir()) == sorted(names)
+
+
+def test_rank_puts_a_special_token_named_only_by_the_config_first(tmp_path, monkeypatch):
+    # RX-774: token 3 is special only in tokenizer_config.json's added_tokens_decoder, as the converter reads it.
+    module = load_script("build_rank", monkeypatch)
+    train = populated(1)
+    train[:, 3] = 0  # never predicted and never in the text: without its special flag it would rank last
+    truth = np.arange(VOCAB) + 1
+    truth[3] = 0
+    out = run_rank(module, monkeypatch, tmp_path, [train], populated(2), groundtruth=truth, special=(0,),
+                   config_special=(3,))
+    order = np.fromfile(out / "rank.order.i32", dtype="<i4")
+    assert set(order[:2].tolist()) == {0, 3}

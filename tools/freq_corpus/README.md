@@ -15,7 +15,8 @@ py -3.11 tools/freq_corpus/prepare_corpus.py --raw RAW_DIR --tokenizer tokenizer
 `RAW_DIR` holds the parquet shards in one folder per dataset (`allenai__WildChat-1M`, `CohereLabs__aya_dataset`,
 `OpenAssistant__oasst2`, `nvidia__OpenCodeInstruct`, `nvidia__OpenMathInstruct-2`, `openai__gsm8k`) and a `MANIFEST.json`
 of their revisions and licences. The script writes `train.jsonl`, `heldout.jsonl` (one conversation in ten, by the hash of
-its id), `groundtruth.counts.i64` (each token's count in all usable assistant text) and `corpus.manifest.json`. Budgets
+its id), `groundtruth.counts.i64` (each token's count in the train split's assistant text: the held-out split, on which a rank
+is judged, never breaks its ties) and `corpus.manifest.json`. Budgets
 keep NInfer's stratum shares, and a run is deterministic.
 
 ## 2. Measure
@@ -46,8 +47,9 @@ py -3.11 tools/freq_corpus/build_rank.py --train OUT/ranking.train.counts.i64 --
 ```
 
 Each stratum's counts become frequencies, mixed with more weight on English and code (English 50 %, Chinese 20 %, code
-15 %, other languages 12 %, maths 3 %). Tokens are ordered by that mix, then by their corpus-text counts, then by id, with
-the tokenizer's special tokens first. `--train` takes several counts files, so `extend_corpus.py` can add a stratum to a
+15 %, other languages 12 %, maths 3 %). Tokens are ordered by that mix, then by their train-text counts, then by id, with
+the tokenizer's special tokens first (those of `tokenizer.json` and of the `tokenizer_config.json` beside it, as the
+converter reads them). `--train` takes several counts files, so `extend_corpus.py` can add a stratum to a
 finished measurement. The script writes `rank.order.i32` and `coverage.report.json`, the share of the held-out split's
 positions each shortlist length holds. On Inkling 2, `python -m tools.convert --token-rank rank.order.i32` stores the order for
 `--lm-head-draft`.

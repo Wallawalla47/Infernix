@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -75,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     header = read_header(args.base)
-    chunks = header.chunks if args.chunks == 0 else args.chunks
+    chunks = header.selected_chunks(args.chunks)
     # One private directory per invocation under --work (two runs sharing --work cannot read each other's rows);
     # absolute, since the engine runs in its own --cwd.
     args.work.mkdir(parents=True, exist_ok=True)
@@ -93,8 +94,8 @@ def main(argv: list[str] | None = None) -> int:
         first = header.first_row
         wanted = range(first, header.context - 1)
 
-        def answer(what: str) -> str:
-            done = engine.read_until(("DONE", "ERR"), what, args.request_timeout)
+        def answer(line: str, what: str) -> str:
+            done = engine.request(line, ("DONE", "ERR"), what, args.request_timeout)
             if not done.startswith("DONE"):
                 raise ChildFailed(f"{what}: Basalt answered {done!r}")
             return done
@@ -106,8 +107,7 @@ def main(argv: list[str] | None = None) -> int:
                 rows_path.unlink(missing_ok=True)
                 ids = ",".join(str(int(t)) for t in tokens[: p + 2])
                 # score_top=1: its own record of the row is one text line (the row itself comes from BASALT_PPL_ROWS).
-                engine.send(f"GEN 1 score={p} score_top=1 ppl_t=1 {ids}")
-                done = answer(f"chunk {c} position {p}")
+                done = answer(f"GEN 1 score={p} score_top=1 ppl_t=1 {ids}", f"chunk {c} position {p}")
                 if c == 0:  # its per-request record: a reused prefix would show as cached tokens
                     print(f"basalt: chunk 0 position {p}: {done}", file=sys.stderr, flush=True)
                 rows = read_rows(rows_path, header.vocab)
@@ -120,8 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         for c in range(0 if stride else chunks):
             rows_path.unlink(missing_ok=True)
             ids = ",".join(str(int(t)) for t in header.chunk(c)[: first + 1])
-            engine.send(f"GEN {header.context - 1 - first} ppl={c} ppl_t={args.t} {ids}")
-            answer(f"chunk {c}")
+            answer(f"GEN {header.context - 1 - first} ppl={c} ppl_t={args.t} {ids}", f"chunk {c}")
             rows = read_rows(rows_path, header.vocab)
             missing = [r for r in wanted if r not in rows]
             if missing:
@@ -136,7 +135,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(str(error)) from None
     finally:
         engine.stop()
-    rows_path.unlink(missing_ok=True)
+        rows_path.unlink(missing_ok=True)  # the last request's full logits dump (RX-826), on failure too
+    # A successful run keeps nothing: its logs only explain a failure (RX-826).
+    shutil.rmtree(work, ignore_errors=True)
     return 0
 
 

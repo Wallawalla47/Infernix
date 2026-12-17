@@ -21,6 +21,12 @@ for line in sys.stdin:
         sys.exit(7 if mode == "exit7" else 0)
     if mode == "stall":
         time.sleep(60)
+    if mode == "chatty":  # progress lines forever, never DONE
+        while True:
+            print("progress", flush=True)
+            time.sleep(0.2)
+    if mode == "deaf":  # stops reading its input: a long enough request fills the pipe
+        time.sleep(60)
     with open(rows_path, "wb") as rows:
         for p in positions:
             rows.write(struct.pack("<qq", p, vocab) + struct.pack(f"<{vocab}f", *[float(p)] * vocab))
