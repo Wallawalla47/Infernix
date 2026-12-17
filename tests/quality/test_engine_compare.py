@@ -4,6 +4,7 @@ the fast-path arms follow the default arms' selection, and the decision rule's l
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +40,54 @@ def _sealed(config):
             (work / "identity" / f"{step.id}.json").write_text(
                 json.dumps(engine_compare.step_identity(config, step)), encoding="utf-8")
     return config
+
+
+def _alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel.CloseHandle(handle)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_killed_adapter_takes_its_engine_with_it(tmp_path):
+    # RX-1373: the adapter starts its own engine; killing the adapter alone left the engine running into the next arm.
+    import subprocess
+    import sys
+    import time
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = ("import subprocess, sys, time, pathlib\n"
+              "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+              f"pathlib.Path({str(pid_file)!r}).write_text(str(g.pid))\n"
+              "time.sleep(120)\n")
+    child = subprocess.Popen([sys.executable, "-c", script], start_new_session=os.name != "nt")
+    try:
+        until = time.monotonic() + 30
+        while not pid_file.exists() and time.monotonic() < until:
+            time.sleep(0.1)
+        grandchild = int(pid_file.read_text())
+        assert _alive(grandchild)
+        engine_compare._kill_tree(child)
+        child.wait(timeout=30)
+        until = time.monotonic() + 10
+        while _alive(grandchild) and time.monotonic() < until:
+            time.sleep(0.1)
+        assert not _alive(grandchild)
+    finally:
+        if child.poll() is None:
+            child.kill()
 
 
 def test_the_static_arms_and_the_reference(tmp_path):
@@ -609,6 +658,32 @@ def test_the_report_survives_arms_on_incompatible_subsets_and_writes_strict_json
     report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"), parse_constant=refuse)
     status = report["default_ratio_status"]["P-default-int8"]["disagreement"]
     assert status == "above_zero_floor" and report["default_ratios"]["P-default-int8"]["disagreement"][0] is None
+
+
+def test_a_sparse_engine_gets_no_ratio_to_the_full_corpus_floor(tmp_path):
+    # RX-1374: a strided engine row divided by the twin's full-corpus floor compared different positions; it is left
+    # without a ratio (its own section compares it), while full-coverage rows keep theirs.
+    (tmp_path / "model.infernix").write_bytes(b"weights")
+    (tmp_path / "wiki.test.raw").write_text("text", encoding="utf-8")
+    config = _config(tmp_path, artifact=str(tmp_path / "model.infernix"), text=str(tmp_path / "wiki.test.raw"),
+                     twin_seeds=[1], decode=False, spec=[], paths=[],
+                     engines=[{"name": "s4", "kind": "rows-command", "argv": ["b"], "protocol": "P"}])
+    rng = np.random.default_rng(5)
+    n = 800
+    _meta(tmp_path, "reference.kld", chunks=40)
+    floor = rng.exponential(2e-3, n)
+    _arm(tmp_path, "P-twin-s1", floor, rng.random(n) > 0.01)
+    _arm(tmp_path, "P-default-int8", floor, rng.random(n) > 0.01)
+    chunk = np.repeat(np.arange(40), n // 40)
+    keep = np.arange(n) % 4 == 0
+    llama_kld.write_positions(tmp_path / "E-s4.rows", chunk[keep], np.arange(n)[keep], floor[keep] * 3,
+                              np.zeros(keep.sum()), np.ones(keep.sum(), dtype=bool), np.full(keep.sum(), 2.0),
+                              np.full(keep.sum(), 2.0))
+    _meta(tmp_path, "E-s4.rows", arm="llama_rows")
+    _meta(tmp_path, "E-s4", arm="engine", engine="E-s4", positions=str(tmp_path / "E-s4.rows"))
+    result = engine_compare.report(_sealed(config), resamples=50)
+    assert result["default_ratio_status"]["E-s4"]["mean_kld"] == "other positions"
+    assert "E-s4" not in result.get("default_ratios", {}) and "P-default-int8" in result["default_ratios"]
 
 
 def test_the_check_mode_of_report_exits_nonzero_on_a_failed_invariance_check(tmp_path):

@@ -1379,6 +1379,17 @@ void finish_llama_arm(const Options& options, json meta, const llama::Summary& s
 
 void llama_base_json(json& meta, const Options& options, const llama::BaseHeader& header) {
     meta["llama_base"] = std::filesystem::absolute(options.llama_base).string();
+    // Which file that path held (its size and modification time): two arms scored against different references can
+    // agree on every target's NLL, so the pairing compares the reference itself (RX-1405).
+    {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(options.llama_base, error);
+        const auto time = error ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(options.llama_base, error);
+        if (!error) {
+            meta["llama_base_identity"] =
+                std::to_string(size) + ";" + std::to_string(time.time_since_epoch().count());
+        }
+    }
     meta["context"]    = header.context;
     meta["chunks"]     = header.chunks;
     meta["vocab"]      = header.vocab;

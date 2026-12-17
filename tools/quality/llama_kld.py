@@ -224,12 +224,33 @@ def same_positions(a: Arm, b: Arm) -> bool:
     return np.array_equal(a.chunk, b.chunk) and np.array_equal(a.position, b.position)
 
 
+def reference_identity(arm: Arm) -> tuple[str | None, str | None]:
+    """The reference an arm was scored against: its base path and that file's identity (size and modification time,
+    as infernix-certify records them), None where the arm records none (an arm written before RX-1405)."""
+    return arm.meta.get("llama_base"), arm.meta.get("llama_base_identity")
+
+
+def same_reference(a: Arm, b: Arm) -> bool | None:
+    """Whether both arms name the same reference file: True or False when both record its identity, None (unverified)
+    when either does not."""
+    (path_a, id_a), (path_b, id_b) = reference_identity(a), reference_identity(b)
+    if path_a is not None and path_b is not None and os.path.normcase(path_a) != os.path.normcase(path_b):
+        return False
+    if id_a is None or id_b is None:
+        return None
+    return id_a == id_b
+
+
 def paired(a: Arm, b: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict[str, dict[str, float]]:
     """A - B on the same positions: both resampled with the same chunk draws."""
     if not same_positions(a, b):
         raise ValueError(f"{a.name} and {b.name} hold different positions")
     if not np.array_equal(a.nll_base, b.nll_base, equal_nan=True):
         raise ValueError(f"{a.name} and {b.name} were scored against different references (their nll_base differ)")
+    # Equal target NLLs do not make equal references (P = (.5, .4, .1) and Q = (.5, .1, .4) agree on the target and
+    # differ by KL 0.416): the reference file itself must be the same (RX-1405).
+    if same_reference(a, b) is False:
+        raise ValueError(f"{a.name} and {b.name} were scored against different reference files")
     weights, inverse = _weights(a.chunk, resamples, seed)
     da, db = resampled(a, weights, inverse), resampled(b, weights, inverse)
     pa, pb = point(a), point(b)
@@ -422,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "paired":
         a, b = load(args.a), load(args.b)
         print(f"{a.name} - {b.name}")
+        if same_reference(a, b) is None:
+            print("  reference: unverified (an arm records no reference identity; it predates RX-1405)")
         for m, row in paired(a, b).items():
             print(f"  {m:13s} {_format(row)}")
         return 0

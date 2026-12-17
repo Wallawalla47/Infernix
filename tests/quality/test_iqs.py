@@ -15,7 +15,7 @@ DOMAINS = ("prose", "code", "math", "chat")
 
 
 def write_arm(directory: Path, name: str, kl: np.ndarray, flip: np.ndarray, dnll: np.ndarray, windows: int,
-              route: str = "default", nonfinite: int = 0, first: int = 0) -> Path:
+              route: str = "default", nonfinite: int = 0, first: int = 0, kv: str | None = "bf16") -> Path:
     """An infernix-certify arm (prefix.json, prefix.positions.csv) of windows first .. first+windows-1, and its
     reference's window list."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -29,7 +29,7 @@ def write_arm(directory: Path, name: str, kl: np.ndarray, flip: np.ndarray, dnll
     for i in range(kl.size):
         lines.append(f"{first + i // per},-1,{i % per + 1},{float(kl[i]):.9g},0.95,{int(flip[i])},{float(dnll[i]):.9g}")
     Path(str(prefix) + ".positions.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    meta = {"route": route, "kv_dtype": "bf16", "reference": str(reference), "nonfinite": nonfinite,
+    meta = {"route": route, "kv_dtype": kv, "reference": str(reference), "nonfinite": nonfinite,
             "load": {"fast_paths": ["prompt-pv8"]}, "rows": int(kl.size)}
     Path(str(prefix) + ".json").write_text(json.dumps(meta), encoding="utf-8")
     return prefix
@@ -162,9 +162,25 @@ def test_policy_overrides_decide_again_without_measuring(tmp_path: Path) -> None
 
 def test_kv_disclosure_uses_its_class(tmp_path: Path) -> None:
     rng = np.random.default_rng(8)
-    arm = iqs.load_arm(write_arm(tmp_path, "vq2", *synthetic(rng, 16, 200, 6e-3, 0.02), windows=16, route="design"))
+    data = synthetic(rng, 16, 200, 6e-3, 0.02)
+    arm = iqs.load_arm(write_arm(tmp_path, "vq2", *data, windows=16, route="design", kv="vq2"))
     assert iqs.disclose(arm, "vq2", FAST)["passed"]
-    assert not iqs.disclose(arm, "int8", FAST)["passed"]
+    int8 = iqs.load_arm(write_arm(tmp_path, "int8", *data, windows=16, route="design", kv="int8"))
+    assert not iqs.disclose(int8, "int8", FAST)["passed"]
+
+
+def test_a_disclosure_is_held_to_the_class_the_arm_ran(tmp_path: Path) -> None:
+    # RX-1348: an INT8 arm read as NVFP4 would pass the looser 4-bit ceiling; disclosed without a class it would be
+    # reported with none; an arm that records no format cannot be classed.
+    rng = np.random.default_rng(9)
+    data = synthetic(rng, 16, 200, 3e-3, 0.01)
+    int8 = iqs.load_arm(write_arm(tmp_path, "int8", *data, windows=16, route="design", kv="int8"))
+    for wrong in ("nvfp4", None):
+        with pytest.raises(iqs.Unusable, match="ran KV int8"):
+            iqs.disclose(int8, wrong, FAST)
+    unknown = iqs.load_arm(write_arm(tmp_path, "unknown", *data, windows=16, route="design", kv=None))
+    with pytest.raises(iqs.Unusable, match="records no kv_dtype"):
+        iqs.disclose(unknown, "int8", FAST)
 
 
 def test_weighted_quantile_matches_the_point_estimate_s_definition() -> None:

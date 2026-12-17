@@ -88,10 +88,18 @@ Corpus load_corpus(const std::filesystem::path& manifest, const std::string& set
     out.set.window_tokens     = set.at("window_tokens").get<std::uint32_t>();
     out.set.decode_tokens     = set.at("decode_tokens").get<std::uint32_t>();
     out.set.decode_starts     = set.at("decode_starts").get<std::vector<std::uint32_t>>();
-    for (const std::uint32_t start : out.set.decode_starts) {
+    for (std::size_t i = 0; i < out.set.decode_starts.size(); ++i) {
+        const std::uint32_t start = out.set.decode_starts[i];
         // In 64 bits: a start near 2^32 would wrap the 32-bit sum and pass.
         if (start == 0 || std::uint64_t{start} + out.set.decode_tokens > out.set.window_tokens) {
             throw std::runtime_error("decode start " + std::to_string(start) + " leaves no room in the window");
+        }
+        // A start listed twice would be decoded twice under two segment numbers, doubling its regime's weight in the
+        // mean without new evidence (RX-1358); overlapping distinct starts stay allowed.
+        for (std::size_t j = 0; j < i; ++j) {
+            if (out.set.decode_starts[j] == start) {
+                throw std::runtime_error("decode start " + std::to_string(start) + " is listed twice in set " + set_name);
+            }
         }
     }
     std::uint64_t hash = fnv(14695981039346656037ULL, manifest_text);
@@ -104,7 +112,8 @@ Corpus load_corpus(const std::filesystem::path& manifest, const std::string& set
         if (document.kind != "text" && document.kind != "chat") {
             throw std::runtime_error(document.id + ": kind must be text or chat");
         }
-        hash = fnv(hash, read_file(document.path));
+        document.text = read_file(document.path);
+        hash          = fnv(hash, document.text);
         out.set.documents.push_back(std::move(document));
     }
     out.content_hash = hash;
@@ -115,7 +124,7 @@ std::vector<Window> load_windows(const Engine& engine, const Corpus& corpus) {
     std::vector<Window> windows;
     for (std::size_t i = 0; i < corpus.set.documents.size(); ++i) {
         const CorpusDocument& document = corpus.set.documents[i];
-        const std::string text         = read_file(document.path);
+        const std::string& text        = document.text;
         std::vector<TokenId> tokens;
         std::vector<std::uint8_t> generated;
         if (document.kind == "text") {

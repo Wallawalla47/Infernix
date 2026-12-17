@@ -488,6 +488,16 @@ def disclose(arm: Arm, kv: str | None, policy: Policy = POLICY) -> dict:
                 "criteria": [{"name": "C0 finite", "estimate": nonfinite, "bound": nonfinite, "budget": 0,
                               "passed": False}],
                 "passed": False, "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored}}
+    # The class is the arm's own KV format, as it recorded it (RX-1348): an INT8 arm read as NVFP4 would be held to
+    # the 4-bit ceiling, and one disclosed without a format would be reported with no ceiling at all.
+    recorded = arm.meta.get("kv_dtype")
+    if recorded is None:
+        raise Unusable(f"{arm.prefix}: the arm records no kv_dtype, so its design class cannot be checked")
+    if kv is not None and recorded != kv:
+        raise Unusable(f"{arm.prefix}: the arm ran KV {recorded}; the plan discloses it as {kv}")
+    if kv is None and recorded in KV_CLASSES:
+        raise Unusable(f"{arm.prefix}: the arm ran KV {recorded}, whose class has a ceiling: disclose it as kv "
+                       f"{recorded}")
     estimate = point(arm.kl, arm.flip, arm.dnll)
     bound = bootstrap_bounds(arm, policy)
     if kv is None:

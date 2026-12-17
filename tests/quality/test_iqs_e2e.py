@@ -152,6 +152,31 @@ def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp
     assert not result["passed"] and result["inconclusive"] and result["dof"] == [0, 0, 0, 0]
 
 
+def test_a_failed_batch_returns_without_waiting_for_requests_in_flight(monkeypatch) -> None:
+    # RX-1356: one request fails while another is blocked in its transport; the batch returns at once (so the
+    # server context can stop infernix-serve) instead of waiting for the blocked one.
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def chat(self, **request):
+        if request["seed"] == 0:
+            raise ConnectionError("refused")
+        release.wait(30)
+        return {"content": ""}
+
+    monkeypatch.setattr(iqs_e2e.Client, "chat", chat)
+    client = iqs_e2e.Client("http://127.0.0.1:9", "m")
+    started = time.monotonic()
+    try:
+        with pytest.raises(ConnectionError):
+            client.many([{"messages": [], "max_tokens": 1, "seed": s} for s in (1, 0, 2, 3)], workers=2)
+        assert time.monotonic() - started < 10
+    finally:
+        release.set()
+
+
 def test_specdist_arms_draw_from_disjoint_seed_streams() -> None:
     # RX-1423: the homogeneity test assumes independent samples; arms paired by seed are not.
     samples, prompts = 400, 4

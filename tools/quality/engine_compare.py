@@ -158,6 +158,26 @@ def _work(config: dict) -> Path:
     return Path(config["work"])
 
 
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill a child and everything it started (an adapter's engine): its process group on POSIX (started with
+    start_new_session), its process tree on Windows (taskkill /T). The child itself is killed whatever happens."""
+    pid = getattr(process, "pid", None)
+    try:
+        if pid is None:
+            pass
+        elif os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+        else:
+            import signal
+
+            os.killpg(pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if process.poll() is None:
+        process.kill()
+
+
 def _base(config: dict) -> Path:
     return _work(config) / "reference.kld"
 
@@ -600,7 +620,10 @@ def _run_engine(config: dict, step: Step, log) -> int:
                   "--out", str(prefix) + ".rows", "--label", engine["name"], "--chunks", str(config["chunks"]),
                   "--round-logits", "bf16" if config["logits"] == "bf16" else "none", *engine.get("scorer_args", [])]
         meta["scorer_args"] = engine.get("scorer_args", [])
-        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env)
+        # Its own process group (POSIX): the adapter starts its own engine, which a kill of the adapter alone would
+        # leave running into the next arm (RX-1373).
+        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env,
+                                    start_new_session=os.name != "nt")
         consumer = None
         try:
             consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log)
@@ -619,7 +642,7 @@ def _run_engine(config: dict, step: Step, log) -> int:
             for child in (producer, consumer):
                 if child is not None:
                     if child.poll() is None:
-                        child.kill()
+                        _kill_tree(child)
                     child.wait()
         meta["positions"] = str(prefix) + ".rows"
     else:  # positions an engine's own tool wrote (an adapter's conversion)
@@ -876,8 +899,19 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
                       f"{100 * floor['disagreement']:.3f} %); brackets divide the row's 95 % interval by the floor.", "",
                       "| Engine / route | Path | Mean KLD / floor | KLD 99.9% / floor | Top-1 disagreement / floor |",
                       "|---|---|---|---|---|"]
+            # The floor is the twins' over their positions: a row scored on other positions (an adapter's stride, or
+            # equal-length but different coverage) has no ratio here; its own section compares it on its positions
+            # (RX-1374).
+            twin_arm = next((arms[s.id] for s in steps if s.role == "twin" and s.id in arms), None)
             for step in defaults:
                 s = stats[step.id]
+                if twin_arm is not None and step.id in arms and not llama_kld.same_positions(arms[step.id], twin_arm):
+                    out.setdefault("default_ratio_status", {})[step.id] = {
+                        m: "other positions" for m in ("mean_kld", "p999_kld", "disagreement")}
+                    path = "prompt" if step.protocol == "P" else "decode"
+                    lines.append(f"| {_describe(step, config)} | {path} | n/a (other positions: see its own section) "
+                                 "| n/a | n/a |")
+                    continue
                 ratios = {"mean_kld": tuple(_over_floor(s["mean_kld"][k], floor["mean_kld"]) for k in ("value", "low", "high")),
                           "p999_kld": tuple(_over_floor(s["p999_kld"][k], floor["p999_kld"]) for k in ("value", "low", "high")),
                           # Disagreement's interval: 1 - agreement's, so its low end is the agreement's high end.
@@ -916,9 +950,11 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
     # An arm that scores a subset of the positions (an adapter's --stride: an engine that gives a row one request at a
     # time) is set beside every other arm on its own positions, with the twin's ratio there.
     full = max((a.kld.size for a in arms.values()), default=0)
+    widest = next((a for a in arms.values() if a.kld.size == full), None)
     notes_out: list[str] = []
     for sub_id, sub in arms.items():
-        if sub.kld.size >= full:
+        # By position, not count: an arm of equal length but other positions is a subset of its own (RX-1374).
+        if widest is None or llama_kld.same_positions(sub, widest):
             continue
         sub_step = next(s for s in steps if s.id == sub_id)
         lines += [f"## On the positions of {_describe(sub_step, config)}", "",

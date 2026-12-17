@@ -101,8 +101,21 @@ class Client:
                 "tokens": data.get("usage", {}).get("completion_tokens", 0)}
 
     def many(self, requests: list[dict], workers: int) -> list[dict]:
-        with futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(lambda r: self.chat(**r), requests))
+        pool = futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            jobs = [pool.submit(self.chat, **request) for request in requests]
+            # In completion order, so a failure is seen when it happens, not after every earlier request returns.
+            for job in futures.as_completed(jobs):
+                job.result()
+            results = [job.result() for job in jobs]
+        except BaseException:
+            # A failure or an interrupt returns at once: the requests not yet sent are cancelled and the ones in
+            # flight are not waited for, so the caller's server context stops its infernix-serve now, which ends
+            # them, instead of after their hour-long timeouts (RX-1356).
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        return results
 
 
 def gsm8k(count: int, first: int = 0) -> list[dict]:

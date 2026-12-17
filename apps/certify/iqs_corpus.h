@@ -20,6 +20,9 @@ struct CorpusDocument {
     std::string domain;
     std::string kind; // "text" or "chat"
     std::filesystem::path path;
+    // The bytes read once at load: the corpus hash and the windows both come from them, so a document replaced while
+    // the engine starts cannot be scored under the hash of its earlier revision (RX-1359).
+    std::string text;
 };
 
 struct CorpusSet {

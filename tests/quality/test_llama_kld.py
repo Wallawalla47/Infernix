@@ -343,6 +343,24 @@ def test_restrict_distinguishes_wide_coordinates_and_accepts_unsorted_rows(tmp_p
         llama_kld.restrict(wide, _coords_arm(tmp_path, "absent", np.array([0]), np.array([0])))
 
 
+def test_equal_target_nll_against_another_reference_file_is_not_a_pair(tmp_path):
+    # RX-1405: equal nll_base rows do not make one reference (another file can agree on every target): arms that name
+    # different reference files, or the same path holding another file, do not pair; legacy arms are unverified.
+    from dataclasses import replace
+
+    a = _coords_arm(tmp_path, "a", np.zeros(4, dtype=int), np.arange(4))
+    b = _coords_arm(tmp_path, "b", np.zeros(4, dtype=int), np.arange(4))
+    same = {"llama_base": "E:/refs/base.kld", "llama_base_identity": "100;1"}
+    a, b = replace(a, meta={**a.meta, **same}), replace(b, meta={**b.meta, **same})
+    llama_kld.paired(a, b, resamples=50)
+    for other in ({"llama_base": "E:/refs/other.kld"}, {"llama_base_identity": "100;2"}):
+        with pytest.raises(ValueError, match="different reference files"):
+            llama_kld.paired(a, replace(b, meta={**b.meta, **other}), resamples=50)
+    legacy = replace(b, meta={k: v for k, v in b.meta.items() if k != "llama_base_identity"})
+    assert llama_kld.same_reference(a, legacy) is None
+    llama_kld.paired(a, legacy, resamples=50)
+
+
 def test_pairing_needs_one_reference_and_real_digests(tmp_path):
     # DR-288: equal arm values against different references are not a pair; DR-290: a JSON false is no digest.
     a = _coords_arm(tmp_path, "a", np.zeros(4, dtype=int), np.arange(4))
