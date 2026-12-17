@@ -260,6 +260,26 @@ def test_a_malformed_report_refuses_before_anything_moves(tmp_path, report):
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
+def test_a_failed_removal_of_an_old_name_keeps_the_old_report(tmp_path, monkeypatch):
+    # RX-1427: the new report is published, then an old part's name cannot be removed (a Windows sharing refusal):
+    # the rollback restores the old names, and the report naming them must survive with them.
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real_unlink = Path.unlink
+
+    def refusing(self, missing_ok=False):
+        if self.name == "model.ninfer.part-0002":
+            raise PermissionError("injected sharing refusal")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refusing)
+    with pytest.raises(PermissionError, match="injected"):
+        rename(old, "model.infernix")
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
 def test_a_failed_check_of_the_renamed_set_undoes_the_rename(tmp_path, monkeypatch):
     import tools.artifact.rename as module
 

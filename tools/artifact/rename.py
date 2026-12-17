@@ -212,12 +212,15 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
         if staged is not None:
             _publish(staged, new_report)
             report_published = True
-            old_report.unlink()
         if entry_linked:
             entry.unlink()
         for old, _, linked in done:
             if linked:
                 old.unlink()
+        # Last: until every old artifact name is gone, a failure rolls the set back to its old names, and their
+        # report must still be there (RX-1427).
+        if staged is not None:
+            old_report.unlink()
     except BaseException:
         if report_published:
             new_report.unlink(missing_ok=True)
