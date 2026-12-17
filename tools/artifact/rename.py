@@ -147,6 +147,24 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
+def _publish(old: Path, new: Path) -> bool:
+    """Give `old`'s file the name `new` without replacing a file another publisher put there since the plan
+    checked it (RX-1390): a hard link, which fails on an existing name, keeping `old` (True), or where the file
+    system has no hard links, a rename that refuses an existing name (Windows) (False: `old` is gone)."""
+    try:
+        os.link(old, new)
+        return True
+    except FileExistsError:
+        raise ArtifactError(f"{new} already exists") from None
+    except OSError:
+        if os.name != "nt":
+            raise
+    if new.exists():
+        raise ArtifactError(f"{new} already exists")
+    os.rename(old, new)  # Windows refuses an existing destination
+    return False
+
+
 def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
     entry = Path(entry)
     new_entry, renames, old_region, new_region = _plan(entry, new_name, numbered)
@@ -164,21 +182,25 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
         staged = Path(staged_name)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(report_text)
-    done: list[tuple[Path, Path]] = []
+    # Every step leaves a loadable set if the process or host stops there (RX-1395): the continuations gain their
+    # new names beside the old ones (hard links), the entry is rewritten to name them (loadable at its old name),
+    # the entry gains its new name, and only once the set verifies at its new names are the old names removed.
+    # A file system without hard links (Windows only) moves the files instead, as before.
+    done: list[tuple[Path, Path, bool]] = []  # (old, new, linked: old still names the file)
     written = False
-    entry_moved = False
+    entry_published = False
+    entry_linked = False
     report_published = False
     try:
         for old, new in renames:
-            os.rename(old, new)
-            done.append((old, new))
+            done.append((old, new, _publish(old, new)))
         with entry.open("r+b") as stream:
             written = True
             stream.write(new_region)
             stream.flush()
             os.fsync(stream.fileno())
-        os.rename(entry, new_entry)
-        entry_moved = True
+        entry_linked = _publish(entry, new_entry)
+        entry_published = True
         # The set is checked at its new names inside the transaction: a failure here undoes the rename.
         with Artifact(new_entry) as artifact:
             offset = 0
@@ -187,19 +209,30 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
                 artifact.read_range(offset, 1)
             artifact_id = artifact.artifact_id.hex()
         if staged is not None:
-            os.rename(staged, new_report)
+            _publish(staged, new_report)
             report_published = True
             old_report.unlink()
+        if entry_linked:
+            entry.unlink()
+        for old, _, linked in done:
+            if linked:
+                old.unlink()
     except BaseException:
         if report_published:
             new_report.unlink(missing_ok=True)
-        if entry_moved:
-            os.rename(new_entry, entry)
+        if entry_published:
+            if entry_linked and entry.exists():
+                new_entry.unlink()
+            else:
+                os.rename(new_entry, entry)
         if written:
             with entry.open("r+b") as stream:
                 stream.write(old_region)
-        for old, new in reversed(done):
-            os.rename(new, old)
+        for old, new, linked in reversed(done):
+            if linked and old.exists():
+                new.unlink()
+            else:
+                os.rename(new, old)
         raise
     finally:
         if staged is not None:

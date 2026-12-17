@@ -56,7 +56,7 @@ def _directory(path, tensors=None):
     (path / "config.json").write_text(json.dumps(_config()))
     if tensors is not None:
         save_file(tensors, path / "model.safetensors")
-    for role, value in {"tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}}},
+    for role, value in {"tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}, "merges": MERGES}},
                         "tokenizer_config.json": {}, "generation_config.json": {}}.items():
         (path / role).write_text(json.dumps(value))
     (path / "chat_template.jinja").write_text("{{ messages }}")
@@ -143,14 +143,17 @@ def _export(t: dict[str, torch.Tensor]) -> dict[str, tuple[np.ndarray, bool]]:
 
 
 TOKENS = [str(i) for i in range(6)]  # the fixture tokenizer's IDs 0-5; llama.cpp pads the rest of the 8 rows
+MERGES: list[str] = []  # the fixture tokenizer's BPE merges, in rank order (its one-character tokens merge to none)
 
 
 def _write_gguf(path, tensors: dict[str, tuple[np.ndarray, bool]], tokens=None, token_types=None, token_ids=None,
-                tokenizer_model="gpt2", **metadata) -> None:
+                tokenizer_model="gpt2", merges=MERGES, **metadata) -> None:
     writer = gguf.GGUFWriter(str(path), "qwen35")
     if tokenizer_model is not None:
         writer.add_tokenizer_model(tokenizer_model)
         writer.add_token_list(TOKENS + [f"[PAD{i}]" for i in range(len(TOKENS), V)] if tokens is None else tokens)
+        if merges is not None:
+            writer.add_token_merges(merges)
     if token_types is not None:
         writer.add_token_types(token_types)
     for role, token in (token_ids or {}).items():
@@ -335,6 +338,12 @@ def test_a_gguf_without_a_comparable_token_list_is_refused(tmp_path):
         _vocabulary_build(tmp_path, "none", tokenizer_model=None)
     with pytest.raises(ValueError, match="tokenizer.ggml.model = 'llama'"):
         _vocabulary_build(tmp_path, "spm", tokenizer_model="llama")
+
+
+def test_the_bpe_merges_must_be_the_tokenizers_in_rank_order(tmp_path):
+    # RX-1347: the same IDs and spellings with the merges in another order segment text differently.
+    with pytest.raises(ValueError, match="BPE merges differ.*first difference at rank 0"):
+        _vocabulary_build(tmp_path, "reordered", merges=["0 1"])
 
 
 def test_special_token_ids_must_name_the_tokenizers_tokens(tmp_path):

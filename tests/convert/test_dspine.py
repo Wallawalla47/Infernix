@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tools.convert import dspine
+from tools.convert.methods import bf16_from_float64
 
 
 def _raw():
@@ -112,11 +113,21 @@ def test_sender_table_is_the_rounded_fp64_product_of_bf16_codes():
     assert table.dtype == torch.bfloat16 and tuple(table.shape) == (37, 32)
     x = codebook.float()
     codes = ((64 ** 0.5) * x / (x.norm(dim=1, keepdim=True) + 1e-6)).to(torch.bfloat16).double()
-    expected = (codes @ torch.cat([predecessor, value], 0).double().T).to(torch.bfloat16)
+    expected = bf16_from_float64(codes @ torch.cat([predecessor, value], 0).double().T)
     assert torch.equal(table.view(torch.int16), expected.view(torch.int16))
     # Each row is its own code's: the chunking changes nothing.
     assert torch.equal(dspine.sender_table(codebook, predecessor, value, 1e-6).view(torch.int16),
                        table.view(torch.int16))
+
+
+def test_sender_table_rounds_each_product_once():
+    # RX-1380: an all-ones code against [1, 2^-8, 2^-30, 0] gives 1 + 2^-8 + 2^-30, just above a BF16 midpoint:
+    # rounded once it is 1 + 2^-7; through FP32 (PyTorch's cast) the 2^-30 is lost and the tie goes to even, 1.
+    codebook = torch.ones(1, 4, dtype=torch.bfloat16)
+    predecessor = torch.tensor([[1.0, 2.0**-8, 2.0**-30, 0.0]]).to(torch.bfloat16)
+    value = torch.zeros(1, 4, dtype=torch.bfloat16)
+    table = dspine.sender_table(codebook, predecessor, value, 0.0)
+    assert table[0, 0].item() == 1.0 + 2.0**-7 and table[0, 1].item() == 0.0
 
 
 @pytest.mark.parametrize("change", [

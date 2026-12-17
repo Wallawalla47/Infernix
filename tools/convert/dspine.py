@@ -20,6 +20,7 @@ from math import prod
 
 import torch
 
+from .methods import bf16_from_float64
 from .model import Model, Parameter
 from .qwen3_5 import _f32
 from .sources.logical import array_source
@@ -153,7 +154,11 @@ def sender_table(codebook: torch.Tensor, predecessor_gate: torch.Tensor, value: 
     for begin in range(0, codebook.shape[0], rows_per_chunk):
         end = min(begin + rows_per_chunk, codebook.shape[0])
         codes = _codes(codebook[begin:end], eps).to(torch.bfloat16).double()
-        out[begin:end] = (codes @ weight).to(torch.bfloat16)
+        products = codes @ weight
+        # Rounded to BF16 once, as docs/weight-conversion.md says: PyTorch's cast passes through FP32 and double-
+        # rounds at BF16 ties (RX-1380). A product below BF16's subnormal range rounds to a signed zero either way.
+        products = torch.where(products.abs() * 2.0**133 <= 0.5, products * 0.0, products)
+        out[begin:end] = bf16_from_float64(products)
     return out
 
 
