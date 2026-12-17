@@ -69,7 +69,7 @@ infernix_add_family_op_test(infernix_fp8_a8_pair_repeat_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_a8_pair_repeat.cu"
   LIBRARIES infernix_linear_test_support)
 
-# MXFP8 (fp8_e4m3fn_g32_e8m0) with 16-bit activations: NVIDIA FP4-Local's Flash-Next shapes.
+# MXFP8 (fp8_e4m3fn_g32_e8m0) with 16-bit activations: NVIDIA FP4-Local's Flash-Next shapes and Mistral 5's.
 infernix_add_family_op_test(infernix_linear_mxfp8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_a16.cpp" "${CMAKE_CURRENT_LIST_DIR}/../dirty_shared_memory.cu"
   LIBRARIES infernix_linear_test_support)

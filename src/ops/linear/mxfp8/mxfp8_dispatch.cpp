@@ -10,7 +10,8 @@ namespace infernix::ops::detail {
 namespace {
 
 const std::array kShapes{&kMxfp8N16384K2560, &kMxfp8N13952K2560, &kMxfp8N2560K6144, &kMxfp8N1280K2560,
-                         &kMxfp8N2560K640};
+                         &kMxfp8N2560K640,   &kMxfp8N4608K3072,  &kMxfp8N512K3072,  &kMxfp8N4096K3072,
+                         &kMxfp8N12288K3072, &kMxfp8N3072K4096,  &kMxfp8N3072K12288};
 
 // Without a route flag every admitted policy runs the exact A16 route, which gives a column the same
 // bits at every T, so it serves A16ColumnInvariant as it is.

@@ -50,4 +50,14 @@ extern const Mxfp8LinearShape kMxfp8N2560K6144;
 extern const Mxfp8LinearShape kMxfp8N1280K2560;
 extern const Mxfp8LinearShape kMxfp8N2560K640;
 
+// Mistral 5 Nano (the checkpoint's own MXFP8 scales, W8A16; shapes/mistral5_schedules.cuh): the sparse-MQA
+// query/key/value parent, the indexer query, shared expert up and dense FFN up projections, and the attention
+// output / shared expert down and dense FFN down.
+extern const Mxfp8LinearShape kMxfp8N4608K3072;
+extern const Mxfp8LinearShape kMxfp8N512K3072;
+extern const Mxfp8LinearShape kMxfp8N4096K3072;
+extern const Mxfp8LinearShape kMxfp8N12288K3072;
+extern const Mxfp8LinearShape kMxfp8N3072K4096;
+extern const Mxfp8LinearShape kMxfp8N3072K12288;
+
 } // namespace infernix::ops::detail
