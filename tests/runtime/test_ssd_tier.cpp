@@ -1279,6 +1279,55 @@ void test_file_round_trip(const std::filesystem::path& directory) {
     }
 }
 
+// RX-1265: a save replaces only this family's prefix cache file (or an empty one). A model artifact's bytes, another
+// family's cache and a directory at the path are left as they are and the save fails; an empty file is replaced.
+void test_file_foreign_destination(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    (void)publish(index, backend, 43, 2);
+    const auto slab = [&](std::uint32_t id) { return backend.slab(id); };
+    const auto put  = [](const std::filesystem::path& path, const std::string& bytes) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << bytes;
+    };
+    const auto bytes_of = [](const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string artifact = std::string("NINFER\0\3", 8) + std::string(8000, 'w'); // an Infernix v3 entry's start
+    const std::string other    = std::string("NINFXXPC", 8) + std::string(4088, 'o');
+    for (const auto& [name, bytes] : {std::pair{"model.infernix", artifact}, std::pair{"other-family.bin", other}}) {
+        const std::filesystem::path file = directory / name;
+        put(file, bytes);
+        const PersistResult saved = save_prefix_cache(index, host_binding(slab, 4), file, "fp", {});
+        require(!saved.ok && saved.message.find("not replaced") != std::string::npos,
+                std::string(name) + ": a foreign file is not saved over (" + saved.message + ")");
+        require(bytes_of(file) == bytes, std::string(name) + ": the foreign file keeps its bytes");
+        require(infernix::test::temporary_siblings(file).empty(), std::string(name) + ": no temporary file is left");
+    }
+    const std::filesystem::path folder = directory / "folder.bin";
+    std::filesystem::create_directories(folder);
+    require(!save_prefix_cache(index, host_binding(slab, 4), folder, "fp", {}).ok && std::filesystem::is_directory(folder),
+            "a directory at the path is not saved over");
+    const std::filesystem::path empty = directory / "empty.bin";
+    put(empty, "");
+    const PersistResult first = save_prefix_cache(index, host_binding(slab, 4), empty, "fp", {});
+    require(first.ok, "an empty file is replaced (" + first.message + ")");
+    require(save_prefix_cache(index, host_binding(slab, 4), empty, "fp", {}).ok, "the family's own cache file is replaced");
+    // RX-1196: a run with nothing to keep (it restored nothing, say another KV format's file, and did no work) leaves
+    // the sound file in place; with no file there, it still writes one.
+    const std::string sound = bytes_of(empty);
+    Backend idle_backend;
+    PrefixCacheIndex idle(config(), idle_backend);
+    const auto idle_slab        = [&](std::uint32_t id) { return idle_backend.slab(id); };
+    const PersistResult nothing = save_prefix_cache(idle, host_binding(idle_slab, 4), empty, "another fp", {});
+    require(nothing.ok && bytes_of(empty) == sound, "an empty save keeps the existing file (" + nothing.message + ")");
+    const std::filesystem::path fresh = directory / "fresh.bin";
+    require(save_prefix_cache(idle, host_binding(idle_slab, 4), fresh, "fp", {}).ok && std::filesystem::file_size(fresh) > 0,
+            "an empty save with no file there writes one");
+}
+
 // The family's own bytes (PersistBinding::extra): a load hands back what a save kept, once, and none when the file is
 // another's, damaged or held none; a save refuses more than their bound.
 void test_file_extra(const std::filesystem::path& directory) {
@@ -1674,6 +1723,7 @@ int main() {
         test_failures_reset_by_landed_write(directory / "failures-reset");
         test_refused_promotion(directory / "refused-promotion");
         test_file_round_trip(directory / "file");
+        test_file_foreign_destination(directory / "foreign");
         test_file_extra(directory / "extra");
         test_file_damage(directory / "damage");
         test_file_sibling(directory / "sibling");

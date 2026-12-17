@@ -10,6 +10,7 @@
 #include "core/device.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
 #include "runtime/contract/execution.h"
+#include "runtime/expert_offload/expert_bank.h"
 #include "runtime/expert_offload/expert_stream.h"
 
 #include <algorithm>
@@ -382,6 +383,79 @@ void failed_first_enqueue() {
 
 } // namespace
 
+// compress_banks with two layers bound to one parent (RX-1074): the shared records are compressed once and both banks
+// take one table, so each record still expands to the stored bytes, equal to an unaliased bank's of the same records;
+// a bank whose records overlap another's without being that bank is refused before any record is written.
+void csf_aliases() {
+    namespace moe = infernix::ops::offloaded_moe;
+    namespace csf = infernix::ops::offloaded_moe::csf;
+    using infernix::runtime::expert_offload::ExpertBank;
+    constexpr std::uint32_t kE = 4;
+    const moe::ExpertShape shape = moe::kFlashNextShape;
+    const std::uint64_t stride   = shape.record_bytes();
+    const csf::Geometry g        = csf::Geometry::of(shape);
+    const auto words             = static_cast<std::size_t>(g.table_words());
+    std::vector<std::uint8_t> stored(kE * stride);
+    std::uint32_t seed = 11;
+    const auto next    = [&] { return seed = seed * 1664525U + 1013904223U; };
+    for (auto& b : stored) { b = static_cast<std::uint8_t>(next() >> 24); }
+    for (std::uint32_t e = 0; e < kE; ++e) {
+        for (int rg = 0; rg < g.rgs(); ++rg) {
+            for (int row = 0; row < 16; ++row) {
+                const int centre = 30 + static_cast<int>(next() % 60);
+                for (int b = 0; b < g.blocks(rg); ++b) {
+                    stored[e * stride + g.expanded_offset(rg) + static_cast<std::size_t>(b) * moe::kUnitBytes + 128 + row] =
+                        static_cast<std::uint8_t>(centre + static_cast<int>(next() % 9) - 4);
+                }
+            }
+        }
+    }
+    const auto bank_of = [&](std::vector<std::uint8_t>& records, std::uint32_t experts, std::uint64_t at) {
+        ExpertBank bank;
+        bank.planes.records       = reinterpret_cast<const std::byte*>(records.data() + at);
+        bank.planes.record_bytes  = stride;
+        bank.planes.record_stride = stride;
+        bank.planes.experts       = experts;
+        bank.planes.hidden        = static_cast<std::uint32_t>(shape.hidden);
+        bank.planes.intermediate  = static_cast<std::uint32_t>(shape.intermediate);
+        return bank;
+    };
+    // Expanded again from a compressed record and its table: the stored bytes.
+    const auto expands_to_stored = [&](const ExpertBank& bank) {
+        if (!bank.csf) { return false; }
+        for (std::uint32_t e = 0; e < kE; ++e) {
+            std::vector<std::uint8_t> out(stride, 0);
+            const auto* record = reinterpret_cast<const std::uint8_t*>(bank.planes.records) + e * stride;
+            csf::expand_record(shape, record, bank.csf.host + e * words, out.data());
+            if (!std::equal(out.begin(), out.end(), stored.begin() + static_cast<std::ptrdiff_t>(e * stride))) { return false; }
+        }
+        return true;
+    };
+    {
+        std::vector<std::uint8_t> shared = stored, own = stored;
+        std::vector<ExpertBank> banks;
+        banks.push_back(bank_of(shared, kE, 0));
+        banks.push_back(bank_of(shared, kE, 0)); // a second layer bound to the same parent
+        banks.push_back(bank_of(own, kE, 0));    // the unaliased control
+        const auto tables = infernix::runtime::expert_offload::compress_banks(banks);
+        check(banks[0].csf.host == banks[1].csf.host, "CSF aliases: the aliased layers share one table");
+        check(expands_to_stored(banks[0]) && expands_to_stored(banks[1]) && expands_to_stored(banks[2]),
+              "CSF aliases: every layer's records expand to the stored bytes");
+        check(shared == own, "CSF aliases: the shared records are compressed once, as the control's");
+    }
+    {
+        std::vector<std::uint8_t> records = stored;
+        std::vector<ExpertBank> banks;
+        banks.push_back(bank_of(records, kE, 0));
+        banks.push_back(bank_of(records, kE - 1, stride)); // overlaps the first bank's last three records
+        bool refused = false;
+        try {
+            (void)infernix::runtime::expert_offload::compress_banks(banks);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused && records == stored, "CSF aliases: an overlapping bank is refused before any record is written");
+    }
+}
+
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -394,6 +468,7 @@ int main() {
     abandoned_chunk();
     csf_chunks();
     failed_first_enqueue();
+    csf_aliases();
     CUDA_CHECK(cudaDeviceSynchronize());
     std::cout << (failures == 0 ? "expert stream checks passed\n" : "expert stream checks failed\n");
     return failures == 0 ? 0 : 1;

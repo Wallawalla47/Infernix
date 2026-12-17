@@ -33,6 +33,7 @@
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -861,11 +862,17 @@ int main(int argc, char** argv) {
         failures += check(file_text.find(" [warning] engine | CUDA cleanup failed during "
                                          "cudaStreamDestroy:") != std::string::npos,
                           "a CUDA cleanup failure must reach --log-file as a warning record");
-        failures += check(console.find("src/x.cu:42: CUDA_CHECK(cudaInvalid()) failed:") !=
-                                  std::string::npos &&
-                              console.find("CUDA cleanup failed during cudaStreamDestroy:") !=
-                                  std::string::npos,
-                          "a CUDA failure must keep its bare stderr line");
+        // Once each, as the logger's records: no bare stderr line beside a record the runtime shows, so a stderr
+        // that stops taking output cannot hold a fatal record's abort (RX-1239).
+        const auto count = [&console](std::string_view needle) {
+            std::size_t n = 0;
+            for (std::size_t at = console.find(needle); at != std::string::npos; at = console.find(needle, at + 1)) { ++n; }
+            return n;
+        };
+        failures += check(count("src/x.cu:42: CUDA_CHECK(cudaInvalid()) failed:") == 1 &&
+                              count("CUDA cleanup failed during cudaStreamDestroy:") == 1 &&
+                              console.find("ERROR engine | src/x.cu:42") != std::string::npos,
+                          "a CUDA failure must reach the console once, as the runtime's record");
     }
     // The bare line is level-independent: Critical filters the record, never the line.
     {

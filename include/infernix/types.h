@@ -621,7 +621,8 @@ struct Diagnostic {
 struct DiagnosticObserver {
     // Receives every diagnostic, from the worker thread, the Engine's helper threads (the startup
     // constraint warm-up, expert offload workers), the destructor, or a core CUDA failure on any
-    // thread, so it must be thread-safe; the product decides which levels to show. Without a
+    // thread, so it must be thread-safe; the product decides which levels to show. A callback on the
+    // worker thread may call the Engine's memory_summary and reset_memory_peaks. Without a
     // callback, Info and above go to stderr. Callback exceptions are ignored so a logging failure
     // cannot disturb execution.
     std::function<void(const Diagnostic& diagnostic)> callback;

@@ -51,6 +51,10 @@
 #include <utility>
 #include <vector>
 
+namespace infernix {
+class CopyBatch;
+} // namespace infernix
+
 namespace infernix::runtime::expert_offload {
 
 class ExpertStream {
@@ -192,6 +196,9 @@ private:
     void release() noexcept;
     // Copies the layer's planned records whose slot lies at or past `first` in its half.
     void enqueue(std::uint32_t layer, std::uint32_t first = 0);
+    // enqueue's copies, expansions and landing record; enqueue keeps the layer's SSD slots lent when it throws after
+    // copies of them may be queued (RX-985).
+    void enqueue_copies(std::uint32_t layer, const std::int32_t* row, std::int32_t lowest, CopyBatch& copies);
     // Requests the stream reads of `layer` (once per chunk).
     void request_reads(std::uint32_t layer);
     // Gives back the stream slots of layers whose copies have landed (all of the oldest such layer

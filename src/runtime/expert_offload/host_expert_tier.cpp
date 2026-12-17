@@ -2276,6 +2276,13 @@ void HostExpertTier::agent_loop() {
                                                 static_cast<std::uint32_t>(request.experts[i]));
                     // A read-ahead ticket of this key is adopted: it lands as this request's record i
                     // (finish_ticket, or now if it already has), and becomes the round's ticket of k.
+                    if (const std::uint32_t known = ahead_of_key[k]; known != 0 &&
+                        tickets_[known - 1].state.load(std::memory_order_acquire) == 2) {
+                        // A guess whose read already failed is not this request's record (RX-976): its slot goes back
+                        // and the request reads the record itself below, as if it had not been guessed.
+                        ahead_of_key[k] = 0;
+                        release_device(known - 1);
+                    }
                     if (const std::uint32_t known = ahead_of_key[k]; known != 0) {
                         const std::uint32_t t = known - 1;
                         ahead_of_key[k] = 0;

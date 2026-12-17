@@ -61,6 +61,7 @@
 #include "models/qwen4/program/prefix/test_taps.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -349,7 +350,20 @@ int run_persistence(const char* artifact, const char* ngram) {
         // the Host tier stops changing, the file holds the endpoint and is not rewritten.
         infernix::EngineOptions o                       = options();
         o.context_cache.hybrid.persistent_save_interval = std::chrono::seconds(1);
+        // RX-1235: an observer that reads the Engine's memory from the periodic save's diagnostic (on the worker
+        // thread, which holds the execution lock) gets its summary; the worker deadlocked on its own lock before.
+        std::atomic<infernix::Engine*> observed{nullptr};
+        std::atomic<int> summaries{0};
+        o.diagnostic_observer.callback = [&observed, &summaries](const infernix::Diagnostic& diagnostic) {
+            if (diagnostic.message.rfind("prefix cache saved", 0) != 0) { return; }
+            if (infernix::Engine* e = observed.load()) {
+                (void)e->memory_summary();
+                ++summaries;
+            }
+        };
         infernix::Engine engine(o, infernix::test::engine_host());
+        observed = &engine;
+        const infernix::test::ScopeExit unobserve([&observed] { observed = nullptr; });
         failures += check(!engine.load_summary().prefix_cache.restored, "Engine 1 starts without a saved file");
         failures += check(!std::filesystem::exists(file), "the periodic save starts without a file");
         const infernix::GenerationResult r1 = chat_on(engine, turn1, 32);
@@ -359,6 +373,8 @@ int run_persistence(const char* artifact, const char* ngram) {
             saved = std::filesystem::exists(file) && infernix::test::temporary_siblings(file).empty();
         }
         failures += check(saved, "the periodic save wrote the file while the Engine was idle");
+        for (int i = 0; i < 50 && summaries.load() == 0; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+        failures += check(summaries.load() > 0, "an observer read the Engine's memory from the save's diagnostic");
         bool settled = false;
         for (int i = 0; i < 6 && saved && !settled; ++i) {
             const auto written = std::filesystem::last_write_time(file, ignored);

@@ -160,6 +160,11 @@ std::uint32_t PrefixCache::allocate_block_id(DeviceKVPageLease&& lease) {
         return id;
     }
     if (blocks_.size() >= pc::kNoId - 1U) { throw std::overflow_error("Qwen4 prefix cache block ids exhausted"); }
+    // Every id can go back to free_blocks_ without allocating: release_device_block is noexcept, and runs where host
+    // memory may be short (a withdrawal or eviction, RX-1062).
+    if (free_blocks_.capacity() < blocks_.size() + 1U) {
+        free_blocks_.reserve(std::max<std::size_t>(2 * free_blocks_.capacity(), blocks_.size() + 1U));
+    }
     blocks_.emplace_back(std::move(lease));
     return static_cast<std::uint32_t>(blocks_.size() - 1U);
 }

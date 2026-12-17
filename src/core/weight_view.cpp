@@ -454,8 +454,13 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.weight_multiplier = region.parent->weight_multiplier;
         return out;
     }
-    if (g.layout == QuantLayout::Q8Tiles16 && region.begin % (16 * g.shape[1]) != 0) {
-        throw std::invalid_argument("a q8_tiles16 native Weight starts on a 16-row tile");
+    // A tiled Weight's codes are its first tile's origin (the kernels address row r at its tile, r / 16 * 16 rows
+    // in): a view starting inside a tile would read another row's bytes (RX-977).
+    if ((g.layout == QuantLayout::Q8Tiles16 || g.layout == QuantLayout::GgmlTiles16) &&
+        region.begin % (16 * g.shape[1]) != 0) {
+        throw std::invalid_argument(g.layout == QuantLayout::Q8Tiles16
+                                        ? "a q8_tiles16 native Weight starts on a 16-row tile"
+                                        : "a ggml_tiles16_v1 native Weight starts on a 16-row tile");
     }
     const auto planes = weight_row_planes(region);
     if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4 ||

@@ -58,16 +58,24 @@ std::shared_ptr<const DiagnosticObserver>& cuda_diagnostic_observer() {
     return observer;
 }
 
-void publish_cuda_diagnostic(DiagnosticLevel level, const char* text) noexcept {
+// Whether the installed observer shows the record (its callback, at a level it shows): the caller then writes no bare
+// stderr line of its own, so a stderr that stops taking output (a pipe nobody reads) cannot hold a fatal record's
+// abort; the observer's own route (serve's console queue, its log file) is never blocked by it (RX-1239).
+bool publish_cuda_diagnostic(DiagnosticLevel level, const char* text) noexcept {
     std::shared_ptr<const DiagnosticObserver> observer;
     {
         std::lock_guard lock(cuda_diagnostic_mutex());
         observer = cuda_diagnostic_observer();
     }
-    if (!observer || !observer->callback) { return; }
+    if (!observer || !observer->callback) { return false; }
+    bool shown = true;
+    try {
+        shown = !observer->enabled || observer->enabled(level);
+    } catch (...) { shown = false; }
     try {
         observer->callback(Diagnostic{.level = level, .message = text});
-    } catch (...) {}
+    } catch (...) { return false; }
+    return shown;
 }
 
 void destroy_stream(cudaStream_t& stream) noexcept {
@@ -103,23 +111,21 @@ void report_cuda_check_failure(const char* expr, const char* file, int line,
                                cudaError_t err) noexcept {
     const char* name        = cudaGetErrorName(err);
     const char* description = cudaGetErrorString(err);
-    std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr, name,
-                 description);
     char record[2048];
     std::snprintf(record, sizeof(record), "%s:%d: CUDA_CHECK(%s) failed: %s: %s", file, line, expr,
                   name, description);
-    publish_cuda_diagnostic(DiagnosticLevel::Error, record);
+    // The observer first (the log file, a non-blocking console); the bare line only where nothing showed the record.
+    if (!publish_cuda_diagnostic(DiagnosticLevel::Error, record)) { std::fprintf(stderr, "%s\n", record); }
 }
 
 void report_cuda_cleanup_failure(const char* op, cudaError_t err) noexcept {
     if (err == cudaSuccess) { return; }
     const char* name        = cudaGetErrorName(err);
     const char* description = cudaGetErrorString(err);
-    std::fprintf(stderr, "CUDA cleanup failed during %s: %s: %s\n", op, name, description);
     char record[1024];
     std::snprintf(record, sizeof(record), "CUDA cleanup failed during %s: %s: %s", op, name,
                   description);
-    publish_cuda_diagnostic(DiagnosticLevel::Warning, record);
+    if (!publish_cuda_diagnostic(DiagnosticLevel::Warning, record)) { std::fprintf(stderr, "%s\n", record); }
 }
 
 namespace {

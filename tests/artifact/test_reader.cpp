@@ -89,6 +89,18 @@ void geometry_and_views() {
                 std::to_integer<int>(planes.scales[1]) == 0x40,
             "row view selected the wrong represented values");
 
+    // RX-977: a ggml_tiles16_v1 matrix (Q4_K, 256-element blocks of 144 bytes; 48 rows of one block) is addressed
+    // from its first tile, so a native Weight starts on a 16-row tile: rows 16-31 are tile 1, rows 1-16 are refused.
+    std::vector<std::byte> tiled(48 * 144);
+    const WeightParent tiled_parent{weight_geometry(QType::GGML_Q4_K, QuantLayout::GgmlTiles16,
+                                                    std::array<std::uint64_t, 2>{48, 256}),
+                                    tiled.data()};
+    const auto tile_one = native_weight(WeightView{{16, 256}, {{&tiled_parent, 16 * 256, 32 * 256}}});
+    require(tile_one.n == 16 && tile_one.qdata == tiled.data() + 16 * 144, "a tile-aligned tiled view starts at its tile");
+    rejects<std::invalid_argument>(
+        [&] { (void)native_weight(WeightView{{16, 256}, {{&tiled_parent, 1 * 256, 17 * 256}}}); },
+        "a tiled ggml view starting inside a tile was accepted");
+
     std::vector<std::byte> fp8(16896);
     WeightParent fp8_parent{weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
                                             std::array<std::uint64_t, 2>{256, 64}),

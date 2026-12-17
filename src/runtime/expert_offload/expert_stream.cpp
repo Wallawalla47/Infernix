@@ -366,6 +366,22 @@ void ExpertStream::enqueue(std::uint32_t layer, std::uint32_t first) {
     // copy per run (a copy may not span two pinned allocations, even adjacent ones), all enqueued as
     // one batch so the host does not wait on the copy queue.
     CopyBatch copies(stream_);
+    try {
+        enqueue_copies(layer, row, lowest, copies);
+    } catch (...) {
+        // RX-985: copies that read this layer's SSD slots (or the bounce) may be queued (the flush, or an overlap's
+        // early one) while landed_[layer] does not follow them, or is an earlier enqueue's of the layer: nothing may
+        // return those sources before the copy queue has read them. A queue that cannot be drained keeps the layer's
+        // slots for good.
+        if (copies.calls() != 0 && cudaStreamSynchronize(stream_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            for (std::int32_t& s : ssd_slots_[layer]) { s = -1; } // quarantined: never released
+        }
+        throw;
+    }
+}
+
+void ExpertStream::enqueue_copies(std::uint32_t layer, const std::int32_t* row, std::int32_t lowest, CopyBatch& copies) {
     std::size_t next_ssd = 0; // ssd_planned_[layer] is in ascending expert order, as `row`
     staged_.clear();
     // A bank whose records are narrower than the ring's slots (a GGUF import's layer) copies record by

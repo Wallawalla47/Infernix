@@ -87,6 +87,11 @@ struct KeptSsdFile {
 [[nodiscard]] std::vector<KeptSsdFile> other_kept_ssd_files(const std::filesystem::path& ssd_directory,
                                                             const std::filesystem::path& current) noexcept;
 
+// Makes the rename that published `file` durable (POSIX: syncs its directory; Windows renames need nothing) and says
+// why it is still unconfirmed (empty: it is durable). A save whose PersistResult::durability_unconfirmed is set retries
+// this, not the whole save (RX-717).
+[[nodiscard]] std::string sync_published_file(const std::filesystem::path& file);
+
 // The kept SSD tier's file for a prefix cache file: in the SSD tier's directory, named after the
 // prefix cache file's absolute path, so each prefix cache file keeps its own.
 [[nodiscard]] std::filesystem::path kept_ssd_file(const std::filesystem::path& ssd_directory,

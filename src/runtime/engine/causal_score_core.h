@@ -142,7 +142,9 @@ private:
 
     Instance& instance_;
     DeviceContext& device_;
-    mutable std::mutex execution_mutex_;
+    // Recursive: the worker publishes diagnostics while it holds it, and an observer may call memory_summary or
+    // reset_memory_peaks from that callback on the same thread (RX-1235: a plain mutex deadlocked the worker).
+    mutable std::recursive_mutex execution_mutex_;
     std::mutex call_mutex_;
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
