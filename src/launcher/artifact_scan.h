@@ -175,6 +175,11 @@ struct LibraryScan {
     [[nodiscard]] const ScannedDrafter* drafter(std::string_view key) const;
 };
 
+// What identifies one state of a file for a cache: its size, its write time at full resolution and, where the filesystem
+// keeps it, its change time (NTFS ChangeTime, POSIX ctime: set by every write, and not by a tool that restores the
+// write time) and file id. A file copied over with the same size and the old timestamp differs; empty when unreadable.
+[[nodiscard]] std::string file_identity(const std::filesystem::path& path);
+
 // Scans each folder to `depth` levels of subfolders (0: the folder itself), reading headers only.
 [[nodiscard]] LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int depth);
 

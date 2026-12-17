@@ -115,25 +115,56 @@ void LogBuffer::begin_instance(std::uint32_t instance, const std::string& label)
     // The instance number keeps two starts within one second (a retry on another port, a restart) in two files: the
     // second would otherwise truncate the log that explains why the first was retried.
     file_writes_.push_back(FileWrite{
-        .open = log_dir_ / ("serve-" + file_stamp() + "-" + std::to_string(instance) + "-" + safe + ".log")});
+        .open     = log_dir_ / ("serve-" + file_stamp() + "-" + std::to_string(instance) + "-" + safe + ".log"),
+        .instance = instance});
 }
 
-void LogBuffer::open_file(const std::filesystem::path& path) {
+namespace {
+
+// A log this launcher generates: serve-YYYYMMDD-HHMMSS-<instance>-<label>[-<n>].log, a regular file.
+bool owned_log(const std::filesystem::directory_entry& entry) {
+    const std::string name = path_utf8(entry.path().filename());
+    if (!name.starts_with("serve-") || !name.ends_with(".log") || name.size() < 6 + 15 + 1) { return false; }
+    if (!digits(std::string_view(name).substr(6, 8)) || name[14] != '-' || !digits(std::string_view(name).substr(15, 6)) ||
+        name[21] != '-') {
+        return false;
+    }
+    std::error_code error;
+    return entry.is_regular_file(error);
+}
+
+} // namespace
+
+void LogBuffer::open_file(std::filesystem::path path, std::uint32_t instance) {
     if (file_.is_open()) { file_.close(); }
     const std::filesystem::path dir = path.parent_path();
     std::error_code created;
     std::filesystem::create_directories(dir, created);
+    // A new file, never a replaced one: another launcher session (or an earlier one in the same second) may have
+    // written this very name.
+    const std::filesystem::path stem = path;
+    for (int copy = 2; std::filesystem::exists(path, created) && copy < 1000; ++copy) {
+        path = stem;
+        path.replace_extension();
+        path += "-" + std::to_string(copy) + ".log";
+    }
+    file_.clear();
     file_.open(path, std::ios::binary | std::ios::trunc);
-    // Keep the newest 20 server logs.
+    if (!file_.is_open()) {
+        // The folder or the file cannot be written: the console still shows the output, so say that the file does not.
+        add(instance, "warn", "launcher", "cannot write the server log file " + path_utf8(path));
+        return; // and no file was added, so none is pruned
+    }
+    // Keep the newest 20 server logs (this one is the newest, whatever the clock says now).
     std::vector<std::filesystem::directory_entry> logs;
     std::error_code error;
     for (const auto& entry : std::filesystem::directory_iterator(dir, error)) {
-        if (entry.path().filename().string().starts_with("serve-")) { logs.push_back(entry); }
+        if (owned_log(entry) && entry.path().filename() != path.filename()) { logs.push_back(entry); }
     }
     std::sort(logs.begin(), logs.end(), [](const auto& a, const auto& b) {
         return a.path().filename() > b.path().filename();
     });
-    for (std::size_t i = 20; i < logs.size(); ++i) { std::filesystem::remove(logs[i].path(), error); }
+    for (std::size_t i = 19; i < logs.size(); ++i) { std::filesystem::remove(logs[i].path(), error); }
 }
 
 void LogBuffer::write_files() {
@@ -145,7 +176,7 @@ void LogBuffer::write_files() {
     }
     if (writes.empty()) { return; }
     for (const FileWrite& write : writes) {
-        if (!write.open.empty()) { open_file(write.open); }
+        if (!write.open.empty()) { open_file(write.open, write.instance); }
         if (!write.data.empty() && file_.is_open()) {
             file_.write(write.data.data(), static_cast<std::streamsize>(write.data.size()));
         }
@@ -154,21 +185,35 @@ void LogBuffer::write_files() {
     if (file_.is_open()) { file_.flush(); }
 }
 
+void LogBuffer::settle_partial_locked(std::vector<LogRecord>& emitted) {
+    if (partial_.empty()) { return; }
+    LogRecord record;
+    record.instance = partial_instance_;
+    record.t        = now_ms();
+    record.level    = "raw";
+    record.source   = "server";
+    record.text     = strip_ansi(partial_);
+    partial_.clear();
+    push_locked(std::move(record), emitted);
+}
+
+void LogBuffer::settle_partial() {
+    std::vector<LogRecord> emitted;
+    Listener listener;
+    {
+        std::lock_guard lock(mutex_);
+        settle_partial_locked(emitted);
+        listener = listener_;
+    }
+    if (listener && !emitted.empty()) { listener(emitted); }
+}
+
 void LogBuffer::end_instance() {
     std::vector<LogRecord> emitted;
     Listener listener;
     {
         std::lock_guard lock(mutex_);
-        if (!partial_.empty()) {
-            LogRecord record;
-            record.instance = partial_instance_;
-            record.t        = now_ms();
-            record.level    = "raw";
-            record.source   = "server";
-            record.text     = strip_ansi(partial_);
-            partial_.clear();
-            push_locked(std::move(record), emitted);
-        }
+        settle_partial_locked(emitted);
         if (file_writes_.empty() || file_writes_.back().close) { file_writes_.emplace_back(); }
         file_writes_.back().close = true;
         listener = listener_;

@@ -28,6 +28,10 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
             for (const std::string& flag : removed) { list += (list.empty() ? "" : ", ") + flag; }
             warnings.push_back("set by the launcher, so dropped: " + list);
         }
+        if (command.script_relative) {
+            warnings.push_back("the command's paths start at the script's own folder (%~dp0), which the launcher does not "
+                               "know: check the artifact and option paths against the folder the script lives in");
+        }
         if (lower(path_utf8(utf8_path(command.executable).filename())).starts_with("ninfer")) {
             warnings.push_back("a command for NInfer's server (ninfer-serve): options infernix-serve lacks are named below");
         }
@@ -38,24 +42,22 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
                 if (!serve.known(flag)) { warnings.push_back(flag + " is not an option of this infernix-serve"); }
             }
         }
-        // The artifact: by its path, else by its file name.
+        // The artifact: by its path, else by its file name when exactly one model has it. Paths and names
+        // compare as the filesystem does (not case-folded on Linux); a name two models share is not a match.
         Json model = nullptr;
         if (!command.artifact.empty()) {
-            const std::filesystem::path wanted = utf8_path(command.artifact);
-            const std::string wanted_path      = lower(path_utf8(wanted.lexically_normal()));
-            const std::string wanted_name      = lower(path_utf8(wanted.filename()));
             std::lock_guard lock(library_mutex_);
-            const ScannedModel* by_name = nullptr;
-            for (const ScannedModel& candidate : library_.models) {
-                for (const std::filesystem::path& location : candidate.locations) {
-                    if (lower(path_utf8(location.lexically_normal())) == wanted_path) {
-                        model = {{"key", candidate.key}, {"name", candidate.name}, {"file_name", candidate.file_name}};
-                    }
+            const ScriptArtifactMatch match = match_script_artifact(library_.models, command.artifact);
+            if (match.model != nullptr) {
+                model = {{"key", match.model->key}, {"name", match.model->name}, {"file_name", match.model->file_name}};
+            } else if (!match.candidates.empty()) {
+                std::string list;
+                for (const ScannedModel* candidate : match.candidates) {
+                    list += (list.empty() ? "" : ", ") + path_utf8(candidate->path);
                 }
-                if (lower(candidate.file_name) == wanted_name && by_name == nullptr) { by_name = &candidate; }
-            }
-            if (model.is_null() && by_name != nullptr) {
-                model = {{"key", by_name->key}, {"name", by_name->name}, {"file_name", by_name->file_name}};
+                warnings.push_back(std::to_string(match.candidates.size()) + " models of the library are named " +
+                                   path_utf8(utf8_path(command.artifact).filename()) + " and none is at " + command.artifact +
+                                   ": choose one (" + list + ")");
             }
         } else {
             warnings.push_back("the command names no artifact");
@@ -127,6 +129,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
                        {"planned", bytes(vram, "planned_bytes")},
                        {"parts", parts(vram, {{"weights_bytes", "Weights"},
                                               {"draft_screen_bytes", "Draft screen"},
+                                              {"dspine_head_write_bytes", "Drafter head writes"},
                                               {"adapter_bytes", "Adapters"},
                                               {"kv_bytes", "KV cache"},
                                               {"workspace_bytes", "Workspace"},
@@ -254,7 +257,8 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
                              "--context-cost-presets", "--ablate"}) {
         if (const std::optional<std::string> value = flag_value(args, flag)) {
             std::error_code error;
-            if (!std::filesystem::exists(utf8_path(*value), error)) {
+            // The server starts in the data folder: a relative path means a file there.
+            if (!std::filesystem::exists(options_.data_dir / utf8_path(*value), error)) {
                 warnings.push_back(std::string(flag) + ": file not found: " + *value);
             }
         }
@@ -279,7 +283,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
           set("--ssd-context-gib") && set("--ssd-context-dir"));
     if (const std::optional<std::string> folder = flag_value(args, "--ssd-context-dir")) {
         std::error_code error;
-        if (!std::filesystem::is_directory(utf8_path(*folder), error)) {
+        if (!std::filesystem::is_directory(options_.data_dir / utf8_path(*folder), error)) {
             warnings.push_back("--ssd-context-dir: folder not found: " + *folder);
         }
     }
@@ -292,7 +296,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     if (flag_value(args, "--dynamic-ablation").value_or("") == "on") {
         if (const std::optional<std::string> sidecar = flag_value(args, "--ablate")) {
             // A sidecar of the library says whether it carries a gate; one outside it is checked at load.
-            const std::filesystem::path wanted = utf8_path(*sidecar);
+            const std::filesystem::path wanted = options_.data_dir / utf8_path(*sidecar);
             std::lock_guard lock(library_mutex_);
             for (const ScannedSidecar& known : library_.sidecars) {
                 std::error_code error;
@@ -332,7 +336,11 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     for (const auto& [name, value] : env) {
         if (name.empty() || name.find('=') != std::string::npos) { warnings.push_back("not a variable name: " + name); }
     }
-    const std::vector<std::string> managed = {"--host", "127.0.0.1", "--port", "<auto>", "--model-id", alias,
+    // A runnable line: the configured child port, else 8080 as an exported script uses (a load picks a free port
+    // itself when none is configured).
+    const int child_port                   = store_.settings().child_port;
+    const std::vector<std::string> managed = {"--host", "127.0.0.1", "--port", std::to_string(child_port != 0 ? child_port : 8080),
+                                              "--model-id", alias,
                                               "--any-model-name", "--log-stats-panel", "off", "--log-colours", "off"};
     std::vector<std::string> argv = {path_utf8(serve_executable()), path_utf8(model.path)};
     argv.insert(argv.end(), args.begin(), args.end());

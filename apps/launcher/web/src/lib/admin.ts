@@ -99,11 +99,26 @@ export function matchesPattern(pattern: string, name: string): boolean {
   return p === pattern.length;
 }
 
-/** The first route whose pattern matches `name` (first match wins), with its position. */
-export function findRoute(routes: readonly ModelRoute[], name: string): { route: ModelRoute; index: number } | null {
+/** The first route whose pattern matches `name` (first match wins), with its position. The launcher skips a route
+ * whose target cannot answer (a deleted configuration, or "loaded" with nothing loaded and no default): `usable`
+ * says which routes it would not skip. */
+export function findRoute(
+  routes: readonly ModelRoute[],
+  name: string,
+  usable: (route: ModelRoute) => boolean = () => true,
+): { route: ModelRoute; index: number } | null {
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index];
-    if (route.pattern.length > 0 && matchesPattern(route.pattern, name)) return { route, index };
+    if (route.pattern.length > 0 && matchesPattern(route.pattern, name) && usable(route)) return { route, index };
   }
   return null;
+}
+
+/** The routes as the launcher stores them (it trims each pattern). */
+export function canonRoutes(routes: readonly ModelRoute[]): ModelRoute[] {
+  return routes.map((route) => ({ pattern: route.pattern.trim(), target: route.target }));
+}
+
+export function sameRoutes(a: readonly ModelRoute[], b: readonly ModelRoute[]): boolean {
+  return a.length === b.length && a.every((route, index) => route.pattern === b[index].pattern && route.target === b[index].target);
 }

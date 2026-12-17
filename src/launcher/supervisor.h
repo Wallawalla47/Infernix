@@ -56,6 +56,7 @@ struct LaunchSpec {
 struct AttachSpec {
     std::string model_key;           // the launcher's key for it (Launcher: "attached:PORT")
     std::string alias;               // the model its requests name (its /v1/models)
+    bool alias_read = true;          // false: /v1/models gave none, alias is a placeholder the first real id replaces
     std::string name;                // what the dashboard shows
     int port = 0;                    // on 127.0.0.1
     std::filesystem::path log_file;  // its --log-file, followed into the log view (empty: none)
@@ -132,7 +133,7 @@ public:
 
 private:
     void monitor(std::uint32_t instance);
-    void attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file);
+    void attach_monitor(std::uint32_t instance, int port, std::filesystem::path log_file, bool alias_read);
     void notify();
 
     LogBuffer& logs_;

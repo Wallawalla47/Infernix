@@ -10,6 +10,7 @@ import { toast } from "sonner";
 
 import { INFERNIX_RELEASE_KEY, MODEL_UPDATES_KEY, isSignInFailure } from "./admin";
 import { api } from "./api";
+import { findConfig } from "./library";
 import type {
   Activity,
   EventRecord,
@@ -93,35 +94,48 @@ export function useLive<T>(selector: (live: LiveState) => T): T {
   );
 }
 
+/** Takes samples in time order: one older than what the page already holds (a seed read that arrived after live
+ * samples) goes in its place, not over the newer ones. */
 function appendSamples(samples: readonly SystemSample[]): void {
   if (samples.length === 0) return;
-  const newest = samples[samples.length - 1];
-  const cutoff = newest.t - HISTORY_MS;
-  const merged = state.history.filter((sample) => sample.t >= cutoff && sample.t < samples[0].t);
-  for (const sample of samples) {
-    if (sample.t >= cutoff) merged.push(sample);
+  const last = state.history.length > 0 ? state.history[state.history.length - 1].t : -Infinity;
+  let all: SystemSample[];
+  if (samples[0].t > last) {
+    all = state.history.concat(samples);
+  } else {
+    const byTime = new Map<number, SystemSample>();
+    for (const sample of state.history) byTime.set(sample.t, sample);
+    for (const sample of samples) byTime.set(sample.t, sample);
+    all = Array.from(byTime.values()).sort((a, b) => a.t - b.t);
   }
-  update({ system: newest, history: merged });
+  const newest = all[all.length - 1];
+  const cutoff = newest.t - HISTORY_MS;
+  update({ system: newest, history: all.filter((sample) => sample.t >= cutoff) });
 }
+
+/** The highest console sequence number seen in this run, and the one the user cleared the view at (lines up to it
+ * stay hidden, also when a reconnect reads them again). A restarted launcher numbers its lines afresh. */
+let highestLogSeq = -1;
+let clearedLogSeq = -1;
 
 function appendLogs(lines: readonly LogLine[]): void {
   if (lines.length === 0) return;
-  const lastSeq = state.logs.length > 0 ? state.logs[state.logs.length - 1].seq : -1;
-  const fresh = lines.filter((line) => line.seq > lastSeq);
+  for (const line of lines) highestLogSeq = Math.max(highestLogSeq, line.seq);
+  const fresh = lines.filter((line) => line.seq > clearedLogSeq);
   if (fresh.length === 0) return;
-  const merged = state.logs.concat(fresh);
-  update({ logs: merged.length > LOG_LIMIT ? merged.slice(merged.length - LOG_LIMIT) : merged });
+  update({ logs: mergeBySeq(state.logs, fresh, LOG_LIMIT) });
 }
 
 /** Drops the visible console history (the launcher keeps its own copy). */
 export function clearLogView(): void {
+  clearedLogSeq = highestLogSeq;
   update({ logs: [] });
 }
 
-/** `base` plus `records` in sequence order, without duplicates, keeping the newest EVENT_LIMIT.
- * The page read at connect time and the stream overlap, and either can arrive first. */
-function mergeEvents(base: readonly EventRecord[], records: readonly EventRecord[]): EventRecord[] {
-  let lastSeq = base.length > 0 ? base[base.length - 1].seq : 0;
+/** `base` plus `records` in sequence order, without duplicates, keeping the newest `limit`. A history read and the
+ * stream overlap, and either can arrive first. */
+function mergeBySeq<T extends { seq: number }>(base: readonly T[], records: readonly T[], limit: number): T[] {
+  let lastSeq = base.length > 0 ? base[base.length - 1].seq : -Infinity;
   let ordered = true;
   for (const record of records) {
     if (record.seq <= lastSeq) {
@@ -130,16 +144,20 @@ function mergeEvents(base: readonly EventRecord[], records: readonly EventRecord
     }
     lastSeq = record.seq;
   }
-  let merged: EventRecord[];
+  let merged: T[];
   if (ordered) {
     merged = base.concat(records);
   } else {
-    const bySeq = new Map<number, EventRecord>();
+    const bySeq = new Map<number, T>();
     for (const record of base) bySeq.set(record.seq, record);
     for (const record of records) bySeq.set(record.seq, record);
     merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }
-  return merged.length > EVENT_LIMIT ? merged.slice(merged.length - EVENT_LIMIT) : merged;
+  return merged.length > limit ? merged.slice(merged.length - limit) : merged;
+}
+
+function mergeEvents(base: readonly EventRecord[], records: readonly EventRecord[]): EventRecord[] {
+  return mergeBySeq(base, records, EVENT_LIMIT);
 }
 
 // Each hello re-reads the newest event-log page and replaces the history with it: a restarted
@@ -160,30 +178,37 @@ function patchState(qc: QueryClient, patch: Partial<LauncherState>): void {
   if (state.launcher) update({ launcher: { ...state.launcher, ...patch } });
 }
 
-async function seed(qc: QueryClient, hello: number): Promise<void> {
-  const lastSeq = state.logs.length > 0 ? state.logs[state.logs.length - 1].seq : undefined;
+async function seed(qc: QueryClient, hello: number, restarted: boolean): Promise<void> {
+  const lastSeq = state.logs.length > 0 ? state.logs[state.logs.length - 1].seq : -1;
+  // Lines up to the one the user cleared the view at are not read again.
+  const after = Math.max(lastSeq, clearedLogSeq);
   const [telemetry, logs, metrics, activity, events] = await Promise.allSettled([
     api.telemetry(),
-    lastSeq === undefined ? api.logs({ limit: LOG_LIMIT }) : api.logs({ after: lastSeq, limit: LOG_LIMIT }),
+    after < 0 ? api.logs({ limit: LOG_LIMIT }) : api.logs({ after, limit: LOG_LIMIT }),
     api.metrics(),
     api.activity(),
     api.eventLog({ limit: EVENT_LIMIT }),
   ]);
+  // Another hello arrived while these were read (a reconnect, or a restarted launcher): its own seed supersedes this
+  // one, which may hold the old run's lines or older values than the stream has delivered since.
+  if (hello !== helloCount) return;
   if (telemetry.status === "fulfilled") appendSamples(telemetry.value.samples);
   if (logs.status === "fulfilled") appendLogs(logs.value.lines);
   if (metrics.status === "fulfilled") update({ metrics: metrics.value });
   if (activity.status === "fulfilled") update({ activity: activity.value });
-  if (hello === helloCount) {
-    // A failed read keeps the history and what the stream has added to it.
-    if (events.status === "fulfilled") update({ eventLog: mergeEvents(events.value.lines, streamedEvents) });
-    eventsSynced = true;
-    streamedEvents = [];
-  }
+  // A failed read keeps the history and what the stream has added to it.
+  if (events.status === "fulfilled") update({ eventLog: mergeEvents(events.value.lines, streamedEvents) });
+  eventsSynced = true;
+  streamedEvents = [];
   void qc.invalidateQueries({ queryKey: ["library"] });
   void qc.invalidateQueries({ queryKey: ["downloads"] });
-  // A launcher that restarted (an installed update) has new update states.
+  // A launcher that restarted (an installed update) has new update states, a new download catalog and a new server.
   void qc.invalidateQueries({ queryKey: INFERNIX_RELEASE_KEY });
   void qc.invalidateQueries({ queryKey: MODEL_UPDATES_KEY });
+  if (restarted) {
+    void qc.invalidateQueries({ queryKey: ["catalog"] });
+    void qc.invalidateQueries({ queryKey: ["serve-options"] });
+  }
 }
 
 function listen<K extends keyof LauncherEvents>(
@@ -273,12 +298,16 @@ export function startEvents(qc: QueryClient): () => void {
         instance: launcher.instance,
         ...(restarted ? { logs: [] } : {}),
       });
+      if (restarted) {
+        highestLogSeq = -1;
+        clearedLogSeq = -1;
+      }
       qc.setQueryData(["state"], launcher);
       qc.setQueryData(["settings"], launcher.settings);
       helloCount += 1;
       eventsSynced = false;
       streamedEvents = [];
-      void seed(qc, helloCount);
+      void seed(qc, helloCount, restarted);
     });
     listen(es, "system", (sample: SystemSample) => appendSamples([sample]));
     listen(es, "instance", (instance: InstanceInfo) => {
@@ -291,6 +320,13 @@ export function startEvents(qc: QueryClient): () => void {
     listen(es, "logs", (logs: LogPaths) => patchState(qc, { logs }));
     listen(es, "library", (library: Library) => {
       qc.setQueryData(["library"], library);
+      // A configuration that is gone must not stay editable from its cached copy.
+      for (const query of qc.getQueryCache().findAll({ queryKey: ["config"] })) {
+        const configId = query.queryKey[1];
+        if (typeof configId === "string" && findConfig(library, configId) === null) qc.removeQueries({ queryKey: query.queryKey, exact: true });
+      }
+      // The models the public API lists (Connect) follow the library and its listing.
+      void qc.invalidateQueries({ queryKey: ["public-models"] });
     });
     listen(es, "downloads", (jobs) => {
       qc.setQueryData(["downloads"], jobs);
@@ -299,6 +335,7 @@ export function startEvents(qc: QueryClient): () => void {
       // `config.key` is the artifact; `config.id` names this configuration (the artifact key for
       // its default one), so a named configuration never overwrites the default's entries.
       qc.setQueryData(["config", config.id], config);
+      void qc.invalidateQueries({ queryKey: ["public-models"] });
       qc.setQueryData<Library>(["library"], (old) =>
         old
           ? {
@@ -319,11 +356,29 @@ export function startEvents(qc: QueryClient): () => void {
       );
     });
     listen(es, "activity", (activity: Activity) => update({ activity }));
+    // The launcher dropped events this stream was too slow to take: everything is read again.
+    es.addEventListener("gap", () => {
+      helloCount += 1;
+      eventsSynced = false;
+      streamedEvents = [];
+      void api.state().then((launcher) => {
+        update({ launcher, instance: launcher.instance });
+        qc.setQueryData(["state"], launcher);
+        qc.setQueryData(["settings"], launcher.settings);
+      }, () => undefined);
+      void seed(qc, helloCount, false);
+      void qc.invalidateQueries();
+    });
     listen(es, "toast", (payload) => showToast(payload.level, payload.message));
     listen(es, "settings", (settings: Settings) => {
       qc.setQueryData(["settings"], settings);
+      // An event can overtake or trail a save's own reply: the launcher's current settings are read again.
+      void qc.invalidateQueries({ queryKey: ["settings"] });
       patchState(qc, { settings });
       void qc.invalidateQueries({ queryKey: ["state"] });
+      // The serve executable may have changed (in this tab or another): its options are read again.
+      void qc.invalidateQueries({ queryKey: ["serve-options"] });
+      void qc.invalidateQueries({ queryKey: ["public-models"] });
     });
     listen(es, "infernix_release", (release: InfernixRelease) => {
       qc.setQueryData(INFERNIX_RELEASE_KEY, release);
@@ -374,9 +429,25 @@ export function startEvents(qc: QueryClient): () => void {
     if (event.type === "updated" && event.action.type === "error" && isSignInFailure(event.action.error)) requireSignIn();
   });
 
+  // Another tab may have signed in since: the session cookie is shared, so this tab's sign-in card is asked again when
+  // the tab is shown, and goes if the session is valid.
+  const recheckSignIn = (): void => {
+    if (stopped || !state.signInRequired || document.visibilityState !== "visible") return;
+    api.session().then(
+      (session) => {
+        if (!session.required || session.signed_in) signedIn(qc);
+      },
+      () => undefined,
+    );
+  };
+  document.addEventListener("visibilitychange", recheckSignIn);
+  window.addEventListener("focus", recheckSignIn);
+
   connect();
   return () => {
     stopped = true;
+    document.removeEventListener("visibilitychange", recheckSignIn);
+    window.removeEventListener("focus", recheckSignIn);
     if (timer !== undefined) window.clearTimeout(timer);
     source?.close();
     unsubscribeQueries();

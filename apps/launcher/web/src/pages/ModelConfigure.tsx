@@ -66,13 +66,16 @@ import type {
   LoraAdapter,
   ModelArtifact,
   ModelConfig,
+  ModelConfigPatch,
   ServeOption,
 } from "@/lib/api-types";
 import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setFlag, tokenize } from "@/lib/args";
 import {
   cleanEnv,
   configPath,
+  envNamesCaseless,
   envProblem,
+  envRowProblem,
   freshestConfig,
   liveInstance,
   sameEnv,
@@ -82,7 +85,8 @@ import {
   useResetConfig,
   useSaveConfig,
 } from "@/lib/configs";
-import { useLive } from "@/lib/events";
+import { getLive, useLive } from "@/lib/events";
+import { setLeaveGuard } from "@/lib/leave-guard";
 import { NGRAM_FORMAT_LABELS, formatBytes, formatContext, formatInt, quantizationLabel } from "@/lib/format";
 import { useDebounced, useLibrary, useOptionMap, useServeOptions, useSettings, useTakesValue } from "@/lib/hooks";
 import { findConfig, findModel } from "@/lib/library";
@@ -920,7 +924,11 @@ export function ModelConfigurePage() {
 
   const [draft, setDraft] = useState<Draft | null>(null);
   const dirtyRef = useRef(false);
+  // The saved copy the draft was taken from: what a save compares with, so it sends only what this page changed.
+  const baselineRef = useRef<ModelConfig | null>(null);
   const [textEditing, setTextEditing] = useState(false);
+  const textEditingRef = useRef(false);
+  textEditingRef.current = textEditing;
   const [text, setText] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -932,30 +940,64 @@ export function ModelConfigurePage() {
 
   useEffect(() => {
     setDraft(null);
+    baselineRef.current = null;
     setTextEditing(false);
+    setTextError(null);
   }, [id]);
 
   useEffect(() => {
     if (!config) return;
+    if (draftRef.current === null || !dirtyRef.current) baselineRef.current = config;
     setDraft((old) => (old === null || !dirtyRef.current ? fromConfig(config) : old));
   }, [config]);
 
   const dirty = draft !== null && config !== null && draftDiffers(draft, config);
   dirtyRef.current = dirty;
+  // The latest draft, for a save that finishes after more edits.
+  const draftRef = useRef<Draft | null>(null);
+  draftRef.current = draft;
+  const [textError, setTextError] = useState<string | null>(null);
+  const envCaseless = envNamesCaseless(useLive((live) => live.launcher?.system.os));
 
   const args = draft?.args ?? [];
   const setArgs = (next: string[]) => setDraft((old) => (old ? { ...old, args: next } : old));
   const form: FormContext = { args, setArgs, takesValue, defaultArgs: config?.default_args ?? [] };
   const available = (flag: string) => optionMap === null || optionMap.has(flag);
 
+  // Unsaved edits: the app's own links ask before leaving, and so does closing or reloading the page.
+  useEffect(() => {
+    const remove = setLeaveGuard((path) => {
+      if (!dirtyRef.current) return false;
+      setLeaveTo(path);
+      return true;
+    });
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (dirtyRef.current) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      remove();
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
+  }, []);
+
   const debouncedArgs = useDebounced(args, 300);
+  // The environment goes into the preview too (the launcher renders it), keyed by its text: an array would be a new
+  // value on every render.
+  // Only rows the launcher accepts (it refuses a row without a name, or with a space in it, while one is being typed).
+  const draftEnv = draft?.env ?? [];
+  const envKey = JSON.stringify(cleanEnv(draftEnv.filter((row, index) => row.name.trim().length > 0 && envRowProblem(draftEnv, index, envCaseless) === null)));
+  const debouncedEnvKey = useDebounced(envKey, 300);
   const preview = useQuery({
-    queryKey: ["preview", id, debouncedArgs],
-    queryFn: () => api.preview(id, debouncedArgs),
+    queryKey: ["preview", id, debouncedArgs, debouncedEnvKey],
+    queryFn: () => api.preview(id, debouncedArgs, JSON.parse(debouncedEnvKey) as EnvVar[]),
     enabled: draft !== null && config !== null,
     placeholderData: keepPreviousData,
     staleTime: 10_000,
   });
+  // The preview shown is the command of this configuration with the parameters and variables on screen now (not one
+  // kept from the previous configuration or from before the latest edit).
+  const previewCurrent = !preview.isPlaceholderData && debouncedArgs === args && debouncedEnvKey === envKey;
 
   const save = useSaveConfig();
   const reset = useResetConfig();
@@ -964,11 +1006,12 @@ export function ModelConfigurePage() {
   const setDefault = useMutation({
     mutationFn: (value: string | null) => api.saveSettings({ default_model: value }),
   });
-  const restart = useMutation({ mutationFn: () => api.restart() });
+  const restart = useMutation({ mutationFn: (model: string) => api.restart(model) });
 
   /** Takes a configuration the launcher answered as the new starting point of the draft. */
   const adopt = (saved: ModelConfig) => {
     dirtyRef.current = false;
+    baselineRef.current = saved;
     setDraft(fromConfig(saved));
     setTextEditing(false);
   };
@@ -1022,7 +1065,8 @@ export function ModelConfigurePage() {
       ? (model.configs.find((item) => item.id === live.model_key) ?? null)
       : null;
   const isDefault = settings?.default_model === config.id;
-  const commandLine = preview.data?.command_line ?? argsToCommandLine(args);
+  // The line shown: the latest preview (marked as updating while it is not the current one), else the arguments alone.
+  const commandLine = preview.data ? preview.data.command_line : argsToCommandLine(args);
 
   // The sections this model and this infernix-serve have options for, with how many each sets.
   // What this model takes is the launcher's table (option_support), the same one its launches apply.
@@ -1040,22 +1084,36 @@ export function ModelConfigurePage() {
 
   const onSave = (then?: "load" | "restart") => {
     if (!draft) return;
-    const problem = envProblem(draft.env);
+    const problem = envProblem(draft.env, envCaseless);
     if (problem) {
       toast.error(`Environment variables: ${problem}`);
       return;
     }
+    // Only what this page changed is sent: a field another tab saved meanwhile is not written back from an old copy.
+    // (Compared with the copy the draft was taken from, not the latest one: a field another tab changed since is not
+    // written back from this page's older copy.)
+    const base = baselineRef.current ?? config;
+    const patch: ModelConfigPatch = {};
+    if (draft.listed !== base.listed) patch.listed = draft.listed;
+    if (!sameArgs(draft.args, base.args)) patch.args = draft.args;
+    if (!sameEnv(cleanEnv(draft.env), base.env)) patch.env = cleanEnv(draft.env);
+    if (draft.idle !== base.idle_unload_min) patch.idle_unload_min = draft.idle;
     save.mutate(
-      {
-        id: config.id,
-        patch: { listed: draft.listed, args: draft.args, env: cleanEnv(draft.env), idle_unload_min: draft.idle },
-      },
+      { id: config.id, patch },
       {
         onSuccess: (saved) => {
-          adopt(saved);
+          // Edits typed while the save ran stay in the draft (they are compared with the saved copy, so they still
+          // count as unsaved); an untouched draft takes the saved copy.
+          // (Text typed in the parameters box is not in the draft until the box is left: it is not replaced either.)
+          if (draftRef.current === draft && !textEditingRef.current) adopt(saved);
+          else baselineRef.current = saved;
           if (then === "load") load(saved.id, saved.alias);
-          else if (then === "restart") restart.mutate();
-          else toast.success("Saved");
+          else if (then === "restart") {
+            // The model loaded may have changed (another browser) since this page asked: restart only this one.
+            const now = liveInstance(getLive().instance);
+            if (now !== null && now.model_key === saved.id) restart.mutate(saved.id);
+            else toast.warning("Saved. Another model is loaded now, so nothing was restarted.");
+          } else toast.success("Saved");
         },
       },
     );
@@ -1067,6 +1125,10 @@ export function ModelConfigurePage() {
   };
 
   const copyCommand = async () => {
+    if (!previewCurrent) {
+      toast.info("The command is updating: copy it again in a moment");
+      return;
+    }
     if (await copyText(commandLine)) toast.success("Command copied");
     else toast.error("Copy failed: select the command below and copy it by hand");
   };
@@ -1320,13 +1382,24 @@ export function ModelConfigurePage() {
                         setTextEditing(true);
                       }
                     }}
-                    onChange={(event) => setText(event.target.value)}
+                    onChange={(event) => {
+                      setText(event.target.value);
+                      setTextError(null);
+                    }}
                     onBlur={() => {
-                      setArgs(tokenize(text));
+                      // A quote left open would swallow the lines after it: the text stays for the user to fix.
+                      const parsed = tokenize(text);
+                      if (parsed.error !== null) {
+                        setTextError(parsed.error);
+                        return;
+                      }
+                      setArgs(parsed.args);
                       setTextEditing(false);
                     }}
+                    aria-invalid={textError !== null}
                     aria-label="Launch parameters"
                   />
+                  {textError !== null ? <div className="mt-2 text-xs text-critical">{textError}</div> : null}
                 </CardContent>
               </Card>
 
@@ -1345,13 +1418,13 @@ export function ModelConfigurePage() {
               <Card className="gap-3">
                 <CardHeader>
                   <CardTitle>Command</CardTitle>
-                  <CardDescription>What the launcher runs{preview.isFetching ? " (updating…)" : ""}</CardDescription>
+                  <CardDescription>What the launcher runs{preview.isFetching || !previewCurrent ? " (updating…)" : ""}</CardDescription>
                   <CardAction>
-                    <CopyButton text={commandLine} size="icon-sm" toastMessage="Command copied" />
+                    {previewCurrent ? <CopyButton text={commandLine} size="icon-sm" toastMessage="Command copied" /> : null}
                   </CardAction>
                 </CardHeader>
                 <CardContent className="flex flex-col gap-3">
-                  <pre className="max-h-56 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-[11px] leading-5 break-all whitespace-pre-wrap">
+                  <pre className={cn("max-h-56 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-[11px] leading-5 break-all whitespace-pre-wrap", !previewCurrent && "opacity-60")}>
                     {commandLine}
                   </pre>
                   {preview.data && preview.data.managed.length > 0 ? (
@@ -1420,6 +1493,7 @@ export function ModelConfigurePage() {
               disabled={!dirty}
               onClick={() => {
                 dirtyRef.current = false;
+                baselineRef.current = config;
                 setDraft(fromConfig(config));
                 setTextEditing(false);
               }}
@@ -1529,7 +1603,7 @@ export function ModelConfigurePage() {
         }}
         model={model}
         from={creating === "duplicate" ? config.id : null}
-        unsaved={creating === "duplicate" && dirty ? { args: draft?.args ?? [], env: cleanEnv(draft?.env ?? []) } : null}
+        unsaved={creating === "duplicate" && dirty ? { args: draft?.args ?? [], env: cleanEnv(draft?.env ?? []), idle: draft?.idle ?? null, listed: draft?.listed ?? config.listed } : null}
         onCreated={(created, carriedUnsaved) => {
           toast.success(`Created ${created.name} (model id ${created.alias})`);
           if (carriedUnsaved || !dirty) {

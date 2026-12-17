@@ -78,9 +78,20 @@ void Router::clear_holds() {
 std::shared_ptr<Router::Lease> Router::try_acquire(const std::string& key) {
     std::lock_guard lock(mutex_);
     if (stopping_ || !epochs_.empty() || unload_requested_ || ready_key_ != key) { return nullptr; }
-    ++in_flight_;
+    return grant_locked();
+}
+
+std::shared_ptr<Router::Lease> Router::grant_locked() {
+    // The owning lease first: counted only once it exists, so an allocation failure leaves no phantom request.
+    auto lease = std::make_shared<Lease>(*this, ready_port_, ready_instance_);
+    ++leases_[ready_instance_];
     touch_locked();
-    return std::make_shared<Lease>(*this, ready_port_, ready_instance_);
+    return lease;
+}
+
+int Router::active_in_flight_locked() const {
+    const auto found = leases_.find(ready_instance_);
+    return found == leases_.end() ? 0 : found->second;
 }
 
 std::shared_ptr<Router::Epoch> Router::push_epoch_locked(const std::string& key) {
@@ -99,11 +110,7 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
         refusal = {503, "shutting_down", "the launcher is shutting down"};
         return nullptr;
     }
-    if (epochs_.empty() && !unload_requested_ && ready_key_ == key) {
-        ++in_flight_;
-        touch_locked();
-        return std::make_shared<Lease>(*this, ready_port_, ready_instance_);
-    }
+    if (epochs_.empty() && !unload_requested_ && ready_key_ == key) { return grant_locked(); }
     if (held_locked(key, refusal)) { return nullptr; }
     std::shared_ptr<Epoch> epoch =
         !epochs_.empty() && epochs_.back()->key == key ? epochs_.back() : push_epoch_locked(key);
@@ -121,15 +128,14 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
             refusal = {503, "model_load_failed", epoch->error, hold_remaining_s_locked(key)};
             break;
         }
-        // A pending unload (a restart's first half) must not admit into the server it is stopping.
-        if (!epochs_.empty() && epochs_.front() == epoch && !unload_requested_ && ready_key_ == key) {
-            ++in_flight_;
-            touch_locked();
-            lease          = std::make_shared<Lease>(*this, ready_port_, ready_instance_);
-            break;
-        }
+        // A client that has gone is not admitted, even in the instant its model becomes ready.
         if (cancelled && cancelled()) {
             refusal = {499, "client_closed", "the client closed the connection while the model was loading"};
+            break;
+        }
+        // A pending unload (a restart's first half) must not admit into the server it is stopping.
+        if (!epochs_.empty() && epochs_.front() == epoch && !unload_requested_ && ready_key_ == key) {
+            lease = grant_locked();
             break;
         }
         if (Clock::now() >= deadline) {
@@ -146,10 +152,12 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
     return lease;
 }
 
-void Router::release() {
+void Router::release(std::uint32_t instance) {
     {
         std::lock_guard lock(mutex_);
-        --in_flight_;
+        if (const auto found = leases_.find(instance); found != leases_.end() && --found->second <= 0) {
+            leases_.erase(found);
+        }
         touch_locked();
     }
     cv_.notify_all();
@@ -188,8 +196,16 @@ bool Router::queue_load(const std::string& key, bool force, std::optional<std::u
         if (stopping_ || (ended && *ended <= unloaded_through_)) { return false; }
         holds_.erase(key);
         if (epochs_.empty() && !unload_requested_ && ready_key_ == key) { return true; }
-        std::shared_ptr<Epoch> epoch =
-            !epochs_.empty() && epochs_.back()->key == key ? epochs_.back() : push_epoch_locked(key);
+        // A forced load of the model already queued (or loading) is that epoch's own: its waiters keep waiting for it
+        // instead of being failed as another model's. Otherwise it joins the newest epoch of its model.
+        std::shared_ptr<Epoch> epoch;
+        if (force) {
+            const auto same = std::find_if(epochs_.begin(), epochs_.end(), [&](const auto& e) { return e->key == key && !e->failed; });
+            if (same != epochs_.end()) { epoch = *same; }
+        }
+        if (!epoch) {
+            epoch = !epochs_.empty() && epochs_.back()->key == key ? epochs_.back() : push_epoch_locked(key);
+        }
         epoch->forced    = epoch->forced || force;
         epoch->requested = true;
         if (force) {
@@ -215,21 +231,57 @@ bool Router::queue_load(const std::string& key, bool force, std::optional<std::u
     return true;
 }
 
+bool Router::unload_locked() {
+    for (const auto& epoch : epochs_) {
+        epoch->failed = true;
+        epoch->error  = "the model was unloaded from the launcher";
+    }
+    epochs_.clear();
+    unload_requested_ = true;
+    // The loaded instance, or one whose end (a crash) was seen first: neither is restarted.
+    unloaded_through_ = std::max({unloaded_through_, ready_instance_, last_ended_});
+    // A load in progress ends now rather than once it is ready (up to the load timeout).
+    const bool cancel = !loading_key_.empty() && !load_cancelled_;
+    load_cancelled_   = load_cancelled_ || !loading_key_.empty();
+    return cancel;
+}
+
 void Router::request_unload() {
     bool cancel = false;
     {
         std::lock_guard lock(mutex_);
-        for (const auto& epoch : epochs_) {
-            epoch->failed = true;
-            epoch->error  = "the model was unloaded from the launcher";
-        }
-        epochs_.clear();
-        unload_requested_ = true;
-        // The loaded instance, or one whose end (a crash) was seen first: neither is restarted.
-        unloaded_through_ = std::max({unloaded_through_, ready_instance_, last_ended_});
-        // A load in progress ends now rather than once it is ready (up to the load timeout).
-        cancel          = !loading_key_.empty() && !load_cancelled_;
-        load_cancelled_ = load_cancelled_ || !loading_key_.empty();
+        cancel = unload_locked();
+    }
+    cv_.notify_all();
+    if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
+    if (hooks_.changed) { hooks_.changed(); }
+}
+
+bool Router::request_unload_of(const std::string& key) {
+    bool cancel = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (ready_key_ != key && loading_key_ != key) { return false; }
+        cancel = unload_locked();
+    }
+    cv_.notify_all();
+    if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
+    if (hooks_.changed) { hooks_.changed(); }
+    return true;
+}
+
+void Router::request_restart(const std::string& key) {
+    bool cancel = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) { return; }
+        // Both halves under one hold of the lock: an Unload asked for after this one then fails the load it queued,
+        // instead of finding the router between the two and being undone by the load.
+        cancel = unload_locked();
+        holds_.erase(key);
+        const std::shared_ptr<Epoch> epoch = push_epoch_locked(key);
+        epoch->forced                      = true;
+        epoch->requested                   = true;
     }
     cv_.notify_all();
     if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
@@ -256,7 +308,7 @@ void Router::instance_ended(std::uint32_t instance) {
 
 int Router::in_flight() const {
     std::lock_guard lock(mutex_);
-    return in_flight_;
+    return active_in_flight_locked();
 }
 
 int Router::waiting() const {
@@ -298,14 +350,14 @@ void Router::run() {
         }
 
         if (epochs_.empty()) {
-            if (ready_key_.empty() || in_flight_ > 0) { continue; }
+            if (ready_key_.empty() || active_in_flight_locked() > 0) { continue; }
             // The loaded model's idle limit (its configuration's, else the global one), asked
             // without the lock held.
             const std::string key = ready_key_;
             lock.unlock();
             const int idle_min = hooks_.idle_unload_min ? hooks_.idle_unload_min(key) : 0;
             lock.lock();
-            if (idle_min > 0 && ready_key_ == key && epochs_.empty() && in_flight_ == 0 &&
+            if (idle_min > 0 && ready_key_ == key && epochs_.empty() && active_in_flight_locked() == 0 &&
                 Clock::now() - last_activity_ > std::chrono::minutes(idle_min)) {
                 ready_key_.clear();
                 unloaded_through_ = std::max(unloaded_through_, ready_instance_);
@@ -349,7 +401,7 @@ void Router::run() {
         }
 
         // Another model must be loaded: drain the running requests first.
-        if (in_flight_ > 0 && !front->forced) {
+        if (active_in_flight_locked() > 0 && !front->forced) {
             if (!drain_since_ || drain_epoch_ != front->id) {
                 drain_since_ = Clock::now();
                 drain_epoch_ = front->id;
@@ -363,7 +415,7 @@ void Router::run() {
                 ready_key_ == front->key || !drain_since_ || (!front->requested && front->waiting == 0)) {
                 continue;
             }
-            if (in_flight_ > 0 && !front->forced && Clock::now() - *drain_since_ < std::chrono::seconds(drain_s)) {
+            if (active_in_flight_locked() > 0 && !front->forced && Clock::now() - *drain_since_ < std::chrono::seconds(drain_s)) {
                 continue;
             }
         }

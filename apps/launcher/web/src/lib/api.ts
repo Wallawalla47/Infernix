@@ -8,6 +8,7 @@ import type {
   ChatSummary,
   CreatedApiKey,
   DownloadJob,
+  DownloadEstimate,
   DownloadRequest,
   EnvVar,
   EventPage,
@@ -117,7 +118,8 @@ export const api = {
     body: { name: string; from?: string; alias?: string; args?: string[]; env?: EnvVar[] },
   ) => request<ModelConfig>("POST", `models/${enc(artifactKey)}/configs`, body),
   deleteModelConfig: (id: string) => request<unknown>("DELETE", `models/${enc(id)}/config`),
-  preview: (id: string, args: string[]) => request<LaunchPreview>("POST", `models/${enc(id)}/preview`, { args }),
+  preview: (id: string, args: string[], env: EnvVar[]) =>
+    request<LaunchPreview>("POST", `models/${enc(id)}/preview`, { args, env }),
   /** The Engine's sizing for these parameters without loading the weights (a few seconds). */
   plan: (id: string, body: { args?: string[]; env?: EnvVar[] } = {}) =>
     request<FitPlan>("POST", `models/${enc(id)}/plan`, body),
@@ -135,7 +137,8 @@ export const api = {
 
   load: (id: string, force = false) => request<unknown>("POST", `models/${enc(id)}/load`, { force }),
   unload: (force = false) => request<unknown>("POST", "unload", { force }),
-  restart: () => request<unknown>("POST", "restart"),
+  /** `model` is the configuration id the page means: the launcher refuses when another is loaded now. */
+  restart: (model?: string) => request<unknown>("POST", "restart", model === undefined ? undefined : { model }),
   attach: (port: number, logFile: string) => request<unknown>("POST", "attach", { port, log_file: logFile }),
 
   instance: () => request<InstanceInfo>("GET", "instance"),
@@ -196,9 +199,14 @@ export const api = {
   ablationDetectPython: () => request<AblationState>("POST", "ablation/python/detect"),
   ablationSetup: () => request<AblationState>("POST", "ablation/setup"),
   ablationFetch: (preset: string) => request<AblationState>("POST", `ablation/prompts/${enc(preset)}`),
-  ablationStart: (body: { config: string; preset: string; trials: number; name: string; gate: boolean }) =>
+  /** `resume_run_id` continues that saved run exactly as it was saved (the other fields then only repeat it). */
+  ablationStart: (body: { config: string; preset: string; trials: number; name: string; gate: boolean; resume_run_id?: string }) =>
     request<AblationState>("POST", "ablation/runs", body),
-  ablationChoose: (trial: number, name: string) => request<AblationState>("POST", "ablation/choose", { trial, name }),
+  /** `runId` is the run the page shows (job.run_id): a trial of another (newer) run is refused. */
+  ablationChoose: (trial: number, name: string, runId: string) =>
+    request<AblationState>("POST", "ablation/choose", { trial, name, run_id: runId }),
+  /** What a download would still fetch, and the room (POST downloads/estimate). */
+  estimateDownload: (body: DownloadRequest) => request<DownloadEstimate>("POST", "downloads/estimate", body),
   ablationStop: (now = false) => request<AblationState>("POST", "ablation/stop", { now }),
 };
 

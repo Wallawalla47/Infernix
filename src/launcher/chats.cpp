@@ -67,7 +67,14 @@ Json ChatStore::list() const {
         if (!stamp || !text) { continue; }
         try {
             const Json chat = Json::parse(*text);
-            if (chat.is_object()) { current.emplace(path, Cached{*stamp, summary(chat)}); }
+            const std::string id = path_utf8(path.stem());
+            if (chat.is_object() && valid_id(id)) {
+                // The file's name is the chat's identity (get, put and remove open that file): a copy of a chat file
+                // lists as itself, not under the id stored inside it.
+                Json brief = summary(chat);
+                brief["id"] = id;
+                current.emplace(path, Cached{*stamp, std::move(brief)});
+            }
         } catch (const Json::exception&) {}
     }
     std::vector<Json> chats;
@@ -93,7 +100,9 @@ std::optional<Json> ChatStore::get(const std::string& id) const {
 
     if (!text) { return std::nullopt; }
     try {
-        return Json::parse(*text);
+        Json chat = Json::parse(*text);
+        if (!chat.is_object()) { return std::nullopt; } // a stored null or array is no chat the page can open
+        return chat;
     } catch (const Json::exception&) { return std::nullopt; }
 }
 
@@ -153,6 +162,15 @@ Json ChatStore::put(const std::string& id, Json chat) {
             throw ChatConflict("the chat was changed elsewhere (revision " + std::to_string(*stored) +
                                " is stored, this save was made from " + std::to_string(base) + ")");
         }
+    } else if (std::error_code none; std::filesystem::exists(path_of(id), none)) {
+        // A file that exists but cannot be read as a chat is damaged, not absent: the page opens a blank chat for it
+        // and its first save would destroy what is left. Keep the file (not listed: its name no longer ends .json).
+        std::filesystem::path aside = path_of(id);
+        aside += ".damaged";
+        std::error_code moved;
+        std::filesystem::rename(path_of(id), aside, moved);
+        if (moved) { throw std::runtime_error("cannot keep the unreadable chat file " + path_utf8(path_of(id)) + ": " + error_text(moved)); }
+        summaries_.erase(path_of(id));
     } else if (base > 0) {
         // The copy was read from a stored chat (stored chats start at revision 1) that is gone: another tab deleted
         // it. Creating it again would undo that delete, so the save is refused like any save of an older copy (the page

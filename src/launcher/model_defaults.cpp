@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <string>
 
 namespace infernix::launcher {
@@ -103,13 +104,21 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
 }
 
 std::string default_alias(const LibraryScan& scan, const ScannedModel& model) {
-    const std::string base = stem_of(model);
-    int index              = 1;
+    // Every earlier model's alias is taken first, by the same rule, so one name is never given twice (a model called
+    // "Foo-2" keeps that name against the second "Foo"); names compare as the launcher's lookup does, without case.
+    std::set<std::string> taken;
+    const auto alias_for = [&taken](const ScannedModel& one) {
+        const std::string base = stem_of(one);
+        std::string alias      = base;
+        for (int index = 2; taken.contains(lower(alias)); ++index) { alias = base + "-" + std::to_string(index); }
+        taken.insert(lower(alias));
+        return alias;
+    };
     for (const ScannedModel& other : scan.models) {
         if (&other == &model || other.key == model.key) { break; }
-        if (iequals(stem_of(other), base)) { ++index; }
+        (void)alias_for(other);
     }
-    return index == 1 ? base : base + "-" + std::to_string(index);
+    return alias_for(model);
 }
 
 } // namespace infernix::launcher

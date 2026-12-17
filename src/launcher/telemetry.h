@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct GpuReading {
 };
 
 struct ServerReading {
+    std::uint32_t instance      = 0; // which server instance the probe measured (CPU seconds restart per instance)
     std::uint64_t working_set   = 0;
     std::uint64_t private_bytes = 0;
     std::optional<double> cpu;
@@ -62,6 +64,17 @@ struct SystemReading {
 };
 
 [[nodiscard]] Json to_json(const SystemReading& reading);
+
+// The aggregate "cpu" line of /proc/stat (the first one) as busy-time counters (exposed for tests): the total of
+// user, nice, system, idle, iowait, irq, softirq and steal (the guest fields are already in user and nice), and the
+// idle share (idle + iowait). Nullopt when the line is incomplete.
+struct ProcStatCpu {
+    std::uint64_t total = 0;
+    std::uint64_t idle  = 0;
+};
+[[nodiscard]] std::optional<ProcStatCpu> parse_proc_stat_cpu(std::string_view text);
+// Percent busy between two samples; nullopt when a counter went backwards or no time passed.
+[[nodiscard]] std::optional<double> cpu_percent_between(const ProcStatCpu& before, const ProcStatCpu& after);
 
 // The order the launcher lists GPUs in (readings, facts, the dashboard's gauges, default launch
 // parameters, load advice): the inference GPU first, then the others in NVML order. infernix-serve

@@ -1,0 +1,1018 @@
+// infernix-launcher defect-fix checks (2026-12-16 pass, launcher-b): launch-script import, the Hub's listing, downloads
+// and their update, the library scan's caches and checks, default aliases, load advice, the --help cache, old-sidecar
+// conversion and the Ablation page's packages. Complements test_launcher.cpp.
+
+#include "launcher/ablation.h"
+#include "launcher/artifact_scan.h"
+#include "launcher/downloads.h"
+#include "launcher/hf_hub.h"
+#include "launcher/launch_script.h"
+#include "launcher/load_advice.h"
+#include "launcher/model_defaults.h"
+#include "launcher/serve_help.h"
+#include "launcher/sidecar_convert.h"
+#include "launcher/updates.h"
+#include "launcher/util.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+using namespace infernix::launcher;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+int failures = 0;
+
+void check(bool condition, const char* message) {
+    if (condition) { return; }
+    std::cerr << "FAILED: " << message << '\n';
+    ++failures;
+}
+
+fs::path fresh_dir(const char* name) {
+    const fs::path dir = fs::temp_directory_path() / name;
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+    fs::create_directories(dir, ignored);
+    return dir;
+}
+
+void write_text(const fs::path& path, const std::string& text) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+std::string slurp(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+bool contains(const Args& args, std::initializer_list<std::string> sequence) {
+    return std::search(args.begin(), args.end(), sequence.begin(), sequence.end()) != args.end();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Launch-script import
+
+const TakesValue kTakes = [](std::string_view flag) -> std::optional<bool> {
+    if (flag == "--lm-head-draft" || flag == "--preserve-thinking") { return false; }
+    return true;
+};
+
+std::vector<ScriptCommand> sh_commands(const std::string& text) { return parse_launch_script(text, ScriptShell::Sh, kTakes); }
+std::vector<ScriptCommand> cmd_commands(const std::string& text) { return parse_launch_script(text, ScriptShell::Cmd, kTakes); }
+
+std::optional<std::string> env_value(const ScriptCommand& command, const std::string& name) {
+    for (const auto& [key, value] : command.env) {
+        if (key == name) { return value; }
+    }
+    return std::nullopt;
+}
+
+void test_script_quoting_and_operators() {
+    // RX-492: a quoted `>` or `<` is data, an unquoted one a redirection.
+    auto sh = sh_commands("infernix-serve m.ninfer --chat-template \">t.jinja\" --threads 4 > out.log 2>&1\n");
+    check(sh.size() == 1 && contains(sh[0].args, {"--chat-template", ">t.jinja"}) && contains(sh[0].args, {"--threads", "4"}) &&
+              sh[0].args.size() == 4,
+          "RX-492: a quoted redirection character in a shell value is kept, the real redirection ends the command");
+    auto cmd = cmd_commands("infernix-serve.exe m.ninfer --chat-template \">t.jinja\" --threads 4 > out.log\r\n");
+    check(cmd.size() == 1 && contains(cmd[0].args, {"--chat-template", ">t.jinja"}) && contains(cmd[0].args, {"--threads", "4"}) &&
+              cmd[0].args.size() == 4,
+          "RX-492: the same in a batch file");
+
+    // DR-886: compact batch operators end the command; a caret-escaped one is data.
+    cmd = cmd_commands("infernix-serve.exe m.ninfer --threads 4&pause\r\n");
+    check(cmd.size() == 1 && cmd[0].artifact == "m.ninfer" && cmd[0].args == Args({"--threads", "4"}),
+          "DR-886: &pause after the last value is not part of it");
+    cmd = cmd_commands("infernix-serve.exe m.ninfer&&echo done\r\n");
+    check(cmd.size() == 1 && cmd[0].artifact == "m.ninfer" && cmd[0].args.empty(), "DR-886: && after the artifact");
+    cmd = cmd_commands("infernix-serve.exe m.ninfer --chat-template a^&b\r\n");
+    check(cmd.size() == 1 && contains(cmd[0].args, {"--chat-template", "a&b"}), "DR-886: a caret-escaped & is data");
+    cmd = cmd_commands("cd /d C:\\x && infernix-serve.exe m.ninfer\r\n");
+    check(cmd.size() == 1 && cmd[0].artifact == "m.ninfer", "a command after && is found");
+
+    // DR-642: the executable in command position, not any word.
+    sh = sh_commands("echo infernix-serve example --max-context 8\necho \"run infernix-serve m\"\nexec infernix-serve real.ninfer\n");
+    check(sh.size() == 1 && sh[0].artifact == "real.ninfer", "DR-642: printed examples are not launch commands (shell)");
+    cmd = cmd_commands("echo infernix-serve.exe example.ninfer\r\ninfernix-serve.exe real.ninfer\r\nstart \"t\" /min infernix-serve.exe other.ninfer\r\n");
+    check(cmd.size() == 2 && cmd[0].artifact == "real.ninfer" && cmd[1].artifact == "other.ninfer",
+          "DR-642: printed examples are not launch commands (batch); start with a title is");
+
+    // DR-649: an unquoted expansion makes fields; a quoted one stays one.
+    sh = sh_commands("OPTS=\"--max-context 4096\"\ninfernix-serve m.ninfer $OPTS\ninfernix-serve m.ninfer \"$OPTS\"\n");
+    check(sh.size() == 2 && contains(sh[0].args, {"--max-context", "4096"}) && sh[0].args.size() == 2,
+          "DR-649: an unquoted $OPTS is two arguments");
+    check(sh.size() == 2 && sh[1].args.size() == 1 && sh[1].args[0] == "--max-context 4096", "DR-649: a quoted one is one");
+
+    // DR-639 and DR-651: continuations.
+    sh = sh_commands("infernix-serve Model\\\nSuffix.ninfer\n");
+    check(sh.size() == 1 && sh[0].artifact == "ModelSuffix.ninfer", "DR-639: a shell continuation joins with nothing");
+    cmd = cmd_commands("infernix-serve.exe Model^\r\nSuffix.ninfer\r\n");
+    check(cmd.size() == 1 && cmd[0].artifact == "ModelSuffix.ninfer", "DR-639: a batch continuation joins with nothing");
+    sh = sh_commands("# note about the next line \\\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 1 && sh[0].artifact == "m.ninfer", "DR-651: a comment ending in a backslash hides nothing");
+    sh = sh_commands("infernix-serve m.ninfer --chat-template 'a \\\n");
+    check(sh.size() <= 1, "an unfinished quote does not crash the reader");
+}
+
+void test_script_environment() {
+    // RX-494: a reassignment of an exported variable changes what is exported.
+    auto sh = sh_commands("export LABEL=old\nLABEL=new\nPLAIN=1\nPLAIN=2\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 1 && env_value(sh[0], "LABEL") == "new" && !env_value(sh[0], "PLAIN").has_value(),
+          "RX-494: an exported variable reassigned is exported with its new value; a plain one is not exported");
+    // DR-640: export after the assignment.
+    sh = sh_commands("LABEL=local\nexport LABEL\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 1 && env_value(sh[0], "LABEL") == "local", "DR-640: a variable exported afterwards is exported");
+    // DR-641: unset.
+    sh = sh_commands("export LABEL=x\nunset LABEL\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 1 && !env_value(sh[0], "LABEL").has_value(), "DR-641: an unset variable is not exported");
+    // DR-650: declare without -x.
+    sh = sh_commands("declare LOCAL_ONLY=1\ndeclare -x EXPORTED=2\nlocal ALSO_LOCAL=3\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 1 && !env_value(sh[0], "LOCAL_ONLY").has_value() && env_value(sh[0], "EXPORTED") == "2" &&
+              !env_value(sh[0], "ALSO_LOCAL").has_value(),
+          "DR-650: only declare -x and export pass a variable on");
+    // A prefix assignment still reaches only its command.
+    sh = sh_commands("A=1 infernix-serve m.ninfer\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 2 && env_value(sh[0], "A") == "1" && !env_value(sh[1], "A").has_value(), "a prefix assignment is the command's alone");
+
+    // DR-879: setlocal ... endlocal.
+    auto cmd = cmd_commands("setlocal\r\nset INSIDE=1\r\nendlocal\r\nset OUTSIDE=2\r\ninfernix-serve.exe m.ninfer\r\n");
+    check(cmd.size() == 1 && !env_value(cmd[0], "INSIDE").has_value() && env_value(cmd[0], "OUTSIDE") == "2",
+          "DR-879: a variable set inside setlocal is gone after endlocal");
+
+    // DR-878: the script's own folder is not the launcher's data folder.
+    cmd = cmd_commands("\"%~dp0infernix-serve.exe\" \"%~dp0models\\m.ninfer\" --threads 4\r\n");
+    check(cmd.size() == 1 && cmd[0].script_relative, "DR-878: a command that names %~dp0 is marked script-relative");
+    cmd = cmd_commands("infernix-serve.exe C:\\m.ninfer\r\n");
+    check(cmd.size() == 1 && !cmd[0].script_relative, "DR-878: one that does not is not");
+
+    // RX-505: a UTF-8 BOM before the first line.
+    const std::string bom = "\xEF\xBB\xBF";
+    cmd = cmd_commands(bom + "infernix-serve.exe m.ninfer --threads 4\r\n");
+    check(cmd.size() == 1 && cmd[0].artifact == "m.ninfer", "RX-505: a BOM before the first command (batch)");
+    cmd = cmd_commands(bom + "set A=1\r\ninfernix-serve.exe m.ninfer\r\n");
+    check(cmd.size() == 1 && env_value(cmd[0], "A") == "1", "RX-505: a BOM before the first set");
+    sh = sh_commands(bom + "export A=1\ninfernix-serve m.ninfer\n");
+    check(sh.size() == 1 && env_value(sh[0], "A") == "1", "RX-505: a BOM before the first export");
+    check(script_shell(bom + "#!/bin/sh\nexport A=1\n", "") == ScriptShell::Sh, "RX-505: a BOM before a shebang");
+
+    // RX-493: percent signs through export and import.
+    const std::string written = write_launch_script(ScriptShell::Cmd, "C:\\Infernix\\infernix-serve.exe", "D:\\models\\project 50% done.gguf",
+                                                    {"--max-context", "4096"}, {{"V", "50%"}}, "m");
+    const auto round = cmd_commands(written);
+    check(round.size() == 1 && round[0].artifact == "D:\\models\\project 50% done.gguf" && env_value(round[0], "V") == "50%",
+          "RX-493: a percent sign survives an exported batch file");
+    // DR-247: an export starts in the folder the launcher starts the server in.
+    const std::string with_cwd = write_launch_script(ScriptShell::Cmd, "C:\\i\\infernix-serve.exe", "D:\\m.ninfer",
+                                                     {"--chat-template", "t.jinja"}, {}, "m", "C:\\Data Dir");
+    check(with_cwd.find("cd /d \"C:\\Data Dir\"") != std::string::npos && cmd_commands(with_cwd).size() == 1,
+          "DR-247: a batch export changes to the data folder first, and reads back");
+    const std::string sh_cwd = write_launch_script(ScriptShell::Sh, "/i/infernix-serve", "/m.ninfer", {}, {}, "m", "/data dir");
+    check(sh_cwd.find("cd '/data dir' || exit 1") != std::string::npos && sh_commands(sh_cwd).size() == 1,
+          "DR-247: a shell export too");
+    check(cmd_commands("set V=%%PATH%%\r\ninfernix-serve.exe m.ninfer\r\n")[0].env[0].second == "%PATH%",
+          "RX-493: a doubled percent is a literal, not expanded again");
+}
+
+void test_script_artifact_match() {
+    ScannedModel first;
+    first.key       = "k1";
+    first.file_name = "model.ninfer";
+    first.path      = fs::path("D:/a/model.ninfer");
+    first.locations = {first.path};
+    ScannedModel second = first;
+    second.key          = "k2";
+    second.path         = fs::path("D:/b/model.ninfer");
+    second.locations    = {second.path};
+    const std::vector<ScannedModel> models = {first, second};
+    // DR-245: the path moved, two models have the file name: neither is chosen.
+    ScriptArtifactMatch match = match_script_artifact(models, "E:/moved/model.ninfer");
+    check(match.model == nullptr && match.candidates.size() == 2, "DR-245: an ambiguous file name selects nothing and lists both");
+    match = match_script_artifact(models, "D:/b/model.ninfer");
+    check(match.model != nullptr && match.model->key == "k2", "an exact path wins");
+    const std::vector<ScannedModel> single = {first};
+    match = match_script_artifact(single, "E:/moved/model.ninfer");
+    check(match.model != nullptr && match.model->key == "k1", "a file name only one model has is a match");
+#ifndef _WIN32
+    // RX-507: on a case-sensitive filesystem two paths that differ in case are two files.
+    ScannedModel upper = first;
+    upper.key          = "k3";
+    upper.file_name    = "Model.ninfer";
+    upper.path         = fs::path("/m/Model.ninfer");
+    upper.locations    = {upper.path};
+    ScannedModel lowercase = first;
+    lowercase.key          = "k4";
+    lowercase.path         = fs::path("/m/model.ninfer");
+    lowercase.locations    = {lowercase.path};
+    const std::vector<ScannedModel> cased = {upper, lowercase};
+    match = match_script_artifact(cased, "/m/model.ninfer");
+    check(match.model != nullptr && match.model->key == "k4", "RX-507: the case-exact path wins over a case-folded sibling");
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The Hub's listing
+
+void test_hub_listing() {
+    const auto throws = [](const std::string& body) {
+        try {
+            (void)parse_hf_listing(body, "org/m");
+        } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    const HfListing good = parse_hf_listing(
+        R"({"sha":"abc123","siblings":[{"rfilename":"a.bin","size":5,"lfs":{"sha256":"AB","size":5}},{"rfilename":"b.json","size":2,"blobId":"CD"}]})",
+        "org/m");
+    check(good.revision == "abc123" && good.files.size() == 2 && good.files[0].size == 5 && good.files[0].size_known &&
+              good.files[1].git_blob == "cd",
+          "a listing is read");
+    check(throws(R"({"siblings":[]})"), "DR-493: an answer with no commit is refused, not read as main");
+    check(throws(R"({"sha":"abc"})") && throws(R"({"sha":"abc","siblings":{}})") && throws(R"({"sha":"abc","siblings":"x"})"),
+          "DR-902: a missing or mistyped file list is not an empty repository");
+    check(!throws(R"({"sha":"abc","siblings":[]})"), "DR-902: an empty array is");
+    const HfListing unsized = parse_hf_listing(R"({"sha":"abc","siblings":[{"rfilename":"a.bin"}]})", "org/m");
+    check(unsized.files.size() == 1 && !unsized.files[0].size_known, "DR-492: a file without a size is marked as having none");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Downloads
+
+HfListing listing(const std::string& revision, std::vector<HfFile> files) {
+    HfListing out;
+    out.repo     = "org/model";
+    out.revision = revision;
+    out.files    = std::move(files);
+    return out;
+}
+
+HfFile hf_file(const std::string& path, std::uint64_t size, std::optional<std::string> blob = std::nullopt) {
+    HfFile file;
+    file.path     = path;
+    file.size     = size;
+    file.git_blob = std::move(blob);
+    return file;
+}
+
+const std::string kEmptyBlob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"; // git's blob id of an empty file
+
+bool wait_state(Downloads& downloads, const std::string& id, const std::string& state) {
+    const auto until = std::chrono::steady_clock::now() + 20s;
+    std::string seen;
+    do {
+        for (const Json& job : downloads.list()) {
+            if (job.value("id", "") == id) { seen = job.value("state", ""); }
+        }
+        if (seen != state) { std::this_thread::sleep_for(10ms); }
+    } while (seen != state && std::chrono::steady_clock::now() < until);
+    return seen == state;
+}
+
+void test_download_enqueue() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-enqueue");
+    Downloads::Hooks hooks;
+    HfListing served;
+    hooks.list_files = [&](const std::string&, const std::string&) { return served; };
+    Downloads downloads(hooks);
+    const auto create = [&](const fs::path& target, const Json& files, bool replace = false) {
+        return downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(target)}, {"files", files}, {"subfolder", false},
+                                 {"replace", replace}});
+    };
+
+    // RX-546: a resume record that is a JSON array is no record; a fresh download is queued.
+    {
+        const fs::path target = dir / "wrong-shape";
+        write_text(target / "w.json.part.json", "[1, 2, 3]");
+        served = listing("rev1", {hf_file("w.json", 0, kEmptyBlob)});
+        bool threw = false;
+        Json job;
+        try {
+            job = create(target, Json::array({"w.json"}));
+        } catch (const std::exception&) { threw = true; }
+        check(!threw, "RX-546: a resume record of the wrong shape does not block enqueueing");
+        if (!threw) { check(wait_state(downloads, job.value("id", ""), "done") && fs::exists(target / "w.json"), "...the download runs"); }
+    }
+    // RX-544: one destination twice in a job.
+    {
+        const fs::path target = dir / "twice";
+        write_text(target / "a.json", "installed");
+        served = listing("rev1", {hf_file("a.json", 0, kEmptyBlob)});
+        bool refused = false;
+        try {
+            (void)create(target, Json::array({"a.json", "a.json"}), true);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused && slurp(target / "a.json") == "installed", "RX-544: a job naming a file twice is refused and changes nothing");
+    }
+    // DR-492: a size the Hub did not give.
+    {
+        HfFile unsized = hf_file("a.json", 0, kEmptyBlob);
+        unsized.size_known = false;
+        served             = listing("rev1", {unsized});
+        bool refused       = false;
+        try {
+            (void)create(dir / "unsized", Json::array({"a.json"}));
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "DR-492: a file with no known size is not downloaded as an empty one");
+    }
+    // DR-350: a record naming every chunk done, with no partial file behind it, does not discount the download.
+    {
+        std::error_code space_error;
+        const std::uint64_t free_bytes = fs::space(dir, space_error).available;
+        if (!space_error && free_bytes < (1ull << 46)) {
+            const std::uint64_t chunk  = 64ull << 20;
+            const std::uint64_t size   = free_bytes + (20ull << 30);
+            Json done                  = Json::array();
+            for (std::uint64_t i = 0; i < (size + chunk - 1) / chunk; ++i) { done.push_back(i); }
+            const fs::path target = dir / "orphan";
+            write_text(target / "big.bin.part.json",
+                       Json{{"size", size}, {"chunk", chunk}, {"revision", "rev1"}, {"done", done}}.dump());
+            HfFile big = hf_file("big.bin", size);
+            big.sha256 = std::string(64, 'a');
+            served     = listing("rev1", {big});
+            bool refused = false;
+            try {
+                (void)create(target, Json::array({"big.bin"}));
+            } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "DR-350: a resume record without its partial file does not make room that is not there");
+        }
+    }
+    downloads.shutdown();
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+void test_download_identity() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-identity");
+    // DR-576 and DR-577: names compare as the filesystem does.
+    check(path_identity(dir / "a" / ".." / "x") == path_identity(dir / "x"), "a path with .. is its normal form");
+#ifdef _WIN32
+    check(path_identity(dir / "X") == path_identity(dir / "x"), "DR-576: Windows names compare without case");
+#else
+    check(path_identity(dir / "X") != path_identity(dir / "x"), "DR-576: Linux names that differ in case are two files");
+#endif
+    std::error_code link_error;
+    fs::create_directories(dir / "real");
+    fs::create_directory_symlink(dir / "real", dir / "alias", link_error);
+    if (!link_error) {
+        check(path_identity(dir / "alias" / "w.bin") == path_identity(dir / "real" / "w.bin"),
+              "DR-577: a link to a folder and the folder name one destination");
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+void test_download_resume_and_commit() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-commit");
+    const auto job_json = [](const char* id, const fs::path& target, Json files, bool replace) {
+        return Json{{"id", id}, {"repo", "org/model"}, {"state", "paused"}, {"replace", replace}, {"target_dir", path_utf8(target)},
+                    {"files", std::move(files)}};
+    };
+
+    // DR-301: an update that stopped between its two moves; the next attempt's second file cannot be replaced.
+    {
+        const fs::path target = dir / "interrupted";
+        write_text(target / "a.bin.part", "NEW-A");
+        write_text(target / "a.bin.infernix-old", "ORIGINAL-A"); // parked, then the launcher exited
+        write_text(target / "b.bin", "ORIGINAL-B");
+        write_text(target / "b.bin.part", "NEW-B");
+        write_text(target / "b.bin.infernix-old" / "block", "a folder where the backup would go: the move fails");
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.bin"}, {"bytes", 5}, {"done", 5}, {"state", "staged"}},
+                                                      Json{{"path", "b.bin"}, {"bytes", 5}, {"done", 5}, {"state", "staged"}}}),
+                                         true)});
+        };
+        Downloads downloads(hooks);
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "failed"), "DR-301: the update whose second file cannot be replaced fails");
+        check(slurp(target / "a.bin") == "ORIGINAL-A", "DR-301: the interrupted attempt's backup is the original and is restored");
+        check(slurp(target / "b.bin") == "ORIGINAL-B", "...and the second file is as it was");
+        downloads.shutdown();
+    }
+
+    // DR-343: a file done earlier and deleted since is fetched again when the job resumes.
+    {
+        const fs::path target = dir / "deleted-shard";
+        fs::create_directories(target);
+        write_text(target / "b.json", "");
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target,
+                                         Json::array({Json{{"path", "a.json"}, {"bytes", 0}, {"done", 0}, {"state", "done"},
+                                                           {"git_blob", kEmptyBlob}},
+                                                      Json{{"path", "b.json"}, {"bytes", 0}, {"done", 0}, {"state", "paused"},
+                                                           {"git_blob", kEmptyBlob}}}),
+                                         false)});
+        };
+        Downloads downloads(hooks);
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "done") && fs::exists(target / "a.json"),
+              "DR-343: a finished file that is gone is downloaded again, not skipped");
+        downloads.shutdown();
+    }
+
+    // DR-811: a malformed row of the saved queue does not end the launcher; the others keep.
+    {
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({nullptr, 7, Json{{"id", "bad"}, {"repo", "org/model"}, {"target_dir", path_utf8(dir)}, {"files", 5}},
+                                Json{{"id", "good"}, {"repo", "org/model"}, {"state", "paused"}, {"target_dir", path_utf8(dir / "g")},
+                                     {"files", Json::array({nullptr, Json{{"path", "x"}, {"bytes", 1}}, Json{{"path", "x"}, {"bytes", 1}}})}}});
+        };
+        bool threw = false;
+        std::size_t jobs = 0, good_files = 0;
+        try {
+            Downloads downloads(hooks);
+            for (const Json& job : downloads.list()) {
+                ++jobs;
+                if (job.value("id", "") == "good") { good_files = job["files"].size(); }
+            }
+            downloads.shutdown();
+        } catch (const std::exception&) { threw = true; }
+        check(!threw && jobs == 2 && good_files == 1, "DR-811: bad rows are dropped, the good job loads, a file named twice once (RX-544)");
+    }
+
+    // RX-545: a cancel that arrives while the files are being installed is too late and changes nothing.
+    {
+        const fs::path target = dir / "late-cancel";
+        write_text(target / "a.bin", "OLD");
+        write_text(target / "a.bin.part", "NEW");
+        std::atomic<Downloads*> self{nullptr};
+        std::atomic<bool> cancelled{false};
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target, Json::array({Json{{"path", "a.bin"}, {"bytes", 3}, {"done", 3}, {"state", "staged"}}}),
+                                         true)});
+        };
+        hooks.changed = [&](const Json& jobs) {
+            for (const Json& job : jobs) {
+                // The commit has installed the file (it says done) but the job is not finished yet.
+                if (job.value("id", "") == "job" && job.value("state", "") == "running" && job["files"][0].value("state", "") == "done" &&
+                    !cancelled.exchange(true)) {
+                    if (Downloads* downloads = self.load()) { downloads->cancel("job"); }
+                }
+            }
+        };
+        Downloads downloads(hooks);
+        self.store(&downloads);
+        downloads.resume("job");
+        const bool done = wait_state(downloads, "job", "done");
+        check(cancelled.load() && done && slurp(target / "a.bin") == "NEW",
+              "RX-545: a cancel during the install leaves a done job and the installed file");
+        check(downloads.remove("job") && downloads.remove("unknown"), "DR-812: remove says it removed a finished job, and an unknown one");
+        downloads.shutdown();
+    }
+    // DR-068: a model that began using the folder during the transfer holds the commit back; the staged file waits.
+    {
+        const fs::path target = dir / "in-use";
+        write_text(target / "a.bin", "OLD");
+        write_text(target / "a.bin.part", "NEW");
+        std::atomic<bool> busy{true};
+        Downloads::Hooks hooks;
+        hooks.load_state = [&] {
+            return Json::array({job_json("job", target, Json::array({Json{{"path", "a.bin"}, {"bytes", 3}, {"done", 3}, {"state", "staged"}}}),
+                                         true)});
+        };
+        hooks.in_use = [&](const fs::path&) { return busy ? std::string("M is loaded from that folder") : std::string(); };
+        Downloads downloads(hooks);
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "failed") && slurp(target / "a.bin") == "OLD" && slurp(target / "a.bin.part") == "NEW",
+              "DR-068: files in use are not replaced at commit; the staged download is kept");
+        busy = false;
+        downloads.resume("job");
+        check(wait_state(downloads, "job", "done") && slurp(target / "a.bin") == "NEW", "...and install once the model is unloaded");
+        downloads.shutdown();
+    }
+    // DR-014, DR-346 and DR-408: provenance outlives the list entry; a stale update is refused; the estimate.
+    {
+        const fs::path target = dir / "provenance";
+        write_text(target / "a.json", "old");
+        Downloads::Hooks hooks;
+        HfListing served = listing("rev2", {hf_file("a.json", 0, kEmptyBlob)});
+        hooks.list_files = [&](const std::string&, const std::string&) { return served; };
+        Downloads downloads(hooks);
+        const Json request = {{"repo", "org/model"}, {"dest_dir", path_utf8(target)}, {"files", Json::array({"a.json"})},
+                              {"subfolder", false}, {"replace", true}};
+        // DR-408: the estimate counts what would be fetched (the installed file differs, so all of it) and queues nothing.
+        const Json before = downloads.estimate(request);
+        check(before.value("needed_bytes", 1u) == 0 && before.contains("free_bytes") && downloads.list().empty(),
+              "DR-408: an estimate answers the bytes still needed and the room, and queues nothing");
+        const Json job = downloads.create(request);
+        check(wait_state(downloads, job.value("id", ""), "done"), "the update installs");
+        // DR-346: the same update again (the stale Apply of a finding made before) is refused.
+        bool refused = false;
+        try {
+            (void)downloads.create(request);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "DR-346: an update whose files are already installed at that revision is refused");
+        check(downloads.estimate(request)["up_to_date"] == Json::array({"a.json"}), "DR-408: ...and the estimate says it is installed");
+        // DR-014: removing the finished entry keeps what it installed.
+        check(downloads.remove(job.value("id", "")) && downloads.list().empty() && downloads.provenance().size() == 1,
+              "DR-014: a finished download removed from the list stays in the installed-file provenance");
+        refused = false;
+        try {
+            (void)downloads.create(request);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "DR-346: ...and still tells an installed update from a new one");
+        downloads.shutdown();
+    }
+    // DR-838: a same-size file that is not the revision's is not skipped as already there.
+    {
+        const fs::path target = dir / "stale-same-size";
+        write_text(target / "w.json", "abc"); // 3 bytes; the blob id below is of other bytes
+        std::atomic<Downloads*> self{nullptr};
+        std::atomic<bool> skipped{false}, downloading{false};
+        Downloads::Hooks hooks;
+        HfListing served = listing("rev1", {hf_file("w.json", 3, kEmptyBlob)});
+        hooks.list_files = [&](const std::string&, const std::string&) { return served; };
+        hooks.changed    = [&](const Json& jobs) {
+            for (const Json& job : jobs) {
+                for (const Json& file : job["files"]) {
+                    if (file.value("state", "") == "skipped") { skipped = true; }
+                    if (file.value("state", "") == "downloading" && !downloading.exchange(true)) {
+                        if (Downloads* downloads = self.load()) { downloads->cancel(job.value("id", "")); }
+                    }
+                }
+            }
+        };
+        Downloads downloads(hooks);
+        self.store(&downloads);
+        const Json job = downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(target)}, {"files", Json::array({"w.json"})},
+                                           {"subfolder", false}});
+        (void)wait_state(downloads, job.value("id", ""), "cancelled");
+        check(downloading.load() && !skipped.load(), "DR-838: a file of the right size and the wrong checksum is fetched, not skipped");
+        downloads.shutdown();
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Model updates and releases
+
+Json record(const char* path, std::uint64_t bytes, const char* sha, const char* blob) {
+    return Json{{"path", path},
+                {"bytes", bytes},
+                {"sha256", sha != nullptr ? Json(sha) : Json(nullptr)},
+                {"git_blob", blob != nullptr ? Json(blob) : Json(nullptr)},
+                {"state", "done"}};
+}
+
+Json update_job(const char* id, const char* target, std::int64_t created, std::uint64_t seq, Json files) {
+    return Json{{"id", id}, {"repo", "org/model"}, {"revision", "r1"}, {"target_dir", target}, {"state", "done"},
+                {"created_at", created}, {"finish_seq", seq}, {"files", std::move(files)}};
+}
+
+Json check_updates(const Json& jobs, HfListing remote) {
+    ModelUpdates::Hooks hooks;
+    hooks.jobs       = [&] { return jobs; };
+    hooks.list_files = [&](const std::string&, const std::atomic<bool>*) { return remote; };
+    ModelUpdates updates(hooks);
+    updates.check();
+    const auto until = std::chrono::steady_clock::now() + 10s;
+    Json state;
+    do {
+        std::this_thread::sleep_for(10ms);
+        state = updates.state();
+    } while (state["checked_at"].is_null() && std::chrono::steady_clock::now() < until);
+    updates.shutdown();
+    return state;
+}
+
+HfFile remote_file(const char* path, std::uint64_t size, std::optional<std::string> sha, std::optional<std::string> blob = std::nullopt) {
+    HfFile file;
+    file.path     = path;
+    file.size     = size;
+    file.sha256   = std::move(sha);
+    file.git_blob = std::move(blob);
+    return file;
+}
+
+void test_model_updates_b() {
+    // DR-067: an installed file the revision no longer lists is shown.
+    {
+        const Json jobs  = Json::array({update_job("j1", "C:/models/org", 1, 1, Json::array({record("a.bin", 10, "s1", nullptr), record("b.bin", 5, "s2", nullptr)}))});
+        const Json state = check_updates(jobs, listing("r2", {remote_file("a.bin", 10, "s1"), remote_file("c.bin", 5, "s2")}));
+        check(state["updates"].size() == 1 && state["updates"][0]["files"].empty() && state["updates"][0]["missing_upstream"] == Json::array({"b.bin"}),
+              "DR-067: a file moved or renamed upstream is listed for reconciliation");
+    }
+    // DR-351: one folder under two spellings is one installation.
+    {
+        const Json jobs = Json::array({update_job("j1", "C:/models/org", 1, 1, Json::array({record("a.bin", 10, "s1", nullptr)})),
+                                       update_job("j2", "C:/models/./org", 2, 2, Json::array({record("a.bin", 10, "s2", nullptr)}))});
+        const Json state = check_updates(jobs, listing("r3", {remote_file("a.bin", 10, "s2")}));
+        check(state["updates"].empty(), "DR-351: the update installed under another spelling of the folder counts");
+    }
+    // DR-837: the order jobs finished in, not their wall-clock times (set back after j1).
+    {
+        const Json jobs = Json::array({update_job("j1", "C:/models/org", 200, 1, Json::array({record("a.bin", 10, "old", nullptr)})),
+                                       update_job("j2", "C:/models/org", 100, 2, Json::array({record("a.bin", 10, "new", nullptr)}))});
+        const Json state = check_updates(jobs, listing("r3", {remote_file("a.bin", 10, "new")}));
+        check(state["updates"].empty(), "DR-837: a later install with an earlier wall-clock time is the installed one");
+    }
+    // DR-836: an LFS digest known, a git blob upstream, equal sizes: not provably the same.
+    {
+        const Json jobs  = Json::array({update_job("j1", "C:/models/org", 1, 1, Json::array({record("a.bin", 10, "s1", nullptr)}))});
+        const Json state = check_updates(jobs, listing("r2", {remote_file("a.bin", 10, std::nullopt, "blob")}));
+        check(state["updates"].size() == 1 && state["updates"][0]["files"].size() == 1,
+              "DR-836: a file whose identity cannot be compared is offered");
+    }
+    // DR-551: an object that is no release does not replace the last answer.
+    check(!parse_release("{}") && !parse_release(R"({"tag_name":"","assets":[]})") && parse_release(R"({"tag_name":"windows-2026.12.16"})"),
+          "DR-551: a release needs a tag");
+#ifdef _WIN32
+    // RX-602: the writability check leaves a file of the user's at its old probe name alone.
+    {
+        const fs::path dir = fresh_dir("infernix-launcher-b-install-dir");
+        write_text(dir / ".infernix-update-write-test", "keep me");
+        InfernixUpdate::Options options;
+        options.build_id    = "windows-2026.12.16";
+        options.install_dir = dir;
+        options.work_dir    = dir / "work";
+        InfernixUpdate update(options);
+        const Json state = update.state();
+        update.shutdown();
+        check(state.contains("blocked") && slurp(dir / ".infernix-update-write-test") == "keep me",
+              "RX-602: querying the update state does not delete a file at the probe's old name");
+        std::error_code ignored;
+        fs::remove_all(dir, ignored);
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Library scan
+
+Json next_directory(const std::string& name, std::uint64_t entry_payload = 1000, std::uint64_t rows = 320001536) {
+    return {{"components",
+             {{"text",
+               {{"config",
+                 {{"model_type", "qwen4_exp_text"},
+                  {"hidden_size", 2560},
+                  {"num_hidden_layers", 48},
+                  {"vocab_size", 248320},
+                  {"max_position_embeddings", 262144},
+                  {"num_experts", 512},
+                  {"ngram_table",
+                   {{"format", "fp8_e4m3fn"}, {"rows", rows}, {"row_bytes", 160}, {"volume_id", "59e5d77e802ac95d8faf0a800b8f2301"}}}}},
+                {"proposal", {{"domain", "indexed"}, {"rows", 131072}}}}}}},
+            {"objects", Json::array({{{"id", "a"}, {"kind", "tensor"}, {"format", "nvfp4"}, {"bytes", 900}}})},
+            {"files", Json::array({{{"path", nullptr}, {"payload_bytes", entry_payload}},
+                                   {{"path", "Next-00002-of-00002.infernix"}, {"payload_bytes", 2000}}})},
+            {"metadata", {{"name", name}}}};
+}
+
+// An entry file as the scan reads it: the header, the directory, the entry payload.
+void write_entry(const fs::path& path, const Json& directory, std::uint8_t id_base = 1, std::uint64_t real_payload = 1000) {
+    const std::string text = directory.dump();
+    std::string entry(32, '\0');
+    std::memcpy(entry.data(), "NINFER\0\x03", 8);
+    for (int i = 0; i < 8; ++i) { entry[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
+    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(id_base + i); }
+    entry += text;
+    entry.resize((entry.size() + 4095) / 4096 * 4096 + real_payload, '\0');
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << entry;
+}
+
+void write_part(const fs::path& path, std::uint64_t index, std::uint8_t id_base, std::size_t bytes) {
+    std::string part(bytes, 'x');
+    std::memcpy(part.data(), "NINPRT\0\x03", 8);
+    for (int i = 0; i < 8; ++i) { part[8 + i] = static_cast<char>((index >> (8 * i)) & 0xFF); }
+    for (int i = 0; i < 16; ++i) { part[16 + i] = static_cast<char>(id_base + i); }
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << part;
+}
+
+std::string volume_file(std::uint64_t rows, const std::uint8_t id[16], std::size_t bytes) {
+    std::string header(68, '\0');
+    std::memcpy(header.data(), "NINFERNG", 8);
+    const auto put = [&](std::size_t at, auto value) { std::memcpy(header.data() + at, &value, sizeof(value)); };
+    const std::uint32_t row_bytes = 160, per_block = 4096 / row_bytes;
+    put(8, std::uint32_t{1});
+    put(12, std::uint32_t{4096});
+    put(16, rows);
+    put(24, row_bytes);
+    put(28, per_block);
+    put(32, std::uint32_t{4096});
+    put(36, std::uint64_t{(rows + per_block - 1) / per_block});
+    std::memcpy(header.data() + 44, id, 16);
+    header.resize(bytes, '\0');
+    return header;
+}
+
+const ScannedModel* find_model(const LibraryScan& scan, const std::string& key) {
+    for (const ScannedModel& model : scan.models) {
+        if (model.key == key) { return &model; }
+    }
+    return nullptr;
+}
+
+std::string key_of(std::uint8_t base) {
+    std::string out;
+    char buffer[4];
+    for (int i = 0; i < 16; ++i) {
+        std::snprintf(buffer, sizeof(buffer), "%02x", base + i);
+        out += buffer;
+    }
+    return out;
+}
+
+void test_scan_caches() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-scan");
+    const fs::path entry = dir / "m.infernix";
+    // DR-242: a different artifact of the same size copied over this one, its write time put back.
+    write_part(dir / "Next-00002-of-00002.infernix", 1, 1, 4096 + 2000);
+    write_entry(entry, next_directory("AAAA"), 1);
+    const fs::file_time_type stamp = fs::last_write_time(entry);
+    LibraryScan scan = scan_library({dir}, 1);
+    check(scan.models.size() == 1 && scan.models[0].name == "AAAA", "the artifact is scanned");
+    write_entry(entry, next_directory("BBBB"), 1);
+    fs::last_write_time(entry, stamp);
+    scan = scan_library({dir}, 1);
+    check(scan.models.size() == 1 && scan.models[0].name == "BBBB",
+          "DR-242: a same-size replacement with the old time is read again");
+
+    // DR-877: a short primary file is a model that cannot load.
+    fs::remove(entry);
+    write_entry(entry, next_directory("Short", 5000), 1, 1000);
+    scan = scan_library({dir}, 1);
+    const ScannedModel* model = find_model(scan, key_of(1));
+    check(model != nullptr && std::any_of(model->missing_files.begin(), model->missing_files.end(),
+                                          [](const std::string& f) { return f.find("incomplete") != std::string::npos; }),
+          "DR-877: a truncated entry file is listed incomplete, which refuses its load");
+
+    // DR-558: a continuation of the right size that belongs to another artifact.
+    write_entry(entry, next_directory("Parts"), 1);
+    write_part(dir / "Next-00002-of-00002.infernix", 1, 9, 4096 + 2000); // another artifact's id
+    scan  = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model != nullptr && std::any_of(model->missing_files.begin(), model->missing_files.end(),
+                                          [](const std::string& f) { return f.find("not this artifact") != std::string::npos; }),
+          "DR-558: a same-size continuation of another artifact is caught before the running model is replaced");
+    write_part(dir / "Next-00002-of-00002.infernix", 2, 1, 4096 + 2000); // the right id, the wrong shard number
+    scan  = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model != nullptr && !model->missing_files.empty(), "DR-558: the wrong shard number too");
+    write_part(dir / "Next-00002-of-00002.infernix", 1, 1, 4096 + 2000);
+    scan  = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model != nullptr && model->missing_files.empty(), "...and the right one passes");
+
+    // DR-829 and DR-828: the model's own volume beside it, added later; a truncated one.
+    const std::uint8_t own_id[16] = {0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D, 0x8F, 0xAF, 0x0A, 0x80, 0x0B, 0x8F, 0x23, 0x01};
+    write_entry(entry, next_directory("Volumes", 1000, 8), 1);
+    scan  = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model != nullptr && !model->own_ngram_volume, "no volume beside it yet");
+    const fs::path sibling = dir / "m.infernix.ngram";
+    write_text(sibling, volume_file(8, own_id, 8192));
+    scan  = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model != nullptr && model->own_ngram_volume.has_value(), "DR-829: a volume added beside a cached model is found by the next scan");
+    write_text(sibling, volume_file(8, own_id, 4000));
+    scan  = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model != nullptr && !model->own_ngram_volume.has_value(), "DR-828: a truncated volume is not the model's own");
+
+#ifdef _WIN32
+    // DR-827: a file that was locked when scanned is read again once it is not.
+    {
+        write_entry(entry, next_directory("Locked"), 1);
+        write_text(sibling, "");
+        HANDLE lock = CreateFileW(entry.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        scan = scan_library({dir}, 1);
+        check(lock != INVALID_HANDLE_VALUE && scan.models.empty(), "a locked file is not read");
+        if (lock != INVALID_HANDLE_VALUE) { CloseHandle(lock); }
+        scan = scan_library({dir}, 1);
+        check(scan.models.size() == 1 && scan.models[0].name == "Locked", "DR-827: the file appears once the lock is gone");
+    }
+#endif
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+void write_sidecar(const fs::path& path, const Json& config, std::uint64_t gate_shape_rows) {
+    Json header = {{"__metadata__", {{"format", "ablate-direction-v3"}, {"config", config.dump()}}},
+                   {"direction", {{"dtype", "F32"}, {"shape", {1, 4}}, {"data_offsets", {0, 16}}}}};
+    if (gate_shape_rows != 0) {
+        header["gate"] = {{"dtype", "F32"}, {"shape", {gate_shape_rows, 4}}, {"data_offsets", {16, 16 + gate_shape_rows * 16}}};
+    }
+    std::string text = header.dump();
+    while (text.size() % 8 != 0) { text.push_back(' '); }
+    std::string bytes(8, '\0');
+    for (int i = 0; i < 8; ++i) { bytes[i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
+    bytes += text + std::string((1 + gate_shape_rows) * 16, '\0');
+    write_text(path, bytes);
+}
+
+void test_scan_sidecars() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-sidecars");
+    // DR-904: a gate the engine would refuse is not advertised as one.
+    const Json base = {{"alpha_attn_per_layer", {{"1", 1.0}}}, {"generation", {{"source", "test"}}}};
+    Json whole      = base;
+    whole["gate"]   = {{"layers", {1}}, {"weights", {1.0}}, {"thresholds", {{"off", 0.5}, {"on", 0.6}}}, {"calibration", "rule"}};
+    Json no_on      = whole;
+    no_on["gate"]["thresholds"] = {{"off", 0.5}};
+    Json no_note    = whole;
+    no_note["gate"].erase("calibration");
+    Json unordered  = whole;
+    unordered["gate"]["layers"]  = {3, 2};
+    unordered["gate"]["weights"] = {1.0, 1.0};
+    write_sidecar(dir / "whole.safetensors", whole, 1);
+    write_sidecar(dir / "no_on.safetensors", no_on, 1);
+    write_sidecar(dir / "no_note.safetensors", no_note, 1);
+    write_sidecar(dir / "unordered.safetensors", unordered, 2);
+    const LibraryScan scan = scan_library({dir}, 1);
+    std::map<std::string, bool> gated;
+    for (const ScannedSidecar& sidecar : scan.sidecars) { gated[sidecar.name] = sidecar.gated; }
+    check(gated.size() == 4 && gated["whole"] && !gated["no_on"] && !gated["no_note"] && !gated["unordered"],
+          "DR-904: only a gate with its thresholds, note and ordered layers is advertised");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+void test_old_sidecars_b() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-old-sidecar");
+    const std::string floats(16, '\0');
+    const auto write_old = [&](const char* folder, Json config) {
+        write_text(dir / folder / "d.f32.bin", floats);
+        write_text(dir / folder / "sidecar.json", config.dump());
+    };
+    const Json base = {{"format", "ablate-direction-v2"}, {"direction_dtype", "float32"}, {"direction_dim", 4},
+                       {"direction_file", "d.f32.bin"}, {"alpha_per_layer", {{"1", 1.0}}}, {"generation", {{"source", "s"}}}};
+    // DR-901: wrong-typed fields are that file's problem, not the scan's.
+    Json odd      = base;
+    odd["direction_layout"] = 5;
+    write_old("odd", odd);
+    bool threw = false;
+    LibraryScan scan;
+    try {
+        scan = scan_library({dir}, 2);
+    } catch (const std::exception&) { threw = true; }
+    check(!threw, "DR-901: a legacy sidecar with a wrong-typed field does not end the scan");
+    check(scan.old_sidecars.size() == 1 && scan.old_sidecars[0].problem.has_value(), "...and is listed with its problem");
+
+    // DR-903: no generation.source: the engine refuses it, so the converter does not make it (and keeps the original).
+    Json no_source = base;
+    no_source.erase("generation");
+    write_old("nosource", no_source);
+    bool refused = false;
+    try {
+        (void)convert_old_sidecar(dir / "nosource" / "sidecar.json");
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && fs::exists(dir / "nosource" / "sidecar.json") && !fs::exists(dir / "nosource" / "nosource.safetensors"),
+          "DR-903: a sidecar the engine would refuse is not converted, and the original stays");
+    Json both = base;
+    both["alpha_attn_per_layer"] = {{"1", 1.0}};
+    write_old("both", both);
+    refused = false;
+    try {
+        (void)convert_old_sidecar(dir / "both" / "sidecar.json");
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "DR-903: shared and per-lane alpha tables together are refused");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Aliases, advice, --help cache
+
+void test_aliases_and_advice() {
+    // RX-534: no two models share a default alias.
+    LibraryScan scan;
+    const auto add = [&](const char* key, const char* file) {
+        ScannedModel model;
+        model.key       = key;
+        model.file_name = file;
+        model.path      = fs::path("D:/models") / key / file;
+        scan.models.push_back(model);
+    };
+    add("k1", "Foo.infernix");
+    add("k2", "Foo.infernix");
+    add("k3", "Foo-2.infernix");
+    std::set<std::string> aliases;
+    for (const ScannedModel& model : scan.models) { aliases.insert(lower(default_alias(scan, model))); }
+    check(aliases.size() == 3, "RX-534: three models get three aliases though one is named like another's suffixed alias");
+    check(default_alias(scan, scan.models[0]) == "Foo" && default_alias(scan, scan.models[1]) == "Foo-2",
+          "...the first keeps the plain name");
+
+    // DR-792 and DR-793: advice from the effective placement and the plan's own host cache size.
+    ScannedModel resident;
+    resident.key = "r";
+    Args offloaded = {"--expert-ram-mib", "2048", "--ram-free-mib", "4096"};
+    const Json plan = {{"ram", {{"host_context_bytes", 20ull << 30}, {"ram_free_bytes", 4096ull << 20}}}};
+    const PlanFigures figures = plan_figures(plan);
+    ResourceFacts facts;
+    facts.ram_total     = 64ull << 30;
+    facts.ram_available = 8ull << 30;
+    const auto titles = [&](const Args& args) {
+        std::vector<std::string> out;
+        for (const LoadSuggestion& suggestion : suggest_load_fixes("ram", resident, args, figures, facts)) { out.push_back(suggestion.title); }
+        return out;
+    };
+    const auto has = [](const std::vector<std::string>& list, const char* title) {
+        return std::find(list.begin(), list.end(), title) != list.end();
+    };
+    check(has(titles(offloaded), "Leave more RAM free"), "DR-792: a resident artifact asked to offload its experts gets the offload advice");
+    check(!has(titles({"--ram-free-mib", "4096"}), "Leave more RAM free"), "...and one that is not asked does not");
+    check(has(titles({}), "Shrink the Host prefix cache"), "DR-793: an automatic host cache the plan sized large can be shrunk");
+}
+
+void test_help_cache_identity() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-help");
+    const fs::path serve = dir / "infernix-serve.exe";
+    write_text(serve, "build one");
+    std::atomic<int> runs{0};
+    const auto table = [](const fs::path&) -> std::optional<std::string> {
+        return R"({"models": ["inkling2"], "options": [{"flag": "--q8-weights", "applies": ["inkling2"], "why": ""}]})";
+    };
+    ServeHelpCache cache(
+        [&](const fs::path&) -> std::optional<std::string> {
+            ++runs;
+            return std::string("  --max-context N            max context tokens per request\n");
+        },
+        table);
+    (void)cache.get(serve);
+    const fs::file_time_type stamp = fs::last_write_time(serve);
+    write_text(serve, "build two, longer");
+    fs::last_write_time(serve, stamp);
+    (void)cache.get(serve);
+    check(runs == 2, "RX-543: a build copied over the path with the old write time is asked for its options again");
+    (void)cache.get(serve);
+    check(runs == 2, "...an unchanged one is not");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Ablation page: the packages
+
+void test_ablation_packages() {
+    // DR-403: a Python that cannot run the tool does not replace the one in use.
+    const fs::path dir = fresh_dir("infernix-launcher-b-ablation");
+    Ablation ablation(dir, fs::path(dir / "no-tool"), Ablation::Hooks{});
+    // A program that runs but is not Python (it refuses the probe's arguments). A text file named .exe is not used:
+    // Windows starts a file without a PE header as a 16-bit program and raises a modal error dialog that a test run
+    // without a desktop session waits on.
+#ifdef _WIN32
+    const fs::path not_python = fs::path(std::getenv("SystemRoot") ? std::getenv("SystemRoot") : "C:\\Windows") /
+                                "System32" / "where.exe";
+#else
+    const fs::path not_python = "/bin/false";
+#endif
+    bool refused = false;
+    try {
+        ablation.choose_python(path_utf8(not_python));
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && !fs::exists(dir / "ablation" / "python.json"), "DR-403: a path that is no Python is refused before it is saved");
+    ablation.shutdown();
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+} // namespace
+
+int main() {
+    test_script_quoting_and_operators();
+    test_script_environment();
+    test_script_artifact_match();
+    test_hub_listing();
+    test_download_enqueue();
+    test_download_identity();
+    test_download_resume_and_commit();
+    test_model_updates_b();
+    test_scan_caches();
+    test_scan_sidecars();
+    test_old_sidecars_b();
+    test_aliases_and_advice();
+    test_help_cache_identity();
+    test_ablation_packages();
+    if (failures != 0) {
+        std::cerr << failures << " launcher-b checks failed\n";
+        return 1;
+    }
+    return 0;
+}

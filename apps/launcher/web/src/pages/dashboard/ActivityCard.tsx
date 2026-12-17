@@ -40,7 +40,7 @@ const ROUTED: Record<string, { label: string; hint: string }> = {
 /** The model id a request was served by, when it differs from the one it named. */
 function servedBy(record: ProxyRecord, library: Library | undefined): string | null {
   if (!record.model_key) return null;
-  const served = findConfig(library, record.model_key)?.config.alias ?? null;
+  const served = record.alias ?? findConfig(library, record.model_key)?.config.alias ?? null;
   return served !== null && served !== record.model ? served : null;
 }
 

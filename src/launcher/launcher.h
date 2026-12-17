@@ -75,8 +75,8 @@ public:
 
     // Binds the listen address; false (with `error`) when it is taken or invalid.
     bool bind(std::string& error);
-    // Serves until stop(); blocks.
-    void serve();
+    // Serves until stop(); blocks. False when the listener failed on its own (an accept error), true after a stop().
+    bool serve();
     // Orderly shutdown: the managed server is stopped (and saves its caches), downloads pause.
     void stop();
 
@@ -102,6 +102,8 @@ private:
         std::optional<std::string> label; // the client's own X-Infernix-Request-Label, forwarded as it is
         Json progress = nullptr; // the server's live progress while it runs (RequestProgress)
         bool usage_counted = false;
+        std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now(); // the duration's clock
+        std::optional<std::string> alias; // the model id that served it, as it was when the request was routed
     };
 
     // Library and configurations. A configuration id is an artifact key (its default
@@ -208,6 +210,7 @@ private:
         std::uint64_t bytes_in = 0;
         std::optional<std::string> model; // the name the request gave
         std::optional<std::string> key;   // the model that served it
+        std::optional<std::string> alias; // its model id when the request was routed
         bool stream  = false;
         bool proxied = false; // the proxy writes the line when the exchange ends
         bool quiet   = false; // a debug record (model lists, which tools poll)
@@ -382,6 +385,7 @@ private:
     Json last_incident_          = nullptr;
     std::deque<std::chrono::steady_clock::time_point> restarts_;
     int low_ram_samples_ = 0; // telemetry thread only
+    std::uint32_t low_ram_instance_ = 0; // the instance those samples were taken during
 
     // Sign-ins of admin keys (cookie token -> key id), until the launcher stops.
     std::mutex sessions_mutex_;
@@ -407,6 +411,10 @@ private:
     httplib::Server server_;
     std::string bound_host_;
     int bound_port_ = 0;
+    // The settings the listener runs with (bind): a save differing from them asks for a restart.
+    bool applied_cors_         = false;
+    bool applied_remote_admin_ = false;
+    [[nodiscard]] bool restart_needed(const Settings& desired) const;
 };
 
 } // namespace infernix::launcher

@@ -241,6 +241,7 @@ Launcher::Launcher(LauncherOptions options)
             const InstanceSnapshot snapshot = supervisor_->snapshot();
             if (!snapshot.usage) { return std::nullopt; }
             ServerReading reading;
+            reading.instance      = snapshot.instance;
             reading.working_set   = snapshot.usage->working_set;
             reading.private_bytes = snapshot.usage->private_bytes;
             return std::make_pair(reading, snapshot.usage->cpu_seconds);
@@ -255,10 +256,22 @@ Launcher::Launcher(LauncherOptions options)
             .token       = [this] { return store_.hf_token(); },
             .connections = [this] { return store_.settings().download_connections; },
             .verify      = [this] { return store_.settings().verify_downloads; },
+            .in_use =
+                [this](const std::filesystem::path& target) -> std::string {
+                    // Files a running server has open cannot be replaced (as the Apply route checks at enqueue).
+                    const InstanceSnapshot instance = supervisor_->snapshot();
+                    if (instance.state == InstanceState::Idle || instance.state == InstanceState::Failed) { return {}; }
+                    std::lock_guard lock(library_mutex_);
+                    const ScannedModel* loaded = library_.model(instance.artifact_key);
+                    return loaded != nullptr && same_or_inside(loaded->path.parent_path(), target, 16)
+                               ? instance.alias + " is loaded from that folder"
+                               : std::string();
+                },
             .finished =
                 [this](const std::filesystem::path& dest, const std::filesystem::path& target, const std::string& repo) {
                     event("info", "download", "downloaded " + repo + " into " + path_utf8(target));
                     download_finished(dest, target);
+                    if (model_updates_) { model_updates_->check(); } // the finding for what was just installed is stale
                     toast("success", "Downloaded " + repo + " into " + path_utf8(target));
                 },
             .failed =
@@ -283,7 +296,7 @@ Launcher::Launcher(LauncherOptions options)
         });
 
     model_updates_ = std::make_unique<ModelUpdates>(ModelUpdates::Hooks{
-        .jobs    = [this] { return downloads_->list(); },
+        .jobs    = [this] { return downloads_->provenance(); }, // finished downloads, listed or removed from the list
         .token   = [this] { return store_.hf_token(); },
         .changed = [this](const Json& state) { publish("model_updates", state); },
     });
@@ -307,12 +320,20 @@ bool Launcher::bind(std::string& error) {
     const Settings settings = store_.settings();
     bound_host_             = options_.host.value_or(settings.host);
     bound_port_             = options_.port.value_or(settings.port);
+    applied_cors_           = settings.cors;
+    applied_remote_admin_   = settings.allow_remote_admin;
     if (!server_.bind_to_port(bound_host_, bound_port_)) {
         error = "cannot listen on " + bound_host_ + ":" + std::to_string(bound_port_) +
                 " (another program, such as LM Studio, may use it; choose another with --port)";
         return false;
     }
     return true;
+}
+
+bool Launcher::restart_needed(const Settings& desired) const {
+    // A start-up option (--host, --port) wins over the saved value, so the saved one differing from it needs no restart.
+    return options_.host.value_or(desired.host) != bound_host_ || options_.port.value_or(desired.port) != bound_port_ ||
+           desired.cors != applied_cors_ || desired.allow_remote_admin != applied_remote_admin_;
 }
 
 std::string Launcher::event_log_file() const { return path_utf8(event_log_.events_file()); }
@@ -322,7 +343,7 @@ std::string Launcher::ui_url() const {
     return "http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(bound_port_);
 }
 
-void Launcher::serve() {
+bool Launcher::serve() {
     const Settings settings = store_.settings();
     event("info", "launcher",
           "infernix-launcher " + options_.version + " started on " + bound_host_ + ":" + std::to_string(bound_port_) +
@@ -336,22 +357,34 @@ void Launcher::serve() {
                   : "listening on " + bound_host_ + " without an API key: anyone who can reach the port can use the models");
     }
     if (settings.autoload) {
-        std::optional<std::string> key = settings.default_model ? settings.default_model : store_.last_model();
-        if (key) {
-            autoloader_ = std::thread([this, key = *key] {
+        if (settings.default_model || store_.last_model()) {
+            autoloader_ = std::thread([this, default_model = settings.default_model, last = store_.last_model()] {
                 // The first scan (after `infernix-serve --help`, however long both take) makes the model
                 // known; a load requested before it would fail and hold the model off for two minutes.
+                std::optional<std::string> key;
                 {
                     std::unique_lock lock(library_mutex_);
                     scan_cv_.wait(lock, [this] { return library_.scanned_at != 0 || stopping_; });
                     if (stopping_) { return; }
+                    // The default model, when it still exists (its configuration may have been deleted); else the
+                    // last one that served.
+                    for (const std::optional<std::string>& candidate : {default_model, last}) {
+                        if (candidate && find_config_locked(*candidate)) {
+                            key = candidate;
+                            break;
+                        }
+                    }
                 }
-                router_->request_load(key, false);
+                // Only while nothing was asked for since startup: a model a caller loaded in the meantime is not
+                // switched away from.
+                if (key) { (void)router_->request_load_if_idle(*key); }
             });
         }
     }
     if (options_.open_browser && settings.open_browser) { open_in_browser(ui_url()); }
-    server_.listen_after_bind();
+    const bool listened = server_.listen_after_bind();
+    if (!listened && !stopping_) { event("error", "launcher", "the listener stopped with an error"); }
+    return listened || stopping_;
 }
 
 void Launcher::stop() {
@@ -673,7 +706,14 @@ Json Launcher::library_json() const {
         std::uint64_t bytes              = 0;
         const auto inside = [&](const std::filesystem::path& file) { return same_or_inside(file.parent_path(), path, 64); };
         for (const ScannedModel& model : library_.models) {
-            if (inside(model.path)) { bytes += model.bytes; }
+            // Each copy of an artifact counts in the folder that holds it, not only the one that is launched.
+            if (model.locations.empty()) {
+                if (inside(model.path)) { bytes += model.bytes; }
+            } else {
+                for (const std::filesystem::path& location : model.locations) {
+                    if (inside(location)) { bytes += model.bytes; }
+                }
+            }
         }
         for (const ScannedDrafter& drafter : library_.drafters) {
             if (inside(drafter.path)) { bytes += drafter.bytes; }
@@ -911,6 +951,7 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
                                     "(/metrics?format=json): is it infernix-serve?");
     }
     std::string alias = "infernix-serve";
+    bool alias_read   = false;
     Json entry        = nullptr;
     if (const auto models = client.Get("/v1/models", accept); models && models->status == 200) {
         try {
@@ -920,31 +961,38 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
                 list.at("data").front().at("id").is_string()) {
                 entry = list.at("data").front();
                 alias = entry.at("id").get<std::string>();
+                alias_read = true;
             }
         } catch (const Json::exception&) {}
     }
     AttachSpec spec;
     spec.model_key = "attached:" + std::to_string(port);
     spec.alias     = alias;
+    spec.alias_read = alias_read;
     spec.name      = "infernix-serve on " + where + " (attached)";
     spec.port      = port;
     spec.log_file  = log_file;
     {
+        // The probes above take seconds, without a lock: a request or the dashboard may have loaded a model of the
+        // launcher's own meanwhile. The router queues the attach only if it is still idle, deciding that with the
+        // queueing, so an attach never stops a model it was not admitted beside (candidates RX-129). The records are
+        // written and the admission asked for under one hold of the lock: an attach that is refused puts back what it
+        // found, which is the records of the attach that was admitted (two probes of one port at once).
         std::lock_guard lock(attach_mutex_);
+        const auto prior_spec  = attach_specs_.find(spec.model_key);
+        const auto prior_entry = attach_entries_.find(spec.model_key);
+        const std::optional<AttachSpec> kept_spec =
+            prior_spec != attach_specs_.end() ? std::optional<AttachSpec>(prior_spec->second) : std::nullopt;
+        const std::optional<Json> kept_entry =
+            prior_entry != attach_entries_.end() ? std::optional<Json>(prior_entry->second) : std::nullopt;
         attach_specs_[spec.model_key]   = spec;
         attach_entries_[spec.model_key] = entry;
-    }
-    // The probes above take seconds, without a lock: a request or the dashboard may have loaded a model of the
-    // launcher's own meanwhile. The router queues the attach only if it is still idle, deciding that with the queueing,
-    // so an attach never stops a model it was not admitted beside (candidates RX-129).
-    if (!router_->request_load_if_idle(spec.model_key)) {
-        {
-            std::lock_guard lock(attach_mutex_);
-            attach_specs_.erase(spec.model_key);
-            attach_entries_.erase(spec.model_key);
+        if (!router_->request_load_if_idle(spec.model_key)) {
+            if (kept_spec) { attach_specs_[spec.model_key] = *kept_spec; } else { attach_specs_.erase(spec.model_key); }
+            if (kept_entry) { attach_entries_[spec.model_key] = *kept_entry; } else { attach_entries_.erase(spec.model_key); }
+            throw std::invalid_argument("a model was loaded while the launcher probed " + where +
+                                        ": unload it first; the launcher attaches only while it runs no model of its own");
         }
-        throw std::invalid_argument("a model was loaded while the launcher probed " + where +
-                                    ": unload it first; the launcher attaches only while it runs no model of its own");
     }
     event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
           {{"model_key", spec.model_key}, {"port", port}});
@@ -1148,7 +1196,6 @@ Router::Loaded Launcher::load_model(const std::string& key) {
             result.cancelled = true;
             return result;
         }
-        if (attempt == 1) { store_.set_last_model(key); }
         ready    = supervisor_->wait_ready(started + std::chrono::seconds(settings.load_timeout_s));
         snapshot = supervisor_->snapshot();
         if (ready || snapshot.state != InstanceState::Failed || !port_retry_due(snapshot)) { break; }
@@ -1172,6 +1219,8 @@ Router::Loaded Launcher::load_model(const std::string& key) {
         }
         return result;
     }
+    // The model the next start loads is the last one that served, not one whose load failed.
+    store_.set_last_model(key);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     char text[64];
     std::snprintf(text, sizeof(text), " is ready (%.0f s)", seconds);
@@ -1270,8 +1319,9 @@ void Launcher::apply_log_dir() {
         std::lock_guard lock(log_dir_mutex_);
         dir = log_dir();
         if (dir == applied_log_dir_) { return; }
-        applied_log_dir_ = dir;
-        moved            = event_log_.set_dir(dir, error);
+        moved = event_log_.set_dir(dir, error);
+        // A folder that could not be opened is not recorded as applied: saving the same path again tries it again.
+        applied_log_dir_ = moved ? dir : std::filesystem::path();
         logs_.set_dir(dir / kServeLogDir);
     }
     if (moved) {
@@ -1425,10 +1475,16 @@ void Launcher::guard_load_memory(const SystemReading& reading) {
     const Settings settings = store_.settings();
     const InstanceSnapshot snapshot = supervisor_->snapshot();
     const std::uint64_t floor = static_cast<std::uint64_t>(settings.load_ram_floor_mib) << 20;
+    // A reading with no available figure (0: /proc/meminfo without MemAvailable, a failed query) is unknown, not low.
     if (!settings.watchdog || floor == 0 || snapshot.state != InstanceState::Starting || reading.ram_total == 0 ||
-        reading.ram_available >= floor) {
+        reading.ram_available == 0 || reading.ram_available >= floor) {
         low_ram_samples_ = 0;
         return;
+    }
+    // The streak belongs to one load: readings taken during an earlier instance's load do not count toward this one.
+    if (low_ram_instance_ != snapshot.instance) {
+        low_ram_instance_ = snapshot.instance;
+        low_ram_samples_  = 0;
     }
     // Three readings in a row (a second apart), so a brief dip does not end a load.
     if (++low_ram_samples_ < 3) { return; }
@@ -1722,7 +1778,10 @@ void Launcher::download_finished(const std::filesystem::path& dest_dir, const st
         for (const std::string& dir : settings.model_dirs) {
             if (same_or_inside(target_dir, utf8_path(dir), settings.scan_depth)) { return; }
         }
-        settings.model_dirs.push_back(path_utf8(dest_dir));
+        // The folder the download was asked into, unless the scan would not reach the target from it (deeper than the
+        // scan depth): then the target itself, so the finished download is found.
+        const bool reached = same_or_inside(target_dir, dest_dir, settings.scan_depth);
+        settings.model_dirs.push_back(path_utf8(reached ? dest_dir : target_dir));
     });
     publish("settings", settings_to_json(store_.settings()));
     request_scan();
@@ -1781,7 +1840,8 @@ Json Launcher::session_json(const Request& request) {
     const bool required = !is_loopback(request.remote_addr) && !settings.api_keys.empty();
     return {{"required", required},
             {"signed_in", admin.has_value()},
-            {"key_name", admin ? Json(admin->name) : Json(nullptr)}};
+            {"key_name", admin ? Json(admin->name) : Json(nullptr)},
+            {"key_id", admin ? Json(admin->id) : Json(nullptr)}};
 }
 
 bool Launcher::from_own_page(const Request& request) {
@@ -1858,7 +1918,9 @@ void Launcher::register_routes() {
     register_management_routes();
 
     if (options_.ui_dir) {
-        server_.set_mount_point("/", path_utf8(*options_.ui_dir));
+        if (!server_.set_mount_point("/", path_utf8(*options_.ui_dir))) {
+            throw std::runtime_error("--ui-dir " + path_utf8(*options_.ui_dir) + " is not a folder");
+        }
     } else {
         const auto ui = [](const Request&, Response& response) {
             response.set_header("Cache-Control", "no-cache");

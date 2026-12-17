@@ -1,6 +1,6 @@
 // The folder and file browser of the computer running the launcher (GET fs): Browse beside a path box, the model
 // folders, the download and log folders.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
@@ -29,30 +29,7 @@ import { Input } from "@/components/ui/input";
 import { api, errorMessage } from "@/lib/api";
 import type { FsListing } from "@/lib/api-types";
 import { formatBytes } from "@/lib/format";
-import { cleanPath, cn, joinPath, pathSeparator } from "@/lib/utils";
-
-/** Breadcrumb segments of a host path, each with the path up to it. */
-function crumbs(path: string): { name: string; path: string }[] {
-  if (path.length === 0) return [];
-  const sep = pathSeparator(path);
-  const out: { name: string; path: string }[] = [];
-  if (sep === "/") {
-    out.push({ name: "/", path: "/" });
-    let current = "";
-    for (const part of path.split("/").filter((p) => p.length > 0)) {
-      current += `/${part}`;
-      out.push({ name: part, path: current });
-    }
-    return out;
-  }
-  const parts = path.split("\\").filter((p) => p.length > 0);
-  let current = "";
-  parts.forEach((part, index) => {
-    current = index === 0 ? `${part}\\` : joinPath(current, part);
-    out.push({ name: part, path: current });
-  });
-  return out;
-}
+import { cleanPath, cn, joinPath, pathCrumbs } from "@/lib/utils";
 
 /** What a file picker offers. */
 export interface FileChoice {
@@ -104,8 +81,12 @@ export function PathPicker({
   // The file name chosen or typed; null takes the listing's `selected` (a file path lists its folder with it).
   const [name, setName] = useState<string | null>(null);
 
+  // Counts navigations (and reopenings): a late folder creation navigates only when none happened since it began.
+  const navigation = useRef(0);
+
   useEffect(() => {
     if (open) {
+      navigation.current += 1;
       const start = startPath(initialPath);
       setPath(start);
       setTyped(start);
@@ -128,7 +109,9 @@ export function PathPicker({
   /** Lists `next`; a name already chosen stays (a new file's name survives a change of folder) unless `fresh`, as
    * for a typed path, which may itself name the file. */
   const go = (next: string, fresh = false) => {
-    setName(fresh ? null : shownName);
+    navigation.current += 1;
+    // An existing file is chosen from the listing: a name picked in another folder is not chosen here.
+    setName(fresh || !files?.newFile ? null : shownName);
     setPath(next);
     setTyped(next);
     setNewFolder(null);
@@ -138,10 +121,12 @@ export function PathPicker({
     const folder = (newFolder ?? "").trim();
     if (folder.length === 0 || current.length === 0) return;
     const target = joinPath(current, folder);
+    const started = navigation.current;
     try {
       await api.mkdir(target);
       await queryClient.invalidateQueries({ queryKey: ["fs"] });
-      go(target);
+      // The new folder is opened only if the view is still where the creation began.
+      if (navigation.current === started) go(target);
     } catch (error) {
       toast.error(errorMessage(error));
     }
@@ -202,7 +187,7 @@ export function PathPicker({
             <HardDrive />
             Drives
           </Button>
-          {crumbs(current).map((crumb) => (
+          {pathCrumbs(current).map((crumb) => (
             <span key={crumb.path} className="flex items-center gap-1">
               <ChevronRight className="size-3 text-muted-foreground" />
               <button

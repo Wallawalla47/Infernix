@@ -238,7 +238,11 @@ std::unique_ptr<ChildProcess> ChildProcess::start(const std::filesystem::path& e
         CloseHandle(info.hThread); // impl ends the suspended process
         throw std::runtime_error("cannot tie " + path_utf8(executable) + " to the launcher (a job object): " + reason);
     }
-    ResumeThread(info.hThread);
+    if (ResumeThread(info.hThread) == static_cast<DWORD>(-1)) {
+        const std::string reason = last_error_text();
+        CloseHandle(info.hThread); // impl ends the process that never ran
+        throw std::runtime_error("cannot start " + path_utf8(executable) + ": its main thread would not resume: " + reason);
+    }
     CloseHandle(info.hThread);
     impl->pipe   = read_end.release();
     HANDLE pipe  = impl->pipe;
@@ -296,8 +300,9 @@ std::optional<ProcessUsage> ChildProcess::usage() const {
     return usage;
 }
 
-void open_in_browser(const std::string& url) {
-    ShellExecuteW(nullptr, L"open", wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+bool open_in_browser(const std::string& url) {
+    // ShellExecute answers a value above 32 when it started the handler.
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
 
 bool spawn_detached(const std::filesystem::path& executable, const std::vector<std::string>& args) {
@@ -431,9 +436,14 @@ pid_t fork_child(const char* path, char* const* argv, char* const* envp, const c
         sigset_t none;
         sigemptyset(&none);
         (void)::sigprocmask(SIG_SETMASK, &none, nullptr);
+        // The pipe may sit on descriptor 1 or 2 when the launcher's own standard streams are closed: dup2 onto itself
+        // keeps its close-on-exec flag, so it is first moved above them.
+        int out = output;
+        if (out <= 2) { out = ::fcntl(out, F_DUPFD, 3); }
         const int input = ::open("/dev/null", O_RDONLY);
-        if (input < 0 || ::dup2(input, 0) < 0 || ::dup2(output, 1) < 0 || ::dup2(output, 2) < 0) { fail(); }
+        if (out < 0 || input < 0 || ::dup2(input, 0) < 0 || ::dup2(out, 1) < 0 || ::dup2(out, 2) < 0) { fail(); }
         if (input > 2) { ::close(input); }
+        if (out != output && out > 2) { ::close(out); }
         if (working_dir != nullptr && ::chdir(working_dir) != 0) { fail(); }
         ::execve(path, argv, envp);
         fail();
@@ -597,7 +607,7 @@ std::optional<ProcessUsage> ChildProcess::usage() const {
     return usage;
 }
 
-void open_in_browser(const std::string& url) {
+bool open_in_browser(const std::string& url) {
 #ifdef __APPLE__
     const char* opener = "open";
 #else
@@ -617,6 +627,7 @@ void open_in_browser(const std::string& url) {
             waitpid(pid, &status, 0);
         }).detach();
     }
+    return error == 0;
 }
 
 bool spawn_detached(const std::filesystem::path& executable, const std::vector<std::string>& args) {
@@ -641,11 +652,20 @@ bool spawn_detached(const std::filesystem::path& executable, const std::vector<s
 #endif
 
 #ifdef _WIN32
-bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::chrono::milliseconds wait) {
+bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::uint64_t started,
+                          std::chrono::milliseconds wait) {
     const HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
     if (process == nullptr) { return true; } // gone, or another user's process (not one of ours)
     bool ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
     if (!ended) {
+        // The id may have been given to another process since the marker was written: only the process created at
+        // the recorded time is ours.
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (started == 0 || GetProcessTimes(process, &created, &exited, &kernel, &user) == 0 ||
+            ((static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) != started) {
+            CloseHandle(process);
+            return true;
+        }
         // A process already being ended (its parent's job object just closed) may not tell its image name: it is
         // not ended again, only waited for.
         std::wstring image(32768, L'\0');
@@ -694,9 +714,25 @@ bool zombie(std::uint32_t pid) {
     const std::size_t close = text.rfind(')');
     return close != std::string::npos && close + 2 < text.size() && text[close + 2] == 'Z';
 }
+
+// Field 22 of /proc/<pid>/stat (clock ticks after boot at which the process started); 0 when unreadable. The fields
+// after the parenthesised command name start with the state (field 3), so field 22 is the 20th of them.
+std::uint64_t start_stamp(std::uint32_t pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string text((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+    const std::size_t close = text.rfind(')');
+    if (close == std::string::npos) { return 0; }
+    std::istringstream fields(text.substr(close + 1));
+    std::string field;
+    for (int index = 3; fields >> field; ++index) {
+        if (index == 22) { return std::strtoull(field.c_str(), nullptr, 10); }
+    }
+    return 0;
+}
 } // namespace
 
-bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::chrono::milliseconds wait) {
+bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::uint64_t started,
+                          std::chrono::milliseconds wait) {
 #ifdef __linux__
     std::error_code error;
     const std::filesystem::path exe = std::filesystem::read_symlink("/proc/" + std::to_string(pid) + "/exe", error);
@@ -704,6 +740,7 @@ bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::ch
     std::string name = exe.filename().string();
     if (name.ends_with(" (deleted)")) { name.resize(name.size() - 10); }
     if (name != file_name) { return true; }
+    if (started == 0 || start_stamp(pid) != started) { return true; } // the id now belongs to another process
     ::kill(static_cast<pid_t>(pid), SIGKILL);
     const auto deadline = std::chrono::steady_clock::now() + wait;
     for (;;) {
@@ -714,6 +751,7 @@ bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::ch
 #else
     (void)pid;
     (void)file_name;
+    (void)started;
     (void)wait;
     return true;
 #endif
@@ -757,6 +795,9 @@ std::optional<CaptureResult> run_capture(const std::filesystem::path& executable
         return std::nullopt;
     }
     const int code = child->exit_code().value_or(-1);
+    // The leader has ended: a helper it started that still holds the output pipe (a wrapper script's child) would keep
+    // the reader waiting for end of output past the timeout. Its process group ends with it.
+    child->kill();
     child.reset(); // joins the reader, so the output is complete
     std::lock_guard lock(*mutex);
     return CaptureResult{*output, code};
@@ -778,6 +819,11 @@ PlanCapture capture_serve_plan(const std::filesystem::path& executable, const st
     out.run         = run_capture(executable, argv, timeout, env, data_dir);
     out.report_text = read_file(report);
     std::filesystem::remove(report, ignored);
+    // A report counts only from a run that finished with one of --plan's statuses (0 fits, 3 does not fit, 1 no plan,
+    // which still carries its error): a plan that timed out or crashed may leave a report behind that says fits.
+    if (!out.run || (out.run->exit_code != 0 && out.run->exit_code != 1 && out.run->exit_code != 3)) {
+        out.report_text.reset();
+    }
     return out;
 }
 

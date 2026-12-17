@@ -87,6 +87,8 @@ function InfernixSection({ release }: { release: InfernixRelease }) {
         </h3>
         {release.newer && latest ? (
           <Badge variant="accent">update available</Badge>
+        ) : latest && !release.error && !release.comparable ? (
+          <Badge variant="outline">unknown (this build has no release number to compare)</Badge>
         ) : latest && !release.error ? (
           <Badge variant="outline">
             <CircleCheck className="text-success" />
@@ -268,11 +270,23 @@ function ModelUpdateRow({ update }: { update: ModelUpdate }) {
             {update.target_dir}
           </div>
         </div>
-        <Button size="sm" variant="outline" className="self-start sm:self-auto" disabled={apply.isPending} onClick={() => apply.mutate()}>
+        <Button size="sm" variant="outline" className="self-start sm:self-auto" disabled={apply.isPending || apply.isSuccess || update.files.length === 0} onClick={() => apply.mutate()}>
           <CloudDownload />
           Update
         </Button>
       </div>
+      {update.missing_upstream.length > 0 ? (
+        <Collapsible label={`${update.missing_upstream.length} file${update.missing_upstream.length === 1 ? "" : "s"} no longer in the repository`}>
+          <ul className="flex flex-col gap-0.5 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
+            {update.missing_upstream.map((path) => (
+              <li key={path} className="truncate font-mono" title={path}>
+                {path}
+              </li>
+            ))}
+          </ul>
+          <div className="mt-1 text-xs text-muted-foreground">Kept on disk; remove or keep them by hand.</div>
+        </Collapsible>
+      ) : null}
       {update.files.length > 0 ? (
         <Collapsible label={update.files.length === 1 ? "1 file" : `${update.files.length} files`}>
           <ul className="flex flex-col gap-0.5 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
@@ -297,7 +311,8 @@ function ModelsSection({ updates }: { updates: ModelUpdates }) {
   const now = useNow(30_000);
   const check = useMutation({
     mutationFn: api.checkModelUpdates,
-    onSuccess: (next) => queryClient.setQueryData(MODEL_UPDATES_KEY, next),
+    // The reply is the state from before the check began: the stream's `checking` and result are the truth.
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: MODEL_UPDATES_KEY }),
   });
   const checking = updates.checking || check.isPending;
 

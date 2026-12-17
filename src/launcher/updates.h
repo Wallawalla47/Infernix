@@ -116,7 +116,13 @@ private:
     std::optional<std::int64_t> checked_at_;
     std::optional<std::string> error_;
     Json latest_ = nullptr;
+    // What a download fetches, fixed when it was asked for (a check that runs meanwhile may learn another release).
+    Json requested_asset_ = nullptr;
+    std::string requested_version_;
+    // The verified zip that is ready to install, and the release and asset it is: a newer release invalidates it.
     std::filesystem::path zip_;
+    std::string staged_version_;
+    Json staged_asset_ = nullptr;
     std::uint64_t done_  = 0;
     std::uint64_t total_ = 0;
     std::atomic<bool> cancel_{false};

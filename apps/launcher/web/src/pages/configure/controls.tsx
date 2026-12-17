@@ -157,6 +157,9 @@ export function CommitInput({
   useEffect(() => setLocal(value), [value]);
   const latest = useRef(value);
   latest.current = value;
+  // What the box holds now: a refused commit puts the saved value back only if nothing was typed since it began.
+  const typed = useRef(local);
+  typed.current = local;
   const committing = useRef<string | null>(null);
   const commit = () => {
     const text = path ? cleanPath(local) : local.trim();
@@ -166,9 +169,10 @@ export function CommitInput({
     }
     if (text === committing.current) return;
     committing.current = text;
+    const sent = local;
     const settle = (accepted: boolean) => {
       committing.current = null;
-      if (!accepted) setLocal(latest.current);
+      if (!accepted && typed.current === sent) setLocal(latest.current);
     };
     let result: unknown;
     try {

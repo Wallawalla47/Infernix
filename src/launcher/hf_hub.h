@@ -14,6 +14,7 @@ namespace infernix::launcher {
 struct HfFile {
     std::string path;
     std::uint64_t size = 0;
+    bool size_known    = true; // false: the Hub's answer gave no size (0 above is not a real size)
     std::optional<std::string> sha256;   // an LFS file's
     std::optional<std::string> git_blob; // a file kept in git itself: its blob id
 };
@@ -43,6 +44,10 @@ struct HttpResult {
 [[nodiscard]] HfListing hf_list_files(const std::string& repo, const std::string& token,
                                       const std::atomic<bool>* cancel = nullptr,
                                       const std::string& revision     = "main");
+
+// The listing an /api/models/<repo>/revision/<rev>?blobs=true answer holds (exposed for tests); throws
+// std::runtime_error when it names no commit or its file list is missing or mistyped.
+[[nodiscard]] HfListing parse_hf_listing(const std::string& body, const std::string& repo);
 
 [[nodiscard]] std::string hf_resolve_url(const std::string& repo, const std::string& revision, const std::string& path);
 

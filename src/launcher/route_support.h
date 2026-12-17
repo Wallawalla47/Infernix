@@ -89,8 +89,14 @@ inline std::string random_token(std::size_t length) {
 }
 
 inline bool same_or_inside(const std::filesystem::path& inner, const std::filesystem::path& outer, int depth) {
+    // Case-folded where the file system is (Windows); on Linux /data/Models and /data/models are two folders.
+#ifdef _WIN32
     const std::string a = lower(path_utf8(inner.lexically_normal()));
     std::string b       = lower(path_utf8(outer.lexically_normal()));
+#else
+    const std::string a = path_utf8(inner.lexically_normal());
+    std::string b       = path_utf8(outer.lexically_normal());
+#endif
     while (!b.empty() && (b.back() == '\\' || b.back() == '/')) { b.pop_back(); }
     if (a == b) { return true; }
     if (!a.starts_with(b) || a.size() <= b.size() || (a[b.size()] != '\\' && a[b.size()] != '/')) { return false; }

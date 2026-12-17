@@ -115,15 +115,31 @@ const std::vector<std::string_view>& managed_flags() {
 
 std::vector<std::string> strip_managed_flags(Args& args, const TakesValue& takes_value) {
     static const std::vector<std::string_view> kSwitches = {"--any-model-name", "--cors", "--help"};
+    // One pass, left to right, so a value that looks like a flag (`--chat-template --host`) is read as the value of the
+    // option before it and never as a managed flag.
+    Args kept;
+    kept.reserve(args.size());
+    std::vector<bool> found(managed_flags().size(), false);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& token = args[i];
+        const std::string_view name = std::string_view(token).substr(0, token.find('='));
+        const auto managed = std::find(managed_flags().begin(), managed_flags().end(), name);
+        if (managed == managed_flags().end() || !is_flag_token(token)) {
+            kept.push_back(token);
+            // An ordinary option that takes a value owns the next token, whatever it looks like.
+            if (is_flag_token(token) && token.find('=') == std::string::npos && i + 1 < args.size() && takes_value) {
+                if (const std::optional<bool> takes = takes_value(token); takes && *takes) { kept.push_back(args[++i]); }
+            }
+            continue;
+        }
+        found[static_cast<std::size_t>(managed - managed_flags().begin())] = true;
+        const bool is_switch = std::find(kSwitches.begin(), kSwitches.end(), *managed) != kSwitches.end();
+        if (token.size() == managed->size() && !is_switch && i + 1 < args.size()) { ++i; } // its value
+    }
+    args = std::move(kept);
     std::vector<std::string> removed;
-    for (std::string_view flag : managed_flags()) {
-        if (!has_flag(args, flag)) { continue; }
-        removed.emplace_back(flag);
-        const bool is_switch = std::find(kSwitches.begin(), kSwitches.end(), flag) != kSwitches.end();
-        remove_flag(args, flag, [&](std::string_view f) -> std::optional<bool> {
-            if (f == flag) { return !is_switch; }
-            return takes_value ? takes_value(f) : std::nullopt;
-        });
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        if (found[i]) { removed.emplace_back(managed_flags()[i]); }
     }
     return removed;
 }

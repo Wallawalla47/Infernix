@@ -16,12 +16,14 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #else
 #include <csignal>
 #include <pthread.h>
@@ -92,22 +94,40 @@ BOOL WINAPI on_console_event(DWORD event) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int raw_argc, char** raw_argv) {
+    // The arguments as UTF-8: on Windows the narrow argv is in the ANSI code page, which turns a folder named with other
+    // letters into something else.
+    std::vector<std::string> arguments;
+#ifdef _WIN32
+    (void)raw_argc;
+    (void)raw_argv;
+    {
+        int count         = 0;
+        wchar_t** wide    = CommandLineToArgvW(GetCommandLineW(), &count);
+        for (int i = 0; wide != nullptr && i < count; ++i) { arguments.push_back(infernix::launcher::path_utf8(std::filesystem::path(wide[i]))); }
+        if (wide != nullptr) { LocalFree(wide); }
+    }
+#else
+    for (int i = 0; i < raw_argc; ++i) { arguments.emplace_back(raw_argv[i]); }
+#endif
+    if (arguments.empty()) { arguments.emplace_back("infernix-launcher"); }
+    const int argc = static_cast<int>(arguments.size());
+    const auto argv = [&arguments](int index) -> const std::string& { return arguments[static_cast<std::size_t>(index)]; };
     LauncherOptions options;
     options.version = INFERNIX_BUILD_ID;
-    for (int i = 1; i < argc; ++i) { options.restart_args.emplace_back(argv[i]); }
+    for (int i = 1; i < argc; ++i) { options.restart_args.emplace_back(argv(i)); }
     std::optional<std::filesystem::path> data_dir;
     for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
+        const std::string arg = argv(i);
         const auto value      = [&]() -> std::string {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "infernix-launcher: %s needs a value\n", arg.c_str());
                 std::exit(1);
             }
-            return argv[++i];
+            return argv(++i);
         };
         if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
+            print_usage(argv(0).c_str());
             return 0;
         }
         if (arg == "--version") {
@@ -119,8 +139,13 @@ int main(int argc, char** argv) {
         } else if (arg == "--port") {
             const std::string text = value();
             try {
-                const int port = std::stoi(text);
-                if (port < 1 || port > 65535) { throw std::out_of_range("port"); }
+                // The whole token: "80x" or "8 0" is a mistake, not port 80.
+                std::size_t used = 0;
+                const int port   = std::stoi(text, &used);
+                if (used != text.size() || text.find_first_not_of("0123456789") != std::string::npos || port < 1 ||
+                    port > 65535) {
+                    throw std::out_of_range("port");
+                }
                 options.port = port;
             } catch (const std::exception&) {
                 std::fprintf(stderr, "infernix-launcher: --port takes 1-65535, not %s\n", text.c_str());
@@ -212,7 +237,8 @@ int main(int argc, char** argv) {
         std::printf("  Event log  %s\n", launcher->event_log_file().c_str());
         std::printf("Press Ctrl+C to stop.\n\n");
         std::fflush(stdout);
-        launcher->serve();
+        // A listener that failed by itself (not an explicit stop) is a failed run: a service manager restarts it.
+        if (!launcher->serve()) { status = 1; }
         launcher->stop();
         set_launcher(nullptr); // waits for a handler still stopping it
     }

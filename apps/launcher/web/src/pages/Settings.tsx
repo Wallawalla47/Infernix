@@ -69,6 +69,28 @@ const CPU_TEMP_SOURCES: Record<CpuTempSource, string> = {
   hwmon: "Linux hwmon",
 };
 
+/** The numbers of a settings patch the launcher did not take (its reply holds another value). */
+function refusedNumbers(patch: SettingsPatch, saved: Settings): string[] {
+  const answer = saved as unknown as Record<string, unknown>;
+  return Object.entries(patch)
+    .filter(([key, sent]) => typeof sent === "number" && answer[key] !== sent)
+    .map(([key]) => `${key} = ${String(answer[key])}`);
+}
+
+/** Says which token downloads use: "set" on the field means only the saved one. */
+function hfTokenSourceText(source: Settings["hf_token_source"]): string {
+  switch (source) {
+    case "settings":
+      return "Downloads use the token saved here.";
+    case "environment":
+      return "Downloads use the token from the launcher's HF_TOKEN environment variable.";
+    case "login":
+      return "Downloads use the token from the Hugging Face login on the launcher's computer.";
+    default:
+      return "Downloads use no token.";
+  }
+}
+
 function SecretField({
   label,
   help,
@@ -79,10 +101,18 @@ function SecretField({
   label: string;
   help: string;
   isSet: boolean;
-  onSave: (value: string) => void;
+  /** A promise that rejects when the save fails: the typed value then stays in the box. */
+  onSave: (value: string) => unknown;
   pending: boolean;
 }) {
   const [value, setValue] = useState("");
+  /** Sends `sent`, and empties the box once the save succeeded, unless something else was typed meanwhile. */
+  const send = (sent: string) => {
+    void Promise.resolve(onSave(sent)).then(
+      () => setValue((current) => (current.trim() === sent ? "" : current)),
+      () => undefined,
+    );
+  };
   return (
     <FieldRow
       label={
@@ -99,8 +129,7 @@ function SecretField({
         onSubmit={(event) => {
           event.preventDefault();
           if (value.trim().length === 0) return;
-          onSave(value.trim());
-          setValue("");
+          send(value.trim());
         }}
       >
         <Input
@@ -115,7 +144,7 @@ function SecretField({
           Save
         </Button>
         {isSet ? (
-          <Button variant="ghost" disabled={pending} onClick={() => onSave("")}>
+          <Button variant="ghost" disabled={pending} onClick={() => send("")}>
             Clear
           </Button>
         ) : null}
@@ -160,6 +189,13 @@ function NumberSetting({
               toast.error(`${label}: enter a number`);
               return false;
             }
+            // The launcher keeps the old value for one outside its range and still answers success: refuse it here.
+            if (!Number.isInteger(next) || (min !== undefined && next < min) || (max !== undefined && next > max)) {
+              toast.error(
+                `${label}: enter a whole number${min !== undefined ? ` from ${min}` : ""}${max !== undefined ? ` to ${max}` : ""}`,
+              );
+              return false;
+            }
             return onSave(next);
           }}
         />
@@ -186,9 +222,14 @@ export function SettingsPage() {
     mutationFn: (patch: SettingsPatch) => api.saveSettings(patch),
     onSuccess: (next: Settings, patch) => {
       queryClient.setQueryData(["settings"], next);
+      // Saves can overlap and answer out of order: the launcher's current settings are read again.
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
       void queryClient.invalidateQueries({ queryKey: ["state"] });
       if ("serve_executable" in patch) void queryClient.invalidateQueries({ queryKey: ["serve-options"] });
-      toast.success("Saved");
+      // The launcher keeps the old value of a number outside its range and still answers success.
+      const kept = refusedNumbers(patch, next);
+      if (kept.length > 0) toast.error(`Not accepted: the launcher kept ${kept.join(", ")}`);
+      else toast.success("Saved");
     },
   });
   const addDir = useMutation({
@@ -219,7 +260,12 @@ export function SettingsPage() {
 
   const patch = (value: SettingsPatch) => save.mutate(value);
   // For a text box: the save's promise (its refusal is toasted by the mutation cache; the box shows the saved value).
-  const commitPatch = (value: SettingsPatch) => save.mutateAsync(value);
+  const commitPatch = async (value: SettingsPatch) => {
+    const next = await save.mutateAsync(value);
+    // A refused number rejects, so its box shows the saved value again.
+    if (refusedNumbers(value, next).length > 0) throw new Error("not accepted");
+    return next;
+  };
   const dirInfo = (path: string) => library?.dirs.find((dir) => dir.path === path) ?? null;
   const system = state?.system ?? null;
   const logs = state?.logs ?? null;
@@ -390,7 +436,11 @@ export function SettingsPage() {
             </FieldRow>
             <NumberSetting
               label="Port"
-              help="Restart to apply. LM Studio's default is 1234."
+              help={`Restart to apply. LM Studio's default is 1234.${
+                state && (state.listen.port !== settings.port || state.listen.host !== settings.host)
+                  ? ` Running now on ${state.listen.host}:${state.listen.port}: a --host or --port on the launcher's command line wins over these saved values, so remove it there for a restart to apply them.`
+                  : ""
+              }`}
               value={settings.port}
               min={1}
               max={65535}
@@ -565,10 +615,10 @@ export function SettingsPage() {
             </FieldRow>
             <SecretField
               label="Hugging Face token"
-              help="Only for gated or private repositories; the supported models need none."
+              help={`Only for gated or private repositories; the supported models need none. ${hfTokenSourceText(settings.hf_token_source)}`}
               isSet={settings.hf_token_set}
               pending={save.isPending}
-              onSave={(value) => patch({ hf_token: value })}
+              onSave={(value) => commitPatch({ hf_token: value })}
             />
           </CardContent>
         </Card>

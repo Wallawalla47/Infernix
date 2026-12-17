@@ -235,9 +235,10 @@ bool posix_rename(const std::filesystem::path& from, const std::filesystem::path
     info->RootDirectory  = nullptr;
     info->FileNameLength = static_cast<DWORD>(target.size() * sizeof(wchar_t));
     std::memcpy(info->FileName, target.data(), target.size() * sizeof(wchar_t));
-    bool ok = SetFileInformationByHandle(file, FileRenameInfoEx, info, static_cast<DWORD>(bytes)) != 0;
-    // The rename durable before it is reported, as MOVEFILE_WRITE_THROUGH makes the classic one.
-    ok = ok && FlushFileBuffers(file) != 0;
+    const bool ok = SetFileInformationByHandle(file, FileRenameInfoEx, info, static_cast<DWORD>(bytes)) != 0;
+    // The rename durable, as MOVEFILE_WRITE_THROUGH makes the classic one. A failed flush does not undo the rename:
+    // reporting failure here would make the caller rename again from the source that is no longer there.
+    if (ok) { (void)FlushFileBuffers(file); }
     CloseHandle(file);
     return ok;
 }

@@ -47,14 +47,19 @@ bool route_streams(std::string_view path) {
     return true;
 }
 
-std::string json_body_model(const std::string& body, bool& stream, bool& parsed) {
+std::string json_body_model(const std::string& body, bool& stream, bool& parsed, bool* model_is_not_text = nullptr) {
     parsed = false;
     stream = false;
+    if (model_is_not_text) { *model_is_not_text = false; }
     try {
         const Json value = Json::parse(body);
         parsed           = value.is_object();
         if (!parsed) { return {}; }
         stream = json_or<bool>(value, "stream", false);
+        // A `model` of another type is a mistake to refuse, not an omitted model that the loaded or default one answers.
+        if (model_is_not_text && value.contains("model") && !value["model"].is_null() && !value["model"].is_string()) {
+            *model_is_not_text = true;
+        }
         return json_or<std::string>(value, "model", "");
     } catch (const Json::exception&) { return {}; }
 }
@@ -195,7 +200,17 @@ void Launcher::handle_models(const Request& request, Response& response, ApiCall
         return;
     }
     Json data = Json::array();
-    if (std::optional<Json> attached = attached_entry()) { data.push_back(std::move(*attached)); }
+    // An attached server is listed under its own id; Claude Code's picker offers it in its spelling too (the entry
+    // lookup above maps that back). A library model of the same id is reached through the attachment (the lookup
+    // prefers it), so it is not listed a second time under that id.
+    std::string attached_id;
+    if (std::optional<Json> attached = attached_entry()) {
+        attached_id = attached->value("id", "");
+        if (claude_code && !icontains(attached_id, "claude") && !icontains(attached_id, "anthropic")) {
+            (*attached)["id"] = attached_id + std::string(kClaudeCodeSuffix);
+        }
+        data.push_back(std::move(*attached));
+    }
     for (const ScannedModel& model : library_.models) {
         // Incomplete and unsupported artifacts (no Infernix model family) are not offered, nor
         // hidden configurations; each other configuration is a model of its own.
@@ -203,6 +218,7 @@ void Launcher::handle_models(const Request& request, Response& response, ApiCall
         for (const std::string& config_id : config_ids(model)) {
             const std::optional<StoredModelConfig> stored = store_.model_config(config_id);
             if (stored && !stored->listed) { continue; }
+            if (!attached_id.empty() && iequals(effective_alias(config_id, model, library_), attached_id)) { continue; }
             data.push_back(model_entry(config_id, model, library_, claude_code));
         }
     }
@@ -211,6 +227,7 @@ void Launcher::handle_models(const Request& request, Response& response, ApiCall
     if (anthropic) {
         std::size_t limit = 20;
         if (request.has_param("limit")) {
+            // Lenient, as clients of other servers expect: an unreadable value keeps the default, the rest is clamped.
             try {
                 limit = std::stoul(request.get_param_value("limit"));
             } catch (const std::exception&) {}
@@ -251,11 +268,13 @@ Json models_list_body(Json page, bool has_more) {
 // ---------------------------------------------------------------------------------------------
 // HTTP: llama-server's router API (Settings.llamacpp_api)
 
-Json Launcher::props_json(const std::string& config_id, const ScannedModel& model, const Args& args,
+Json Launcher::props_json(const std::string& config_id, const ScannedModel& model, const Args& saved_args,
                           const std::string& alias) const {
-    const std::uint64_t context     = advertised_context(config_id, model, args);
     const InstanceSnapshot instance = supervisor_->snapshot();
     const bool loaded               = instance.model_key == config_id && instance.state == InstanceState::Ready;
+    // What the running server was started with, not what is saved now (saved edits apply from the next load).
+    const Args& args                = loaded && !instance.argv.empty() ? instance.argv : saved_args;
+    const std::uint64_t context     = advertised_context(config_id, model, args);
     int slots                       = 1; // infernix-serve's --max-concurrency default
     if (const std::optional<std::string> value = flag_value(args, "--max-concurrency")) {
         try {
@@ -336,6 +355,26 @@ void Launcher::handle_props(const Request& request, Response& response, ApiCall&
             alias = effective_alias(ref->id, *ref->model, library_);
         }
     }
+    if (!id && key && is_attach_key(*key)) {
+        // An attached server: described from what it advertised (/v1/models), the figures it did not give unknown.
+        const InstanceSnapshot instance = supervisor_->snapshot();
+        Json advertised                 = Json::object();
+        {
+            std::lock_guard lock(attach_mutex_);
+            if (const auto found = attach_entries_.find(*key); found != attach_entries_.end() && found->second.is_object()) {
+                advertised = found->second;
+            }
+        }
+        const Json meta        = advertised.value("meta", Json::object());
+        const std::uint64_t n_ctx = json_or<std::uint64_t>(
+            meta, "n_ctx", json_or<std::uint64_t>(advertised, "max_model_len", json_or<std::uint64_t>(advertised, "context_length", 0)));
+        send_json(response, {{"model_alias", instance.alias},
+                              {"model_path", "attached:" + std::to_string(instance.port)},
+                              {"default_generation_settings", {{"params", Json::object()}, {"n_ctx", n_ctx}}},
+                              {"build_info", "infernix-launcher " + options_.version},
+                              {"is_sleeping", false}});
+        return;
+    }
     if (!id) {
         // Nothing to describe: llama-server's router answer.
         send_json(response, {{"role", "router"},
@@ -400,13 +439,12 @@ void Launcher::handle_models_unload(const Request& request, Response& response, 
         return;
     }
     call.key                        = key;
-    const InstanceSnapshot instance = supervisor_->snapshot();
-    if (instance.model_key != *key ||
-        (instance.state != InstanceState::Ready && instance.state != InstanceState::Starting)) {
+    // Decided by the router at the moment it unloads: a switch between a snapshot and the unload must not stop the
+    // other model.
+    if (!router_->request_unload_of(*key)) {
         llamacpp_error(response, 400, "invalid_request_error", "model is not running");
         return;
     }
-    router_->request_unload();
     send_json(response, {{"success", true}});
 }
 
@@ -444,13 +482,22 @@ void Launcher::handle_generation(const Request& request, Response& response, Api
         call.error = "invalid API key";
         return;
     }
-    bool stream = false, parsed = false;
-    const std::string name = json_body_model(request.body, stream, parsed);
+    bool stream = false, parsed = false, model_is_not_text = false;
+    const std::string name = json_body_model(request.body, stream, parsed, &model_is_not_text);
     // Only the generation routes stream: count_tokens, input_tokens, compact, decide and score answer JSON whatever
     // `stream` says, so they wait for a load and relay that JSON instead of starting an event stream for it.
     stream      = stream && route_streams(request.path);
     call.stream = stream;
     if (!name.empty()) { call.model = name; }
+    if (parsed && model_is_not_text) {
+        call.error = "model is not a string";
+        if (anthropic) {
+            anthropic_error(response, 400, "invalid_request_error", "model: Input should be a valid string");
+        } else {
+            openai_error(response, 400, "invalid_request_error", "invalid_type", "'model' must be a string");
+        }
+        return;
+    }
     if (!parsed) {
         call.error = "the body is not a JSON object";
         if (anthropic) {
@@ -505,6 +552,7 @@ void Launcher::handle_generation(const Request& request, Response& response, Api
         named->body = body_with_model(request.body, alias);
     }
     const Request& forwarded     = named ? *named : request;
+    call.alias                   = alias;
     const std::uint64_t activity = activity_begin(request, call);
     call.id                      = activity;
     const auto finished          = [this, activity](const ProxyOutcome& outcome) {
@@ -634,13 +682,13 @@ void Launcher::handle_stateful(const Request& request, Response& response, ApiCa
         return;
     }
     call.key = instance.model_key;
-    Router::Refusal refusal;
-    std::shared_ptr<Router::Lease> lease =
-        router_->acquire(instance.model_key, [&request] { return request.is_connection_closed(); }, refusal);
+    // The ready instance only, never queued for: a lookup that waited for its model to be loaded again would find the
+    // response gone with the process that stored it (the loaded model may be switching away).
+    std::shared_ptr<Router::Lease> lease = router_->try_acquire(instance.model_key);
     if (!lease) {
-        call.error = refusal.code + ": " + refusal.message;
-        if (refusal.retry_after_s > 0) { response.set_header("Retry-After", std::to_string(refusal.retry_after_s)); }
-        openai_error(response, refusal.status, "server_error", refusal.code, refusal.message);
+        call.error = "the loaded model is changing";
+        openai_error(response, 404, "invalid_request_error", "not_found",
+                     "the model that holds stored responses is being switched or unloaded");
         return;
     }
     proxy(request, response, std::move(lease), call, nullptr);

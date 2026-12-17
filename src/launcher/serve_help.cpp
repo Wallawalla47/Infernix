@@ -1,5 +1,6 @@
 #include "launcher/serve_help.h"
 
+#include "launcher/artifact_scan.h"
 #include "launcher/process.h"
 
 #include <algorithm>
@@ -163,7 +164,9 @@ ServeOptions ServeHelpCache::capture_options(const std::filesystem::path& execut
 }
 
 ServeOptions ServeHelpCache::get(const std::filesystem::path& executable) {
-    const std::string key = path_utf8(executable) + "|" + std::to_string(modified_ms(executable));
+    // The file's identity (size, write and change times, id), not its write time alone: a build copied over the path
+    // with the old time is another program, with its own options.
+    const std::string key = path_utf8(executable) + "|" + file_identity(executable);
     std::optional<std::promise<ServeOptions>> promise;
     std::shared_future<ServeOptions> options;
     std::uint64_t number = 0;

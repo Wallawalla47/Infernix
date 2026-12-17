@@ -711,8 +711,11 @@ records (a crash) are not counted.
 with the repository on Hugging Face (two minutes after starting, then every 6 hours, or **Check now**) and
 lists the changed files with their size. A file's installed copy is its newest finished download, over all the
 downloads of that repository into the folder, so an update of some files does not stop the others being checked;
-files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size.
-**Update** downloads exactly the listed files at the commit the check saw (not at `main` as it is by then), into
+files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size;
+a file whose identity cannot be compared (a git file that became an LFS file) is offered. "Installed later" is the
+order the downloads finished in, not their clocks. An installed file the repository no longer lists (moved or renamed
+there) is shown under `missing_upstream` for you to reconcile by hand; nothing is deleted or fetched under another
+name. **Update** downloads exactly the listed files at the commit the check saw (not at `main` as it is by then), into
 the same folder (a model loaded from that folder must be unloaded first), and replaces the installed files only
 once all of them are downloaded and checked: a file that fails, a pause or a cancel leaves the installed model
 as it was, and a failed rename while installing puts the files already replaced back. While it waits, the files
@@ -789,9 +792,11 @@ object per request, each body cut at 16 MiB. It holds prompts and answers in ful
 
 Both files rotate by size (16 MiB and 100 MiB) into `FILE.1` .. `FILE.5`; a file another program holds
 open (a tail tool) keeps growing until a later rotation can move it. The server's own console,
-one file per load, is kept in `serve-logs/` in the same folder (the newest 20). Moving the log folder
-applies at once to later records; a folder that cannot be written leaves the records in memory and
-says so.
+one file per load, is kept in `serve-logs/` in the same folder (the newest 20 generated logs; other files
+there are left alone). Moving the log folder applies at once to later records of the two launcher logs,
+and to the server's console file from the next load (the running server keeps its file); a folder
+that cannot be written leaves the records in memory and says so, and writing resumes by itself once it
+can be written.
 
 ## Settings
 
@@ -814,7 +819,7 @@ says so.
 | Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup |
 | Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
-| Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (applies at once) |
+| Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |
 | Watchdog, restart automatically | on, on | [Watchdog](#watchdog) |
 | Hang timeout, stall timeout | 60 s, 300 s | no answer; no progress with requests running (0: no stall check) |

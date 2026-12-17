@@ -1,5 +1,7 @@
 #include "launcher/load_advice.h"
 
+#include "launcher/option_support.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -117,7 +119,9 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigu
     // What the start leaves free: the plan's figure (the option or the server's default), else the option given.
     const std::optional<std::uint64_t> free_now =
         figures.ram_free_bytes ? std::optional<std::uint64_t>(*figures.ram_free_bytes >> 20) : number_flag(args, "--ram-free-mib");
-    if (model.offloaded_experts && free_now) {
+    // Offloaded as the file is, or by an option (a resident model asked to offload its experts).
+    const bool offloaded = model.offloaded_experts || keeps_experts_offloaded(args);
+    if (offloaded && free_now) {
         const std::uint64_t more     = *free_now + 8192;
         Args changed                 = with_flag(args, "--ram-free-mib", std::to_string(more));
         set_flag(changed, "--expert-ram-mib", "auto");
@@ -126,12 +130,16 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigu
                            "8 GiB less RAM and the rest are read from the SSD as needed (slower on misses).",
                        changed});
     }
-    const std::optional<std::uint64_t> host = number_flag(args, "--host-context-mib");
+    // The size given, else (auto) what the plan sized it to.
+    const std::optional<std::uint64_t> given = number_flag(args, "--host-context-mib");
+    const std::optional<std::uint64_t> host =
+        given ? given : figures.host_context_bytes ? std::optional<std::uint64_t>(*figures.host_context_bytes >> 20) : std::nullopt;
     if (host && *host > 4096) {
-        const std::uint64_t smaller = model.offloaded_experts ? 4096 : std::max<std::uint64_t>(*host / 2 / 1000 * 1000, 4096);
+        const std::uint64_t smaller = offloaded ? 4096 : std::max<std::uint64_t>(*host / 2 / 1000 * 1000, 4096);
         out.push_back({"Shrink the Host prefix cache",
-                       "--host-context-mib " + std::to_string(smaller) + ": it pins " + std::to_string(*host) +
-                           " MiB of RAM for cached conversations now.",
+                       "--host-context-mib " + std::to_string(smaller) + ": it pins " + (given ? "" : "about ") +
+                           std::to_string(*host) + " MiB of RAM for cached conversations now" +
+                           (given ? "." : " (the automatic size the plan chose)."),
                        with_flag(args, "--host-context-mib", std::to_string(smaller))});
     }
     if (facts.ram_total > 0) {
@@ -156,6 +164,9 @@ PlanFigures plan_figures(const Json& report) {
     const Json ram = report.value("ram", Json::object());
     if (ram.is_object() && ram.contains("ram_free_bytes") && ram["ram_free_bytes"].is_number_unsigned()) {
         figures.ram_free_bytes = ram["ram_free_bytes"].get<std::uint64_t>();
+    }
+    if (ram.is_object() && ram.contains("host_context_bytes") && ram["host_context_bytes"].is_number_unsigned()) {
+        figures.host_context_bytes = ram["host_context_bytes"].get<std::uint64_t>();
     }
     return figures;
 }

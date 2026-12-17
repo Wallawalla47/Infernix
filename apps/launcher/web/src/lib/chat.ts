@@ -92,8 +92,9 @@ interface Usage {
 }
 
 interface StreamChunk {
+  id?: unknown;
   model?: unknown;
-  choices?: { delta?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown } | null }[] | null;
+  choices?: { delta?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown } | null; finish_reason?: unknown }[] | null;
   prompt_progress?: Partial<PromptProgress> | null;
   timings?: Timings | null;
   usage?: Usage | null;
@@ -123,6 +124,10 @@ class ReplyTracker {
   reasoning = "";
   /** The model id the server answered as. */
   model: string | null = null;
+  /** The finish_reason the stream ended with ("length" when the token cap cut the reply). */
+  finishReason: string | null = null;
+  /** The completion id of the first chunk that had one. */
+  completionId: string | null = null;
   progress: PromptProgress | null = null;
   timings: Timings | null = null;
   usage: Usage | null = null;
@@ -139,10 +144,17 @@ class ReplyTracker {
   /** Takes one chunk; returns the error it carries, if any. */
   add(chunk: StreamChunk, at: number): string | null {
     if (chunk.error !== undefined && chunk.error !== null) return errorText(chunk.error);
-    if (typeof chunk.model === "string" && chunk.model.length > 0) this.model = chunk.model;
+    // One reply is one completion: chunks of another completion are not spliced into it.
+    if (typeof chunk.id === "string" && chunk.id.length > 0) {
+      if (this.completionId === null) this.completionId = chunk.id;
+      else if (chunk.id !== this.completionId) return "The stream mixed chunks of different completions";
+    }
+    if (typeof chunk.model === "string" && chunk.model.length > 0 && this.model === null) this.model = chunk.model;
     if (chunk.prompt_progress) this.progress = progressOf(chunk.prompt_progress) ?? this.progress;
     if (chunk.timings) this.timings = chunk.timings;
     if (chunk.usage) this.usage = chunk.usage;
+    const finish = chunk.choices?.[0]?.finish_reason;
+    if (typeof finish === "string" && finish.length > 0) this.finishReason = finish;
     const delta = chunk.choices?.[0]?.delta;
     if (delta) {
       const thinking = delta.reasoning_content ?? delta.reasoning;
@@ -269,9 +281,9 @@ export function latestStats(messages: readonly ChatMessage[]): ChatStats | null 
 // ---------------------------------------------------------------------------------------------
 // Server-sent events
 
-/** The `data` of each server-sent event of a response body. Comment lines (the launcher's
+/** The `data` of each complete server-sent event of a response body. Comment lines (the launcher's
  * keep-alives while it loads a model) and the other fields carry nothing this page uses. */
-async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+export async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -281,9 +293,13 @@ async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string
       const { value, done } = await reader.read();
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       let start = 0;
-      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n", start)) {
-        const line = buffer.slice(start, end > start && buffer.charCodeAt(end - 1) === 13 ? end - 1 : end);
-        start = end + 1;
+      // A line ends at LF, CR or CRLF; a CR that ends the buffer may be half a CRLF, so it waits for the next read.
+      for (;;) {
+        let end = start;
+        while (end < buffer.length && buffer.charCodeAt(end) !== 10 && buffer.charCodeAt(end) !== 13) end += 1;
+        if (end === buffer.length || (!done && buffer.charCodeAt(end) === 13 && end + 1 === buffer.length)) break;
+        const line = buffer.slice(start, end);
+        start = end + (buffer.charCodeAt(end) === 13 && buffer.charCodeAt(end + 1) === 10 ? 2 : 1);
         if (line.length === 0) {
           if (data.length > 0) {
             yield data.join("\n");
@@ -296,8 +312,8 @@ async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string
       buffer = buffer.slice(start);
       if (done) break;
     }
-    if (buffer.startsWith("data:")) data.push(buffer.charCodeAt(5) === 32 ? buffer.slice(6) : buffer.slice(5));
-    if (data.length > 0) yield data.join("\n");
+    // An event the stream ended in the middle of (no blank line after it) is dropped, as the SSE format has it: it
+    // may be a cut-off frame, and a cut-off [DONE] must not read as a finished reply.
   } finally {
     reader.cancel().catch(() => undefined);
   }
@@ -323,6 +339,8 @@ async function responseError(response: Response): Promise<string> {
 export interface ChatReply {
   message_id: string;
   live: LiveStats;
+  /** The replies this one regenerates: stored until the new reply completes, and restored if it fails with nothing. */
+  previous: readonly ChatMessage[];
 }
 
 export interface ChatEntry {
@@ -370,6 +388,7 @@ function putEntry(entry: ChatEntry): void {
 
 function dropEntry(id: string): void {
   if (!(id in store.entries)) return;
+  failedSaves.delete(id);
   const entries = { ...store.entries };
   delete entries[id];
   commit({ entries, streaming: streamingIds(entries) });
@@ -461,13 +480,16 @@ function requestModel(library: Library | undefined, configId: string | null): st
   return findConfig(library, configId)?.config.alias ?? configId;
 }
 
-/** The configuration that answered: the chosen one, else the one the server answered as. */
-function answeringConfig(library: Library | undefined, chosen: string | null, answeredAs: string | null): string | null {
-  if (chosen !== null) return chosen;
+/** The configuration that answered: the one the server answered as (a route can send a request to another model than
+ * the chosen one), else the chosen one, else the loaded one. */
+export function answeringConfig(library: Library | undefined, chosen: string | null, answeredAs: string | null): string | null {
   if (answeredAs !== null) {
-    const match = allConfigs(library).find(({ config }) => config.alias === answeredAs);
+    const matches = allConfigs(library).filter(({ config }) => config.alias === answeredAs);
+    // Aliases are unique among configurations; the chosen one is taken if (oddly) several share it.
+    const match = matches.find(({ config }) => config.id === chosen) ?? matches[0];
     if (match) return match.config.id;
   }
+  if (chosen !== null) return chosen;
   const instance = getLive().instance;
   return instance && instance.state === "ready" ? instance.model_key : null;
 }
@@ -478,11 +500,13 @@ export interface ImageSupport {
   note: string | null;
 }
 
-/** Whether the chat's model takes images: its configuration was started with --vision. */
+/** Whether the chat's model takes images: its configuration was started with --vision. A chat that names no model
+ * goes to the loaded one, else (the launcher loads it for the request) to the default model. */
 export function imageSupport(
   library: Library | null | undefined,
   configId: string | null,
   instance: InstanceInfo | null,
+  defaultModel: string | null = null,
 ): ImageSupport {
   if (!library) return { allowed: false, note: null };
   let found: ReturnType<typeof findConfig>;
@@ -491,7 +515,10 @@ export function imageSupport(
     if (!found) return { allowed: false, note: "This chat's model is no longer in the library" };
   } else {
     const loaded = instance && (instance.state === "ready" || instance.state === "starting") ? instance.model_key : null;
-    found = findConfig(library, loaded);
+    // A server the launcher only attached to is not in the library (its key is attached:<port>): whether it takes
+    // images is unknown, so they are allowed and the server refuses them if it cannot.
+    if (instance?.attached && loaded !== null && !findConfig(library, loaded)) return { allowed: true, note: null };
+    found = findConfig(library, loaded ?? defaultModel);
     if (!found) return { allowed: false, note: "No model is loaded: images need one started with --vision" };
   }
   return found.config.vision
@@ -522,6 +549,7 @@ function normalizeMessage(raw: unknown): ChatMessage | null {
     stats: typeof value.stats === "object" && value.stats !== null ? (value.stats as ChatStats) : null,
     model: typeof value.model === "string" && value.model.length > 0 ? value.model : null,
     error: typeof value.error === "string" && value.error.length > 0 ? value.error : null,
+    finish_reason: typeof value.finish_reason === "string" && value.finish_reason.length > 0 ? value.finish_reason : null,
     t: num(value.t) ?? 0,
   };
 }
@@ -529,6 +557,7 @@ function normalizeMessage(raw: unknown): ChatMessage | null {
 /** A stored chat as this page uses it (files written by hand or an older launcher may lack
  * fields). */
 function normalizeChat(raw: Chat, id: string): Chat {
+  if (typeof raw !== "object" || raw === null) throw new Error("it is not a chat object");
   const now = Date.now();
   return {
     id,
@@ -624,7 +653,7 @@ export function lastOpenChat(): string | null {
 const opening = new Map<string, Promise<void>>();
 
 function hasLocalChanges(id: string, entry: ChatEntry): boolean {
-  return !entry.saved || entry.reply !== null || saveTimers.has(id) || saving.has(id);
+  return !entry.saved || entry.reply !== null || saveTimers.has(id) || saving.has(id) || failedSaves.has(id);
 }
 
 /** Reads a stored chat into the page (again when it is open already and nothing local is
@@ -642,7 +671,8 @@ export function openChat(id: string): Promise<void> {
       (raw) => {
         const current = store.entries[id];
         const chat = normalizeChat(raw, id);
-        if (current && (hasLocalChanges(id, current) || current.chat.updated_at >= chat.updated_at)) return;
+        // The server's revision orders the copies; the browser's clock (updated_at) may be behind or ahead.
+        if (current && (hasLocalChanges(id, current) || current.chat.revision >= chat.revision)) return;
         putEntry({ chat, saved: true, reply: null });
         clearFailure(id);
       },
@@ -656,6 +686,10 @@ export function openChat(id: string): Promise<void> {
         }
       },
     )
+    .catch((error: unknown) => {
+      // The stored chat could not be read as a chat (a null or a wrong shape): say so instead of staying on Opening.
+      if (!store.entries[id]) setFailure(id, `The stored chat cannot be read: ${errorMessage(error)}`);
+    })
     .finally(() => opening.delete(id));
   opening.set(id, promise);
   return promise;
@@ -674,6 +708,11 @@ const saving = new Map<string, { again: boolean; done: Promise<void> }>();
 /** Chats whose stored copy changed elsewhere (another tab or browser saved since this page read it): this page's
  * copy is not saved until it is reloaded, since a whole-chat save would replace the newer one. */
 const stale = new Set<string>();
+/** Chats whose last save failed (not a conflict), with the number of failures in a row: their turns are not stored.
+ * A save that failed for want of the launcher (offline, a server error) is retried, with growing waits. */
+const failedSaves = new Map<string, number>();
+/** The first retry of a failed save comes this long after the failure; each later one waits twice as long, up to 16 times this. */
+const RETRY_SAVE_MS = 10_000;
 
 function warnStale(qc: QueryClient, id: string): void {
   toast.error("This chat was changed in another tab or browser, so this copy is not saved.", {
@@ -684,15 +723,24 @@ function warnStale(qc: QueryClient, id: string): void {
   });
 }
 
-/** Replaces the page's copy of a chat with the stored one (what this page held and had not saved is dropped). */
+/** Replaces the page's copy of a chat with the stored one (what this page held and had not saved is dropped). The
+ * stored chat is read first: if that fails the page's copy is kept, since it may be the only one of its turns. */
 export async function reloadChat(qc: QueryClient, id: string): Promise<void> {
   stopReply(id);
+  await saving.get(id)?.done;
+  let raw: Chat;
+  try {
+    raw = await api.chat(id);
+  } catch (error) {
+    toast.error(`The saved chat could not be loaded, so this copy is kept: ${errorMessage(error)}`);
+    return;
+  }
   cancelSaveTimer(id);
   await saving.get(id)?.done;
   stale.delete(id);
-  dropEntry(id);
+  failedSaves.delete(id);
+  putEntry({ chat: normalizeChat(raw, id), saved: true, reply: null });
   clearFailure(id);
-  await openChat(id);
   void qc.invalidateQueries({ queryKey: CHATS_KEY });
 }
 
@@ -708,7 +756,9 @@ function cancelSaveTimer(id: string): void {
 function storedChat(entry: ChatEntry): Chat {
   if (entry.reply === null) return entry.chat;
   const streamingId = entry.reply.message_id;
-  return { ...entry.chat, messages: entry.chat.messages.filter((message) => message.id !== streamingId) };
+  const kept = entry.chat.messages.filter((message) => message.id !== streamingId);
+  // A regenerated reply replaces the old one only once it is complete: the old one stays stored meanwhile.
+  return { ...entry.chat, messages: [...kept, ...entry.reply.previous] };
 }
 
 function upsertSummary(qc: QueryClient, summary: ChatSummary): void {
@@ -744,6 +794,7 @@ function persist(qc: QueryClient, id: string): Promise<void> {
         const answer = await api.saveChat(chat);
         // Deleted meanwhile: removeChat deletes it once this save is done.
         if (!store.entries[id]) break;
+        failedSaves.delete(id);
         // The save made the stored chat one revision on: the next save is made from that one.
         const revision = isSummary(answer) ? answer.revision : chat.revision;
         patchEntry(id, (current) => ({
@@ -758,7 +809,15 @@ function persist(qc: QueryClient, id: string): Promise<void> {
         stale.add(id);
         warnStale(qc, id);
       } else {
-        toast.error(`The chat was not saved: ${errorMessage(error)}`);
+        // A refusal (a 4xx: too large, invalid, sign-in) would be refused again: only the launcher not answering or
+        // failing (offline, 5xx) is worth trying again; nothing else would save the chat before an edit that may never come.
+        const again = !(error instanceof ApiFailure) || error.status === 0 || error.status >= 500;
+        toast.error(`The chat was not saved${again ? " (it is tried again)" : ""}: ${errorMessage(error)}`, { id: `chat-save-${id}` });
+        if (store.entries[id]) {
+          const failures = (failedSaves.get(id) ?? 0) + 1;
+          failedSaves.set(id, failures);
+          if (again) persistLater(qc, id, RETRY_SAVE_MS * 2 ** Math.min(failures - 1, 4));
+        }
       }
     }
   })().finally(() => saving.delete(id));
@@ -766,14 +825,14 @@ function persist(qc: QueryClient, id: string): Promise<void> {
   return slot.done;
 }
 
-function persistLater(qc: QueryClient, id: string): void {
+function persistLater(qc: QueryClient, id: string, delay = SAVE_DELAY_MS): void {
   cancelSaveTimer(id);
   saveTimers.set(
     id,
     window.setTimeout(() => {
       saveTimers.delete(id);
       void persist(qc, id);
-    }, SAVE_DELAY_MS),
+    }, delay),
   );
 }
 
@@ -801,7 +860,20 @@ export function setChatSettings(
   updateChat(qc, id, (chat) => ({ ...chat, ...patch }), "later");
 }
 
-export async function renameChat(qc: QueryClient, id: string, title: string): Promise<void> {
+const renames = new Map<string, Promise<void>>();
+
+/** Renames run one after another per chat, so each response is applied in the order the titles were asked for: a
+ * slow earlier response cannot overwrite a later title, and each rename follows the revision the one before made. */
+export function renameChat(qc: QueryClient, id: string, title: string): Promise<void> {
+  const run = (renames.get(id) ?? Promise.resolve()).then(() => renameNow(qc, id, title));
+  renames.set(id, run);
+  void run.finally(() => {
+    if (renames.get(id) === run) renames.delete(id);
+  });
+  return run;
+}
+
+async function renameNow(qc: QueryClient, id: string, title: string): Promise<void> {
   const text = title.replace(/\s+/g, " ").trim();
   if (text.length === 0) return;
   if (!store.entries[id]) await openChat(id);
@@ -855,6 +927,7 @@ export async function renameChat(qc: QueryClient, id: string, title: string): Pr
 
 export async function removeChat(qc: QueryClient, id: string): Promise<void> {
   stopReply(id);
+  const hadPendingSave = saveTimers.has(id) || failedSaves.has(id);
   cancelSaveTimer(id);
   const entry = store.entries[id];
   dropEntry(id);
@@ -868,6 +941,16 @@ export async function removeChat(qc: QueryClient, id: string): Promise<void> {
   } catch (error) {
     if (error instanceof ApiFailure && error.status === 404) return;
     toast.error(`The chat was not deleted: ${errorMessage(error)}`);
+    // The chat is still stored: the page's copy (with what it had not saved yet) comes back.
+    if (entry && !store.entries[id]) {
+      const interrupted = entry.reply;
+      putEntry({
+        ...entry,
+        reply: null,
+        chat: interrupted ? withMessage(entry.chat, interrupted.message_id, { error: "Stopped before the reply ended." }) : entry.chat,
+      });
+      if (hadPendingSave || interrupted) persistLater(qc, id);
+    }
     void qc.invalidateQueries({ queryKey: CHATS_KEY });
   }
 }
@@ -887,9 +970,23 @@ export function stopReply(id: string): void {
   controllers.get(id)?.abort();
 }
 
-export function sendMessage(qc: QueryClient, id: string, text: string, images: string[]): void {
+/** The size the launcher's chat store counts for a chat (its JSON; the data: URLs of the images dominate it). */
+export function chatBytes(messages: readonly ChatMessage[]): number {
+  let total = 0;
+  for (const message of messages) {
+    total += 1024 + message.content.length + (message.reasoning?.length ?? 0);
+    for (const image of message.images) total += image.length;
+  }
+  return total;
+}
+
+/** The launcher refuses to store a chat larger than this (256 MB, images included). */
+export const MAX_CHAT_BYTES = 256 * 1024 * 1024;
+
+/** Sends the user's turn; false when it was not sent (the caller keeps the draft). */
+export function sendMessage(qc: QueryClient, id: string, text: string, images: string[]): boolean {
   const entry = store.entries[id];
-  if (!entry || entry.reply) return;
+  if (!entry || entry.reply) return false;
   const user: ChatMessage = {
     id: newId(),
     role: "user",
@@ -901,8 +998,14 @@ export function sendMessage(qc: QueryClient, id: string, text: string, images: s
     error: null,
     t: Date.now(),
   };
+  // A chat the launcher would always refuse to store is not grown past its limit (the reply would be lost with it).
+  if (chatBytes([...entry.chat.messages, user]) > MAX_CHAT_BYTES) {
+    toast.error("This chat would be larger than the launcher stores (256 MB, images included). Remove images or start a new chat.");
+    return false;
+  }
   const title = entry.chat.title.length > 0 ? entry.chat.title : autoTitle(text, images.length);
   startReply(qc, { ...entry.chat, title, messages: [...entry.chat.messages, user] });
+  return true;
 }
 
 /** Answers the last user message again (replacing the reply after it). */
@@ -910,9 +1013,10 @@ export function regenerate(qc: QueryClient, id: string): void {
   const entry = store.entries[id];
   if (!entry || entry.reply) return;
   const messages = [...entry.chat.messages];
-  while (messages.length > 0 && messages[messages.length - 1].role === "assistant") messages.pop();
+  const previous: ChatMessage[] = [];
+  while (messages.length > 0 && messages[messages.length - 1].role === "assistant") previous.unshift(messages.pop()!);
   if (messages.length === 0) return;
-  startReply(qc, { ...entry.chat, messages });
+  startReply(qc, { ...entry.chat, messages }, previous);
 }
 
 /** Replaces a user message's text, drops everything after it and asks again. */
@@ -972,7 +1076,7 @@ function requestBody(chat: Chat, history: readonly ChatMessage[], model: string 
 
 /** Adds an empty assistant message to `chat` (the entry's new content), saves the user's turn and
  * streams the reply into it. */
-function startReply(qc: QueryClient, chat: Chat): void {
+function startReply(qc: QueryClient, chat: Chat, previous: readonly ChatMessage[] = []): void {
   const entry = store.entries[chat.id];
   if (!entry || entry.reply) return;
   const library = qc.getQueryData<Library>(["library"]);
@@ -992,10 +1096,11 @@ function startReply(qc: QueryClient, chat: Chat): void {
   putEntry({
     ...entry,
     chat: { ...chat, messages: [...history, assistant] },
-    reply: { message_id: assistant.id, live: tracker.live() },
+    reply: { message_id: assistant.id, live: tracker.live(), previous },
   });
   rememberDefaults(chat);
-  void persist(qc, chat.id);
+  // A regeneration changes nothing stored until its reply ends (the old reply stays stored meanwhile).
+  if (previous.length === 0) void persist(qc, chat.id);
   void streamReply(qc, chat.id, assistant.id, tracker, requestBody(chat, history, requestModel(library, chat.model)));
 }
 
@@ -1021,7 +1126,7 @@ async function streamReply(
               content: tracker.content,
               reasoning: tracker.reasoning.length > 0 ? tracker.reasoning : null,
             }),
-            reply: { message_id: messageId, live: tracker.live() },
+            reply: { ...entry.reply, live: tracker.live() },
           },
     );
   };
@@ -1030,6 +1135,8 @@ async function streamReply(
   let received = false;
   // The stream's own end ([DONE]) was seen: without it a body that closes is a stream that was cut.
   let completed = false;
+  // A data frame that was not JSON was skipped: the text kept may lack a piece of the answer.
+  let malformed = false;
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST",
@@ -1051,6 +1158,7 @@ async function streamReply(
         try {
           chunk = JSON.parse(data) as StreamChunk;
         } catch {
+          malformed = true;
           continue;
         }
         if (typeof chunk !== "object" || chunk === null) continue;
@@ -1078,11 +1186,23 @@ async function streamReply(
     error = tracker.empty ? "The connection closed before the reply began." : "The reply was cut short: the connection closed before it ended.";
   }
   if (error === null && !controller.signal.aborted && tracker.empty) error = "The model sent an empty reply.";
+  if (error === null && malformed && !controller.signal.aborted) {
+    error = "The reply is incomplete: a part of the stream could not be read.";
+  }
 
   const totalMs = performance.now() - started;
   const library = qc.getQueryData<Library>(["library"]);
   patchEntry(chatId, (entry) => {
     if (entry.reply?.message_id !== messageId) return entry;
+    // A regeneration that got nothing back leaves the earlier reply in place (and says why).
+    if (error !== null && tracker.empty && entry.reply.previous.length > 0) {
+      if (!controller.signal.aborted) toast.error(`The reply was not regenerated: ${error}`);
+      return {
+        ...entry,
+        reply: null,
+        chat: { ...entry.chat, messages: [...entry.chat.messages.filter((message) => message.id !== messageId), ...entry.reply.previous] },
+      };
+    }
     const chosen = entry.chat.messages.find((message) => message.id === messageId)?.model ?? null;
     return {
       ...entry,
@@ -1093,6 +1213,8 @@ async function streamReply(
         stats: tracker.stats(totalMs),
         model: answeringConfig(library, chosen, tracker.model),
         error,
+        // Kept with the stored reply; a stream that was cut or failed has no reliable finish reason.
+        finish_reason: error === null ? tracker.finishReason : null,
       }),
     };
   });

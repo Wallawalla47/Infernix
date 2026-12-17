@@ -82,6 +82,66 @@ export function cleanPath(text: string): string {
   return trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1).trim() : trimmed;
 }
 
+/** Breadcrumb segments of a host path, each with the path up to it. A UNC share (`\\server\share`) is one
+ * rooted segment: its parent folders are never a relative path. */
+export function pathCrumbs(path: string): { name: string; path: string }[] {
+  if (path.length === 0) return [];
+  const sep = pathSeparator(path);
+  const out: { name: string; path: string }[] = [];
+  if (sep === "/") {
+    out.push({ name: "/", path: "/" });
+    let current = "";
+    for (const part of path.split("/").filter((p) => p.length > 0)) {
+      current += `/${part}`;
+      out.push({ name: part, path: current });
+    }
+    return out;
+  }
+  const parts = path.split("\\").filter((p) => p.length > 0);
+  const unc = path.startsWith("\\\\") && parts.length >= 2;
+  let current = "";
+  parts.forEach((part, index) => {
+    if (unc && index === 0) return; // joined with the share below
+    if (unc && index === 1) {
+      current = `\\\\${parts[0]}\\${part}\\`;
+      out.push({ name: `\\\\${parts[0]}\\${part}`, path: current });
+      return;
+    }
+    current = index === 0 ? `${part}\\` : joinPath(current, part);
+    out.push({ name: part, path: current });
+  });
+  return out;
+}
+
+/** Folder names the launcher takes for a sidecar: letters, digits, '.', '_' and '-', 64 at most. */
+export function sidecarName(text: string): string {
+  return text
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 64)
+    .replace(/[.-]+$/, "");
+}
+
+/** The sidecar name of one trial of a run: the run's name (shortened to leave room) and `-t<trial>`, so the names of
+ * a long run's trials differ. */
+export function trialSidecarName(runName: string, trial: number): string {
+  const suffix = `-t${trial}`;
+  return sidecarName(sidecarName(runName).slice(0, 64 - suffix.length)) + suffix;
+}
+
+/** The folder part of a file path (either separator). */
+export function dirName(path: string): string {
+  const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return cut > 0 ? path.slice(0, cut) : path;
+}
+
+/** Whether `path` is `dir` or below it (separators and case as Windows compares them). */
+export function pathInside(path: string, dir: string): boolean {
+  const norm = (text: string) => text.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const outer = norm(dir);
+  return outer.length > 0 && (norm(path) === outer || norm(path).startsWith(`${outer}/`));
+}
+
 export function baseName(path: string): string {
   const parts = path.split(/[\\/]/).filter((part) => part.length > 0);
   return parts.length > 0 ? parts[parts.length - 1] : path;

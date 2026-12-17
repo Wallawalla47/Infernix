@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
+#include <stdexcept>
 #include <utility>
 
 #ifdef _WIN32
@@ -15,12 +16,22 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace infernix::launcher {
 namespace {
 
 constexpr int kSchema = 1;
+
+unsigned long process_id() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
 
 std::filesystem::path home_dir() {
 #ifdef _WIN32
@@ -35,17 +46,18 @@ std::filesystem::path home_dir() {
 // (write_file_atomic's backup), or defaults.
 Json read_json(const std::filesystem::path& path) {
     if (const std::optional<std::string> text = read_file(path)) {
+        Json value;
         try {
-            Json value = Json::parse(*text);
-            return value.is_object() ? value : Json::object();
-        } catch (const Json::exception&) {
-            // Keep the unreadable file for the user.
-            std::error_code ignored;
-            std::filesystem::path aside = path;
-            aside += ".unreadable";
-            std::filesystem::rename(path, aside, ignored);
-            std::fprintf(stderr, "launcher: %s was not valid JSON; moved aside\n", path_utf8(path).c_str());
-        }
+            value = Json::parse(*text);
+        } catch (const Json::exception&) { value = Json(); }
+        if (value.is_object()) { return value; }
+        // Not valid JSON, or valid JSON of another shape: unreadable. Keep the file for the user, and take the
+        // backup, as for a corrupt file.
+        std::error_code ignored;
+        std::filesystem::path aside = path;
+        aside += ".unreadable";
+        std::filesystem::rename(path, aside, ignored);
+        std::fprintf(stderr, "launcher: %s was not a JSON object; moved aside\n", path_utf8(path).c_str());
     }
     const std::filesystem::path backup = backup_path(path);
     if (const std::optional<std::string> text = read_file(backup)) {
@@ -152,6 +164,7 @@ Json api_key_json(const ApiKey& key, bool with_hash) {
 Json settings_file_json(const Settings& s) {
     Json j = settings_to_json(s);
     j.erase("hf_token_set");
+    j.erase("hf_token_source");
     j["hf_token"] = s.hf_token;
     Json keys     = Json::array();
     for (const ApiKey& key : s.api_keys) { keys.push_back(api_key_json(key, true)); }
@@ -217,6 +230,13 @@ Json settings_to_json(const Settings& s) {
         {"download_connections", s.download_connections},
         {"verify_downloads", s.verify_downloads},
         {"hf_token_set", !s.hf_token.empty()},
+        // Where downloads take their token from: the saved setting, HF_TOKEN / HUGGING_FACE_HUB_TOKEN,
+        // the Hugging Face login file, or "none" (never the value itself).
+        {"hf_token_source",
+         [&] {
+             const std::string source = effective_hf_token(s.hf_token).source;
+             return source.empty() ? std::string("none") : source;
+         }()},
         {"open_browser", s.open_browser},
         {"persist_prefix_cache", s.persist_prefix_cache},
         {"log_dir", s.log_dir},
@@ -240,7 +260,10 @@ std::filesystem::path user_data_dir() {
     if (local != nullptr) { CoTaskMemFree(local); }
     return home_dir() / "AppData" / "Local" / "Infernix" / "launcher";
 #else
-    if (const char* config = std::getenv("XDG_CONFIG_HOME"); config != nullptr && *config != '\0') {
+    // XDG says a relative XDG_CONFIG_HOME is invalid: it would put the profile under whatever directory the
+    // launcher happens to start in.
+    if (const char* config = std::getenv("XDG_CONFIG_HOME");
+        config != nullptr && *config != '\0' && std::filesystem::path(config).is_absolute()) {
         return std::filesystem::path(config) / "infernix" / "launcher";
     }
     return home_dir() / ".config" / "infernix" / "launcher";
@@ -250,7 +273,10 @@ std::filesystem::path user_data_dir() {
 bool writable_dir(const std::filesystem::path& dir) {
     std::error_code error;
     std::filesystem::create_directories(dir, error);
-    const std::filesystem::path probe = dir / ".infernix-launcher-write-test";
+    // Unique to this process: a second launcher probing the same folder at once must not find the first one's file
+    // held open and take that for a folder it cannot write.
+    const std::filesystem::path probe =
+        dir / (".infernix-launcher-write-test." + std::to_string(process_id()));
     {
         std::ofstream out(probe, std::ios::binary | std::ios::trunc);
         if (!out) { return false; }
@@ -303,7 +329,9 @@ void Store::load() {
                 if (!name.empty()) { config.env.emplace_back(name, json_or<std::string>(variable, "value", "")); }
             }
             if (value.contains("idle_unload_min") && value["idle_unload_min"].is_number_integer()) {
-                config.idle_unload_min = value["idle_unload_min"].get<int>();
+                // Checked before it narrows to int: 2^32 minutes must not become 0 (never).
+                const std::int64_t minutes = value["idle_unload_min"].get<std::int64_t>();
+                if (minutes >= 0 && minutes <= 100000) { config.idle_unload_min = static_cast<int>(minutes); }
             }
             if (value.contains("updated_at") && value["updated_at"].is_number_integer()) {
                 config.updated_at = value["updated_at"].get<std::int64_t>();
@@ -328,6 +356,20 @@ Settings Store::settings() const {
 }
 
 bool Store::patch_settings(const Json& patch) {
+    // A number outside its range is refused, not ignored while the save answers success.
+    static constexpr struct { const char* key; int low, high; } kRanges[] = {
+        {"port", 1, 65535},          {"scan_depth", 0, 6},        {"child_port", 0, 65535},
+        {"drain_timeout_s", 0, 86400}, {"load_timeout_s", 10, 86400}, {"stop_timeout_s", 5, 3600},
+        {"idle_unload_min", 0, 100000}, {"download_connections", 1, 32}, {"hang_timeout_s", 10, 3600},
+        {"stall_timeout_s", 0, 86400}, {"load_ram_floor_mib", 0, 262144}};
+    for (const auto& range : kRanges) {
+        if (!patch.is_object() || !patch.contains(range.key)) { continue; }
+        const Json& value = patch[range.key];
+        if (!value.is_number_integer() || value.get<std::int64_t>() < range.low || value.get<std::int64_t>() > range.high) {
+            throw std::invalid_argument(std::string(range.key) + " is a whole number from " + std::to_string(range.low) +
+                                        " to " + std::to_string(range.high));
+        }
+    }
     std::unique_lock lock(mutex_);
     const Settings before = settings_;
     apply_settings(settings_, patch);
@@ -384,10 +426,15 @@ std::vector<std::pair<std::string, StoredModelConfig>> Store::named_configs(cons
     return out;
 }
 
-void Store::add_api_key(const ApiKey& key) {
+bool Store::add_api_key(const ApiKey& key) {
     std::unique_lock lock(mutex_);
+    // Checked and added under one hold of the lock: two requests for one name cannot both succeed.
+    for (const ApiKey& existing : settings_.api_keys) {
+        if (iequals(existing.name, key.name)) { return false; }
+    }
     settings_.api_keys.push_back(key);
     save(lock);
+    return true;
 }
 
 bool Store::remove_api_key(const std::string& id) {
@@ -436,13 +483,13 @@ void Store::set_last_model(const std::optional<std::string>& key) {
     save(lock);
 }
 
-std::string Store::hf_token() const {
-    {
-        std::lock_guard lock(mutex_);
-        if (!settings_.hf_token.empty()) { return settings_.hf_token; }
-    }
+HfToken effective_hf_token(const std::string& saved) {
+    if (!saved.empty()) { return {saved, "settings"}; }
     for (const char* name : {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') { return trim(value); }
+        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') {
+            const std::string token = trim(value);
+            if (!token.empty()) { return {token, "environment"}; }
+        }
     }
     std::filesystem::path file;
     if (const char* hf_home = std::getenv("HF_HOME"); hf_home != nullptr && *hf_home != '\0') {
@@ -450,8 +497,20 @@ std::string Store::hf_token() const {
     } else {
         file = home_dir() / ".cache" / "huggingface" / "token";
     }
-    const std::optional<std::string> token = read_file(file);
-    return token ? trim(*token) : std::string{};
+    if (const std::optional<std::string> token = read_file(file)) {
+        std::string value = trim(*token);
+        if (!value.empty()) { return {std::move(value), "login"}; }
+    }
+    return {};
+}
+
+std::string Store::hf_token() const {
+    std::string saved;
+    {
+        std::lock_guard lock(mutex_);
+        saved = settings_.hf_token;
+    }
+    return effective_hf_token(saved).token;
 }
 
 Json Store::downloads() const {

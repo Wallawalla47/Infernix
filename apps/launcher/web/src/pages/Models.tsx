@@ -65,7 +65,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Hint } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { api, errorMessage } from "@/lib/api";
 import type {
   AblationSidecar,
   DrafterArtifact,
@@ -609,12 +609,27 @@ function DeleteButton({ label, onClick }: { label: string; onClick: () => void }
 /** Old-format sidecars (a folder's sidecar.json) the server no longer reads, each with Convert, and Convert all. */
 function OldSidecars({ old }: { old: OldAblationSidecar[] }) {
   const convert = useMutation({
+    // Each sidecar is converted on its own: a failure does not hide the ones already converted (their files and
+    // configurations changed) or stop the rest.
     mutationFn: async (keys: string[]) => {
       const done: SidecarConversion[] = [];
-      for (const key of keys) done.push(await api.convertOldSidecar(key));
-      return done;
+      const failed: { key: string; message: string }[] = [];
+      for (const key of keys) {
+        try {
+          done.push(await api.convertOldSidecar(key));
+        } catch (error) {
+          failed.push({ key, message: errorMessage(error) });
+        }
+      }
+      // Nothing converted: the mutation fails as one request would.
+      if (done.length === 0 && failed.length > 0) throw new Error(failed[0].message);
+      return { done, failed };
     },
-    onSuccess: (done) => {
+    onSuccess: ({ done, failed }) => {
+      for (const item of failed) {
+        const name = old.find((candidate) => candidate.key === item.key)?.name ?? item.key;
+        toast.error(`${name} was not converted: ${item.message}`);
+      }
       const configs = done.reduce((count, item) => count + item.configs, 0);
       toast.success(
         done.length === 1

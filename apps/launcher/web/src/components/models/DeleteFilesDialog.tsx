@@ -156,8 +156,9 @@ export function DeleteFilesDialog({
     remove.mutate(
       { kind: current.kind, key: current.key, confirm: typed },
       {
-        onSuccess: () => {
-          toast.success(`Deleted ${current.fileName} (${formatBytes(current.bytes)} freed)`);
+        onSuccess: (answer) => {
+          const freed = (answer as { freed_bytes?: number }).freed_bytes;
+          toast.success(`Deleted ${current.fileName} (${formatBytes(freed ?? current.bytes)} freed)`);
           onOpenChange(false);
         },
       },

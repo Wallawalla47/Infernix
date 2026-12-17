@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <ctime>
+#include <stdexcept>
 
 namespace infernix::launcher {
 
@@ -18,9 +19,53 @@ std::string local_day(std::int64_t ms) {
     return day;
 }
 
+std::string add_days(const std::string& day, const int days) {
+    int y = 0;
+    unsigned m = 0;
+    unsigned d = 0;
+    char tail  = 0;
+    if (day.size() != 10 || std::sscanf(day.c_str(), "%4d-%2u-%2u%c", &y, &m, &d, &tail) != 3 || m < 1 || m > 12 ||
+        d < 1 || d > 31) {
+        throw std::invalid_argument("a day is YYYY-MM-DD: " + day);
+    }
+    // Days since 1970-01-01 of a proleptic Gregorian date, and back (H. Hinnant's civil-day algorithms).
+    y -= m <= 2 ? 1 : 0;
+    const long long era  = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe   = static_cast<unsigned>(y - era * 400);
+    const unsigned doy   = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe   = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long long z          = era * 146097 + static_cast<long long>(doe) - 719468 + days;
+    z += 719468;
+    const long long era2 = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe2  = static_cast<unsigned>(z - era2 * 146097);
+    const unsigned yoe2  = (doe2 - doe2 / 1460 + doe2 / 36524 - doe2 / 146096) / 365;
+    const unsigned doy2  = doe2 - (365 * yoe2 + yoe2 / 4 - yoe2 / 100);
+    const unsigned mp    = (5 * doy2 + 2) / 153;
+    const unsigned d2    = doy2 - (153 * mp + 2) / 5 + 1;
+    const unsigned m2    = mp < 10 ? mp + 3 : mp - 9;
+    const long long y2   = static_cast<long long>(yoe2) + era2 * 400 + (m2 <= 2 ? 1 : 0);
+    char out[32];
+    std::snprintf(out, sizeof(out), "%04lld-%02u-%02u", y2, m2, d2);
+    return out;
+}
+
 UsageBook::UsageBook(std::filesystem::path dir) : file_(std::move(dir) / kFile) { load(); }
 
 UsageBook::~UsageBook() { flush(); }
+
+namespace {
+
+// A saved counter: a non-negative integer, else the fallback (a negative or fractional value must not wrap to
+// nearly 2^64).
+std::uint64_t counter_or(const Json& row, const char* key, std::uint64_t fallback) {
+    const auto it = row.find(key);
+    if (it == row.end() || !it->is_number_integer()) { return fallback; }
+    if (it->is_number_unsigned()) { return it->get<std::uint64_t>(); }
+    const std::int64_t value = it->get<std::int64_t>();
+    return value < 0 ? fallback : static_cast<std::uint64_t>(value);
+}
+
+} // namespace
 
 void UsageBook::load() {
     const std::optional<std::string> text = read_file(file_);
@@ -28,19 +73,27 @@ void UsageBook::load() {
     Json data;
     try {
         data = Json::parse(*text);
-    } catch (const Json::exception&) { return; }
-    for (const Json& row : data.value("rows", Json::array())) {
+    } catch (const Json::exception&) { data = Json(); }
+    if (!data.is_object() || !data.contains("rows") || !data["rows"].is_array()) {
+        // Unreadable or wrong-shaped: start empty, and keep the file for inspection (the next save replaces it).
+        std::error_code ignored;
+        std::filesystem::rename(file_, file_.string() + ".invalid", ignored);
+        std::fprintf(stderr, "launcher: %s is not a usage ledger; moved aside\n", file_.string().c_str());
+        return;
+    }
+    for (const Json& row : data["rows"]) {
+        if (!row.is_object()) { continue; }
         Totals totals;
         totals.model          = json_or<std::string>(row, "model", "");
-        totals.requests       = json_or<std::uint64_t>(row, "requests", 0);
-        totals.failed         = json_or<std::uint64_t>(row, "failed", 0);
-        totals.prompt_tokens  = json_or<std::uint64_t>(row, "prompt_tokens", 0);
-        totals.cached_tokens  = json_or<std::uint64_t>(row, "cached_tokens", 0);
-        totals.prefill_tokens = json_or<std::uint64_t>(row, "prefill_tokens", 0);
-        totals.output_tokens  = json_or<std::uint64_t>(row, "output_tokens", 0);
+        totals.requests       = counter_or(row, "requests", 0);
+        totals.failed         = counter_or(row, "failed", 0);
+        totals.prompt_tokens  = counter_or(row, "prompt_tokens", 0);
+        totals.cached_tokens  = counter_or(row, "cached_tokens", 0);
+        totals.prefill_tokens = counter_or(row, "prefill_tokens", 0);
+        totals.output_tokens  = counter_or(row, "output_tokens", 0);
         // A row saved before 2026-12-04 has no decode tokens: one fewer than the output per request is its best
         // estimate (exact when every request produced output in one generation).
-        totals.decode_tokens = json_or<std::uint64_t>(
+        totals.decode_tokens = counter_or(
             row, "decode_tokens",
             totals.output_tokens > totals.requests ? totals.output_tokens - totals.requests : 0);
         totals.prefill_s      = json_or<double>(row, "prefill_s", 0.0);
@@ -97,7 +150,6 @@ void UsageBook::flush() {
 
 void UsageBook::save_locked() {
     last_save_ms_ = now_ms();
-    dirty_        = false;
     Json rows = Json::array();
     for (const auto& [key, totals] : rows_) {
         const auto& [day, config_id, client] = key;
@@ -117,6 +169,7 @@ void UsageBook::save_locked() {
     }
     try {
         write_file_atomic(file_, Json{{"schema", 1}, {"rows", rows}}.dump(1) + "\n");
+        dirty_ = false; // clean only once published, so a flush after a failed write retries
     } catch (const std::exception& error) { std::fprintf(stderr, "launcher: %s\n", error.what()); }
 }
 

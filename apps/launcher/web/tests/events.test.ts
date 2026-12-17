@@ -1,0 +1,172 @@
+// The live store (lib/events.ts) with a mocked EventSource and fetch: a reconnect's seed that arrives late must not put
+// the last run's console back or overwrite newer live values (RX-562), a cleared console stays cleared through a
+// reconnect (DR-474), history that arrives after the first live line is merged, not dropped (DR-722), and the options
+// caches of other tabs are invalidated by the events (RX-614). Run by `npm test` (scripts/test.mjs).
+import { QueryClient } from "@tanstack/react-query";
+
+import { clearLogView, getLive, startEvents } from "@/lib/events";
+
+type Handler = (event: { data: string }) => void;
+
+export async function run(): Promise<string[]> {
+  const failures: string[] = [];
+  const check = (ok: boolean, what: string) => {
+    if (!ok) failures.push(what);
+  };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const settle = () => sleep(30);
+
+  const g = globalThis as unknown as Record<string, unknown>;
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+    clearTimeout: (id: number) => clearTimeout(id),
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  };
+  g.document = { visibilityState: "visible", addEventListener: () => undefined, removeEventListener: () => undefined };
+
+  // The event stream.
+  const handlers = new Map<string, Handler[]>();
+  class FakeEventSource {
+    onerror: (() => void) | null = null;
+    constructor() {
+      handlers.clear();
+    }
+    addEventListener(name: string, handler: Handler) {
+      handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+    }
+    close() {}
+  }
+  g.EventSource = FakeEventSource;
+  const emit = (name: string, data: unknown) => {
+    for (const handler of handlers.get(name) ?? []) handler({ data: JSON.stringify(data) });
+  };
+
+  // The launcher's read endpoints: logs and telemetry can be held back and released by the test.
+  let serverLogs: { seq: number }[] = [];
+  let serverSamples: { t: number }[] = [];
+  const held: { resolve: () => void; kind: string }[] = [];
+  let hold: string | null = null;
+  const requests: string[] = [];
+  const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
+  const line = (seq: number) => ({ seq, instance: 1, t: seq, level: "info", source: "server", text: `line ${seq}` });
+  g.fetch = async (input: string) => {
+    const url = String(input);
+    requests.push(url);
+    const respond = (): Response => {
+      if (url.includes("/logs")) {
+        const after = /after=(\d+)/.exec(url);
+        const floor = after ? Number(after[1]) : -1;
+        const lines = serverLogs.filter((entry) => entry.seq > floor).map((entry) => line(entry.seq));
+        return json({ lines, first_seq: lines[0]?.seq ?? 0, last_seq: lines.at(-1)?.seq ?? 0 });
+      }
+      if (url.includes("/telemetry")) return json({ interval_ms: 1000, samples: serverSamples.map((sample) => sample) });
+      if (url.includes("/eventlog")) return json({ lines: [] });
+      return json(null);
+    };
+    // The answer is what the launcher said when asked; a held one is only delivered later.
+    const answer = respond();
+    if (hold !== null && url.includes(hold)) {
+      return new Promise<Response>((resolve) => held.push({ kind: hold as string, resolve: () => resolve(answer) }));
+    }
+    return answer;
+  };
+  const release = async () => {
+    while (held.length > 0) held.shift()?.resolve();
+    await settle();
+  };
+
+  const hello = (run: string) => ({
+    version: "t",
+    run,
+    data_dir: "",
+    memory_file: "",
+    logs: {},
+    endpoints: { openai: "", anthropic: "" },
+    listen: { host: "127.0.0.1", port: 1 },
+    restart_required: false,
+    settings: {},
+    instance: { state: "idle", model_key: null },
+    system: { os: "Windows 11" },
+  });
+  const sample = (t: number) => ({ t, cpu: { usage: 0, temp_c: null, temp_source: null, temp_note: null } });
+  const seqs = () => getLive().logs.map((entry) => entry.seq);
+  const qc = new QueryClient();
+  const stop = startEvents(qc);
+
+  // RX-562 / DR-722: the seed of the first hello is read while the stream already delivers a line; the history that
+  // arrives after the live line is merged in front of it.
+  {
+    serverLogs = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((seq) => ({ seq }));
+    hold = "/logs";
+    emit("hello", hello("run-a"));
+    await settle();
+    emit("log", { lines: [line(10)] });
+    hold = null;
+    await release();
+    check(JSON.stringify(seqs()) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), `history read after the first live line is merged (got ${JSON.stringify(seqs())})`);
+  }
+
+  // RX-562: a samples seed that arrives after newer live samples does not replace them.
+  {
+    serverSamples = [sample(1000), sample(1500)];
+    hold = "/telemetry";
+    emit("hello", hello("run-a"));
+    await settle();
+    emit("system", sample(2000));
+    hold = null;
+    await release();
+    const times = getLive().history.map((entry) => entry.t);
+    check(getLive().system?.t === 2000, `the newest live sample stays the current one (got ${getLive().system?.t})`);
+    check(times.includes(2000) && times.includes(1000) && times.join() === [...times].sort((a, b) => a - b).join(), `the history holds both, in time order (got ${times.join()})`);
+  }
+
+  // DR-474: a cleared console stays cleared when the stream reconnects to the same run.
+  {
+    serverLogs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((seq) => ({ seq }));
+    clearLogView();
+    check(seqs().length === 0, "the view is cleared");
+    emit("hello", hello("run-a"));
+    await settle();
+    check(seqs().length === 0, `a reconnect to the same run does not bring the cleared lines back (got ${JSON.stringify(seqs())})`);
+    serverLogs.push({ seq: 11 });
+    emit("log", { lines: [line(11)] });
+    check(JSON.stringify(seqs()) === "[11]", `a new line after the clear shows (got ${JSON.stringify(seqs())})`);
+  }
+
+  // RX-562: the seed of a hello that a newer hello superseded (a restarted launcher) is dropped: the old run's lines
+  // must not appear in the new run's console.
+  {
+    serverLogs = [100, 101, 102].map((seq) => ({ seq }));
+    hold = "/logs";
+    emit("hello", hello("run-a"));
+    await settle();
+    // The launcher restarted before that seed came back.
+    serverLogs = [];
+    hold = null;
+    emit("hello", hello("run-b"));
+    await settle();
+    emit("log", { lines: [line(1)] });
+    await release(); // the old seed (lines 100-102 of run-a) arrives now
+    check(JSON.stringify(seqs()) === "[1]", `the old run's seed is not applied to the new run (got ${JSON.stringify(seqs())})`);
+  }
+
+  // RX-614 / DR-352 / DR-707: caches other tabs' changes make stale.
+  {
+    qc.setQueryData(["serve-options"], { found: true, options: [] });
+    qc.setQueryData(["public-models", ""], []);
+    qc.setQueryData(["catalog"], { entries: [] });
+    emit("settings", { model_routes: [] });
+    await settle();
+    check(qc.getQueryState(["serve-options"])?.isInvalidated === true, "a settings event makes the serve options stale");
+    check(qc.getQueryState(["public-models", ""])?.isInvalidated === true, "a settings event makes the public model list stale");
+    check(qc.getQueryState(["catalog"])?.isInvalidated !== true, "...but not the catalog");
+    emit("hello", hello("run-c")); // another run
+    await settle();
+    check(qc.getQueryState(["catalog"])?.isInvalidated === true, "a restarted launcher makes the download catalog stale");
+  }
+
+  stop();
+  void requests;
+  return failures;
+}

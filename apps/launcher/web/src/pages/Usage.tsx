@@ -2,7 +2,7 @@
 // launcher's own accounting (GET /launcher/api/usage). Totals on top, tokens per day stacked by
 // model, then the same totals by model and by client.
 
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { ChartColumnBig, CircleX, TriangleAlert } from "lucide-react";
 
@@ -377,9 +377,16 @@ function GroupTable({
 export function UsagePage() {
   const [preset, setPreset] = useState<Preset>("30");
   const now = useNow(60_000);
-  const today = localDay(new Date(now));
+  // Days are the launcher host's calendar (its rows are bucketed that way): use the host's day once a reply
+  // has told it, the browser's until then.
+  const [hostToday, setHostToday] = useState<string | null>(null);
+  const today = hostToday ?? localDay(new Date(now));
   const range = useMemo(() => rangeOf(preset, today), [preset, today]);
   const usage = useUsage(range);
+  const replyToday = usage.data?.today;
+  useEffect(() => {
+    if (replyToday && replyToday !== hostToday) setHostToday(replyToday);
+  }, [replyToday, hostToday]);
   const palette = useCategoricalPalette();
 
   const rows = useMemo(() => usage.data?.rows ?? [], [usage.data]);

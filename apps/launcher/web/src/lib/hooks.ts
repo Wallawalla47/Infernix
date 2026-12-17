@@ -74,9 +74,14 @@ export function useOpenLogFolder() {
 export function useEndpoints(): { openai: string; anthropic: string } {
   const launcher = useLive((live) => live.launcher);
   const fallback = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:1234";
+  // The launcher names itself by its listen address, which is loopback when it listens on every address: from another
+  // computer the address this page was opened at is the one that works.
+  const loopback = (url: string | undefined) => url !== undefined && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(url);
+  const remote = typeof window !== "undefined" && !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname);
+  const own = launcher !== null && launcher !== undefined && !(remote && loopback(launcher.endpoints.openai));
   return {
-    openai: launcher?.endpoints.openai ?? `${fallback}/v1`,
-    anthropic: launcher?.endpoints.anthropic ?? fallback,
+    openai: own ? launcher.endpoints.openai : `${fallback}/v1`,
+    anthropic: own ? launcher.endpoints.anthropic : fallback,
   };
 }
 

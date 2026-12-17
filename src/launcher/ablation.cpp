@@ -11,6 +11,7 @@
 #include <fstream>
 #include <memory>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -68,9 +69,11 @@ constexpr const char* kJobFile    = "job.json";
 constexpr const char* kPythonFile = "python.json";
 // The version, whether pip is there (Set up installs with it: Debian and Ubuntu leave it out of their Python until
 // python3-pip is installed), and the interpreter it really is.
+// and the machine and pointer width (compiled packages are built for one: x64 extension modules do not import in x86).
 constexpr const char* kProbe =
-    "import sys, importlib.util; print('INFERNIX-PYTHON', '.'.join(map(str, sys.version_info[:3])), "
-    "int(importlib.util.find_spec('pip') is not None), sys.executable, sep='|')";
+    "import sys, struct, platform, importlib.util; print('INFERNIX-PYTHON', '.'.join(map(str, sys.version_info[:3])), "
+    "int(importlib.util.find_spec('pip') is not None), platform.machine().lower() + '-' + str(struct.calcsize('P') * 8), "
+    "sys.executable, sep='|')";
 constexpr std::string_view kProbeTag = "INFERNIX-PYTHON|";
 
 bool active_state(const std::string& state) {
@@ -142,6 +145,7 @@ std::string tail_lines(const std::deque<std::string>& log, std::size_t count) {
 struct Probe {
     fs::path executable;
     std::string version;
+    std::string arch; // "amd64-64"
     int major = 0;
     int minor = 0;
     bool pip  = false;
@@ -160,15 +164,18 @@ std::optional<Probe> probe_python(const fs::path& exe, std::string& why) {
     while (result->exit_code == 0 && std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') { line.pop_back(); }
         if (!line.starts_with(kProbeTag)) { continue; }
-        // "version|pip|executable" (the executable last: a POSIX path may hold a bar).
+        // "version|pip|arch|executable" (the executable last: a POSIX path may hold a bar).
         const std::size_t bar = line.find('|', kProbeTag.size());
         if (bar == std::string::npos) { break; }
         const std::size_t second = line.find('|', bar + 1);
         if (second == std::string::npos) { break; }
+        const std::size_t third = line.find('|', second + 1);
+        if (third == std::string::npos) { break; }
         Probe probe;
         probe.version              = line.substr(kProbeTag.size(), bar - kProbeTag.size());
         probe.pip                  = line.substr(bar + 1, second - bar - 1) == "1";
-        const std::string location = line.substr(second + 1);
+        probe.arch                 = line.substr(second + 1, third - second - 1);
+        const std::string location = line.substr(third + 1);
         probe.executable           = location.empty() ? exe : utf8_path(location);
         if (std::sscanf(probe.version.c_str(), "%d.%d", &probe.major, &probe.minor) != 2) { break; }
         return probe;
@@ -329,6 +336,11 @@ Ablation::Ablation(fs::path data_dir, std::optional<fs::path> tool_dir, Hooks ho
             job.run.trials     = json_or<int>(run, "trials", 300);
             job.run.name       = json_or<std::string>(run, "name", "");
             job.run.gate       = json_or<bool>(run, "gate", true);
+            if (run.contains("argv") && run["argv"].is_array()) {
+                for (const Json& arg : run["argv"]) {
+                    if (arg.is_string()) { job.run.argv.push_back(arg.get<std::string>()); }
+                }
+            }
             if (run.contains("env") && run["env"].is_array()) {
                 for (const Json& pair : run["env"]) {
                     if (pair.is_array() && pair.size() == 2 && pair[0].is_string() && pair[1].is_string()) {
@@ -401,7 +413,7 @@ void Ablation::detect_python() {
         std::string why;
         const std::optional<Probe> probe = probe_python(candidate, why);
         if (probe && new_enough(probe->major, probe->minor) && probe->pip) {
-            found = Python{probe->executable, probe->version, probe->major, probe->minor};
+            found = Python{probe->executable, probe->version, probe->arch, probe->major, probe->minor};
             tried.push_back({{"path", path_utf8(candidate)}, {"result", "Python " + probe->version}});
             break;
         }
@@ -417,6 +429,7 @@ void Ablation::detect_python() {
     python_tried_  = std::move(tried);
     catalogue_     = nullptr;
     catalogue_error_.clear();
+    ++python_generation_; // a prompt-set list asked of the previous interpreter is not this one's
 }
 
 void Ablation::choose_python(const std::string& executable) {
@@ -433,6 +446,18 @@ void Ablation::choose_python(const std::string& executable) {
     // probe below judges whether it runs.
     if (!path.empty() && !fs::exists(fs::symlink_status(utf8_path(path), error))) {
         throw std::invalid_argument(path + " does not exist");
+    }
+    // A Python that cannot run the tool is refused before it replaces the one in use (empty: find one again).
+    if (!path.empty()) {
+        std::string why;
+        const std::optional<Probe> probe = probe_python(utf8_path(path), why);
+        if (!probe || !new_enough(probe->major, probe->minor) || !probe->pip) {
+            throw std::invalid_argument(path + (!probe ? " does not run as a Python: " + why
+                                                : !new_enough(probe->major, probe->minor)
+                                                    ? " is Python " + probe->version + ", older than 3.11"
+                                                    : " is Python " + probe->version + " without pip") +
+                                        "; the Python in use is unchanged");
+        }
     }
     fs::create_directories(root_, error);
     write_file_atomic(root_ / kPythonFile, Json{{"python", path}}.dump(1));
@@ -512,18 +537,56 @@ bool Ablation::packages_ready_locked() const {
     if (!text || !requirements) { return false; }
     try {
         const Json setup = Json::parse(*text);
-        // Compiled packages (numpy) are built for one minor version of Python.
-        return setup.value("python_minor", "") == minor_version(python_->major, python_->minor) &&
-               setup.value("requirements_sha256", "") == sha256_hex(*requirements);
+        // Compiled packages (numpy) are built for one minor version of Python, and one machine and pointer width.
+        if (json_or<std::string>(setup, "python_minor", "") != minor_version(python_->major, python_->minor) ||
+            json_or<std::string>(setup, "python_arch", "") != python_->arch ||
+            json_or<std::string>(setup, "requirements_sha256", "") != sha256_hex(*requirements)) {
+            return false;
+        }
     } catch (const Json::exception&) { return false; }
+    // The packages themselves, still there: the stamp outlives a cleaner that removed some of them.
+    std::set<std::string> installed; // normalised names of the .dist-info folders
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(packages_, error)) {
+        const std::string name = lower(path_utf8(entry.path().filename()));
+        if (!name.ends_with(".dist-info")) { continue; }
+        // "<name>-<version>.dist-info": the name is what precedes the version's dash (the suffix has one too).
+        const std::string stem = name.substr(0, name.size() - std::string_view(".dist-info").size());
+        std::string package    = stem.substr(0, stem.rfind('-'));
+        std::replace_if(package.begin(), package.end(), [](char c) { return c == '-' || c == '.'; }, '_');
+        installed.insert(package);
+    }
+    std::stringstream lines(*requirements);
+    std::string line;
+    while (std::getline(lines, line)) {
+        line = trim(line.substr(0, line.find('#')));
+        std::size_t end = 0;
+        while (end < line.size() && (std::isalnum(static_cast<unsigned char>(line[end])) || line[end] == '-' ||
+                                     line[end] == '_' || line[end] == '.')) {
+            ++end;
+        }
+        if (end == 0) { continue; }
+        std::string package = lower(line.substr(0, end));
+        std::replace_if(package.begin(), package.end(), [](char c) { return c == '-' || c == '.'; }, '_');
+        if (!installed.contains(package)) { return false; }
+    }
+    return true;
 }
 
 void Ablation::load_catalogue() {
     std::optional<Python> python;
+    std::uint64_t generation = 0;
     {
         std::lock_guard lock(mutex_);
-        if (!catalogue_.is_null() || !catalogue_error_.empty() || !python_ || !tool_) { return; }
-        python = python_;
+        // A failed list is asked again after half a minute (a one-time failure must not strand the page; the Detect
+        // Python action is not the only way out), and never by two callers at once.
+        const bool retry = !catalogue_error_.empty() && now_ms() - catalogue_failed_ms_ >= 30000;
+        if (!catalogue_.is_null() || (!catalogue_error_.empty() && !retry) || !python_ || !tool_ || catalogue_loading_) {
+            return;
+        }
+        python            = python_;
+        generation        = python_generation_;
+        catalogue_loading_ = true;
     }
     // `datasets list` needs only Python's standard library: the list shows before the packages are installed.
     const std::optional<CaptureResult> result =
@@ -544,8 +607,12 @@ void Ablation::load_catalogue() {
         } catch (const Json::exception&) { error = "the ablation tool's prompt-set list is not JSON"; }
     }
     std::lock_guard lock(mutex_);
+    catalogue_loading_ = false;
+    // The answer of an interpreter that is no longer the selected one is dropped (it was asked before the change).
+    if (generation != python_generation_) { return; }
     catalogue_       = std::move(catalogue);
     catalogue_error_ = error.empty() && catalogue_.is_null() ? "no prompt sets" : error;
+    if (!catalogue_error_.empty()) { catalogue_failed_ms_ = now_ms(); }
 }
 
 Json Ablation::fetched_presets() const {
@@ -556,10 +623,13 @@ Json Ablation::fetched_presets() const {
         if (!entry.is_directory(status)) { continue; }
         // A set fetched before the tool had a validation pair counts as not fetched, so the page fetches it again.
         const std::optional<std::string> text = read_file(entry.path() / "sets.json");
-        if (!text || !fs::is_regular_file(entry.path() / "harmful.txt", status) ||
-            !fs::is_regular_file(entry.path() / "harmless.txt", status) ||
-            !fs::is_regular_file(entry.path() / "validate-harmful.txt", status) ||
-            !fs::is_regular_file(entry.path() / "validate-benign.txt", status)) {
+        // Every list present and not empty: a run uses the validation pair only when both have lines (it would
+        // otherwise silently change what the fit is judged on).
+        const auto filled = [&](const char* name) {
+            return fs::is_regular_file(entry.path() / name, status) && fs::file_size(entry.path() / name, status) > 0;
+        };
+        if (!text || !filled("harmful.txt") || !filled("harmless.txt") || !filled("validate-harmful.txt") ||
+            !filled("validate-benign.txt")) {
             continue;
         }
         try {
@@ -590,6 +660,8 @@ Json Ablation::job_json_locked() const {
           {"name", job_->run.name},
           {"gate", job_->run.gate}}},
         {"run_dir", path_utf8(job_->run_dir)},
+        // Immutable for the run: its work folder's name (the hash of its command line, files, prompt set and name).
+        {"run_id", job_->run_dir.empty() ? Json(nullptr) : Json(path_utf8(job_->run_dir.filename()))},
         {"choice", job_->choice ? Json{{"trial", job_->choice->trial}, {"name", job_->choice->name}} : Json(nullptr)},
         {"state", job_->state},
         {"active", job_active_},
@@ -599,6 +671,7 @@ Json Ablation::job_json_locked() const {
         {"progress", job_->progress},
         {"log", std::move(log)},
         {"exported", job_->exported ? Json(*job_->exported) : Json(nullptr)},
+        {"persist_error", persist_error_.empty() ? Json(nullptr) : Json(persist_error_)},
     };
 }
 
@@ -685,6 +758,9 @@ void Ablation::run_task(Task task, std::function<std::string(fs::path& executabl
             {
                 std::lock_guard lock(mutex_);
                 task_child_ = child.get();
+                // A shutdown that came while the child was starting found no child to end (it kills the registered
+                // one): the child is ended here, as soon as it is known.
+                if (shutting_down_) { child->kill(); }
             }
             while (!child->wait_for(std::chrono::milliseconds(500))) {
                 if (dirty->exchange(false)) { publish(); }
@@ -757,7 +833,18 @@ void Ablation::setup() {
     task.message = download_python ? "downloading a portable Python, then installing numpy and optuna"
                                    : "installing numpy and optuna for " + python_text;
     task.started = now_ms();
-    const fs::path requirements = *tool_ / "requirements.txt";
+    // The requirements as they are now, in a file of its own: pip reads this snapshot and the stamp hashes this text,
+    // so an edit of the tool's file meanwhile cannot make the installed packages pass for the new requirements.
+    const std::optional<std::string> requirements_text = read_file(*tool_ / "requirements.txt");
+    const fs::path requirements                      = root_ / "requirements.snapshot.txt";
+    try {
+        if (!requirements_text) { throw std::runtime_error("cannot read " + path_utf8(*tool_ / "requirements.txt")); }
+        write_file_atomic(requirements, *requirements_text);
+    } catch (const std::exception& failure) {
+        std::lock_guard lock(mutex_);
+        task_running_ = false;
+        throw std::invalid_argument(failure.what());
+    }
     // The portable Python first when no Python was found; then pip with the Python found.
     // The Python pip runs with: the setup file records it, whatever the page chooses meanwhile.
     const auto used = std::make_shared<std::optional<Python>>();
@@ -777,21 +864,46 @@ void Ablation::setup() {
              {"-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--no-warn-script-location",
               "--target", path_utf8(staging), "-r", path_utf8(requirements)},
              {{"PYTHONUTF8", "1"}},
-             [this, staging, requirements, used](int code) -> std::string {
+             [this, staging, requirements_text = requirements_text.value_or(""), used](int code) -> std::string {
                  if (code != 0) { return "pip ended with exit code " + std::to_string(code) + " (the log says why)"; }
                  const std::optional<Python> python = *used;
                  if (!python) { return "no Python"; }
+                 // The working packages are kept aside until the new ones are in place, and put back if they cannot be.
                  std::error_code failure;
-                 fs::remove_all(packages_, failure);
+                 const fs::path previous = root_ / "packages.old";
+                 fs::remove_all(previous, failure);
+                 const bool had_previous = fs::exists(packages_, failure);
+                 if (had_previous) {
+                     fs::rename(packages_, previous, failure);
+                     if (failure) {
+                         return "cannot replace " + path_utf8(packages_) + ": " + error_text(failure) + " (the packages in use are unchanged)";
+                     }
+                 }
                  fs::rename(staging, packages_, failure);
-                 if (failure) { return "cannot move the packages into " + path_utf8(packages_) + ": " + error_text(failure); }
-                 write_file_atomic(packages_ / kSetupFile,
-                                   Json{{"python", path_utf8(python->executable)},
-                                        {"python_version", python->version},
-                                        {"python_minor", minor_version(python->major, python->minor)},
-                                        {"requirements_sha256", sha256_hex(read_file(requirements).value_or(""))},
-                                        {"installed", now_ms()}}
-                                       .dump(1));
+                 if (failure) {
+                     const std::string why = error_text(failure);
+                     std::error_code restore;
+                     if (had_previous) { fs::rename(previous, packages_, restore); }
+                     return "cannot move the packages into " + path_utf8(packages_) + ": " + why +
+                            (had_previous && !restore ? " (the packages in use are unchanged)" : "");
+                 }
+                 try {
+                     write_file_atomic(packages_ / kSetupFile,
+                                       Json{{"python", path_utf8(python->executable)},
+                                            {"python_version", python->version},
+                                            {"python_minor", minor_version(python->major, python->minor)},
+                                            {"python_arch", python->arch},
+                                            {"requirements_sha256", sha256_hex(requirements_text)},
+                                            {"installed", now_ms()}}
+                                           .dump(1));
+                 } catch (const std::exception& stamp_failure) {
+                     // Without its stamp the new tree is not a working installation: the old one returns.
+                     std::error_code restore;
+                     fs::remove_all(packages_, restore);
+                     if (had_previous) { fs::rename(previous, packages_, restore); }
+                     return std::string("cannot write the installation record: ") + stamp_failure.what();
+                 }
+                 fs::remove_all(previous, failure);
                  std::lock_guard lock(mutex_);
                  if (task_) { task_->message = "numpy and optuna are installed for Python " + python->version; }
                  return "";
@@ -812,6 +924,10 @@ void Ablation::fetch(const std::string& preset) {
         if (task_running_) { throw std::invalid_argument("an installation or a download is already running"); }
         if (!tool_) { throw std::invalid_argument("the ablation tool was not found"); }
         if (!python_) { throw std::invalid_argument("no Python yet: Set up first (it downloads one when none is found)"); }
+        // The download replaces the set's files one by one: not under a run that reads them.
+        if (job_active_ && job_ && job_->run.preset == preset) {
+            throw std::invalid_argument("a run uses the prompt set " + preset + ": stop it first");
+        }
         if (catalogue_.is_array()) {
             const auto known = std::find_if(catalogue_.begin(), catalogue_.end(),
                                             [&](const Json& entry) { return entry.value("name", "") == preset; });
@@ -869,13 +985,41 @@ void Ablation::launch_job(Job job) {
         stop_now_       = false;
         save_job_locked();
     }
-    job_thread_ = std::thread([this] { job_main(); });
+    job_thread_ = std::thread([this] {
+        // An exception ends the run, not the launcher: the job is settled as failed (job_main settles its own ends).
+        try {
+            job_main();
+        } catch (const std::exception& failure) {
+            bool active = false;
+            {
+                std::lock_guard lock(mutex_);
+                active = job_active_;
+            }
+            if (active) { finish_job("failed", std::string("the launcher's run thread failed: ") + failure.what()); }
+        }
+    });
     publish();
 }
 
-void Ablation::start(const AblationRun& request) {
+void Ablation::start(const AblationRun& asked, const std::string& resume_run_id) {
     std::lock_guard control(control_mutex_);
     const std::optional<Python> python = ready_for_job();
+    // Resuming is of the saved run, as it was saved: its own command line, environment, prompt set, trials and name,
+    // not the configuration's latest (an edited one would hash to a work folder of its own and begin at trial zero).
+    AblationRun request = asked;
+    if (!resume_run_id.empty()) {
+        std::lock_guard lock(mutex_);
+        if (!job_ || job_->run_dir.empty() || path_utf8(job_->run_dir.filename()) != resume_run_id) {
+            throw std::invalid_argument("that run is not the last one any more: start a fresh run");
+        }
+        if (job_->state != "stopped" && job_->state != "failed") {
+            throw std::invalid_argument("only a stopped or failed run can be resumed (this one is " + job_->state + ")");
+        }
+        request = job_->run;
+        // A job saved by a build before the command line was kept has none: the configuration's now is used, and the
+        // fingerprint check below still refuses it when the run would differ.
+        if (request.argv.empty()) { request.argv = asked.argv; }
+    }
     if (!valid_name(request.name)) {
         throw std::invalid_argument("a sidecar name is 1 to 64 letters, digits, '.', '_' or '-', starting with a "
                                     "letter or digit");
@@ -886,8 +1030,13 @@ void Ablation::start(const AblationRun& request) {
     if (request.argv.size() < 2) { throw std::invalid_argument("the configuration has no command line"); }
     const fs::path prompts = prompts_ / request.preset;
     std::error_code error;
-    if (!valid_preset(request.preset) || !fs::is_regular_file(prompts / "harmful.txt", error) ||
-        !fs::is_regular_file(prompts / "harmless.txt", error)) {
+    // Every list a run takes its prompts from, with lines (the validation pair too: a run silently leaves it out when
+    // either is empty, which changes how the fit is judged).
+    const auto filled = [&](const char* name) {
+        return fs::is_regular_file(prompts / name, error) && fs::file_size(prompts / name, error) > 0;
+    };
+    if (!valid_preset(request.preset) || !filled("harmful.txt") || !filled("harmless.txt") ||
+        !filled("validate-harmful.txt") || !filled("validate-benign.txt")) {
         throw std::invalid_argument("download the prompt set " + request.preset + " first");
     }
     if (fs::exists(sidecars_ / utf8_path(request.name + ".safetensors"), error)) {
@@ -926,6 +1075,10 @@ void Ablation::start(const AblationRun& request) {
                            {"preset", request.preset},
                            {"name", request.name}};
     const fs::path run_dir = runs_ / utf8_path(request.name + "-" + sha256_hex(identity.dump()).substr(0, 10));
+    if (!resume_run_id.empty() && path_utf8(run_dir.filename()) != resume_run_id) {
+        throw std::invalid_argument("a file the run was made with (the server, a template or an adapter) has changed since: "
+                                    "it cannot continue; start a fresh run");
+    }
     if (!fs::is_regular_file(run_dir / "run.json", error)) {
         // init reads the configuration and refuses one it cannot fit, before anything is unloaded.
         fs::remove_all(run_dir, error);
@@ -957,12 +1110,16 @@ void Ablation::start(const AblationRun& request) {
     launch_job(std::move(job));
 }
 
-void Ablation::choose(int trial, const std::string& name) {
+void Ablation::choose(int trial, const std::string& name, const std::string& run_id) {
     std::lock_guard control(control_mutex_);
     (void)ready_for_job();
     Job job;
     {
         std::lock_guard lock(mutex_);
+        // The run the page was showing, not whichever is the last by now (it may have another run's trial of this number).
+        if (run_id.empty() || !job_ || path_utf8(job_->run_dir.filename()) != run_id) {
+            throw std::invalid_argument("the page shows another run than the last one: reload it, then choose the trial");
+        }
         // The trials are the last run's: its progress shows the front they came from.
         const bool has_front = job_ && job_->progress.is_object() && job_->progress.contains("front") &&
                                job_->progress["front"].is_array() && !job_->progress["front"].empty();
@@ -976,9 +1133,15 @@ void Ablation::choose(int trial, const std::string& name) {
         job.progress["grade"]   = nullptr;
         job.progress["gate"]    = nullptr;
         job.progress["export"]  = nullptr;
+        bool member = false;
         for (const Json& row : job.progress["front"]) {
-            if (row.is_object() && row.value("trial", -1) == trial) { job.progress["best"] = row; }
+            if (row.is_object() && json_or<int>(row, "trial", -1) == trial) {
+                job.progress["best"] = row;
+                member               = true;
+            }
         }
+        // Before the GPU is taken: the trial must be one of this run's.
+        if (!member) { throw std::invalid_argument("trial " + std::to_string(trial) + " is not one of the last run's trials"); }
     }
     if (trial < 0) { throw std::invalid_argument("choose a trial of the last run"); }
     if (!valid_name(name)) {
@@ -1040,12 +1203,22 @@ void Ablation::save_job_locked() const {
     // The configuration's environment, which a `choose` after a restart runs the tool with (the page is not sent it).
     Json env = Json::array();
     for (const auto& [name, value] : job_->run.env) { env.push_back({name, value}); }
-    saved["run"]["env"] = std::move(env);
+    saved["run"]["env"]  = std::move(env);
+    saved["run"]["argv"] = job_->run.argv; // the fingerprint's command line: a resume after a restart runs exactly this
     std::error_code error;
     fs::create_directories(root_, error);
-    try {
-        write_file_atomic(root_ / kJobFile, saved.dump(1));
-    } catch (const std::exception&) {} // the page still shows it; a restart forgets it
+    // One more try after a pause (a scanner or an indexer holding the file for a moment); a write that still fails is
+    // told on the page (job.persist_error), since a restart then forgets the run.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        try {
+            write_file_atomic(root_ / kJobFile, saved.dump(1));
+            persist_error_.clear();
+            return;
+        } catch (const std::exception& failure) {
+            persist_error_ = failure.what();
+        }
+        if (attempt == 0) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }
+    }
 }
 
 void Ablation::end_leftover_engines(const fs::path& run_dir) {
@@ -1059,7 +1232,9 @@ void Ablation::end_leftover_engines(const fs::path& run_dir) {
             const std::uint32_t pid  = engine.value("pid", std::uint32_t{0});
             const std::string program = path_utf8(utf8_path(engine.value("executable", "")).filename());
             if (pid == 0 || program.empty()) { continue; }
-            if (end_leftover_process(pid, program, std::chrono::seconds(30))) {
+            // The process creation stamp the tool recorded with the pid (engine.py): a reused id is not ended.
+            const std::uint64_t started = engine.value("started", std::uint64_t{0});
+            if (end_leftover_process(pid, program, started, std::chrono::seconds(30))) {
                 std::error_code removed;
                 fs::remove(entry.path(), removed);
             } else if (hooks_.event) {
@@ -1200,7 +1375,8 @@ void Ablation::job_main() {
         try {
             Json progress = Json::parse(*text);
             std::lock_guard lock(mutex_);
-            if (job_->state == "running") { job_->message = progress.value("message", job_->message); }
+            // json_or: a record of another shape (a number for the state, say) is shown, never thrown at the thread.
+            if (job_->state == "running") { job_->message = json_or<std::string>(progress, "message", job_->message); }
             job_->progress = std::move(progress);
         } catch (const Json::exception&) {} // written whole (a rename), so only a foreign file fails
         *dirty = true;
@@ -1247,8 +1423,8 @@ void Ablation::job_main() {
         progress = job_->progress;
         recent   = tail_lines(job_->log, 4);
     }
-    const std::string reported = progress.is_object() ? progress.value("state", "") : "";
-    const std::string message  = progress.is_object() ? progress.value("message", "") : "";
+    const std::string reported = json_or<std::string>(progress, "state", "");
+    const std::string message  = json_or<std::string>(progress, "message", "");
     if (code == 0 && (reported == "done" || reported == "no_sidecar")) {
         finish_job(reported, message);
     } else if (asked || code == 130) {

@@ -32,6 +32,10 @@ namespace infernix::launcher {
     return slash == std::string::npos ? repo : repo.substr(0, slash) + "--" + repo.substr(slash + 1);
 }
 
+// A path as a comparison key: two spellings of one location (separators, `.` and `..`, links, and case where the
+// filesystem ignores it: Windows) give the same string; case-distinct names on a case-sensitive filesystem do not.
+[[nodiscard]] std::string path_identity(const std::filesystem::path& path);
+
 struct DownloadFile {
     std::string path;
     std::uint64_t bytes = 0;
@@ -59,6 +63,11 @@ struct DownloadJob {
     std::int64_t created_at = 0;
     std::optional<std::int64_t> finished_at;
     double speed_bps = 0.0;
+    // An update's staged files are being installed: past the point where a pause or cancel can still stop it.
+    bool committing = false;
+    // The order the jobs finished in (1, 2, ...; 0 for a job that has not, or one saved before this was recorded): what
+    // the update check takes as "installed later" instead of a wall clock that can go back.
+    std::uint64_t finish_seq = 0;
 };
 
 class Downloads {
@@ -69,6 +78,9 @@ public:
         std::function<std::string()> token;
         std::function<int()> connections;
         std::function<bool()> verify;
+        // Why an update's files cannot be replaced now ("<alias> is loaded from that folder..."), or empty: asked just
+        // before the staged files are installed, since a model may have started during the transfer.
+        std::function<std::string(const std::filesystem::path& target_dir)> in_use;
         // A job finished: its folder should be scanned (and added to the model folders).
         std::function<void(const std::filesystem::path& dest_dir, const std::filesystem::path& target_dir,
                            const std::string& repo)>
@@ -92,12 +104,25 @@ public:
     Json create(const Json& request);
     void pause(const std::string& id);
     void resume(const std::string& id);
+    // Once the job's files are being installed (an update's last step) a pause or cancel is too late and changes
+    // nothing: the job ends `done`.
     void cancel(const std::string& id);
-    void remove(const std::string& id);
+    // Forgets a finished job. A just-cancelled one is waited for (up to 10 s) until its worker has let go of it;
+    // false when the job is still active or still owned, and so stays.
+    bool remove(const std::string& id);
+    // Every finished download's record, listed or removed from the list: what is installed where (the update check).
+    [[nodiscard]] Json provenance() const;
+    // The bytes a download of `files` (names in the repository) at `revision` into `target_dir` still has to fetch:
+    // what is not already installed or held as validated partial chunks; what enqueueing checks the free space with.
+    [[nodiscard]] Json estimate(const Json& request);
     [[nodiscard]] bool active() const;
     void shutdown();
 
 private:
+    // create() and estimate(): the request's plan; `estimate_only` stops before anything is queued.
+    Json plan(const Json& request, bool estimate_only);
+    [[nodiscard]] std::optional<Json> installed_record(const std::string& repo, const std::filesystem::path& target_dir,
+                                                       const std::string& path) const;
     void run();
     void run_job(DownloadJob& job);
     // An update's staged files replace the installed ones, all or none (an empty string: done; else why not).
@@ -115,8 +140,10 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::unique_ptr<DownloadJob>> jobs_;
+    std::deque<std::unique_ptr<DownloadJob>> retired_; // done jobs removed from the list: installed-file provenance
     std::atomic<bool> interrupt_{false}; // the running job was paused, cancelled or the launcher stops
     std::string running_id_;
+    std::uint64_t finish_counter_ = 0; // the last finish_seq given
     bool stopping_ = false;
     std::thread worker_;
     std::thread reporter_;

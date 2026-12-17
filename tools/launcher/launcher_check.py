@@ -1612,10 +1612,10 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               str({k: fitted.get(k) for k in ("picked_on", "validation", "best")}))
         other = front[0]["trial"] if front else 3
         name = f"stub-cut-t{other}"
-        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": "stub-cut"})
+        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": "stub-cut", "run_id": (job() or {}).get("run_id")})
         check("ablation: choose is refused a name a sidecar has", status == 400 and "exists" in json.dumps(body),
               f"{status} {body}")
-        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": name})
+        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": name, "run_id": (job() or {}).get("run_id")})
         check("ablation: choose starts", status == 200, f"{status} {body}")
         done = wait_job(ended, 60)
         exported = Path((done or {}).get("exported") or "")
@@ -1642,12 +1642,16 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               str(exported))
         check("ablation: choose's engines are gone and the GPU free",
               not list((run_dir / "engines").glob("*.json")) and not instance(port)["ablation_holds_gpu"])
-        status, body = call(port, "POST", f"{api}/choose", {"trial": 99, "name": "stub-cut-t99"})
-        failed = wait_job(ended, 60) if status == 200 else None
-        check("ablation: a trial the study lacks fails with the tool's reason, the front still shown",
-              bool(failed) and failed["state"] == "failed" and "did not complete" in failed["message"] and
-              len([r for r in ((failed["progress"] or {}).get("front") or []) if not r.get("off_front")]) == 4,
-              f"{status} {body if status != 200 else failed and failed['message']}")
+        # A trial that is not one of the run's is refused before the GPU is taken (candidates DR-801), the run's front
+        # still shown.
+        status, body = call(port, "POST", f"{api}/choose",
+                            {"trial": 99, "name": "stub-cut-t99", "run_id": (job() or {}).get("run_id")})
+        after = job() or {}
+        check("ablation: a trial the run lacks is refused before the GPU is taken, the front still shown",
+              status == 400 and "not one of the last run's trials" in json.dumps(body) and
+              not instance(port)["ablation_holds_gpu"] and
+              len([r for r in ((after.get("progress") or {}).get("front") or []) if not r.get("off_front")]) == 4,
+              f"{status} {body}")
     with section("ablation: without the refusal gate"):
         configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.1"})
         status, body = start("stub-nogate", 10, gate=False)

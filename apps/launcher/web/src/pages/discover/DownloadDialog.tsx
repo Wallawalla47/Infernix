@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, FolderOpen, HardDriveDownload, LoaderCircle, Puzzle, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -21,8 +21,9 @@ import { Switch } from "@/components/ui/switch";
 import { api, errorMessage } from "@/lib/api";
 import type { CatalogEntry, DownloadRequest, Library, RepoFile, RepoFileRole, RepoListing } from "@/lib/api-types";
 import { NGRAM_FORMAT_LABELS, formatBytes } from "@/lib/format";
-import { useSettings } from "@/lib/hooks";
-import { baseName, cleanPath, cn, joinPath, sum } from "@/lib/utils";
+import { useDebounced, useSettings } from "@/lib/hooks";
+import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor } from "@/lib/library";
+import { baseName, cleanPath, cn, dirName, joinPath, pathInside, sum } from "@/lib/utils";
 
 const ROLE_LABEL: Record<RepoFileRole, string> = {
   model: "model",
@@ -90,25 +91,6 @@ export function inLibrary(entry: CatalogEntry, library: Library | undefined): bo
   return library.models.some((model) => match(model.file_name, model.name));
 }
 
-function hasDrafterFor(entry: CatalogEntry, library: Library | undefined): boolean {
-  if (!library || !entry.drafter_repo) return false;
-  const name = repoName(entry.drafter_repo).toLowerCase();
-  return library.drafters.some(
-    (drafter) =>
-      drafter.file_name.toLowerCase().startsWith(name) ||
-      (entry.family === "qwen3.8-flash-next" && drafter.target_architecture === "Qwen4ExpForCausalLM") ||
-      (entry.family === "qwen4-35b-a3b" && drafter.target_architecture === "Qwen4MoeForCausalLM"),
-  );
-}
-
-function hasNgramVolume(entry: CatalogEntry, library: Library | undefined): boolean {
-  if (!library) return false;
-  const files = new Set(entry.ngram_options.map((option) => option.file.toLowerCase()));
-  return library.ngram_volumes.some(
-    (volume) => files.has(volume.file_name.toLowerCase()) || entry.family === "qwen3.8-flash-next",
-  );
-}
-
 const NONE = "none";
 
 function optionKey(repo: string, file: string): string {
@@ -170,7 +152,7 @@ export function DownloadDialog({
     if (entry) {
       setWithDrafter(entry.drafter_repo !== null && !hasDrafterFor(entry, library));
       const recommended = entry.ngram_options.find((option) => option.recommended) ?? entry.ngram_options[0];
-      setNgram(recommended && !hasNgramVolume(entry, library) ? optionKey(recommended.repo, recommended.file) : NONE);
+      setNgram(recommended && !hasNgramVolumeFor(entry, library) ? optionKey(recommended.repo, recommended.file) : NONE);
     } else {
       setWithDrafter(false);
       setNgram(NONE);
@@ -185,12 +167,23 @@ export function DownloadDialog({
     if (open && downloadDir.length > 0) setDest((old) => (old.length > 0 ? old : downloadDir));
   }, [open, downloadDir]);
 
+  // The files the user ticked or unticked themselves: a refreshed listing (a reconnect, a file that appeared locally)
+  // recomputes the defaults but keeps these choices for the files still listed.
+  const chosen = useRef(new Map<string, boolean>());
+  useEffect(() => {
+    chosen.current = new Map();
+  }, [open, repo]);
   useEffect(() => {
     if (!listing.data) return;
     setSelected(
       new Set(
         listing.data.files
-          .filter((file) => file.default_selected && file.present_locally === null && !(chooser && file.role === "ngram"))
+          .filter(
+            (file) =>
+              (chosen.current.get(file.path) ??
+                (file.default_selected && file.present_locally === null)) &&
+              !(chooser && file.role === "ngram"),
+          )
           .map((file) => file.path),
       ),
     );
@@ -224,37 +217,87 @@ export function DownloadDialog({
       ngramChoice.bytes)
     : 0;
   const drafterBytes = withDrafter ? sum(drafterFiles.map((file) => file.bytes)) : 0;
+  // A drafter ticked but its files not known (still listing, failed, or none): the download would silently leave it out.
+  const drafterMissing = withDrafter && drafterRepo !== null && drafterFiles.length === 0;
   const total = mainBytes + ngramBytes + drafterBytes;
   const freeBytes = free.data?.free_bytes ?? null;
-  const tooBig = freeBytes !== null && total > freeBytes;
-
   const requests = (): DownloadRequest[] => {
     const out: DownloadRequest[] = [];
     const main = files.filter((file) => selected.has(file.path)).map((file) => file.path);
     if (ngramChoice && sameRepo(ngramChoice.repo, repo)) main.push(ngramChoice.file);
-    if (main.length > 0) out.push({ repo, files: main, dest_dir: dest, subfolder: perRepo });
+    // The files are fetched at the revision the sizes above were listed at (not at whatever `main` is by then).
+    if (main.length > 0) out.push({ repo, files: main, dest_dir: dest, subfolder: perRepo, revision: listing.data?.revision });
     if (ngramChoice && !sameRepo(ngramChoice.repo, repo)) {
       out.push({ repo: ngramChoice.repo, files: [ngramChoice.file], dest_dir: dest, subfolder: perRepo });
     }
     if (withDrafter && drafterRepo && drafterFiles.length > 0) {
-      out.push({ repo: drafterRepo, files: drafterFiles.map((file) => file.path), dest_dir: dest, subfolder: perRepo });
+      out.push({
+        repo: drafterRepo,
+        files: drafterFiles.map((file) => file.path),
+        dest_dir: dest,
+        subfolder: perRepo,
+        revision: drafterListing.data?.revision,
+      });
     }
     return out;
+  };
+
+  // What the launcher would still fetch for exactly these requests (partial downloads and installed files count as
+  // done), and the room: the Download button is gated on this, not on the files' full size.
+  // (Asked once the ticks have settled: each estimate makes the launcher read the repository's listing.)
+  const plannedKey = JSON.stringify(open && dest.length > 0 && !drafterMissing && !listing.isLoading ? requests() : []);
+  const settledKey = useDebounced(plannedKey, 300);
+  const planned = JSON.parse(settledKey) as DownloadRequest[];
+  const estimate = useQuery({
+    queryKey: ["download-estimate", settledKey],
+    queryFn: () => Promise.all(planned.map((request) => api.estimateDownload(request))),
+    enabled: planned.length > 0,
+    staleTime: 10_000,
+    retry: 0,
+  });
+  const needed = estimate.data ? sum(estimate.data.map((item) => item.needed_bytes)) : null;
+  const estimateFree = estimate.data?.map((item) => item.free_bytes).find((value) => value !== null) ?? null;
+  const room = estimateFree ?? freeBytes;
+  // The launcher also wants its spare room (spare_bytes, 1 GiB) beyond what is fetched.
+  const spare = estimate.data ? Math.max(0, ...estimate.data.map((item) => item.spare_bytes)) : 0;
+  // The estimate when the launcher answered, else the files' full size.
+  const tooBig = room !== null && (needed ?? total) + spare > room;
+  // Files present with the right size are hashed, and fetched again if they differ: a warning, never a block.
+  const unverified = estimate.data ? sum(estimate.data.map((item) => item.unverified_bytes ?? 0)) : 0;
+  const unverifiedWarn = unverified > 0 && room !== null && (needed ?? total) + spare + unverified > room;
+  const upToDate = estimate.data !== undefined && estimate.data.length > 0 && needed === 0;
+
+  /** Closing the dialog while the requests are being sent stops the ones not yet sent. */
+  const dismissed = useRef(false);
+  const changeOpen = (next: boolean) => {
+    if (!next && submitting) dismissed.current = true;
+    onOpenChange(next);
   };
 
   const submit = async () => {
     const list = requests();
     if (list.length === 0 || dest.length === 0) return;
     setSubmitting(true);
+    dismissed.current = false;
     // The requests start one by one: once one is queued the dialog closes whatever follows, so a retry never
     // queues it twice, and a failure says which were queued.
     const queued: DownloadRequest[] = [];
     try {
       for (const request of list) {
+        // Cancelled (the dialog closed) while an earlier one was being sent: the rest are not sent.
+        if (dismissed.current) break;
         await api.startDownload(request);
         queued.push(request);
       }
-      toast.success(list.length === 1 ? `Downloading ${repoName(list[0].repo)}` : `Queued ${list.length} downloads`);
+      if (queued.length < list.length) {
+        toast.info(
+          queued.length === 0
+            ? "Download cancelled"
+            : `Download cancelled: ${queued.map((request) => repoName(request.repo)).join(", ")} was already queued (remove it from the list to stop it)`,
+        );
+      } else {
+        toast.success(list.length === 1 ? `Downloading ${repoName(list[0].repo)}` : `Queued ${list.length} downloads`);
+      }
     } catch (error) {
       if (queued.length === 0) {
         toast.error(errorMessage(error));
@@ -269,7 +312,7 @@ export function DownloadDialog({
     }
     try {
       await queryClient.invalidateQueries({ queryKey: ["downloads"] });
-      onQueued();
+      if (queued.length > 0) onQueued();
       onOpenChange(false);
     } finally {
       setSubmitting(false);
@@ -277,6 +320,7 @@ export function DownloadDialog({
   };
 
   const toggle = (path: string, checked: boolean) => {
+    chosen.current.set(path, checked);
     setSelected((old) => {
       const next = new Set(old);
       if (checked) next.add(path);
@@ -285,10 +329,12 @@ export function DownloadDialog({
     });
   };
 
-  const target = dest.length > 0 ? (perRepo ? joinPath(dest, repoName(repo)) : dest) : "";
+  // An adapter's folder is owner--name (its files have the same names in every adapter repository).
+  const folderOf = (name: string) => (adapter ? adapterFolderName(name) : repoName(name));
+  const target = dest.length > 0 ? (perRepo ? joinPath(dest, folderOf(repo)) : dest) : "";
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       {/* Its sections may shrink below their content, so a long "Already at" path truncates instead of widening them
           past the dialog. */}
       <DialogContent className="gap-4 sm:max-w-2xl [&>*]:min-w-0">
@@ -335,8 +381,11 @@ export function DownloadDialog({
                       <span className="min-w-0 flex-1">
                         <span className="block truncate font-mono text-xs">{file.path}</span>
                         {file.present_locally ? (
-                          <span className="block truncate text-[11px] text-muted-foreground">
+                          <span className="block text-[11px] break-all text-muted-foreground">
                             Already at {file.present_locally}
+                            {dest.length > 0 && !pathInside(file.present_locally, target)
+                              ? `: it is in ${dirName(file.present_locally)}, not in the destination; tick it to download a copy here`
+                              : ""}
                           </span>
                         ) : null}
                       </span>
@@ -371,7 +420,7 @@ export function DownloadDialog({
               <div className="text-sm font-medium">N-gram volume</div>
               <div className="text-xs text-muted-foreground">
                 Flash-Next needs one on a fast drive (NVMe); any table runs any conversion.
-                {entry && hasNgramVolume(entry, library) ? " You already have one in your folders." : ""}
+                {entry && hasNgramVolumeFor(entry, library) ? " You already have one in your folders." : ""}
               </div>
             </div>
             <div className="flex flex-col gap-1 rounded-lg border p-1" role="radiogroup" aria-label="N-gram volume">
@@ -457,28 +506,56 @@ export function DownloadDialog({
           ) : null}
         </div>
 
+        {drafterMissing ? (
+          <Alert variant="warning">
+            <TriangleAlert />
+            <AlertDescription>
+              {drafterListing.isError
+                ? `The drafter's files could not be listed (${errorMessage(drafterListing.error)}): untick the drafter to download without it.`
+                : drafterListing.isLoading
+                  ? "Listing the drafter's files…"
+                  : "The drafter repository lists no files to download: untick the drafter to download without it."}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        {upToDate ? (
+          <div className="text-xs text-muted-foreground">These files are installed already: nothing is left to download.</div>
+        ) : needed !== null && needed < total ? (
+          <div className="text-xs text-muted-foreground">
+            {formatBytes(needed)} of {formatBytes(total)} is still to fetch (the rest is installed or partly downloaded).
+          </div>
+        ) : null}
+
+        {unverified > 0 ? (
+          <div className={cn("text-xs", unverifiedWarn ? "text-warning" : "text-muted-foreground")}>
+            {formatBytes(unverified)} already present will be checked and fetched again if it differs
+            {unverifiedWarn ? `; if all of it differs there is not room for that on the ${formatBytes(room)} free` : ""}.
+          </div>
+        ) : null}
+
         {tooBig ? (
           <Alert variant="destructive">
             <TriangleAlert />
             <AlertDescription>
-              {formatBytes(total)} does not fit in the {formatBytes(freeBytes)} free on that drive.
+              {formatBytes(needed ?? total)} {needed !== null ? "still to download does" : "does"} not fit in the {formatBytes(room)} free on that drive.
             </AlertDescription>
           </Alert>
         ) : null}
 
         <DialogFooter className="items-center sm:justify-between">
           <div className="text-sm">
-            <span className="font-semibold tabular-nums">{formatBytes(total)}</span>
+            <span className="font-semibold tabular-nums">{formatBytes(needed ?? total)}</span>
             <span className="text-muted-foreground">
-              {freeBytes !== null ? ` of ${formatBytes(freeBytes)} free` : " to download"}
+              {room !== null ? ` of ${formatBytes(room)} free` : " to download"}
             </span>
           </div>
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" onClick={() => changeOpen(false)}>
               Cancel
             </Button>
             <Button
-              disabled={submitting || dest.length === 0 || total === 0 || tooBig || listing.isLoading}
+              disabled={submitting || dest.length === 0 || total === 0 || tooBig || listing.isLoading || drafterMissing || upToDate}
               onClick={() => void submit()}
             >
               {submitting ? <LoaderCircle className="animate-spin" /> : <HardDriveDownload />}

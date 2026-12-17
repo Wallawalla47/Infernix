@@ -80,7 +80,7 @@ public:
         Lease(Router& router, int port, std::uint32_t instance) : router_(router), port_(port), instance_(instance) {}
         Lease(const Lease&)            = delete;
         Lease& operator=(const Lease&) = delete;
-        ~Lease() { router_.release(); }
+        ~Lease() { router_.release(instance_); }
         [[nodiscard]] int port() const noexcept { return port_; }
         [[nodiscard]] std::uint32_t instance() const noexcept { return instance_; }
 
@@ -137,6 +137,11 @@ public:
     [[nodiscard]] bool held(const std::string& key, Refusal& refusal);
     // Stops the loaded model now; queued requests are refused.
     void request_unload();
+    // request_unload, only while `key` is the loaded or loading model (decided under the router's lock, so a switch
+    // after the caller looked cannot make it stop another model); false when it is not.
+    [[nodiscard]] bool request_unload_of(const std::string& key);
+    // The UI's Restart: stops what runs and loads `key` at once, as one step (an Unload asked for later cancels it).
+    void request_restart(const std::string& key);
     // The supervisor's instance `instance` ended (stopped, failed or crashed): its model no longer
     // serves. A later instance's state is not affected.
     void instance_ended(std::uint32_t instance);
@@ -170,7 +175,14 @@ private:
         std::string error;
     };
 
-    void release();
+    // A lease of server instance `instance` ended; counts only toward that instance.
+    void release(std::uint32_t instance);
+    // A lease on the ready instance (mutex_ held), and that instance's running leases: a lease still held on a stopped
+    // instance (a forced switch) must not keep the next one from draining, switching or unloading.
+    std::shared_ptr<Lease> grant_locked();
+    int active_in_flight_locked() const;
+    // Marks everything unloaded (mutex_ held); true when a load in progress has to be cancelled by the caller.
+    bool unload_locked();
     void run();
     // request_load; with `ended`, refused (false) when that instance was unloaded.
     bool queue_load(const std::string& key, bool force, std::optional<std::uint32_t> ended);
@@ -193,7 +205,7 @@ private:
     std::uint32_t unloaded_through_ = 0; // every instance up to this one was unloaded
     std::string loading_key_;
     bool load_cancelled_         = false; // set while loading_key_ is: the load should end
-    int in_flight_               = 0;
+    std::map<std::uint32_t, int> leases_; // running requests per server instance
     bool unload_requested_       = false;
     bool stopping_               = false;
     // When the front epoch drain_epoch_ began draining the running requests: a drain belongs to its epoch, so an

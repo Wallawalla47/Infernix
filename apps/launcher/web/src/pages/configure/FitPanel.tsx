@@ -102,11 +102,14 @@ function PlanResult({
   args,
   takesValue,
   onSetArgs,
+  stale,
 }: {
   plan: FitPlan;
   args: string[];
   takesValue: TakesValue;
   onSetArgs: (args: string[]) => void;
+  /** The parameters changed since the plan: a suggestion carries the whole old list and would undo those edits. */
+  stale: boolean;
 }) {
   const [applied, setApplied] = useState<ReadonlySet<number>>(() => new Set());
   useEffect(() => setApplied(new Set()), [plan]);
@@ -223,6 +226,8 @@ function PlanResult({
                     size="xs"
                     variant="outline"
                     className="shrink-0"
+                    disabled={stale}
+                    title={stale ? "The parameters changed since this check: check again first" : undefined}
                     onClick={() => {
                       if (!suggestion.args) return;
                       onSetArgs([...suggestion.args]);
@@ -290,16 +295,23 @@ export function FitCard({
   };
   const hadLora = useRef(valueOf(args, "--lora"));
   const hadAblate = useRef(valueOf(args, "--ablate"));
+  const rerun = useRef(false);
+  useEffect(() => {
+    if (!plan.isPending && rerun.current) {
+      rerun.current = false;
+      run();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when a check ends
+  }, [plan.isPending]);
   useEffect(() => {
     const hasVision = args.includes("--vision");
     const lora = valueOf(args, "--lora");
     const ablate = valueOf(args, "--ablate");
     const changed = (now: string, before: string) => now !== "" && now !== before;
-    if (
-      ((hasVision && !hadVision.current) || changed(lora, hadLora.current) || changed(ablate, hadAblate.current)) &&
-      !plan.isPending
-    ) {
-      run();
+    if ((hasVision && !hadVision.current) || changed(lora, hadLora.current) || changed(ablate, hadAblate.current)) {
+      // A check running now is for the earlier parameters: this one waits for it, then runs on the latest.
+      if (plan.isPending) rerun.current = true;
+      else run();
     }
     hadVision.current = hasVision;
     hadLora.current = lora;
@@ -343,7 +355,7 @@ export function FitCard({
         {plan.isError && !plan.isPending ? <div className="text-xs text-critical">{errorMessage(plan.error)}</div> : null}
         {checked ? (
           <div className={cn((stale || plan.isPending) && "opacity-60")}>
-            <PlanResult plan={checked.plan} args={args} takesValue={takesValue} onSetArgs={onSetArgs} />
+            <PlanResult plan={checked.plan} args={args} takesValue={takesValue} onSetArgs={onSetArgs} stale={stale} />
           </div>
         ) : null}
       </CardContent>

@@ -6,9 +6,11 @@ import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { EnvVar } from "@/lib/api-types";
-import { envRowProblem } from "@/lib/configs";
+import { envNamesCaseless, envRowProblem } from "@/lib/configs";
+import { useLive } from "@/lib/events";
 
 export function EnvEditor({ env, onChange }: { env: EnvVar[]; onChange: (env: EnvVar[]) => void }) {
+  const caseless = envNamesCaseless(useLive((live) => live.launcher?.system.os));
   const setRow = (index: number, row: EnvVar) => onChange(env.map((old, position) => (position === index ? row : old)));
   return (
     <div className="flex flex-col gap-2 py-2.5">
@@ -22,7 +24,7 @@ export function EnvEditor({ env, onChange }: { env: EnvVar[]; onChange: (env: En
       ) : (
         <ul className="flex flex-col gap-2">
           {env.map((row, index) => {
-            const problem = envRowProblem(env, index);
+            const problem = envRowProblem(env, index, caseless);
             return (
               <li key={index} className="flex flex-col gap-1">
                 <div className="flex items-center gap-2">

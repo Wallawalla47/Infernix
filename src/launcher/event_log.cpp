@@ -25,15 +25,33 @@ bool rotate(const std::filesystem::path& path, int keep) {
     };
     std::filesystem::path moving = path;
     moving += ".rotating";
+    // Shifts the older segments up and publishes `staged` as FILE.1. False, with `staged` still in place, when a
+    // step fails (a segment held open without sharing delete): a segment already shifted only leaves a gap.
+    const auto publish = [&](const std::filesystem::path& staged) {
+        std::error_code failure;
+        if (std::filesystem::exists(numbered(keep), failure)) {
+            std::filesystem::remove(numbered(keep), failure);
+            if (failure) { return false; }
+        }
+        for (int index = keep - 1; index >= 1; --index) {
+            if (!std::filesystem::exists(numbered(index), failure)) { continue; }
+            std::filesystem::rename(numbered(index), numbered(index + 1), failure);
+            if (failure) { return false; }
+        }
+        std::filesystem::rename(staged, numbered(1), failure);
+        return !failure;
+    };
+    // A staged file left by an interrupted rotation is history too: it goes into the chain before this one, never
+    // replaced by it.
+    if (std::filesystem::exists(moving, code) && !publish(moving)) { return false; }
     std::filesystem::rename(path, moving, code);
     if (code) { return false; }
-    std::filesystem::remove(numbered(keep), code);
-    for (int index = keep - 1; index >= 1; --index) {
-        if (std::filesystem::exists(numbered(index), code)) {
-            std::filesystem::rename(numbered(index), numbered(index + 1), code);
-        }
+    if (!publish(moving)) {
+        // Put the active file back (nothing has been written to it meanwhile): its records stay readable in place and
+        // the next rotation tries again.
+        std::filesystem::rename(moving, path, code);
+        return false;
     }
-    std::filesystem::rename(moving, numbered(1), code);
     return true;
 }
 
@@ -139,13 +157,23 @@ std::filesystem::path EventLog::requests_file() const {
 
 void EventLog::write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit,
                             const std::string& line) {
-    if (file.failed) { return; }
+    // A file that could not be opened (the folder gone, a full disk) is tried again, at most every few seconds: the
+    // records are in memory meanwhile, and the file resumes by itself once the folder is back.
+    constexpr std::int64_t kRetryMs = 5000;
+    if (file.failed) {
+        if (now_ms() < file.retry_at) { return; }
+        file.failed = false;
+    }
     if (!file.stream.is_open()) {
-        file.stream.open(path, std::ios::binary | std::ios::app);
         std::error_code code;
+        std::filesystem::create_directories(path.parent_path(), code);
+        file.stream.clear();
+        file.stream.open(path, std::ios::binary | std::ios::app);
         file.bytes = static_cast<std::uint64_t>(std::filesystem::file_size(path, code));
         if (!file.stream) {
-            file.failed = true;
+            file.stream.close();
+            file.failed   = true;
+            file.retry_at = now_ms() + kRetryMs;
             return;
         }
     }
@@ -158,14 +186,26 @@ void EventLog::write_locked(File& file, const std::filesystem::path& path, std::
         } else {
             file.rotate_at = file.bytes + limit / 16;
         }
+        file.stream.clear();
         file.stream.open(path, std::ios::binary | std::ios::app);
         if (!file.stream) {
-            file.failed = true;
+            file.stream.close();
+            file.failed   = true;
+            file.retry_at = now_ms() + kRetryMs;
             return;
         }
     }
     file.stream << line << '\n';
     file.stream.flush();
+    if (!file.stream) {
+        // The write failed (a full disk): the stream stays failed even after space returns, so close it; the next
+        // record opens it again (and the file's size is read again then).
+        file.stream.close();
+        file.stream.clear();
+        file.failed   = true;
+        file.retry_at = now_ms() + kRetryMs;
+        return;
+    }
     file.bytes += line.size() + 1;
 }
 

@@ -84,8 +84,11 @@ Json list_folder(const std::string& path_text, const bool files) {
     };
     std::vector<Found> dirs;
     std::vector<Found> found_files;
-    for (const auto& entry : std::filesystem::directory_iterator(
-             path, std::filesystem::directory_options::skip_permission_denied, error)) {
+    // Opened without skip_permission_denied, so a folder the service cannot open reports its error instead of an empty
+    // listing; stepped with an error code, so a folder that goes away mid-listing keeps the entries read so far.
+    std::filesystem::directory_iterator listing(path, error);
+    for (; !error && listing != std::filesystem::directory_iterator(); listing.increment(error)) {
+        const std::filesystem::directory_entry& entry = *listing;
         std::error_code status_error;
         const bool is_dir = entry.is_directory(status_error);
         if (!is_dir && !(files && entry.is_regular_file(status_error))) { continue; }
@@ -108,6 +111,19 @@ Json list_folder(const std::string& path_text, const bool files) {
     for (const Found& file : found_files) {
         entries.push_back({{"name", file.name}, {"path", path_utf8(file.path)}, {"kind", "file"}, {"size_bytes", file.size}});
     }
+#ifdef _WIN32
+    // A typed path may spell the file in another case than the folder holds it; the entry's own spelling is what the
+    // picker compares the selection with.
+    if (out["selected"].is_string()) { // null (no file named) unless the path named a file
+        const std::string typed = out["selected"].get<std::string>();
+        const bool exact = std::any_of(found_files.begin(), found_files.end(), [&](const Found& f) { return f.name == typed; });
+        if (!exact) {
+            for (const Found& file : found_files) {
+                if (iequals(file.name, typed)) { out["selected"] = file.name; break; }
+            }
+        }
+    }
+#endif
     out["entries"] = entries;
     const std::filesystem::path parent = path.parent_path();
     if (!parent.empty() && parent != path) {
@@ -169,10 +185,17 @@ void Launcher::register_settings_routes(const std::string& api) {
     server_.Put(api + "/settings", admin([this](const Request& q, Response& s) {
                     const Json patch           = body_json(q);
                     const Settings before      = store_.settings();
-                    if (store_.patch_settings(patch)) { restart_required_ = true; }
+                    (void)store_.patch_settings(patch);
                     router_->clear_holds(); // a load that failed may succeed now (the server port, say)
                     const Settings after = store_.settings();
-                    if (before.model_dirs != after.model_dirs || before.scan_depth != after.scan_depth) { request_scan(); }
+                    // Against what this process listens with, not the previous save: putting the old values back
+                    // ends the warning.
+                    restart_required_ = restart_needed(after);
+                    // A different infernix-serve takes other options: the scan loop reads its option table again.
+                    if (before.model_dirs != after.model_dirs || before.scan_depth != after.scan_depth ||
+                        before.serve_executable != after.serve_executable) {
+                        request_scan();
+                    }
                     // The event log names what changed (secrets only as set or cleared).
                     const Json old_values = settings_to_json(before), new_values = settings_to_json(after);
                     std::string changed;
@@ -262,9 +285,15 @@ void Launcher::register_config_routes(const std::string& api) {
         if (alias.find_first_of(" \t\r\n") != std::string::npos) {
             throw std::invalid_argument("the model id cannot contain spaces");
         }
+        // The launcher adds this suffix to the ids it lists for Claude Code: an id that already ends in it could meet
+        // another model's generated one.
+        if (strip_claude_code(alias)) {
+            throw std::invalid_argument("a model id cannot end in " + std::string(kClaudeCodeSuffix));
+        }
         for (const ScannedModel& other : scan.models) {
             for (const std::string& id : config_ids(other)) {
-                if (id != self && iequals(effective_alias(id, other, scan), alias)) {
+                // A configuration's own id also names it in requests, so another configuration's id is taken too.
+                if (id != self && (iequals(effective_alias(id, other, scan), alias) || iequals(id, alias))) {
                     throw std::invalid_argument("another configuration already uses the model id " + alias);
                 }
             }
@@ -323,10 +352,11 @@ void Launcher::register_config_routes(const std::string& api) {
                             const Json& value = patch["idle_unload_min"];
                             if (value.is_null()) {
                                 stored.idle_unload_min.reset();
-                            } else if (value.is_number_integer() && value.get<int>() >= 0) {
+                            } else if (value.is_number_integer() && value.get<std::int64_t>() >= 0 &&
+                                       value.get<std::int64_t>() <= 100000) {
                                 stored.idle_unload_min = value.get<int>();
                             } else {
-                                throw std::invalid_argument("idle_unload_min is minutes (0: never) or null");
+                                throw std::invalid_argument("idle_unload_min is minutes (0: never, at most 100000) or null");
                             }
                         }
                         stored.updated_at = now_ms();
@@ -349,7 +379,12 @@ void Launcher::register_config_routes(const std::string& api) {
                      with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
                          // A copy of `from` (one of this artifact's configurations), else of the defaults.
                          std::string from = json_or<std::string>(body, "from", ref.id);
-                         if (artifact_key_of(from) != ref.model->key || !find_config_locked(from)) { from = ref.id; }
+                         // A source that is named but gone (deleted in another tab) is refused, not replaced by the
+                         // defaults without a word.
+                         if (artifact_key_of(from) != ref.model->key || !find_config_locked(from)) {
+                             if (body.contains("from")) { throw std::invalid_argument("the configuration to copy no longer exists: " + from); }
+                             from = ref.id;
+                         }
                          StoredModelConfig stored;
                          stored.name = name;
                          stored.args = body_args ? *body_args : effective_args(from, *ref.model, scan);
@@ -421,7 +456,7 @@ void Launcher::register_config_routes(const std::string& api) {
                      config_changed(config, "restored to defaults");
                      send_json(s, config);
                  }));
-    server_.Post(api + config_path + "/preview", admin([this, with_config, parse_env](const Request& q, Response& s) {
+    server_.Post(api + config_path + "/preview", admin([this, with_config, parse_args, parse_env](const Request& q, Response& s) {
                      const Json body = body_json(q);
                      std::string id, alias;
                      ScannedModel model;
@@ -432,10 +467,16 @@ void Launcher::register_config_routes(const std::string& api) {
                          model = *ref.model;
                          alias = effective_alias(ref.id, *ref.model, scan);
                          args  = effective_args(ref.id, *ref.model, scan);
-                         if (body.contains("args") && body["args"].is_array()) {
+                         // The check Save and the plan make: a value Save would refuse is refused here, not dropped from
+                         // the command shown.
+                         // The shape check Save makes, without its stripping: preview_json warns about the managed flags it
+                         // finds ("set by the launcher, so removed").
+                         if (body.contains("args")) {
+                             if (!body["args"].is_array()) { throw std::invalid_argument("args must be an array"); }
                              args.clear();
                              for (const Json& arg : body["args"]) {
-                                 if (arg.is_string()) { args.push_back(arg.get<std::string>()); }
+                                 if (!arg.is_string()) { throw std::invalid_argument("args must be strings"); }
+                                 args.push_back(arg.get<std::string>());
                              }
                          }
                          env = body.contains("env") ? parse_env(body["env"]) : effective_env(ref.id);
@@ -450,7 +491,8 @@ void Launcher::register_config_routes(const std::string& api) {
                         Args args               = effective_args(ref.id, *ref.model, scan);
                         const std::string text  = write_launch_script(shell, path_utf8(serve_executable()),
                                                                       path_utf8(ref.model->path), args,
-                                                                      effective_env(ref.id), alias);
+                                                                      effective_env(ref.id), alias,
+                                                                      path_utf8(options_.data_dir));
                         std::string file = "Launch-" + alias;
                         std::replace_if(file.begin(), file.end(), [](char c) { return std::string_view("\\/:*?\"<>|").find(c) != std::string_view::npos; }, '_');
                         send_json(s, {{"file_name", file + (shell == ScriptShell::Sh ? ".sh" : ".bat")}, {"text", text}});
@@ -516,15 +558,20 @@ void Launcher::register_config_routes(const std::string& api) {
                                                                            : std::filesystem::path(utf8_path(log_file)));
                      send_json(s, instance_json());
                  }));
-    server_.Post(api + "/restart", admin([this](const Request&, Response& s) {
+    server_.Post(api + "/restart", admin([this](const Request& q, Response& s) {
                      const InstanceSnapshot instance = supervisor_->snapshot();
                      if (instance.model_key.empty()) { throw std::invalid_argument("no model is loaded"); }
+                     // A page that asks for the restart of one model (the one it saved a setting of) must not restart
+                     // another that was loaded meanwhile.
+                     if (const std::string model = json_or<std::string>(body_json(q), "model", "");
+                         !model.empty() && model != instance.model_key) {
+                         throw std::invalid_argument("that model is not the one loaded now (" + instance.alias + ")");
+                     }
                      if (instance.attached) {
                          throw std::invalid_argument("the launcher does not restart a server it did not start (attached)");
                      }
                      event("info", "model", "restart of " + instance.alias + " requested from the launcher");
-                     router_->request_unload();
-                     router_->request_load(instance.model_key, true);
+                     router_->request_restart(instance.model_key);
                      send_json(s, instance_json());
                  }));
 }
@@ -544,7 +591,11 @@ void Launcher::register_status_routes(const std::string& api) {
                 }));
     server_.Post(api + "/logs/open", admin([this](const Request&, Response& s) {
                      // Only the log folder: this opens a file manager on this computer.
-                     open_in_browser(path_utf8(event_log_.dir()));
+                     if (!open_in_browser(path_utf8(event_log_.dir()))) {
+                         // The folder is named so the user can open it by hand.
+                         throw std::runtime_error("this computer would not open the log folder " +
+                                                  path_utf8(event_log_.dir()));
+                     }
                      send_json(s, {{"ok", true}});
                  }));
     server_.Get(api + "/metrics", admin([this](const Request&, Response& s) { send_json(s, supervisor_->metrics()); }));
@@ -565,6 +616,11 @@ void Launcher::register_download_routes(const std::string& api) {
                     send_json(s, hf_adapters_json(trim(q.get_param_value("base")), trim(q.get_param_value("search"))));
                 }));
     server_.Get(api + "/downloads", admin([this](const Request&, Response& s) { send_json(s, downloads_->list()); }));
+    // What a download of the same request would still fetch (validated partial chunks and files already installed are
+    // not counted), and the room: the dialog gates its Download button on this, not on the files' full size.
+    server_.Post(api + "/downloads/estimate", admin([this](const Request& q, Response& s) {
+                     send_json(s, downloads_->estimate(body_json(q)));
+                 }));
     server_.Post(api + "/downloads", admin([this](const Request& q, Response& s) {
                      const Json request = body_json(q);
                      const Json job     = downloads_->create(request);
@@ -586,7 +642,11 @@ void Launcher::register_download_routes(const std::string& api) {
                      send_json(s, downloads_->list());
                  }));
     server_.Delete(api + R"(/downloads/([0-9a-f]+))", admin([this](const Request& q, Response& s) {
-                       downloads_->remove(q.matches[1].str());
+                       if (!downloads_->remove(q.matches[1].str())) {
+                           // Still running or not there: nothing was removed, and the page is told so.
+                           send_error(s, 409, "not_removed", "that download is not finished: cancel it first");
+                           return;
+                       }
                        send_json(s, downloads_->list());
                    }));
 }
@@ -607,7 +667,7 @@ void Launcher::register_update_routes(const std::string& api) {
                      if (instance.state != InstanceState::Idle && instance.state != InstanceState::Failed) {
                          std::lock_guard lock(library_mutex_);
                          if (const ScannedModel* loaded = library_.model(instance.artifact_key);
-                             loaded != nullptr && same_or_inside(loaded->path.parent_path(), utf8_path(target), 0)) {
+                             loaded != nullptr && same_or_inside(loaded->path.parent_path(), utf8_path(target), 16)) {
                              throw std::invalid_argument(instance.alias + " is loaded from that folder: unload it first");
                          }
                      }
@@ -657,13 +717,21 @@ void Launcher::register_disk_routes(const std::string& api) {
             throw std::invalid_argument("type the file name (" + file_name + ") to confirm");
         }
     };
-    const auto remove_files = [this](const std::vector<std::filesystem::path>& files, const std::string& what) {
+    // Deletes `files`; the bytes actually freed (the page shows them). Throws, naming the first file left, if any is.
+    const auto remove_files = [this](const std::vector<std::filesystem::path>& files, const std::string& what) -> std::uint64_t {
         std::uint64_t freed = 0;
         std::vector<std::string> failed;
         for (const std::filesystem::path& file : files) {
             std::error_code error;
             const std::uint64_t size = std::filesystem::file_size(file, error);
-            if (error) { continue; }
+            if (error) {
+                // Only a file that is not there is already gone; one that cannot be examined (storage that is not
+                // answering, no permission) may well still be on disk, and is reported as not deleted.
+                if (error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory) {
+                    failed.push_back(path_utf8(file) + " (" + error_text(error) + ")");
+                }
+                continue;
+            }
             if (std::filesystem::remove(file, error)) {
                 freed += size;
             } else {
@@ -674,14 +742,19 @@ void Launcher::register_disk_routes(const std::string& api) {
               "deleted " + what + " (" + format_bytes(freed) + " freed)" +
                   (failed.empty() ? "" : "; could not delete: " + failed.front()));
         if (!failed.empty()) { throw std::runtime_error("could not delete " + failed.front()); }
+        return freed;
     };
     server_.Delete(api + R"(/models/([0-9a-f]{32})/files)", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
                        std::vector<std::filesystem::path> files;
                        std::string file_name, key;
+                       std::vector<std::filesystem::path> other_copies;
                        {
                            std::lock_guard lock(library_mutex_);
                            const ScannedModel* model = library_.model(q.matches[1].str());
                            if (model == nullptr) { throw std::invalid_argument("no model " + q.matches[1].str()); }
+                           for (const std::filesystem::path& location : model->locations) {
+                               if (!same_or_inside(location, model->path, 0)) { other_copies.push_back(location); }
+                           }
                            key       = model->key;
                            file_name = model->file_name;
                            files     = {model->path};
@@ -704,11 +777,28 @@ void Launcher::register_disk_routes(const std::string& api) {
                            throw std::invalid_argument(file_name + " is loaded or about to load: unload it first");
                        }
                        check_confirm(q, file_name);
-                       remove_files(files, file_name);
-                       for (const auto& [id, config] : store_.named_configs(key)) { store_.erase_model_config(id); }
-                       store_.erase_model_config(key);
+                       std::uint64_t freed = 0;
+                       try {
+                           freed = remove_files(files, file_name);
+                       } catch (...) {
+                           request_scan(); // some of the files may be gone: the library must say so
+                           throw;
+                       }
+                       // The configurations belong to the artifact, which another copy of the file (another folder)
+                       // still is: they stay while one remains.
+                       bool another_copy = false;
+                       for (const std::filesystem::path& copy : other_copies) {
+                           std::error_code exists;
+                           another_copy = another_copy || std::filesystem::exists(copy, exists);
+                       }
+                       if (!another_copy) {
+                           for (const auto& [id, config] : store_.named_configs(key)) { store_.erase_model_config(id); }
+                           store_.erase_model_config(key);
+                       }
                        request_scan();
-                       send_json(s, library_json());
+                       Json answer = library_json();
+                       answer["freed_bytes"] = freed;
+                       send_json(s, answer);
                    }));
     server_.Delete(api + R"(/(drafters|ngram|adapters|sidecars)/([0-9a-f]{32}))", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
                        // The files to delete; what a running server would name (an adapter: its folder or its
@@ -754,23 +844,46 @@ void Launcher::register_disk_routes(const std::string& api) {
                        // A running server may have it open.
                        const InstanceSnapshot instance = supervisor_->snapshot();
                        if (instance.state != InstanceState::Idle && instance.state != InstanceState::Failed) {
+                           // An option's value may be given as `--flag=value`, and as a path relative to the folder the
+                           // server runs in (the launcher's data folder): the file is the same one.
+                           const auto names = [this](const std::string& arg, const std::filesystem::path& path) {
+                               std::string value = arg;
+                               if (arg.starts_with("--")) {
+                                   const std::size_t equals = arg.find('=');
+                                   if (equals == std::string::npos) { return false; }
+                                   value = arg.substr(equals + 1);
+                               }
+                               if (iequals(value, path_utf8(path))) { return true; }
+                               std::filesystem::path given = utf8_path(value);
+                               if (given.is_relative()) { given = store_.data_dir() / given; }
+                               std::error_code error;
+                               return std::filesystem::equivalent(given, path, error) && !error;
+                           };
                            for (const std::string& arg : instance.argv) {
                                for (const std::filesystem::path& path : named_as) {
-                                   if (iequals(arg, path_utf8(path))) {
+                                   if (names(arg, path)) {
                                        throw std::invalid_argument(file_name + " is in use by " + instance.alias + ": unload it first");
                                    }
                                }
                            }
                        }
                        check_confirm(q, file_name);
-                       remove_files(files, file_name);
+                       std::uint64_t freed = 0;
+                       try {
+                           freed = remove_files(files, file_name);
+                       } catch (...) {
+                           request_scan();
+                           throw;
+                       }
                        if (!folder.empty()) {
                            // The adapter's or sidecar's folder goes too when nothing else is left in it.
                            std::error_code ignored;
                            if (std::filesystem::is_empty(folder, ignored)) { std::filesystem::remove(folder, ignored); }
                        }
                        request_scan();
-                       send_json(s, library_json());
+                       Json answer           = library_json();
+                       answer["freed_bytes"] = freed;
+                       send_json(s, answer);
                    }));
     // Converts an old-format sidecar (sidecar.json, ablate-direction-v2) to its .safetensors file, and points every
     // configuration that names it at the new file.
@@ -784,6 +897,10 @@ void Launcher::register_disk_routes(const std::string& api) {
                          }
                      }
                      if (json.empty()) { throw std::invalid_argument("no such old sidecar in the library"); }
+                     // One conversion at a time: two of the same sidecar would each publish and then clean up the
+                     // other's output.
+                     static std::mutex conversion_mutex;
+                     std::lock_guard conversion(conversion_mutex);
                      const SidecarConversion done = convert_old_sidecar(json);
                      const std::size_t repointed = store_.rewrite_model_args([&](Args& args) {
                          const std::optional<std::string> value = flag_value(args, "--ablate");
@@ -820,7 +937,9 @@ void Launcher::register_key_routes(const std::string& api) {
                      key.prefix               = secret.substr(0, 8);
                      key.scope                = json_or<std::string>(body, "scope", "api") == "admin" ? "admin" : "api";
                      key.created_at           = now_ms();
-                     store_.add_api_key(key);
+                     if (!store_.add_api_key(key)) {
+                         throw std::invalid_argument("a key named \"" + name + "\" exists already: names are unique");
+                     }
                      event("info", "settings", "API key \"" + name + "\" created (" + key.scope + ")");
                      publish("settings", settings_to_json(store_.settings()));
                      send_json(s, {{"key",
@@ -873,7 +992,7 @@ void Launcher::register_key_routes(const std::string& api) {
         }
         event("info", "settings", "signed in from " + q.remote_addr + " with the key \"" + key->name + "\"");
         s.set_header("Set-Cookie", "infernix_session=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000");
-        send_json(s, {{"required", !is_loopback(q.remote_addr)}, {"signed_in", true}, {"key_name", key->name}});
+        send_json(s, {{"required", !is_loopback(q.remote_addr)}, {"signed_in", true}, {"key_name", key->name}, {"key_id", key->id}});
     });
     server_.Delete(api + "/session", [this](const Request& q, Response& s) {
         if (!page_checks(q, &s, false)) { return; }
@@ -885,6 +1004,7 @@ void Launcher::register_key_routes(const std::string& api) {
         Json session         = session_json(q);
         session["signed_in"] = false;
         session["key_name"]  = nullptr;
+        session["key_id"]    = nullptr;
         send_json(s, session);
     });
 }
@@ -927,13 +1047,16 @@ void Launcher::register_usage_routes(const std::string& api) {
     // Usage.
     server_.Get(api + "/usage", admin([this](const Request& q, Response& s) {
                     static const std::regex day(R"(\d{4}-\d{2}-\d{2})");
-                    const std::string to   = q.has_param("to") ? q.get_param_value("to") : local_day(now_ms());
+                    // Rows are bucketed by the launcher host's day; `today` lets a browser in another
+                    // timezone build its date ranges on the same calendar.
+                    const std::string today = local_day(now_ms());
+                    const std::string to    = q.has_param("to") ? q.get_param_value("to") : today;
                     const std::string from = q.has_param("from") ? q.get_param_value("from")
-                                                                 : local_day(now_ms() - 29ll * 86400000);
+                                                                 : add_days(today, -29);
                     if (!std::regex_match(from, day) || !std::regex_match(to, day)) {
                         throw std::invalid_argument("from and to are YYYY-MM-DD");
                     }
-                    send_json(s, {{"from", from}, {"to", to}, {"rows", usage_.rows(from, to)}});
+                    send_json(s, {{"from", from}, {"to", to}, {"today", today}, {"rows", usage_.rows(from, to)}});
                 }));
 }
 
@@ -956,13 +1079,15 @@ void Launcher::register_event_routes(const std::string& api) {
     // The event stream.
     server_.Get(api + "/events", admin([this](const Request&, Response& s) {
                     auto subscription = events_.subscribe();
-                    subscription->push(EventHub::format("hello", state_json()));
-                    subscription->push(EventHub::format("library", library_json()));
-                    subscription->push(EventHub::format("downloads", downloads_->list()));
-                    subscription->push(EventHub::format("activity", activity_json()));
-                    subscription->push(EventHub::format("metrics", supervisor_->metrics()));
-                    subscription->push(EventHub::format("infernix_release", infernix_update_->state()));
-                    subscription->push(EventHub::format("model_updates", model_updates_->state()));
+                    // Subscribed first (nothing published from here is missed), the snapshots read after, and queued
+                    // ahead of what was published meanwhile: an older snapshot never arrives after a newer event.
+                    subscription->prepend({EventHub::format("hello", state_json()),
+                                           EventHub::format("library", library_json()),
+                                           EventHub::format("downloads", downloads_->list()),
+                                           EventHub::format("activity", activity_json()),
+                                           EventHub::format("metrics", supervisor_->metrics()),
+                                           EventHub::format("infernix_release", infernix_update_->state()),
+                                           EventHub::format("model_updates", model_updates_->state())});
                     s.set_header("Cache-Control", "no-cache");
                     s.set_header("X-Accel-Buffering", "no");
                     s.set_chunked_content_provider(
@@ -1004,26 +1129,35 @@ void Launcher::register_ablation_routes(const std::string& api) {
                      event("info", "ablation", "download of the prompt set " + q.matches[1].str() + " requested from the launcher");
                      send_json(s, ablation_->state());
                  }));
-    server_.Post(api + "/ablation/runs", admin([this](const Request& q, Response& s) {
+    const auto refuse_while_attached = [this] {
+        if (const InstanceSnapshot instance = supervisor_->snapshot();
+            instance.attached && (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
+            throw std::invalid_argument("the launcher is attached to " + instance.alias +
+                                        ", which keeps its GPU memory: detach it (Unload) and stop that "
+                                        "server before an ablation run");
+        }
+    };
+    server_.Post(api + "/ablation/runs", admin([this, refuse_while_attached](const Request& q, Response& s) {
                      const Json body = body_json(q);
-                     AblationRun run = ablation_run_for(json_or<std::string>(body, "config", ""));
-                     run.preset      = json_or<std::string>(body, "preset", "");
-                     run.trials      = json_or<int>(body, "trials", 300);
-                     run.name        = trim(json_or<std::string>(body, "name", ""));
-                     run.gate        = json_or<bool>(body, "gate", true);
-                     if (const InstanceSnapshot instance = supervisor_->snapshot();
-                         instance.attached &&
-                         (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
-                         throw std::invalid_argument("the launcher is attached to " + instance.alias +
-                                                     ", which keeps its GPU memory: detach it (Unload) and stop that "
-                                                     "server before an ablation run");
-                     }
-                     ablation_->start(run);
+                     // `resume_run_id`: continue that run exactly as it was saved (its command line, environment, prompt
+                     // set and name), whatever its configuration says now; without it the run is a fresh one.
+                     const std::string resume = json_or<std::string>(body, "resume_run_id", "");
+                     AblationRun run          = resume.empty() ? ablation_run_for(json_or<std::string>(body, "config", "")) : AblationRun{};
+                     run.preset               = json_or<std::string>(body, "preset", "");
+                     run.trials               = json_or<int>(body, "trials", 300);
+                     run.name                 = trim(json_or<std::string>(body, "name", ""));
+                     run.gate                 = json_or<bool>(body, "gate", true);
+                     refuse_while_attached();
+                     ablation_->start(run, resume);
                      send_json(s, ablation_->state());
                  }));
-    server_.Post(api + "/ablation/choose", admin([this](const Request& q, Response& s) {
+    server_.Post(api + "/ablation/choose", admin([this, refuse_while_attached](const Request& q, Response& s) {
                      const Json body = body_json(q);
-                     ablation_->choose(json_or<int>(body, "trial", -1), trim(json_or<std::string>(body, "name", "")));
+                     // Regrading starts an engine of its own too: it must not take the GPU from an attached server.
+                     refuse_while_attached();
+                     // `run_id`: the run the page shows (job.run_id); another (newer) run's trial of that number is refused.
+                     ablation_->choose(json_or<int>(body, "trial", -1), trim(json_or<std::string>(body, "name", "")),
+                                       json_or<std::string>(body, "run_id", ""));
                      send_json(s, ablation_->state());
                  }));
     server_.Post(api + "/ablation/stop", admin([this](const Request& q, Response& s) {

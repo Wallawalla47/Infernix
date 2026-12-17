@@ -120,7 +120,8 @@ public:
     [[nodiscard]] std::vector<std::pair<std::string, StoredModelConfig>> named_configs(const std::string& artifact_key) const;
 
     // Named API keys (the secrets themselves are never stored).
-    void add_api_key(const ApiKey& key);
+    // False, with nothing added, when a key of that name (any case) exists.
+    bool add_api_key(const ApiKey& key);
     bool remove_api_key(const std::string& id);
     // The key whose secret this is; records its use (saved with the next change).
     [[nodiscard]] std::optional<ApiKey> use_api_key(std::string_view secret);
@@ -158,6 +159,15 @@ private:
 };
 
 [[nodiscard]] Json settings_to_json(const Settings& settings);
+
+// The Hugging Face token downloads use and where it came from: the saved setting ("settings"), then
+// HF_TOKEN / HUGGING_FACE_HUB_TOKEN ("environment"), then the login file under HF_HOME or
+// ~/.cache/huggingface ("login"); both empty when there is none.
+struct HfToken {
+    std::string token;
+    std::string source;
+};
+[[nodiscard]] HfToken effective_hf_token(const std::string& saved);
 
 // The folder for infernix-launcher.json (and, unless Settings::log_dir names another, the logs): the
 // launcher's own folder, so the

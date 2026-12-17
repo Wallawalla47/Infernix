@@ -93,7 +93,11 @@ struct PlanCapture {
 // Ends process `pid` while it still runs a program of this file name ("infernix-serve.exe"; case-insensitive on
 // Windows): the leftover of a child's own child, in a process group of its own, after the child was ended. True when
 // no such process runs any longer (ended within `wait`, gone, or the id belongs to another program now).
-bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::chrono::milliseconds wait);
+// `started` is the process's creation stamp the child recorded (Windows: the creation FILETIME; Linux: the starttime
+// field of /proc/<pid>/stat): a process whose stamp differs, or a `started` of 0, is not the one recorded (the id was
+// reused) and is left alone.
+bool end_leftover_process(std::uint32_t pid, std::string_view file_name, std::uint64_t started,
+                          std::chrono::milliseconds wait);
 
 // A program found on PATH ("python3"; ".exe" is added on Windows when the name has no extension).
 [[nodiscard]] std::optional<std::filesystem::path> find_program(std::string_view name);
@@ -105,7 +109,7 @@ bool spawn_detached(const std::filesystem::path& executable, const std::vector<s
 bool spawn_detached_command_line(const std::filesystem::path& executable, const std::string& command_line);
 #endif
 
-// Opens a URL in the user's browser.
-void open_in_browser(const std::string& url);
+// Opens a URL (or a folder) in the user's browser or file manager; false when the system would not start it.
+bool open_in_browser(const std::string& url);
 
 } // namespace infernix::launcher

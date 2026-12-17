@@ -1,7 +1,8 @@
 #pragma once
 
 // Server-sent events for the web UI: every subscriber gets each published event in order through
-// its own bounded queue (the oldest events are dropped for a reader that falls far behind).
+// its own bounded queue (the oldest events are dropped for a reader that falls far behind, which is then sent a `gap`
+// event first, naming how many).
 
 #include "launcher/util.h"
 
@@ -24,6 +25,9 @@ public:
         // once the hub closes.
         [[nodiscard]] std::optional<std::string> next(std::chrono::milliseconds timeout);
         void push(std::string event);
+        // Puts `events` ahead of everything queued, in order: a connection's opening snapshots, taken after it
+        // subscribed, must not be delivered after a newer event that was published meanwhile.
+        void prepend(std::vector<std::string> events);
         void close();
         [[nodiscard]] bool closed() const;
 
@@ -32,6 +36,7 @@ public:
         mutable std::mutex mutex_;
         std::condition_variable cv_;
         std::deque<std::string> queue_;
+        std::size_t dropped_ = 0; // events pushed out of a full queue since the reader was last told
         bool closed_ = false;
     };
 

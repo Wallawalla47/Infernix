@@ -290,12 +290,20 @@ export function ImportScriptDialog({
   const [text, setText] = useState("");
   const [fileName, setFileName] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // The exact input the commands below were read from: once the text or file name changes they no longer describe
+  // the script on screen, so they are not offered (Apply and Create would use the old parameters).
+  const [parsedFor, setParsedFor] = useState<{ text: string; fileName: string | null } | null>(null);
+  const readCommands = (script: string, name: string | null) => {
+    setParsedFor({ text: script, fileName: name });
+    parse.mutate({ text: script, fileName: name ?? undefined });
+  };
 
   const resetParse = parse.reset;
   useEffect(() => {
     if (!open) return;
     setText("");
     setFileName(null);
+    setParsedFor(null);
     resetParse();
   }, [open, resetParse]);
 
@@ -306,13 +314,13 @@ export function ImportScriptDialog({
       setText(content);
       setFileName(file.name);
       parse.reset();
-      if (content.trim().length > 0) parse.mutate({ text: content, fileName: file.name });
+      if (content.trim().length > 0) readCommands(content, file.name);
     };
     reader.onerror = () => toast.error(`Could not read ${file.name}`);
     reader.readAsText(file);
   };
 
-  const result = parse.data ?? null;
+  const result = parse.data !== undefined && parsedFor?.text === text && parsedFor.fileName === fileName ? parse.data : null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -359,7 +367,7 @@ export function ImportScriptDialog({
               size="sm"
               className="ml-auto"
               disabled={text.trim().length === 0 || parse.isPending}
-              onClick={() => parse.mutate({ text, fileName: fileName ?? undefined })}
+              onClick={() => readCommands(text, fileName)}
             >
               {parse.isPending ? <LoaderCircle className="animate-spin" /> : <ScanSearch />}
               Read the commands

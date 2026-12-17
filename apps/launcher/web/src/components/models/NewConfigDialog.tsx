@@ -12,8 +12,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { EnvVar, ModelArtifact, ModelConfig } from "@/lib/api-types";
-import { aliasProblem, configNameProblem, useCreateConfig } from "@/lib/configs";
+import { toast } from "sonner";
+
+import type { EnvVar, ModelArtifact, ModelConfig, ModelConfigPatch } from "@/lib/api-types";
+import { aliasProblem, configNameProblem, useCreateConfig, useSaveConfig } from "@/lib/configs";
 import { useLibrary } from "@/lib/hooks";
 
 const DEFAULTS = "__defaults__";
@@ -34,12 +36,13 @@ export function NewConfigDialog({
   /** The configuration proposed as the source; null proposes the defaults. */
   from: string | null;
   /** Unsaved edits of `from` the copy takes instead of its saved parameters. */
-  unsaved?: { args: string[]; env: EnvVar[] } | null;
+  unsaved?: { args: string[]; env: EnvVar[]; idle: number | null; listed: boolean } | null;
   /** The caller announces it (and may open it); `carriedUnsaved` says the copy took `unsaved`. */
   onCreated: (config: ModelConfig, carriedUnsaved: boolean) => void;
 }) {
   const { data: library } = useLibrary();
   const create = useCreateConfig();
+  const save = useSaveConfig();
   const [name, setName] = useState("");
   const [alias, setAlias] = useState("");
   const [source, setSource] = useState<string>(from ?? DEFAULTS);
@@ -56,10 +59,13 @@ export function NewConfigDialog({
   const nameProblem = configNameProblem(name, model, null);
   const idProblem = alias.trim().length > 0 ? aliasProblem(alias, library, null) : null;
   const carried = unsaved && source === from ? unsaved : null;
+  // The configuration chosen to copy may have been deleted (in another tab) since the dialog opened: the launcher
+  // would copy the defaults instead, so the choice is refused here.
+  const sourceMissing = source !== DEFAULTS && !model.configs.some((config) => config.id === source);
 
   const submit = () => {
     setTouched(true);
-    if (nameProblem || idProblem || create.isPending) return;
+    if (nameProblem || idProblem || sourceMissing || create.isPending) return;
     create.mutate(
       {
         artifactKey: model.key,
@@ -74,7 +80,24 @@ export function NewConfigDialog({
       {
         onSuccess: (config) => {
           onOpenChange(false);
-          onCreated(config, carried !== null);
+          // The launcher copies the source's saved idle unload and listing: the unsaved ones are applied to the copy.
+          const patch: ModelConfigPatch = {};
+          if (carried && carried.idle !== config.idle_unload_min) patch.idle_unload_min = carried.idle;
+          if (carried && carried.listed !== config.listed) patch.listed = carried.listed;
+          if (Object.keys(patch).length === 0) {
+            onCreated(config, carried !== null);
+            return;
+          }
+          save.mutate(
+            { id: config.id, patch },
+            {
+              onSuccess: (saved) => onCreated(saved, true),
+              onError: () => {
+                toast.error(`${config.name} was created, but its unsaved idle unload or listing could not be copied: set them there.`);
+                onCreated(config, false);
+              },
+            },
+          );
         },
       },
     );
@@ -126,6 +149,9 @@ export function NewConfigDialog({
                 ))}
               </SelectContent>
             </Select>
+            {sourceMissing ? (
+              <div className="text-xs text-critical">This configuration was deleted: choose another to copy.</div>
+            ) : null}
             {carried ? (
               <div className="text-xs text-muted-foreground">Includes the unsaved changes on this page.</div>
             ) : null}
@@ -154,7 +180,7 @@ export function NewConfigDialog({
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={create.isPending || (touched && nameProblem !== null) || idProblem !== null}>
+            <Button type="submit" disabled={create.isPending || save.isPending || sourceMissing || (touched && nameProblem !== null) || idProblem !== null}>
               {create.isPending ? <LoaderCircle className="animate-spin" /> : <CopyPlus />}
               Create
             </Button>

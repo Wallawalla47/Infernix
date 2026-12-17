@@ -71,7 +71,8 @@ private:
         std::ofstream stream;
         std::uint64_t bytes     = 0;
         std::uint64_t rotate_at = 0; // after a failed rotation, the size of the next try
-        bool failed             = false;
+        bool failed             = false; // not opened or not written: tried again at retry_at
+        std::int64_t retry_at   = 0;     // Unix ms
     };
     void write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit, const std::string& line);
     void write_pending_locked(); // file_mutex_ held

@@ -45,8 +45,9 @@ import type {
 import { setFlag } from "@/lib/args";
 import { formatBytes, formatDateTime, formatEta } from "@/lib/format";
 import { useLibrary, useTakesValue } from "@/lib/hooks";
+import { samePath } from "@/lib/configs";
 import { allConfigs, findConfig } from "@/lib/library";
-import { cleanPath } from "@/lib/utils";
+import { baseName, cleanPath, sidecarName, trialSidecarName } from "@/lib/utils";
 
 const PHASES: { phase: AblationPhase; label: string }[] = [
   { phase: "doctor", label: "Check" },
@@ -83,15 +84,6 @@ const STATE_LABEL: Record<AblationJob["state"], string> = {
   stopped: "Stopped",
   failed: "Failed",
 };
-
-/** Folder names the launcher takes for a sidecar: letters, digits, '.', '_' and '-'. */
-function sidecarName(text: string): string {
-  return text
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^[^A-Za-z0-9]+/, "")
-    .slice(0, 64)
-    .replace(/[.-]+$/, "");
-}
 
 function runnable(model: ModelArtifact): boolean {
   return (
@@ -620,14 +612,17 @@ function Grade({ job }: { job: AblationJob }) {
 }
 
 /** The sidecar name the trade-off table offers for one of the run's trials. */
-function trialSidecarName(job: AblationJob, trial: number): string {
-  return sidecarName(`${job.run.name}-t${trial}`);
+function jobTrialSidecarName(job: AblationJob, trial: number): string {
+  return trialSidecarName(job.run.name, trial);
 }
 
 function Front({ job, library, busy }: { job: AblationJob; library: Library; busy: boolean }) {
   const qc = useQueryClient();
   const choose = useMutation({
-    mutationFn: (trial: number) => api.ablationChoose(trial, trialSidecarName(job, trial)),
+    mutationFn: (trial: number) => {
+      if (job.run_id === null) return Promise.reject(new Error("the run has no folder yet"));
+      return api.ablationChoose(trial, jobTrialSidecarName(job, trial), job.run_id);
+    },
     onSuccess: (next) => {
       qc.setQueryData(["ablation"], next);
       toast.info("The trial is graded and exported: the loaded model is unloaded first");
@@ -676,7 +671,7 @@ function Front({ job, library, busy }: { job: AblationJob; library: Library; bus
           </thead>
           <tbody>
             {front.map((row) => {
-              const name = trialSidecarName(job, row.trial);
+              const name = jobTrialSidecarName(job, row.trial);
               const exported =
                 names.has(name) || (row.trial === kept && job.exported !== null) || (row.trial === picked && pickExported);
               return (
@@ -758,6 +753,11 @@ function UseSidecar({ job, library }: { job: AblationJob; library: Library }) {
     },
   });
   if (!job.exported) return null;
+  // The run remembers where it exported the sidecar; the file may have been deleted since (Models page).
+  const exported = job.exported;
+  // (While the run is active the library has not seen the file yet.)
+  const present =
+    job.active || library.sidecars.some((sidecar) => samePath(sidecar.path, exported) || baseName(sidecar.path) === baseName(exported));
   return (
     <div className="space-y-2 rounded-lg border border-success/40 p-3">
       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -767,10 +767,11 @@ function UseSidecar({ job, library }: { job: AblationJob; library: Library }) {
       </div>
       <div className="flex flex-wrap gap-2">
         {found ? (
-          <Button size="sm" disabled={use.isPending} onClick={() => use.mutate({ config: found.config })}>
+          <Button size="sm" disabled={use.isPending || !present} onClick={() => use.mutate({ config: found.config })}>
             <Scissors /> Use it with {found.config.alias}
           </Button>
         ) : null}
+        {!present ? <span className="text-xs text-critical">The sidecar file is not in the library any more (deleted or moved).</span> : null}
         {found ? (
           <Button size="sm" variant="outline" asChild>
             <Link to={`/models/${encodeURIComponent(found.config.id)}`}>Open its configuration</Link>
@@ -789,14 +790,44 @@ function JobCard({ state, library }: { state: AblationState; library: Library })
   const job = state.job;
   const apply = (next: AblationState) => qc.setQueryData(["ablation"], next);
   const stop = useMutation({ mutationFn: (now: boolean) => api.ablationStop(now), onSuccess: apply });
+  // Set when the launcher refuses to continue a saved run (its server, template or adapter changed, or it is not the
+  // last run any more): a fresh run with the same settings is then offered.
+  const [offerFresh, setOfferFresh] = useState(false);
+  const runBody = (resume: boolean) =>
+    job
+      ? {
+          config: job.run.config_id,
+          preset: job.run.preset,
+          trials: job.run.trials,
+          name: job.run.name,
+          gate: job.run.gate,
+          ...(resume && job.run_id !== null ? { resume_run_id: job.run_id } : {}),
+        }
+      : null;
   const again = useMutation({
-    mutationFn: () =>
-      !job
-        ? Promise.reject(new Error("no run"))
-        : job.choice
-          ? api.ablationChoose(job.choice.trial, job.choice.name)
-          : api.ablationStart({ config: job.run.config_id, preset: job.run.preset, trials: job.run.trials, name: job.run.name, gate: job.run.gate }),
-    onSuccess: apply,
+    mutationFn: () => {
+      const body = runBody(true);
+      if (!job || !body) return Promise.reject(new Error("no run"));
+      if (!job.choice) return api.ablationStart(body);
+      return job.run_id === null
+        ? Promise.reject(new Error("the run has no folder"))
+        : api.ablationChoose(job.choice.trial, job.choice.name, job.run_id);
+    },
+    onSuccess: (next) => {
+      setOfferFresh(false);
+      apply(next);
+    },
+    onError: (error) => setOfferFresh(!job?.choice && /fresh run/i.test(error instanceof Error ? error.message : "")),
+  });
+  const fresh = useMutation({
+    mutationFn: () => {
+      const body = runBody(false);
+      return body ? api.ablationStart(body) : Promise.reject(new Error("no run"));
+    },
+    onSuccess: (next) => {
+      setOfferFresh(false);
+      apply(next);
+    },
   });
   if (!job) return null;
   const progress = job.progress;
@@ -897,6 +928,11 @@ function JobCard({ state, library }: { state: AblationState; library: Library })
           {resumable ? (
             <Button size="sm" disabled={again.isPending} onClick={() => again.mutate()}>
               <Play /> {job.choice ? "Export it again" : "Run again (continues it)"}
+            </Button>
+          ) : null}
+          {resumable && offerFresh ? (
+            <Button size="sm" variant="outline" disabled={fresh.isPending} onClick={() => fresh.mutate()}>
+              <Play /> Run with the current settings
             </Button>
           ) : null}
         </div>

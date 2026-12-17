@@ -24,6 +24,32 @@
 #endif
 
 namespace infernix::launcher {
+
+std::optional<ProcStatCpu> parse_proc_stat_cpu(std::string_view text) {
+    std::istringstream in{std::string(text)};
+    std::string label;
+    in >> label;
+    if (label != "cpu") { return std::nullopt; }
+    // user nice system idle iowait irq softirq steal [guest guest_nice]. The guest fields are already inside user
+    // and nice (the kernel adds guest time to both), so they are not added again.
+    std::uint64_t value[8] = {};
+    for (std::uint64_t& v : value) {
+        if (!(in >> v)) { return std::nullopt; }
+    }
+    ProcStatCpu sample;
+    for (const std::uint64_t v : value) { sample.total += v; }
+    sample.idle = value[3] + value[4];
+    return sample;
+}
+
+std::optional<double> cpu_percent_between(const ProcStatCpu& before, const ProcStatCpu& after) {
+    if (after.total < before.total || after.idle < before.idle) { return std::nullopt; }
+    const std::uint64_t total = after.total - before.total;
+    const std::uint64_t idle  = after.idle - before.idle;
+    if (total == 0 || idle > total) { return std::nullopt; }
+    return std::clamp(100.0 * (1.0 - static_cast<double>(idle) / static_cast<double>(total)), 0.0, 100.0);
+}
+
 namespace {
 
 // ---- NVML, resolved at run time --------------------------------------------------------------
@@ -68,7 +94,8 @@ struct Nvml {
     // The devices in gpu_listing_order once Telemetry has read them, with each one's NVML index.
     std::vector<NvmlDevice> devices;
     std::vector<std::uint32_t> indices;
-    bool ready = false;
+    bool ready       = false;
+    bool initialized = false; // nvmlInit_v2 succeeded
 
     void* symbol(const char* name) const {
 #ifdef _WIN32
@@ -111,6 +138,7 @@ struct Nvml {
         bind(display_active, "nvmlDeviceGetDisplayActive");
         bind(driver_version, "nvmlSystemGetDriverVersion");
         if (init == nullptr || count == nullptr || handle == nullptr || init() != kNvmlSuccess) { return; }
+        initialized = true; // from here the destructor shuts NVML down, whatever the enumeration finds
         unsigned int n = 0;
         if (count(&n) != kNvmlSuccess) { return; }
         for (unsigned int i = 0; i < n; ++i) {
@@ -124,7 +152,7 @@ struct Nvml {
     }
 
     ~Nvml() {
-        if (ready && shutdown != nullptr) { shutdown(); }
+        if (initialized && shutdown != nullptr) { shutdown(); }
 #ifdef _WIN32
         if (library != nullptr) { FreeLibrary(static_cast<HMODULE>(library)); }
 #else
@@ -406,6 +434,10 @@ public:
         std::optional<double> hottest;
         fixed_ = false;
         for (DWORD i = 0; i < count; ++i) {
+            // A sensor PDH could not read carries a status and no meaningful value.
+            if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) {
+                continue;
+            }
             const double kelvin = tenths_ ? items[i].FmtValue.doubleValue / 10.0 : items[i].FmtValue.doubleValue;
             const double celsius = kelvin - 273.15;
             if (!(celsius > -40.0 && celsius < 150.0)) { continue; }
@@ -488,9 +520,10 @@ struct Telemetry::Sources {
     std::unique_ptr<ThermalZones> zones;
     std::uint64_t idle = 0, kernel = 0, user = 0;
 #else
-    std::uint64_t total = 0, idle = 0;
+    std::optional<ProcStatCpu> previous_cpu;
 #endif
     std::optional<double> last_server_cpu_seconds;
+    std::uint32_t last_server_instance = 0;
     std::chrono::steady_clock::time_point last_server_time{};
 
     double cpu_usage() {
@@ -508,21 +541,14 @@ struct Telemetry::Sources {
         return std::clamp(100.0 * (1.0 - static_cast<double>(idle_delta) / static_cast<double>(total_delta)), 0.0, 100.0);
 #else
         std::ifstream stat("/proc/stat");
-        std::string cpu;
-        std::uint64_t values[10] = {};
-        stat >> cpu;
-        std::uint64_t sum = 0;
-        for (std::uint64_t& v : values) {
-            stat >> v;
-            sum += v;
-        }
-        const std::uint64_t idle_now = values[3] + values[4];
-        const bool first             = total == 0;
-        const std::uint64_t total_delta = sum - total, idle_delta = idle_now - idle;
-        total = sum;
-        idle  = idle_now;
-        if (first || total_delta == 0) { return 0.0; }
-        return std::clamp(100.0 * (1.0 - static_cast<double>(idle_delta) / static_cast<double>(total_delta)), 0.0, 100.0);
+        std::ostringstream text;
+        text << stat.rdbuf();
+        const std::optional<ProcStatCpu> now = parse_proc_stat_cpu(text.str());
+        if (!now) { return 0.0; } // an incomplete read: nothing to rebase on, the previous sample stays
+        const std::optional<ProcStatCpu> before = std::exchange(previous_cpu, now);
+        if (!before) { return 0.0; }
+        // A counter that went backwards (a hot-unplugged CPU) gives no delta: the new sample is the next baseline.
+        return cpu_percent_between(*before, *now).value_or(0.0);
 #endif
     }
 
@@ -800,6 +826,9 @@ void Telemetry::run() {
                     ServerReading server = probe->first;
                     const double cpu_seconds = probe->second;
                     const auto now           = std::chrono::steady_clock::now();
+                    // Another server instance starts its own CPU baseline: the previous one's total says nothing of it.
+                    if (sources_->last_server_instance != server.instance) { sources_->last_server_cpu_seconds.reset(); }
+                    sources_->last_server_instance = server.instance;
                     if (sources_->last_server_cpu_seconds && facts_.threads != 0) {
                         const double elapsed = std::chrono::duration<double>(now - sources_->last_server_time).count();
                         if (elapsed > 0.0 && cpu_seconds >= *sources_->last_server_cpu_seconds) {
@@ -817,7 +846,7 @@ void Telemetry::run() {
             }
             {
                 std::lock_guard lock(mutex_);
-                if (reading.cpu_temp_source) { facts_.cpu_temp_source = reading.cpu_temp_source; }
+                facts_.cpu_temp_source = reading.cpu_temp_source; // the current producer; none once it is gone
                 facts_.cpu_temp_note = reading.cpu_temp_note;
                 history_.push_back(reading);
                 while (history_.size() > kHistory) { history_.pop_front(); }

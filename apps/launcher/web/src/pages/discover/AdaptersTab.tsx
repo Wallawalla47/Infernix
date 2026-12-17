@@ -5,7 +5,7 @@
 // token in Settings reaches gated adapters.
 
 import { useEffect, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Download, ExternalLink, Heart, Library as LibraryIcon, LoaderCircle, Lock, Puzzle, Search, Sparkles } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -20,6 +20,7 @@ import { api, errorMessage } from "@/lib/api";
 import type { HubAdapter, HubAdapterSearch, Library } from "@/lib/api-types";
 import { formatCount } from "@/lib/format";
 import { useLibrary } from "@/lib/hooks";
+import { adapterFolderName } from "@/lib/library";
 import { repoName } from "@/pages/discover/DownloadDialog";
 
 /** The base models whose adapters --lora applies: the dense 27Bs the catalog offers, Qwen4-35B-A3B and Inkling 2 Mini. */
@@ -84,9 +85,9 @@ function Facts({ adapter }: { adapter: HubAdapter }) {
   );
 }
 
-/** The library's copy of a Hub adapter: a folder of the repository's name (where a download puts one). */
+/** The library's copy of a Hub adapter: the `owner--name` folder a download puts it in. */
 function libraryCopy(library: Library | undefined, repo: string): string | null {
-  const name = repoName(repo).toLowerCase();
+  const name = adapterFolderName(repo).toLowerCase();
   return library?.adapters.find((adapter) => adapter.name.toLowerCase() === name)?.path ?? null;
 }
 
@@ -202,7 +203,9 @@ export function AdaptersTab({ onDownload }: { onDownload: (repo: string) => void
     queryFn: () => api.hubAdapters(base, search),
     staleTime: 5 * 60_000,
     retry: 0,
-    placeholderData: keepPreviousData,
+    // The previous results stay while a new search of the same base model loads; another base model starts empty
+    // (its heading and buttons must not offer the previous base's adapters).
+    placeholderData: (previous, previousQuery) => (previousQuery?.queryKey[1] === base ? previous : undefined),
   });
   const adapters = found.data?.adapters ?? [];
   const featured = adapters.filter((adapter) => adapter.harness_hub);

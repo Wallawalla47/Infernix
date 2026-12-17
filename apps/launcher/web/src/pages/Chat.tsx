@@ -31,7 +31,7 @@ import {
   useChatSummaries,
 } from "@/lib/chat";
 import { useLive } from "@/lib/events";
-import { useLibrary, useMediaQuery } from "@/lib/hooks";
+import { useLibrary, useMediaQuery, useSettings } from "@/lib/hooks";
 
 function hasFiles(event: DragEvent<HTMLElement>): boolean {
   return Array.from(event.dataTransfer.types).includes("Files");
@@ -68,7 +68,12 @@ export function ChatPage() {
   }, [id, setParams]);
 
   const chatModel = entry ? entry.chat.model : null;
-  const support = useMemo(() => imageSupport(library, chatModel, instance), [library, chatModel, instance]);
+  const { data: settings } = useSettings();
+  const defaultModel = settings?.default_model ?? null;
+  const support = useMemo(
+    () => imageSupport(library, chatModel, instance, defaultModel),
+    [library, chatModel, instance, defaultModel],
+  );
 
   const select = (next: string) => {
     setListOpen(false);

@@ -2,9 +2,13 @@
 # file is absent) and download catalog (CATALOG) as byte arrays. Run with cmake -P.
 
 function(embed_bytes input name out_var)
+  set(hex "")
   if(EXISTS "${input}")
     file(READ "${input}" hex HEX)
-    string(LENGTH "${hex}" hex_length)
+  endif()
+  string(LENGTH "${hex}" hex_length)
+  # A zero-length file is embedded as an absent one: C++ has no zero-sized array.
+  if(hex_length GREATER 0)
     math(EXPR size "${hex_length} / 2")
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
     # Break the initializer into lines of 32 bytes.

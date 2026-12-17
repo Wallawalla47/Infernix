@@ -15,6 +15,33 @@ export interface ComposerHandle {
 /** Unsent text and images per chat, kept while the page shows another chat. */
 const drafts = new Map<string, { text: string; images: string[] }>();
 
+/** The composer showing a chat (while mounted), and the image reads still running for a chat: a read belongs to the
+ * chat it was started in, whichever chat the page shows when it ends. */
+interface Showing {
+  add: (images: string[]) => void;
+  reading: (count: number) => void;
+}
+const showing = new Map<string, Showing>();
+const reads = new Map<string, number>();
+
+function changeReads(chatId: string, delta: number): void {
+  const count = Math.max(0, (reads.get(chatId) ?? 0) + delta);
+  if (count === 0) reads.delete(chatId);
+  else reads.set(chatId, count);
+  showing.get(chatId)?.reading(count);
+}
+
+/** Adds read images to a chat's draft: to the composer when it shows the chat, else to the stored draft. */
+function attach(chatId: string, images: string[]): void {
+  const open = showing.get(chatId);
+  if (open) {
+    open.add(images);
+    return;
+  }
+  const draft = drafts.get(chatId);
+  drafts.set(chatId, { text: draft?.text ?? "", images: [...(draft?.images ?? []), ...images] });
+}
+
 /** The highest the prompt box grows before it scrolls. */
 const MAX_HEIGHT_PX = 240;
 
@@ -32,14 +59,25 @@ export function Composer({
   busy: boolean;
   images: ImageSupport;
   autoFocus: boolean;
-  onSend: (text: string, images: string[]) => void;
+  /** Returns false when the turn was not sent: the draft stays. */
+  onSend: (text: string, images: string[]) => boolean;
   onStop: () => void;
   ref?: Ref<ComposerHandle>;
 }) {
   const [text, setText] = useState(() => drafts.get(chatId)?.text ?? "");
   const [images, setImages] = useState<string[]>(() => drafts.get(chatId)?.images ?? []);
+  // Images of this chat still being read: a turn is sent after them, not before (they would join the next one).
+  const [reading, setReading] = useState(() => reads.get(chatId) ?? 0);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  useLayoutEffect(() => {
+    showing.set(chatId, { add: (read) => setImages((current) => [...current, ...read]), reading: setReading });
+    // Images that arrived while another chat was shown are in the stored draft, which the state started from.
+    return () => {
+      showing.delete(chatId);
+    };
+  }, [chatId]);
 
   useEffect(() => {
     if (text.length > 0 || images.length > 0) drafts.set(chatId, { text, images });
@@ -61,20 +99,28 @@ export function Composer({
         toast.warning(support.note ?? "This model takes no images");
         return;
       }
-      void readImages(files).then(({ images: read, rejected }) => {
-        for (const reason of rejected) toast.error(reason);
-        if (read.length > 0) setImages((current) => [...current, ...read]);
-      });
+      changeReads(chatId, 1);
+      void readImages(files)
+        .then(({ images: read, rejected }) => {
+          for (const reason of rejected) toast.error(reason);
+          if (read.length > 0) attach(chatId, read);
+        })
+        .finally(() => changeReads(chatId, -1));
     },
-    [support],
+    [support, chatId],
   );
 
   useImperativeHandle(ref, () => ({ addFiles }), [addFiles]);
 
-  const canSend = !busy && (text.trim().length > 0 || images.length > 0);
+  const canSend = !busy && reading === 0 && (text.trim().length > 0 || images.length > 0);
   const send = () => {
     if (!canSend) return;
-    onSend(text.trim(), images);
+    // The model chosen since the images were attached may take none: the draft stays for the user to change.
+    if (images.length > 0 && !support.allowed) {
+      toast.warning(`${support.note ?? "This model takes no images"}. Remove the attached images or choose another model.`);
+      return;
+    }
+    if (!onSend(text.trim(), images)) return;
     setText("");
     setImages([]);
     areaRef.current?.focus();

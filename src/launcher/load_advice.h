@@ -35,6 +35,7 @@ struct PlanFigures {
     std::uint64_t kv_headroom_bytes = 0;              // the automatic headroom it keeps free
     std::uint64_t kv_available_bytes = 0;             // the device memory after the weights
     std::optional<std::uint64_t> ram_free_bytes;      // the RAM the start leaves free (--ram-free-mib, or its default)
+    std::optional<std::uint64_t> host_context_bytes;  // the host prefix cache it plans (--host-context-mib, or its automatic size)
 };
 [[nodiscard]] PlanFigures plan_figures(const Json& report);
 

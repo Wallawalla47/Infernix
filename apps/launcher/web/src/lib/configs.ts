@@ -98,19 +98,33 @@ export function cleanEnv(env: readonly EnvVar[]): EnvVar[] {
 
 /** Why a variable row cannot be saved, or null (`index` into `env`). Names are compared ignoring
  * case, as Windows does. */
-export function envRowProblem(env: readonly EnvVar[], index: number): string | null {
+export function envRowProblem(env: readonly EnvVar[], index: number, caseless = true): string | null {
   const row = env[index];
   const name = row.name.trim();
   if (name.length === 0) return row.value.length > 0 ? "Name the variable" : null;
   if (/[\s=]/.test(name)) return "No spaces or = in a name";
-  const lower = name.toLowerCase();
-  const first = env.findIndex((other) => other.name.trim().toLowerCase() === lower);
+  const key = (text: string) => (caseless ? text.trim().toLowerCase() : text.trim());
+  const first = env.findIndex((other) => key(other.name) === key(name));
   return first !== index ? `${name} is set twice` : null;
 }
 
-export function envProblem(env: readonly EnvVar[]): string | null {
+/** The minutes of an "After N minutes idle" box: a whole number from 1 (0 is Never), else null. */
+export function idleMinutes(text: string): number | null {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const minutes = Number(trimmed);
+  return minutes >= 1 && Number.isSafeInteger(minutes) ? minutes : null;
+}
+
+/** Whether the launcher's computer treats environment variable names that differ in case as one (Windows does;
+ * Linux keeps them distinct). `os` is SystemInfo.os; unknown is taken as Windows, the stricter. */
+export function envNamesCaseless(os: string | null | undefined): boolean {
+  return !os || /^windows/i.test(os.trim());
+}
+
+export function envProblem(env: readonly EnvVar[], caseless = true): string | null {
   for (let index = 0; index < env.length; index += 1) {
-    const problem = envRowProblem(env, index);
+    const problem = envRowProblem(env, index, caseless);
     if (problem) return problem;
   }
   return null;
@@ -230,7 +244,10 @@ export function useDeleteFiles() {
               ? api.deleteSidecar(key, confirm)
               : api.deleteNgramVolume(key, confirm),
     onSuccess: (library, { kind, key }) => {
-      qc.setQueryData(["library"], library);
+      // The reply is the library plus `freed_bytes`; the cache holds the library only.
+      const { freed_bytes: _freed, ...rest } = library as Library & { freed_bytes?: number };
+      void _freed;
+      qc.setQueryData(["library"], rest);
       if (kind === "model") {
         qc.removeQueries({
           predicate: (query) => {

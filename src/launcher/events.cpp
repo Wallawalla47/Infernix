@@ -1,12 +1,22 @@
 #include "launcher/events.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace infernix::launcher {
 
 std::optional<std::string> EventHub::Subscription::next(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
-    cv_.wait_for(lock, timeout, [this] { return closed_ || !queue_.empty(); });
+    cv_.wait_for(lock, timeout, [this] { return closed_ || !queue_.empty() || dropped_ > 0; });
+    // A closed hub (the launcher is stopping) sends nothing more: what was still queued is not worth a slow reader's
+    // wait.
+    if (closed_) { return std::nullopt; }
+    if (dropped_ > 0) {
+        // Events were dropped for a reader that fell behind: it is told first, so it reads the state again.
+        const std::string gap = "event: gap\ndata: {\"dropped\":" + std::to_string(dropped_) + "}\n\n";
+        dropped_              = 0;
+        return gap;
+    }
     if (queue_.empty()) { return std::nullopt; }
     std::string event = std::move(queue_.front());
     queue_.pop_front();
@@ -18,7 +28,19 @@ void EventHub::Subscription::push(std::string event) {
         std::lock_guard lock(mutex_);
         if (closed_) { return; }
         queue_.push_back(std::move(event));
-        while (queue_.size() > kLimit) { queue_.pop_front(); }
+        while (queue_.size() > kLimit) {
+            queue_.pop_front();
+            ++dropped_;
+        }
+    }
+    cv_.notify_one();
+}
+
+void EventHub::Subscription::prepend(std::vector<std::string> events) {
+    {
+        std::lock_guard lock(mutex_);
+        if (closed_) { return; }
+        queue_.insert(queue_.begin(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end()));
     }
     cv_.notify_one();
 }

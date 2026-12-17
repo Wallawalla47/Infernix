@@ -131,6 +131,8 @@ export function ConsolePanel({
     count: filtered.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 20,
+    // A line keeps its measured height whatever its position is (filters and the log's rollover shift positions).
+    getItemKey: (index) => filtered[index]?.seq ?? index,
     overscan: 24,
   });
 

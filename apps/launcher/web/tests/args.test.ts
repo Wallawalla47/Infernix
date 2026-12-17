@@ -1,0 +1,67 @@
+// The launch parameters' text form (lib/args.ts): the text view and the argv array must be inverse operations, an open
+// quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
+// a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
+import { argsToText, getFlagString, makeTakesValue, quoteArg, setFlag, tokenize } from "@/lib/args";
+
+export function run(): string[] {
+  const failures: string[] = [];
+  const check = (ok: boolean, what: string) => {
+    if (!ok) failures.push(what);
+  };
+  const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((value, index) => value === b[index]);
+  const parse = (text: string): string[] => {
+    const result = tokenize(text);
+    return result.args ?? [`ERROR:${result.error}`];
+  };
+  const optionArgs = new Map<string, string | null>([
+    ["--chat-template", "FILE"],
+    ["--threads", "N"],
+    ["--vision", null],
+  ]);
+  const takesValue = makeTakesValue(optionArgs);
+
+  // RX-569: a directory with a space that ends in a backslash, followed by another option, round-trips.
+  {
+    const args = ["--data-dir", "C:\\My Models\\", "--threads", "4"];
+    const text = argsToText(args, takesValue);
+    check(same(parse(text), args), `a quoted directory ending in a backslash round-trips (${JSON.stringify(parse(text))} from ${JSON.stringify(text)})`);
+    // The same through the focus/blur cycle of the text box: format, parse, format again.
+    check(argsToText(parse(text), takesValue) === text, "formatting what was parsed gives the same text");
+  }
+  const odd = [
+    "C:\\a b\\",
+    "C:\\a b\\\\",
+    'say "hi" there\\',
+    "it's a\\",
+    "x\\\"y z", // a backslash before a quote inside
+    "plain",
+    "",
+    'q"uote',
+    "it's",
+  ];
+  for (const arg of odd) {
+    const text = quoteArg(arg);
+    check(same(parse(text), [arg]), `quoteArg/tokenize invert for ${JSON.stringify(arg)} (quoted as ${text}, parsed ${JSON.stringify(parse(text))})`);
+  }
+
+  // RX-570: an unmatched quote is an error, the following lines are not swallowed into one argument.
+  {
+    const open = tokenize('--template "C:\\My Dir\\t.jinja\n--threads 4');
+    check(open.args === null && open.error !== null, "an unterminated double quote is refused");
+    const single = tokenize("--name 'abc\n--threads 4");
+    check(single.args === null, "an unterminated single quote is refused");
+    check(same(parse("--threads 4\n--name 'a b'"), ["--threads", "4", "--name", "a b"]), "terminated quotes still group");
+  }
+
+  // DR-386: `--chat-template --vision --threads 4`: the template file is named "--vision"; turning --vision off
+  // (which the form does through setFlag) must not remove it.
+  {
+    const args = ["--chat-template", "--vision", "--threads", "4"];
+    check(getFlagString(args, "--chat-template", takesValue) === "--vision", "a known value flag takes the next argument even when it starts with --");
+    const off = setFlag(args, "--vision", false, takesValue);
+    check(same(off, args), `removing an absent --vision leaves the argv alone (${JSON.stringify(off)})`);
+    // An unknown flag still stops at the next flag.
+    check(same(setFlag(["--mystery", "--threads", "4"], "--threads", false, takesValue), ["--mystery"]), "an unknown flag does not take a flag as its value");
+  }
+  return failures;
+}

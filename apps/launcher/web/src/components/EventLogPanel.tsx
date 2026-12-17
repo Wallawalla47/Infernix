@@ -266,6 +266,9 @@ export function EventLogPanel({ className, heightClass = "h-[26rem]" }: { classN
   const [query, setQuery] = useState("");
   const [follow, setFollow] = useState(true);
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set());
+  // A restarted launcher numbers its records afresh: what was expanded in the last run names other rows now.
+  const run = useLive((live) => live.launcher?.run ?? null);
+  useEffect(() => setExpanded(new Set()), [run]);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const filtered = useMemo(() => {
@@ -285,7 +288,7 @@ export function EventLogPanel({ className, heightClass = "h-[26rem]" }: { classN
     estimateSize: () => 22,
     overscan: 24,
     // Measured heights (expanded rows) follow the record, not its position in the filtered list.
-    getItemKey: (index) => filtered[index].seq,
+    getItemKey: (index) => `${run ?? ""}:${filtered[index].seq}`,
   });
 
   useEffect(() => {

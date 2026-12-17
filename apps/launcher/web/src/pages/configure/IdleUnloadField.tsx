@@ -2,8 +2,10 @@
 // unloads, N unloads after N minutes without requests.
 
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { idleMinutes } from "@/lib/configs";
 import { CommitInput } from "@/pages/configure/controls";
 
 type Mode = "global" | "never" | "after";
@@ -65,9 +67,13 @@ export function IdleUnloadField({
               min={1}
               ariaLabel="Minutes without requests"
               onCommit={(text) => {
-                const minutes = Math.round(Number(text));
-                if (text.length === 0 || !Number.isFinite(minutes) || minutes < 0) return false;
-                if (minutes > 0) setLastMinutes(minutes);
+                // 0 would mean Never, which has its own button: After takes a whole number of minutes from 1.
+                const minutes = idleMinutes(text);
+                if (minutes === null) {
+                  toast.error("Unload when idle: enter a whole number of minutes, 1 or more (use Never to keep it loaded)");
+                  return false;
+                }
+                setLastMinutes(minutes);
                 onChange(minutes);
               }}
             />

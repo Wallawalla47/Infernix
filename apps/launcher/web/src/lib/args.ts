@@ -11,9 +11,13 @@ export interface ArgEntry {
   value: string | null;
 }
 
+export type TokenizeResult = { args: string[]; error: null } | { args: null; error: string };
+
 /** Splits text into arguments. Double or single quotes group; inside double quotes `\"` is a
- * literal quote. Backslashes are otherwise literal, so Windows paths need no escaping. */
-export function tokenize(text: string): string[] {
+ * literal quote. Backslashes are otherwise literal, so Windows paths need no escaping. A quote left
+ * open at the end of the text is an error (the rest of the text would silently become part of one
+ * argument). */
+export function tokenize(text: string): TokenizeResult {
   const out: string[] = [];
   let current = "";
   let inToken = false;
@@ -47,13 +51,19 @@ export function tokenize(text: string): string[] {
     current += ch;
     inToken = true;
   }
+  if (quote !== null) {
+    return { args: null, error: `Unterminated ${quote === '"' ? "double" : "single"} quote: close it or remove it.` };
+  }
   if (inToken) out.push(current);
-  return out;
+  return { args: out, error: null };
 }
 
+/** The inverse of `tokenize` for one argument. A trailing backslash would escape the closing double
+ * quote, so such an argument is written in single quotes (a quote inside it is spliced in as `"'"`). */
 export function quoteArg(arg: string): string {
   if (arg.length === 0) return '""';
   if (!/[\s"']/.test(arg)) return arg;
+  if (arg.endsWith("\\")) return arg.split("'").map((part) => `'${part}'`).join(`"'"`);
   return `"${arg.replace(/"/g, '\\"')}"`;
 }
 
@@ -69,7 +79,9 @@ export function parseEntries(args: readonly string[], takesValue: TakesValue): A
       }
       const known = takesValue(token);
       const next = args[i + 1];
-      if (known !== false && next !== undefined && !next.startsWith("--")) {
+      // A flag known to take a value consumes the next argument whatever it looks like (serve reads
+      // `--chat-template --vision` as a template file named "--vision"); an unknown flag only a plain word.
+      if (known === true ? next !== undefined : known !== false && next !== undefined && !next.startsWith("--")) {
         out.push({ flag: token, value: next });
         i += 1;
         continue;

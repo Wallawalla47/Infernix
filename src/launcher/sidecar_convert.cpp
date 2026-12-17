@@ -87,7 +87,7 @@ struct OldParts {
 
 OldParts read_parts(const std::filesystem::path& json) {
     const Json old = read_json(json);
-    if (!old.is_object() || old.value("format", std::string{}) != kOldFormat) {
+    if (!old.is_object() || json_or<std::string>(old, "format", "") != kOldFormat) {
         bad("not an " + std::string(kOldFormat) + " sidecar.json");
     }
     for (const auto& entry : old.items()) {
@@ -95,7 +95,7 @@ OldParts read_parts(const std::filesystem::path& json) {
             bad("unknown field '" + entry.key() + "'");
         }
     }
-    if (old.value("direction_dtype", std::string{}) != "float32") { bad("direction_dtype must be float32"); }
+    if (json_or<std::string>(old, "direction_dtype", "") != "float32") { bad("direction_dtype must be float32"); }
     if (old.contains("default_alpha") && (!old["default_alpha"].is_number() || old["default_alpha"].get<double>() != 0.0)) {
         bad("default_alpha must be 0");
     }
@@ -105,7 +105,9 @@ OldParts read_parts(const std::filesystem::path& json) {
         bad("direction_dim must be the model's hidden size");
     }
     parts.dim                 = dim.get<std::uint64_t>();
-    const std::string layout  = old.value("direction_layout", std::string("shared"));
+    const Json layout_value   = old.value("direction_layout", Json("shared"));
+    if (!layout_value.is_string()) { bad("direction_layout must be shared or per_layer"); }
+    const std::string layout  = layout_value.get<std::string>();
     if (layout != "shared" && layout != "per_layer") { bad("direction_layout must be shared or per_layer"); }
     const std::filesystem::path direction_file = beside(json, old.value("direction_file", Json{}), "direction_file");
     parts.direction = read_rows(direction_file, parts.dim, "the direction file");
@@ -118,6 +120,18 @@ OldParts read_parts(const std::filesystem::path& json) {
     parts.config = Json::object();
     for (const std::string_view key : kCarriedKeys) {
         if (old.contains(key)) { parts.config[std::string(key)] = old[std::string(key)]; }
+    }
+    // What the engine's reader (src/artifact/ablate_sidecar.cpp) requires of the config, so that a file this makes is
+    // one --ablate loads: the provenance, and one table form (the shared alphas, or the per-lane ones).
+    {
+        const Json generation = parts.config.value("generation", Json{});
+        if (!generation.is_object() || json_or<std::string>(generation, "source", "").empty()) {
+            bad("generation.source must say what produced the direction (the engine refuses a sidecar without it)");
+        }
+        if (parts.config.contains("alpha_per_layer") &&
+            (parts.config.contains("alpha_attn_per_layer") || parts.config.contains("alpha_mlp_per_layer"))) {
+            bad("name a layer once: alpha_per_layer alone, or the per-lane tables (the engine refuses both)");
+        }
     }
     if (parts.config.contains("gate")) {
         Json& gate = parts.config["gate"];
@@ -217,7 +231,7 @@ std::optional<OldSidecar> read_old_sidecar(const std::filesystem::path& json) {
     const std::optional<std::string> text = read_file(json);
     if (!text || text->find(kOldFormat) == std::string::npos) { return std::nullopt; } // not one: skip the parse
     const Json old = Json::parse(*text, nullptr, false);
-    if (!old.is_object() || old.value("format", std::string{}) != kOldFormat || !cuts(old)) { return std::nullopt; }
+    if (!old.is_object() || json_or<std::string>(old, "format", "") != kOldFormat || !cuts(old)) { return std::nullopt; }
     OldSidecar sidecar;
     sidecar.key    = sha256_hex(path_utf8(json)).substr(0, 32);
     sidecar.name   = path_utf8(json.parent_path().filename());
@@ -230,7 +244,7 @@ std::optional<OldSidecar> read_old_sidecar(const std::filesystem::path& json) {
         if (std::filesystem::exists(sidecar.target, error)) {
             sidecar.problem = path_utf8(sidecar.target.filename()) + " is already in its folder";
         }
-    } catch (const std::invalid_argument& error) {
+    } catch (const std::exception& error) { // a wrong-typed field is a problem of this file, not of the scan
         sidecar.bytes   = size;
         sidecar.problem = error.what();
     }

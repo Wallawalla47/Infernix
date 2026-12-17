@@ -36,6 +36,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { guardLink } from "@/lib/leave-guard";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Hint } from "@/components/ui/tooltip";
 import { useLive } from "@/lib/events";
@@ -313,7 +314,14 @@ export function AppShell({ children }: { children?: ReactNode }) {
   }, [location.pathname]);
 
   return (
-    <div className="flex min-h-dvh w-full">
+    <div
+      className="flex min-h-dvh w-full"
+      onClickCapture={(event) => {
+        // A page with unsaved work may ask before a link leaves it.
+        const link = (event.target as Element).closest("a[href]");
+        if (link && !event.defaultPrevented && guardLink(link.getAttribute("href"))) event.preventDefault();
+      }}
+    >
       <aside className={cn("sticky top-0 hidden h-dvh shrink-0 border-r bg-sidebar md:block", full ? "w-60" : "w-16")}>
         {full ? <SidebarContent /> : <CompactSidebarContent />}
       </aside>

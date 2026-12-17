@@ -219,6 +219,15 @@ function AssistantMessage({ chatId, message, modelLabel, live, busy, last }: Mes
           <span className="min-w-0 break-words">{message.error}</span>
         </div>
       ) : null}
+      {live === null && message.error === null && message.finish_reason === "length" ? (
+        <div role="status" className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/8 px-3 py-2 text-sm">
+          <CircleAlert className="mt-0.5 size-4 shrink-0 text-warning" />
+          <span className="min-w-0 break-words">
+            The reply stopped at the token limit (max tokens in the chat options, or the model's own cap), so it is not
+            complete. Raise the limit and regenerate for the whole answer.
+          </span>
+        </div>
+      ) : null}
       {live === null ? (
         <div className="flex min-h-7 min-w-0 items-center gap-2">
           {message.stats ? (

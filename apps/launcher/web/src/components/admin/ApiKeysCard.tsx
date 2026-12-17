@@ -31,6 +31,10 @@ const SCOPES: Record<ApiKeyScope, { label: string; help: string }> = {
   },
 };
 
+/** A created key whose secret has not been shown yet (kept in memory only, never stored): a page left while the key was
+ * being created shows it when Settings opens again. */
+let unseenSecret: CreatedApiKey | null = null;
+
 function ScopeBadge({ scope }: { scope: ApiKeyScope }) {
   return (
     <Hint label={SCOPES[scope]?.help ?? scope}>
@@ -64,6 +68,7 @@ function CreateKeyDialog({
   const create = useMutation({
     mutationFn: () => api.createApiKey(name.trim(), scope),
     onSuccess: (created) => {
+      unseenSecret = created;
       setName("");
       setScope("api");
       onCreated(created);
@@ -175,7 +180,7 @@ export function ApiKeysCard({ settings, className }: { settings: Settings; class
   const { data: session } = useSession();
   const now = useNow(30_000);
   const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<CreatedApiKey | null>(null);
+  const [created, setCreated] = useState<CreatedApiKey | null>(() => unseenSecret);
   const [revoking, setRevoking] = useState<ApiKeyInfo | null>(null);
 
   const keys = settings.api_keys;
@@ -190,7 +195,13 @@ export function ApiKeysCard({ settings, className }: { settings: Settings; class
       refresh();
     },
   });
-  const ownKey = (key: ApiKeyInfo) => session?.signed_in === true && session.key_name === key.name;
+  // The session names its key by name only: with two keys of one name (two tabs created it at once) it is not known
+  // which is this browser's, so neither is marked.
+  const ownKey = (key: ApiKeyInfo) =>
+    session?.signed_in === true &&
+    (session.key_id != null
+      ? session.key_id === key.id
+      : session.key_name === key.name && keys.filter((other) => other.name === key.name).length === 1);
 
   return (
     <Card className={className}>
@@ -291,7 +302,13 @@ export function ApiKeysCard({ settings, className }: { settings: Settings; class
           refresh();
         }}
       />
-      <SecretDialog created={created} onClose={() => setCreated(null)} />
+      <SecretDialog
+        created={created}
+        onClose={() => {
+          unseenSecret = null;
+          setCreated(null);
+        }}
+      />
       <ConfirmDialog
         open={revoking !== null}
         onOpenChange={(open) => {

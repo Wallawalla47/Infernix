@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRightLeft, KeyRound, Plug, RefreshCw, ShieldCheck, ShieldOff } from "lucide-react";
 
@@ -39,6 +39,11 @@ interface Snippet {
   blocks: { label?: string; code: string }[];
 }
 
+/** A value as one bash word (single quotes, an apostrophe written as '\''). */
+function shq(value: string): string {
+  return /^[A-Za-z0-9_.:@/=+-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function snippets(
   openai: string,
   anthropic: string,
@@ -52,6 +57,9 @@ function snippets(
   // Claude Code assumes 200K tokens for a model it does not know, Codex 272K.
   const claudeContext = context ? `\nexport CLAUDE_CODE_MAX_CONTEXT_TOKENS=${context}` : "";
   const claudeContextPs = context ? `\n$env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = "${context}"` : "";
+  const shModel = shq(model);
+  const psModel = model.replace(/[`"$]/g, "`$&");
+  const jsonModel = JSON.stringify(model);
   const codexContext = context ? `\nmodel_context_window = ${context}` : "";
   return [
     {
@@ -64,8 +72,8 @@ function snippets(
           label: "bash / zsh",
           code: `export ANTHROPIC_BASE_URL=${anthropic}
 export ANTHROPIC_AUTH_TOKEN=${token}${keyNote}
-export ANTHROPIC_MODEL=${model}
-export ANTHROPIC_DEFAULT_HAIKU_MODEL=${model}${claudeContext}
+export ANTHROPIC_MODEL=${shModel}
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=${shModel}${claudeContext}
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 claude`,
         },
@@ -73,8 +81,8 @@ claude`,
           label: "PowerShell",
           code: `$env:ANTHROPIC_BASE_URL = "${anthropic}"
 $env:ANTHROPIC_AUTH_TOKEN = "${token}"
-$env:ANTHROPIC_MODEL = "${model}"
-$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "${model}"${claudeContextPs}
+$env:ANTHROPIC_MODEL = "${psModel}"
+$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "${psModel}"${claudeContextPs}
 $env:CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = "1"
 claude`,
         },
@@ -98,7 +106,7 @@ claude`,
       blocks: [
         {
           label: "config.toml",
-          code: `model = "${model}"
+          code: `model = ${jsonModel}
 model_provider = "infernix"${codexContext}
 
 [model_providers.infernix]
@@ -138,7 +146,7 @@ wire_api = "responses"${key ? '\nenv_key = "INFERNIX_API_KEY"' : ""}`,
           label: "bash / zsh",
           code: `export OPENAI_BASE_URL=${openai}
 export OPENAI_API_KEY=${token}
-export OPENAI_MODEL=${model}
+export OPENAI_MODEL=${shModel}
 qwen`,
         },
       ],
@@ -154,7 +162,7 @@ qwen`,
 
 client = OpenAI(base_url="${openai}", api_key="${token}")
 stream = client.chat.completions.create(
-    model="${model}",
+    model=${jsonModel},
     messages=[{"role": "user", "content": "Hello!"}],
     stream=True,
 )
@@ -174,7 +182,7 @@ for chunk in stream:
 
 client = anthropic.Anthropic(base_url="${anthropic}", api_key="${token}")
 message = client.messages.create(
-    model="${model}",
+    model=${jsonModel},
     max_tokens=1024,
     messages=[{"role": "user", "content": "Hello!"}],
 )
@@ -192,7 +200,7 @@ print(message.content[0].text)`,
           label: "Chat",
           code: `curl ${openai}/chat/completions \\
   -H "Content-Type: application/json" \\${key ? `\n  -H "Authorization: Bearer ${key}" \\` : ""}
-  -d '{"model": "${model}", "messages": [{"role": "user", "content": "Hello!"}]}'`,
+  -d ${shq(JSON.stringify({ model, messages: [{ role: "user", content: "Hello!" }] }))}`,
         },
       ],
     },
@@ -218,6 +226,12 @@ export function ConnectPage() {
     return instance?.alias ?? list.find((model) => model.state === "loaded")?.id ?? list[0]?.id ?? "MODEL_ID";
   }, [models.data, instance]);
   const [chosen, setChosen] = useState<string | null>(null);
+  // A model id the launcher no longer lists (a successful fresh list without it) is dropped, so the snippets do not
+  // keep an alias that no longer exists; a failed or pending list says nothing about it.
+  const listed = models.isSuccess && !models.isFetching ? models.data : null;
+  useEffect(() => {
+    if (chosen !== null && listed !== null && !listed.some((entry) => entry.id === chosen)) setChosen(null);
+  }, [chosen, listed]);
   const model = chosen ?? defaultModel;
 
   const keyRequired = (settings?.api_keys.length ?? 0) > 0;

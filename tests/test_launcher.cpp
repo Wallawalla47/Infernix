@@ -932,6 +932,16 @@ void write_test_entry(const std::filesystem::path& path, const Json& directory) 
     std::ofstream(path, std::ios::binary) << entry;
 }
 
+// A continuation file as the reader requires it: the part magic, its number and the artifact's id (write_test_entry's
+// 1..16) in its first 32 bytes (the launcher checks them before it lets a model replace the running one).
+void write_test_part(const std::filesystem::path& path, std::uint64_t index, std::size_t bytes) {
+    std::string part(bytes, 'x');
+    std::memcpy(part.data(), "NINPRT\0\x03", 8);
+    for (int i = 0; i < 8; ++i) { part[8 + i] = static_cast<char>((index >> (8 * i)) & 0xFF); }
+    for (int i = 0; i < 16; ++i) { part[16 + i] = static_cast<char>(i + 1); }
+    std::ofstream(path, std::ios::binary) << part;
+}
+
 // <artifact>.ngram is the model's own volume (launched without --ngram-volume) only when it holds the artifact's
 // table, as infernix-serve requires of that sibling (candidates RX-329); another table there is left to be named.
 void test_library_own_volume() {
@@ -939,7 +949,7 @@ void test_library_own_volume() {
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
     std::filesystem::create_directories(root);
-    { std::ofstream(root / "Next-00002-of-00002.infernix", std::ios::binary) << std::string(4096 + 2000, 'x'); }
+    write_test_part(root / "Next-00002-of-00002.infernix", 1, 4096 + 2000);
     write_test_entry(root / "Next-00001-of-00002.infernix", flash_next_directory());
     const std::filesystem::path sibling = root / "Next-00001-of-00002.infernix.ngram";
     const std::uint8_t own_id[16]   = {0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D,
@@ -956,7 +966,9 @@ void test_library_own_volume() {
         check(model != scan.models.end(), "the test artifact is scanned");
         return model != scan.models.end() ? model->own_ngram_volume : std::nullopt;
     };
-    check(own_volume(volume_header(160, own_id, 0, 0)).has_value(), "the artifact's own table beside it is its own");
+    // (These volumes are a header and a few bytes, far short of the table's size: DR-828, a truncated sibling is not
+    // usable. test_launcher_b.cpp has the complete sibling that is its own.)
+    check(!own_volume(volume_header(160, own_id, 0, 0)).has_value(), "the artifact's own table, truncated, beside it is not its own");
     check(!own_volume(volume_header(160, own_id, 0, 3 /* BF16 */)).has_value() &&
               !own_volume(volume_header(90, own_id, 0, 0)).has_value(),
           "the artifact's volume id in another format beside it is not its own");
@@ -976,7 +988,7 @@ void test_library_part_paths() {
     std::filesystem::create_directories(models);
     const std::filesystem::path outside = root / "outside.bin";
     { std::ofstream(outside, std::ios::binary) << std::string(4096 + 100, 'x'); }
-    { std::ofstream(models / "Next-00002-of-00002.infernix", std::ios::binary) << std::string(4096 + 2000, 'x'); }
+    write_test_part(models / "Next-00002-of-00002.infernix", 1, 4096 + 2000);
     Json directory     = flash_next_directory();
     directory["files"] = Json::array({{{"path", nullptr}, {"payload_bytes", 1000}},
                                       {{"path", "Next-00002-of-00002.infernix"}, {"payload_bytes", 2000}},
@@ -2796,6 +2808,20 @@ void test_store_durability() {
 // With a second NVIDIA card the inference GPU is the one with the most VRAM, listed first (the
 // dashboard shows the first, default launch parameters and load advice size from it); the others
 // keep NVML's order, and equals keep it too.
+// DR-632: a leftover engine is ended by its id only while the process still started when the marker said; this very
+// process stands in for "another program that got the id": with a stamp of 0 or any other value it must be left alone
+// (ending it would end this test).
+void test_leftover_engine_stamp() {
+#ifdef _WIN32
+    const std::uint32_t self = GetCurrentProcessId();
+#else
+    const std::uint32_t self = static_cast<std::uint32_t>(getpid());
+#endif
+    const std::string program = path_utf8(g_self.filename());
+    check(end_leftover_process(self, program, 0, 1s), "a marker without a creation stamp leaves the process alone");
+    check(end_leftover_process(self, program, 1, 1s), "a different creation stamp means the id was reused");
+}
+
 void test_gpu_order() {
     const auto gpu = [](std::uint32_t index, const char* name, std::uint64_t gib) {
         GpuReading reading;
@@ -2951,6 +2977,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 #endif
+    test_leftover_engine_stamp();
     test_gpu_order();
     test_models_list_body();
     test_switch_summary();

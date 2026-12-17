@@ -12,17 +12,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { findRoute } from "@/lib/admin";
+import { canonRoutes, findRoute, sameRoutes } from "@/lib/admin";
 import type { Library, ModelRoute, Settings, SettingsPatch } from "@/lib/api-types";
+import { useLive } from "@/lib/events";
 import { allConfigs, findConfig } from "@/lib/library";
 import { cn } from "@/lib/utils";
 
 const LOADED = "loaded";
 const EXAMPLE: ModelRoute = { pattern: "claude-*haiku*", target: LOADED };
-
-function sameRoutes(a: readonly ModelRoute[], b: readonly ModelRoute[]): boolean {
-  return a.length === b.length && a.every((route, index) => route.pattern === b[index].pattern && route.target === b[index].target);
-}
 
 function targetLabel(library: Library | undefined, target: string): string {
   if (target === LOADED) return "the loaded model";
@@ -45,18 +42,34 @@ export function ModelRoutesCard({
   const saved = settings.model_routes;
   const [draft, setDraft] = useState<ModelRoute[]>(saved);
   const [probe, setProbe] = useState("");
-  // A save (or another browser's change) arriving replaces the draft only when nothing is pending.
+  // `base` is the saved list the draft was started from. A change arriving (a save, or another browser's) replaces the
+  // draft only when it holds nothing of its own (or holds exactly the new list); otherwise the draft is in conflict.
   const [base, setBase] = useState<ModelRoute[]>(saved);
   useEffect(() => {
     if (sameRoutes(saved, base)) return;
-    setDraft((current) => (sameRoutes(current, base) ? saved : current));
-    setBase(saved);
-  }, [saved, base]);
+    const mine = canonRoutes(draft);
+    if (sameRoutes(mine, base) || sameRoutes(mine, saved)) {
+      setDraft(saved);
+      setBase(saved);
+    }
+  }, [saved, base, draft]);
 
+  const instance = useLive((live) => live.instance);
   const configs = useMemo(() => allConfigs(library), [library]);
-  const dirty = !sameRoutes(draft, saved);
+  // What the launcher stores: patterns trimmed.
+  const mine = canonRoutes(draft);
+  const dirty = !sameRoutes(mine, saved);
+  // Another change to the saved routes arrived while this draft held edits: saving would replace it.
+  const conflict = dirty && !sameRoutes(saved, base);
   const invalid = draft.some((route) => route.pattern.trim().length === 0);
-  const match = probe.trim().length > 0 ? findRoute(draft, probe.trim()) : null;
+  // The launcher skips a rule whose target cannot answer: a deleted configuration, or the loaded model with none
+  // loaded and no default model.
+  const loadedAnswers =
+    (instance !== null && !!instance.model_key && (instance.state === "ready" || instance.state === "starting")) ||
+    (settings.default_model !== null && findConfig(library, settings.default_model) !== null);
+  const usable = (route: ModelRoute) =>
+    library === undefined || (route.target === LOADED ? loadedAnswers : findConfig(library, route.target) !== null);
+  const match = probe.trim().length > 0 ? findRoute(mine, probe.trim(), usable) : null;
 
   const edit = (index: number, change: Partial<ModelRoute>) =>
     setDraft((routes) => routes.map((route, i) => (i === index ? { ...route, ...change } : route)));
@@ -196,17 +209,31 @@ export function ModelRoutesCard({
           {dirty ? (
             <>
               <Badge variant="accent">unsaved</Badge>
-              <Button variant="ghost" size="sm" className="ml-auto" disabled={saving} onClick={() => setDraft(saved)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="ml-auto"
+                disabled={saving}
+                onClick={() => {
+                  setDraft(saved);
+                  setBase(saved);
+                }}
+              >
                 <RotateCcw />
-                Discard
+                {conflict ? "Use the saved routes" : "Discard"}
               </Button>
-              <Button size="sm" disabled={saving || invalid} onClick={() => onSave({ model_routes: draft })}>
+              <Button size="sm" disabled={saving || invalid} onClick={() => onSave({ model_routes: mine })}>
                 <Save />
-                Save routes
+                {conflict ? "Replace the saved routes with mine" : "Save routes"}
               </Button>
             </>
           ) : null}
         </div>
+        {conflict ? (
+          <div className="text-xs text-warning">
+            The saved routes changed (in another tab or browser) while you were editing: saving replaces them with your list.
+          </div>
+        ) : null}
         {dirty && invalid ? <div className="text-xs text-critical">Give every rule a pattern (or remove it) before saving.</div> : null}
 
         <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 px-3 py-2.5">

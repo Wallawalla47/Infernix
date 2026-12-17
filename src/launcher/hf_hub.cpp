@@ -116,32 +116,56 @@ HfListing hf_list_files(const std::string& repo, const std::string& token, const
     if (result.status == 401 || result.status == 403) {
         throw std::runtime_error(repo + " needs a Hugging Face token with access (Settings, Downloads)");
     }
-    if (result.status == 404) { throw std::runtime_error("no such repository: " + repo); }
+    if (result.status == 404) {
+        // The endpoint names the revision too: a 404 is a missing repository or a missing revision of one.
+        throw std::runtime_error(revision == "main" ? "no such repository: " + repo
+                                                    : "no such repository, or no revision " + revision + " of it: " + repo);
+    }
     if (result.status != 200) {
         throw std::runtime_error("huggingface.co answered HTTP " + std::to_string(result.status));
     }
+    return parse_hf_listing(result.body, repo);
+}
+
+HfListing parse_hf_listing(const std::string& text, const std::string& repo) {
     HfListing listing;
     listing.repo = repo;
     try {
-        const Json body  = Json::parse(result.body);
-        listing.revision = json_or<std::string>(body, "sha", "main");
-        for (const Json& sibling : body.value("siblings", Json::array())) {
+        const Json body = Json::parse(text);
+        if (!body.is_object()) { throw std::runtime_error("not an object"); }
+        // The commit the files are at: every transfer is pinned to it, so an answer that names none is refused
+        // rather than read as the moving `main`.
+        const std::string sha = json_or<std::string>(body, "sha", "");
+        if (sha.empty() || sha.size() > 64 ||
+            !std::all_of(sha.begin(), sha.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; })) {
+            throw std::runtime_error("it names no commit");
+        }
+        listing.revision = sha;
+        // An empty list is a real answer only as an array; a missing or mistyped one is not one.
+        if (!body.contains("siblings") || !body["siblings"].is_array()) { throw std::runtime_error("it lists no files"); }
+        for (const Json& sibling : body["siblings"]) {
+            if (!sibling.is_object()) { throw std::runtime_error("a file entry is not an object"); }
             HfFile file;
             file.path = json_or<std::string>(sibling, "rfilename", "");
             if (file.path.empty()) { continue; }
-            file.size = json_or<std::uint64_t>(sibling, "size", 0);
+            const bool sized = sibling.contains("size") && sibling["size"].is_number_unsigned();
+            file.size        = sized ? sibling["size"].get<std::uint64_t>() : 0;
+            file.size_known  = sized;
             if (sibling.contains("lfs") && sibling["lfs"].is_object()) {
                 const Json& lfs = sibling["lfs"];
                 if (lfs.contains("sha256") && lfs["sha256"].is_string()) {
                     file.sha256 = lower(lfs["sha256"].get<std::string>());
                 }
-                file.size = json_or<std::uint64_t>(lfs, "size", file.size);
+                if (lfs.contains("size") && lfs["size"].is_number_unsigned()) {
+                    file.size       = lfs["size"].get<std::uint64_t>();
+                    file.size_known = true;
+                }
             } else if (sibling.contains("blobId") && sibling["blobId"].is_string()) {
                 file.git_blob = lower(sibling["blobId"].get<std::string>());
             }
             listing.files.push_back(std::move(file));
         }
-    } catch (const Json::exception& error) {
+    } catch (const std::exception& error) { // a Json exception is one
         throw std::runtime_error(std::string("unexpected answer from huggingface.co: ") + error.what());
     }
     return listing;

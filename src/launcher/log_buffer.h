@@ -56,6 +56,9 @@ public:
     // write_files().
     void begin_instance(std::uint32_t instance, const std::string& label);
     void end_instance();
+    // The output so far has no line end and will not get one (an attached server's log file was truncated or replaced):
+    // it is kept as a record of its own, and the next output starts a new line.
+    void settle_partial();
     // Raw output from the server; complete lines become records.
     void append_output(std::uint32_t instance, std::string_view chunk);
     void add(std::uint32_t instance, std::string level, std::string source, std::string text);
@@ -73,11 +76,13 @@ private:
     // then close the file when `close`.
     struct FileWrite {
         std::filesystem::path open;
+        std::uint32_t instance = 0; // of `open`
         std::string data;
         bool close = false;
     };
     void push_locked(LogRecord record, std::vector<LogRecord>& emitted);
-    void open_file(const std::filesystem::path& path);
+    void settle_partial_locked(std::vector<LogRecord>& emitted);
+    void open_file(std::filesystem::path path, std::uint32_t instance);
 
     std::filesystem::path log_dir_;
     mutable std::mutex mutex_;

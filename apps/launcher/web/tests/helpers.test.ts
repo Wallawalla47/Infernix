@@ -1,9 +1,13 @@
 // The UI's pure helpers whose rules the launcher's server shares or whose output users read: elapsed-time
 // formatting (U-3), the wildcard rule of the model routes (U-6, the server's routing.cpp wildcard_match), what
 // counts as a model repository (U-7) and a path box's text (U-8). Run by `npm test` (scripts/test.mjs).
-import { matchesPattern } from "@/lib/admin";
+import { canonRoutes, findRoute, matchesPattern, sameRoutes } from "@/lib/admin";
+import type { CatalogEntry, Library } from "@/lib/api-types";
+import { envNamesCaseless, envRowProblem, idleMinutes } from "@/lib/configs";
 import { formatSeconds } from "@/lib/format";
-import { cleanPath, parseRepo } from "@/lib/utils";
+import { routeOfHref } from "@/lib/leave-guard";
+import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor } from "@/lib/library";
+import { cleanPath, parseRepo, pathCrumbs, trialSidecarName } from "@/lib/utils";
 
 export function run(): string[] {
   const failures: string[] = [];
@@ -84,6 +88,92 @@ export function run(): string[] {
   ];
   for (const [input, expected] of paths) {
     check(cleanPath(input) === expected, `cleanPath(${input}) = ${cleanPath(input)}, expected ${expected}`);
+  }
+
+  // RX-560: a UNC share is one rooted crumb, so a crumb below it is never a relative path.
+  {
+    const unc = pathCrumbs("\\\\nas\\models\\qwen\\27b");
+    check(
+      JSON.stringify(unc.map((crumb) => crumb.path)) ===
+        JSON.stringify(["\\\\nas\\models\\", "\\\\nas\\models\\qwen", "\\\\nas\\models\\qwen\\27b"]),
+      `UNC crumbs: ${JSON.stringify(unc.map((crumb) => crumb.path))}`,
+    );
+    check(unc[0].name === "\\\\nas\\models", "the share crumb is named \\\\server\\share");
+    const drive = pathCrumbs("E:\\Infernix\\out");
+    check(drive.map((crumb) => crumb.path).join("|") === "E:\\|E:\\Infernix|E:\\Infernix\\out", `drive crumbs: ${drive.map((crumb) => crumb.path).join("|")}`);
+    check(pathCrumbs("/home/me").map((crumb) => crumb.path).join("|") === "/|/home|/home/me", "POSIX crumbs");
+  }
+
+  // RX-594: the preview skips a rule whose target the server skips (a deleted configuration, or "loaded" with
+  // nothing to load); DR-035: the stored form of a route list has trimmed patterns.
+  {
+    const routes = [
+      { pattern: "qwen*", target: "deleted@00000000" },
+      { pattern: "*", target: "kept@11111111" },
+    ];
+    const live = (route: { target: string }) => route.target !== "deleted@00000000";
+    check(findRoute(routes, "qwen3")?.index === 0, "without eligibility the first match wins");
+    check(findRoute(routes, "qwen3", live)?.index === 1, "a rule to a deleted configuration is skipped, the fallback rule is the match");
+    check(
+      JSON.stringify(canonRoutes([{ pattern: "  qwen*  ", target: "loaded" }])) === JSON.stringify([{ pattern: "qwen*", target: "loaded" }]),
+      "routes are compared and saved with trimmed patterns",
+    );
+    check(sameRoutes(canonRoutes([{ pattern: " a ", target: "loaded" }]), [{ pattern: "a", target: "loaded" }]), "a draft with padded patterns equals the stored routes");
+  }
+
+  // DR-179: only an in-app hash link is a route the leave guard may ask about.
+  check(routeOfHref("#/models/abc") === "/models/abc" && routeOfHref("https://huggingface.co/x") === null && routeOfHref(null) === null, "routeOfHref");
+
+  // DR-287: names that differ in case are one variable on a Windows launcher host, two on Linux.
+  {
+    const env = [
+      { name: "Path", value: "1" },
+      { name: "PATH", value: "2" },
+    ];
+    check(envRowProblem(env, 1, envNamesCaseless("Windows 11 Enterprise")) !== null, "Windows: Path and PATH clash");
+    check(envRowProblem(env, 1, envNamesCaseless("Ubuntu 24.04")) === null, "Linux: Path and PATH are distinct");
+    check(envRowProblem([{ name: "A", value: "" }, { name: "A", value: "" }], 1, false) !== null, "an exact duplicate clashes everywhere");
+  }
+
+  // DR-398: After takes a whole number of minutes from 1; 0.4 or 0 would silently mean Never.
+  for (const [text, expected] of [["5", 5], [" 30 ", 30], ["0", null], ["0.4", null], ["1.5", null], ["-2", null], ["", null], ["abc", null]] as const) {
+    check(idleMinutes(text) === expected, `idleMinutes(${JSON.stringify(text)}) = ${idleMinutes(text)}, expected ${expected}`);
+  }
+
+  // RX-641: an adapter downloaded from owner/name sits in owner--name.
+  check(adapterFolderName("harness-hub/qwen-agent") === "harness-hub--qwen-agent", "adapterFolderName");
+
+  // DR-123/RX-802: the trial names of a run named at the 64-character limit differ.
+  {
+    const long = "a".repeat(64);
+    const names = [1, 2, 12].map((trial) => trialSidecarName(long, trial));
+    check(new Set(names).size === 3 && names.every((name) => name.length <= 64), `trial names of a 64-character run: ${names.join()}`);
+    check(trialSidecarName("my run", 3) === "my-run-t3", "an ordinary run name keeps its form");
+  }
+
+  // RX-625 / RX-626: a companion counts as present only when the launcher finds it compatible with the installed
+  // model (or, while the model is not installed, when it is the entry's own file).
+  {
+    const model = { key: "m1", name: "Qwen4-Flash", file_name: "Qwen4-Flash.infernix" };
+    const entry = {
+      repo: "owner/Qwen4-Flash",
+      family: "qwen3.8-flash-next",
+      drafter_repo: "owner/Qwen4-Flash-drafter",
+      ngram_options: [{ repo: "owner/ngram", file: "flash.ngram", format: "fp8", bytes: 1, recommended: true }],
+    } as unknown as CatalogEntry;
+    const lib = (drafterFor: string[], volumeFor: string[]) =>
+      ({
+        models: [model],
+        drafters: [{ file_name: "other-drafter.infernix", target_architecture: "Qwen4ExpForCausalLM", compatible_models: drafterFor }],
+        ngram_volumes: [{ file_name: "unrelated.ngram", compatible_models: volumeFor }],
+      }) as unknown as Library;
+    check(!hasDrafterFor(entry, lib([], [])), "a same-family drafter the launcher does not find compatible is not the companion");
+    check(hasDrafterFor(entry, lib(["m1"], [])), "a drafter compatible with the installed model is");
+    check(!hasNgramVolumeFor(entry, lib([], [])), "an unrelated n-gram volume does not stand in for the companion");
+    check(hasNgramVolumeFor(entry, lib([], ["m1"])), "a volume compatible with the installed model does");
+    const absent = { models: [], drafters: [{ file_name: "other.infernix", compatible_models: [] }], ngram_volumes: [{ file_name: "flash.ngram", compatible_models: [] }] } as unknown as Library;
+    check(hasNgramVolumeFor(entry, absent), "while the model is not installed, the entry's own volume file counts");
+    check(!hasDrafterFor(entry, absent), "...and an unrelated drafter does not");
   }
   return failures;
 }

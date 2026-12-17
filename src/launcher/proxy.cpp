@@ -111,6 +111,19 @@ std::size_t complete_records(const std::string& text) {
     return whole;
 }
 
+// Whether `records` hold an error event of the server's stream (OpenAI's `data: {"error": ...}`, Anthropic's
+// `event: error`): the relay passes it on as it is, and the exchange is recorded as failed all the same.
+bool has_error_event(const std::string& records) {
+    for (std::size_t at = 0; at < records.size();) {
+        std::size_t end = records.find('\n', at);
+        if (end == std::string::npos) { end = records.size(); }
+        const std::string_view line = std::string_view(records).substr(at, end - at);
+        if (line == "event: error" || line == "event: error\r" || line.starts_with("data: {\"error\"")) { return true; }
+        at = end + 1;
+    }
+    return false;
+}
+
 // The request for infernix-serve: the client's method, raw target, body and end-to-end headers,
 // with the launcher's label when the client sent none.
 httplib::Request make_upstream(const httplib::Request& request, const std::string& label) {
@@ -247,6 +260,9 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
         if (whole > 0) {
             const std::string out = bridge->held.substr(0, whole);
             bridge->held.erase(0, whole);
+            if (bridge->outcome.error.empty() && has_error_event(out)) {
+                bridge->outcome.error = "the server's stream carried an error event";
+            }
             if (!sink.write(out.data(), out.size())) {
                 bridge->abandon_stream();
                 return false;

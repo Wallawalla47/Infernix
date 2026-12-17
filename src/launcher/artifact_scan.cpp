@@ -6,6 +6,7 @@
 #include "launcher/sha256.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -14,10 +15,19 @@
 #include <set>
 #include <tuple>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
+
 namespace infernix::launcher {
 namespace {
 
-constexpr char kEntryMagic[8]  = {'N', 'I', 'N', 'F', 'E', 'R', '\0', '\x03'};
+constexpr char kEntryMagic[8] = {'N', 'I', 'N', 'F', 'E', 'R', '\0', '\x03'};
 constexpr char kPartMagic[8]   = {'N', 'I', 'N', 'P', 'R', 'T', '\0', '\x03'};
 constexpr char kNgramMagic[8]  = {'N', 'I', 'N', 'F', 'E', 'R', 'N', 'G'};
 constexpr std::uint64_t kPayloadAlignment = 4096;
@@ -325,7 +335,9 @@ std::optional<std::string> quantization_label(const Json& objects) {
 // One scanned file, remembered by size and modification time so later scans only stat it.
 struct FileFacts {
     std::uint64_t size = 0;
-    std::int64_t modified = 0;
+    std::string identity; // file_identity() when read: the facts are good while it is unchanged
+    bool unreadable = false; // the file could not be opened (a sharing lock, say): tried again by the next scan
+    bool truncated  = false; // the entry file is shorter than its header says
     std::optional<ScannedModel> model;
     std::optional<ScannedDrafter> drafter;
     std::optional<ScannedNgramVolume> volume;
@@ -337,13 +349,14 @@ struct FileFacts {
 std::mutex g_cache_mutex;
 std::map<std::string, FileFacts> g_cache;
 
-FileFacts read_facts(const std::filesystem::path& path, std::uint64_t size, std::int64_t modified) {
+FileFacts read_facts(const std::filesystem::path& path, std::uint64_t size, std::string identity) {
     FileFacts facts;
     facts.size     = size;
-    facts.modified = modified;
+    facts.identity = std::move(identity);
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        facts.issue = "cannot open the file";
+        facts.issue      = "cannot open the file";
+        facts.unreadable = true;
         return facts;
     }
     char head[kNgramHeaderBytes] = {};
@@ -390,7 +403,8 @@ FileFacts read_facts(const std::filesystem::path& path, std::uint64_t size, std:
         facts.drafter = std::move(entry.drafter);
         const std::uint64_t entry_payload = json_or<std::uint64_t>(files.at(0), "payload_bytes", 0);
         if (size < align_up(32 + json_bytes, kPayloadAlignment) + entry_payload) {
-            facts.issue = "the entry file is shorter than its header says (an unfinished download?)";
+            facts.issue     = "the entry file is shorter than its header says (an unfinished download?)";
+            facts.truncated = true;
         }
     } catch (const std::exception& error) {
         facts.issue = std::string("unreadable artifact directory: ") + error.what();
@@ -398,7 +412,47 @@ FileFacts read_facts(const std::filesystem::path& path, std::uint64_t size, std:
     return facts;
 }
 
+// Whether a continuation file's header names this artifact and this shard number (what the reader checks before it
+// uses the file): 8 bytes of magic, the index (u64) and the artifact id (16 bytes). An unreadable file does not.
+bool continuation_belongs(const std::filesystem::path& path, std::size_t index, const std::string& artifact_key) {
+    std::ifstream in(path, std::ios::binary);
+    char head[32] = {};
+    in.read(head, sizeof(head));
+    if (static_cast<std::size_t>(in.gcount()) != sizeof(head) || std::memcmp(head, kPartMagic, 8) != 0) { return false; }
+    return read_le<std::uint64_t>(head + 8) == index &&
+           hex_string(reinterpret_cast<const std::uint8_t*>(head + 16), 16) == artifact_key;
+}
+
 } // namespace
+
+std::string file_identity(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) { return {}; }
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+    FILE_ID_INFO id{};
+    std::string out;
+    if (GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) &&
+        GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard))) {
+        out = std::to_string(standard.EndOfFile.QuadPart) + "|" + std::to_string(basic.LastWriteTime.QuadPart) + "|" +
+              std::to_string(basic.ChangeTime.QuadPart);
+        if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+            out += "|" + std::to_string(id.VolumeSerialNumber) + "|" +
+                   hex_string(reinterpret_cast<const std::uint8_t*>(id.FileId.Identifier), sizeof(id.FileId.Identifier));
+        }
+    }
+    CloseHandle(handle);
+    return out;
+#else
+    struct stat status {};
+    if (::stat(path.c_str(), &status) != 0) { return {}; }
+    return std::to_string(status.st_size) + "|" + std::to_string(status.st_mtim.tv_sec) + "." +
+           std::to_string(status.st_mtim.tv_nsec) + "|" + std::to_string(status.st_ctim.tv_sec) + "." +
+           std::to_string(status.st_ctim.tv_nsec) + "|" + std::to_string(status.st_dev) + "|" + std::to_string(status.st_ino);
+#endif
+}
 
 const ScannedModel* LibraryScan::model(std::string_view key) const {
     for (const ScannedModel& m : models) {
@@ -609,8 +663,13 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
             scan.dirs.push_back(std::move(dir));
             continue;
         }
+        // The configured folder itself must list: skip_permission_denied below would turn one that cannot into an empty
+        // end of range, a healthy folder with no models. (A folder inside it that cannot is skipped, as before.)
+        std::error_code probe_error;
+        { std::filesystem::directory_iterator probe(root, probe_error); }
         const auto options = std::filesystem::directory_options::skip_permission_denied;
         std::filesystem::recursive_directory_iterator it(root, options, error);
+        if (probe_error) { error = probe_error; }
         if (error) {
             dir.error = error_text(error);
             scan.dirs.push_back(std::move(dir));
@@ -643,7 +702,12 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                 // An old-format sidecar: listed for the launcher's Convert, never offered to --ablate.
                 const std::string id = path_utf8(std::filesystem::weakly_canonical(path, status_error));
                 if (!visited_files.insert(id).second) { continue; }
-                if (std::optional<OldSidecar> old = read_old_sidecar(path)) { scan.old_sidecars.push_back(std::move(*old)); }
+                // One file that cannot be read is that file's issue, never the scan's (and the launcher's) end.
+                try {
+                    if (std::optional<OldSidecar> old = read_old_sidecar(path)) { scan.old_sidecars.push_back(std::move(*old)); }
+                } catch (const std::exception& error) {
+                    scan.issues.push_back({path, std::string("unreadable sidecar.json: ") + error.what()});
+                }
                 continue;
             }
             if (iequals(path_utf8(path.filename()), kAdapterConfig)) {
@@ -664,19 +728,39 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
             const std::string id = path_utf8(std::filesystem::weakly_canonical(path, status_error));
             if (!visited_files.insert(id).second) { continue; }
             const std::uint64_t size    = entry.file_size(status_error);
-            const std::int64_t modified = modified_ms(path);
-            auto cached = g_cache.find(id);
-            FileFacts facts = cached != g_cache.end() && cached->second.size == size &&
-                                      cached->second.modified == modified
+            // By the file's identity (size, write and change times, id), not size and write time alone: a different
+            // artifact copied over this one with the old time is not the file the cache read.
+            const std::string identity = file_identity(path);
+            auto cached                = g_cache.find(id);
+            FileFacts facts = cached != g_cache.end() && !identity.empty() && cached->second.identity == identity
                                   ? cached->second
-                                  : read_facts(path, size, modified);
-            seen[id] = facts;
+                                  : read_facts(path, size, identity);
+            // A file that could not be opened (a sharing lock, say) is read again by the next scan, not remembered.
+            if (!facts.unreadable) { seen[id] = facts; }
             if (facts.issue) { scan.issues.push_back({path, *facts.issue}); }
             if (facts.model) {
                 ScannedModel model = *facts.model;
                 model.path      = path;
                 model.locations = {path};
+                // Beside the file, as it is now (the cached facts were read when the file was).
+                model.expert_state.reset();
+                model.own_ngram_volume.reset();
+                {
+                    std::error_code beside_error;
+                    std::filesystem::path sidecar = path;
+                    sidecar += ".expert-state";
+                    if (std::filesystem::is_regular_file(sidecar, beside_error)) { model.expert_state = sidecar; }
+                    std::filesystem::path volume = path;
+                    volume += ".ngram";
+                    if (model.needs_ngram_volume && std::filesystem::is_regular_file(volume, beside_error)) {
+                        model.own_ngram_volume = volume;
+                    }
+                }
+                // A short entry file is a model that cannot load, as a missing continuation is.
+                if (facts.truncated) { model.missing_files.push_back(model.file_name + " (incomplete)"); }
+                std::size_t part_index = 0;
                 for (const auto& [part, expected] : facts.parts) {
+                    ++part_index; // continuation files are numbered from 1 in their headers
                     if (!safe_relative(part)) {
                         // Never looked at, counted or deleted with the model's files.
                         model.missing_files.push_back(part + " (outside the artifact's folder)");
@@ -686,6 +770,10 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                     const std::uint64_t actual             = file_size_or_zero(part_path);
                     if (actual != expected) {
                         model.missing_files.push_back(part + (actual == 0 ? " (missing)" : " (incomplete)"));
+                    } else if (!continuation_belongs(part_path, part_index, model.key)) {
+                        // The right size is not enough: the reader refuses a file that is another artifact's (or another
+                        // shard's) at load, after the running model has been stopped.
+                        model.missing_files.push_back(part + " (not this artifact's file)");
                     }
                     if (actual != 0) { model.part_files.push_back(part_path); }
                 }
@@ -759,7 +847,9 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
         if (!model.own_ngram_volume || !model.ngram_table) { continue; }
         std::error_code ignored;
         const auto sibling = g_cache.find(path_utf8(std::filesystem::weakly_canonical(*model.own_ngram_volume, ignored)));
-        if (sibling == g_cache.end() || !sibling->second.volume || ngram_rank(model, *sibling->second.volume) != 0) {
+        // ...and a whole file: a truncated one (its header intact) is not usable, and must not hide a usable volume elsewhere.
+        if (sibling == g_cache.end() || !sibling->second.volume || ngram_rank(model, *sibling->second.volume) != 0 ||
+            file_size_or_zero(*model.own_ngram_volume) < sibling->second.volume->expected_bytes) {
             model.own_ngram_volume.reset();
         }
     }
@@ -1110,7 +1200,41 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
     if (result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
     result.artifact_id = text(sidecar, "artifact_id");
     const auto gate    = sidecar.find("gate");
-    result.gated       = gate != sidecar.end() && gate->is_object() && header.contains("gate");
+    // A gate the engine would load: what infernix-serve checks that does not need the model (src/artifact/
+    // ablate_sidecar.cpp read_gate): ascending layers, one finite weight a layer, both thresholds, a calibration note and
+    // an F32 [layers, hidden size] tensor. (Its layer range and unit rows are checked against the model at load.)
+    const auto number_list = [](const Json& list, std::size_t size, bool integers) {
+        if (!list.is_array() || list.size() != size) { return false; }
+        for (const Json& value : list) {
+            if (integers ? !value.is_number_integer() || value.get<std::int64_t>() < 0
+                         : !value.is_number() || !std::isfinite(value.get<double>())) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto gate_ok = [&] {
+        if (gate == sidecar.end() || !gate->is_object() || !header.contains("gate")) { return false; }
+        const Json layers = gate->value("layers", Json());
+        if (!layers.is_array() || layers.empty() || !number_list(layers, layers.size(), true)) { return false; }
+        for (std::size_t i = 1; i < layers.size(); ++i) {
+            if (layers[i].get<std::int64_t>() <= layers[i - 1].get<std::int64_t>()) { return false; }
+        }
+        const Json thresholds = gate->value("thresholds", Json());
+        const auto finite     = [&](const char* form) {
+            return thresholds.is_object() && thresholds.contains(form) && thresholds[form].is_number() &&
+                   std::isfinite(thresholds[form].get<double>());
+        };
+        const Json calibration = gate->value("calibration", Json());
+        const Json& tensor     = header["gate"];
+        return number_list(gate->value("weights", Json()), layers.size(), false) && thresholds.size() == 2 && finite("off") &&
+               finite("on") && calibration.is_string() && !calibration.get<std::string>().empty() && tensor.is_object() &&
+               tensor.value("dtype", std::string{}) == "F32" && tensor.contains("shape") && tensor["shape"].is_array() &&
+               tensor["shape"].size() == 2 && tensor["shape"][0].is_number_unsigned() &&
+               tensor["shape"][0].get<std::uint64_t>() == layers.size() && tensor["shape"][1].is_number_unsigned() &&
+               tensor["shape"][1].get<std::uint64_t>() == result.direction_dim;
+    };
+    result.gated = gate_ok();
     const auto generation  = sidecar.find("generation");
     if (generation != sidecar.end()) {
         result.source = text(*generation, "source");

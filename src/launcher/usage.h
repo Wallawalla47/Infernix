@@ -35,6 +35,9 @@ struct UsageSample {
 
 // "2026-10-31" (local time).
 [[nodiscard]] std::string local_day(std::int64_t ms);
+// The calendar day `days` after (or before, when negative) a "YYYY-MM-DD" day: calendar arithmetic, so a range of days
+// keeps its length across a daylight-saving change. Throws std::invalid_argument for a day of another form.
+[[nodiscard]] std::string add_days(const std::string& day, int days);
 
 class UsageBook {
 public:

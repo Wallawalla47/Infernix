@@ -85,11 +85,15 @@ public:
     // Starts a run: checks the request, runs the tool's `init` (which refuses a configuration it cannot fit, before
     // anything is unloaded), then takes the GPU and runs `auto` on a thread of its own. std::invalid_argument with the
     // reason when it cannot start.
-    void start(const AblationRun& run);
+    // `resume_run_id` (job.run_id of the stopped or failed last run): continues that run from its saved fingerprint
+    // (its own command line, environment, prompt set, trials, name and gate: `run` supplies none of them), so an
+    // edited configuration cannot start it again from trial zero; empty: a fresh run of `run`.
+    void start(const AblationRun& run, const std::string& resume_run_id = {});
     // Keeps trial `trial` of the last run's study as the sidecar `name`: the tool's `choose` grades it on the test pair
     // and exports it, with the GPU taken as for a run. std::invalid_argument with the reason when it cannot start (a
     // run in progress, no finished trials, a name that is taken or not a folder name).
-    void choose(int trial, const std::string& name);
+    // `run_id` must be the last run's (job.run_id): a page that shows an older run cannot export a newer run's trial.
+    void choose(int trial, const std::string& name, const std::string& run_id);
     // Asks the run to stop: the tool stops its engines and keeps its finished work (ended after three minutes if it
     // has not). `now` ends it at once, its engines too: work since the last finished trial is lost.
     void stop(bool now = false);
@@ -104,6 +108,7 @@ private:
     struct Python {
         std::filesystem::path executable;
         std::string version; // "3.13.5"
+        std::string arch;    // machine and pointer width: "amd64-64"
         int major = 0;
         int minor = 0;
     };
@@ -187,6 +192,10 @@ private:
     Json python_tried_ = Json::array();
     Json catalogue_    = nullptr;
     std::string catalogue_error_;
+    std::int64_t catalogue_failed_ms_ = 0; // when the prompt-set list last failed: asked again after a while
+    bool catalogue_loading_           = false;
+    std::uint64_t python_generation_  = 0; // counts the interpreter changes: an answer of an older one is dropped
+    mutable std::string persist_error_;    // why the run's state file was last not written ("" when it was)
 
     std::optional<Task> task_;
     bool task_running_ = false;

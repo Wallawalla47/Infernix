@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -106,16 +107,16 @@ public:
 #endif
     }
 
-    // Once every range is written the file needs no sparse flag.
-    void finish() {
+    // Once every range is written the file needs no sparse flag. False when the final flush to the disk failed.
+    bool finish() {
 #ifdef _WIN32
         FILE_SET_SPARSE_BUFFER clear{};
         clear.SetSparse = FALSE;
         DWORD returned  = 0;
         DeviceIoControl(handle_, FSCTL_SET_SPARSE, &clear, sizeof(clear), nullptr, 0, &returned, nullptr);
-        FlushFileBuffers(handle_);
+        return FlushFileBuffers(handle_) != 0;
 #else
-        ::fsync(fd_);
+        return ::fsync(fd_) == 0;
 #endif
     }
 
@@ -167,7 +168,8 @@ Json read_meta(const std::filesystem::path& path) {
     const std::optional<std::string> text = read_file(path);
     if (!text) { return Json::object(); }
     try {
-        return Json::parse(*text);
+        Json meta = Json::parse(*text);
+        return meta.is_object() ? meta : Json::object(); // an array or a number is no record
     } catch (const Json::exception&) { return Json::object(); }
 }
 
@@ -190,8 +192,39 @@ void remove_partial(const std::filesystem::path& final_path) {
     std::filesystem::remove(paths.meta, ignored);
 }
 
-// A path as a comparison key: the same file however it is spelled (separators, case).
-std::string path_key(const std::filesystem::path& path) { return lower(path_utf8(path.lexically_normal())); }
+// The chunks of a file's partial download that are on the disk and can be resumed: the partial file exists at the
+// file's size and its record (an object) names this size, chunk size and revision. Every chunk is not done (all
+// zero) when nothing can be resumed. Enqueueing's free-space estimate and the transfer both use it.
+struct ResumeState {
+    bool resumable = false;
+    std::vector<char> done;
+    std::uint64_t bytes = 0; // the finished chunks' bytes
+};
+ResumeState resume_state(const PartPaths& paths, std::uint64_t size, const std::string& revision) {
+    ResumeState state;
+    const std::uint64_t chunks = size == 0 ? 0 : (size + kChunkBytes - 1) / kChunkBytes;
+    state.done.assign(chunks, 0);
+    std::error_code error;
+    const Json meta = read_meta(paths.meta);
+    state.resumable = std::filesystem::is_regular_file(paths.part, error) &&
+                      std::filesystem::file_size(paths.part, error) == size && !error &&
+                      json_or<std::uint64_t>(meta, "size", 0) == size &&
+                      json_or<std::uint64_t>(meta, "chunk", 0) == kChunkBytes &&
+                      json_or<std::string>(meta, "revision", "") == revision && meta.contains("done") &&
+                      meta["done"].is_array();
+    if (!state.resumable) { return state; }
+    for (const Json& index : meta["done"]) {
+        if (index.is_number_unsigned() && index.get<std::uint64_t>() < chunks) { state.done[index.get<std::uint64_t>()] = 1; }
+    }
+    for (std::uint64_t i = 0; i < chunks; ++i) {
+        if (state.done[i]) { state.bytes += std::min(kChunkBytes, size - i * kChunkBytes); }
+    }
+    return state;
+}
+
+// A path as a comparison key: the same file however it is spelled (separators, `.` and `..`, links, and case on
+// Windows, where the filesystem ignores it).
+std::string path_key(const std::filesystem::path& path) { return path_identity(path); }
 
 // A job that still has work to do (it can run or be resumed).
 bool unfinished(const DownloadJob& job) {
@@ -200,6 +233,18 @@ bool unfinished(const DownloadJob& job) {
 }
 
 } // namespace
+
+std::string path_identity(const std::filesystem::path& path) {
+    std::error_code error;
+    // weakly_canonical resolves links and `.`/`..` through the folders that exist; the rest is normalised lexically.
+    std::filesystem::path resolved = std::filesystem::weakly_canonical(path, error);
+    if (error) { resolved = path.lexically_normal(); }
+#ifdef _WIN32
+    return lower(path_utf8(resolved)); // NTFS compares names without regard to case
+#else
+    return path_utf8(resolved);
+#endif
+}
 
 Downloads::Downloads(Hooks hooks) : hooks_(std::move(hooks)) {
     load();
@@ -309,12 +354,21 @@ Json Downloads::job_json_locked(const DownloadJob& job) const {
             {"state", job.state},
             {"error", job.error ? Json(*job.error) : Json(nullptr)},
             {"created_at", job.created_at},
-            {"finished_at", job.finished_at ? Json(*job.finished_at) : Json(nullptr)}};
+            {"finished_at", job.finished_at ? Json(*job.finished_at) : Json(nullptr)},
+            {"finish_seq", job.finish_seq}};
 }
 
 Json Downloads::list() const {
     std::lock_guard lock(mutex_);
     Json out = Json::array();
+    for (const auto& job : jobs_) { out.push_back(job_json_locked(*job)); }
+    return out;
+}
+
+Json Downloads::provenance() const {
+    std::lock_guard lock(mutex_);
+    Json out = Json::array();
+    for (const auto& job : retired_) { out.push_back(job_json_locked(*job)); }
     for (const auto& job : jobs_) { out.push_back(job_json_locked(*job)); }
     return out;
 }
@@ -326,7 +380,36 @@ bool Downloads::active() const {
     });
 }
 
-Json Downloads::create(const Json& request) {
+Json Downloads::create(const Json& request) { return plan(request, false); }
+
+Json Downloads::estimate(const Json& request) { return plan(request, true); }
+
+// A file's installed record: the newest finished download of it into this folder, listed or not.
+std::optional<Json> Downloads::installed_record(const std::string& repo, const std::filesystem::path& target_dir,
+                                                const std::string& path) const {
+    std::lock_guard lock(mutex_);
+    const std::string key = path_identity(target_dir);
+    const DownloadJob* newest = nullptr;
+    const DownloadFile* found = nullptr;
+    const auto visit          = [&](const DownloadJob& job) {
+        if (job.state != "done" || job.repo != repo || path_identity(job.target_dir) != key) { return; }
+        for (const auto& file : job.files) {
+            if (file->path != path || (file->state != "done" && file->state != "skipped")) { continue; }
+            if (newest == nullptr || job.finish_seq >= newest->finish_seq) {
+                newest = &job;
+                found  = file.get();
+            }
+        }
+    };
+    for (const auto& job : retired_) { visit(*job); }
+    for (const auto& job : jobs_) { visit(*job); }
+    if (found == nullptr) { return std::nullopt; }
+    return Json{{"bytes", found->bytes},
+                {"sha256", found->sha256 ? Json(*found->sha256) : Json(nullptr)},
+                {"git_blob", found->git_blob ? Json(*found->git_blob) : Json(nullptr)}};
+}
+
+Json Downloads::plan(const Json& request, bool estimate_only) {
     const std::string repo = json_or<std::string>(request, "repo", "");
     if (!valid_repo_id(repo)) { throw std::invalid_argument("not a Hugging Face repository id: " + repo); }
     const std::string dest = trim(json_or<std::string>(request, "dest_dir", ""));
@@ -359,14 +442,21 @@ Json Downloads::create(const Json& request) {
                       : json_or<bool>(request, "subfolder", true) ? dest_dir / utf8_path(repo.substr(repo.find('/') + 1))
                                                                   : dest_dir;
     job->created_at = now_ms();
-    std::uint64_t needed = 0;
+    std::uint64_t needed = 0, total = 0, unverified = 0;
+    std::vector<std::string> up_to_date;
+    std::set<std::string> destinations; // a destination twice would share its .part and backup (a commit would lose the original)
     for (const Json& entry : request["files"]) {
         if (!entry.is_string()) { throw std::invalid_argument("file names must be strings"); }
         const std::string path = entry.get<std::string>();
         if (!safe_relative(path)) { throw std::invalid_argument("unsafe file path: " + path); }
+        if (!destinations.insert(path_identity(job->target_dir / utf8_path(path))).second) {
+            throw std::invalid_argument(path + " is listed twice (or twice under another spelling)");
+        }
         const auto it = std::find_if(listing.files.begin(), listing.files.end(),
                                      [&](const HfFile& file) { return file.path == path; });
         if (it == listing.files.end()) { throw std::invalid_argument(path + " is not in " + repo); }
+        // A size the Hub did not give would download as an empty file and install it.
+        if (!it->size_known) { throw std::invalid_argument("huggingface.co gave no size for " + path + ": it cannot be downloaded safely"); }
         auto file    = std::make_unique<DownloadFile>();
         file->path   = path;
         file->bytes    = it->size;
@@ -377,13 +467,34 @@ Json Downloads::create(const Json& request) {
         const std::filesystem::path final_path = job->target_dir / utf8_path(path);
         std::error_code error;
         const bool present = std::filesystem::file_size(final_path, error) == it->size && !error;
-        if (job->replace || !present) {
-            // A resumable partial file has its finished chunks on disk already.
-            const Json chunks       = read_meta(part_paths(final_path).meta).value("done", Json::array());
-            const std::uint64_t got = std::min<std::uint64_t>(chunks.size() * kChunkBytes, it->size);
-            needed += it->size - got;
+        if (job->replace && present) {
+            // An update of a file that is already what the revision lists (a previewed update that has since been
+            // installed): not fetched again.
+            const std::optional<Json> known = installed_record(repo, job->target_dir, path);
+            const bool same =
+                known && json_or<std::uint64_t>(*known, "bytes", 0) == it->size &&
+                ((it->sha256 && known->value("sha256", Json(nullptr)) == Json(*it->sha256)) ||
+                 (!it->sha256 && it->git_blob && known->value("git_blob", Json(nullptr)) == Json(*it->git_blob)));
+            if (same) {
+                up_to_date.push_back(path);
+                continue;
+            }
         }
+        if (job->replace || !present) {
+            // A resumable partial file has its finished chunks on disk already (as the transfer will find them).
+            needed += it->size - resume_state(part_paths(final_path), it->size, listing.revision).bytes;
+        }
+        // A same-size file already there is hashed when the job runs (the Hub gave a checksum and verify is on) and
+        // fetched again if it differs: its size is reported apart, as bytes that may still be needed.
+        if (!job->replace && present && (it->sha256 || it->git_blob) && (!hooks_.verify || hooks_.verify())) {
+            unverified += it->size;
+        }
+        total += it->size;
         job->files.push_back(std::move(file));
+    }
+    if (job->replace && job->files.empty() && !estimate_only) {
+        throw std::invalid_argument("already installed: every file of this update is what " + repo + " lists at " +
+                                    listing.revision + " (check for updates again)");
     }
     // Room on the destination's drive (its nearest existing folder), with 1 GiB to spare.
     std::filesystem::path probe = dest_dir;
@@ -393,6 +504,18 @@ Json Downloads::create(const Json& request) {
         probe = probe.parent_path();
     }
     const std::filesystem::space_info space = std::filesystem::space(probe, space_error);
+    if (estimate_only) {
+        // What the dialog gates on: the bytes this destination and revision still need (validated partial chunks and
+        // files already there are not counted), the room, and what was left out as installed.
+        return {{"revision", listing.revision},
+                {"target_dir", path_utf8(job->target_dir)},
+                {"total_bytes", total},
+                {"needed_bytes", needed},
+                {"unverified_bytes", unverified},
+                {"free_bytes", space_error ? Json(nullptr) : Json(space.available)},
+                {"spare_bytes", 1ull << 30},
+                {"up_to_date", up_to_date}};
+    }
     if (!space_error && space.available < needed + (1ull << 30)) {
         throw std::invalid_argument("not enough free space on " + path_utf8(probe.root_path()) + ": the download needs " +
                                     format_bytes(needed) + " (and 1 GiB to spare), " + format_bytes(space.available) +
@@ -434,7 +557,11 @@ void Downloads::pause(const std::string& id) {
     {
         std::lock_guard lock(mutex_);
         DownloadJob* job = find_locked(id);
-        if (job == nullptr || (job->state != "queued" && job->state != "running" && job->state != "verifying")) { return; }
+        // Not while its files are being installed (see cancel()).
+        if (job == nullptr || job->committing ||
+            (job->state != "queued" && job->state != "running" && job->state != "verifying")) {
+            return;
+        }
         job->state = "paused";
         if (running_id_ == id) { interrupt_ = true; }
         save_locked();
@@ -463,44 +590,59 @@ void Downloads::resume(const std::string& id) {
 }
 
 void Downloads::cancel(const std::string& id) {
-    std::vector<std::filesystem::path> leftovers;
     {
         std::lock_guard lock(mutex_);
         DownloadJob* job = find_locked(id);
-        if (job == nullptr || job->state == "done" || job->state == "cancelled") { return; }
+        // A job whose files are being installed is past the point of no return: it finishes (the installed files
+        // change all together), and says so by its state, not "cancelled".
+        if (job == nullptr || job->state == "done" || job->state == "cancelled" || job->committing) { return; }
         const bool running = running_id_ == id;
         job->state         = "cancelled";
         job->finished_at   = now_ms();
         if (running) {
             interrupt_ = true; // the worker removes the partial files
         } else {
+            // Removed under the lock: a job enqueued for the same path after this one released it cannot start writing
+            // before its predecessor's leftovers are gone (and then would lose its own data to them).
             for (const auto& file : job->files) {
                 if (file->state == "done" || file->state == "skipped") { continue; }
                 const std::filesystem::path final_path = job->target_dir / utf8_path(file->path);
                 // Another unfinished job's partial data under the same name is its own, not this job's to remove.
-                if (!held_by_other_locked(final_path, *job)) { leftovers.push_back(final_path); }
+                if (!held_by_other_locked(final_path, *job)) { remove_partial(final_path); }
             }
         }
         save_locked();
     }
-    for (const std::filesystem::path& final_path : leftovers) { remove_partial(final_path); }
     cv_.notify_all();
     notify();
 }
 
-void Downloads::remove(const std::string& id) {
+bool Downloads::remove(const std::string& id) {
     {
-        std::lock_guard lock(mutex_);
-        DownloadJob* job = find_locked(id);
-        // A cancelled job stays the worker's until it has stopped and removed its partial files.
-        if (job == nullptr || running_id_ == id || job->state == "running" || job->state == "verifying" ||
-            job->state == "queued" || job->state == "paused") {
-            return;
+        std::unique_lock lock(mutex_);
+        // A cancelled job stays the worker's until it has stopped and removed its partial files: wait for that (the
+        // transfer ends within moments of the cancel).
+        if (const DownloadJob* waiting = find_locked(id); waiting != nullptr && waiting->state == "cancelled") {
+            cv_.wait_for(lock, std::chrono::seconds(10), [&] { return running_id_ != id; });
         }
-        jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [&](const auto& j) { return j->id == id; }), jobs_.end());
+        DownloadJob* job = find_locked(id);
+        if (job == nullptr) { return true; }
+        if (running_id_ == id || job->state == "running" || job->state == "verifying" || job->state == "queued" ||
+            job->state == "paused") {
+            return false;
+        }
+        // A finished download leaves the list but not the record of what it installed: the update check reads that.
+        for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
+            if ((*it)->id == id && (*it)->state == "done") {
+                retired_.push_back(std::move(*it));
+                break;
+            }
+        }
+        jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [&](const auto& j) { return !j || j->id == id; }), jobs_.end());
         save_locked();
     }
     notify();
+    return true;
 }
 
 void Downloads::run() {
@@ -526,7 +668,6 @@ void Downloads::run() {
         notify();
         run_job(*next);
         lock.lock();
-        running_id_.clear();
         if (next->state == "cancelled") {
             for (const auto& file : next->files) {
                 if (file->state == "done" || file->state == "skipped") { continue; }
@@ -534,6 +675,8 @@ void Downloads::run() {
                 if (!held_by_other_locked(final_path, *next)) { remove_partial(final_path); }
             }
         }
+        running_id_.clear(); // the job is the caller's again (remove() waits for this)
+        cv_.notify_all();
         save_locked();
         lock.unlock();
         notify();
@@ -560,6 +703,31 @@ void Downloads::run_job(DownloadJob& job) {
         }
         if (failed && hooks_.failed) { hooks_.failed(job.repo, message); }
     };
+    // A file's bytes against the Hub's checksum (the job says `verifying` meanwhile).
+    enum class Check { Match, Mismatch, Unreadable, Interrupted };
+    const auto check_digest = [&](DownloadFile& file, const std::filesystem::path& path) {
+        {
+            std::lock_guard lock(mutex_);
+            file.state = "verifying";
+            // Only from running: a pause or cancel set since the last interrupt check stays (it stops this job).
+            if (job.state == "running") { job.state = "verifying"; }
+        }
+        notify();
+        const std::optional<std::string> digest =
+            file.sha256 ? sha256_file(path, nullptr, interrupt_) : git_blob_id_file(path, interrupt_);
+        const std::string& expected = file.sha256 ? *file.sha256 : *file.git_blob;
+        if (interrupt_) {
+            std::lock_guard lock(mutex_);
+            file.state = "paused";
+            return Check::Interrupted;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (job.state == "verifying") { job.state = "running"; }
+        }
+        if (!digest) { return Check::Unreadable; }
+        return *digest == expected ? Check::Match : Check::Mismatch;
+    };
     std::error_code error;
     std::filesystem::create_directories(job.target_dir, error);
     if (error) {
@@ -571,7 +739,18 @@ void Downloads::run_job(DownloadJob& job) {
         bool resumed_staged = false;
         {
             std::lock_guard lock(mutex_); // resume() rewrites a paused or failed file's state
-            if (file.state == "done" || file.state == "skipped") { continue; }
+            if (file.state == "done" || file.state == "skipped") {
+                // Done while the job ran earlier: the file is only still done when it is still there (it may have been
+                // deleted while another file of the job was paused).
+                std::error_code present_error;
+                const std::filesystem::path installed = job.target_dir / utf8_path(file.path);
+                if (std::filesystem::is_regular_file(installed, present_error) &&
+                    std::filesystem::file_size(installed, present_error) == file.bytes && !present_error) {
+                    continue;
+                }
+                file.state = "queued";
+                file.done  = 0;
+            }
             if (file.state == "staged") {
                 // Staged by an earlier run of this update (it was paused or failed, or the launcher restarted): kept
                 // while its downloaded file is there at the size it was staged at. The file sat on disk while the job
@@ -593,10 +772,20 @@ void Downloads::run_job(DownloadJob& job) {
         std::error_code size_error;
         if (!job.replace && std::filesystem::is_regular_file(final_path, size_error) &&
             std::filesystem::file_size(final_path, size_error) == file.bytes) {
-            std::lock_guard lock(mutex_);
-            file.done  = file.bytes;
-            file.state = "skipped";
-            continue;
+            // The size alone does not make it the revision's file (another revision's weights can be as large): it is
+            // checked like a download when the Hub gave a checksum, else taken as it is.
+            bool same = true;
+            if ((file.sha256 || file.git_blob) && (!hooks_.verify || hooks_.verify())) {
+                const Check check = check_digest(file, final_path);
+                if (check == Check::Interrupted) { break; }
+                same = check == Check::Match;
+            }
+            if (same) {
+                std::lock_guard lock(mutex_);
+                file.done  = file.bytes;
+                file.state = "skipped";
+                continue;
+            }
         }
         bool complete = true;
         if (!resumed_staged) {
@@ -620,30 +809,13 @@ void Downloads::run_job(DownloadJob& job) {
         const PartPaths partial     = part_paths(final_path);
         const std::filesystem::path& part = partial.part;
         if ((file.sha256 || file.git_blob) && (!hooks_.verify || hooks_.verify())) {
-            {
-                std::lock_guard lock(mutex_);
-                file.state = "verifying";
-                // Only from running: a pause or cancel set since the last interrupt check stays (it stops this job).
-                if (job.state == "running") { job.state = "verifying"; }
-            }
-            notify();
-            const std::optional<std::string> digest =
-                file.sha256 ? sha256_file(part, nullptr, interrupt_) : git_blob_id_file(part, interrupt_);
-            const std::string& expected = file.sha256 ? *file.sha256 : *file.git_blob;
-            if (interrupt_) {
-                std::lock_guard lock(mutex_);
-                file.state = "paused";
-                break;
-            }
-            {
-                std::lock_guard lock(mutex_);
-                if (job.state == "verifying") { job.state = "running"; }
-            }
-            if (!digest || *digest != expected) {
+            const Check check = check_digest(file, part);
+            if (check == Check::Interrupted) { break; }
+            if (check != Check::Match) {
                 remove_partial(final_path);
                 file.done = 0;
-                fail(&file, digest ? "checksum mismatch: the file was deleted; resume to download it again"
-                                   : "cannot read the downloaded file to check it");
+                fail(&file, check == Check::Mismatch ? "checksum mismatch: the file was deleted; resume to download it again"
+                                                     : "cannot read the downloaded file to check it");
                 return;
             }
         }
@@ -678,21 +850,43 @@ void Downloads::run_job(DownloadJob& job) {
             staged = job.state == "running" && std::all_of(job.files.begin(), job.files.end(), [](const auto& file) {
                          return file->state == "staged" || file->state == "done" || file->state == "skipped";
                      });
+            // The decision and the mark are one step: a cancel or pause before it stops the job, one after it is too late.
+            if (staged) { job.committing = true; }
+        }
+        if (staged && hooks_.in_use) {
+            // A model that began using these files while the transfer ran: the staged files wait (resume installs them).
+            const std::string busy = hooks_.in_use(job.target_dir);
+            if (!busy.empty()) {
+                {
+                    std::lock_guard lock(mutex_);
+                    job.committing = false;
+                }
+                fail(nullptr, busy + "; the downloaded files are kept: Resume installs them once it is unloaded");
+                return;
+            }
         }
         if (staged) {
             const std::string problem = commit_staged(job);
             if (!problem.empty()) {
+                {
+                    std::lock_guard lock(mutex_);
+                    job.committing = false; // nothing was installed: a pause or cancel applies again
+                }
                 fail(nullptr, problem);
                 return;
             }
+            // The mark stays until the job is done (below): a cancel between the two would otherwise call installed
+            // files cancelled.
         }
     }
     bool finished = false;
     {
         std::lock_guard lock(mutex_);
+        job.committing = false;
         if (job.state == "running") {
             job.state       = "done";
             job.finished_at = now_ms();
+            job.finish_seq  = ++finish_counter_;
             finished        = true;
         }
     }
@@ -722,8 +916,38 @@ std::string Downloads::commit_staged(DownloadJob& job) {
     }
     std::error_code error;
     std::string problem;
+    // Two steps on one destination would share its part and backup (the second parks the first's original and loses it).
+    {
+        std::set<std::string> destinations;
+        for (const Step& step : steps) {
+            if (!destinations.insert(path_identity(step.final_path)).second) {
+                return "the update names " + path_utf8(step.final_path) + " twice (the installed files were left as they were)";
+            }
+        }
+    }
     for (Step& step : steps) {
-        std::filesystem::remove(step.backup, error); // a leftover of an earlier attempt
+        // A backup left by an earlier attempt that stopped (the launcher exited, or an install failed) between moving the
+        // installed file aside and putting the new one in its place may hold the only copy of the original: it is put
+        // back, or kept as this update's own backup, never deleted first.
+        if (std::filesystem::exists(step.backup, error)) {
+            const bool live = std::filesystem::exists(step.final_path, error);
+            const bool part = std::filesystem::exists(step.part, error);
+            if (!live) {
+                std::filesystem::rename(step.backup, step.final_path, error);
+                if (error) {
+                    problem = "cannot restore " + path_utf8(step.final_path) + " from its backup: " + error_text(error);
+                    break;
+                }
+            } else if (!part) {
+                // The new file is already in place (that attempt stopped after installing it): the backup is still the
+                // original this update replaces, kept for a rollback.
+                step.moved_old = true;
+                step.installed = true;
+                continue;
+            } else {
+                std::filesystem::remove(step.backup, error); // both files are there: the backup is stale
+            }
+        }
         error.clear();
         if (std::filesystem::exists(step.final_path, error)) {
             std::filesystem::rename(step.final_path, step.backup, error);
@@ -767,32 +991,18 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
     const std::uint64_t chunks = size == 0 ? 0 : (size + kChunkBytes - 1) / kChunkBytes;
 
     // Resume from the recorded chunks when the partial file belongs to the same revision.
-    std::vector<char> done(chunks, 0);
+    ResumeState resume = resume_state(partial, size, job.revision);
+    std::vector<char>& done = resume.done;
     std::error_code error;
-    const Json meta = read_meta(meta_path);
-    const bool resumable = std::filesystem::is_regular_file(part, error) &&
-                           std::filesystem::file_size(part, error) == size &&
-                           json_or<std::uint64_t>(meta, "size", 0) == size &&
-                           json_or<std::uint64_t>(meta, "chunk", 0) == kChunkBytes &&
-                           json_or<std::string>(meta, "revision", "") == job.revision;
-    if (resumable && meta.contains("done") && meta["done"].is_array()) {
-        for (const Json& index : meta["done"]) {
-            if (index.is_number_unsigned() && index.get<std::uint64_t>() < chunks) { done[index.get<std::uint64_t>()] = 1; }
-        }
-    } else {
-        std::filesystem::remove(part, error);
-    }
+    const bool resumable = resume.resumable;
+    if (!resumable) { std::filesystem::remove(part, error); }
     PartFile out(part);
     if (!out.ok() || (!resumable && !out.resize(size))) {
         std::lock_guard lock(mutex_); // list() reads it under the lock
         file.error = "cannot write " + path_utf8(part);
         return false;
     }
-    std::uint64_t already = 0;
-    for (std::uint64_t i = 0; i < chunks; ++i) {
-        if (done[i]) { already += std::min(kChunkBytes, size - i * kChunkBytes); }
-    }
-    file.done = already;
+    file.done = resume.bytes;
 
     std::mutex meta_mutex;
     std::mutex save_mutex; // one record write at a time
@@ -934,8 +1144,12 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
     }
     for (std::thread& thread : pool) { thread.join(); }
     save_meta(true);
-    const bool complete = std::all_of(done.begin(), done.end(), [](char flag) { return flag != 0; });
-    if (complete) { out.finish(); }
+    bool complete = std::all_of(done.begin(), done.end(), [](char flag) { return flag != 0; });
+    if (complete && !out.finish()) {
+        // The bytes may sit in the system's cache only: not installed (the partial file and its record stay).
+        complete = false;
+        if (failure.empty()) { failure = "cannot write " + path_utf8(part) + " to the disk (the final flush failed)"; }
+    }
     if (!complete && !interrupt_) {
         std::lock_guard lock(mutex_); // list() reads it under the lock
         file.error = failure.empty() ? "download failed" : failure;
@@ -945,7 +1159,10 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
 
 void Downloads::save_locked() const {
     Json jobs = Json::array();
-    for (const auto& job : jobs_) {
+    std::vector<std::pair<const DownloadJob*, bool>> all; // the job, and whether it is retired (no longer listed)
+    for (const auto& job : jobs_) { all.emplace_back(job.get(), false); }
+    for (const auto& job : retired_) { all.emplace_back(job.get(), true); }
+    for (const auto& [job, hidden] : all) {
         Json files = Json::array();
         for (const auto& file : job->files) {
             files.push_back({{"path", file->path},
@@ -966,6 +1183,8 @@ void Downloads::save_locked() const {
                         {"error", job->error ? Json(*job->error) : Json(nullptr)},
                         {"created_at", job->created_at},
                         {"finished_at", job->finished_at ? Json(*job->finished_at) : Json(nullptr)},
+                        {"finish_seq", job->finish_seq},
+                        {"hidden", hidden},
                         {"files", files}});
     }
     if (hooks_.save_state) { hooks_.save_state(jobs); }
@@ -975,6 +1194,8 @@ void Downloads::load() {
     const Json jobs = hooks_.load_state ? hooks_.load_state() : Json::array();
     if (!jobs.is_array()) { return; }
     for (const Json& value : jobs) {
+        // A row that is no object (a null, a number) is not a job: the others still are.
+        if (!value.is_object()) { continue; }
         auto job        = std::make_unique<DownloadJob>();
         job->id         = json_or<std::string>(value, "id", new_id());
         job->repo       = json_or<std::string>(value, "repo", "");
@@ -990,7 +1211,12 @@ void Downloads::load() {
         }
         // A job the launcher stopped in the middle continues.
         if (job->state == "running" || job->state == "verifying") { job->state = "queued"; }
-        for (const Json& f : value.value("files", Json::array())) {
+        job->finish_seq = json_or<std::uint64_t>(value, "finish_seq", 0);
+        finish_counter_ = std::max(finish_counter_, job->finish_seq);
+        const Json files = json_or<Json>(value, "files", Json::array());
+        std::set<std::string> destinations; // a file twice in a job is its first only (see create())
+        for (const Json& f : files.is_array() ? files : Json::array()) {
+            if (!f.is_object()) { continue; }
             auto file   = std::make_unique<DownloadFile>();
             file->path  = json_or<std::string>(f, "path", "");
             file->bytes = json_or<std::uint64_t>(f, "bytes", 0);
@@ -1000,9 +1226,19 @@ void Downloads::load() {
             file->state = json_or<std::string>(f, "state", "queued");
             if (file->state == "downloading" || file->state == "verifying") { file->state = "queued"; }
             if (f.contains("error") && f["error"].is_string()) { file->error = f["error"].get<std::string>(); }
-            if (!file->path.empty() && safe_relative(file->path)) { job->files.push_back(std::move(file)); }
+            if (!file->path.empty() && safe_relative(file->path) &&
+                destinations.insert(path_identity(job->target_dir / utf8_path(file->path))).second) {
+                job->files.push_back(std::move(file));
+            }
         }
-        if (valid_repo_id(job->repo) && !job->target_dir.empty()) { jobs_.push_back(std::move(job)); }
+        if (valid_repo_id(job->repo) && !job->target_dir.empty()) {
+            // A job removed from the list after it finished stays as the record of what it installed.
+            if (json_or<bool>(value, "hidden", false) && job->state == "done") {
+                retired_.push_back(std::move(job));
+            } else {
+                jobs_.push_back(std::move(job));
+            }
+        }
     }
 }
 

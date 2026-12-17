@@ -2,6 +2,7 @@
 
 #include "launcher/util.h"
 
+#include <cerrno>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -44,9 +45,16 @@ DataDirLock::DataDirLock(const std::filesystem::path& data_dir) {
 #else
     const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) { throw std::runtime_error("cannot open " + path_utf8(file)); }
-    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int locked = 0;
+    do {
+        locked = ::flock(fd, LOCK_EX | LOCK_NB);
+    } while (locked != 0 && errno == EINTR);
+    if (locked != 0) {
+        const int error = errno;
         ::close(fd);
-        throw held(data_dir);
+        // Only contention means another launcher holds it; a file system without locks, say, is its own error.
+        if (error == EWOULDBLOCK) { throw held(data_dir); }
+        throw std::runtime_error("cannot lock " + path_utf8(file) + ": " + std::system_category().message(error));
     }
     fd_ = fd;
 #endif

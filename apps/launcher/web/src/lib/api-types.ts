@@ -66,6 +66,8 @@ export interface Settings {
   download_connections: number;
   verify_downloads: boolean;
   hf_token_set: boolean;
+  /** Where downloads take their Hugging Face token from (the saved setting wins). */
+  hf_token_source: "settings" | "environment" | "login" | "none";
   open_browser: boolean;
   /** Keep each model's prefix cache across loads (adds --prefix-cache-file in the data folder). */
   persist_prefix_cache: boolean;
@@ -92,7 +94,7 @@ export interface Settings {
 }
 
 /** PUT /launcher/api/settings body: any subset; `hf_token` "" clears it. */
-export type SettingsPatch = Partial<Omit<Settings, "api_keys" | "hf_token_set">> & {
+export type SettingsPatch = Partial<Omit<Settings, "api_keys" | "hf_token_set" | "hf_token_source">> & {
   hf_token?: string;
 };
 
@@ -130,6 +132,8 @@ export interface Session {
   required: boolean;
   signed_in: boolean;
   key_name: string | null;
+  /** The id of the key this browser signed in with (names can repeat in old data). */
+  key_id?: string | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -925,6 +929,8 @@ export interface ProxyRecord {
   model: string | null;
   /** Configuration id the request resolved to. */
   model_key: string | null;
+  /** The model id that served it when it was served (a later rename does not change it). */
+  alias?: string | null;
   /** Why it went there: "name", "route" (a model route), "pinned", "loaded" (unknown name). */
   routed_by: string | null;
   stream: boolean;
@@ -1063,6 +1069,20 @@ export interface DownloadJob {
   error: string | null;
   created_at: UnixMs;
   finished_at: UnixMs | null;
+}
+
+/** POST /launcher/api/downloads/estimate: what a download of the same request would still fetch. */
+export interface DownloadEstimate {
+  /** Bytes still to fetch (validated partial chunks and files already installed are not counted). */
+  needed_bytes: number;
+  total_bytes: number;
+  free_bytes: number | null;
+  /** Room the launcher keeps free beyond what it fetches. */
+  spare_bytes: number;
+  /** Same-size files already on disk that are checked and fetched again if their checksum differs. */
+  unverified_bytes?: number;
+  /** The requested files that are installed already. */
+  up_to_date: string[];
 }
 
 export interface DownloadRequest {
@@ -1325,6 +1345,8 @@ export type AblationJobState = "waiting_gpu" | "running" | "stopping" | "done" |
 export interface AblationJob {
   run: { config_id: string; model_name: string; preset: string; trials: number; name: string; gate: boolean };
   run_dir: string;
+  /** The run folder's name: the run's identity (a rerun with the same name and other inputs has another). */
+  run_id: string | null;
   /** A job that keeps another trial of the run (the tool's `choose`) as the sidecar `name`; null for a fit. */
   choice: { trial: number; name: string } | null;
   state: AblationJobState;
@@ -1420,6 +1442,9 @@ export interface ChatMessage {
   /** The configuration that answered (assistant messages). */
   model: string | null;
   error: string | null;
+  /** Why the model stopped (assistant messages): "stop", "length" (the token cap cut it), "tool_calls"...; null when
+   * unknown (a stream that was cut or failed, or a chat saved before this was kept). */
+  finish_reason?: string | null;
   t: UnixMs;
 }
 
@@ -1468,6 +1493,8 @@ export interface UsageRow {
 export interface Usage {
   from: string;
   to: string;
+  /** The launcher host's current day (YYYY-MM-DD): rows are bucketed by the host's calendar. */
+  today: string;
   rows: UsageRow[];
 }
 
@@ -1506,6 +1533,8 @@ export interface ModelUpdate {
   revision: string;
   latest_revision: string;
   files: { path: string; bytes: number; change: "changed" | "new" }[];
+  /** Files the download holds that the repository no longer lists: shown to reconcile by hand, never deleted. */
+  missing_upstream: string[];
   bytes: number;
 }
 
@@ -1530,6 +1559,8 @@ export interface InfernixRelease {
   } | null;
   /** latest is a newer release than this build. */
   newer: boolean;
+  /** This build and the latest release could be compared (a git build with no release number cannot). */
+  comparable: boolean;
   /** Why it cannot be installed from here (not Windows, folder not writable, a source build...). */
   blocked: string | null;
   state: "idle" | "checking" | "downloading" | "ready" | "installing" | "failed";
