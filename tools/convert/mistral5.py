@@ -1,0 +1,363 @@
+"""Mistral 5 (mistralai/NemoChonk-Nano-95B-A7B-Preview) architecture adapter: the checkpoint's ``params.json`` and
+its block structure (docs/maintainer/mistral5_nano-design.md §3, §6.2).
+
+The consolidated Mistral format names tensors by **pattern position** (``layers.P``, P < len(hybrid_layer_pattern)).
+A block is a mixer (``M`` Gated DeltaProduct, ``*`` sparse MQA) and the FFN characters up to the next mixer: ``E``
+a shortcut MoE, whose tensors sit at the mixer's own position; ``-`` a dense ReLU² FFN, whose tensors sit at its own
+position; or nothing. The text config carries ``params.json`` verbatim, the one authority the C++ family reads
+(design §5.1); this module refuses values whose semantics differ from the implemented mathematics.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Mapping
+
+import torch
+
+from tools.artifact.codecs.mxfp4_expert import (
+    encode_mxfp4_expert_records,
+    require_row_spread,
+    validate_mxfp4_words,
+)
+from tools.artifact.layouts import mxfp4_expert_geometry
+
+from .methods import PrepareRequest, PreparedMethod
+from .sources.safetensors import SafetensorsSource
+
+ARCHITECTURE = "Mistral5ForCausalLM"
+PARAMS = "params.json"
+TOKENIZER = "tekken.json"
+MIXERS = {"M": "gdp", "*": "sparse_mqa"}
+FFNS = {"E": "moe", "-": "dense"}
+
+
+@dataclass(frozen=True, slots=True)
+class Block:
+    index: int            # 0 .. blocks - 1
+    position: int         # the mixer's pattern position (its tensors: layers.{position})
+    mixer: str            # "gdp" or "sparse_mqa"
+    ffn: str | None       # "moe", "dense" or None
+    ffn_position: int | None  # where the FFN's tensors sit: the mixer's position for "moe", its own for "dense"
+
+
+def read_params(root: str | Path) -> dict:
+    path = Path(root) / PARAMS
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def is_mistral5(root: str | Path) -> bool:
+    """A consolidated Mistral checkpoint of this mathematics: params.json with a hybrid pattern, GDP and DSA."""
+    path = Path(root) / PARAMS
+    if not path.is_file():
+        return False
+    params = read_params(root)
+    return isinstance(params, dict) and {"hybrid_layer_pattern", "gdp", "dsa", "moe"} <= params.keys()
+
+
+def blocks(pattern: str) -> list[Block]:
+    """The blocks of ``hybrid_layer_pattern`` in order."""
+    if not pattern or pattern[0] not in MIXERS or set(pattern) - set(MIXERS) - set(FFNS):
+        raise ValueError(f"hybrid_layer_pattern {pattern!r}: expected mixers M/* each followed by at most one E or -")
+    result = []
+    position = 0
+    while position < len(pattern):
+        mixer = pattern[position]
+        if mixer not in MIXERS:
+            raise ValueError(f"hybrid_layer_pattern: position {position} ({mixer!r}) is an FFN without a mixer")
+        follow = pattern[position + 1] if position + 1 < len(pattern) else ""
+        if follow in FFNS:
+            if position + 2 < len(pattern) and pattern[position + 2] in FFNS:
+                raise ValueError(f"hybrid_layer_pattern: two FFNs after the mixer at position {position}")
+            ffn = FFNS[follow]
+            ffn_position = position if ffn == "moe" else position + 1
+            result.append(Block(len(result), position, MIXERS[mixer], ffn, ffn_position))
+            position += 2
+        else:
+            result.append(Block(len(result), position, MIXERS[mixer], None, None))
+            position += 1
+    return result
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(f"Mistral 5 params.json: {message}")
+
+
+def _equal(params: Mapping, path: str, expected) -> None:
+    value = params
+    for key in path.split("."):
+        _require(isinstance(value, Mapping) and key in value, f"{path} is missing")
+        value = value[key]
+    _require(value == expected, f"{path} is {value!r}; the implemented mathematics needs {expected!r}")
+
+
+def validate_params(params: Mapping) -> list[Block]:
+    """Refuse a checkpoint whose declared mathematics differs from the implementation (design §3.1); return its
+    blocks. Sizes are read, not fixed, where the kernels take them as parameters; every other choice is checked."""
+    for path, expected in (
+        ("ffn_type", "squared_relu"),
+        ("squared_relu_tanh_clamp_scale", 16.0),
+        ("nope", "nope"),
+        ("tied_embeddings", False),
+        ("unemb_logits_in_fp32", True),
+        ("layer_naming_convention", "megatron"),
+        ("ragged_attention", None),
+        ("softmax_tanh_gating", None),
+        ("llama_4_scaling", None),
+        ("q_lora_rank", None),
+        ("kv_lora_rank", None),
+        ("ssmax_scaling", False),
+        ("lerope", False),
+        ("yarn", None),
+        ("kv_sharing", None),
+        ("dsa.rope_head_dim", 0),
+        ("dsa.match_nope", True),
+        ("dsa.ssmax_scaling", False),
+        ("dsa.fp8_indexer", True),
+        ("dsa.fp8_kv_cache", True),
+        ("moe.route_every_n", 1),
+        ("moe.first_k_dense_replace", 0),
+        ("moe.num_expert_groups", 1),
+        ("moe.num_expert_groups_per_tok", 1),
+        ("moe.num_shared_experts", 1),
+        ("moe.expert_latent_rms_norm", True),
+        ("moe.shortcut_moe_pos1", True),
+        ("moe.experts_fake_quant", "mxfp4"),
+        ("moe.renorm_strategy", "NORMALIZED_SIGMOID"),
+        ("moe.use_load_balancing_bias", True),
+        ("moe.router_bias_space", "score"),
+        ("gdp.output_gate", "mamba2"),
+        ("gdp.decay.activation", "softplus"),
+        ("gdp.decay.lower_bound", None),
+        ("residual.residual_discount", None),
+        ("residual.wide_residual.wide_embedding", False),
+        ("quantization.qformat_weight", "fp8_e4m3"),
+        ("quantization.qscheme_weight", "BLOCK"),
+        ("quantization.qformat_act", "fp8_e4m3"),
+        ("quantization.qscheme_act", "BLOCK"),
+        ("quantization.qdynamic_act", True),
+        ("quantization.use_ue8m0_for_qscales", True),
+        ("quantization.block_size_out", 1),
+        ("quantization.block_size_in", 32),
+        ("converted.PackMxfp4RoutedExperts", True),
+        ("mtp.n_layers", 1),
+        ("mtp.is_moe", True),
+        ("mtp.shortcut_moe", True),
+        ("mtp.nope", "nope"),
+        ("mtp.target_activation_layers", "-1"),
+        ("mtp.norm_strategy", "megatron"),
+        ("mtp.dspark", None),
+        ("mtp.ragged_attention", None),
+    ):
+        _equal(params, path, expected)
+    pattern = params.get("hybrid_layer_pattern")
+    _require(isinstance(pattern, str), "hybrid_layer_pattern must be a string")
+    _require(params.get("n_layers") == len(pattern), "n_layers must equal the pattern's length")
+    result = blocks(pattern)
+    sharing = params["dsa"].get("sharing")
+    _require(isinstance(sharing, str) and len(sharing.split(",")) == len(pattern),
+             "dsa.sharing must name every pattern position")
+    for position, (mark, share) in enumerate(zip(pattern, sharing.split(","))):
+        _require(share == ("full" if mark == "*" else "off"),
+                 f"dsa.sharing at position {position} is {share!r}; full exactly at the sparse-MQA mixers")
+    _require(params.get("n_kv_heads") == 1, "sparse MQA has one KV head")
+    _require(params["moe"].get("expert_parallel") == 1 and params["moe"].get("expert_model_parallel") == 1,
+             "expert parallelism is a training setting the checkpoint must not carry")
+    gdp = params["gdp"]
+    _require(gdp.get("n_qk_heads") == gdp.get("n_v_heads"), "GDP query/key and value head counts differ")
+    _require(gdp.get("num_householder", 0) >= 1, "gdp.num_householder must be positive")
+    _require(params["residual"]["wide_residual"].get("num_residuals", 0) >= 1, "wide_residual.num_residuals")
+    _require(params.get("vocab_size", 0) > 0 and params.get("dim", 0) % 32 == 0, "vocab_size and dim")
+    return result
+
+
+def text_config(params: Mapping) -> dict:
+    """The text component's config: params.json verbatim, read by the C++ family (design §5.1)."""
+    validate_params(params)
+    return {"architectures": [ARCHITECTURE], "model_type": "mistral5", "params": dict(params)}
+
+
+# ---------------------------------------------------------------------------- logical parameters
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    """One logical parameter: its checkpoint tensor, its shape, the dtype stored, its inputs (a projection's), and
+    the F32 power-of-two scale tensor of a checkpoint-scaled matrix (``qscale_weight``, one a 32 of a row)."""
+
+    name: str
+    tensor: str
+    shape: tuple[int, ...]
+    dtype: str = "BF16"
+    inputs: tuple[str, ...] = ()
+    qscale: str | None = None
+
+
+def text_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
+    """The text component's logical parameters and packing groups (design §3.1, §5.2, §9.3-§9.7): per block b,
+    ``text/blocks/{b}/`` then the mixer (``gdp/`` or ``attention/`` with ``indexer/``) and the FFN (``moe/`` with
+    ``shared/``, or ``ffn/``); each half's residual connection logits (``*_connection/read|retention|write``).
+    The routed experts are not entries: build_model adds their bank."""
+
+    h, vocab = params["dim"], params["vocab_size"]
+    heads, head_dim = params["n_heads"], params["head_dim"]
+    dsa, moe, gdp = params["dsa"], params["moe"], params["gdp"]
+    streams = params["residual"]["wide_residual"]["num_residuals"]
+    entries: list[Entry] = []
+    groups: list[tuple[str, ...]] = []
+
+    def add(name, tensor, shape, *, dtype="BF16", inputs=(), scaled=False):
+        entries.append(Entry(name, tensor, tuple(shape), dtype, tuple(inputs),
+                             tensor.replace(".weight", ".qscale_weight") if scaled else None))
+        return name
+
+    def connection(prefix, source, write: bool):
+        add(prefix + "read", source + "reader.read_logit", (streams,))
+        if write:
+            add(prefix + "retention", source + "writer.discount.retention_logit", (streams,))
+            add(prefix + "write", source + "writer.write_logit", (streams,))
+
+    add("text/token_embedding", "tok_embeddings.weight", (vocab, h))
+    add("text/output_head", "output.weight", (vocab, h), inputs=("text/final_hidden",))
+    add("text/final_norm", "norm.weight", (h,))
+    add("text/readout", "wide_residual_readout.read_logit", (streams,))
+    for block in validate_params(params):
+        p, s = f"text/blocks/{block.index}/", f"layers.{block.position}."
+        add(p + "attention_norm", s + "attention_norm.weight", (h,))
+        connection(p + "attention_connection/", s + "attention_connection.", True)
+        x = p + "mixer_input"
+        if block.mixer == "gdp":
+            g, sa = p + "gdp/", s + "attention."
+            qk, v = gdp["n_qk_heads"] * gdp["qk_head_dim"], gdp["n_v_heads"] * gdp["v_head_dim"]
+            steps, gate_rows = gdp["num_householder"], gdp["n_v_heads"] * gdp["v_head_dim"]
+            parent = [add(g + "query", sa + "wq.weight", (qk, h), inputs=(x,)),
+                      add(g + "key", sa + "wk.weight", (qk * steps, h), inputs=(x,)),
+                      add(g + "value", sa + "wv.weight", (v * steps, h), inputs=(x,)),
+                      add(g + "gate", sa + "wo_gate.weight", (gate_rows, h), inputs=(x,))]
+            groups.append(tuple(parent))
+            # The reference's w_decay_beta order: decay rows, then beta rows (gdp.py, both on the mixer input).
+            groups.append((add(g + "decay", sa + "w_decay.weight", (gdp["n_v_heads"], h), inputs=(x,)),
+                           add(g + "beta", sa + "w_beta.weight", (gdp["n_v_heads"] * steps, h), inputs=(x,))))
+            add(g + "output", sa + "wo.weight", (h, gate_rows), inputs=(g + "gated",))
+            for role, leaf, rows in (("query_conv", "q_conv1d", qk), ("key_conv", "k_conv1d", qk * steps),
+                                     ("value_conv", "v_conv1d", v * steps)):
+                add(g + role, f"{sa}{leaf}.weight", (rows, gdp["conv_kernel_size"]))
+            add(g + "a_log", sa + "decay.A_log", (gdp["n_v_heads"],))
+            add(g + "dt_bias", sa + "decay.dt_bias", (gdp["n_v_heads"],))
+            add(g + "output_norm", sa + "o_norm.weight", (gate_rows,))
+        else:
+            a, sa = p + "attention/", s + "attention."
+            groups.append((add(a + "query", sa + "wq.weight", (heads * head_dim, h), inputs=(x,), scaled=True),
+                           add(a + "key", sa + "wk.weight", (head_dim, h), inputs=(x,), scaled=True),
+                           add(a + "value", sa + "wv.weight", (head_dim, h), inputs=(x,), scaled=True)))
+            add(a + "output", sa + "wo.weight", (h, heads * head_dim), inputs=(a + "attended",), scaled=True)
+            i, si = a + "indexer/", sa + "indexer."
+            add(i + "query_norm", si + "q_input_norm.weight", (h,))
+            add(i + "query_norm_bias", si + "q_input_norm.bias", (h,))
+            add(i + "query", si + "wq_b.weight", (dsa["n_heads"] * dsa["head_dim"], h), inputs=(i + "query_input",),
+                scaled=True)
+            groups.append((add(i + "key", si + "wk.weight", (dsa["head_dim"], h), inputs=(x,)),
+                           add(i + "weights", si + "weights_proj.weight", (dsa["n_heads"], h), inputs=(x,))))
+            add(i + "key_norm", si + "k_norm.weight", (dsa["head_dim"],))
+            add(i + "key_norm_bias", si + "k_norm.bias", (dsa["head_dim"],))
+        if block.ffn is None:
+            continue
+        f = f"layers.{block.ffn_position}."
+        add(p + "ffn_norm", f + "ffn_norm.weight", (h,))
+        connection(p + "ffn_connection/", f + "ffn_connection.", True)
+        if block.ffn == "dense":
+            d, y = p + "ffn/", p + "ffn_input"
+            add(d + "up", f + "ffn.ffn.w1.weight", (params["hidden_dim"], h), inputs=(y,), scaled=True)
+            add(d + "down", f + "ffn.ffn.w2.weight", (h, params["hidden_dim"]), inputs=(d + "activated",), scaled=True)
+            continue
+        m, xs, latent = p + "moe/", p + "moe/input", moe["expert_latent_dim"]
+        add(m + "pre_norm", f + "shortcut_moe_pre_norm.weight", (h,))
+        add(m + "reader", f + "shortcut_moe_reader.read_logit", (streams,))
+        groups.append((add(m + "router", f + "gate.weight", (moe["num_experts"], h), inputs=(xs,)),
+                       add(m + "latent_down", f + "routed_expert_down_proj.weight", (latent, h), inputs=(xs,))))
+        add(m + "router_bias", f + "router_biases", (moe["num_experts"],), dtype="F32")
+        add(m + "latent_norm", f + "routed_expert_norm.weight", (latent,))
+        add(m + "latent_up", f + "routed_expert_up_proj.weight", (h, latent), inputs=(m + "combined",))
+        sh = m + "shared/"
+        add(sh + "up", f + "shared_experts.w1.weight", (moe["expert_hidden_dim"], h), inputs=(p + "ffn_input",),
+            scaled=True)
+        add(sh + "down", f + "shared_experts.w2.weight", (h, moe["expert_hidden_dim"]), inputs=(sh + "activated",),
+            scaled=True)
+    return entries, groups
+
+
+# ---------------------------------------------------------------------------- routed expert banks
+
+_EXPERT_CHUNK = 32  # experts encoded per step (~0.1 GB of MXFP4 words)
+
+
+@dataclass(frozen=True, slots=True)
+class Mxfp4ExpertBank:
+    """One MoE's routed experts as the checkpoint stores them: per expert ``{prefix}{e}.w1.weight`` U8 [I, H/2] (the
+    up projection from the latent, even element in the low nibble), ``w1.weight_scale`` U8 [I, H/32], ``w2.weight``
+    U8 [H, I/2] and ``w2.weight_scale`` U8 [H, I/32]; only ``import_mxfp4_bank`` can read it."""
+
+    shape: tuple[int, int, int]  # [experts, hidden (the latent), intermediate]
+    label: str
+    store: SafetensorsSource
+    prefix: str  # "layers.5.experts." or "mtp_layers.0.experts."
+    read_encoded: object = None
+    weight_divisor: object = None
+    input_divisor: object = None
+    input_scale: object = None
+
+    def values(self, begin: int = 0, end: int | None = None) -> torch.Tensor:
+        raise ValueError(f"{self.label}: an MXFP4 expert bank is imported exactly, never as values")
+
+    def words(self, expert: int, matrix: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Expert ``expert``'s ``w1`` or ``w2`` packed codes and scale words."""
+        _, h, i = self.shape
+        rows, k = (i, h) if matrix == "w1" else (h, i)
+        out = []
+        for leaf, columns in (("weight", k // 2), ("weight_scale", k // 32)):
+            name = f"{self.prefix}{expert}.{matrix}.{leaf}"
+            info = self.store.describe(name)
+            if info.dtype != "U8" or tuple(info.shape) != (rows, columns):
+                raise ValueError(f"{name}: expected U8 [{rows}, {columns}], got {info.dtype} {list(info.shape)}")
+            out.append(self.store.read_flat(name).view(torch.uint8).reshape(rows, columns))
+        return out[0], out[1]
+
+
+def import_mxfp4_bank(request: PrepareRequest) -> PreparedMethod:
+    """Write one MoE's MXFP4 experts bit-exactly in ``mxfp4_expert_rg16_v1``, refusing scale words outside
+    [3, 246] and a row spread the exact A16 route cannot hold (design §6.2, §9.8)."""
+
+    if request.target.format != "mxfp4_e2m1_g32_e8m0" or request.target.layout != "mxfp4_expert_rg16_v1":
+        raise ValueError("import_mxfp4_bank requires mxfp4_e2m1_g32_e8m0 in mxfp4_expert_rg16_v1")
+    if request.parameters:
+        raise ValueError("import_mxfp4_bank accepts no numerical parameters")
+    if len(request.inputs) != 1 or not isinstance(request.inputs[0].source, Mxfp4ExpertBank):
+        raise ValueError("import_mxfp4_bank requires exactly one MXFP4 expert bank")
+    source = request.inputs[0].source
+    if tuple(request.target.shape) != source.shape:
+        raise ValueError("expert bank target shape differs from its source")
+    e, h, i = source.shape
+    geometry = mxfp4_expert_geometry("mxfp4_e2m1_g32_e8m0", source.shape)
+
+    def produce(output):
+        for first in range(0, e, _EXPERT_CHUNK):
+            count = min(_EXPERT_CHUNK, e - first)
+            words = {"w1": [], "w2": []}
+            for expert in range(first, first + count):
+                for matrix in ("w1", "w2"):
+                    codes, scales = source.words(expert, matrix)
+                    label = f"{source.prefix}{expert}.{matrix}"
+                    validate_mxfp4_words(codes, scales, label)
+                    require_row_spread(codes, scales, label)
+                    words[matrix].append((codes, scales))
+            part = encode_mxfp4_expert_records(
+                torch.stack([c for c, _ in words["w1"]]), torch.stack([s for _, s in words["w1"]]),
+                torch.stack([c for c, _ in words["w2"]]), torch.stack([s for _, s in words["w2"]]),
+                (count, h, i))
+            output.write_bytes(first * geometry.record_stride, part)
+
+    return request.job(produce=produce)
