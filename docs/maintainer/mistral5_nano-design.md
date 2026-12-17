@@ -407,7 +407,12 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   forms: 11 projections `q8_g32_fp16` (`grouped_absmax`), the router and the indexer's head weights BF16, and the 512
   experts `q2_g64_fp16` (`grouped_mse` over their exact MXFP4 values), +0.99 GB prepared. Converted and verified on a
   tiny checkpoint only; the verifier checks drafting forms by format and shape, not values.
-- Not built yet: the vision tower, the proposal head, the screens and the report hook.
+- **Vision component** (`--components text,...,vision`): the Pixtral tower's 276 tensors bit for bit under
+  `vision/` (q|k|v and SwiGLU gate|up grouped), the patch convolution as its [2048, 588] matrix (the same bytes), and a
+  `pixtral` config carrying `params.json`'s `vision_encoder` (refused unless the patch merger, pre-projector norm,
+  bias-free GELU-tanh adapter, 3 channels and 2 x 2 merge the design implements). Converted and verified on a tiny
+  checkpoint.
+- Not built yet: the proposal head, the screens and the report hook.
 
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when

@@ -10,16 +10,22 @@ of ``hybrid_layer_pattern`` and its own inverse of every name.
 - Each projection's Use declares the forms the design gives it: a matrix stored with a ``qscale_weight`` permits A8
   and ``mxfp8_stored_v1`` with a ``weight_scale`` plane equal to that scale's exact BF16 words; the head, the GDP
   projections and the latent projections ``q8_g32_canonical_v1``; every other Use nothing.
-- The text component's config carries ``params.json`` and its tokenizer resource is ``tekken.json`` byte for byte.
+- The text component's config carries ``params.json`` and its tokenizer resource is ``tekken.json`` byte for byte;
+  the components carry the reference's own names (owner decision O1).
+- The MTP drafter (``mtp``): its BF16 tensors bit for bit; its drafting forms (Q8 projections, Q2 experts) by format
+  and shape, with A16-only Uses.
+- The Pixtral tower (``vision``): every tensor bit for bit, the patch convolution as its [hidden, 3 x 14 x 14]
+  matrix, and a config carrying ``params.json``'s ``vision_encoder``.
 
-Every checkpoint tensor must be consumed, except those of components the artifact does not hold (the MTP drafter and
-the vision tower), which the report lists.
+Every checkpoint tensor must be consumed, except those of components the artifact does not hold, which the report
+lists.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from math import prod
 from pathlib import Path
 import re
 import struct
@@ -85,6 +91,17 @@ _MTP_LAYER = {name for name in _BLOCK if name.startswith(("attention/", "moe/"))
 # Drafting forms (design §6.1): the router and the indexer's head weights stay BF16; the other projections Q8; the
 # routed experts Q2.
 _MTP_BF16 = {"mtp/moe/router", "mtp/attention/indexer/weights"}
+# The Pixtral tower, stored bit for bit.
+_VISION_TOP = {"vision/patch_embedding": "vision_encoder.patch_conv.weight",
+               "vision/pre_norm": "vision_encoder.ln_pre.weight", "vision/merger/norm": "pre_mm_projector_norm.weight",
+               "vision/merger/projection": "patch_merger.merging_layer.weight",
+               "vision/adapter/in": "vision_language_adapter.w_in.weight",
+               "vision/adapter/out": "vision_language_adapter.w_out.weight"}
+_VISION_LAYER = {"attention_norm": "attention_norm.weight", "attention/query": "attention.wq.weight",
+                 "attention/key": "attention.wk.weight", "attention/value": "attention.wv.weight",
+                 "attention/output": "attention.wo.weight", "ffn_norm": "ffn_norm.weight",
+                 "ffn/gate": "feed_forward.w1.weight", "ffn/up": "feed_forward.w3.weight",
+                 "ffn/down": "feed_forward.w2.weight"}
 _MTP_PROJECTIONS, _MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
 
 
@@ -137,6 +154,13 @@ def _source(name: str, layers) -> str:
         return _TOP[name]
     if name in _MTP_TOP:
         return _MTP_TOP[name]
+    if name in _VISION_TOP:
+        return _VISION_TOP[name]
+    match = re.fullmatch(r"vision/layers/(\d+)/(.+)", name)
+    if match:
+        if match.group(2) not in _VISION_LAYER:
+            raise AssertionError(f"{name}: no checkpoint source is known")
+        return f"vision_encoder.transformer.layers.{match.group(1)}.{_VISION_LAYER[match.group(2)]}"
     if name.startswith("mtp/"):
         match = re.fullmatch(r"mtp/moe/experts/(\d+)/(up|down)", name)
         if match:
@@ -175,8 +199,11 @@ def _check_geometry(artifact: Artifact, name: str, binding: dict, info: dict) ->
     formats = {artifact.object(p["object"]).format for p in binding.get("parts", [binding])}
     if formats != {_FORMAT[info["dtype"]]}:
         raise AssertionError(f"{name}: stored as {sorted(formats)}, the checkpoint's tensor is {info['dtype']}")
-    if "object" in binding and list(artifact.object(binding["object"]).shape) != list(info["shape"]):
-        raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {info['shape']}")
+    shape = list(info["shape"])
+    if name == "vision/patch_embedding":  # the convolution [hidden, channels, patch, patch] as its matrix
+        shape = [shape[0], prod(shape[1:])]
+    if "object" in binding and list(artifact.object(binding["object"]).shape) != shape:
+        raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {shape}")
 
 
 def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, position: int, params: dict) -> None:
@@ -266,6 +293,9 @@ def verify(model: Path, artifact_path: Path) -> dict:
         if "mtp" in directory.components and \
                 directory.components["mtp"]["config"].get("architectures") != ["MistralLarge5MTP"]:
             raise AssertionError("the mtp config does not name MistralLarge5MTP")
+        if "vision" in directory.components and directory.components["vision"]["config"] != {
+                "model_type": "pixtral", "vision_encoder": params["vision_encoder"]}:
+            raise AssertionError("the vision config is not pixtral with params.json's vision_encoder")
         if artifact.read_object(text["resources"]["tekken.json"]) != (model / "tekken.json").read_bytes():
             raise AssertionError("tekken.json differs from the checkpoint's")
         for name in sorted(directory.bindings):

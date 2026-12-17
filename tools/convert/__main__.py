@@ -276,14 +276,14 @@ def main(argv=None):
                 raise ValueError("a DSpineDraftModel checkpoint converts with --components dspine and no other options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         is_qwen4 = qwen4.is_qwen4(base.config)
-        # Mistral 5 (a consolidated Mistral checkpoint: params.json, tekken.json) converts its text component and its
-        # MTP drafter so far: no companion, vision, GGUF, graft, proposal, screen, n-gram or resource options.
+        # Mistral 5 (a consolidated Mistral checkpoint: params.json, tekken.json) converts its text component with its
+        # MTP drafter and vision tower so far: no companion, GGUF, graft, proposal, screen, n-gram or resource options.
         model_root = Path(args.model) if Path(args.model).is_dir() else Path(args.model).parent
         is_mistral5 = mistral5.is_mistral5(model_root)
-        if is_mistral5 and (components not in (("text",), ("text", "mtp")) or graft_paths or args.gguf or
-                            args.mmproj or args.proposal or args.screen_heads or args.ngram_out or args.ngram_reuse or
-                            overrides or refreshed):
-            raise ValueError("a Mistral 5 checkpoint converts with --components text or text,mtp and no other options "
+        if is_mistral5 and ("text" not in components or not set(components) <= set(mistral5.COMPONENTS) or
+                            graft_paths or args.gguf or args.mmproj or args.proposal or args.screen_heads or
+                            args.ngram_out or args.ngram_reuse or overrides or refreshed):
+            raise ValueError("a Mistral 5 checkpoint converts --components text[,mtp][,vision] and no other options "
                              "so far")
         companion = "text" not in components and components != ("dspine",)
         if graft_paths and (is_qwen4 or companion or args.gguf):

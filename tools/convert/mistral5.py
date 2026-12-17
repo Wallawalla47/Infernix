@@ -33,6 +33,7 @@ from .sources.safetensors import SafetensorsSource, tensor_source
 
 ARCHITECTURE = "MistralLarge5ForCausalLM"
 MTP_ARCHITECTURE = "MistralLarge5MTP"
+COMPONENTS = ("text", "mtp", "vision")
 PARAMS = "params.json"
 TOKENIZER = "tekken.json"
 MIXERS = {"M": "gdp", "*": "sparse_mqa"}
@@ -191,8 +192,9 @@ def text_config(params: Mapping) -> dict:
 
 @dataclass(frozen=True, slots=True)
 class Entry:
-    """One logical parameter: its checkpoint tensor, its shape, the dtype stored, its inputs (a projection's), and
-    the F32 power-of-two scale tensor of a checkpoint-scaled matrix (``qscale_weight``, one a 32 of a row)."""
+    """One logical parameter: its checkpoint tensor, its shape, the dtype stored, its inputs (a projection's), the
+    F32 power-of-two scale tensor of a checkpoint-scaled matrix (``qscale_weight``, one a 32 of a row), and the
+    tensor's own shape where the parameter views the same bytes otherwise (the patch convolution as a matrix)."""
 
     name: str
     tensor: str
@@ -200,6 +202,7 @@ class Entry:
     dtype: str = "BF16"
     inputs: tuple[str, ...] = ()
     qscale: str | None = None
+    stored: tuple[int, ...] | None = None
 
 
 class _Entries:
@@ -210,9 +213,10 @@ class _Entries:
         self.entries: list[Entry] = []
         self.groups: list[tuple[str, ...]] = []
 
-    def add(self, name, tensor, shape, *, dtype="BF16", inputs=(), scaled=False) -> str:
+    def add(self, name, tensor, shape, *, dtype="BF16", inputs=(), scaled=False, stored=None) -> str:
         self.entries.append(Entry(name, tensor, tuple(shape), dtype, tuple(inputs),
-                                  tensor.replace(".weight", ".qscale_weight") if scaled else None))
+                                  tensor.replace(".weight", ".qscale_weight") if scaled else None,
+                                  None if stored is None else tuple(stored)))
         return name
 
     def sparse_mqa(self, a: str, sa: str, x: str, params: Mapping, dsa: Mapping) -> None:
@@ -311,6 +315,60 @@ def text_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
             add(d + "down", f + "ffn.ffn.w2.weight", (h, params["hidden_dim"]), inputs=(d + "activated",), scaled=True)
             continue
         collected.moe(p, f, params, streams=streams)
+    return collected.entries, collected.groups
+
+
+VISION_MODEL_TYPE = "pixtral"
+
+
+def validate_vision(params: Mapping) -> Mapping:
+    """Refuse a vision tower other than the Pixtral tower the design implements (§3.1, §9.10); return its block."""
+    for path, expected in (
+        ("vision_encoder.mm_projector_id", "patch_merge"),
+        ("vision_encoder.add_pre_mm_projector_layer_norm", True),
+        ("vision_encoder.adapter_bias", False),
+        ("vision_encoder.projector_gelu_tanh_approximate", True),
+        ("vision_encoder.num_channels", 3),
+        ("vision_encoder.spatial_merge_size", 2),
+    ):
+        _equal(params, path, expected)
+    vision = params["vision_encoder"]
+    _require(vision.get("hidden_size", 0) % vision.get("num_attention_heads", 1) == 0, "vision head width")
+    return vision
+
+
+def vision_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
+    """The Pixtral tower's logical parameters, stored bit for bit (design §6.1, §9.10): the patch embedding as the
+    [hidden, channels x patch x patch] matrix of the 14 x 14 patches (the convolution's own bytes), ``pre_norm``, per
+    layer ``vision/layers/{l}/`` attention (q|k|v grouped) and SwiGLU (``gate`` = w1, ``up`` = w3, ``down`` = w2), the
+    pre-projector norm and 2 x 2 merger (``merger/``), and the GELU-tanh adapter into the text width."""
+
+    vision = validate_vision(params)
+    h, ffn, patch = vision["hidden_size"], vision["intermediate_size"], vision["patch_size"]
+    merge, text = vision["spatial_merge_size"], params["dim"]
+    collected = _Entries()
+    add, groups, e = collected.add, collected.groups, "vision_encoder."
+    channels = vision["num_channels"]
+    add("vision/patch_embedding", e + "patch_conv.weight", (h, channels * patch * patch), inputs=("vision/patches",),
+        stored=(h, channels, patch, patch))
+    add("vision/pre_norm", e + "ln_pre.weight", (h,))
+    for layer in range(vision["num_hidden_layers"]):
+        p, s = f"vision/layers/{layer}/", f"{e}transformer.layers.{layer}."
+        add(p + "attention_norm", s + "attention_norm.weight", (h,))
+        x = p + "attention_input"
+        groups.append(tuple(add(p + f"attention/{role}", f"{s}attention.{leaf}.weight", (h, h), inputs=(x,))
+                            for role, leaf in (("query", "wq"), ("key", "wk"), ("value", "wv"))))
+        add(p + "attention/output", s + "attention.wo.weight", (h, h), inputs=(p + "attended",))
+        add(p + "ffn_norm", s + "ffn_norm.weight", (h,))
+        y = p + "ffn_input"
+        groups.append((add(p + "ffn/gate", s + "feed_forward.w1.weight", (ffn, h), inputs=(y,)),
+                       add(p + "ffn/up", s + "feed_forward.w3.weight", (ffn, h), inputs=(y,))))
+        add(p + "ffn/down", s + "feed_forward.w2.weight", (h, ffn), inputs=(p + "activated",))
+    add("vision/merger/norm", "pre_mm_projector_norm.weight", (h,))
+    add("vision/merger/projection", "patch_merger.merging_layer.weight", (h, h * merge * merge),
+        inputs=("vision/merged",))
+    add("vision/adapter/in", "vision_language_adapter.w_in.weight", (text, h), inputs=("vision/merger_output",))
+    add("vision/adapter/out", "vision_language_adapter.w_out.weight", (text, text), inputs=("vision/adapter/activated",))
     return collected.entries, collected.groups
 
 
@@ -426,10 +484,10 @@ def expert_shape(params: Mapping) -> tuple[int, int, int]:
 
 def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",)) -> Model:
     """The logical model of a consolidated Mistral 5 checkpoint (``params.json``, ``tekken.json``, shards): the text
-    component and, with ``mtp``, the MTP drafter. The vision tower is a later component (design §6.1)."""
+    component and, as ``components`` asks, the MTP drafter (``mtp``) and the Pixtral tower (``vision``, §6.1)."""
 
-    if tuple(components) not in (("text",), ("text", "mtp")):
-        raise ValueError("Mistral 5 converts --components text or text,mtp so far (the vision tower is not built yet)")
+    if "text" not in components or not set(components) <= set(COMPONENTS) or len(set(components)) != len(components):
+        raise ValueError(f"Mistral 5 converts the text component with any of {COMPONENTS[1:]}")
     root = Path(base.root)
     params = read_params(root)
     config = text_config(params)
@@ -439,13 +497,7 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
     records = {"text": {"config": config, "resources": {TOKENIZER: resource}}}
     model = Model(records, resources={resource: tekken}, token_count=vocab, special_token_ids=tuple(range(specials)))
     entries, groups = text_entries(params)
-    for entry in entries:
-        info = base.describe(entry.tensor)
-        if tuple(info.shape) != entry.shape or info.dtype != entry.dtype:
-            raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(entry.shape)}, got {info.dtype} "
-                             f"{list(info.shape)}")
-        model.add(Parameter(entry.name, entry.shape, tensor_source(base, entry.tensor, entry.shape), None,
-                            entry.inputs, "fp32" if entry.dtype == "F32" else "bf16", residency="text"))
+    _add_entries(model, base, entries, "text")
     shape = expert_shape(params)
     for block in validate_params(params):
         if block.ffn != "moe":
@@ -458,7 +510,26 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
     model.packing_groups = groups
     if "mtp" in components:
         _add_mtp(model, base, params)
+    if "vision" in components:
+        model.components["vision"] = {"config": {"model_type": VISION_MODEL_TYPE,
+                                                 "vision_encoder": dict(validate_vision(params))}, "target": "text"}
+        entries, groups = vision_entries(params)
+        _add_entries(model, base, entries, "vision")
+        model.packing_groups.extend(groups)
     return model
+
+
+def _add_entries(model: Model, base: SafetensorsSource, entries: list[Entry], residency: str) -> None:
+    """Each entry as a parameter read from its checkpoint tensor, whose dtype and shape (its own where the entry views
+    it otherwise) must be the declared ones."""
+    for entry in entries:
+        info = base.describe(entry.tensor)
+        stored = entry.stored or entry.shape
+        if tuple(info.shape) != stored or info.dtype != entry.dtype:
+            raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(stored)}, got {info.dtype} "
+                             f"{list(info.shape)}")
+        model.add(Parameter(entry.name, entry.shape, tensor_source(base, entry.tensor, entry.shape, source_shape=stored),
+                            None, entry.inputs, "fp32" if entry.dtype == "F32" else "bf16", residency=residency))
 
 
 def mxfp4_matrix_values(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> LogicalSource:
@@ -492,13 +563,7 @@ def _add_mtp(model: Model, base: SafetensorsSource, params: Mapping) -> None:
 
     model.components["mtp"] = {"config": {"architectures": [MTP_ARCHITECTURE]}, "target": "text"}
     entries, groups = mtp_entries(params)
-    for entry in entries:
-        info = base.describe(entry.tensor)
-        if tuple(info.shape) != entry.shape or info.dtype != entry.dtype:
-            raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(entry.shape)}, got {info.dtype} "
-                             f"{list(info.shape)}")
-        model.add(Parameter(entry.name, entry.shape, tensor_source(base, entry.tensor, entry.shape), None,
-                            entry.inputs, "fp32" if entry.dtype == "F32" else "bf16", residency="mtp"))
+    _add_entries(model, base, entries, "mtp")
     e, h, i = expert_shape(params)
     ups, downs = [], []
     for expert in range(e):
