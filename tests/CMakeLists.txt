@@ -24,7 +24,9 @@ foreach(test_name IN LISTS infernix_registered_tests)
   get_test_property(${test_name} LABELS test_labels)
   # A real family's single-case entries (label real_case) stay out of `-L real -LE real_case`: its groups run them;
   # a further artifact's pass (label artifact_pass) runs with `-L artifact_pass` alone.
-  if(test_name MATCHES "_real" AND NOT "real_case" IN_LIST test_labels AND NOT "artifact_pass" IN_LIST test_labels)
+  get_test_property(${test_name} INFERNIX_OWN_LABELS own_labels)
+  if(test_name MATCHES "_real" AND NOT "real_case" IN_LIST test_labels AND NOT "artifact_pass" IN_LIST test_labels
+     AND NOT own_labels)
     set_tests_properties(${test_name} PROPERTIES
       RUN_SERIAL TRUE LABELS "gpu;real" SKIP_RETURN_CODE 77)
   endif()

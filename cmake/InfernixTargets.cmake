@@ -45,7 +45,9 @@ function(infernix_runtime_dll_list out_var)
     foreach(_infernix_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
       "swresample-*.dll" "libcurl*.dll" "z.dll" "jpeg62.dll")
-      file(GLOB _infernix_dlls "${FFMPEG_VCPKG_TREE}/bin/${_infernix_dll_glob}")
+      # CONFIGURE_DEPENDS: a library replaced by a different file name (a new FFmpeg major, a curl version in the
+      # name) re-runs CMake on the next build instead of leaving the staging bound to the old name.
+      file(GLOB _infernix_dlls CONFIGURE_DEPENDS "${FFMPEG_VCPKG_TREE}/bin/${_infernix_dll_glob}")
       list(APPEND _list ${_infernix_dlls})
     endforeach()
     # pdfium.dll comes from its own tree (cmake/Dependencies.cmake).
@@ -115,7 +117,9 @@ endfunction()
 
 # Stage the shared FFMPEG/curl closure once next to the test executables. All test
 # exes share a single per-config runtime directory, so one copy serves every one of
-# them (anchored on any always-built test target for the directory).
+# them (anchored on any always-built test target for the directory). Every executable
+# the calling directory has defined so far depends on the staging, so building one test
+# alone stages the DLLs it needs; call this after the last executable is defined.
 function(infernix_stage_test_runtime_dlls anchor_target)
   if(NOT WIN32 OR NOT DEFINED FFMPEG_VCPKG_TREE)
     return()
@@ -132,4 +136,11 @@ function(infernix_stage_test_runtime_dlls anchor_target)
             ${_infernix_test_rt_dlls}
             "$<TARGET_FILE_DIR:${anchor_target}>"
     COMMENT "Staging runtime DLLs (ffmpeg/curl) next to test executables")
+  get_directory_property(_infernix_test_targets BUILDSYSTEM_TARGETS)
+  foreach(_infernix_test_target IN LISTS _infernix_test_targets)
+    get_target_property(_infernix_test_type ${_infernix_test_target} TYPE)
+    if(_infernix_test_type STREQUAL "EXECUTABLE")
+      add_dependencies(${_infernix_test_target} infernix_stage_test_runtime_dlls)
+    endif()
+  endforeach()
 endfunction()

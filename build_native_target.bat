@@ -7,6 +7,10 @@ if errorlevel 1 exit /b 1
 set "VCPKG_ROOT=C:\vcpkg"
 set "VCPKG_TARGET_TRIPLET=x64-windows"
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
-cd /d "%~dp0"
+REM pushd, not cd /d: cd cannot enter a UNC path, and the build would then run in the caller's directory.
+pushd "%~dp0"
+if errorlevel 1 exit /b 1
 cmake --build build-windows --config Release --parallel --target %*
-exit /b %errorlevel%
+set "result=%errorlevel%"
+popd
+exit /b %result%

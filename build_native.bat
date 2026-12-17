@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "result="
 REM Native MSVC (VS18) + CUDA 13.4 native Windows build driver for Infernix.
 REM Based on PR #13 (docs/windows.md) with one local adaptation: dependencies come
 REM from the prebuilt global vcpkg tree at C:\vcpkg (ffmpeg 9.0.1 + curl 8.21
@@ -21,23 +22,53 @@ REM another tree). Without it the build succeeds and PDF documents are refused; 
 if not defined PDFIUM_ROOT if exist "%~dp0build-deps\pdfium\chromium-8152\win-x64\PDFiumConfig.cmake" (
   set "PDFIUM_ROOT=%~dp0build-deps\pdfium\chromium-8152\win-x64"
 )
-cd /d "%~dp0"
+REM pushd, not cd /d: cd cannot enter a UNC path (the tree on a network share), and every relative path below
+REM would then name the caller's directory. A failed entry stops here (pushd reports it).
+pushd "%~dp0"
+if errorlevel 1 exit /b 1
 if "%1"=="configure" (
   call :configure
 ) else if "%1"=="build" (
   call :ensure_configured
-  if errorlevel 1 exit /b 1
-  cmake --build build-windows --config Release
+  if errorlevel 1 (
+    set "result=1"
+  ) else (
+    cmake --build build-windows --config Release
+  )
 ) else (
   echo usage: build_native.bat [configure^|build]
+  popd
   exit /b 2
 )
-exit /b %errorlevel%
+if not defined result set "result=%errorlevel%"
+popd
+exit /b %result%
 
+REM Configures when the tree was configured with another generator, or with another PDFium than the one named
+REM now (PDFIUM_ROOT reaches CMake only through configure, so an incremental build would keep the cached one).
 :ensure_configured
 call :generator
-if not "%generator%"=="Ninja Multi-Config" call :configure
-exit /b %errorlevel%
+if not "%generator%"=="Ninja Multi-Config" (
+  call :configure
+  exit /b %errorlevel%
+)
+call :cached_pdfium
+set "wanted=%PDFIUM_ROOT%"
+if defined wanted set "wanted=%wanted:\=/%"
+if /i not "%wanted%"=="%cached_pdfium%" (
+  echo build-windows was configured with PDFIUM_ROOT "%cached_pdfium%", not "%wanted%": configuring again
+  call :configure
+  exit /b %errorlevel%
+)
+exit /b 0
+
+REM The PDFIUM_ROOT build-windows was configured with (CMake writes the path with forward slashes; empty when none).
+:cached_pdfium
+set "cached_pdfium="
+if exist build-windows\CMakeCache.txt (
+  for /f "tokens=1,* delims==" %%a in ('findstr /b /c:"PDFIUM_ROOT:" build-windows\CMakeCache.txt') do set "cached_pdfium=%%b"
+)
+exit /b 0
 
 REM The generator build-windows was configured with, from its cache (empty when there is none). build.ninja
 REM does not tell: plain Ninja writes it too, with a single-configuration layout.

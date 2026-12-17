@@ -142,6 +142,10 @@ function(infernix_add_real_group name)
   add_test(NAME ${name} COMMAND infernix_${arg_FAMILY}_real_cases ${command})
   set_tests_properties(${name} PROPERTIES LABELS "gpu;${label}" RUN_SERIAL TRUE SKIP_RETURN_CODE 77
                                            TIMEOUT ${arg_TIMEOUT})
+  if(arg_PASS)
+    # tests/CMakeLists.txt's suite-wide labelling leaves a further pass's own label alone (DR-832).
+    set_property(TEST ${name} PROPERTY INFERNIX_OWN_LABELS TRUE)
+  endif()
 endfunction()
 
 function(infernix_finish_real_families)

@@ -6,8 +6,10 @@
 #
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\package_release.ps1 [-Executables infernix-serve.exe,infernix.exe]
 #
-# Output in -OutDir (default dist): infernix-<version>-windows-x64.zip and ffmpeg-<version>-source.zip, published together
-# only after the build id, the PDFium and vcpkg DLLs and the FFmpeg port have been checked.
+# Output in -OutDir (default dist): infernix-<version>-windows-x64.zip and ffmpeg-<version>[-r<port revision>]-source.zip,
+# published together only after the build id, the PDFium and vcpkg DLLs, the imports of every shipped
+# binary and the FFmpeg port and source archive have been checked. If either archive cannot be put in
+# place, the earlier release is restored.
 param(
     [string]$BuildDir    = '',
     [string]$OutDir      = '',
@@ -16,12 +18,68 @@ param(
     [string[]]$Executables = @('infernix-serve.exe', 'infernix-launcher.exe')
 )
 $ErrorActionPreference = 'Stop'
-$repo = (Resolve-Path "$PSScriptRoot\..\..").Path
+# Every path below is used literally (a directory may be named `a[b]`): cmdlet -Path arguments treat [ ] * ? as
+# wildcards, so files are handled through -LiteralPath or .NET, which also need absolute paths.
+function Resolve-Absolute([string]$path) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path) }
+$repo = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").ProviderPath
 if (-not $BuildDir) { $BuildDir = "$repo\build-windows\apps\Release" }
 if (-not $OutDir) { $OutDir = "$repo\dist" }
 if (-not $VcpkgRoot) { $VcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' } }
+$BuildDir = Resolve-Absolute $BuildDir
+$OutDir = Resolve-Absolute $OutDir
+$VcpkgRoot = Resolve-Absolute $VcpkgRoot
 $installed = "$VcpkgRoot\installed\$Triplet"
 function Get-Sha256([string]$path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash }
+function New-Dir([string]$path) { [void][System.IO.Directory]::CreateDirectory($path) }
+# Copies a file into a directory (under its own name, or `$leaf`), replacing a file of that name.
+function Copy-To([string]$source, [string]$dir, [string]$leaf = '') {
+    if (-not $leaf) { $leaf = [System.IO.Path]::GetFileName($source) }
+    [System.IO.File]::Copy($source, "$dir\$leaf", $true)
+}
+# Zips a directory (its own name as the top folder). Compress-Archive reads a directory named `a[b]` as a wildcard.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Compress-Directory([string]$directory, [string]$archivePath) {
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($directory, $archivePath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+}
+function Remove-Tree([string]$path) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force } }
+
+# The DLLs a PE image imports (its import directory), by name.
+function Get-PeImports([string]$path) {
+    $b = [System.IO.File]::ReadAllBytes($path)
+    if ($b.Length -lt 0x40 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw "$path is not a PE image" }
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ($pe -lt 0 -or $pe + 24 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$path is not a PE image" }
+    $sections = [BitConverter]::ToUInt16($b, $pe + 6)
+    $optionalSize = [BitConverter]::ToUInt16($b, $pe + 20)
+    $optional = $pe + 24
+    $magic = [BitConverter]::ToUInt16($b, $optional)
+    if ($magic -eq 0x20B) { $directories = $optional + 112 } elseif ($magic -eq 0x10B) { $directories = $optional + 96 }
+    else { throw "$path has an unknown optional header" }
+    $importRva = [BitConverter]::ToUInt32($b, $directories + 8)  # data directory 1: the import table
+    if ($importRva -eq 0) { return @() }
+    $table = $optional + $optionalSize
+    $offsetOf = {
+        param([uint32]$rva)
+        for ($i = 0; $i -lt $sections; $i++) {
+            $s = $table + 40 * $i
+            $size = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16))
+            $virtual = [BitConverter]::ToUInt32($b, $s + 12)
+            if ($rva -ge $virtual -and $rva -lt $virtual + $size) { return [int]($rva - $virtual + [BitConverter]::ToUInt32($b, $s + 20)) }
+        }
+        throw "${path}: RVA $rva is in no section"
+    }
+    $names = @()
+    $at = & $offsetOf $importRva
+    while ($at + 20 -le $b.Length) {
+        $nameRva = [BitConverter]::ToUInt32($b, $at + 12)
+        if ($nameRva -eq 0 -and [BitConverter]::ToUInt32($b, $at) -eq 0 -and [BitConverter]::ToUInt32($b, $at + 16) -eq 0) { break }
+        $n = & $offsetOf $nameRva
+        $end = [Array]::IndexOf($b, [byte]0, $n)
+        $names += [System.Text.Encoding]::ASCII.GetString($b, $n, $end - $n)
+        $at += 20
+    }
+    return $names
+}
 
 # Every shipped DLL must belong to one of these vcpkg packages (their copyright files are the licences).
 $dllPackages = [ordered]@{
@@ -52,13 +110,13 @@ $compiled = [ordered]@{
 }
 
 foreach ($exe in $Executables) {
-    if (-not (Test-Path "$BuildDir\$exe")) { throw "$BuildDir\$exe not found: build the Release apps first" }
+    if (-not (Test-Path -LiteralPath "$BuildDir\$exe")) { throw "$BuildDir\$exe not found: build the Release apps first" }
 }
 # The build id this tree last stamped (infernix-serve prints it only once a model starts), which
 # every packaged executable must carry: one linked before the stamp would hold an older id.
 $stamp = "$BuildDir\..\..\generated\infernix_build_id.h"
-if (-not (Test-Path $stamp)) { throw "no stamped build id at ${stamp}: build the Release apps first" }
-if ((Get-Content -Raw $stamp) -notmatch '#define INFERNIX_BUILD_ID "([^"]+)"') { throw "no build id in $stamp" }
+if (-not (Test-Path -LiteralPath $stamp)) { throw "no stamped build id at ${stamp}: build the Release apps first" }
+if ((Get-Content -Raw -LiteralPath $stamp) -notmatch '#define INFERNIX_BUILD_ID "([^"]+)"') { throw "no build id in $stamp" }
 $build = $Matches[1]
 if ($build -like '*-dirty') { throw "build $build has uncommitted changes: commit and rebuild before packaging" }
 # `unknown` is cmake\GenerateBuildId.cmake's fallback for a tree it cannot attribute to a commit.
@@ -78,72 +136,87 @@ function Test-Identity([string]$path, [string]$id) {
     }
     return $false
 }
-foreach ($exe in $Executables) {
-    if (-not (Test-Identity "$BuildDir\$exe" $build)) { throw "$exe does not carry build ${build}: rebuild it" }
-}
 
 $name  = "infernix-$($build -replace '^windows-', '')-windows-x64"
 # Everything is assembled under $work and only moved into $OutDir once both archives are complete.
 $work  = "$OutDir\.publishing-$PID"
 $stage = "$work\$name"
-if (Test-Path $work) { Remove-Item -Recurse -Force $work }
-New-Item -ItemType Directory -Force "$stage\licenses" | Out-Null
+Remove-Tree $work
+New-Dir "$stage\licenses"
 try {
 
-foreach ($exe in $Executables) { Copy-Item "$BuildDir\$exe" $stage }
+# The executables are copied into the staging directory first and checked there, so a rebuild between the check
+# and the copy cannot put an unchecked file into the release.
+foreach ($exe in $Executables) {
+    Copy-To "$BuildDir\$exe" $stage
+    if (-not (Test-Identity "$stage\$exe" $build)) { throw "$exe does not carry build ${build}: rebuild it" }
+}
 # pdfium.dll (PDF documents) comes from the tree the build was configured with (PDFIUM_ROOT,
 # tools\deps\fetch_pdfium.py), with that tree's licences; a release must read PDFs.
 $cache = "$BuildDir\..\..\CMakeCache.txt"
-$pdfiumEntry = Select-String -Path $cache -Pattern '^PDFIUM_ROOT:PATH=(.+)$' | Select-Object -First 1
+$pdfiumEntry = Select-String -LiteralPath $cache -Pattern '^PDFIUM_ROOT:PATH=(.+)$' | Select-Object -First 1
 $pdfiumRoot = if ($pdfiumEntry) { $pdfiumEntry.Matches[0].Groups[1].Value } else { '' }
-if (-not (Test-Path "$BuildDir\pdfium.dll") -or -not $pdfiumRoot -or -not (Test-Path "$pdfiumRoot\licenses")) {
+if (-not (Test-Path -LiteralPath "$BuildDir\pdfium.dll") -or -not $pdfiumRoot -or -not (Test-Path -LiteralPath "$pdfiumRoot\licenses")) {
     throw "no PDFium in this build: run tools\deps\fetch_pdfium.py, configure with PDFIUM_ROOT and rebuild"
 }
 # The DLL staged beside the executables is the one in the tree whose licences are copied: a DLL left from an
 # earlier PDFIUM_ROOT would otherwise ship with the wrong notices.
-if (-not (Test-Path "$pdfiumRoot\bin\pdfium.dll") -or (Get-Sha256 "$BuildDir\pdfium.dll") -ne (Get-Sha256 "$pdfiumRoot\bin\pdfium.dll")) {
+Copy-To "$BuildDir\pdfium.dll" $stage
+if (-not (Test-Path -LiteralPath "$pdfiumRoot\bin\pdfium.dll") -or (Get-Sha256 "$stage\pdfium.dll") -ne (Get-Sha256 "$pdfiumRoot\bin\pdfium.dll")) {
     throw "$BuildDir\pdfium.dll is not $pdfiumRoot\bin\pdfium.dll: rebuild so the apps stage the configured PDFium"
 }
-Copy-Item "$BuildDir\pdfium.dll" $stage
-New-Item -ItemType Directory -Force "$stage\licenses\pdfium" | Out-Null
-Copy-Item "$pdfiumRoot\LICENSE" "$stage\licenses\pdfium\pdfium-binaries-LICENSE.txt"
-Copy-Item "$pdfiumRoot\licenses\*" "$stage\licenses\pdfium"
+New-Dir "$stage\licenses\pdfium"
+Copy-To "$pdfiumRoot\LICENSE" "$stage\licenses\pdfium" 'pdfium-binaries-LICENSE.txt'
+foreach ($licence in Get-ChildItem -LiteralPath "$pdfiumRoot\licenses" -File) { Copy-To $licence.FullName "$stage\licenses\pdfium" }
 $needed = @{}
 $ffmpegDlls = @()
-foreach ($dll in Get-ChildItem "$BuildDir\*.dll" | Where-Object { $_.Name -ne 'pdfium.dll' }) {
+foreach ($dll in Get-ChildItem -LiteralPath $BuildDir -Filter '*.dll' -File | Where-Object { $_.Name -ne 'pdfium.dll' }) {
     $package = $null
     foreach ($pattern in $dllPackages.Keys) { if ($dll.Name -match $pattern) { $package = $dllPackages[$pattern] } }
     if (-not $package) { throw "$($dll.Name) is not covered by THIRD_PARTY_NOTICES.md: add it before shipping" }
     # The licence and source come from the installed vcpkg package: the DLL must be that package's own file.
-    if (-not (Test-Path "$installed\bin\$($dll.Name)") -or (Get-Sha256 $dll.FullName) -ne (Get-Sha256 "$installed\bin\$($dll.Name)")) {
+    Copy-To $dll.FullName $stage
+    if (-not (Test-Path -LiteralPath "$installed\bin\$($dll.Name)") -or (Get-Sha256 "$stage\$($dll.Name)") -ne (Get-Sha256 "$installed\bin\$($dll.Name)")) {
         throw "$($dll.Name) is not the one installed in $installed\bin: rebuild so the apps stage the installed vcpkg tree"
     }
-    Copy-Item $dll.FullName $stage
     $needed[$package] = $true
     if ($package -eq 'ffmpeg') { $ffmpegDlls += $dll.Name }
 }
+# Every DLL a shipped binary imports must ship beside it or belong to Windows: a library the build did not stage
+# (the launcher's libcurl, say) would otherwise leave a release that does not start.
+$system = "$env:SystemRoot\System32"
+foreach ($binary in Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {
+    foreach ($import in Get-PeImports $binary.FullName) {
+        if ((Test-Path -LiteralPath "$stage\$import") -or $import -like 'api-ms-win-*' -or $import -like 'ext-ms-*' -or
+            (Test-Path -LiteralPath "$system\$import")) { continue }
+        throw "$($binary.Name) imports $import, which is neither staged beside it nor a Windows library: rebuild so the apps stage it"
+    }
+}
 foreach ($package in $needed.Keys) {
     $copyright = "$installed\share\$package\copyright"
-    if (-not (Test-Path $copyright)) { throw "no licence for $package at $copyright" }
-    Copy-Item $copyright "$stage\licenses\$($packageLicence[$package])"
+    if (-not (Test-Path -LiteralPath $copyright)) { throw "no licence for $package at $copyright" }
+    Copy-To $copyright "$stage\licenses" $packageLicence[$package]
 }
-foreach ($source in $compiled.Keys) { Copy-Item "$repo\$source" "$stage\licenses\$($compiled[$source])" }
-Copy-Item "$repo\LICENSE" "$stage\LICENSE.txt"
-Copy-Item "$PSScriptRoot\THIRD_PARTY_NOTICES.md" $stage
+foreach ($source in $compiled.Keys) { Copy-To "$repo\$source" "$stage\licenses" $compiled[$source] }
+Copy-To "$repo\LICENSE" $stage 'LICENSE.txt'
+Copy-To "$PSScriptRoot\THIRD_PARTY_NOTICES.md" $stage
 # The maintained chat templates, for --chat-template with artifacts that store a checkpoint's own.
-New-Item -ItemType Directory -Force "$stage\chat_templates" | Out-Null
+New-Dir "$stage\chat_templates"
 foreach ($template in 'qwen3_6.jinja', 'qwen3_8.jinja', 'LICENSE') {
-    Copy-Item "$repo\tools\chat_templates\$template" "$stage\chat_templates"
+    Copy-To "$repo\tools\chat_templates\$template" "$stage\chat_templates"
 }
 # The ablation-sidecar fitter the launcher's Ablation page runs (tools/ablate; Python's own caches left out).
-New-Item -ItemType Directory -Force "$stage\ablate\ablatelib", "$stage\ablate\prompts" | Out-Null
+New-Dir "$stage\ablate\ablatelib"
+New-Dir "$stage\ablate\prompts"
 foreach ($file in 'ablate.py', 'README.md', 'requirements.txt', 'requirements-eval.txt') {
-    Copy-Item "$repo\tools\ablate\$file" "$stage\ablate"
+    Copy-To "$repo\tools\ablate\$file" "$stage\ablate"
 }
-Copy-Item "$repo\tools\ablate\ablatelib\*.py" "$stage\ablate\ablatelib"
+foreach ($file in Get-ChildItem -LiteralPath "$repo\tools\ablate\ablatelib" -Filter '*.py' -File) { Copy-To $file.FullName "$stage\ablate\ablatelib" }
 # The prompt list and the gate's agent contexts the tool ships (their sha256s are pinned in datasets.py and
 # gatedata.py: copied byte for byte).
-Copy-Item "$repo\tools\ablate\prompts\*.txt", "$repo\tools\ablate\prompts\*.json" "$stage\ablate\prompts"
+foreach ($file in Get-ChildItem -LiteralPath "$repo\tools\ablate\prompts" -File | Where-Object { $_.Extension -in '.txt', '.json' }) {
+    Copy-To $file.FullName "$stage\ablate\prompts"
+}
 
 $zip = "$work\$name.zip"
 $outputs = @($zip)
@@ -151,62 +224,98 @@ $outputs = @($zip)
 # FFmpeg's corresponding source: the source release vcpkg built and the port that built it, checked against
 # the dependency build the DLLs came from before anything is published.
 if ($needed['ffmpeg']) {
-    $list = Get-ChildItem "$VcpkgRoot\installed\vcpkg\info\ffmpeg_*_$Triplet.list" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $list = Get-ChildItem -LiteralPath "$VcpkgRoot\installed\vcpkg\info" -Filter "ffmpeg_*_$Triplet.list" -File -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $list -or $list.Name -notmatch '^ffmpeg_([^_]+)_') { throw 'cannot find the installed FFmpeg version' }
-    $version = ($Matches[1] -split '#')[0]  # the upstream version; a port revision follows '#'
-    $recorded = Get-Content $list.FullName
+    $versionParts = $Matches[1] -split '#'
+    $version = $versionParts[0]  # the upstream version; a port revision follows '#'
+    # The source archive's name carries the port revision too: two builds of one upstream version differ in the port
+    # and must not replace each other's published source.
+    $sourceName = if ($versionParts.Count -gt 1 -and $versionParts[1]) { "ffmpeg-$version-r$($versionParts[1])-source" } else { "ffmpeg-$version-source" }
+    $recorded = Get-Content -LiteralPath $list.FullName
     foreach ($dllName in $ffmpegDlls) {
         if ($recorded -notcontains "$Triplet/bin/$dllName") { throw "$dllName is not in the installed FFmpeg package ($($list.Name))" }
     }
-    $tarball = Get-ChildItem "$VcpkgRoot\downloads\ffmpeg-ffmpeg-n$version.tar.*" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $tarball) { throw "FFmpeg $version source not in $VcpkgRoot\downloads: run vcpkg install ffmpeg again" }
     $portDir = "$VcpkgRoot\ports\ffmpeg"
-    $portVersion = (Get-Content -Raw "$portDir\vcpkg.json" | ConvertFrom-Json).version
+    $portVersion = (Get-Content -Raw -LiteralPath "$portDir\vcpkg.json" | ConvertFrom-Json).version
     if ($portVersion -ne $version) { throw "the vcpkg ffmpeg port is $portVersion but $version is installed" }
     # vcpkg recorded the SHA-256 of every port file when it built the package: the port to publish must be that one.
     $abiFile = "$installed\share\ffmpeg\vcpkg_abi_info.txt"
-    if (-not (Test-Path $abiFile)) { throw "no vcpkg build record at ${abiFile}: reinstall ffmpeg" }
+    if (-not (Test-Path -LiteralPath $abiFile)) { throw "no vcpkg build record at ${abiFile}: reinstall ffmpeg" }
     $abi = @{}
-    foreach ($line in Get-Content $abiFile) {
+    foreach ($line in Get-Content -LiteralPath $abiFile) {
         $field = $line.Trim() -split ' ', 2
         if ($field.Count -eq 2) { $abi[$field[0]] = $field[1].Trim() }
     }
-    foreach ($file in Get-ChildItem $portDir -File) {
+    # The files the port is made of: the build recipe and manifest, every patch the build recorded, and whatever else
+    # the port directory holds (each of those must match its recorded hash).
+    foreach ($required in 'portfile.cmake', 'vcpkg.json') {
+        if (-not (Test-Path -LiteralPath "$portDir\$required")) { throw "the vcpkg ffmpeg port lacks $required, which built the installed FFmpeg" }
+        if (-not $abi.ContainsKey($required)) { throw "the vcpkg build record lacks ${required}: reinstall ffmpeg" }
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $portDir -File) {
         if ($abi[$file.Name] -ne (Get-Sha256 $file.FullName).ToLower()) {
             throw "the vcpkg ffmpeg port file $($file.Name) is not the one that built the installed FFmpeg: reinstall ffmpeg"
         }
     }
     foreach ($patch in $abi.Keys | Where-Object { $_ -like '*.patch' }) {
-        if (-not (Test-Path "$portDir\$patch")) { throw "the vcpkg ffmpeg port lacks $patch, which built the installed FFmpeg" }
+        if (-not (Test-Path -LiteralPath "$portDir\$patch")) { throw "the vcpkg ffmpeg port lacks $patch, which built the installed FFmpeg" }
     }
-    $sourceStage = "$work\ffmpeg-$version-source"
-    New-Item -ItemType Directory -Force "$sourceStage\vcpkg-port" | Out-Null
-    Copy-Item $tarball.FullName $sourceStage
-    Copy-Item "$portDir\*" "$sourceStage\vcpkg-port"
-    Copy-Item "$installed\share\ffmpeg\copyright" "$sourceStage\LICENSE.txt"
-    Copy-Item $abiFile "$sourceStage\vcpkg-port\vcpkg_abi_info.txt"
-    $sourceZip = "$work\ffmpeg-$version-source.zip"
-    Compress-Archive -Path $sourceStage -DestinationPath $sourceZip
+    # The source release the port downloads: its portfile names the SHA-512 of that archive, which the cached copy
+    # must have (a partial or replaced download can still carry the right name).
+    if ((Get-Content -Raw -LiteralPath "$portDir\portfile.cmake") -notmatch '(?m)^\s*SHA512\s+([0-9a-fA-F]{128})\s*$') {
+        throw 'the vcpkg ffmpeg portfile records no source SHA512'
+    }
+    $sourceSha = $Matches[1].ToLower()
+    $tarball = Get-ChildItem -LiteralPath "$VcpkgRoot\downloads" -Filter "ffmpeg-ffmpeg-n$version.tar.*" -File -ErrorAction SilentlyContinue |
+        Where-Object { (Get-FileHash -Algorithm SHA512 -LiteralPath $_.FullName).Hash.ToLower() -eq $sourceSha } | Select-Object -First 1
+    if (-not $tarball) { throw "no FFmpeg $version source with the port's SHA512 in $VcpkgRoot\downloads: run vcpkg install ffmpeg again" }
+    $sourceStage = "$work\$sourceName"
+    New-Dir "$sourceStage\vcpkg-port"
+    Copy-To $tarball.FullName $sourceStage
+    foreach ($file in Get-ChildItem -LiteralPath $portDir -File) { Copy-To $file.FullName "$sourceStage\vcpkg-port" }
+    Copy-To "$installed\share\ffmpeg\copyright" $sourceStage 'LICENSE.txt'
+    Copy-To $abiFile "$sourceStage\vcpkg-port" 'vcpkg_abi_info.txt'
+    $sourceZip = "$work\$sourceName.zip"
+    Compress-Directory $sourceStage $sourceZip
     $outputs += $sourceZip
 }
 
-Compress-Archive -Path $stage -DestinationPath $zip
+Compress-Directory $stage $zip
 # The archive must hold every file staged.
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
 try { $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }) } finally { $archive.Dispose() }
-foreach ($file in Get-ChildItem $stage -Recurse -File) {
+foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
     $entry = "$name/" + $file.FullName.Substring($stage.Length + 1).Replace('\', '/')
     if ($entries -notcontains $entry) { throw "$zip lacks $entry" }
 }
 
-# Publish: both archives are complete, so replace the earlier release's.
-foreach ($output in $outputs) {
-    Move-Item -Force $output "$OutDir\$(Split-Path -Leaf $output)"
+# Publish: both archives are complete, so replace the earlier release's. Each earlier file is set aside first and
+# put back if any archive cannot be placed, so the binaries and their source are never left from different releases.
+$replaced = @()
+try {
+    foreach ($output in $outputs) {
+        $destination = "$OutDir\$(Split-Path -Leaf $output)"
+        $backup = $null
+        if (Test-Path -LiteralPath $destination) {
+            $backup = "$work\replaced-$(Split-Path -Leaf $output)"
+            Move-Item -LiteralPath $destination -Destination $backup
+        }
+        $replaced += ,@($destination, $backup)
+        Move-Item -LiteralPath $output -Destination $destination
+    }
+}
+catch {
+    $failure = $_
+    for ($i = $replaced.Count - 1; $i -ge 0; $i--) {
+        $destination, $backup = $replaced[$i]
+        if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }
+        if ($backup -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $destination }
+    }
+    throw $failure
 }
 if ($sourceZip) { "FFmpeg source: $OutDir\$(Split-Path -Leaf $sourceZip)" }
 "Release: $OutDir\$name.zip"
 }
 finally {
-    if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+    Remove-Tree $work
 }

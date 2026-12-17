@@ -78,3 +78,26 @@ def test_source_tree_below_another_repository_is_not_attributed_to_it(tmp_path: 
     identity, _ = stamp(child, tmp_path / "out", None)
     assert identity == "unknown"  # not the enclosing repository's tag
     assert stamp(child, tmp_path / "supplied", "windows-2026.12.12")[0] == "windows-2026.12.12"
+
+
+@pytest.mark.parametrize("tag", ["OFF", "0", "NO", "FALSE"])
+def test_false_like_tag_is_still_the_id(tmp_path: Path, tag: str) -> None:
+    make_repo(tmp_path / "repo", tag=tag)  # CMake would call these strings false in an `if(<variable>)`
+    assert stamp(tmp_path / "repo", tmp_path / "out", None)[0] == tag
+    assert stamp(tmp_path / "repo", tmp_path / "supplied", tag)[0] == tag
+
+
+def test_backslash_in_a_supplied_id_is_a_valid_c_literal(tmp_path: Path) -> None:
+    (tmp_path / "export").mkdir()
+    stamp(tmp_path / "export", tmp_path / "out", "C:\\build\\x\"y")
+    text = (tmp_path / "out" / "generated" / "infernix_build_id.h").read_text(encoding="utf-8")
+    assert '#define INFERNIX_BUILD_ID "C:\\\\build\\\\x\\"y"' in text  # the C literal reads back as C:\build\x"y
+
+
+def test_supplied_id_does_not_hide_a_dirty_product_tree(tmp_path: Path) -> None:
+    make_repo(tmp_path / "repo")
+    (tmp_path / "repo" / "CMakeLists.txt").write_text("project(y)\n", encoding="utf-8")
+    assert stamp(tmp_path / "repo", tmp_path / "out", "windows-2026.12.12")[0] == "windows-2026.12.12-dirty"
+    assert stamp(tmp_path / "repo", tmp_path / "git", None)[0] == "windows-2026.12.11-dirty"
+    # An id that already says so (`git describe --dirty`, the Dockerfile's build argument) is not marked twice.
+    assert stamp(tmp_path / "repo", tmp_path / "twice", "windows-2026.12.11-dirty")[0] == "windows-2026.12.11-dirty"

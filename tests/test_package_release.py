@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import struct
 import subprocess
 import zipfile
 from pathlib import Path
@@ -26,13 +27,38 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def executable(build_id: str) -> bytes:
+def pe_image(imports: list[str], tail: bytes = b"") -> bytes:
+    """A minimal 64-bit PE image whose import table names `imports`, followed by `tail`."""
+    section_rva, section_raw = 0x1000, 0x200
+    names = b"".join(name.encode() + b"\x00" for name in imports)
+    descriptors = (len(imports) + 1) * 20
+    table = bytearray(descriptors)
+    at = descriptors
+    for index, name in enumerate(imports):
+        struct.pack_into("<IIIII", table, index * 20, 0, 0, 0, section_rva + at, 0)
+        at += len(name.encode()) + 1
+    data = bytes(table) + names
+    optional = bytearray(240)
+    struct.pack_into("<H", optional, 0, 0x20B)
+    struct.pack_into("<II", optional, 112 + 8, section_rva, descriptors)  # data directory 1: imports
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
+    section = struct.pack("<8sIIIIIIHHI", b".idata", len(data), section_rva, len(data), section_raw, 0, 0, 0, 0, 0)
+    header = bytearray(b"MZ" + bytes(62)) + b"PE\x00\x00" + coff + bytes(optional) + section
+    struct.pack_into("<I", header, 0x3C, 0x40)
+    return bytes(header).ljust(section_raw, b"\x00") + data + tail
+
+
+def executable(build_id: str, imports: tuple[str, ...] = ("pdfium.dll", "avcodec-62.dll")) -> bytes:
     # The id is a standalone string literal of the executable, between NULs.
-    return b"MZ\x00\x00build {}\x00\x00" + build_id.encode() + b"\x00rest of image\x00"
+    return pe_image(["KERNEL32.dll", *imports], b"\x00build " + build_id.encode() + b"\x00rest of image\x00")
+
+
+FFMPEG_SOURCE = b"ffmpeg source"
 
 
 class Fixture:
-    def __init__(self, base: Path, stamped: str = BUILD_ID, linked: str | None = None) -> None:
+    def __init__(self, base: Path, stamped: str = BUILD_ID, linked: str | None = None,
+                 imports: tuple[str, ...] = ("pdfium.dll", "avcodec-62.dll")) -> None:
         self.base = base
         self.build = base / "build-windows"
         self.apps = self.build / "apps" / "Release"
@@ -45,28 +71,28 @@ class Fixture:
         (self.build / "generated" / "infernix_build_id.h").write_text(
             f'#define INFERNIX_BUILD_ID "{stamped}"\n', encoding="utf-8")
         for exe in ("infernix-serve.exe", "infernix-launcher.exe"):
-            (self.apps / exe).write_bytes(executable(linked or stamped))
+            (self.apps / exe).write_bytes(executable(linked or stamped, imports))
         (self.build / "CMakeCache.txt").write_text(f"PDFIUM_ROOT:PATH={self.pdfium}\n", encoding="utf-8")
         (self.pdfium / "bin").mkdir(parents=True)
         (self.pdfium / "licenses").mkdir()
         (self.pdfium / "LICENSE").write_text("pdfium-binaries\n", encoding="utf-8")
         (self.pdfium / "licenses" / "freetype.txt").write_text("freetype\n", encoding="utf-8")
-        (self.pdfium / "bin" / "pdfium.dll").write_bytes(b"pdfium dll 1")
-        (self.apps / "pdfium.dll").write_bytes(b"pdfium dll 1")
+        (self.pdfium / "bin" / "pdfium.dll").write_bytes(pe_image(["KERNEL32.dll"], b"pdfium dll 1"))
+        (self.apps / "pdfium.dll").write_bytes(pe_image(["KERNEL32.dll"], b"pdfium dll 1"))
         (installed / "bin").mkdir(parents=True)
-        (installed / "bin" / "avcodec-62.dll").write_bytes(b"avcodec dll")
-        (self.apps / "avcodec-62.dll").write_bytes(b"avcodec dll")
+        (installed / "bin" / "avcodec-62.dll").write_bytes(pe_image(["KERNEL32.dll"], b"avcodec dll"))
+        (self.apps / "avcodec-62.dll").write_bytes(pe_image(["KERNEL32.dll"], b"avcodec dll"))
         (installed / "share" / "ffmpeg").mkdir(parents=True)
         (installed / "share" / "ffmpeg" / "copyright").write_text("LGPL\n", encoding="utf-8")
         (self.vcpkg / "installed" / "vcpkg" / "info").mkdir(parents=True)
         (self.vcpkg / "installed" / "vcpkg" / "info" / "ffmpeg_8.1.1_x64-windows.list").write_text(
             "x64-windows/\nx64-windows/bin/\nx64-windows/bin/avcodec-62.dll\n", encoding="utf-8")
         (self.vcpkg / "downloads").mkdir()
-        (self.vcpkg / "downloads" / "ffmpeg-ffmpeg-n8.1.1.tar.xz").write_bytes(b"ffmpeg source")
+        (self.vcpkg / "downloads" / "ffmpeg-ffmpeg-n8.1.1.tar.xz").write_bytes(FFMPEG_SOURCE)
         port = self.vcpkg / "ports" / "ffmpeg"
         port.mkdir(parents=True)
         files = {"vcpkg.json": json.dumps({"name": "ffmpeg", "version": "8.1.1"}).encode(),
-                 "portfile.cmake": b"# build\n", "0001-fix.patch": b"--- a\n+++ b\n"}
+                 "portfile.cmake": ("vcpkg_from_github(\n    SHA512 " + hashlib.sha512(FFMPEG_SOURCE).hexdigest() + "\n)\n").encode(), "0001-fix.patch": b"--- a\n+++ b\n"}
         for name, data in files.items():
             (port / name).write_bytes(data)
         # What vcpkg recorded when it built the package: the hash of each port file, among other inputs.
@@ -145,3 +171,59 @@ def test_a_port_that_differs_from_the_one_that_built_the_dlls_is_rejected(tmp_pa
     (fixture.vcpkg / "ports" / "ffmpeg" / "0001-fix.patch").write_bytes(b"--- changed since the build\n")
     assert fixture.run().returncode != 0
     assert fixture.published() == []
+
+
+def test_a_directory_named_with_wildcard_brackets_is_an_ordinary_directory(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path / "bracket[set]")
+    result = fixture.run()
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert fixture.published() == ["ffmpeg-8.1.1-source.zip", "infernix-2026.12.11-windows-x64.zip"]
+
+
+def test_a_port_without_its_portfile_is_not_published(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path)
+    (fixture.vcpkg / "ports" / "ffmpeg" / "portfile.cmake").unlink()
+    result = fixture.run()
+    assert result.returncode != 0
+    assert "portfile.cmake" in result.stderr + result.stdout
+    assert fixture.published() == []
+
+
+def test_a_cached_source_archive_that_is_not_the_one_the_port_names_is_rejected(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path)
+    (fixture.vcpkg / "downloads" / "ffmpeg-ffmpeg-n8.1.1.tar.xz").write_bytes(FFMPEG_SOURCE[:-3])  # a torn download
+    result = fixture.run()
+    assert result.returncode != 0
+    assert "SHA512" in result.stderr + result.stdout
+    assert fixture.published() == []
+
+
+def test_a_library_the_executables_import_but_the_build_did_not_stage_is_rejected(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path, imports=("pdfium.dll", "avcodec-62.dll", "libcurl.dll"))
+    result = fixture.run()
+    assert result.returncode != 0
+    assert "libcurl.dll" in result.stderr + result.stdout
+    assert fixture.published() == []
+
+
+def test_a_new_port_revision_gets_its_own_source_archive_name(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path)
+    info = fixture.vcpkg / "installed" / "vcpkg" / "info"
+    (info / "ffmpeg_8.1.1_x64-windows.list").rename(info / "ffmpeg_8.1.1#2_x64-windows.list")
+    result = fixture.run()
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert fixture.published() == ["ffmpeg-8.1.1-r2-source.zip", "infernix-2026.12.11-windows-x64.zip"]
+
+
+def test_a_publication_that_cannot_replace_both_archives_restores_the_earlier_release(tmp_path: Path) -> None:
+    fixture = Fixture(tmp_path)
+    fixture.out.mkdir()
+    binary, source = fixture.out / "infernix-2026.12.11-windows-x64.zip", fixture.out / "ffmpeg-8.1.1-source.zip"
+    binary.write_bytes(b"earlier binaries")
+    source.write_bytes(b"earlier source")
+    with open(source, "rb"):  # a reader holding the earlier source archive: Windows refuses to move it away
+        result = fixture.run()
+    assert result.returncode != 0
+    assert binary.read_bytes() == b"earlier binaries"  # not the new binaries beside the old source
+    assert source.read_bytes() == b"earlier source"
+    assert not list(fixture.out.glob(".publishing-*"))

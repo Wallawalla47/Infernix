@@ -653,6 +653,7 @@ int run_tests() {
                  {"prompt = \"x\"\nport = 9000", "unknown option 'port'"},
                  {"prompt = \"x\"\nmax-new = [1, 2]", "'max-new' takes one value, not an array"},
                  {"prompt = \"x\"\n[cli]\nmodel = 1", "'model' takes the artifact path as a string"},
+                 {"model = \"m.infernix\"\nprompt = \"a\\u0000b\"", "contains a NUL character"},
                  {"prompt = \"x\"", "a model path (.infernix or .ninfer) is required"}}) {
             std::string error;
             try {

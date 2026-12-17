@@ -11,6 +11,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -21,7 +22,8 @@ from tools.streaming_http.client import HttpClientError
 
 def load_cli_messages(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
     try:
-        root = json.loads(path.read_text(encoding="utf-8"))
+        # utf-8-sig: a leading byte order mark is accepted, as the native CLI accepts it.
+        root = json.loads(path.read_text(encoding="utf-8-sig"))
     except OSError as error:
         raise RuntimeError(f"failed to read messages file {path}: {error}") from error
     except json.JSONDecodeError as error:
@@ -43,6 +45,9 @@ def load_cli_messages(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
     return root, tools
 
 
+IMAGE_DETAILS = ("auto", "low", "high")  # the values Serve's chat endpoint accepts
+
+
 def _media_source(part: dict[str, Any], kind: str, where: str) -> tuple[str, str | None]:
     direct = part.get(kind)
     if isinstance(direct, str) and direct:
@@ -56,10 +61,44 @@ def _media_source(part: dict[str, Any], kind: str, where: str) -> tuple[str, str
         url = value.get("url")
         if isinstance(url, str) and url:
             detail = value.get("detail") if kind == "image" else None
-            if detail is not None and detail != "auto":
-                raise RuntimeError(f"{where} image detail must be omitted or 'auto'")
+            if detail is not None and detail not in IMAGE_DETAILS:
+                raise RuntimeError(f"{where} image detail must be omitted, 'auto', 'low' or 'high'")
             return url, detail
     raise RuntimeError(f"{where} has no {kind} source")
+
+
+def _sniff_media_type(payload: bytes, kind: str) -> str | None:
+    """The media type of the file's leading bytes, for the few formats recognised without doubt."""
+    if kind == "image":
+        if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if payload.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if payload.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+            return "image/webp"
+    else:
+        if payload[4:8] == b"ftyp":
+            return "video/mp4"
+        if payload.startswith(b"\x1a\x45\xdf\xa3"):
+            return "video/webm"
+    return None
+
+
+def _file_uri_path(uri: str) -> str:
+    """The local path a file URI names (RFC 8089), as the native CLI reads it: this machine's authority only,
+    percent-decoded, and `/C:/dir/file` as the drive path on Windows."""
+    parsed = urlparse(uri)
+    host = parsed.netloc
+    path = unquote(parsed.path)
+    if len(host) == 2 and host[1] == ":" and host[0].isalpha():  # file://C:/dir/file
+        return host + path
+    if host not in ("", "localhost"):
+        raise RuntimeError(f"a file URI must name this machine: {uri}")
+    if len(path) >= 3 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
+        path = path[1:]
+    return path
 
 
 def _as_data_uri(
@@ -68,11 +107,12 @@ def _as_data_uri(
     explicit_media_type: Any,
     media_root: Path,
     where: str,
+    inputs: list[Path] | None = None,
 ) -> str:
     if source.startswith(("http://", "https://", "data:")):
         return source
 
-    raw_path = source[7:] if source.startswith("file://") else source
+    raw_path = _file_uri_path(source) if source.startswith("file://") else source
     path = Path(raw_path)
     if not path.is_absolute():
         path = media_root / path
@@ -80,10 +120,14 @@ def _as_data_uri(
         payload = path.read_bytes()
     except OSError as error:
         raise RuntimeError(f"{where} failed to read media {path}: {error}") from error
+    if inputs is not None:
+        inputs.append(path)
 
     media_type = explicit_media_type if isinstance(explicit_media_type, str) else None
     if not media_type:
         media_type, _ = mimetypes.guess_type(path.name)
+    if not media_type:  # a name without a known extension: the bytes decide, as in the native CLI
+        media_type = _sniff_media_type(payload, kind)
     if not media_type or not media_type.startswith(f"{kind}/"):
         raise RuntimeError(
             f"{where} cannot infer a {kind} media type for {path}; set media_type explicitly"
@@ -97,31 +141,41 @@ def _convert_content_part(
     media_root: Path,
     message_index: int,
     part_index: int,
+    inputs: list[Path] | None = None,
 ) -> dict[str, Any]:
     where = f"message {message_index} content part {part_index}"
     if not isinstance(part, dict):
         raise RuntimeError(f"{where} must be an object")
 
+    # One kind of field per part, as in the native CLI: a caption beside an image would otherwise drop the image.
+    fields = (
+        "text" in part,
+        "image" in part or "image_url" in part,
+        "video" in part or "video_url" in part,
+    )
+    if sum(fields) > 1:
+        raise RuntimeError(f"{where} mixes text, image and video fields")
+
     kind = part.get("type")
     if kind == "text" or "text" in part:
         if not isinstance(part.get("text"), str):
             raise RuntimeError(f"{where} text must be a string")
-        return dict(part)
+        return {**part, "type": "text"}  # Serve requires the type the native CLI infers
 
     if kind in {"image", "image_url"} or "image" in part or "image_url" in part:
-        source, _ = _media_source(part, "image", where)
-        url = _as_data_uri(source, "image", part.get("media_type"), media_root, where)
+        source, detail = _media_source(part, "image", where)
+        url = _as_data_uri(source, "image", part.get("media_type"), media_root, where, inputs)
         result = {
             key: value
             for key, value in part.items()
             if key not in {"type", "image", "image_url", "media_type"}
         }
-        result.update({"type": "image_url", "image_url": {"url": url, "detail": "auto"}})
+        result.update({"type": "image_url", "image_url": {"url": url, "detail": detail or "auto"}})
         return result
 
     if kind in {"video", "video_url"} or "video" in part or "video_url" in part:
         source, _ = _media_source(part, "video", where)
-        url = _as_data_uri(source, "video", part.get("media_type"), media_root, where)
+        url = _as_data_uri(source, "video", part.get("media_type"), media_root, where, inputs)
         result = {
             key: value
             for key, value in part.items()
@@ -133,9 +187,36 @@ def _convert_content_part(
     raise RuntimeError(f"{where} has unsupported type: {kind!r}")
 
 
+def _convert_tool_calls(calls: Any, message_index: int) -> list[dict[str, Any]]:
+    """Native tool history (a flat call, or a nested function; object or string arguments) in the chat wire shape."""
+    if not isinstance(calls, list) or not calls:
+        raise RuntimeError(f"message {message_index} tool_calls must be a non-empty array")
+    converted = []
+    for call_index, call in enumerate(calls):
+        where = f"message {message_index} tool call {call_index}"
+        if not isinstance(call, dict):
+            raise RuntimeError(f"{where} must be an object")
+        function = call["function"] if "function" in call else call
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str) or "arguments" not in function:
+            raise RuntimeError(f"{where} must contain name and arguments")
+        arguments = function["arguments"]
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        elif not isinstance(arguments, str):
+            raise RuntimeError(f"{where} arguments must be an object or JSON string")
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = f"call_{message_index}_{call_index}"  # the chat wire shape requires one
+        converted.append(
+            {"id": call_id, "type": "function", "function": {"name": function["name"], "arguments": arguments}}
+        )
+    return converted
+
+
 def to_openai_messages(
-    messages: list[dict[str, Any]], media_root: Path
+    messages: list[dict[str, Any]], media_root: Path, inputs: list[Path] | None = None
 ) -> list[dict[str, Any]]:
+    """Converts the messages; `inputs` collects the media files read (the output must not overwrite one)."""
     converted: list[dict[str, Any]] = []
     for message_index, message in enumerate(messages):
         item = dict(message)
@@ -144,9 +225,11 @@ def to_openai_messages(
             if not content:
                 raise RuntimeError(f"message {message_index} content array must not be empty")
             item["content"] = [
-                _convert_content_part(part, media_root, message_index, part_index)
+                _convert_content_part(part, media_root, message_index, part_index, inputs)
                 for part_index, part in enumerate(content)
             ]
+        if item.get("tool_calls") is not None:
+            item["tool_calls"] = _convert_tool_calls(item["tool_calls"], message_index)
         converted.append(item)
     return converted
 
@@ -192,14 +275,44 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        if first.exists() and second.exists():
+            return os.path.samefile(first, second)
+    except OSError:
+        pass
+    return first.resolve() == second.resolve()
+
+
+def _write_output(path: Path, text: str) -> None:
+    """Writes through a sibling file, so a failed write leaves an earlier output as it was."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        staging.write_text(text, encoding="utf-8")
+        os.replace(staging, path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
 def main() -> int:
     args = parse_args()
+    # The request and the response carry any language: UTF-8 whatever the locale of a redirected stdout is.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    inputs: list[Path] = [args.messages]
     try:
         messages, tools = load_cli_messages(args.messages)
-        messages = to_openai_messages(messages, args.media_root.resolve())
+        messages = to_openai_messages(messages, args.media_root.resolve(), inputs)
     except RuntimeError as error:
         print(f"send_to_serve: {error}", file=sys.stderr)
         return 2
+    if args.output:
+        for source in inputs:
+            if _same_file(args.output, source):
+                print(f"send_to_serve: --output {args.output} is an input file ({source})", file=sys.stderr)
+                return 2
 
     body: dict[str, Any] = {
         "model": args.model,
@@ -258,8 +371,7 @@ def main() -> int:
         return 1
     output_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(output_text, encoding="utf-8")
+        _write_output(args.output, output_text)
     sys.stdout.write(output_text)
     return 0
 

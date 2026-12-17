@@ -87,6 +87,42 @@ with tempfile.TemporaryDirectory() as name:
     named = verify(directory, [noisy], "--noise-units", "all", "--noise-scale", "0.5")
     check(named.returncode != 0 and "provenance incomplete" not in named.stderr,
           "named noise units and scale were not accepted for an old noisy reference")
+    # DR-783: naming one of the two settings a reference lacks does not stand for the other.
+    only_units = verify(directory, [noisy], "--noise-units", "all")
+    check(only_units.returncode != 0 and "noise scale (provenance incomplete)" in only_units.stderr,
+          f"--noise-units alone was taken for the noise scale too ({only_units.stderr.strip()})")
+    only_scale = verify(directory, [noisy], "--noise-scale", "0.5")
+    check(only_scale.returncode != 0 and "noise units (provenance incomplete)" in only_scale.stderr,
+          f"--noise-scale alone was taken for the noise units too ({only_scale.stderr.strip()})")
+
+    # DR-787: a part written before identities were recorded does not exempt the others from the comparison.
+    legacy = reference(directory, "legacy", manifest)
+    result = verify(directory, [first, legacy, changed])
+    check(result.returncode != 0 and "different artifact files or settings" in result.stderr,
+          f"two conflicting identities passed beside a legacy part ({result.returncode}: {result.stderr.strip()})")
+    result = verify(directory, [first, legacy])
+    check("different artifact files" not in result.stderr, "a legacy part beside one identified part was refused")
+
+    # DR-788: the n-gram volume a reference was scored with must be named again, and be the same file.
+    volume = directory / "tables.ngram"
+    volume.write_bytes(b"abc")
+    volume_identity = {"name": "tables.ngram", "bytes": 3, "modified": volume.stat().st_mtime_ns}
+    with_volume = reference(directory, "with_volume", manifest, identity={**identity, "ngram_volume": volume_identity})
+    without_volume = reference(directory, "without_volume", manifest, identity={**identity, "ngram_volume": None})
+    result = verify(directory, [with_volume])
+    check(result.returncode != 0 and "tables.ngram: pass that file as --ngram-volume" in result.stderr,
+          f"a reference scored with a volume was verified without one ({result.stderr.strip()})")
+    other = directory / "other.ngram"
+    other.write_bytes(b"abcdef")
+    result = verify(directory, [with_volume], "--ngram-volume", str(other))
+    check(result.returncode != 0 and "is not the file the reference was written with" in result.stderr,
+          f"another volume was accepted ({result.stderr.strip()})")
+    result = verify(directory, [without_volume], "--ngram-volume", str(volume))
+    check(result.returncode != 0 and "written without an n-gram volume" in result.stderr,
+          f"a volume was accepted for a reference scored without one ({result.stderr.strip()})")
+    result = verify(directory, [without_volume])
+    check("n-gram volume" not in result.stderr, "a reference without a volume was refused for one")
+
     recorded = reference(directory, "recorded", manifest, noise_seed=5, noise_units=3, noise_scale=0.25)
     result = verify(directory, [recorded])
     check(result.returncode != 0 and "provenance incomplete" not in result.stderr,

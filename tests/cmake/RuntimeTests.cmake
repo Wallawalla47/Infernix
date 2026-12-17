@@ -89,6 +89,10 @@ add_test(NAME infernix_json_schema_oracle_test
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_json_schema.py)
 set_property(TEST infernix_json_schema_oracle_test APPEND PROPERTY LABELS cpu)
 
+add_test(NAME infernix_tokenizer_corpus_test
+  COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_tokenizer_corpus.py)
+set_property(TEST infernix_tokenizer_corpus_test APPEND PROPERTY LABELS cpu)
+
 infernix_add_test(infernix_engine_options_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_options.cpp"
   LIBRARIES infernix_engine infernix_core)

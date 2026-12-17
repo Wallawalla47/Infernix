@@ -1,3 +1,4 @@
+#include "strict_tool_numbers.h"
 #include "infernix_build_id.h"
 #include "answer_sink.h"
 #include "options.h"
@@ -13,6 +14,17 @@
 #include "infernix/engine.h"
 #include "infernix/option_table.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#include <csignal>
+#include <cstdlib>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -284,6 +296,17 @@ void print_generation_summary(const infernix::GenerationResult& result,
 } // namespace
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    // A closed stdout pipe is reported as a failed write (docs/cli.md), not by ending the process.
+    std::signal(SIGPIPE, SIG_IGN);
+#else
+    // The answer is UTF-8: an attached console is switched to it for this run (a redirected stream keeps its bytes
+    // unchanged). The console belongs to the calling shell, so its own code page comes back at exit.
+    static const UINT console_code_page = GetConsoleOutputCP();
+    if (console_code_page != 0 && console_code_page != CP_UTF8 && SetConsoleOutputCP(CP_UTF8)) {
+        std::atexit([] { SetConsoleOutputCP(console_code_page); });
+    }
+#endif
     infernix::cli::Options cli;
     try {
         cli = infernix::cli::parse_options(argc, argv);
@@ -314,6 +337,7 @@ int main(int argc, char** argv) {
     infernix::product::StartupLogRenderer startup_log(logging);
 
     try {
+        if (!cli.messages_path.empty()) { infernix::cli::require_exact_strict_tool_numbers(cli.messages_path.string()); }
         infernix::PromptInput input =
             cli.messages_path.empty()
                 ? infernix::product::prompt_from_text(cli.prompt, cli.enable_thinking)

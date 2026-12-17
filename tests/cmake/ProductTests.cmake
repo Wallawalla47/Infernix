@@ -2,9 +2,19 @@ infernix_add_test(infernix_media_decode_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_decode.cpp"
   LIBRARIES infernix_media_decode)
 
+# PDF render sizing, the page-text policy (RX-567, RX-586).
+infernix_add_test(infernix_media_pdf_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_pdf.cpp"
+  LIBRARIES infernix_media_pdf)
+
 infernix_add_test(infernix_prompt_input_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_input.cpp"
   LIBRARIES infernix_product_prompt_input)
+
+# Data URIs, media-root paths and a loopback HTTP server through media acquisition.
+infernix_add_test(infernix_media_acquire_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_acquire.cpp"
+  LIBRARIES infernix_media_acquire infernix_serve)
 
 infernix_add_test(infernix_pretty_logging_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_pretty_logging.cpp"
@@ -36,6 +46,7 @@ infernix_add_test(infernix_quality_outputs_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_quality_outputs.cpp"
           ${PROJECT_SOURCE_DIR}/apps/perplexity/distribution.cpp
           ${PROJECT_SOURCE_DIR}/apps/perplexity/output_paths.cpp
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/corpus.cpp
   LIBRARIES infernix_core infernix::json)
 
 target_include_directories(infernix_quality_outputs_test PRIVATE
@@ -60,6 +71,11 @@ infernix_add_test(infernix_cli_answer_sink_test CPU
   LIBRARIES infernix_core)
 
 target_include_directories(infernix_cli_answer_sink_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
+
+infernix_add_test(infernix_cli_strict_tool_numbers_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_strict_tool_numbers.cpp"
+  LIBRARIES infernix_grammar infernix::json)
+target_include_directories(infernix_cli_strict_tool_numbers_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
 
 infernix_add_test(infernix_openai_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_schema.cpp"
@@ -152,6 +168,16 @@ infernix_add_test(infernix_console_stats_test CPU
 infernix_add_test(infernix_launcher_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher.cpp"
   LIBRARIES infernix_launcher infernix_option_table)
+# The launcher's persistence, logging, telemetry and argument defects of the 2026-12-16 fix pass.
+infernix_add_test(infernix_launcher_a_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_a.cpp"
+  LIBRARIES infernix_launcher infernix_option_table)
+
+# The launcher's script import, downloads, updates, scan caches, aliases, advice and Ablation setup defects of the
+# 2026-12-16 fix pass (launcher-b).
+infernix_add_test(infernix_launcher_b_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_b.cpp"
+  LIBRARIES infernix_launcher infernix_option_table)
 
 # The launcher's Configure form has a control for every infernix-serve option (it reads the
 # server's option table and the form's option list; nothing is built or run).
@@ -170,6 +196,11 @@ if(TARGET infernix-certify)
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_certify_reference_args.py"
             $<TARGET_FILE:infernix-certify>)
   set_tests_properties(infernix_certify_reference_args_test PROPERTIES TIMEOUT 120 LABELS cpu)
+  # The corpus's documents are not outputs, window selections are checked by every command, decode starts cannot wrap.
+  add_test(NAME infernix_certify_corpus_args_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_certify_corpus_args.py"
+            $<TARGET_FILE:infernix-certify>)
+  set_tests_properties(infernix_certify_corpus_args_test PROPERTIES TIMEOUT 120 LABELS cpu)
 endif()
 
 # A stand-in infernix-serve for the launcher's watchdog and web UI checks (docs/launcher.md).

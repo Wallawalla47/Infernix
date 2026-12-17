@@ -33,7 +33,7 @@ package, under the file name given here.
 
 FFmpeg is used only through its DLLs, unmodified by Infernix, so it can be replaced by another build
 of the same FFmpeg major versions. Its corresponding source is published next to the Infernix
-release as `ffmpeg-<version>-source.zip`: the FFmpeg source release and the vcpkg port (build
+release as `ffmpeg-<version>-source.zip` (`ffmpeg-<version>-r<N>-source.zip` for port revision N): the FFmpeg source release and the vcpkg port (build
 script and patches) that built these DLLs. The FFmpeg source is also available from
 [ffmpeg.org](https://ffmpeg.org/download.html).
 

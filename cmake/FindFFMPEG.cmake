@@ -32,11 +32,27 @@ foreach(_lib IN LISTS _ffmpeg_needed)
   endif()
 endforeach()
 
-if(EXISTS "${FFMPEG_VCPKG_TREE}/include/libavformat/avformat.h")
-  set(_ffmpeg_include "${FFMPEG_VCPKG_TREE}/include")
-else()
-  set(_ffmpeg_include "")
-endif()
+# The runtime DLLs the import libraries load (the vcpkg "static" triplets have none and are not supported: the
+# executables would not start, or would load whatever same-named library the PATH offers).
+foreach(_lib IN LISTS _ffmpeg_needed)
+  file(GLOB _ffmpeg_lib_dll "${FFMPEG_VCPKG_TREE}/bin/${_lib}-*.dll")
+  if(NOT _ffmpeg_lib_dll)
+    set(_ffmpeg_libs_found FALSE)
+    set(_ffmpeg_reason "missing ${_lib}-<version>.dll in ${FFMPEG_VCPKG_TREE}/bin (the executables need the FFmpeg DLLs of this tree)")
+  endif()
+endforeach()
+
+# Every header the sources include (src/media), not only the first one.
+set(_ffmpeg_include "${FFMPEG_VCPKG_TREE}/include")
+foreach(_header
+    libavformat/avformat.h libavcodec/avcodec.h libswscale/swscale.h
+    libavutil/display.h libavutil/error.h libavutil/imgutils.h libavutil/log.h libavutil/pixdesc.h)
+  if(NOT EXISTS "${_ffmpeg_include}/${_header}")
+    set(_ffmpeg_include "")
+    set(_ffmpeg_reason "missing ${_header} in ${FFMPEG_VCPKG_TREE}/include (the vcpkg tree lacks the ffmpeg headers)")
+    break()
+  endif()
+endforeach()
 
 if(NOT _ffmpeg_include OR NOT _ffmpeg_libs_found)
   if(NOT _ffmpeg_reason)

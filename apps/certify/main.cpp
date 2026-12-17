@@ -122,7 +122,8 @@ struct Options {
     std::uint64_t noise_seed   = 0;
     std::uint32_t noise_units  = 0x1FFU; // the operation groups the noise applies to (ops::LosslessNoiseUnit): all
     float noise_scale          = 1.0F;  // its strength
-    bool noise_named           = false; // --noise-units or --noise-scale given (verify of a reference that lacks them)
+    bool noise_units_named     = false; // --noise-units given (verify of a reference that lacks the units)
+    bool noise_scale_named     = false; // --noise-scale given (verify of a reference that lacks the scale)
     std::string kv             = "bf16";
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
     bool reproducible          = false;
@@ -240,11 +241,11 @@ Options parse(int argc, char** argv) {
         } else if (option == "--noise-seed") {
             out.noise_seed = parse_integer<std::uint64_t>(value(), "noise seed");
         } else if (option == "--noise-units") {
-            out.noise_units = parse_noise_units(value());
-            out.noise_named = true;
+            out.noise_units       = parse_noise_units(value());
+            out.noise_units_named = true;
         } else if (option == "--noise-scale") {
-            out.noise_scale = std::stof(std::string(value()));
-            out.noise_named = true;
+            out.noise_scale       = std::stof(std::string(value()));
+            out.noise_scale_named = true;
         } else if (option == "--kv-dtype") {
             out.kv = value();
         } else if (option == "--logits-dtype") {
@@ -364,10 +365,27 @@ double seconds_since(std::chrono::steady_clock::time_point begin) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
 }
 
+// Written beside the final name and renamed over it once flushed and closed without error: a write that fails late
+// (the implicit close flushes the last buffer) leaves no truncated manifest under the final name and is no success.
 void write_json(const std::filesystem::path& path, const json& value) {
-    std::ofstream out(path);
-    if (!out) { throw std::runtime_error("cannot write " + path.string()); }
-    out << value.dump(2) << '\n';
+    std::filesystem::path staging = path;
+    staging += ".tmp";
+    try {
+        {
+            std::ofstream out(staging);
+            if (!out) { throw std::runtime_error("cannot write " + path.string()); }
+            out << value.dump(2) << '\n';
+            out.flush();
+            if (!out) { throw std::runtime_error("cannot write " + path.string()); }
+            out.close();
+            if (out.fail()) { throw std::runtime_error("cannot write " + path.string()); }
+        }
+        std::filesystem::rename(staging, path);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(staging, ignored);
+        throw;
+    }
 }
 
 json read_json(const std::filesystem::path& path) {
@@ -378,7 +396,8 @@ json read_json(const std::filesystem::path& path) {
 
 // The files a command writes from --out, by suffix ("" is --out itself), checked against every input and against each
 // other before the command creates any (RX-72: reference --out naming a --reference part truncated it on opening).
-void refuse_output_collisions(const Options& options, std::initializer_list<const char*> suffixes) {
+void refuse_output_collisions(const Options& options, std::initializer_list<const char*> suffixes,
+                              const certify::Corpus* corpus = nullptr) {
     std::vector<perplexity::NamedPath> outputs;
     for (const char* suffix : suffixes) {
         outputs.push_back({std::string("--out") + (*suffix != '\0' ? std::string(" (") + suffix + ")" : std::string()),
@@ -397,6 +416,12 @@ void refuse_output_collisions(const Options& options, std::initializer_list<cons
     for (const std::filesystem::path& part : options.references) {
         inputs.push_back({"--reference", part});
         inputs.push_back({"--reference's metadata", std::filesystem::path(part.string() + ".json")});
+    }
+    // The set's documents, which the manifest names: an output over one would destroy corpus text after it was read.
+    if (corpus != nullptr) {
+        for (const certify::CorpusDocument& document : corpus->set.documents) {
+            inputs.push_back({"the corpus document " + document.id, document.path});
+        }
     }
     perplexity::refuse_output_collisions(outputs, inputs);
 }
@@ -499,14 +524,28 @@ std::vector<std::filesystem::path> artifact_files(const std::string& artifact) {
 // modification time (a file replaced under its name is another model; one moved or copied to another folder keeps
 // all three) and every setting of the reference Engine that changes its bits. Every part of a reference records it,
 // and a reference's parts must agree on it.
+json file_identity(const std::filesystem::path& file) {
+    return json{{"name", file.filename().string()},
+                {"bytes", std::filesystem::file_size(file)},
+                {"modified", std::filesystem::last_write_time(file).time_since_epoch().count()}};
+}
+
+// An identity as parts compare it: a part written before identities named the n-gram volume has no
+// "ngram_volume", which is the same as one recording none (null).
+json comparable_identity(json identity) {
+    if (identity.is_object() && identity.contains("ngram_volume") && identity.at("ngram_volume").is_null()) {
+        identity.erase("ngram_volume");
+    }
+    return identity;
+}
+
 json reference_identity(const Options& options, const infernix::Engine& engine) {
     json files = json::array();
-    for (const std::filesystem::path& file : artifact_files(options.artifact)) {
-        files.push_back({{"name", file.filename().string()},
-                         {"bytes", std::filesystem::file_size(file)},
-                         {"modified", std::filesystem::last_write_time(file).time_since_epoch().count()}});
-    }
+    for (const std::filesystem::path& file : artifact_files(options.artifact)) { files.push_back(file_identity(file)); }
     return json{{"artifact", files},
+                // The --ngram-volume the reference was scored with (null: none named; the Engine's own default
+                // companion file is not visible here).
+                {"ngram_volume", options.ngram_volume.empty() ? json(nullptr) : file_identity(options.ngram_volume)},
                 {"route", options.design ? "design" : "lossless"},
                 {"kv_dtype", options.design ? options.kv : std::string("bf16")},
                 {"logits_dtype", options.logits},
@@ -537,9 +576,7 @@ std::vector<json> reference_metadata(const Options& options) {
     for (const std::filesystem::path& path : options.references) {
         metas.push_back(read_json(std::filesystem::path(path.string() + ".json")));
     }
-    bool identified = true;
     for (std::size_t i = 0; i < metas.size(); ++i) {
-        identified = identified && metas[i].contains("identity");
         if (recorded_settings(metas[i]) != recorded_settings(metas.front())) {
             throw std::runtime_error("reference parts " + options.references.front().string() + " and " +
                                      options.references[i].string() + " were written from different artifacts or "
@@ -547,18 +584,29 @@ std::vector<json> reference_metadata(const Options& options) {
                                      recorded_settings(metas[i]).dump());
         }
     }
-    for (std::size_t i = 1; identified && i < metas.size(); ++i) {
-        if (metas[i].at("identity") != metas.front().at("identity")) {
-            throw std::runtime_error("reference parts " + options.references.front().string() + " and " +
+    // A part written before identities were recorded does not exempt the others: every part that has one is compared
+    // with the first that has one.
+    std::size_t first_identified = metas.size();
+    bool identified              = true;
+    for (std::size_t i = 0; i < metas.size(); ++i) {
+        if (!metas[i].contains("identity")) {
+            identified = false;
+            continue;
+        }
+        if (first_identified == metas.size()) {
+            first_identified = i;
+        } else if (comparable_identity(metas[i].at("identity")) !=
+                   comparable_identity(metas[first_identified].at("identity"))) {
+            throw std::runtime_error("reference parts " + options.references[first_identified].string() + " and " +
                                      options.references[i].string() + " were written from different artifact files "
-                                     "or settings: " + metas.front().at("identity").dump() + " against " +
+                                     "or settings: " + metas[first_identified].at("identity").dump() + " against " +
                                      metas[i].at("identity").dump());
         }
     }
     if (!identified && metas.size() > 1) {
         std::cerr << "note: reference parts without a recorded identity (written before 2026-12-14): their parts "
                      "agree on artifact file name, route, KV and logits types, noise seed and prefill signature; "
-                     "artifact file sizes and noise units and scale are not recorded (provenance incomplete)\n";
+                     "artifact file sizes and noise units and scale are not recorded for them (provenance incomplete)\n";
     }
     return metas;
 }
@@ -650,6 +698,22 @@ bool selected(const Options& options, std::uint32_t window) {
            std::find(options.windows.begin(), options.windows.end(), window) != options.windows.end();
 }
 
+// Every requested window must be one of the set's, and the set must have one (candidates RX-177: a window past the
+// set compared nothing and passed; reference, prefill, decode and capture published such an empty run as a success).
+// Checked before the Engine loads.
+void require_windows(const Options& options, const certify::Corpus& corpus) {
+    if (corpus.set.documents.empty()) {
+        throw std::invalid_argument("set " + corpus.set.name + " has no documents");
+    }
+    for (const std::uint32_t index : options.windows) {
+        if (index >= corpus.set.documents.size()) {
+            throw std::invalid_argument("--windows " + std::to_string(index) + " is not a window of set " +
+                                        corpus.set.name + " (" + std::to_string(corpus.set.documents.size()) +
+                                        " windows)");
+        }
+    }
+}
+
 // One row per compared position: the arm's per-position output tools/quality/iqs.py reads. The arm's metadata (its
 // row count) is written only after finish() has the rows on disk, and a stale one is removed when the rows start: a
 // write that fails or a rerun cut short leaves rows without metadata, which iqs.py refuses (candidates RX-75: the
@@ -698,8 +762,9 @@ int run_reference(const Options& options) {
     if (!options.references.empty() && !options.design) {
         throw std::invalid_argument("reference --reference compares a design reference: add --design");
     }
-    refuse_output_collisions(options, {"", ".json", ".compare.json", ".compare.positions.csv"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
+    refuse_output_collisions(options, {"", ".json", ".compare.json", ".compare.positions.csv"}, &corpus);
+    require_windows(options, corpus);
     const auto started           = std::chrono::steady_clock::now();
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
     // The identity of what is scored, taken before any scoring.
@@ -797,26 +862,43 @@ int run_verify(Options options) {
     options.noise_seed = meta.at("noise_seed").get<std::uint64_t>();
     options.expert_a4_activations = meta.value("expert_a4_activations", false);
     // The noise's groups and strength (candidates RX-174): a reference records them since 2026-12-14. A noisy one
-    // written before cannot say which it used, so the invocation must name them.
-    if (meta.contains("noise_units") && meta.contains("noise_scale")) {
+    // written before cannot say which it used, so the invocation must name each one the reference lacks (naming one
+    // does not stand for the other, DR-783).
+    if (meta.contains("noise_units")) {
         options.noise_units = meta.at("noise_units").get<std::uint32_t>();
-        options.noise_scale = meta.at("noise_scale").get<float>();
-    } else if (options.noise_seed != 0 && !options.noise_named) {
+    } else if (options.noise_seed != 0 && !options.noise_units_named) {
         throw std::invalid_argument("the reference records noise seed " + std::to_string(options.noise_seed) +
-                                    " but not its noise units or scale (provenance incomplete): pass the "
-                                    "--noise-units and --noise-scale it was written with");
+                                    " but not its noise units (provenance incomplete): pass the --noise-units it "
+                                    "was written with");
+    }
+    if (meta.contains("noise_scale")) {
+        options.noise_scale = meta.at("noise_scale").get<float>();
+    } else if (options.noise_seed != 0 && !options.noise_scale_named) {
+        throw std::invalid_argument("the reference records noise seed " + std::to_string(options.noise_seed) +
+                                    " but not its noise scale (provenance incomplete): pass the --noise-scale it "
+                                    "was written with");
+    }
+    // The n-gram volume a reference was scored with (candidates DR-788): the same file must be named again.
+    if (meta.contains("identity") && meta.at("identity").contains("ngram_volume")) {
+        const json& recorded = meta.at("identity").at("ngram_volume");
+        if (recorded.is_null() && !options.ngram_volume.empty()) {
+            throw std::invalid_argument("the reference was written without an n-gram volume: drop --ngram-volume");
+        }
+        if (!recorded.is_null()) {
+            if (options.ngram_volume.empty()) {
+                throw std::invalid_argument("the reference was written with n-gram volume " +
+                                            recorded.value("name", std::string()) + ": pass that file as --ngram-volume");
+            }
+            if (file_identity(options.ngram_volume) != recorded) {
+                throw std::invalid_argument("--ngram-volume " + options.ngram_volume + " is not the file the reference was "
+                                            "written with: " + recorded.dump());
+            }
+        }
     }
     if (options.windows.empty()) { options.windows = {0}; }
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
-    // Every requested window must be one of the set's (candidates RX-177: a window past the set compared nothing and
-    // passed), checked before the Engine loads.
-    for (const std::uint32_t index : options.windows) {
-        if (index >= corpus.set.documents.size()) {
-            throw std::invalid_argument("--windows " + std::to_string(index) + " is not a window of set " +
-                                        corpus.set.name + " (" + std::to_string(corpus.set.documents.size()) +
-                                        " windows)");
-        }
-    }
+    // Checked before the Engine loads.
+    require_windows(options, corpus);
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     // A stored window whose text or tokenizer changed fails here, before any scoring.
@@ -853,8 +935,9 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
                                     std::to_string(every) + ": --tokens must exceed --every");
     }
     if (options.out.empty()) { throw std::invalid_argument("capture needs --out"); }
-    refuse_output_collisions(options, {".f32", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
+    refuse_output_collisions(options, {".f32", ".json"}, &corpus);
+    require_windows(options, corpus);
     Options exact                = options;
     exact.design                 = false;
     infernix::Engine engine(reference_engine(exact, std::max(tokens, 2U)));
@@ -865,6 +948,12 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
                                         std::to_string(window.tokens.size()) + " tokens, fewer than --tokens " +
                                         std::to_string(tokens));
         }
+    }
+    // An earlier capture's metadata must not outlive the logits it described: a run cut short after this point leaves
+    // rows without metadata (which certify.py refuses), never a new partial file beside an old run's manifest (DR-454).
+    {
+        std::error_code ignored;
+        std::filesystem::remove(std::filesystem::path(options.out.string() + ".json"), ignored);
     }
     std::ofstream logits_out(std::filesystem::path(options.out.string() + ".f32"), std::ios::binary | std::ios::trunc);
     if (!logits_out) { throw std::runtime_error("cannot write " + options.out.string() + ".f32"); }
@@ -906,8 +995,8 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
 // compute every position.
 int run_mask(const Options& options) {
     if (options.out.empty()) { throw std::invalid_argument("mask needs --out"); }
-    refuse_output_collisions(options, {""});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
+    refuse_output_collisions(options, {""}, &corpus);
     Options exact                = options;
     exact.design                 = false;
     infernix::Engine engine(reference_engine(exact, 128U)); // only its tokenizer is used: the smallest chunk
@@ -938,8 +1027,9 @@ int run_mask(const Options& options) {
 
 int run_prefill(const Options& options) {
     if (options.out.empty() || options.references.empty()) { throw std::invalid_argument("prefill needs --reference and --out"); }
-    refuse_output_collisions(options, {".positions.csv", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
+    refuse_output_collisions(options, {".positions.csv", ".json"}, &corpus);
+    require_windows(options, corpus);
     const auto started           = std::chrono::steady_clock::now();
     infernix::EngineOptions engine_options;
     if (options.lossless) {
@@ -1006,9 +1096,13 @@ struct Segment {
 
 int run_decode(const Options& options) {
     if (options.out.empty() || options.references.empty()) { throw std::invalid_argument("decode needs --reference and --out"); }
-    refuse_output_collisions(options, {".positions.csv", ".json"});
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
+    refuse_output_collisions(options, {".positions.csv", ".json"}, &corpus);
+    require_windows(options, corpus);
     const std::uint32_t forced   = corpus.set.decode_tokens;
+    if (forced == 0 || corpus.set.decode_starts.empty()) {
+        throw std::invalid_argument("set " + corpus.set.name + " forces no decode token (decode_tokens and decode_starts)");
+    }
     if (forced > infernix::kMaximumConstraintSteps) { throw std::runtime_error("decode_tokens exceeds the constraint step limit"); }
     const auto started = std::chrono::steady_clock::now();
     infernix::EngineOptions engine_options;
@@ -1061,6 +1155,10 @@ int run_decode(const Options& options) {
                                      options.prefix_reuse);
     };
 
+    // The warm prefix every segment of a window can reuse: starts are in any order, so the earliest one bounds it, and
+    // it is recorded beside the configured depth.
+    const std::uint32_t warm_applied = std::min<std::uint32_t>(
+        options.warm_tokens, *std::min_element(corpus.set.decode_starts.begin(), corpus.set.decode_starts.end()));
     std::vector<std::optional<infernix::GenerationResult>> results(segments.size());
     if (!options.prefix_reuse) {
         // Rolling lanes: `concurrency` requests in flight, each lane taking the next segment.
@@ -1094,7 +1192,7 @@ int run_decode(const Options& options) {
             warm.execution.sampling.temperature    = 0.0F;
             warm.execution.allow_prefix_reuse      = true;
             warm.stop.include_model_defaults       = false;
-            const std::uint32_t warm_tokens = std::min<std::uint32_t>(options.warm_tokens, corpus.set.decode_starts.front());
+            const std::uint32_t warm_tokens = warm_applied;
             (void)engine.generate(engine.prepare_tokens(std::vector<TokenId>(windows[w].tokens.begin(),
                                                                              windows[w].tokens.begin() + warm_tokens),
                                                         true),
@@ -1159,6 +1257,7 @@ int run_decode(const Options& options) {
     meta["draft_model"]          = options.speculative.draft_model.string();
     meta["prefix_reuse"]         = options.prefix_reuse;
     meta["warm_tokens"]          = options.prefix_reuse ? options.warm_tokens : 0;
+    meta["warm_tokens_applied"]  = options.prefix_reuse ? warm_applied : 0;
     meta["kv_tokens"]            = options.kv_tokens;
     meta["decode_starts"]        = corpus.set.decode_starts;
     meta["decode_tokens"]        = forced;

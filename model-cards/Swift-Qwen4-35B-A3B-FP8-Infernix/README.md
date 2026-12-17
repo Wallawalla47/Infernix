@@ -85,7 +85,7 @@ the artifact is bound to Qwen's FP8 volume, and any of the published Qwen4-35B-A
 |---|---|---:|---|
 | **Qwen FP8**, one BF16 scale for the table: the table this checkpoint stores, word for word (recommended; the artifact is bound to it) | `Qwen4-35B-A3B-FP8-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-FP8-Infernix/blob/main/Qwen4-35B-A3B-FP8-Infernix.ngram) |
 | **BF16 P12**: Qwen's unquantized BF16 table, every value bit for bit, packed losslessly into 12 bits | `Qwen4-35B-A3B-BF16-P12.ngram` | 34,493,411,328 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix/blob/main/Qwen4-35B-A3B-BF16-P12.ngram) |
-| **RadixArk FP8**: RadixArk's re-quantization of the BF16 table (NVIDIA's NVFP4 checkpoint stores the same table, byte for byte) | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) |
+| **RadixArk FP8**: RadixArk's re-quantization of the BF16 table (NVIDIA's NVFP4 checkpoint stores the same table, byte for byte) | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/blob/main/Qwen4-35B-A3B-NVFP4-Infernix.ngram) |
 
 If you already run Qwen4-35B-A3B-FP8-Infernix, its volume is the one to give this artifact. I checked this artifact
 with the Qwen FP8 volume only; the other two were measured on the base model's artifacts, where they scored the same.

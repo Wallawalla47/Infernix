@@ -41,7 +41,8 @@ before 13.4 are untested, and a miscompiled build need not announce itself. The 
 the nvcc version beside the build id (`build <id> (CUDA 13.4.x)`). The build id is `INFERNIX_BUILD_ID` when that
 environment variable is set and non-empty (the `Dockerfile` takes it as a build argument), otherwise `git describe`
 when the source directory is itself the top of a Git worktree (a tree extracted below another repository is not
-attributed to it), otherwise `unknown`, which `packaging/windows/package_release.ps1` refuses to ship.
+attributed to it), otherwise `unknown`; in a Git worktree either id gets `-dirty` when product sources differ from HEAD. `unknown`
+is refused by `packaging/windows/package_release.ps1`.
 `build_native.bat` keeps `build-windows` on Ninja Multi-Config and deletes a tree configured with any other
 generator, plain Ninja included. Later toolkits pass the gate but
 are not validated: CUDA 13.5's release notes name no `sm_120` code-generation change. Moving to a new toolkit first checks the

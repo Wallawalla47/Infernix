@@ -89,7 +89,8 @@ Corpus load_corpus(const std::filesystem::path& manifest, const std::string& set
     out.set.decode_tokens     = set.at("decode_tokens").get<std::uint32_t>();
     out.set.decode_starts     = set.at("decode_starts").get<std::vector<std::uint32_t>>();
     for (const std::uint32_t start : out.set.decode_starts) {
-        if (start == 0 || start + out.set.decode_tokens > out.set.window_tokens) {
+        // In 64 bits: a start near 2^32 would wrap the 32-bit sum and pass.
+        if (start == 0 || std::uint64_t{start} + out.set.decode_tokens > out.set.window_tokens) {
             throw std::runtime_error("decode start " + std::to_string(start) + " leaves no room in the window");
         }
     }
