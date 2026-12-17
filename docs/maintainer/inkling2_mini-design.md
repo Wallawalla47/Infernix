@@ -756,7 +756,7 @@ arithmetic at a 128-value row:
 | `fp8` | 128 + 2 B | E4M3 codes, one FP16 scale for the row of 128 (`fp8_e4m3_row_codec.cuh`'s rule at 128) | built |
 | `nvfp4` | 64 + 8 B | E2M1 codes, an E4M3 scale per 16 by the five-target least-error rule (`nvfp4_group16_codec.cuh`'s) | built |
 | `k8v4` | K 128 + 2, V 64 + 8 B | `fp8` keys, `nvfp4` values | built |
-| `vq2` | 32 + 2 B | the rotated row y = 2^-3 H128 x (H4 over a lane's 4 values, then H32 over the lanes), 16 words of 8 as 16-bit codes of `vq2_codec.cuh`'s 512 patterns (σ over 128, the first nearest pattern: each lane of a pair searches 256, ties to the lower), S = fp16_rn(Σy² / Σyc) | built |
+| `vq2` | 32 + 2 B | the rotated row y = 2^-3 H128 x (H4 over a lane's 4 values, then H32 over the lanes), 16 words of 8 as 16-bit codes of `vq2_codec.cuh`'s 512 patterns (σ over 128, the first nearest pattern in the encoders' scan order: each lane of a pair searches 256 positions, ties to the lower), S = fp16_rn(Σy² / Σyc) | built |
 | `k4v2` | K 64 + 2, V 32 + 2 B | `q4_lloyd_codec.cuh`'s 4-bit Lloyd-Max levels of the rotated key row, `vq2` values | built |
 
 The represented values every route reads are K = bf16_rn(code value × scale) and V = fp16_rn(code value × scale), each

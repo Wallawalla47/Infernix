@@ -298,15 +298,16 @@ void rotated_encode(Form form, const float* x, std::uint8_t* codes, std::uint8_t
             const bool odd = (std::popcount(negative) & 1) != 0;
             int best_p     = 0;
             float best     = std::numeric_limits<float>::infinity();
-            for (int p = 0; p < 512; ++p) {
+            for (const int p : infernix::test::vq::scan_order()) { // ties go to the first in the encoders' order
                 const float d = infernix::test::vq::vq2_distance(A, odd, p);
                 if (d < best) { best = d, best_p = p; }
             }
             unsigned code = 0;
             for (int j = 0; j < 8; ++j) { c[8 * w + j] = 0.0F; }
             if (sigma > 0.0F) {
-                unsigned sign = negative;
-                if (odd) {
+                // The pattern's own negative entries count in the parity and the signs (DR-501).
+                unsigned sign = negative ^ infernix::test::vq::pattern_sign(best_p);
+                if (std::popcount(sign) & 1) {
                     int flip = 0;
                     float m  = rounded_product(A[0], infernix::test::vq::codebook(best_p, 0));
                     for (int j = 1; j < 8; ++j) {

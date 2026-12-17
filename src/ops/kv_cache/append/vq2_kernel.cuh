@@ -45,8 +45,11 @@ struct KVCacheVqWindowTarget {
     const std::int32_t* slots  = nullptr;
 };
 
-// The encoder's FP32 codebook (a warp reads one pattern per step as two float4 broadcasts) and
-// each pattern's exact squared norm.
+// The encoder's patterns in its scan order (kKVCacheVq2EncoderTables, DR-501), by position q: FP32 magnitudes (a warp
+// reads one pattern per step as two float4 broadcasts) and the exact squared norm. Position q's pattern has an odd count
+// of negative entries iff kv_cache_vq2_position_odd(q): a word's parity against it is its own parity xor that. The
+// sign masks and table indices are read from g_kv_cache_vq2_encoder once a word, when its code is written (staging
+// them cost every CTA two more loads a pattern).
 struct KVCacheVqCodebookShared {
     __align__(16) float codebook[kKVCacheVq2Patterns * 8];
     float norm[kKVCacheVq2Patterns];
@@ -70,7 +73,7 @@ struct KVCacheVqBlockShared {
 // (the values are integers, so every product and sum is exact and equals the integer norm).
 __device__ __forceinline__ void kv_cache_vq2_stage_encoder_codebook_f32(KVCacheVqCodebookShared& book,
                                                                         int thread, int threads) {
-    const auto* table = reinterpret_cast<const float4*>(g_kv_cache_vq2_codebook_f32);
+    const auto* table = reinterpret_cast<const float4*>(g_kv_cache_vq2_encoder.magnitude);
     auto* staged      = reinterpret_cast<float4*>(book.codebook);
     for (int p = thread; p < kKVCacheVq2Patterns; p += threads) {
         const float4 lo   = table[2 * p];
@@ -134,11 +137,16 @@ __device__ __forceinline__ void kv_cache_vq2_word_magnitudes(const KVCacheVqRowS
     }
 }
 
-// The first nearest of patterns [first, first + Count) (strict <: the smallest index on ties).
+// The first nearest of scan positions [first, first + Count) (strict <: the smallest position on ties), within one
+// scan block. The range's even-parity patterns come first (DR-501), so a pattern's parity is one compare of its index
+// with their count, taken once for the range.
 template <int Count>
 __device__ __forceinline__ void kv_cache_vq2_scan(const KVCacheVqCodebookShared& book,
                                                   const float (&A)[8], bool odd, int first,
                                                   float& best, int& best_p) {
+    static_assert(kKVCacheVq2ScanBlock % Count == 0, "a scan range lies within one block");
+    const int evens = min(Count, max(0, kv_cache_vq2_block_evens(first / kKVCacheVq2ScanBlock) -
+                                            first % kKVCacheVq2ScanBlock));
     best   = 3.402823466e38f;
     best_p = first;
 #pragma unroll 4
@@ -149,7 +157,7 @@ __device__ __forceinline__ void kv_cache_vq2_scan(const KVCacheVqCodebookShared&
             *reinterpret_cast<const float4*>(&book.codebook[8 * p]);
         *reinterpret_cast<float4*>(&pattern[4]) =
             *reinterpret_cast<const float4*>(&book.codebook[8 * p + 4]);
-        const float d = kv_cache_vq2_pattern_distance(A, odd, pattern, book.norm[p]);
+        const float d = kv_cache_vq2_pattern_distance(A, odd != (i >= evens), pattern, book.norm[p]);
         if (d < best) {
             best   = d;
             best_p = p;
@@ -157,7 +165,7 @@ __device__ __forceinline__ void kv_cache_vq2_scan(const KVCacheVqCodebookShared&
     }
 }
 
-// Word `lane`'s code for pattern p into row.code_words; returns sum(y * c) over the word.
+// Word `lane`'s code for the pattern at scan position p into row.code_words; returns sum(y * c) over the word.
 __device__ __forceinline__ float kv_cache_vq2_finish_word(const KVCacheVqCodebookShared& book,
                                                           KVCacheVqRowShared& row, int lane,
                                                           float sigma, const float (&A)[8],
@@ -166,7 +174,8 @@ __device__ __forceinline__ float kv_cache_vq2_finish_word(const KVCacheVqCodeboo
     std::uint32_t code = 0;
     float dot          = 0.0f;
     if (sigma > 0.0f) {
-        code = kv_cache_vq2_word_code(A, negative, p, &book.codebook[8 * p], c);
+        code = kv_cache_vq2_word_code(A, negative, __ldg(&g_kv_cache_vq2_encoder.pattern[p]), &book.codebook[8 * p],
+                                      __ldg(&g_kv_cache_vq2_encoder.sign[p]), c);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             dot = __fmaf_rn(row.y[8 * lane + j], static_cast<float>(c[j]), dot);
@@ -499,7 +508,7 @@ enum class KVCacheVqSliceParity { Even, Odd, Mixed };
 
 // kv_cache_vq2_pattern_distance for two words at once (components x and y): the same operations
 // in the same order per component. Even skips the minimum it does not use; Mixed selects by
-// `odd_x` / `odd_y`.
+// `odd_x` / `odd_y`. The parities are the words' against the pattern (odd(p) of the codec contract).
 template <KVCacheVqSliceParity Parity>
 __device__ __forceinline__ float2 kv_cache_vq2_pattern_distance2(const float2 (&A)[8], bool odd_x,
                                                                  bool odd_y, const float* pattern,
@@ -553,36 +562,21 @@ __device__ __forceinline__ int kv_cache_vq_split_word(const KVCacheVqSplitShared
     return id;
 }
 
-// One warp's unit: list positions first + lane and first + 32 + lane over patterns
-// [begin, begin + count). Writes each word's first nearest pattern of the range (with split > 1,
-// also its distance; kKVCacheVqSplitFar and `begin` when no distance is below it, as the
-// per-pattern scan's initial best).
-template <KVCacheVqSliceParity Parity>
-__device__ __forceinline__ void kv_cache_vq_split_scan(KVCacheVqSplitShared& s, int n_even, int words,
-                                                       int first, int begin, int count, int split,
-                                                       int range, int lane) {
-    const int position[2] = {first + lane, first + 32 + lane};
-    float a[8], b[8];
-    bool odd_a = false, odd_b = false;
-    const int id_a = kv_cache_vq_split_word(s, n_even, words, position[0], a, odd_a);
-    const int id_b = kv_cache_vq_split_word(s, n_even, words, position[1], b, odd_b);
-    float2 A[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) A[j] = make_float2(a[j], b[j]);
-
-    float2 best    = make_float2(kKVCacheVqSplitFar, kKVCacheVqSplitFar);
-    int chunk_a    = 0;
-    int chunk_b    = 0;
-    const int last = count / kKVCacheVqSplitChunk;
-    for (int c = 0; c < last; ++c) {
+// Chunks [c0, c1) of a warp's scan from scan position `begin`, every pattern of the run with the same parity against
+// each word: `odd_a` / `odd_b` are the words' parities against the run's patterns (Even and Odd ignore them).
+// Updates the least distances and their first chunks (strict <).
+template <KVCacheVqSliceParity P>
+__device__ __forceinline__ void kv_cache_vq_split_run(const KVCacheVqSplitShared& s, const float2 (&A)[8], bool odd_a,
+                                                      bool odd_b, int begin, int c0, int c1, float2& best,
+                                                      int& chunk_a, int& chunk_b) {
+    for (int c = c0; c < c1; ++c) {
         float2 low = make_float2(kKVCacheVqSplitFar, kKVCacheVqSplitFar);
 #pragma unroll
         for (int i = 0; i < kKVCacheVqSplitChunk; ++i) {
-            const int p = begin + c * kKVCacheVqSplitChunk + i;
+            const int q = begin + c * kKVCacheVqSplitChunk + i;
             float pattern[8];
-            kv_cache_vq2_load_pattern(s.book, p, pattern);
-            const float2 d =
-                kv_cache_vq2_pattern_distance2<Parity>(A, odd_a, odd_b, pattern, s.book.norm[p]);
+            kv_cache_vq2_load_pattern(s.book, q, pattern);
+            const float2 d = kv_cache_vq2_pattern_distance2<P>(A, odd_a, odd_b, pattern, s.book.norm[q]);
             low.x = fminf(low.x, d.x);
             low.y = fminf(low.y, d.y);
         }
@@ -595,8 +589,94 @@ __device__ __forceinline__ void kv_cache_vq_split_scan(KVCacheVqSplitShared& s, 
             chunk_b = c;
         }
     }
+}
 
-    const auto settle = [&](int id, int k, const float (&A1)[8], bool odd, float distance, int chunk) {
+// A block's even patterns fill whole chunks except in the last block, whose chunk across its even/odd boundary starts
+// at scan position kKVCacheVqSplitCross.
+static_assert(kKVCacheVq2BlockEvens % 4 == 0 && kKVCacheVq2ScanBlock % 4 == 0, "4-pattern chunks");
+inline constexpr bool kKVCacheVqSplitHasCross = kKVCacheVq2LastBlockEvens % 4 != 0;
+inline constexpr int kKVCacheVqSplitCross =
+    (kKVCacheVq2ScanBlocks - 1) * kKVCacheVq2ScanBlock + kKVCacheVq2LastBlockEvens / 4 * 4;
+
+// The chunk across the last block's even/odd boundary, chunk c of the unit: each pattern's parity from its position,
+// one pattern a step (one chunk in the whole scan; a small loop body). The words' own parities `odd_a` / `odd_b`.
+__device__ __forceinline__ void kv_cache_vq_split_cross(const KVCacheVqSplitShared& s, const float2 (&A)[8],
+                                                        bool odd_a, bool odd_b, int c, float2& best, int& chunk_a,
+                                                        int& chunk_b) {
+    float2 low = make_float2(kKVCacheVqSplitFar, kKVCacheVqSplitFar);
+#pragma unroll 1
+    for (int i = 0; i < kKVCacheVqSplitChunk; ++i) {
+        const int q      = kKVCacheVqSplitCross + i;
+        const bool odd_q = kv_cache_vq2_position_odd(q);
+        float pattern[8];
+        kv_cache_vq2_load_pattern(s.book, q, pattern);
+        const float2 d = kv_cache_vq2_pattern_distance2<KVCacheVqSliceParity::Mixed>(A, odd_a != odd_q, odd_b != odd_q,
+                                                                                    pattern, s.book.norm[q]);
+        low.x = fminf(low.x, d.x);
+        low.y = fminf(low.y, d.y);
+    }
+    if (low.x < best.x) {
+        best.x  = low.x;
+        chunk_a = c;
+    }
+    if (low.y < best.y) {
+        best.y  = low.y;
+        chunk_b = c;
+    }
+}
+// One warp's unit: list positions first + lane and first + 32 + lane over scan positions
+// [begin, begin + count). Writes each word's first nearest pattern of the range (with split > 1,
+// also its distance; kKVCacheVqSplitFar and `begin` when no distance is below it, as the
+// per-pattern scan's initial best). `slice`: the words' parities (Even, Odd or Mixed).
+__device__ __forceinline__ void kv_cache_vq_split_scan(KVCacheVqSplitShared& s, KVCacheVqSliceParity slice,
+                                                       int n_even, int words, int first, int begin, int count,
+                                                       int split, int range, int lane) {
+    const int position[2] = {first + lane, first + 32 + lane};
+    float a[8], b[8];
+    bool odd_a = false, odd_b = false;
+    const int id_a = kv_cache_vq_split_word(s, n_even, words, position[0], a, odd_a);
+    const int id_b = kv_cache_vq_split_word(s, n_even, words, position[1], b, odd_b);
+    float2 A[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) A[j] = make_float2(a[j], b[j]);
+
+    float2 best    = make_float2(kKVCacheVqSplitFar, kKVCacheVqSplitFar);
+    int chunk_a    = 0;
+    int chunk_b    = 0;
+    // The scan's runs (DR-501): in each block of the range, its even-parity chunks (the words' own parities), the
+    // last block's chunk across its boundary (per pattern), then its odd-parity chunks (the parities flipped: Even and
+    // Odd swap, Mixed negates both words'). Chunks stay in scan order, so strict < keeps the first nearest. One loop
+    // over the runs, so each distance variant's loop is compiled once (as many loop bodies as the scan without parity
+    // runs had), and every run takes its parities once.
+    const KVCacheVqSliceParity flipped = slice == KVCacheVqSliceParity::Even  ? KVCacheVqSliceParity::Odd
+                                         : slice == KVCacheVqSliceParity::Odd ? KVCacheVqSliceParity::Even
+                                                                              : KVCacheVqSliceParity::Mixed;
+    const int first_block = begin / kKVCacheVq2ScanBlock;
+    const int runs        = 2 * (count / kKVCacheVq2ScanBlock);
+#pragma unroll 1
+    for (int run = 0; run < runs; ++run) {
+        const int block    = first_block + run / 2;
+        const bool odd_run = (run & 1) != 0;
+        const int evens    = kv_cache_vq2_block_evens(block);
+        const int chunk0   = (block * kKVCacheVq2ScanBlock - begin) / kKVCacheVqSplitChunk;
+        const bool cross   = kKVCacheVqSplitHasCross && block == kKVCacheVq2ScanBlocks - 1;
+        const int c0 = odd_run ? chunk0 + evens / kKVCacheVqSplitChunk + (cross ? 1 : 0) : chunk0;
+        const int c1 = odd_run ? chunk0 + kKVCacheVq2ScanBlock / kKVCacheVqSplitChunk : chunk0 + evens / kKVCacheVqSplitChunk;
+        const KVCacheVqSliceParity kind = odd_run ? flipped : slice;
+        if (kind == KVCacheVqSliceParity::Even) {
+            kv_cache_vq_split_run<KVCacheVqSliceParity::Even>(s, A, false, false, begin, c0, c1, best, chunk_a,
+                                                              chunk_b);
+        } else if (kind == KVCacheVqSliceParity::Odd) {
+            kv_cache_vq_split_run<KVCacheVqSliceParity::Odd>(s, A, false, false, begin, c0, c1, best, chunk_a,
+                                                             chunk_b);
+        } else {
+            kv_cache_vq_split_run<KVCacheVqSliceParity::Mixed>(s, A, odd_a != odd_run, odd_b != odd_run, begin, c0, c1,
+                                                               best, chunk_a, chunk_b);
+        }
+        if (!odd_run && cross) {
+            kv_cache_vq_split_cross(s, A, odd_a, odd_b, c1, best, chunk_a, chunk_b);
+        }
+    }    const auto settle = [&](int id, int k, const float (&A1)[8], bool odd, float distance, int chunk) {
         if (id < 0) return;
         int pattern_index = begin;
         if (distance < kKVCacheVqSplitFar) {
@@ -605,7 +685,8 @@ __device__ __forceinline__ void kv_cache_vq_split_scan(KVCacheVqSplitShared& s, 
             for (int i = 0; i < kKVCacheVqSplitChunk; ++i) {
                 float pattern[8];
                 kv_cache_vq2_load_pattern(s.book, from + i, pattern);
-                if (kv_cache_vq2_pattern_distance(A1, odd, pattern, s.book.norm[from + i]) == distance) {
+                if (kv_cache_vq2_pattern_distance(A1, odd != kv_cache_vq2_position_odd(from + i), pattern,
+                                                  s.book.norm[from + i]) == distance) {
                     pattern_index = from + i;
                     break;
                 }
@@ -706,20 +787,14 @@ __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_
             const int first = unit / split * 64;
             const int range = unit % split;
             const int begin = range * range_patterns;
-            if (min(first + 64, words) <= n_even) {
-                kv_cache_vq_split_scan<KVCacheVqSliceParity::Even>(s, n_even, words, first, begin,
-                                                                   range_patterns, split, range, lane);
-            } else if (first >= n_even) {
-                kv_cache_vq_split_scan<KVCacheVqSliceParity::Odd>(s, n_even, words, first, begin,
-                                                                  range_patterns, split, range, lane);
-            } else {
-                kv_cache_vq_split_scan<KVCacheVqSliceParity::Mixed>(s, n_even, words, first, begin,
-                                                                    range_patterns, split, range, lane);
-            }
+            const KVCacheVqSliceParity slice = min(first + 64, words) <= n_even ? KVCacheVqSliceParity::Even
+                                               : first >= n_even                ? KVCacheVqSliceParity::Odd
+                                                                                : KVCacheVqSliceParity::Mixed;
+            kv_cache_vq_split_scan(s, slice, n_even, words, first, begin, range_patterns, split, range, lane);
         }
         __syncthreads();
 
-        // 3. Each word's range bests: the least distance, the earlier range (smaller pattern) on ties.
+        // 3. Each word's range bests: the least distance, the earlier range (smaller scan position) on ties.
         if (split > 1) {
             for (int position = thread; position < words; position += kKVCacheVqSplitThreads) {
                 float distance = s.part_distance[position * split];

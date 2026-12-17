@@ -28,7 +28,11 @@ DEFAULT_OUT = Path("src/ops/kv_cache/vq2_codebook.inc")
 
 
 def distances(words: np.ndarray, patterns: np.ndarray) -> np.ndarray:
-    """D(p) of the codec contract for every (word, pattern), in units of the pattern values."""
+    """The training assignment's distance for every (word, pattern), in units of the pattern values: it treats each
+    pattern coordinate as a magnitude, as the patterns are trained on magnitudes. The trained table keeps some
+    negative entries (a parity-flipped coordinate's mean), which this assignment does not read as signs; the codec's
+    encoder does (src/ops/kv_cache/vq2_codec.cuh, DR-501: the parity counts a pattern's negative entries and the
+    distance uses |P|). The committed table is this training's output, and --check reproduces it."""
     a = np.abs(words)
     d = (a * a).sum(1, keepdims=True) - 2.0 * a @ patterns.T + (patterns * patterns).sum(1)[None, :]
     odd = ((words < 0).sum(1) % 2).astype(bool)

@@ -10,14 +10,19 @@
 //   y        = normalized_hadamard_d256(x)                      (R*x)
 //   sigma    = sqrt(sum(y^2) / 256); a row with sigma == 0 stores all-zero codes and S = 0
 //   A_j      = 16 * |y_j| / sigma for the word's coordinates j
-//   odd      = number of coordinates with y_j < 0 is odd
-//   t_j      = A_j * P[p][j]; dot = t_0 + t_1 + ... + t_7 (left to right); m = min_j t_j
-//   D(p)     = fma(-2, dot, |P[p]|^2), then D(p) = fma(4, m, D(p)) if odd
-//              (sum_j (A_j - P[p][j])^2 + odd * 4 * m minus the constant |A|^2)
-//   p        = argmin D(p), smallest index on ties
-//   signs    = sign(y_j) (negative iff y_j < 0); if odd, the sign of the first j minimizing
-//              A_j * P[p][j] is flipped
-//   c_j      = sign_j * P[p][j]
+//   odd(p)   = number of coordinates with (y_j < 0) != (P[p][j] < 0) is odd (a pattern's own negative entries
+//              count: DR-501)
+//   t_j      = A_j * |P[p][j]|; dot = t_0 + t_1 + ... + t_7 (left to right); m = min_j t_j
+//   D(p)     = fma(-2, dot, |P[p]|^2), then D(p) = fma(4, m, D(p)) if odd(p)
+//              (sum_j (A_j - |P[p][j]|)^2 + odd(p) * 4 * m minus the constant |A|^2: the least squared error of
+//              pattern p over the legal sign masks)
+//   p        = argmin D(p), the first in the encoder's scan order on ties: 8 blocks of 64 positions, each the next
+//              kv_cache_vq2_block_evens(b) patterns with an even count of negative entries, then the next patterns
+//              with an odd count, both in table order (kKVCacheVq2EncoderTables.pattern; a scan knows each
+//              position's parity from its place in the block, and every block has the same parity mix within 2)
+//   signs    = negative iff (y_j < 0) != (P[p][j] < 0); if odd(p), the sign of the first j minimizing
+//              A_j * |P[p][j]| is flipped
+//   c_j      = sign_j * P[p][j] (so c_j has y_j's sign wherever no flip applies)
 //   S        = FP16_RNE(sum(y^2) / sum(y * c)) over the row (sum(y*c) > 0 for every nonzero row)
 // The scale makes every row's reconstruction unbiased along the input direction: <S*c, y> = |y|^2.
 
@@ -47,11 +52,75 @@ inline constexpr std::int8_t kKVCacheVq2Codebook[kKVCacheVq2Patterns * 8] = {
 static __device__ __align__(16) std::int8_t g_kv_cache_vq2_codebook[kKVCacheVq2Patterns * 8] = {
 #include "ops/kv_cache/vq2_codebook.inc"
 };
-// The same table as FP32 values, the encoder's operands (staged without conversions); every entry is a small integer,
-// so each FP32 value is exact.
-static __device__ __align__(16) float g_kv_cache_vq2_codebook_f32[kKVCacheVq2Patterns * 8] = {
-#include "ops/kv_cache/vq2_codebook.inc"
+// The encoder's operands (DR-501), in its scan order (position q, below). Each position's pattern index (the code's
+// 9 bits), its magnitudes |P[p][j]| as FP32 values (staged without conversions; small integers, so exact) and its sign
+// mask (bit j set: P[p][j] < 0).
+struct KVCacheVq2EncoderTables {
+    float magnitude[kKVCacheVq2Patterns * 8];
+    std::uint8_t sign[kKVCacheVq2Patterns];
+    std::uint16_t pattern[kKVCacheVq2Patterns];
 };
+
+constexpr bool kv_cache_vq2_pattern_odd(int p) {
+    int negatives = 0;
+    for (int j = 0; j < 8; ++j) { negatives += kKVCacheVq2Codebook[8 * p + j] < 0 ? 1 : 0; }
+    return (negatives & 1) != 0;
+}
+
+constexpr int kv_cache_vq2_even_patterns() {
+    int count = 0;
+    for (int p = 0; p < kKVCacheVq2Patterns; ++p) { count += kv_cache_vq2_pattern_odd(p) ? 0 : 1; }
+    return count;
+}
+
+// The patterns with an even count of negative entries (286 of the 512).
+inline constexpr int kKVCacheVq2EvenPatterns = kv_cache_vq2_even_patterns();
+
+// The scan order (DR-501): kKVCacheVq2ScanBlocks blocks of 64 positions; block b holds the next
+// kv_cache_vq2_block_evens(b) even-parity patterns, then the next odd-parity ones, each group in table order. A
+// position's parity follows from its place in its block, so a scan runs whole stretches at one distance variant, and
+// every block (so every pattern range of a split scan: 1 to 8 ranges, each whole blocks) holds the same parity mix
+// within 2 patterns, which keeps the warps scanning different ranges of one word level. The even counts are multiples
+// of the scan's 4-pattern chunks except in the last block.
+inline constexpr int kKVCacheVq2ScanBlock  = 64;
+inline constexpr int kKVCacheVq2ScanBlocks = kKVCacheVq2Patterns / kKVCacheVq2ScanBlock;
+inline constexpr int kKVCacheVq2BlockEvens =
+    (kKVCacheVq2EvenPatterns + 4 * kKVCacheVq2ScanBlocks - 1) / (4 * kKVCacheVq2ScanBlocks) * 4;
+inline constexpr int kKVCacheVq2LastBlockEvens =
+    kKVCacheVq2EvenPatterns - (kKVCacheVq2ScanBlocks - 1) * kKVCacheVq2BlockEvens;
+static_assert(kKVCacheVq2LastBlockEvens > 0 && kKVCacheVq2LastBlockEvens <= kKVCacheVq2BlockEvens &&
+                  kKVCacheVq2BlockEvens < kKVCacheVq2ScanBlock,
+              "the even patterns spread over every block");
+
+__host__ __device__ constexpr int kv_cache_vq2_block_evens(int block) {
+    return block == kKVCacheVq2ScanBlocks - 1 ? kKVCacheVq2LastBlockEvens : kKVCacheVq2BlockEvens;
+}
+
+// Whether scan position q holds a pattern with an odd count of negative entries.
+__host__ __device__ constexpr bool kv_cache_vq2_position_odd(int q) {
+    return q % kKVCacheVq2ScanBlock >= kv_cache_vq2_block_evens(q / kKVCacheVq2ScanBlock);
+}
+
+constexpr KVCacheVq2EncoderTables kv_cache_vq2_encoder_tables() {
+    KVCacheVq2EncoderTables tables{};
+    int next[2] = {0, 0}; // the next even / odd pattern of the table to place
+    for (int q = 0; q < kKVCacheVq2Patterns; ++q) {
+        const bool odd = kv_cache_vq2_position_odd(q);
+        int p          = next[odd];
+        while (kv_cache_vq2_pattern_odd(p) != odd) { ++p; }
+        next[odd]         = p + 1;
+        tables.pattern[q] = static_cast<std::uint16_t>(p);
+        for (int j = 0; j < 8; ++j) {
+            const int v                 = kKVCacheVq2Codebook[8 * p + j];
+            tables.magnitude[8 * q + j] = static_cast<float>(v < 0 ? -v : v);
+            if (v < 0) { tables.sign[q] = static_cast<std::uint8_t>(tables.sign[q] | (1u << j)); }
+        }
+    }
+    return tables;
+}
+
+inline constexpr KVCacheVq2EncoderTables kKVCacheVq2EncoderTables = kv_cache_vq2_encoder_tables();
+static __device__ __align__(16) KVCacheVq2EncoderTables g_kv_cache_vq2_encoder = kKVCacheVq2EncoderTables;
 
 // Spreads four mask bits to four bytes of 0x00/0xff.
 __device__ __forceinline__ unsigned kv_cache_vq2_byte_mask(unsigned bits4) {
@@ -94,8 +163,8 @@ __device__ __forceinline__ void kv_cache_vq2_decode_tile(const std::uint8_t* sta
 }
 
 // Distance (up to the word's constant |A|^2) of the word with scaled magnitudes A (16 * |y| /
-// sigma) and parity `odd` to pattern p: `pattern` its FP32 values, `norm` the exact |P[p]|^2. The
-// same expression and order are used by every encoder.
+// sigma) to pattern p with that pair's parity `odd` (odd(p) of the contract): `pattern` its FP32 magnitudes, `norm`
+// the exact |P[p]|^2. The same expression and order are used by every encoder.
 __device__ __forceinline__ float kv_cache_vq2_pattern_distance(const float (&A)[8], bool odd,
                                                                const float* pattern, float norm) {
     float t   = __fmul_rn(A[0], pattern[0]);
@@ -134,14 +203,15 @@ __device__ __forceinline__ uint2 kv_cache_vq2_decode_word_lut(std::uint32_t code
     return make_uint2(__vsub4(magnitude.x ^ mask.x, mask.x), __vsub4(magnitude.y ^ mask.y, mask.y));
 }
 
-// Signed INT8 values and the 16-bit code of pattern p for a word with signs of y (bit j set =
-// y_j < 0) and scaled magnitudes A.
+// Signed INT8 values and the 16-bit code of pattern p (its table index) for a word with signs of y (bit j set =
+// y_j < 0) and scaled magnitudes A: `pattern` its FP32 magnitudes, `pattern_sign` its sign mask.
 __device__ __forceinline__ std::uint32_t kv_cache_vq2_word_code(const float (&A)[8],
                                                                 unsigned negative, int p,
                                                                 const float* pattern,
+                                                                unsigned pattern_sign,
                                                                 int (&c)[8]) {
-    unsigned sign = negative;
-    if (__popc(negative) & 1) {
+    unsigned sign = negative ^ pattern_sign;
+    if (__popc(sign) & 1) {
         int flip = 0;
         float m  = __fmul_rn(A[0], pattern[0]);
 #pragma unroll
@@ -156,8 +226,9 @@ __device__ __forceinline__ std::uint32_t kv_cache_vq2_word_code(const float (&A)
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+        // c_j = sign_j * P[p][j]: negated magnitude where the stored sign and the pattern's differ.
         const int v = static_cast<int>(pattern[j]);
-        c[j]        = ((sign >> j) & 1u) ? -v : v;
+        c[j]        = (((sign ^ pattern_sign) >> j) & 1u) ? -v : v;
     }
     return static_cast<std::uint32_t>(p) | ((sign & 0x7fu) << kKVCacheVq2SignShift);
 }

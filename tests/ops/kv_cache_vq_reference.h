@@ -131,12 +131,46 @@ struct EncodedRow {
     std::array<int, kDim> levels{};  // signed integer levels c (Vq2: 1/16, Q4: 1/32 units)
 };
 
+// Pattern p's magnitude |P[p][j]| (the encoder's operand, DR-501).
 inline float codebook(int p, int j) {
-    return static_cast<float>(infernix::ops::kKVCacheVq2Codebook[8 * p + j]);
+    return std::fabs(static_cast<float>(infernix::ops::kKVCacheVq2Codebook[8 * p + j]));
 }
 
-// kv_cache_vq2_pattern_distance: |P|^2 - 2 * dot + (odd ? 4 * m : 0) in the same FP32 order.
-inline float vq2_distance(const float (&A)[8], bool odd, int p) {
+// Pattern p's sign mask (bit j set: P[p][j] < 0).
+inline unsigned pattern_sign(int p) {
+    unsigned sign = 0;
+    for (int j = 0; j < 8; ++j) sign |= (infernix::ops::kKVCacheVq2Codebook[8 * p + j] < 0 ? 1u : 0u) << j;
+    return sign;
+}
+
+// The encoders' scan order (ties go to the first), by the codec contract: 8 blocks of 64 positions; each block takes
+// the next E even-parity patterns (an even count of negative entries), then the next odd-parity ones, both in table
+// order, where E = 4 * ceil(evens / 32) for the first 7 blocks and the remainder for the last. Derived here from the
+// codebook, independently of the device tables.
+inline const std::vector<int>& scan_order() {
+    static const std::vector<int> order = [] {
+        std::vector<int> group[2];
+        for (int p = 0; p < kPatterns; ++p) group[(std::popcount(pattern_sign(p)) & 1) != 0 ? 1 : 0].push_back(p);
+        const int evens       = static_cast<int>(group[0].size());
+        const int block_evens = (evens + 31) / 32 * 4;
+        std::vector<int> out;
+        std::size_t next[2] = {0, 0};
+        for (int block = 0; block < 8; ++block) {
+            const int take = block < 7 ? block_evens : evens - 7 * block_evens;
+            for (int i = 0; i < 64; ++i) {
+                const int g = i < take ? 0 : 1;
+                out.push_back(group[g].at(next[g]++));
+            }
+        }
+        return out;
+    }();
+    return order;
+}
+
+// kv_cache_vq2_pattern_distance: |P|^2 - 2 * dot + (odd ? 4 * m : 0) in the same FP32 order, the parity the word's
+// (`odd_word`: an odd count of negative y) xor the pattern's own negative entries.
+inline float vq2_distance(const float (&A)[8], bool odd_word, int p) {
+    const bool odd = odd_word != ((std::popcount(pattern_sign(p)) & 1) != 0);
     float norm = 0.0f;
     for (int j = 0; j < 8; ++j) norm += codebook(p, j) * codebook(p, j); // exact integers
     volatile float t = A[0] * codebook(p, 0);
@@ -173,7 +207,7 @@ inline EncodedRow encode_vq2(const std::array<float, kDim>& y) {
         const bool odd = (std::popcount(negative) & 1) != 0;
         int best_p     = 0;
         float best     = std::numeric_limits<float>::max();
-        for (int p = 0; p < kPatterns; ++p) {
+        for (const int p : scan_order()) {
             const float d = vq2_distance(A, odd, p);
             if (d < best) {
                 best   = d;
@@ -183,8 +217,9 @@ inline EncodedRow encode_vq2(const std::array<float, kDim>& y) {
         std::uint32_t code = 0;
         float dot          = 0.0f;
         if (sigma > 0.0f) {
-            unsigned sign = negative;
-            if (odd) {
+            const unsigned pattern = pattern_sign(best_p);
+            unsigned sign          = negative ^ pattern;
+            if (std::popcount(sign) & 1) {
                 int flip = 0;
                 float m  = A[0] * codebook(best_p, 0);
                 for (int j = 1; j < 8; ++j) {
@@ -198,7 +233,7 @@ inline EncodedRow encode_vq2(const std::array<float, kDim>& y) {
             }
             for (int j = 0; j < 8; ++j) {
                 const int v               = infernix::ops::kKVCacheVq2Codebook[8 * best_p + j];
-                out.levels[8 * w + j]     = ((sign >> j) & 1u) ? -v : v;
+                out.levels[8 * w + j]     = ((sign >> j) & 1u) ? -v : v; // c_j = sign_j * P[p][j]
                 dot = std::fma(y[8 * w + j], static_cast<float>(out.levels[8 * w + j]), dot);
             }
             code = static_cast<std::uint32_t>(best_p) | ((sign & 0x7fu) << 9);

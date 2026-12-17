@@ -59,26 +59,21 @@ double word_distance(const std::array<double, 8>& u, const int (&levels)[8]) {
     return d;
 }
 
+// The exhaustive FP64 oracle: the least distance over every legal code, each of the 512 patterns under each of the
+// 128 sign masks of even parity (65,536 codes; decoded value sign_j * P[p][j]). It assumes nothing about the patterns'
+// signs: the encoder's parity shortcut is checked against it, not reproduced (DR-501).
 double best_word_distance(const std::array<double, 8>& u) {
     double best = 1e300;
-    int negatives = 0;
-    for (double value : u) negatives += value < 0.0 ? 1 : 0;
     for (int p = 0; p < 512; ++p) {
-        // Signs follow u; an odd count flips the coordinate whose flip costs least.
-        int levels[8];
-        double flip_cost = 1e300;
-        int flip         = -1;
-        for (int j = 0; j < 8; ++j) {
-            const int v = infernix::ops::kKVCacheVq2Codebook[8 * p + j];
-            levels[j]   = u[j] < 0.0 ? -v : v;
-            const double cost = std::abs(u[j]) * v;
-            if (cost < flip_cost) {
-                flip_cost = cost;
-                flip      = j;
+        for (unsigned mask = 0; mask < 256; ++mask) {
+            if (std::popcount(mask) & 1) continue;
+            int levels[8];
+            for (int j = 0; j < 8; ++j) {
+                const int v = infernix::ops::kKVCacheVq2Codebook[8 * p + j];
+                levels[j]   = ((mask >> j) & 1u) ? -v : v;
             }
+            best = std::min(best, word_distance(u, levels));
         }
-        if (negatives & 1) levels[flip] = -levels[flip];
-        best = std::min(best, word_distance(u, levels));
     }
     return best;
 }
@@ -183,6 +178,11 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
     int failures       = 0;
     int reported       = 0;
     double worst_ratio = 0.0;
+    // The exhaustive oracle costs 65,536 codes a word: about 2,048 evenly spaced words of the case are checked.
+    const std::int64_t oracle_stride =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(tokens) * kv_heads * 2 * vq::kWords / 2048);
+    std::int64_t oracle_word = 0;
+    int oracle_checked       = 0;
     const auto fail = [&](const std::string& what) {
         ++failures;
         if (reported++ < 8) std::cerr << "FAIL " << label << ": " << what << "\n";
@@ -222,6 +222,8 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
                     const double sigma = std::sqrt(sq / 256.0);
                     if (sigma > 0.0) {
                         for (int w = 0; w < vq::kWords; ++w) {
+                            if (oracle_word++ % oracle_stride != 0) continue;
+                            ++oracle_checked;
                             std::array<double, 8> u{};
                             int levels[8];
                             for (int j = 0; j < 8; ++j) {

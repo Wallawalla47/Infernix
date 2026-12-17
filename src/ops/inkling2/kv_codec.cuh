@@ -200,7 +200,8 @@ __device__ __forceinline__ uint2 kv_rotated_words(const float (&c)[4], float sca
 }
 
 // vq2 at 128: word w (coordinates 8 w ..) is lanes 2 w (its values 0-3) and 2 w + 1 (4-7); each lane of the pair scans
-// half the 512 patterns for the first nearest (strict <), the lower half winning ties: the first nearest overall.
+// half the 512 scan positions (kKVCacheVq2EncoderTables' order) for the first nearest (strict <), the lower half
+// winning ties: the first nearest overall in the encoders' scan order.
 __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, std::uint8_t* codes, std::uint8_t* side,
                                               bool value) {
     constexpr unsigned kAll = 0xFFFFFFFFU;
@@ -223,9 +224,14 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         negative |= (yo < 0.0F ? 1U : 0U) << (4 * (1 - half) + j);
     }
     const bool odd = (__popc(negative) & 1) != 0;
-    const auto* book = ops::g_kv_cache_vq2_codebook_f32;
+    // The patterns in the encoders' scan order (DR-501): a word's parity against position p's pattern is its own xor
+    // kv_cache_vq2_position_odd(p).
+    const auto* book  = ops::g_kv_cache_vq2_encoder.magnitude;
+    const auto* signs = ops::g_kv_cache_vq2_encoder.sign;
     float best       = CUDART_INF_F;
     int best_p       = half * (kKVCacheVq2Patterns / 2);
+    // A pattern's parity against the word from its scan position (one loop: a nested block loop made a prologue
+    // instantiation spill).
     for (int p = half * (kKVCacheVq2Patterns / 2); p < (half + 1) * (kKVCacheVq2Patterns / 2); ++p) {
         const float4 lo = __ldg(reinterpret_cast<const float4*>(book + 8 * p));
         const float4 hi = __ldg(reinterpret_cast<const float4*>(book + 8 * p) + 1);
@@ -233,13 +239,12 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         float norm = __fmul_rn(pattern[0], pattern[0]);
 #pragma unroll
         for (int j = 1; j < 8; ++j) { norm = __fmaf_rn(pattern[j], pattern[j], norm); }
-        const float d = kv_cache_vq2_pattern_distance(A, odd, pattern, norm);
+        const float d = kv_cache_vq2_pattern_distance(A, odd != ops::kv_cache_vq2_position_odd(p), pattern, norm);
         if (d < best) {
             best   = d;
             best_p = p;
         }
-    }
-    const float other_best = __shfl_xor_sync(kAll, best, 1);
+    }    const float other_best = __shfl_xor_sync(kAll, best, 1);
     const int other_p      = __shfl_xor_sync(kAll, best_p, 1);
     // The pair's first nearest: the lower half's on ties (it holds the lower indices).
     const bool take_other = half == 0 ? other_best < best : !(best < other_best);
@@ -251,7 +256,8 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
         const float4 hi = __ldg(reinterpret_cast<const float4*>(book + 8 * p) + 1);
         const float pattern[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         int levels[8];
-        code = kv_cache_vq2_word_code(A, negative, p, pattern, levels);
+        code = kv_cache_vq2_word_code(A, negative, ops::g_kv_cache_vq2_encoder.pattern[p], pattern, __ldg(signs + p),
+                                      levels);
 #pragma unroll
         for (int j = 0; j < 4; ++j) { c[j] = static_cast<float>(levels[4 * half + j]); }
     }

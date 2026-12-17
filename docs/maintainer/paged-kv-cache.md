@@ -91,12 +91,15 @@ by `lossless_kv_append` and read only by the lossless attention. K8V4 is a close
 a runtime bit-width combination: K is fixed to FP8-E4M3FN-row256 and V to NVFP4-G16.
 
 VQ2 and K4V2 are vector-quantized profiles: a row is first rotated by a fixed normalized Hadamard H256;
-VQ2 stores one 16-bit code word per 8 dimensions (512 trained INT8 magnitude patterns × 7 sign bits, with
-the 8th sign given by even parity), and K4V2 stores K as 4-bit Lloyd-Max scalar codes and V as the same
+VQ2 stores one 16-bit code word per 8 dimensions (512 trained INT8 patterns × 7 sign bits, with the 8th
+sign given by even parity; 226 patterns hold one negative entry, which the encoder counts in the parity and
+the signs, so a code reproduces the pattern's values), and K4V2 stores K as 4-bit Lloyd-Max scalar codes and V as the same
 VQ2 codes; each row has one unbiased FP16 scale
 \(S=\lVert y\rVert^2/\langle y,c\rangle\). The distance used to choose a code word is computed in the
 fixed FMA order specified by [`vq2_codec.cuh`](../../src/ops/kv_cache/vq2_codec.cuh), and ties take the
-smallest pattern index; whether append goes through the block kernel or the warp-per-row kernel for wide
+first pattern in the encoders' scan order (`vq2_codec.cuh`: 64-pattern blocks, each with the same mix of
+patterns with and without a negative entry; 2026-12-17, DR-501: the encoder had read the negative entries as magnitudes, and VQ2/K4V2 codes, so
+reproducible outputs on those KV formats, changed with the fix); whether append goes through the block kernel or the warp-per-row kernel for wide
 calls, the same row gets bit-identical codes, so chunk splitting and prefix-cache reuse do not change
 the stored KV. Both carry an exact recent-key window (9.3), which belongs to sequence state
 (StateImage) and is not in the page pool.
