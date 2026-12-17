@@ -227,7 +227,7 @@ void parse_files(Directory& out, const Json& files, std::string_view entry_name)
             const auto& path = *file.path;
             // A name the platform reads as a path is no sibling: Windows joins "C:part" to no folder of the entry's
             // (the C: drive's current folder instead), as Reader::file_path would.
-            const std::filesystem::path name(path);
+            const std::filesystem::path name(std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()));
             if (path == "." || path == ".." || path.find('/') != std::string::npos ||
                 path.find('\\') != std::string::npos || name.has_root_path() || name != name.filename() ||
                 !names.insert(path).second) {

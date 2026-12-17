@@ -299,9 +299,25 @@ void refusals() {
     }
 }
 
+// A safetensors file whose header is `header` verbatim (a JSON object no writer would emit), then `data_bytes` zeros.
+void write_raw_safetensors(const fs::path& path, const std::string& header, std::size_t data_bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const std::uint64_t length = header.size();
+    for (int i = 0; i < 8; ++i) { out.put(static_cast<char>((length >> (8 * i)) & 0xFF)); }
+    out << header << std::string(data_bytes, '\0');
+}
+
 void safetensors_validation() {
     Dir dir("header");
     const fs::path file = dir.path / "x.safetensors";
+    // RX-942: a tensor declared twice, identically or not, is refused rather than read from its last declaration.
+    for (const char* second : {R"({"dtype":"F32","shape":[1],"data_offsets":[0,4]})",
+                               R"({"dtype":"F32","shape":[1],"data_offsets":[4,8]})"}) {
+        write_raw_safetensors(file,
+                              std::string(R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":)") + second + "}",
+                              8);
+        rejects([&] { SafetensorsFile f(file); }, "duplicate", "a tensor declared twice");
+    }
     const std::vector<TensorSpec> two{{"a", "F32", {2, 2}, pattern(4, 1)}, {"b", "F32", {2}, pattern(2, 2)}};
     write_safetensors(file, two, [](Json& h) { h["b"]["data_offsets"] = {8, 16}; });
     rejects([&] { SafetensorsFile f(file); }, "overlap", "overlapping ranges");

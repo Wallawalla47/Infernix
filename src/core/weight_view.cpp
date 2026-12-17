@@ -80,7 +80,7 @@ std::uint64_t weight_element_count(std::span<const std::uint64_t> shape) {
 
 WeightGeometry bf16_p12_geometry(std::uint64_t n, std::uint64_t k, std::uint64_t escapes) {
     if (n == 0 || k == 0 || k % 8 != 0) { throw std::invalid_argument("bf16_p12 needs [n, k] with k a multiple of 8"); }
-    if (escapes >= (1ULL << 24)) { throw std::invalid_argument("bf16_p12 holds at most 2^24 - 1 escapes a parent"); }
+    if (escapes >= kBf16P12MaxEscapes) { throw std::invalid_argument("bf16_p12 holds at most 2^24 - 1 escapes a parent"); }
     WeightGeometry out;
     out.format             = QType::BF16_P12;
     out.layout             = QuantLayout::P12Rows;

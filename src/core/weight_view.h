@@ -59,6 +59,8 @@ struct WeightGeometry {
                                              std::span<const std::uint64_t> shape);
 // A bf16_p12 [n, k] matrix holding `escapes` escaped weights (QuantLayout::P12Rows): its geometry depends
 // on the data, so the packer, not the artifact, supplies the count.
+// The escapes one bf16_p12 parent holds, exclusive (its 24-bit escape indices).
+inline constexpr std::uint64_t kBf16P12MaxEscapes = std::uint64_t{1} << 24;
 [[nodiscard]] WeightGeometry bf16_p12_geometry(std::uint64_t n, std::uint64_t k, std::uint64_t escapes);
 [[nodiscard]] std::uint64_t weight_element_count(std::span<const std::uint64_t> shape);
 

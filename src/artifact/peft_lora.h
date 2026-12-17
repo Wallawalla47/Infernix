@@ -39,6 +39,9 @@ public:
 
     [[nodiscard]] const std::filesystem::path& weights_path() const noexcept { return file_->path(); }
     [[nodiscard]] const std::filesystem::path& config_path() const noexcept { return config_path_; }
+    // adapter_config.json as this adapter parsed it: what names its binding (a later read of the path may find another
+    // generation of the file).
+    [[nodiscard]] const std::string& config_text() const noexcept { return config_text_; }
     [[nodiscard]] const SafetensorsFile& file() const noexcept { return *file_; }
     [[nodiscard]] const std::vector<PeftLoraModule>& modules() const noexcept { return modules_; }
     [[nodiscard]] const std::string& base_model() const noexcept { return base_model_; }
@@ -55,6 +58,7 @@ public:
 
 private:
     std::filesystem::path config_path_;
+    std::string config_text_;
     std::unique_ptr<SafetensorsFile> file_;
     std::vector<PeftLoraModule> modules_;
     std::string base_model_, peft_version_, dtype_;

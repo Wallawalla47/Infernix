@@ -79,12 +79,9 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path)
     }
     std::string header(header_bytes, '\0');
     file_->read_exact(8, std::as_writable_bytes(std::span(header.data(), header.size())));
-    Json json;
-    try {
-        json = Json::parse(header);
-    } catch (const Json::exception& error) {
-        throw ArtifactError(path_.string() + ": the safetensors header is not JSON (" + error.what() + ")");
-    }
+    // Parsed as the artifact directory is: a name declared twice (a broken exporter's) is refused, not resolved to
+    // its last declaration (RX-942).
+    const Json json = parse_json(header, path_.string() + ": the safetensors header");
     if (!json.is_object()) { throw ArtifactError(path_.string() + ": the safetensors header is not a JSON object"); }
     const std::uint64_t data_begin = 8 + header_bytes;
     const std::uint64_t data_bytes = total - data_begin;

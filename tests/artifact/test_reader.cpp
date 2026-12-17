@@ -2,6 +2,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
+#include "artifact/materializer.h"
 #include "core/direct_read_queue.h"
 #include "core/weight_view.h"
 
@@ -292,6 +293,19 @@ void invalid_directories() {
 // RX-385: the identity a Reader records for each file comes from the handle it validated, and it is what the streamed
 // expert tier compares when it opens the same path again: unchanged files open, a continuation replaced after the
 // Reader validated it (a new file renamed over the path) is refused naming the file.
+// RX-1031: a continuation named outside ASCII (Han characters and an emoji, UTF-8 in the directory) is found by its
+// UTF-8 name, not through the narrow code page.
+void utf8_continuation_names() {
+    Fixture fixture;
+    fixture.root["files"][1]["path"] = "\xE6\xAC\x8A\xE9\x87\x8D-\xF0\x9F\x98\x80.bin"; // 權重-😀.bin
+    fixture.write();
+    Reader reader(fixture.entry);
+    const auto bytes = reader.read_object(reader.find("q5"));
+    require(!bytes.empty(), "a continuation named in UTF-8 was not read");
+    require(reader.file_path(1).filename().u8string() == u8"權重-\U0001F600.bin",
+            "a continuation named in UTF-8 resolved to another file name");
+}
+
 void replaced_continuation_is_detected() {
     Fixture fixture;
     fixture.write(true);
@@ -326,6 +340,18 @@ void replaced_continuation_is_detected() {
 
 } // namespace
 
+// RX-1097: pins that come only after the load (no pinned weights, a packed embedding's pinned block later) meet the
+// reserve check as the load's own do; nothing pinned at all needs no check.
+void later_pins_meet_the_reserve() {
+    constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+    MaterializationPlan plan;
+    plan.host_reserve_bytes = 4 * gib;
+    require(pinned_shortfall(plan, 1 * gib).empty(), "nothing pinned needs no check");
+    plan.later_pinned_bytes = 10 * gib;
+    require(!pinned_shortfall(plan, 12 * gib).empty(), "later pins alone past the reserve were not refused");
+    require(pinned_shortfall(plan, 14 * gib).empty(), "later pins exactly within the reserve were refused");
+}
+
 int main(int argc, char** argv) {
     // --ggml-expert-geometry LAYOUT FORMAT ...: the C++ geometry of a (2, 256, 256) bank for each pair, one line each
     // ("LAYOUT FORMAT record_bytes record_stride", or "LAYOUT FORMAT refused"), for ggml_expert_interop.py to compare
@@ -346,6 +372,8 @@ int main(int argc, char** argv) {
         geometry_and_views();
         invalid_directories();
         replaced_continuation_is_detected();
+        utf8_continuation_names();
+        later_pins_meet_the_reserve();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);
