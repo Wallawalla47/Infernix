@@ -158,12 +158,28 @@ CorpusSelection load_corpus(const std::filesystem::path& manifest, bool quick) {
         const std::filesystem::path path = root_directory / item.path;
         std::string text                 = read_bytes(path);
         validate_text(text, path);
+        // One physical document is one stream: under two ids it would count twice in the results (candidates DR-479).
+        for (const CorpusStream& earlier : result.streams) {
+            if (same_file(earlier.file, path)) {
+                throw std::runtime_error("corpus streams " + earlier.id + " and " + id + " are the same document: " +
+                                         path.string());
+            }
+        }
         result.streams.push_back(CorpusStream{.id     = id,
                                               .domain = item.domain,
                                               .path   = item.path,
+                                              .file   = path,
                                               .text   = std::move(text)});
     }
     return result;
+}
+
+std::vector<NamedPath> corpus_documents(const CorpusSelection& corpus) {
+    std::vector<NamedPath> documents;
+    for (const CorpusStream& stream : corpus.streams) {
+        documents.push_back({"the corpus document " + stream.id, stream.file});
+    }
+    return documents;
 }
 
 CorpusSelection load_custom_text(const std::filesystem::path& path) {
@@ -176,6 +192,7 @@ CorpusSelection load_custom_text(const std::filesystem::path& path) {
     result.streams.push_back(CorpusStream{.id     = path.filename().string(),
                                           .domain = "custom",
                                           .path   = result.source,
+                                          .file   = result.source,
                                           .text   = std::move(text)});
     return result;
 }

@@ -162,12 +162,14 @@ def test_both_qwen4_models_reach_the_qwen4_shadow(tmp_path, monkeypatch, model_t
 
     monkeypatch.setattr(main_module, "Weights", FakeWeights)
     monkeypatch.setattr(qwen4, "run", run)
+    monkeypatch.setattr(qwen4, "source_digest", lambda model_type: "ab" * 32)
     monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(__version__="test"))
     out = tmp_path / "result.json"
     assert main_module.main([str(capture), "--artifact", "x.infernix", "--out", str(out),
                              "--ngram-volume", "x.ngram"]) == 0
     assert reached == [(model_type, "x.ngram")]
-    assert json.loads(out.read_text(encoding="utf-8"))["passed"]
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["passed"] and result["oracle_source_sha256"] == "ab" * 32  # DR-452: the loaded modeling file
 
 
 def test_a_partial_comparison_does_not_pass(tmp_path, monkeypatch):
@@ -201,6 +203,7 @@ def test_a_partial_comparison_does_not_pass(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main_module, "Weights", FakeWeights)
     monkeypatch.setattr(qwen4, "run", run)
+    monkeypatch.setattr(qwen4, "source_digest", lambda model_type: "ab" * 32)
     monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(__version__="test"))
     out = tmp_path / "result.json"
     assert main_module.main([str(capture), "--artifact", "x.infernix", "--out", str(out), "--sequences", "1"]) == 0
@@ -281,3 +284,122 @@ def test_the_causal_convolution_rounds_its_sum_to_binary32_before_silu():
     out = exact_causal_conv(shadow(torch.tensor([[inputs]]), torch.bfloat16),
                             shadow(torch.tensor([weights]), torch.bfloat16), activation="silu")
     assert float(out.inner[0, 0, 3]) == -0.0303955078125
+
+
+# Defect-fix round 2026-12-16 -------------------------------------------------------------------------------------
+
+def test_the_rounding_oracle_keeps_nonfinite_values_and_empty_reductions_follow_aten():
+    # DR-446, DR-447
+    for value, dtype in ((float("nan"), torch.bfloat16), (float("inf"), torch.float32), (float("-inf"), torch.bfloat16)):
+        got = exact.round_mpf(mpmath.mpf(value), dtype)
+        assert (got != got) if value != value else got == value
+    nan_power = exact.power_scalar_base(2.0, torch.tensor([float("nan"), 3.0], dtype=F64), torch.float32)
+    assert nan_power[0].isnan() and nan_power[1].item() == 8.0
+    empty = torch.empty(0, 3, dtype=F64)
+    assert exact.reduce_sum(empty, (0,), False, torch.float32, divisor=0).isnan().all()     # mean over nothing
+    assert exact.reduce_sum(empty, (0,), False, torch.float32).tolist() == [0.0, 0.0, 0.0]
+    assert exact.softmax(torch.empty(0, 5, dtype=F64), 1, torch.float32).shape == (0, 5)
+    assert exact.softmax(torch.empty(2, 0, dtype=F64), 1, torch.float32).shape == (2, 0)
+
+
+def test_a_query_that_sees_no_key_is_nan_and_the_convolution_respects_packed_examples():
+    # DR-519, DR-520, DR-521
+    from tools.quality.shadow.overrides import exact_attention, exact_causal_conv, fla_gated_delta_rule
+    from tools.quality.shadow.tensor import value
+    q = shadow(torch.tensor([[[[0.5, 0.25], [1.0, 0.5]]]]), torch.bfloat16)               # [1 batch, 1 head, 2 queries, 2]
+    mask = torch.tensor([[[[False, False], [True, True]]]])                              # query 0 sees nothing
+    out, _ = exact_attention(None, q, q, q, mask, 0.5)
+    result = value(out)
+    assert torch.isnan(result[0, 0]).all() and torch.isfinite(result[0, 1]).all()
+
+    weights = shadow(torch.tensor([[0.5, 1.0, 2.0]]), torch.bfloat16)                     # one channel, three taps
+    x = shadow(torch.tensor([[[1.0, 2.0, 4.0, 8.0]]]), torch.bfloat16)
+    joined = value(exact_causal_conv(x, weights, activation="silu", seq_idx=torch.tensor([[0, 0, 0, 0]])))
+    split = value(exact_causal_conv(x, weights, activation="silu", seq_idx=torch.tensor([[0, 0, 1, 1]])))
+    assert joined[0, 0, 2] != split[0, 0, 2] and joined[0, 0, 0] == split[0, 0, 0]
+    alone = value(exact_causal_conv(shadow(torch.tensor([[[4.0, 8.0]]]), torch.bfloat16), weights, activation="silu"))
+    assert split[0, 0, 2:].tolist() == alone[0, 0].tolist()      # the second example is its own sequence
+
+    g = shadow(torch.zeros(1, 2, 1, dtype=F64), torch.float32)
+    k = shadow(torch.tensor([[[[0.5, 0.5]], [[0.25, 0.5]]]], dtype=F64), torch.float32)
+    kw = dict(g=g, beta=shadow(torch.full((1, 2, 1), 0.5, dtype=F64), torch.float32))
+    _, state = fla_gated_delta_rule(k, k, k, output_final_state=True, **kw)
+    assert state is not None and fla_gated_delta_rule(k, k, k, **kw)[1] is None
+
+
+def _bisect_fixture(tmp_path, monkeypatch, chunk_files, detail=None):
+    """A one-layer shadow whose checkpoints are known, and the engine dumps it is compared with."""
+    import json
+    from types import SimpleNamespace
+    from tools.quality.shadow import bisect, qwen3_5
+
+    hidden, tokens = 4, 2
+    shadow_rows = torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.5, 0.25, 8.0, 16.0]])
+
+    class FakeWeights:
+        config = {"hidden_size": hidden, "num_hidden_layers": 1, "model_type": "qwen3_5_text"}
+
+        def __init__(self, path):
+            pass
+
+    def run(weights, tokens_, positions, log, record, stop_after_layers, detail):
+        for key in ("embed", (0, "mixer"), (0, "layer")):
+            record[key] = (shadow_rows,)
+        if detail:
+            record[(0, "gdn", "mixed")] = (shadow_rows,)
+
+    monkeypatch.setattr(bisect, "Weights", FakeWeights)
+    monkeypatch.setattr(qwen3_5, "run", run)
+    capture = tmp_path / "capture"
+    (tmp_path / "capture.json").write_text(json.dumps({"sequences": [{"index": 0, "tokens": [1, 2, 3]}]}), encoding="utf-8")
+    dump = tmp_path / "dump"
+    dump.mkdir()
+
+    def write(name, rows):
+        bits = (rows.numpy().astype(np.float32).view(np.uint32) >> 16).astype("<u2")
+        bits.tofile(dump / f"chunk0_{name}.bin")
+
+    for name, rows in chunk_files.items():
+        write(name, rows)
+    base = ["--artifact", "x", "--capture", str(capture), "--dump", str(dump), "--tokens", "2",
+            "--out", str(tmp_path / "out.json")]
+    return bisect, base, shadow_rows, write, dump
+
+
+def test_bisect_reports_what_it_could_not_compare_and_what_differs(tmp_path, monkeypatch):
+    # DR-448, DR-449, DR-450, DR-451
+    import json
+    everything = {"embed": None, "layer00_mixer": None, "layer00_layer": None}
+    bisect, base, rows, write, dump = _bisect_fixture(tmp_path, monkeypatch, {})
+    assert bisect.main(base) == 2                                           # an empty dump shows no identity
+    assert json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["verdict"] == "inconclusive"
+    for name in everything:
+        write(name, rows)
+    assert bisect.main(base) == 0 and json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["verdict"] == "identical"
+    write("layer00_mixer", rows[:1])                                        # one row where two are expected
+    assert bisect.main(base) == 2
+    checkpoints = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["checkpoints"]
+    assert "invalid" in checkpoints[1] and "first" not in checkpoints[1]
+    write("layer00_mixer", rows)
+    wrong = rows.clone()
+    wrong[1, 3] = 32.0
+    write("layer00_gdn_mixed", wrong)
+    assert bisect.main([*base, "--detail-layers", "0"]) == 1                  # a requested detail differs
+    result = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    assert result["first_detail_difference"]["different"] == 1 and result["first_difference"] is None
+    with pytest.raises(SystemExit, match="first prefill call"):
+        bisect.main([*base, "--chunk", "1"])
+
+
+def test_a_short_ngram_row_is_refused_not_broadcast(tmp_path):
+    # DR-453
+    from tools.quality.shadow import qwen4
+    table = {"format": "bf16", "rows": 2, "row_bytes": 8, "rows_per_block": 2, "block_bytes": 16, "header_bytes": 4}
+    path = tmp_path / "t.ngram"
+    path.write_bytes(b"\0" * 4 + b"\x80\x3f" * 4 + b"\x80\x3f")                  # row 1 holds one word of its four
+    embedding = qwen4.VolumeEmbedding(str(path), table, 4)
+    assert embedding(torch.tensor([[0]])).inner.tolist() == [[[1.0] * 4]]
+    with pytest.raises(ValueError, match="row 1 holds 2 of its 8 bytes"):
+        embedding(torch.tensor([[1]]))
+    with pytest.raises(ValueError, match="cannot hold rows"):
+        qwen4.VolumeEmbedding(str(path), dict(table, row_bytes=4), 4)

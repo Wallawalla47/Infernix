@@ -88,12 +88,15 @@ def main(argv: list[str] | None = None) -> int:
     tokens = [s["tokens"] for s in sequences]
     positions = [s["positions"] for s in sequences]
     log = lambda message: print(f"[{time.time() - started:7.0f} s] {message}", flush=True)
+    oracle: dict = {}
     if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
         from . import qwen3_5
         logits = qwen3_5.run(weights, tokens, positions, log)
     elif model_type.startswith("qwen4_exp") or model_type == "qwen4_moe_text":  # Flash-Next, the 35B
         from . import qwen4
         logits = qwen4.run(weights, tokens, positions, log, ngram_volume=args.ngram_volume)
+        # distinct dev builds share a version string: the result names the modeling file that was loaded
+        oracle = {"oracle_source_sha256": qwen4.source_digest(model_type)}
     else:
         raise SystemExit(f"no shadow for {model_type!r}")
     complete = len(sequences) == len(meta["sequences"])
@@ -108,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     import transformers
     result = {"passed": passed, "matched": matched, "complete": complete, "sequences_compared": len(sequences),
               "sequences_captured": len(meta["sequences"]), **total, "sequences": results,
-              "transformers": transformers.__version__, "artifact": args.artifact, "seconds": time.time() - started,
+              "transformers": transformers.__version__, **oracle, "artifact": args.artifact, "seconds": time.time() - started,
               "detail": (f"{total['elements']} logits of {total['rows']} positions ({coverage}) bit-identical to the "
                          f"publisher's code in exact arithmetic (transformers {transformers.__version__})"
                          + ("" if complete else "; a partial comparison, not a conformance result") if matched else

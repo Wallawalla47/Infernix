@@ -88,10 +88,8 @@ mkdir -p -- "${log_dir}"
 server_pid=""
 
 cleanup() {
-    if [[ -n "${server_pid}" ]] && kill -0 "${server_pid}" 2>/dev/null; then
-        kill -TERM "${server_pid}"
-        wait "${server_pid}" || true
-    fi
+    # SIGTERM, a bounded grace, then SIGKILL and reap (DR-607): a stuck server cannot hold the wrapper.
+    stop_server_child "${server_pid}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT

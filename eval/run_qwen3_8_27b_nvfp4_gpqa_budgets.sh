@@ -25,15 +25,36 @@ if ! command -v curl >/dev/null 2>&1; then
     echo "curl is required for the server health check" >&2
     exit 1
 fi
+if [[ $# -eq 0 ]]; then
+    tiers=(8k 16k 32k)
+else
+    tiers=("$@")
+fi
+# The whole tier list is checked before any output or server (DR-606), and a tier runs once: a repeat would reuse
+# and overwrite its folder (DR-605).
+declare -A seen_tier=()
+for tier in "${tiers[@]}"; do
+    case "${tier}" in
+        8k | 16k | 32k) ;;
+        *)
+            echo "unknown tier: ${tier}; expected 8k, 16k, or 32k" >&2
+            exit 2
+            ;;
+    esac
+    if [[ -n "${seen_tier[${tier}]:-}" ]]; then
+        echo "tier ${tier} is named twice; each tier runs once" >&2
+        exit 2
+    fi
+    seen_tier[${tier}]=1
+done
+
 mkdir -p -- "${output_root}"
 echo "campaign output: ${output_root}"
 
 server_pid=""
 cleanup_server() {
-    if [[ -n "${server_pid}" ]] && kill -0 "${server_pid}" 2>/dev/null; then
-        kill -TERM "${server_pid}"
-        wait "${server_pid}" || true
-    fi
+    # SIGTERM, a bounded grace, then SIGKILL and reap (DR-607): a stuck server cannot hold the wrapper.
+    stop_server_child "${server_pid}"
     server_pid=""
 }
 trap cleanup_server EXIT
@@ -87,12 +108,6 @@ run_tier() {
     cleanup_server
     echo "completed tier=${tier}"
 }
-
-if [[ $# -eq 0 ]]; then
-    tiers=(8k 16k 32k)
-else
-    tiers=("$@")
-fi
 
 for tier in "${tiers[@]}"; do
     case "${tier}" in

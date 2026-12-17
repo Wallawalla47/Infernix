@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <fstream>
 #include <stdexcept>
 #include <system_error>
 
@@ -16,6 +17,40 @@ std::filesystem::path normal_form(const std::filesystem::path& path) {
 }
 
 } // namespace
+
+std::vector<NamedPath> report_files(const std::filesystem::path& directory) {
+    return {{"the report", directory / "report.json"}, {"the report's staging file", directory / "report.json.tmp"}};
+}
+
+void write_file_staged(const std::filesystem::path& path, std::string_view text) {
+    std::filesystem::path staging = path;
+    staging += ".tmp";
+    {
+        std::ofstream out(staging, std::ios::binary | std::ios::trunc);
+        if (!out) { throw std::runtime_error("cannot create " + staging.string()); }
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code ignored;
+            std::filesystem::remove(staging, ignored);
+            throw std::runtime_error("cannot write " + path.string());
+        }
+        out.close();
+        if (out.fail()) {
+            std::error_code ignored;
+            std::filesystem::remove(staging, ignored);
+            throw std::runtime_error("cannot write " + path.string());
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(staging, path, error);
+    if (error) {
+        std::error_code ignored;
+        std::filesystem::remove(staging, ignored);
+        throw std::runtime_error("cannot write " + path.string() + ": " + error.message());
+    }
+}
 
 bool same_file(const std::filesystem::path& a, const std::filesystem::path& b) {
     std::error_code error;

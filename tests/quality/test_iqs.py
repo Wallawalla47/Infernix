@@ -428,3 +428,100 @@ def test_an_arm_with_nothing_finite_fails_c0_and_reports(tmp_path: Path) -> None
     assert iqs.run_certificate(tmp_path / "plan.json", tmp_path / "cert", FAST) == 1
     certificate = json.loads((tmp_path / "cert" / "certificate.json").read_text(encoding="utf-8"))
     assert [d["label"] for d in certificate["decisions"]] == ["none", "part"] and not certificate["unusable"]
+
+
+def edit_meta(prefix: Path, **changes) -> None:
+    path = Path(str(prefix) + ".json")
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    meta.update(changes)
+    path.write_text(json.dumps(meta), encoding="utf-8")
+
+
+def test_parts_of_one_arm_share_artifact_corpus_and_regime(tmp_path: Path) -> None:
+    # DR-338: windows scored against another corpus set or another artifact are not one run; a different corpus
+    # content hash (a layer added later) and build are allowed.
+    rng = np.random.default_rng(31)
+    corpus = {"id": "iqs-1", "set": "main", "window_tokens": 100, "content_hash": "aa"}
+    a = write_arm(tmp_path, "a", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8)
+    edit_meta(a, artifact="m.infernix", corpus=corpus, build="1")
+    b = write_arm(tmp_path, "b", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=8)
+    edit_meta(b, artifact="m.infernix", corpus={**corpus, "content_hash": "bb"}, build="2")
+    assert iqs.load_arm([a, b]).window.size == 16 * 50
+    other_set = write_arm(tmp_path, "c", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=16)
+    edit_meta(other_set, artifact="m.infernix", corpus={**corpus, "set": "long"})
+    with pytest.raises(iqs.Unusable, match="corpus set"):
+        iqs.load_arm([a, other_set])
+    other_model = write_arm(tmp_path, "d", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=24)
+    edit_meta(other_model, artifact="other.infernix", corpus=corpus)
+    with pytest.raises(iqs.Unusable, match="artifact"):
+        iqs.load_arm([a, other_model])
+
+
+def test_a_mask_of_another_corpus_or_window_is_refused(tmp_path: Path) -> None:
+    # DR-339: the mask keeps the corpus identity and each window's id certify wrote.
+    rng = np.random.default_rng(32)
+    arm = write_arm(tmp_path, "arm", *synthetic(rng, 8, 40, 1e-4, 0.0), windows=8)
+    edit_meta(arm, corpus={"id": "iqs-1", "set": "main", "window_tokens": 40})
+    good = write_scored(tmp_path / "good.json", {w: (40, [[1, 40]]) for w in range(8)})
+    assert iqs.load_arm(arm, good).window.size == 8 * 40
+    for name, change in (("other_corpus", {"corpus": {"id": "other", "set": "main", "window_tokens": 40}}),
+                         ("other_window", None)):
+        path = tmp_path / f"{name}.json"
+        path.write_text(good.read_text(encoding="utf-8"), encoding="utf-8")
+        mask = json.loads(path.read_text(encoding="utf-8"))
+        if change:
+            mask.update(change)
+        else:
+            mask["windows"][3]["id"] = "someone-else"
+        path.write_text(json.dumps(mask), encoding="utf-8")
+        with pytest.raises(iqs.Unusable, match="written for corpus|reference has"):
+            iqs.load_arm(arm, path)
+
+
+def test_rows_with_impossible_flip_or_top_mass_are_unusable(tmp_path: Path) -> None:
+    # DR-340: each field checked on its own.
+    rng = np.random.default_rng(33)
+    for name, flip_value, mass in (("neg", -1, "0.95"), ("mass_nan", 0, "nan"), ("mass_big", 0, "1.5"), ("half", 0.5, "0.9")):
+        arm = write_arm(tmp_path, name, *synthetic(rng, 8, 20, 1e-4, 0.0), windows=8)
+        lines = rows_of(arm)
+        head, first = lines[0], lines[1].split(",")
+        first[4], first[5] = mass, str(flip_value)
+        write_rows(arm, [head, ",".join(first)] + lines[2:])
+        with pytest.raises(iqs.Unusable, match="flip|top mass"):
+            iqs.load_arm(arm)
+
+
+def test_a_plan_that_certifies_nothing_and_loose_booleans_do_not_pass(tmp_path: Path) -> None:
+    # DR-737, DR-738
+    (tmp_path / "plan.json").write_text(json.dumps({"provenance": {}}), encoding="utf-8")
+    assert iqs.run_certificate(tmp_path / "plan.json", tmp_path / "empty", FAST) == 2
+    assert not json.loads((tmp_path / "empty" / "certificate.json").read_text(encoding="utf-8"))["passed"]
+    (tmp_path / "loose.json").write_text(json.dumps({"passed": "false", "complete": 1}), encoding="utf-8")
+    (tmp_path / "numeric.json").write_text(json.dumps({"passed": 1, "complete": True}), encoding="utf-8")
+    (tmp_path / "strict.json").write_text(json.dumps({"passed": True, "complete": True}), encoding="utf-8")
+    plan = {"checks": [{"name": n, "result": f"{n}.json", "require": {"complete": True}}
+                       for n in ("loose", "numeric", "strict")]}
+    (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    iqs.run_certificate(tmp_path / "plan.json", tmp_path / "cert", FAST)
+    checks = json.loads((tmp_path / "cert" / "certificate.json").read_text(encoding="utf-8"))["checks"]
+    assert [c["passed"] for c in checks] == [False, False, True]
+
+
+def test_a_design_disclosure_over_nonfinite_positions_fails_c0(tmp_path: Path) -> None:
+    # DR-749
+    rng = np.random.default_rng(34)
+    kl, flip, dnll = synthetic(rng, 8, 40, 1e-4, 0.0)
+    dnll[3] = np.inf
+    arm = write_arm(tmp_path, "inf", kl, flip, dnll, windows=8, nonfinite=1)
+    result = iqs.disclose(iqs.load_arm(arm), "int8", FAST)
+    assert not result["passed"] and result["criteria"][0]["name"] == "C0 finite"
+    assert not iqs.disclose(iqs.load_arm(arm), None, FAST)["passed"]
+
+
+def test_policy_overrides_keep_their_units_and_domains() -> None:
+    # DR-750
+    assert iqs.policy_with(["resamples=500"]).resamples == 500
+    for bad in ("confidence=0", "confidence=1", "block=0", "resamples=1.5", "resamples=0", "min_units=0",
+                "mean_kl=nan", "kappa=-1", "clip_kl=0", "mean_kl=abc"):
+        with pytest.raises(iqs.Unusable):
+            iqs.policy_with([bad])

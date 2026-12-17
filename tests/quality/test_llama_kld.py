@@ -320,3 +320,74 @@ def test_head_never_truncates_its_input(tmp_path):
     with pytest.raises(ValueError, match="truncated"):
         llama_kld.head(cut, 3, tmp_path / "out.kld")
     assert not (tmp_path / "out.kld").exists() and sorted(p.name for p in tmp_path.iterdir() if "partial" in p.name) == []
+
+
+def _coords_arm(tmp_path, name, chunk, position, nll_base=2.0):
+    n = len(chunk)
+    prefix = tmp_path / name
+    llama_kld.write_positions(prefix, chunk, position, np.arange(n) * 1e-3, np.zeros(n), np.ones(n, dtype=bool),
+                              np.full(n, 2.0), np.full(n, nll_base), np.full(n, 1e-3))
+    (tmp_path / f"{name}.json").write_text("{}", encoding="utf-8")
+    return llama_kld.load(prefix)
+
+
+def test_restrict_distinguishes_wide_coordinates_and_accepts_unsorted_rows(tmp_path):
+    # DR-289: (1, 0) is not (0, 2^20); DR-933: rows in any order.
+    wide = _coords_arm(tmp_path, "wide", np.array([0, 1]), np.array([1 << 20, 0]))
+    wanted = _coords_arm(tmp_path, "wanted", np.array([1]), np.array([0]))
+    assert llama_kld.restrict(wide, wanted).kld.tolist() == [1e-3]
+    unsorted = _coords_arm(tmp_path, "unsorted", np.array([0, 0]), np.array([1, 0]))
+    zero = _coords_arm(tmp_path, "zero", np.array([0]), np.array([0]))
+    assert llama_kld.restrict(unsorted, zero).kld.tolist() == [1e-3]
+    with pytest.raises(ValueError):
+        llama_kld.restrict(wide, _coords_arm(tmp_path, "absent", np.array([0]), np.array([0])))
+
+
+def test_pairing_needs_one_reference_and_real_digests(tmp_path):
+    # DR-288: equal arm values against different references are not a pair; DR-290: a JSON false is no digest.
+    a = _coords_arm(tmp_path, "a", np.zeros(4, dtype=int), np.arange(4))
+    b = _coords_arm(tmp_path, "b", np.zeros(4, dtype=int), np.arange(4), nll_base=4.0)
+    with pytest.raises(ValueError, match="different references"):
+        llama_kld.paired(a, b)
+    assert not llama_kld.same_statistics(a, b)
+    for bad in ([False] * 4, [0] * 4, [""] * 4, "abcd"):
+        with pytest.raises(ValueError, match="digests"):
+            _digested(tmp_path, "bad", bad)
+
+
+def test_printout_numbers_with_exponents_and_missing_errors(tmp_path):
+    # DR-291, DR-691, DR-657
+    text = PRINTOUT.replace("Mean    KLD:   0.001000 ±   0.000100", "Mean    KLD:   1.2e-08 ±   3.4e-09")
+    assert llama_kld.parse_printout(text)["Mean KLD"] == (1.2e-8, 3.4e-9)
+    no_error = PRINTOUT.replace("Same top p: 99.000 ± 0.500 %", "Same top p: 50.000 %")
+    top = llama_kld.printout_point(no_error)["same_top"]
+    assert top["value"] == 0.5 and np.isnan(top["low"]) and np.isnan(top["high"])
+    explicit = llama_kld.printout_point(PRINTOUT.replace("Same top p: 99.000 ± 0.500 %", "Same top p: 50.000 ± 0.000 %"))
+    assert explicit["same_top"]["low"] == explicit["same_top"]["high"] == 0.5
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    assert llama_kld.main(["printout-diff", str(empty), str(empty)]) == 2
+
+
+def test_table_json_keeps_every_arm_and_never_overwrites_an_input(tmp_path):
+    # DR-658, DR-659
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir(), second.mkdir()
+    for folder in (first, second):
+        _arm(folder, "same", np.full(8, 1e-3), np.ones(8, dtype=bool), 2)
+    out = tmp_path / "table.json"
+    assert llama_kld.main(["table", str(first / "same"), str(second / "same"), "--json", str(out)]) == 0
+    assert len(json.loads(out.read_text(encoding="utf-8"))) == 2
+    meta = (first / "same.json").read_text(encoding="utf-8")
+    with pytest.raises(SystemExit, match="own metadata"):
+        llama_kld.main(["table", str(first / "same"), "--json", str(first / "same.json")])
+    assert (first / "same.json").read_text(encoding="utf-8") == meta
+
+
+def test_positions_are_written_only_as_whole_coordinates(tmp_path):
+    # DR-690
+    for chunk, position, same in ((np.array([0.9]), np.array([1]), [1]), (np.array([0]), np.array([1.8]), [1]),
+                                  (np.array([0]), np.array([1]), [0.5]), (np.array([np.nan]), np.array([1]), [1])):
+        with pytest.raises(ValueError, match="write_positions"):
+            llama_kld.write_positions(tmp_path / "x", chunk, position, np.zeros(1), np.zeros(1), same, np.zeros(1),
+                                      np.zeros(1))

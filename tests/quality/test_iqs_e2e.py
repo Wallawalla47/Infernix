@@ -78,9 +78,84 @@ def test_golden_hashes_are_recorded_then_disclosed(tmp_path) -> None:
     # A build may change the reproducible route's bits by a declared numerics change (model-quality.md 6.1):
     # a changed hash is reported with the new hashes, never failed.
     store = tmp_path / "golden.json"
-    first = iqs_e2e.golden(store, "a.infernix", ["x", "y"])["golden"]
+    first = iqs_e2e.golden(store, "a.infernix", "p1", ["x", "y"])["golden"]
     assert first["recorded"] and store.is_file()
-    assert iqs_e2e.golden(store, "a.infernix", ["x", "y"])["golden"]["equal"]
-    changed = iqs_e2e.golden(store, "a.infernix", ["x", "z"])["golden"]
+    assert iqs_e2e.golden(store, "a.infernix", "p1", ["x", "y"])["golden"]["equal"]
+    changed = iqs_e2e.golden(store, "a.infernix", "p1", ["x", "z"])["golden"]
     assert not changed["equal"] and changed["changed"] == [1] and changed["hashes"] == ["x", "z"]
     assert "passed" not in changed
+
+
+def test_golden_coverage_and_baseline_drift_is_not_a_numerics_change(tmp_path) -> None:
+    store = tmp_path / "golden.json"
+    iqs_e2e.golden(store, "dir/a.infernix", "p1", ["x", "y"])
+    for hashes in (["x"], ["x", "y", "z"]):          # shortened and lengthened runs
+        drift = iqs_e2e.golden(store, "other/a.infernix", "p1", hashes)["golden"]
+        assert not drift["equal"] and drift["incompatible"] and drift["changed"] == []
+        assert "different cases" in drift["detail"]
+    other_model = iqs_e2e.golden(store, "b.infernix", "p1", ["x", "y"])["golden"]
+    assert other_model["incompatible"] and "another artifact" in other_model["detail"]
+    other_prompts = iqs_e2e.golden(store, "a.infernix", "p2", ["x", "y"])["golden"]
+    assert other_prompts["incompatible"] and "another request set" in other_prompts["detail"]
+
+
+def test_sensitivity_verdict_does_not_depend_on_order_for_equal_basenames(tmp_path) -> None:
+    from types import SimpleNamespace
+    paths = []
+    for folder, control in (("a", 3), ("b", 0)):
+        (tmp_path / folder).mkdir()
+        path = tmp_path / folder / "result.json"
+        path.write_text(json.dumps({"negative_control": {"differences": control}}), encoding="utf-8")
+        paths.append(str(path))
+    forward = iqs_e2e.check_sensitivity(SimpleNamespace(results=paths))
+    backward = iqs_e2e.check_sensitivity(SimpleNamespace(results=paths[::-1]))
+    assert forward["passed"] and backward["passed"] and forward["controls"] == backward["controls"]
+    assert sorted(forward["controls"].values()) == [0, 3]
+
+
+def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    args = SimpleNamespace(spec_args=["--spec", "x"], samples=0, serve="s", artifact="a", server_args=[],
+                           log=tmp_path / "log")
+    started = []
+    monkeypatch.setattr(iqs_e2e, "server", lambda *a, **k: started.append(1))
+    with pytest.raises(ValueError, match="positive"):
+        iqs_e2e.check_specdist(args)
+    assert not started
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_server(exe, artifact, extra, log, concurrency=4):
+        yield "spec" if "--spec" in extra and "off" not in extra else "plain"
+
+    monkeypatch.setattr(iqs_e2e, "server", fake_server)
+    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples: [
+        [f"{client}{p}-{i}" for i in range(samples)] for p in range(len(prompts))])
+    args.samples = 20
+    result = iqs_e2e.check_specdist(args)
+    assert not result["passed"] and result["inconclusive"] and result["dof"] == [0, 0, 0, 0]
+
+
+def test_marked_answer_wins_over_later_numbers_and_zero_discordance_needs_a_sample() -> None:
+    assert iqs_e2e.gsm_answer("Work.\nAnswer: 13\nNote: this holds in 2 cases.") == "13"
+    same = [True] * 5 + [False] * 5
+    assert not iqs_e2e.paired_loss(same, list(same), 0.03)["passed"]            # 10 items cannot support 3 points
+    big = [True] * 800 + [False] * 200
+    assert iqs_e2e.paired_loss(big, list(big), 0.03)["passed"]
+
+
+def test_log_directory_is_created_before_the_server_starts(tmp_path, monkeypatch) -> None:
+    log = tmp_path / "fresh" / "nested" / "r.serve.log"
+
+    class Stop(Exception):
+        pass
+
+    def popen(*a, **k):
+        assert log.parent.is_dir()
+        raise Stop
+
+    monkeypatch.setattr(iqs_e2e.subprocess, "Popen", popen)
+    with pytest.raises(Stop):
+        with iqs_e2e.server("exe", "art", [], log):
+            pass

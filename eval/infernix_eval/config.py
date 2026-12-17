@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass, field
+import os
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -58,15 +59,19 @@ class RequestConfig:
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
             or timeout <= 0
         ):
-            raise ConfigError(f"{where}.timeout_seconds must be positive")
+            raise ConfigError(f"{where}.timeout_seconds must be positive and finite")
         if (
             isinstance(interval, bool)
             or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
             or interval < 0
         ):
-            raise ConfigError(f"{where}.retry_interval_seconds must be non-negative")
+            raise ConfigError(
+                f"{where}.retry_interval_seconds must be non-negative and finite"
+            )
         headers = _mapping(data.get("headers", {}), f"{where}.headers")
         if not all(
             isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
@@ -240,9 +245,13 @@ class SuiteConfig:
             JobConfig.from_dict(item, f"{where}.jobs[{i}]")
             for i, item in enumerate(jobs_raw)
         )
-        ids = [job.id for job in jobs]
+        # A job's results live in a directory named by its id, and Windows and macOS volumes fold case: ids that
+        # differ only in case would share one directory.
+        ids = [job.id.casefold() for job in jobs]
         if len(ids) != len(set(ids)):
-            raise ConfigError(f"{where}.jobs contains duplicate job ids")
+            raise ConfigError(
+                f"{where}.jobs contains duplicate job ids (compared without regard to case)"
+            )
         return cls(name=name, jobs=jobs)
 
 
@@ -270,9 +279,10 @@ class ProgressConfig:
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
+                or not math.isfinite(value)
                 or value <= 0
             ):
-                raise ConfigError(f"{where}.{key} must be positive")
+                raise ConfigError(f"{where}.{key} must be positive and finite")
         return cls(
             enabled=enabled,
             refresh_seconds=float(refresh),
@@ -402,10 +412,59 @@ def _job_to_dict(job: JobConfig) -> dict[str, Any]:
     return out
 
 
+def _absolute_dataset_paths(suite: SuiteConfig, base: Path) -> SuiteConfig:
+    """A relative EvalScope dataset path (backend_args.dataset_dir, dataset_args.local_path) names a place beside
+    the configuration file, not beside the process's working directory: it is made absolute here, once, so the
+    effective configuration, its fingerprint and a resume from any directory all name the same dataset."""
+
+    def resolved(value: Any) -> Any:
+        if (
+            isinstance(value, str)
+            and value.strip()
+            and not Path(value).is_absolute()
+            and not os.path.isabs(value)
+        ):
+            return str((base / value).resolve())
+        return value
+
+    jobs = []
+    for job in suite.jobs:
+        if job.backend != "evalscope":
+            jobs.append(job)
+            continue
+        args = dict(job.backend_args)
+        if "dataset_dir" in args:
+            args["dataset_dir"] = resolved(args["dataset_dir"])
+        nested = args.get("dataset_args")
+        if isinstance(nested, dict) and "local_path" in nested:
+            args["dataset_args"] = {**nested, "local_path": resolved(nested["local_path"])}
+        jobs.append(replace(job, backend_args=args))
+    return SuiteConfig(name=suite.name, jobs=tuple(jobs))
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """safe_load that refuses a mapping holding one key twice (YAML's default keeps the last, silently dropping
+    the earlier block, e.g. two `smoke:` suites)."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key != "<<" and key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_config(path: str | Path) -> AppConfig:
     source = Path(path).resolve()
     try:
-        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+        raw = yaml.load(source.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
     except FileNotFoundError as exc:
         raise ConfigError(f"configuration file not found: {source}") from exc
     except yaml.YAMLError as exc:
@@ -425,7 +484,8 @@ def load_config(path: str | Path) -> AppConfig:
         name: TargetConfig.from_dict(name, value) for name, value in targets_raw.items()
     }
     suites = {
-        name: SuiteConfig.from_dict(name, value) for name, value in suites_raw.items()
+        name: _absolute_dataset_paths(SuiteConfig.from_dict(name, value), source.parent)
+        for name, value in suites_raw.items()
     }
     config = AppConfig(
         schema_version=1,

@@ -10,6 +10,8 @@ never closed. The request log keeps each request's generated token ids, so this 
                       end-of-turn tokens) after the last reasoning close
   unclosed_reasoning  thinking was on, a stop, no tool call, and no reasoning close at all
   content             any other stop with visible content
+  undecodable         with a tokenizer: the reply after the close has ids the tokenizer does not hold and no
+                      other visible text, so it is neither shown to be empty nor to have content
   output_limit        the output budget ended the reply
   other               every other finish reason (context_capacity, cancelled)
 
@@ -18,10 +20,12 @@ the counts, so a group of one request is not mistaken for a rate. Rotated files 
 the order given.
 
   py -3.11 -I tools/quality/count_empty_replies.py LOG [LOG ...]
-      [--tokenizer-json tokenizer.json] [--json]
+      [--tokenizer-json [MODEL=]tokenizer.json ...] [--json]
 
 `--tokenizer-json` (an artifact's resource/text/tokenizer.json) decodes the tokens after the close, so a
-reply of only newlines counts as empty; without it only an end-of-turn token or nothing counts.
+reply of only newlines counts as empty; without it only an end-of-turn token or nothing counts. A log of
+several models needs one `MODEL=PATH` per model (MODEL as the log names it): one vocabulary cannot decode
+another model's ids.
 """
 
 from __future__ import annotations
@@ -55,24 +59,31 @@ def byte_decoder() -> dict[str, int]:
 class Vocabulary:
     def __init__(self, path: Path | None) -> None:
         self.ids = dict(DEFAULT_IDS)
-        self.tokens: dict[int, str] = {}
-        self.decoder = byte_decoder()
+        self.tokens: dict[int, bytes] = {}
+        decoder = byte_decoder()
         if path is None:
             return
         document = json.loads(path.read_text(encoding="utf-8"))
         for added in document.get("added_tokens", ()):
             if added["content"] in self.ids:
                 self.ids[added["content"]] = added["id"]
-        self.tokens = {identifier: token for token, identifier in document["model"]["vocab"].items()}
+        for token, identifier in document["model"]["vocab"].items():
+            self.tokens[identifier] = bytes(decoder.get(char, ord("?")) for char in token)
+        # an added token's content is its literal text, not a byte-level BPE spelling
+        for added in document.get("added_tokens", ()):
+            self.tokens[added["id"]] = added["content"].encode("utf-8")
 
-    def text(self, ids: list[int]) -> str:
+    def text(self, ids: list[int]) -> tuple[str, bool]:
+        """The decoded text of the ids the vocabulary knows, and whether every id was known."""
         data = bytearray()
+        known = True
         for identifier in ids:
             token = self.tokens.get(identifier)
             if token is None:
-                return "?"
-            data.extend(self.decoder.get(char, ord("?")) for char in token)
-        return data.decode("utf-8", errors="replace")
+                known = False
+                continue
+            data.extend(token)
+        return data.decode("utf-8", errors="replace"), known
 
 
 def classify(record: dict, vocabulary: Vocabulary) -> str:
@@ -97,19 +108,35 @@ def classify(record: dict, vocabulary: Vocabulary) -> str:
     tail = [identifier for identifier in tail if identifier not in ends]
     if not tail:
         return "empty_content"
-    if vocabulary.tokens and not vocabulary.text(tail).strip():
-        return "empty_content"
+    if vocabulary.tokens:
+        text, known = vocabulary.text(tail)
+        if text.strip():
+            return "content"
+        # ids the vocabulary does not hold are not visible text: neither content nor an established empty reply
+        return "empty_content" if known else "undecodable"
     return "content"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("logs", nargs="+", type=Path)
-    parser.add_argument("--tokenizer-json", type=Path, default=None)
+    parser.add_argument("--tokenizer-json", action="append", default=[], metavar="[MODEL=]PATH",
+                        help="a tokenizer.json; MODEL=PATH binds it to the requests of that model (repeat per model), "
+                             "a bare PATH is for a log of one model")
     parser.add_argument("--json", action="store_true", help="print the groups as JSON")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    vocabulary = Vocabulary(args.tokenizer_json)
+    by_model: dict[str, Vocabulary] = {}
+    unbound = None
+    for value in args.tokenizer_json:
+        model, _, path = value.partition("=")
+        if path and model:
+            by_model[model] = Vocabulary(Path(path))
+        else:
+            unbound = Vocabulary(Path(value))
+    plain = Vocabulary(None)
+    models: set = set()
+    used_unbound = False
     groups: dict[tuple, Counter] = defaultdict(Counter)
     total = Counter()
     for path in args.logs:
@@ -133,9 +160,20 @@ def main() -> int:
                     request.get("requested_reasoning_effort"),
                     request.get("label"),
                 )
+                models.add(key[0])
+                if key[0] in by_model:
+                    vocabulary = by_model[key[0]]
+                elif unbound is not None:
+                    vocabulary, used_unbound = unbound, True
+                else:
+                    vocabulary = plain
                 category = classify(record, vocabulary)
                 groups[key][category] += 1
                 total[category] += 1
+    if used_unbound and len(models) > 1:
+        # one vocabulary would decode every model's ids as its own: the foreign model's empty rate is invented
+        raise SystemExit(f"the log holds {len(models)} models ({sorted(map(str, models))}) but --tokenizer-json "
+                         "gives one tokenizer without a MODEL=; bind each model's tokenizer as MODEL=PATH")
 
     rows = []
     for key in sorted(groups, key=str):
@@ -148,6 +186,7 @@ def main() -> int:
                 "reasoning_effort": key[2],
                 "label": key[3],
                 "requests": requests,
+                "tokenizer": key[0] in by_model or unbound is not None,
                 "counts": dict(counts),
                 "empty": counts["empty_content"] + counts["unclosed_reasoning"],
             }
@@ -158,10 +197,14 @@ def main() -> int:
         return 0
     print(f"{'model':44} {'temp':>5} {'effort':>8} {'label':>18} {'requests':>9} {'empty':>6}  counts")
     for row in rows:
+        temperature = "-" if row["temperature"] is None else str(row["temperature"])  # absent in the log
         print(
-            f"{str(row['model'])[:44]:44} {row['temperature']:>5} {str(row['reasoning_effort']):>8} "
+            f"{str(row['model'])[:44]:44} {temperature:>5} {str(row['reasoning_effort']):>8} "
             f"{str(row['label'])[:18]:>18} {row['requests']:>9} {row['empty']:>6}  {row['counts']}"
         )
+    if models and by_model and any(not row["tokenizer"] for row in rows):
+        print("note: groups of a model without a tokenizer (MODEL=PATH) are classified with the default "
+              "special-token ids and without decoding the text after the reasoning close", file=sys.stderr)
     requests = sum(total.values())
     empty = total["empty_content"] + total["unclosed_reasoning"]
     print(f"\n{requests} requests, {empty} ended empty ({100.0 * empty / requests:.1f} %)" if requests else "no request_done records")

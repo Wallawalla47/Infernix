@@ -53,6 +53,7 @@ def free_port() -> int:
 def server(exe: str, artifact: str, extra: list[str], log: Path, concurrency: int = 4, startup_s: int = 1800):
     port = free_port()
     args = [exe, artifact, "--port", str(port), "--max-concurrency", str(concurrency), "--log-level", "warning"] + extra
+    log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as out:
         proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT)
         try:
@@ -148,7 +149,8 @@ def check_identity(args) -> dict:
               "detail": "every response identical alone, together and reversed" if not differences
               else f"{len(differences)} differ: {', '.join(differences[:6])}", "differences": differences}
     if args.golden:
-        result.update(golden(Path(args.golden), args.artifact, hashes))
+        prompts = hashlib.sha256(json.dumps([plain, prefixed], sort_keys=True).encode()).hexdigest()
+        result.update(golden(Path(args.golden), args.artifact, prompts, hashes))
         result["detail"] += "; " + result["golden"]["detail"]
     if args.negative_control:
         with server(args.serve, args.artifact, args.server_args, args.log) as client:
@@ -164,11 +166,15 @@ def check_sensitivity(args) -> dict:
     """The identity comparison is shown able to see a difference when some artifact's default route, compared
     the same way, showed one: the comparison code is the same for every artifact."""
     seen = {}
+    stems = [Path(path).stem for path in args.results]
     for path in args.results:
         result = json.loads(Path(path).read_text(encoding="utf-8"))
         control = result.get("negative_control")
         if control is not None:
-            seen[Path(path).stem] = int(control.get("differences", 0))
+            # the basename names a result unless another input shares it: then the whole path does, so no
+            # result replaces another and the verdict does not depend on the argument order
+            name = Path(path).stem if stems.count(Path(path).stem) == 1 else str(path)
+            seen[name] = int(control.get("differences", 0))
     passed = any(count > 0 for count in seen.values())
     detail = ", ".join(f"{name}: {count}" for name, count in sorted(seen.items())) or "no negative control ran"
     return {"passed": passed, "controls": seen,
@@ -176,17 +182,30 @@ def check_sensitivity(args) -> dict:
             else "no artifact's default route showed a difference, so the comparison is unproven (" + detail + ")"}
 
 
-def golden(store: Path, artifact: str, hashes: list[str]) -> dict:
+def golden(store: Path, artifact: str, prompts: str, hashes: list[str]) -> dict:
     """The reproducible route's responses against the hashes an earlier build stored (recorded when absent).
     Disclosure, not a criterion: a changed hash is a numerics change for the release to declare, which then
     records the new hashes this result carries."""
     if not store.is_file():
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({"artifact": artifact, "hashes": hashes}, indent=1) + "\n", encoding="utf-8")
+        store.write_text(json.dumps({"artifact": Path(artifact).name, "prompts": prompts, "hashes": hashes},
+                                    indent=1) + "\n", encoding="utf-8")
         return {"golden": {"equal": True, "recorded": True, "detail": f"recorded {len(hashes)} golden hashes"}}
-    stored = json.loads(store.read_text(encoding="utf-8"))["hashes"]
+    record = json.loads(store.read_text(encoding="utf-8"))
+    stored = record["hashes"]
+    # hashes of another artifact or another request set say nothing about this build's numerics, and a different
+    # number of cases is a different comparison, not a changed response: report those as incompatible baselines
+    if record.get("artifact") != Path(artifact).name or record.get("prompts") != prompts:
+        what = "another artifact" if record.get("artifact") != Path(artifact).name else "another request set"
+        return {"golden": {"equal": False, "incompatible": True, "changed": [], "hashes": hashes,
+                           "detail": f"{store} holds hashes of {what}: not comparable, record it again for this "
+                                     "artifact to compare later builds"}}
+    if len(stored) != len(hashes):
+        return {"golden": {"equal": False, "incompatible": True, "changed": [], "hashes": hashes,
+                           "detail": f"{store} holds {len(stored)} hashes against {len(hashes)} cases now: the "
+                                     "comparison covers different cases, not a numerics change"}}
     changed = [i for i, (a, b) in enumerate(zip(stored, hashes)) if a != b]
-    equal = not changed and len(stored) == len(hashes)
+    equal = not changed
     return {"golden": {"equal": equal, "changed": changed, "hashes": hashes,
                        "detail": f"golden hashes equal ({len(hashes)})" if equal
                        else f"{len(changed)} of {len(hashes)} reproducible responses changed since {store}: a "
@@ -305,20 +324,34 @@ def check_specdist(args) -> dict:
                "Continue the story: The door opened and", "Give a random number between 1 and 50."]
     if not args.spec_args:
         raise ValueError("specdist needs the speculation arguments (--spec-arg)")
+    if args.samples <= 0:
+        raise ValueError(f"specdist needs a positive --samples count, got {args.samples}")
     # serve speculates by default (--spec auto), so the plain arm says --spec off
     with server(args.serve, args.artifact, args.server_args + args.spec_args, args.log, concurrency=8) as client:
         with_spec = sample(client, prompts, args.samples)
     with server(args.serve, args.artifact, args.server_args + ["--spec", "off"], args.log, concurrency=8) as client:
         without = sample(client, prompts, args.samples)
+    for arm in (with_spec, without):
+        if len(arm) != len(prompts) or any(len(s) != args.samples for s in arm):
+            raise RuntimeError(f"specdist expected {args.samples} samples for each of {len(prompts)} prompts per arm")
     tests = [homogeneity(a, b) for a, b in zip(with_spec, without)]
     alpha = 1e-3 / len(prompts)
-    passed = all(p >= alpha for p, _ in tests)
-    return {"passed": passed, "p_values": [p for p, _ in tests], "dof": [d for _, d in tests],
-            "detail": "speculative sampling matches plain sampling: p " + ", ".join(f"{p:.3g}" for p, _ in tests)}
+    # a prompt whose samples leave fewer than two categories gave the test nothing to separate (dof 0, p 1 by
+    # convention): the comparison is inconclusive there, not a pass
+    empty = [i for i, (_, d) in enumerate(tests) if d == 0]
+    passed = all(p >= alpha for p, _ in tests) and not empty
+    detail = "speculative sampling matches plain sampling: p " + ", ".join(f"{p:.3g}" for p, _ in tests)
+    if empty:
+        detail = f"inconclusive: prompts {empty} gave no category to compare (degrees of freedom 0); " + detail
+    return {"passed": passed, "inconclusive": bool(empty), "p_values": [p for p, _ in tests],
+            "dof": [d for _, d in tests], "detail": detail}
 
 
 def gsm_answer(text: str) -> str | None:
-    found = re.findall(r"-?\d[\d,]*\.?\d*", text.replace("$", ""))
+    text = text.replace("$", "")
+    # the marker the prompt asks for decides; the last number is only the fallback when the model did not write one
+    marked = re.findall(r"answer\s*:\s*\**\s*(-?\d[\d,]*\.?\d*)", text, flags=re.IGNORECASE)
+    found = marked or re.findall(r"-?\d[\d,]*\.?\d*", text)
     return found[-1].replace(",", "").rstrip(".") if found else None
 
 
@@ -369,6 +402,10 @@ def paired_loss(base: list[bool], fast: list[bool], margin: float) -> dict:
     loss = (only_base - only_fast) / n
     se = math.sqrt(max(only_base + only_fast - n * loss * loss, 0.0)) / n
     bound = loss + 1.96 * se
+    if only_base + only_fast == 0:
+        # no discordant item makes the normal bound collapse to zero whatever n is: bound the loss by the exact
+        # one-sided 97.5 % limit on the discordance rate (0.025 ** (1/n)), which a small sample cannot meet
+        bound = 1.0 - 0.025 ** (1.0 / n)
     return {"reproducible": sum(base) / n, "default": sum(fast) / n, "flips": only_base + only_fast, "items": n,
             "only_reproducible": only_base, "only_default": only_fast, "loss": loss, "loss_bound": bound,
             "margin": margin, "passed": bound <= margin}

@@ -225,10 +225,16 @@ eval/.venv/bin/python -m infernix_eval resume --run eval/runs/<run-id>
 eval/.venv/bin/python -m infernix_eval summarize --run eval/runs/<run-id>
 ```
 
-Resume rejects a changed effective configuration or backend version. Jobs whose stored result is
-`completed` are skipped; a failed, cancelled or unfinished job runs again, and an incomplete
-EvalScope job reuses its own prediction cache when available. A report left in a job directory by
-an earlier attempt is never reused: the attempt must have written it.
+Resume rejects a changed effective configuration or backend version (the `evalscope`, `bfcl-eval`
+and `soundfile` packages recorded in `manifest.json`, for the backends the suite uses; start a new
+run to measure with other versions). One process works on a run directory at a time (`run.lock`).
+Jobs whose stored result is `completed` and belongs to that job are skipped; a damaged or foreign
+result file, and a failed, cancelled or unfinished job, run again. An incomplete EvalScope job reuses
+its own prediction cache only when the served model's live identity is the one that made the cache
+(an unknown or different one starts the job again, the earlier predictions kept beside as
+`predictions-other-model`). A report left in a job directory by an earlier attempt is never reused: it
+is moved to `reports-previous` before the attempt starts. A relative `dataset_dir` or
+`dataset_args.local_path` is resolved against the configuration file's directory when it is loaded.
 
 A job is `completed` only when EvalScope returned its report, every prediction request succeeded
 and, for a full dataset run, every planned sample was scored. Failed requests make the job `failed`

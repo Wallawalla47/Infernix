@@ -406,3 +406,209 @@ def test_an_archived_run_reports_but_does_not_resume(tmp_path):
     assert engine_compare.resume_problems(config, engine_compare.plan(config)[0], resuming=True) == [
         f"the reference base {tmp_path / 'reference.kld'} was removed: the run is archived (it reports) and does not "
         f"resume"]
+
+
+# Defect-fix round 2026-12-16 -------------------------------------------------------------------------------------
+
+def _engine_meta_step(config, **engine):
+    return engine_compare.Step("E-x", "engine", "P", [], 1, engine={"name": "x", **engine}, meta={"prefix": "x"})
+
+
+def test_an_engine_step_with_only_metadata_is_not_finished_and_a_zero_exit_without_output_fails(tmp_path, monkeypatch):
+    # DR-276, DR-954
+    config = _config(tmp_path, decode=False, spec=[], paths=[],
+                     engines=[{"name": "e", "kind": "rows-command", "argv": ["x"], "protocol": "P"}])
+    step = engine_compare.plan(config)[0][-1]
+    _meta(tmp_path, step.id, arm="engine", positions=str(tmp_path / "missing"))
+    assert not engine_compare._payload(config, step)
+    _meta(tmp_path, step.id, arm="engine", printout=str(tmp_path / "absent.txt"))
+    assert not engine_compare._payload(config, step)
+    (tmp_path / "absent.txt").write_text("x", encoding="utf-8")
+    assert engine_compare._payload(config, step)
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return type("Result", (), {"returncode": 0, "stdout": "v1\n"})()
+        calls.append(argv)
+        assert len(calls) < 5, "the same step was run again and again"
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(engine_compare.subprocess, "run", fake_run)
+    work = tmp_path / "w"
+    work.mkdir()
+    assert engine_compare.run(_config(tmp_path, work=str(work), decode=False, spec=[])) == 1   # reference "ran", wrote nothing
+    assert len(calls) == 1 and not (work / "identity" / "reference.json").exists()
+
+
+def test_two_engine_names_that_resolve_to_one_id_are_refused_before_any_run(tmp_path):
+    # DR-277
+    engines = [{"name": "Engine A", "kind": "positions", "prefix": "a"}, {"name": "Engine/A", "kind": "positions",
+                                                                         "prefix": "b"}]
+    with pytest.raises(ValueError, match="E-Engine-A"):
+        engine_compare.plan(_config(tmp_path, engines=engines))
+
+
+def test_a_companion_model_inside_the_work_directory_is_part_of_a_steps_identity(tmp_path):
+    # DR-278, DR-666
+    draft = tmp_path / "draft.infernix"
+    draft.write_bytes(b"one")
+    step = engine_compare.Step("P-x", "default", "P", ["certify.exe", "prefill", "--draft-model", str(draft)], 1)
+    config = _config(tmp_path)
+    before = engine_compare.step_identity(config, step)
+    draft.write_bytes(b"another draft")
+    assert engine_compare.step_identity(config, step) != before
+    # the run's own outputs stay excluded
+    out = tmp_path / "reference.kld"
+    out.write_bytes(b"x")
+    generated = engine_compare.Step("P-y", "default", "P", ["certify.exe", "--llama-base", str(out)], 1)
+    first = engine_compare.step_identity(config, generated)
+    out.write_bytes(b"yy")
+    assert engine_compare.step_identity(config, generated) == first
+    # a writer's continuation volume
+    artifact = tmp_path / "models" / "m.infernix"
+    artifact.parent.mkdir()
+    artifact.write_bytes(b"entry")
+    (artifact.parent / "m.infernix.part-0001").write_bytes(b"volume")
+    cfg = _config(tmp_path, work=str(tmp_path / "work"), artifact=str(artifact))
+    one = engine_compare.manifest(cfg)["artifact"]
+    (artifact.parent / "m.infernix.part-0001").write_bytes(b"a longer volume")
+    assert engine_compare.manifest(cfg)["artifact"] != one and len(one) == 2
+
+
+def test_a_failed_version_command_is_no_build_id(tmp_path, monkeypatch):
+    # DR-279
+    exe = tmp_path / "certify.exe"
+    exe.write_bytes(b"x")
+
+    def failing(*args, **kwargs):
+        return type("R", (), {"returncode": 2, "stdout": "usage: certify ..."})()
+
+    monkeypatch.setattr(engine_compare.subprocess, "run", failing)
+    identity = engine_compare._certify_identity(str(exe))
+    assert identity["path"] == str(exe.resolve()) and "build" not in identity
+
+
+def test_a_producer_is_reaped_when_its_scorer_cannot_start(tmp_path, monkeypatch):
+    # DR-280, DR-745
+    events = []
+
+    class Pipe:
+        def close(self):
+            events.append("pipe closed")
+
+    class Producer:
+        stdout = Pipe()
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            events.append("producer killed")
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            events.append("producer reaped")
+            return self.returncode
+
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 2:
+            raise FileNotFoundError("no scorer")
+        return Producer()
+
+    monkeypatch.setattr(engine_compare.subprocess, "Popen", popen)
+    config = _config(tmp_path, decode=False, spec=[], paths=[],
+                     engines=[{"name": "e", "kind": "rows-command", "argv": ["x"], "protocol": "P"}])
+    step = engine_compare.plan(config)[0][-1]
+    with open(tmp_path / "log", "wb") as log, pytest.raises(FileNotFoundError):
+        engine_compare._run_engine(config, step, log)
+    assert "producer killed" in events and "producer reaped" in events
+
+
+def test_a_stale_rows_file_is_not_the_new_attempts_evidence(tmp_path, monkeypatch):
+    # DR-731: a fresh successful summary but no new rows must not publish the previous attempt's CSV
+    config = _config(tmp_path, decode=False, spec=[], paths=[],
+                     engines=[{"name": "ll", "kind": "llama-perplexity", "binary": "lp.exe", "model": "m.gguf",
+                               "positions": True}])
+    step = engine_compare.plan(config)[0][-1]
+    stale = tmp_path / f"{step.id}.positions.csv"
+    stale.write_text("old rows\n", encoding="utf-8")
+
+    def fake_run(argv, stdout, **kwargs):
+        stdout.write(b"====== Perplexity statistics ======\nMean KLD: 1 +- 1\n")
+        stdout.flush()
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(engine_compare.subprocess, "run", fake_run)
+    with open(tmp_path / "log", "w+b") as log:
+        assert engine_compare._run_engine(config, step, log) == 3
+    assert not stale.exists() and not (tmp_path / f"{step.id}.json").exists()
+
+
+def test_json_in_an_engine_argument_is_not_a_placeholder(tmp_path):
+    # DR-732
+    kwargs = '{"gpu_memory_utilization": 0.8}'
+    config = _config(tmp_path, engines=[{"name": "v", "kind": "rows-command", "protocol": "P",
+                                         "argv": ["py", "--base", "{base}", "--engine-kwargs", kwargs, "--n", "{chunks}"]}])
+    argv = engine_compare.plan(config)[0][-1].argv
+    assert argv[argv.index("--engine-kwargs") + 1] == kwargs
+    assert argv[argv.index("--base") + 1] == str(tmp_path / "reference.kld") and argv[-1] == "0"
+
+
+def test_the_report_survives_arms_on_incompatible_subsets_and_writes_strict_json(tmp_path):
+    # DR-739, DR-740
+    (tmp_path / "model.infernix").write_bytes(b"weights")
+    (tmp_path / "wiki.test.raw").write_text("text", encoding="utf-8")
+    config = _config(tmp_path, artifact=str(tmp_path / "model.infernix"), text=str(tmp_path / "wiki.test.raw"),
+                     twin_seeds=[1], decode=False, spec=[], paths=[],
+                     engines=[{"name": "s4", "kind": "rows-command", "argv": ["b"], "protocol": "P"},
+                              {"name": "s3", "kind": "rows-command", "argv": ["b"], "protocol": "P"}])
+    rng = np.random.default_rng(3)
+    n = 800
+    _meta(tmp_path, "reference.kld", chunks=40)
+    floor = rng.exponential(2e-3, n)
+    _arm(tmp_path, "P-twin-s1", floor, np.ones(n, dtype=bool))           # no top-1 flip: a floor of zero disagreement
+    _arm(tmp_path, "P-default-int8", floor, rng.random(n) > 0.01)
+    chunk = np.repeat(np.arange(40), n // 40)
+    for name, stride in (("E-s4", 4), ("E-s3", 3)):
+        keep = np.arange(n) % stride == 0
+        llama_kld.write_positions(tmp_path / (name + ".rows"), chunk[keep], np.arange(n)[keep], floor[keep],
+                                  np.zeros(keep.sum()), np.ones(keep.sum(), dtype=bool), np.full(keep.sum(), 2.0),
+                                  np.full(keep.sum(), 2.0))
+        _meta(tmp_path, name + ".rows", arm="llama_rows")
+        _meta(tmp_path, name, arm="engine", engine=name, positions=str(tmp_path / (name + ".rows")))
+    config = _sealed(config)
+    result = engine_compare.report(config, resamples=50)
+    assert "E-s4" in result["subsets"] and result["arms"]["E-s3"]
+    assert any("not compared on them" in note for note in result["notes"])
+    assert engine_compare.main(["report", str(tmp_path / "config.json"), "--resamples", "50"]) == 0
+
+    def refuse(constant):
+        raise ValueError(constant)
+
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"), parse_constant=refuse)
+    status = report["default_ratio_status"]["P-default-int8"]["disagreement"]
+    assert status == "above_zero_floor" and report["default_ratios"]["P-default-int8"]["disagreement"][0] is None
+
+
+def test_the_check_mode_of_report_exits_nonzero_on_a_failed_invariance_check(tmp_path):
+    # DR-741
+    (tmp_path / "model.infernix").write_bytes(b"weights")
+    (tmp_path / "wiki.test.raw").write_text("text", encoding="utf-8")
+    config = _config(tmp_path, artifact=str(tmp_path / "model.infernix"), text=str(tmp_path / "wiki.test.raw"),
+                     twin_seeds=[1], arms="split", spec=[], paths=[])
+    rng = np.random.default_rng(4)
+    kld = rng.exponential(1e-3, 800)
+    same = np.ones(800, dtype=bool)
+    _meta(tmp_path, "reference.kld", chunks=40)
+    _arm(tmp_path, "P-twin-s1", kld, same)
+    _arm(tmp_path, "D-reproducible-int8-c8", kld, same, digests=["a"] * 40)
+    _arm(tmp_path, "D-reproducible-int8-c1-check", kld, same, digests=["b"] * 40)
+    _sealed(config)
+    assert engine_compare.main(["report", str(tmp_path / "config.json")]) == 0
+    assert engine_compare.main(["report", str(tmp_path / "config.json"), "--check"]) == 1

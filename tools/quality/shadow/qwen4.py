@@ -105,6 +105,10 @@ class VolumeEmbedding(torch.nn.Module):
             raise NotImplementedError(f"shadow n-gram rows: a {table['format']} volume")
         if (table["format"] == "fp8_e4m3fn") != (scale is not None):
             raise ValueError("an FP8 n-gram volume needs its layer's ngram_scale, and only it takes one")
+        itemsize = 1 if table["format"] == "fp8_e4m3fn" else 2
+        if (table["row_bytes"] < dim * itemsize or table["rows_per_block"] < 1 or table["header_bytes"] < 0
+                or table["block_bytes"] < table["rows_per_block"] * table["row_bytes"]):
+            raise ValueError(f"{path}: n-gram geometry {table} cannot hold rows of {dim} {table['format']} values")
         self.path, self.table, self.dim, self.scale = path, table, dim, scale
         self.weight = torch.empty(0)  # the module reads weight.device
 
@@ -118,7 +122,10 @@ class VolumeEmbedding(torch.nn.Module):
             for n, r in enumerate(rows.tolist()):
                 stream.seek(t["header_bytes"] + (r // t["rows_per_block"]) * t["block_bytes"]
                             + (r % t["rows_per_block"]) * t["row_bytes"])
-                values[n] = np.frombuffer(stream.read(self.dim * values.itemsize), dtype=values.dtype.newbyteorder("<"))
+                raw = stream.read(self.dim * values.itemsize)
+                if len(raw) != self.dim * values.itemsize:
+                    raise ValueError(f"{self.path}: row {r} holds {len(raw)} of its {self.dim * values.itemsize} bytes")
+                values[n] = np.frombuffer(raw, dtype=values.dtype.newbyteorder("<"))
         if fp8:
             codes = torch.from_numpy(values).view(torch.float8_e4m3fn).to(F64)
             words = exact.round_to(codes * self.scale, torch.bfloat16)  # the product is exact in binary64

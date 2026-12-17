@@ -78,6 +78,8 @@ SINGLE_REQUEST_ARMS = ("prefill-default",)
 # KV pool too small for all four (7,424 tokens of segments in 6,144), so requests are preempted and replayed.
 STRESS = ("--concurrency", "4", "--prefix-reuse", "--warm-tokens", "200", "--kv-tokens", "6144")
 
+TIMED_OUT = -9  # a step's exit code when its watchdog killed it: a failure of the infrastructure, not of the check
+
 FN_MTP = ("--spec", "mtp", "--draft-tokens", "auto", "--ngram-draft-tokens", "7")
 
 
@@ -130,7 +132,8 @@ class Step:
 
 def compared(design: Path) -> list[Path]:
     """A design reference made with --reference: its own metadata and its design-error arm."""
-    return [Path(str(design) + ".compare.json"), Path(str(design) + ".json")]
+    return [design, Path(str(design) + ".compare.positions.csv"), Path(str(design) + ".compare.json"),
+            Path(str(design) + ".json")]
 
 
 def main_windows() -> int:
@@ -159,6 +162,16 @@ def exe(build: Path, name: str) -> str:
         if candidate.is_file():
             return str(candidate)
     return str(build / "apps" / "Release" / f"{name}.exe")
+
+
+def test_exe(build: Path, name: str) -> str:
+    """A test executable of this build tree: a multi-config generator puts it under tests/Release (with .exe on
+    Windows), a single-config one directly under tests."""
+    for candidate in (build / "tests" / "Release" / f"{name}.exe", build / "tests" / name,
+                      build / "tests" / f"{name}.exe", build / "tests" / "Release" / name):
+        if candidate.is_file():
+            return str(candidate)
+    return str(build / "tests" / "Release" / (f"{name}.exe" if os.name == "nt" else name))
 
 
 def ctest_exe() -> str:
@@ -256,7 +269,13 @@ class Planner:
                      minutes: int, set_name: str = "main", outputs: list[Path] | None = None) -> None:
         argv = [self.certify, command, *self.artifact_args(config), "--corpus", str(CORPUS), "--set", set_name,
                 "--out", str(out), *args]
-        self.add(Step(block, name, argv, [str(p) for p in (outputs or [Path(str(out) + ".json")])], minutes))
+        if outputs is None:
+            # done when the payload exists beside its metadata: the reference's scores, an arm's rows (a reader of
+            # the metadata alone would find nothing to read)
+            payload = {"reference": [out], "prefill": [Path(str(out) + ".positions.csv")],
+                       "decode": [Path(str(out) + ".positions.csv")]}.get(command, [])
+            outputs = [*payload, Path(str(out) + ".json")]
+        self.add(Step(block, name, argv, [str(p) for p in outputs], minutes))
 
     def decide(self, label: str, arm: list[Path], config: Config, kv: str, set_name: str = "main") -> None:
         # A long-set arm takes the BF16 main-set twin: no twin runs at 32K.
@@ -438,25 +457,40 @@ class Planner:
                                          "arm": [str(p) for p in out], "kv": kv, "scored": str(self.scored(c, "long"))})
 
     def functional(self) -> None:
-        ctest = [ctest_exe(), "--test-dir", str(self.build), "-C", "Release", "--output-on-failure"]
-        tests = self.build / "tests" / "Release"
+        # --no-tests=error: a selection that matches no registered test is a failed check, not a pass.
+        # The real entries are the isolated cases (label real_case) and the SOLO cases (label real) selected by name;
+        # `-L real` alone also selects the grouped entries, which run every case of their group whatever -E names,
+        # and the isolated cases once more.
+        ctest = [ctest_exe(), "--test-dir", str(self.build), "-C", "Release", "--output-on-failure",
+                 "--no-tests=error", "-L", "^(real|real_case)$"]
         keys = {c.artifact for c in self.configs}
+        # Each real test reads the variable of its artifact kind (tests/models/qwen3_5/real_test_artifact.h); the
+        # ones this suite does not select are emptied so that an ambient value cannot name another artifact.
+        none = {"INFERNIX_TEST_ARTIFACT": "", "INFERNIX_TEST_MOE_ARTIFACT": "", "INFERNIX_TEST_OFFLOADED_ARTIFACT": ""}
         suites = []
         if "q27" in keys:
-            suites.append(("functional-qwen3_5-q27", ctest + ["-L", "real", "-R", "^infernix_qwen3_5_",
-                                                               "-E", "lossless|moe_real|dflash_real|dflash_block_greedy"],
-                           {"INFERNIX_TEST_ARTIFACT": self.local["q27"]["path"]}, 240))
+            suites.append(("functional-qwen3_5-q27", ctest + ["-R", "^infernix_qwen3_5_",
+                                                               "-E", "_group_|lossless|moe_real|dflash_real|"
+                                                                     "dflash_block_greedy"],
+                           {**none, "INFERNIX_TEST_ARTIFACT": self.local["q27"]["path"]}, 240))
         if "q35" in keys:
-            env = {"INFERNIX_TEST_ARTIFACT": self.local["q35"]["path"]}
-            suites.append(("functional-qwen3_5-q35", ctest + ["-L", "real", "-R", "^infernix_qwen3_5_", "-E",
-                                                               "lossless|dflash2|tree|hybrid_prefix|speculation_invariance|"
-                                                               "constraint|prefix_real|dflash_prefill"], env, 180))
+            # a MoE artifact: the dense-variable tests and the resident MoE test both run on it
+            env = {**none, "INFERNIX_TEST_ARTIFACT": self.local["q35"]["path"],
+                   "INFERNIX_TEST_MOE_ARTIFACT": self.local["q35"]["path"]}
+            suites.append(("functional-qwen3_5-q35", ctest + ["-R", "^infernix_qwen3_5_", "-E",
+                                                               "_group_|lossless|dflash2|tree|hybrid_prefix|"
+                                                               "speculation_invariance|constraint|prefix_real|"
+                                                               "dflash_prefill"], env, 180))
             suites.append(("functional-qwen3_5-q35-dflash-prefill",
-                           [str(tests / "infernix_qwen3_5_dflash_prefill_real_test.exe"), "dflash"], env, 30))
+                           [test_exe(self.build, "infernix_qwen3_5_real_cases"), "dflash_prefill", "dflash"], env, 30))
         if "rc" in keys:
             env = {"INFERNIX_QWEN4_ARTIFACT": self.local["rc"]["path"],
                    "INFERNIX_QWEN4_NGRAM": self.local["rc"].get("ngram_volume", "")}
-            draft = next((v.get("draft_model") for v in self.local.values() if v.get("draft_model")), None)
+            # the RC's own drafter; failing that, one from another Qwen4-family entry of LOCAL.json (never a
+            # drafter of another family, whichever entry happens to be listed first)
+            qwen4 = {c.artifact for c in CONFIGS if c.family == "qwen4"}
+            draft = self.local["rc"].get("draft_model") or next(
+                (v.get("draft_model") for k, v in self.local.items() if k in qwen4 and v.get("draft_model")), None)
             if draft:
                 env["INFERNIX_QWEN4_DFLASH2"] = draft
             suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
@@ -545,7 +579,12 @@ def complete(path: Path) -> bool:
         # A capture's logits (infernix-certify capture): one vocabulary-wide binary32 row per position its metadata
         # names. Missing metadata or a short or long file is an interrupted capture, run again (RX-138).
         try:
-            meta = json.loads(Path(str(path)[:-len(".f32")] + ".json").read_text(encoding="utf-8"))
+            meta_path = Path(str(path)[:-len(".f32")] + ".json")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            # infernix-certify capture writes the metadata after the logits are whole (and removes an old one before
+            # it truncates them): logits modified after their metadata belong to another run (DR-454)
+            if path.stat().st_mtime_ns > meta_path.stat().st_mtime_ns:
+                return False
             rows = sum(len(s["positions"]) for s in meta["sequences"])
             return rows > 0 and path.stat().st_size == 4 * int(meta["vocab"]) * rows
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError):
@@ -592,10 +631,16 @@ def plan_command(args) -> int:
 
 
 def kill_tree(proc: subprocess.Popen) -> None:
+    """The step's process and everything it started (an IQS check launches a server): a Job-Object-like taskkill /T
+    on Windows, the step's own process group elsewhere (run_step starts it in one)."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
     else:
-        proc.kill()
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            proc.kill()
 
 
 def run_step(step: Step, run: Path) -> tuple[int, float]:
@@ -608,15 +653,35 @@ def run_step(step: Step, run: Path) -> tuple[int, float]:
         out.write(f"\n=== {dt.datetime.now().isoformat(timespec='seconds')} {subprocess.list2cmdline(step.argv)}\n"
                   .encode())
         out.flush()
-        proc = subprocess.Popen(step.argv, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(step.argv, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=os.name != "nt")
         try:
             code = proc.wait(timeout=step.minutes * 60)
         except subprocess.TimeoutExpired:
             kill_tree(proc)
             proc.wait()
-            code = -9
+            code = TIMED_OUT
             out.write(f"\n=== TIMEOUT after {step.minutes} min\n".encode())
+        except BaseException:
+            # Ctrl+C or any other failure of the wait: no engine or server the step started may outlive the run
+            kill_tree(proc)
+            proc.wait()
+            out.write(b"\n=== INTERRUPTED\n")
+            raise
     return code, time.time() - started
+
+
+def rerun(step: Step, retry_failed: bool) -> bool:
+    """A pass/fail step whose recorded result is a failure to run (the watchdog killed it) is run again by the next
+    `run`; one that ran and failed (the check's own verdict) only with --retry-failed. The earlier attempt stays in
+    status.jsonl, which every attempt appends to."""
+    if not step.check:
+        return False
+    try:
+        result = json.loads(Path(step.check).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return result.get("passed") is not True and (bool(result.get("retryable")) or retry_failed)
 
 
 def run_command(args) -> int:
@@ -625,7 +690,7 @@ def run_command(args) -> int:
     status = run / "status.jsonl"
     blocks = set(args.blocks.split(",")) if args.blocks else None
     for step in steps:
-        if all(complete(Path(o)) for o in step.outputs):
+        if all(complete(Path(o)) for o in step.outputs) and not rerun(step, args.retry_failed):
             continue
         if blocks is not None and step.block not in blocks:
             continue
@@ -637,6 +702,7 @@ def run_command(args) -> int:
         if step.check:
             tail = (run / "logs" / f"{step.name}.log").read_text(encoding="utf-8", errors="replace")[-1500:]
             Path(step.check).write_text(json.dumps({"passed": code == 0, "exit": code,
+                                                    "retryable": code == TIMED_OUT,
                                                     "detail": f"exit {code}; " + tail.strip().splitlines()[-1]
                                                     if tail.strip() else f"exit {code}"}, indent=1) + "\n",
                                         encoding="utf-8")
@@ -674,6 +740,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("run")
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--blocks", help="comma-separated blocks to run now (the rest wait for a later run)")
+    run.add_argument("--retry-failed", action="store_true",
+                     help="also run again the pass/fail steps that ran and failed (those the watchdog killed always "
+                          "run again); each attempt stays in status.jsonl")
     cert = commands.add_parser("certificate")
     cert.add_argument("run")
     args = parser.parse_args(argv)

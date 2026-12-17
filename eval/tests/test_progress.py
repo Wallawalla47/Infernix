@@ -1,6 +1,7 @@
 import io
 import logging
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -37,6 +38,53 @@ class ProgressTest(unittest.TestCase):
         self.assertIn("0/?", output)
         self.assertIn("2/?", output)
         self.assertNotIn("%", output)
+
+    def test_heartbeat_runs_without_events_and_a_job_id_cannot_take_the_overall_slot(self):
+        # DR-074, DR-075
+        stream = NonTTY()
+        renderer = ProgressRenderer(enabled=True, heartbeat_seconds=0.08, stream=stream)
+        renderer.handle(RunEvent(kind="run_start", run_id="r", total=1, completed=0, unit="jobs"))
+        renderer.handle(
+            RunEvent(kind="job_start", run_id="r", job_id="__overall__", phase="planning", completed=0, total=5)
+        )
+        self.assertEqual(len(renderer._plain), 2)  # the run and the job named like its old sentinel
+        time.sleep(0.5)  # the job stays silent: only the timer can report it
+        renderer.close()
+        lines = stream.getvalue().splitlines()
+        silent = [line for line in lines if "[__overall__]" in line]
+        self.assertGreaterEqual(len(silent), 3, lines)  # the start line and at least two heartbeats
+        self.assertTrue(any("[overall]" in line for line in lines))
+        beats = len(stream.getvalue().splitlines())
+        time.sleep(0.3)
+        self.assertEqual(len(stream.getvalue().splitlines()), beats)  # stopped with the renderer
+        # a finished job is not reported again
+        stream = NonTTY()
+        renderer = ProgressRenderer(enabled=True, heartbeat_seconds=0.05, stream=stream)
+        renderer.handle(RunEvent(kind="job_end", run_id="r", job_id="done", phase="reporting", completed=1))
+        printed = len(stream.getvalue().splitlines())
+        time.sleep(0.3)
+        renderer.close()
+        self.assertEqual(len(stream.getvalue().splitlines()), printed)
+
+    def test_a_failing_renderer_does_not_fail_the_event(self):
+        # DR-050
+        class Broken:
+            def handle(self, event):
+                raise RuntimeError("terminal gone")
+
+            def close(self):
+                raise RuntimeError("still gone")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logger = logging.getLogger(f"broken-{id(self)}")
+            logger.handlers.clear()
+            logger.propagate = False
+            sink = EventSink(root / "events.jsonl", logger, Broken())
+            sink.emit(RunEvent(kind="job_end", run_id="r", job_id="j"))
+            sink.emit(RunEvent(kind="run_end", run_id="r"))
+            sink.close()
+            self.assertEqual(len((root / "events.jsonl").read_text().splitlines()), 2)
 
     def test_event_artifacts_redact_known_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:

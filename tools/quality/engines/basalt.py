@@ -11,8 +11,8 @@ measurement's --spec 5 and --max-context 4096 ($BASALT_MAX_CONTEXT overrides it 
 --adapt-swaps 0 --peer-adapt-swaps 0 among its engine arguments, as ppl_gate.py also sets, and v0.6.0 has none) and
 takes each
 scored row's logits from BASALT_PPL_ROWS (a build with that dump: int64 position, int64 vocabulary, binary32
-logits per row), so Basalt is scored by the same arithmetic as every other engine. Its own rows.tsv stays in --work as
-a cross-check. --wsl runs the engine in WSL (Basalt's measured platform): BIN and the paths it receives are Linux paths,
+logits per row), so Basalt is scored by the same arithmetic as every other engine. Its own rows.tsv stays as a
+cross-check in a private run-* directory this invocation makes under --work. --wsl runs the engine in WSL (Basalt's measured platform): BIN and the paths it receives are Linux paths,
 the base and work paths are translated from Windows drive paths.
 
 --first-token-stride S: instead, every S-th scored position p of a chunk (n_ctx/2, n_ctx/2 + S, ...) as its own
@@ -31,11 +31,13 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
 from tools.quality.engines.base_file import read_header
+from tools.quality.engines.child import Child, ChildFailed
 from tools.quality.engines.strata import read_rows
 
 
@@ -68,38 +70,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--first-token-stride", type=int, default=0,
                         help="score every S-th position as the first token after a cold prefill (0: the ppl protocol)")
     parser.add_argument("extra", nargs=argparse.REMAINDER, help="-- then engine arguments")
+    parser.add_argument("--startup-timeout", type=float, default=3600.0, help="seconds to READY")
+    parser.add_argument("--request-timeout", type=float, default=3600.0, help="seconds to one request's DONE")
     args = parser.parse_args(argv)
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     header = read_header(args.base)
     chunks = header.chunks if args.chunks == 0 else args.chunks
+    # One private directory per invocation under --work (two runs sharing --work cannot read each other's rows);
+    # absolute, since the engine runs in its own --cwd.
     args.work.mkdir(parents=True, exist_ok=True)
-    rows_path = args.work / "rows.bin"
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=args.work)).resolve()
+    rows_path = work / "rows.bin"
     to = wsl_path if args.wsl else str
-    command = engine_command(args.engine, args.model, to(args.base.resolve()), to((args.work / "rows.tsv").resolve()),
-                             extra, args.wsl, to(rows_path.resolve()))
+    command = engine_command(args.engine, args.model, to(args.base.resolve()), to(work / "rows.tsv"),
+                             extra, args.wsl, to(rows_path))
     env = dict(os.environ, BASALT_PPL_ROWS=str(rows_path))
     print("basalt: " + subprocess.list2cmdline(command), file=sys.stderr, flush=True)
-    with (args.work / "basalt.stderr.txt").open("w", encoding="utf-8") as err:
-        engine = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True,
-                                  env=env, bufsize=1, cwd=args.cwd)
-        for line in engine.stdout:
-            if line.startswith("READY"):
-                break
-        else:
-            raise SystemExit(f"Basalt ended before READY (exit {engine.wait()}); see {args.work / 'basalt.stderr.txt'}")
+    engine = Child(command, work / "basalt.stderr.txt", "Basalt", env=env, cwd=args.cwd)
+    try:
+        engine.read_until(("READY",), "startup", args.startup_timeout)
         out = sys.stdout.buffer
         first = header.first_row
         wanted = range(first, header.context - 1)
 
         def answer(what: str) -> str:
-            done = None
-            for line in engine.stdout:
-                if line.startswith(("DONE", "ERR")):
-                    done = line.strip()
-                    break
-            if done is None or not done.startswith("DONE"):
-                engine.kill()
-                raise SystemExit(f"{what}: Basalt answered {done!r}")
+            done = engine.read_until(("DONE", "ERR"), what, args.request_timeout)
+            if not done.startswith("DONE"):
+                raise ChildFailed(f"{what}: Basalt answered {done!r}")
             return done
 
         stride = args.first_token_stride
@@ -109,15 +106,13 @@ def main(argv: list[str] | None = None) -> int:
                 rows_path.unlink(missing_ok=True)
                 ids = ",".join(str(int(t)) for t in tokens[: p + 2])
                 # score_top=1: its own record of the row is one text line (the row itself comes from BASALT_PPL_ROWS).
-                engine.stdin.write(f"GEN 1 score={p} score_top=1 ppl_t=1 {ids}\n")
-                engine.stdin.flush()
+                engine.send(f"GEN 1 score={p} score_top=1 ppl_t=1 {ids}")
                 done = answer(f"chunk {c} position {p}")
                 if c == 0:  # its per-request record: a reused prefix would show as cached tokens
                     print(f"basalt: chunk 0 position {p}: {done}", file=sys.stderr, flush=True)
                 rows = read_rows(rows_path, header.vocab)
                 if p not in rows:
-                    engine.kill()
-                    raise SystemExit(f"chunk {c}: no logits for position {p} (rows {sorted(rows)[:5]})")
+                    raise ChildFailed(f"chunk {c}: no logits for position {p} (rows {sorted(rows)[:5]})")
                 out.write(np.ascontiguousarray(rows[p], dtype="<f4").tobytes())
             out.flush()
             if (c + 1) % 20 == 0 or c + 1 == chunks:
@@ -125,25 +120,22 @@ def main(argv: list[str] | None = None) -> int:
         for c in range(0 if stride else chunks):
             rows_path.unlink(missing_ok=True)
             ids = ",".join(str(int(t)) for t in header.chunk(c)[: first + 1])
-            engine.stdin.write(f"GEN {header.context - 1 - first} ppl={c} ppl_t={args.t} {ids}\n")
-            engine.stdin.flush()
+            engine.send(f"GEN {header.context - 1 - first} ppl={c} ppl_t={args.t} {ids}")
             answer(f"chunk {c}")
             rows = read_rows(rows_path, header.vocab)
             missing = [r for r in wanted if r not in rows]
             if missing:
-                engine.kill()
-                raise SystemExit(f"chunk {c}: no logits for positions {missing[:5]}")
+                raise ChildFailed(f"chunk {c}: no logits for positions {missing[:5]}")
             for r in wanted:
                 out.write(np.ascontiguousarray(rows[r], dtype="<f4").tobytes())
             out.flush()
             if (c + 1) % 20 == 0 or c + 1 == chunks:
                 print(f"basalt: {c + 1}/{chunks} chunks", file=sys.stderr, flush=True)
-        engine.stdin.write("QUIT\n")
-        engine.stdin.flush()
-        try:
-            engine.wait(timeout=600)
-        except subprocess.TimeoutExpired:
-            engine.kill()
+        engine.finish()
+    except ChildFailed as error:
+        raise SystemExit(str(error)) from None
+    finally:
+        engine.stop()
     rows_path.unlink(missing_ok=True)
     return 0
 

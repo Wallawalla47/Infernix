@@ -72,13 +72,21 @@ def write_summary(
         )
         score_text = f"{score:.6f}" if isinstance(score, (int, float)) else "-"
         lines.append(
-            f"| {result.job_id} | {result.backend} | {result.dataset} | {result.status} | "
-            f"{result.primary_metric or '-'} | {score_text} | {result.counts.completed} | "
+            f"| {_cell(result.job_id)} | {_cell(result.backend)} | {_cell(result.dataset)} | "
+            f"{_cell(result.status)} | "
+            f"{_cell(result.primary_metric) if result.primary_metric else '-'} | {score_text} | "
+            f"{result.counts.completed} | "
             f"{result.counts.failed} | {result.duration_seconds:.1f}s |"
         )
     lines.append("")
     (run_dir / "summary.md").write_text("\n".join(lines), encoding="utf-8")
     return payload
+
+
+def _cell(value: Any) -> str:
+    """A label as one Markdown table cell: its separators and line breaks cannot end or split the cell."""
+    text = str(value).replace("|", "\\|")
+    return " ".join(text.splitlines()) if text.splitlines() else text
 
 
 def run_provenance(results: list[DatasetResult]) -> dict[str, Any]:

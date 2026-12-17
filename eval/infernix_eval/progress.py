@@ -8,10 +8,21 @@ from dataclasses import dataclass
 from .events import RunEvent
 
 
+_TERMINAL = {"job_end", "job_failed", "job_cancelled", "job_skipped", "run_end"}
+# Progress is kept per ("job", id) and, apart from every job id a user may choose, for the run as a whole.
+_OVERALL = ("overall", None)
+
+
+def _key(event: RunEvent) -> tuple:
+    return _OVERALL if event.job_id is None else ("job", event.job_id)
+
+
 @dataclass
 class _PlainState:
     last_print: float = 0.0
     started: float = 0.0
+    last_event: RunEvent | None = None  # the latest progress known: what a heartbeat reports
+    active: bool = True
 
 
 class ProgressRenderer:
@@ -30,7 +41,9 @@ class ProgressRenderer:
         self._lock = threading.Lock()
         self._plain: dict[str, _PlainState] = {}
         self._rich = None
-        self._tasks: dict[str, int] = {}
+        self._tasks: dict[tuple, int] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
         if enabled and getattr(self.stream, "isatty", lambda: False)():
             from rich.console import Console
             from rich.progress import (
@@ -56,6 +69,23 @@ class ProgressRenderer:
                 refresh_per_second=max(0.25, min(10.0, 1.0 / refresh_seconds)),
             )
             self._rich.start()
+        elif enabled and heartbeat_seconds > 0:
+            # a job that sends no event for a long time (one slow first sample) still gets its heartbeat
+            self._thread = threading.Thread(target=self._beat, name="eval-heartbeat", daemon=True)
+            self._thread.start()
+
+    def _beat(self) -> None:
+        tick = max(0.01, self.heartbeat_seconds / 4)
+        while not self._stop.wait(tick):
+            with self._lock:
+                now = time.monotonic()
+                for state in self._plain.values():
+                    if (
+                        state.active
+                        and state.last_event is not None
+                        and now - state.last_print >= self.heartbeat_seconds
+                    ):
+                        self._print(state.last_event, state, now)
 
     def handle(self, event: RunEvent) -> None:
         if not self.enabled:
@@ -67,16 +97,15 @@ class ProgressRenderer:
                 self._handle_plain(event)
 
     def _handle_rich(self, event: RunEvent) -> None:
+        job = _key(event)
         if event.job_id is None:
-            job = "__overall__"
             description = "overall"
         else:
-            job = event.job_id
-            description = f"{job} [{event.phase or event.kind}]"
+            description = f"{event.job_id} [{event.phase or event.kind}]"
         task_id = self._tasks.get(job)
         if task_id is None:
             total = event.total if event.total is not None else None
-            task_id = self._rich.add_task(job, total=total)
+            task_id = self._rich.add_task(description, total=total)
             self._tasks[job] = task_id
         kwargs = {"description": description}
         if event.total is not None:
@@ -95,16 +124,17 @@ class ProgressRenderer:
             "job_cancelled",
             "job_skipped",
         }:
-            overall = self._tasks.get("__overall__")
+            overall = self._tasks.get(_OVERALL)
             if overall is not None:
                 self._rich.advance(overall, 1)
 
     def _handle_plain(self, event: RunEvent) -> None:
         now = time.monotonic()
-        key = event.job_id or "__overall__"
-        state = self._plain.setdefault(key, _PlainState())
+        state = self._plain.setdefault(_key(event), _PlainState())
         if state.started == 0.0:
             state.started = now
+        state.last_event = event
+        state.active = event.kind not in _TERMINAL
         important = event.kind in {
             "run_start",
             "run_end",
@@ -117,6 +147,9 @@ class ProgressRenderer:
         }
         if not important and now - state.last_print < self.heartbeat_seconds:
             return
+        self._print(event, state, now)
+
+    def _print(self, event: RunEvent, state: _PlainState, now: float) -> None:
         state.last_print = now
         count = ""
         if event.completed is not None:
@@ -135,6 +168,10 @@ class ProgressRenderer:
         )
 
     def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
         with self._lock:
             if self._rich is not None:
                 self._rich.stop()

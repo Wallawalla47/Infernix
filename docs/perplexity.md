@@ -119,10 +119,19 @@ evaluator refuses a reference recorded for a different corpus, mode, context or 
 windows hold different tokens, or that has any byte after its end marker (an appended or concatenated
 file; `infernix-certify` refuses the same, candidates RX-362). It reads `--kl-reference` before it creates `--save-top-tokens`, and
 refuses, before the model loads, an output (`--save-top-tokens`, `--save-tokens`) that is the same file
-as an input or as the other output (another spelling of the path or a link included), so such a
-command leaves the reference as it was. `infernix-certify` checks its `--out` files the same way
+as an input or as the other output (another spelling of the path or a link included), as a document of
+the corpus, or as the report's own files in a named `--output` directory, so such a command leaves
+the reference as it was. `--save-top-tokens` is written beside its name and put in place when the run
+finishes, so a run that fails or stops leaves an earlier file of that name unchanged; the reference
+is checked as it is written and read (a row no distribution gives, a repeated token, a stored target
+log-probability that disagrees with the row's top tokens is refused). One document of the corpus
+under two stream ids is refused. `infernix-certify` checks its `--out` files the same way
 against `--reference`'s parts and the other inputs, and its `reference --design --reference` reads
 the parts before it writes.
+
+`report.json` gives every window's `input_hash` and every stream's `token_fingerprint` (FNV-1a of the input tokens), so two
+runs can be told to have scored the same tokens, and the execution settings include `loop_passes`,
+`loop_default_passes` and `loop_cd_omega` as the Engine resolved them.
 
 `--save-tokens FILE` writes each scored window's input tokens, targets and fingerprint as JSON, so an
 external evaluator can write a `--kl-reference` file for the same windows

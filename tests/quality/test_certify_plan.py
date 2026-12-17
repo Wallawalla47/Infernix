@@ -4,6 +4,7 @@ decision has its arm and noise twin planned, and the declared designs use their 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -110,6 +111,10 @@ def test_an_interrupted_capture_is_run_again(tmp_path: Path) -> None:
     logits.write_bytes(b"\0" * (4 * 4 * 3 - 4))
     assert not certify.complete(logits), "logits a row short completed the capture"
     logits.write_bytes(b"\0" * (4 * 4 * 3))
+    os.utime(meta, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(logits, ns=(2_000_000_000, 2_000_000_000))
+    assert not certify.complete(logits), "logits newer than their metadata (an old metadata beside new logits)"
+    os.utime(logits, ns=(500_000_000, 500_000_000))
     assert certify.complete(logits) and certify.complete(meta)
 
 
@@ -233,3 +238,117 @@ def test_a_declared_design_discloses_its_shipped_routes_against_lossless(tmp_pat
     argv = by_name["arm-q27-main-bf16-prefill-default-vs-lossless"]
     assert argv[argv.index("--reference") + 1].endswith(f"main-lossless-s{certify.SCORING}.ref")
     assert not any(label.startswith("q27gw") and "against lossless" in label for label in disclosures)
+
+
+def test_a_step_is_done_only_with_its_payload_beside_the_metadata(tmp_path: Path) -> None:
+    # DR-669: a reference's scores and an arm's rows are outputs, not only the JSON sidecar
+    steps, _ = plan(tmp_path, ("q27gw", "q27"))
+    by_name = {s["name"]: s["outputs"] for s in steps}
+    reference = by_name["ref-q27gw-lossless"]
+    assert reference[0].endswith(".ref") and reference[1] == reference[0] + ".json"
+    assert any(o.endswith(".positions.csv") for o in by_name["arm-q27gw-main-bf16-prefill-default"])
+    assert any(o.endswith(".positions.csv") for o in by_name["arm-q27gw-main-bf16-decode-default-one"])
+    design = by_name["ref-q27-design-bf16"]
+    assert design[0].endswith(".ref") and any(o.endswith(".compare.positions.csv") for o in design)
+
+
+def test_the_functional_suites_select_exactly_their_cases_and_artifacts(tmp_path: Path) -> None:
+    # DR-667, DR-980, DR-981, DR-990, DR-674
+    build = tmp_path / "build"
+    (build / "tests").mkdir(parents=True)
+    (build / "tests" / "infernix_qwen3_5_real_cases").write_bytes(b"")       # a single-config tree: no Release, no .exe
+    steps, _ = plan(tmp_path, ("q27", "q35"))
+    by_name = {s["name"]: s for s in steps}
+    for name in ("functional-qwen3_5-q27", "functional-qwen3_5-q35"):
+        argv = by_name[name]["argv"]
+        assert "--no-tests=error" in argv
+        assert argv[argv.index("-L") + 1] == "^(real|real_case)$"          # not -L real, which also takes real_case
+        assert "_group_" in argv[argv.index("-E") + 1]                      # a group runs cases whatever -E names
+    q27, q35 = by_name["functional-qwen3_5-q27"]["env"], by_name["functional-qwen3_5-q35"]["env"]
+    assert q27["INFERNIX_TEST_ARTIFACT"].endswith("q27.infernix")
+    assert q27["INFERNIX_TEST_MOE_ARTIFACT"] == "" and q27["INFERNIX_TEST_OFFLOADED_ARTIFACT"] == ""
+    assert q35["INFERNIX_TEST_MOE_ARTIFACT"].endswith("q35.infernix") and q35["INFERNIX_TEST_OFFLOADED_ARTIFACT"] == ""
+    prefill = by_name["functional-qwen3_5-q35-dflash-prefill"]["argv"]
+    assert Path(prefill[0]) == build.resolve() / "tests" / "infernix_qwen3_5_real_cases"   # found, not a Release .exe
+    assert prefill[1:] == ["dflash_prefill", "dflash"]
+
+
+def test_the_rc_suite_takes_its_own_families_drafter(tmp_path: Path) -> None:
+    # DR-668: the first LOCAL entry with a drafter is another family's
+    local = {"q27": {"path": "/m/q27.infernix", "draft_model": "/m/q27-dflash2.infernix"},
+             "rc": {"path": "/m/rc.infernix"}, "d8": {"path": "/m/d8.infernix", "draft_model": "/m/fn-dflash2.infernix"}}
+    (tmp_path / "local.json").write_text(json.dumps(local), encoding="utf-8")
+    assert certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / "b"),
+                         "--store", str(tmp_path / "s"), "--out", str(tmp_path / "r"), "--only", "rc,d8"]) == 0
+    steps = json.loads((tmp_path / "r" / "steps.json").read_text(encoding="utf-8"))
+    env = next(s for s in steps if s["name"] == "functional-qwen4-rc")["env"]
+    assert env["INFERNIX_QWEN4_DFLASH2"] == "/m/fn-dflash2.infernix"
+    local["rc"]["draft_model"] = "/m/rc-dflash2.infernix"
+    (tmp_path / "local.json").write_text(json.dumps(local), encoding="utf-8")
+    assert certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / "b"),
+                         "--store", str(tmp_path / "s"), "--out", str(tmp_path / "r2"), "--only", "rc,d8"]) == 0
+    steps = json.loads((tmp_path / "r2" / "steps.json").read_text(encoding="utf-8"))
+    assert next(s for s in steps if s["name"] == "functional-qwen4-rc")["env"]["INFERNIX_QWEN4_DFLASH2"] == \
+        "/m/rc-dflash2.infernix"
+
+
+def test_an_interrupted_step_leaves_no_child_running(tmp_path: Path, monkeypatch) -> None:
+    # DR-675
+    (tmp_path / "logs").mkdir()
+    started = []
+
+    class Interrupted(certify.subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+            self.first = True
+
+        def wait(self, timeout=None):
+            if self.first:
+                self.first = False
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+
+    monkeypatch.setattr(certify.subprocess, "Popen", Interrupted)
+    step = certify.Step(block="F", name="sleepy", outputs=[str(tmp_path / "o.json")], minutes=1,
+                        argv=[sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        certify.run_step(step, tmp_path)
+        raised = False
+    except KeyboardInterrupt:
+        raised = True
+    assert raised and started and started[0].poll() is not None, "the interrupted step's process is still running"
+
+
+def test_a_check_the_watchdog_killed_runs_again_and_a_real_failure_only_on_request(tmp_path: Path, monkeypatch) -> None:
+    # DR-955
+    result = tmp_path / "checks" / "f.json"
+    result.parent.mkdir()
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "f.log").write_text("log\n", encoding="utf-8")
+    step = certify.Step(block="F", name="f", argv=["x"], outputs=[str(result)], minutes=1, check=str(result))
+    (tmp_path / "steps.json").write_text(json.dumps([certify.asdict(step)]), encoding="utf-8")
+    exits = [certify.TIMED_OUT, 1, 1]
+    ran = []
+
+    def fake_run_step(s, run):
+        ran.append(1)
+        return exits[len(ran) - 1], 1.0
+
+    monkeypatch.setattr(certify, "run_step", fake_run_step)
+    monkeypatch.setattr(certify, "certificate_command", lambda args: 0)
+    from types import SimpleNamespace
+
+    def go(retry_failed=False):
+        certify.run_command(SimpleNamespace(run=str(tmp_path), blocks=None, dry_run=False, retry_failed=retry_failed))
+
+    go()
+    assert json.loads(result.read_text(encoding="utf-8"))["retryable"] is True
+    go()                                      # killed by the watchdog: run again, and it failed on its own now
+    assert len(ran) == 2 and json.loads(result.read_text(encoding="utf-8"))["retryable"] is False
+    go()                                      # a real failure stays recorded
+    assert len(ran) == 2
+    go(retry_failed=True)
+    assert len(ran) == 3
+    history = (tmp_path / "status.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["exit"] for line in history] == [certify.TIMED_OUT, 1, 1]

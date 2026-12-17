@@ -13,10 +13,50 @@ def write_log(path, records):
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 
 
-def done(label, ids, request_id=1):
+def done(label, ids, request_id=1, reason="output_limit"):
     return {"event": "request_done", "server_instance_id": "s",
             "request": {"request_id": request_id, "label": label},
-            "result": {"finish_reason": "length", "generated_token_ids": ids}}
+            "result": {"finish_reason": reason, "generated_token_ids": ids}}
+
+
+def test_the_digest_needs_token_ids_a_normal_finish_and_compares_the_reason(tmp_path):
+    # RX-572, DR-527
+    a = tmp_path / "a.jsonl"
+    for bad in ([None, "x", True, -1], [1.5], [1 << 40]):
+        write_log(a, [done("greedy", bad)])
+        with pytest.raises(ValueError, match="token ids"):
+            rd.digests_from_log(a, ["greedy"])
+    write_log(a, [done("greedy", [1, 2], reason="cancelled")])
+    with pytest.raises(ValueError, match="did not finish normally"):
+        rd.digests_from_log(a, ["greedy"])
+    write_log(a, [done("greedy", [1, 2], reason="context_capacity")])
+    first = rd.digests_from_log(a, ["greedy"])
+    write_log(a, [done("greedy", [1, 2], reason="stop_token")])
+    assert rd.compare(first, rd.digests_from_log(a, ["greedy"]), ["greedy"]) == ["greedy"]
+    write_log(a, [done("greedy", [], reason="stop_token")])  # a genuinely empty output is still valid
+    assert rd.digests_from_log(a, ["greedy"])["greedy"][1] == 0
+
+
+def test_labels_must_be_findable_and_run_directories_distinct(tmp_path):
+    # DR-481, DR-528
+    path = tmp_path / "r.json"
+    for label in ("", " ", " a", "a ", "café"):
+        path.write_text(json.dumps([{"label": label, "body": {}}]))
+        with pytest.raises(ValueError, match="label"):
+            rd.read_requests(path)
+    models = tmp_path / "m.json"
+    for labels in (["A", "a"], ["x/y"], [".."], ["con."]):
+        models.write_text(json.dumps([{"label": label, "model": "m"} for label in labels]))
+        with pytest.raises(ValueError, match="label"):
+            rd.read_models(models)
+
+
+def test_further_arguments_may_not_override_what_the_check_owns():
+    # DR-542 (and DR-480: a rotating request log would move earlier records out of the file read)
+    for token in ("--port", "--port=1", "--request-log-jsonl", "--request-log-max-mib", "--lossless", "--expert-state"):
+        with pytest.raises(ValueError, match="sets this itself"):
+            rd.check_owned_options(["--max-concurrency", "2", token])
+    rd.check_owned_options(["--max-concurrency", "2", "--draft-model", "d.ninfer"])
 
 
 def test_digests_follow_the_ids_and_ignore_other_requests(tmp_path):

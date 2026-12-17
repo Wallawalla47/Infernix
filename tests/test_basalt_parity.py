@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import random
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,7 +54,8 @@ def test_exit_code_fails_on_nothing_measured() -> None:
     def run(report: dict | None, code: int = 0, problems: list[str] | None = None) -> parity.Run:
         return parity.Run("community", "mtp", "struct", 0, report, code, 1.0, problems or [])
 
-    measured = {"tests": [{"decode_output_tok_s_mean": 100.0}]}
+    measured = {"tests": [{"decode_output_tok_s_mean": 100.0, "decode_seconds_mean": 2.0,
+                           "reps": [{"generated_output_tokens": 201}]}]}
     assert parity.exit_code([run(measured), run(measured)]) == 0
     # A struct text that differs from Basalt's (another quantization) is a note, not a failure.
     assert parity.exit_code([run(measured, problems=["struct generated 7000 tokens, Basalt 7230: the texts differ"])]) == 0
@@ -76,3 +79,60 @@ def test_community_decode_tps_is_token_weighted_per_seed() -> None:
     # Seed 0: (100 + 1000 + 200) / (1 + 2 + 1); seed 1 reuses the greedy struct run.
     assert per_seed == [1300 / 4.0, 1300 / 5.0]
     assert summary["conv"]["decode_tok_s"] == 100.0
+
+
+def test_the_same_case_has_the_same_prompt_in_every_arm_and_arm_order() -> None:
+    """RX-554: one generator advanced across arms gave plain and dflash2 different chart prompts."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        write_fixtures(Path(directory))
+
+        def prompts(arms: list[str]) -> dict[tuple[str, str], list[int]]:
+            args = argparse.Namespace(fixtures=directory, arms=arms, suite="both", seeds=1, route_trace_arm="none")
+            return {(j[1], j[2]): j[4] for j in parity.plan(args)}
+
+        forward, backward = prompts(["plain", "dflash2"]), prompts(["dflash2", "plain"])
+    for case in ("chart16384-t0", "chart16384-t1", "prefill16384", "prefill65536"):
+        assert forward[("plain", case)] == forward[("dflash2", case)] == backward[("plain", case)]
+
+
+def fake_bench(monkeypatch, tmp_path: Path, *, code: int, report: dict | None) -> parity.Run:
+    """run_bench with the child stubbed: it exits `code` and writes `report` (when given) to --output-file."""
+    def fake_run(command, **kwargs):
+        if report is not None:
+            Path(command[command.index("--output-file") + 1]).write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(command, code)
+
+    monkeypatch.setattr(parity.subprocess, "run", fake_run)
+    args = argparse.Namespace(out=tmp_path, bench="bench", model="m", ngram_volume=None, draft_model=None,
+                              extra_arg=[], timeout=10.0)
+    return parity.run_bench(args, "community", "plain", "conv", 0, [1, 2], 10, 0.0, 256, False)
+
+
+def test_a_failed_child_leaves_no_stale_numbers_and_an_empty_test_row_is_not_a_measurement(
+        tmp_path: Path, monkeypatch) -> None:
+    """RX-555, DR-599."""
+    stale = {"tests": [{"decode_output_tok_s_mean": 123.0, "decode_seconds_mean": 2.0,
+                        "reps": [{"generated_output_tokens": 201}]}]}
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "community-plain-conv-s0.json").write_text(json.dumps(stale), encoding="utf-8")
+
+    failed = fake_bench(monkeypatch, tmp_path, code=1, report=None)
+    assert failed.report is None and parity.summarize([failed])["community"]["plain"]["conv"][
+        "decode_tok_s"] is None
+    assert parity.exit_code([failed]) == 1
+
+    # A child that wrote rows and then failed contributes no figure either.
+    partial = fake_bench(monkeypatch, tmp_path, code=2, report=stale)
+    assert parity.figures(partial) == {}
+    assert parity.summarize([partial])["community"]["plain"]["conv"]["decode_tok_s"] is None
+
+    unrelated = fake_bench(monkeypatch, tmp_path, code=0, report={"tests": [{"label": "x"}]})
+    assert any("no usable measurement" in p for p in unrelated.problems)
+    assert parity.exit_code([unrelated]) == 1
+    nan = fake_bench(monkeypatch, tmp_path, code=0, report={"tests": [dict(
+        stale["tests"][0], decode_output_tok_s_mean=float("nan"))]})
+    assert parity.exit_code([nan]) == 1
+    assert parity.exit_code([fake_bench(monkeypatch, tmp_path, code=0, report=stale)]) == 0

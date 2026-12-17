@@ -41,8 +41,38 @@ def read_base(path: str):
         if f.read(8) != b"_logits_":
             raise SystemExit(f"{path} is not a llama.cpp _logits_ file")
         context, vocab, chunks = (int(v) for v in np.frombuffer(f.read(12), dtype="<i4"))
-        tokens = np.frombuffer(f.read(4 * context * chunks), dtype="<i4").reshape(chunks, context)
+        # a scored position needs a window of at least three tokens and a vocabulary to hold its logits
+        if context < 3 or vocab < 1 or chunks < 1:
+            raise SystemExit(f"{path}: header context {context}, vocabulary {vocab}, chunks {chunks} cannot be scored")
+        data = f.read(4 * context * chunks)
+        if len(data) != 4 * context * chunks:
+            raise SystemExit(f"{path}: {len(data)} token bytes, the header needs {4 * context * chunks}")
+        tokens = np.frombuffer(data, dtype="<i4").reshape(chunks, context)
     return context, vocab, chunks, tokens
+
+
+# The arguments the adapter sets from its own options: --engine-kwargs adds others, never replaces these (a
+# replaced model or speculation method would score another reference under this one's name).
+OWNED_KWARGS = ("model", "max_model_len", "enforce_eager", "enable_prefix_caching", "max_logprobs", "max_num_seqs",
+                "speculative_config")
+
+
+def engine_kwargs(args) -> dict:
+    kwargs = {"model": args.model, "max_model_len": args.max_model_len, "enforce_eager": True,
+              "enable_prefix_caching": False, "max_logprobs": 1}
+    if args.decode:
+        kwargs["max_num_seqs"] = 1
+        if args.mtp > 0:
+            kwargs["speculative_config"] = {"method": "mtp", "num_speculative_tokens": args.mtp}
+    extra = json.loads(args.engine_kwargs)
+    if not isinstance(extra, dict):
+        raise SystemExit("--engine-kwargs must be a JSON object")
+    owned = sorted(set(extra) & set(OWNED_KWARGS))
+    if owned:
+        raise SystemExit(f"--engine-kwargs may not set {owned}: the adapter sets them from --model, "
+                         "--max-model-len, --decode and --mtp")
+    kwargs.update(extra)
+    return kwargs
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,7 +86,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine-kwargs", default="{}", help="JSON: more vllm.LLM arguments")
     args = parser.parse_args(argv)
     context, vocab, total, tokens = read_base(args.base)
+    if not 0 <= args.chunks <= total:
+        raise SystemExit(f"--chunks {args.chunks}: the base holds {total}")
     chunks = total if args.chunks == 0 else args.chunks
+    kwargs = engine_kwargs(args)
     # The rows own standard output: vLLM and its libraries log to stdout, so file descriptor 1 (and sys.stdout) go
     # to stderr and the rows to a private copy of the original descriptor.
     sys.stdout.flush()
@@ -68,13 +101,6 @@ def main(argv: list[str] | None = None) -> int:
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
 
-    kwargs = {"model": args.model, "max_model_len": args.max_model_len, "enforce_eager": True,
-              "enable_prefix_caching": False, "max_logprobs": 1}
-    if args.decode:
-        kwargs["max_num_seqs"] = 1
-        if args.mtp > 0:
-            kwargs["speculative_config"] = {"method": "mtp", "num_speculative_tokens": args.mtp}
-    kwargs.update(json.loads(args.engine_kwargs))
     llm = LLM(**kwargs)
     first = context // 2
 
@@ -109,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
             # One request: the rows are the call's last n scheduled tokens (the prompt's last token; a decode step;
             # a verify window's anchor and drafts).
             row_positions = positions[positions.numel() - n:].tolist()
+            if logits.shape[-1] < vocab:
+                raise RuntimeError(f"the model's logits hold {logits.shape[-1]} entries, the base's vocabulary {vocab}")
             text = state["chunk"]
             host = logits[:, :vocab].detach().to(torch.float32).to("cpu").numpy()
             for r, p in enumerate(row_positions):

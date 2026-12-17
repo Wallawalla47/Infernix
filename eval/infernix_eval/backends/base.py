@@ -36,6 +36,8 @@ class RunContext:
     resume: bool
     plan: WorkPlan
     sample_retention: str = "all"
+    # Live identity of the model behind the target when the attempt starts (None: not verifiable).
+    identity: str | None = None
 
 
 @dataclass

@@ -33,6 +33,10 @@ def exact_attention(module, query, key, value_, attention_mask, scaling, dropout
         else:
             m = value(attention_mask)[b, 0]
             hidden = ~m if m.dtype == torch.bool else m != 0
+        # A query row that sees no key has no softmax: its output is NaN, as the publisher's softmax over a row of
+        # -inf gives. Its scores are computed unhidden (finite) and its output replaced at the end.
+        empty = hidden.all(dim=-1)
+        hidden = hidden & ~empty[:, None]
         s = torch.matmul(q[b], k[b].transpose(-1, -2)) * scaling
         err_s = torch.matmul(q[b].abs(), k[b].abs().transpose(-1, -2)) * scaling * ((d + 4) * exact.U * 1.01)
         s = s.masked_fill(hidden, -math.inf)
@@ -64,6 +68,7 @@ def exact_attention(module, query, key, value_, attention_mask, scaling, dropout
                 total = sum(pj, Fraction(0))
                 rounded[h, t, c] = exact.round_fraction(sum((x * y for x, y in zip(pj, vj)), Fraction(0)) / total,
                                                         query.dtype)
+        rounded[:, empty, :] = math.nan
         out[b] = rounded
     return Shadow(out.transpose(1, 2).contiguous(), query.dtype), None
 
@@ -91,13 +96,21 @@ def exact_causal_conv(x, weight, bias=None, activation=None, seq_idx=None, **kwa
     xv, wv = value(x), value(weight)
     taps, length = wv.shape[1], xv.shape[-1]
     padded = torch.nn.functional.pad(xv, (taps - 1, 0))
-    terms = [wv[None, :, i, None] * padded[:, :, i:i + length] for i in range(taps)]
+    history = [padded[:, :, i:i + length] for i in range(taps)]  # tap i reads the token taps - 1 - i back
+    if seq_idx is not None:
+        # packed examples: a tap that reaches into another example's tokens reads nothing
+        ids = seq_idx.reshape(xv.shape[0], length)
+        for i in range(taps - 1):
+            back = taps - 1 - i
+            earlier = torch.nn.functional.pad(ids, (back, 0), value=-1)[:, :length]
+            history[i] = history[i] * (earlier == ids)[:, None, :]
+    terms = [wv[None, :, i, None] * history[i] for i in range(taps)]
     s = sum(terms)
     err_s = sum(t.abs() for t in terms) * ((taps + 2) * exact.U)
     s32 = exact.round_to(s, torch.float32)
     sure = exact.certain(s, err_s, torch.float32)
     for b, c, t in torch.nonzero(~sure).tolist():
-        total = sum((Fraction(float(wv[c, i])) * Fraction(float(padded[b, c, t + i])) for i in range(taps)),
+        total = sum((Fraction(float(wv[c, i])) * Fraction(float(history[i][b, c, t])) for i in range(taps)),
                     Fraction(0))
         s32[b, c, t] = exact.round_fraction(total, torch.float32)
     y = torch.nn.functional.silu(s32)  # of the binary32 value, itself exact in binary64
@@ -146,7 +159,7 @@ def fla_gated_delta_rule(query, key, value_, g, beta, initial_state=None, output
         delta = (v[:, :, t] - memory) * b[:, :, t].unsqueeze(-1)
         state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
         out[:, :, t] = (state * q[:, :, t].unsqueeze(-1)).sum(dim=-2)
-    return out.transpose(1, 2).contiguous().to(initial_dtype), None
+    return out.transpose(1, 2).contiguous().to(initial_dtype), (state if output_final_state else None)
 
 
 # ------------------------------------------------------------------------------------------------ helpers

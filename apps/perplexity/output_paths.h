@@ -11,6 +11,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace infernix::perplexity {
 
@@ -19,6 +21,13 @@ struct NamedPath {
     std::string role;
     std::filesystem::path path;
 };
+
+// The files infernix-perplexity writes into its output directory: the report and the file it is written through.
+[[nodiscard]] std::vector<NamedPath> report_files(const std::filesystem::path& directory);
+
+// Writes `text` to `path` through `<path>.tmp`, renamed over it once flushed and closed without error: a late
+// buffered write failure is an error and leaves no partial file under the name (candidates DR-486).
+void write_file_staged(const std::filesystem::path& path, std::string_view text);
 
 // Whether two paths name one file: by identity when both exist (std::filesystem::equivalent, so a link, a hard link
 // or another spelling of the path counts), else by their absolute normal forms (case-insensitively on Windows).

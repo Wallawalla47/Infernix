@@ -92,7 +92,11 @@ def load(prefix: Path) -> Arm:
         if len(digests) != chunks.size or not np.array_equal(chunks, np.arange(chunks.size)):
             raise ValueError(f"{prefix}: {len(digests)} chunk digests for chunks {chunks.min()}..{chunks.max()} "
                              f"({chunks.size} of them)")
-        digests = tuple(str(d) for d in digests)
+        # a digest is a nonempty string (infernix-certify writes 16 hex digits): a JSON false or 0 is not a digest,
+        # and its str() must not stand as proof that two arms produced the same outputs
+        if not isinstance(digests, list) or not all(isinstance(d, str) and d for d in digests):
+            raise ValueError(f"{prefix}: the chunk digests are not a list of nonempty strings")
+        digests = tuple(digests)
     return Arm(prefix, meta, chunk, data[:, 1].astype(np.int64), data[:, 2], data[:, 3],
                data[:, 4].astype(bool), data[:, 5], data[:, 6], data[:, 7], digests)
 
@@ -101,6 +105,14 @@ def write_positions(prefix: Path, chunk, position, kld, p_diff, same_top, nll, n
     """An arm's rows from another tool's per-position values (an adapter's), in the certify format."""
     n = len(kld)
     kld_top = np.full(n, np.nan) if kld_top is None else kld_top
+    # The text format holds integers: a fractional coordinate or label would be rounded into another position's.
+    for label, values in (("chunk", chunk), ("position", position)):
+        values = np.asarray(values, dtype=np.float64)
+        if not (np.all(np.isfinite(values)) and np.all(values >= 0) and np.all(values == np.floor(values))):
+            raise ValueError(f"write_positions: a {label} that is not a nonnegative integer")
+    flags = np.asarray(same_top, dtype=np.float64)
+    if not np.all((flags == 0) | (flags == 1)):
+        raise ValueError("write_positions: a same_top value other than 0 or 1")
     rows = np.column_stack([chunk, position, kld, p_diff, np.asarray(same_top, dtype=int), nll, nll_base, kld_top])
     np.savetxt(str(prefix) + ".positions.csv", rows, delimiter=",", header=",".join(COLUMNS), comments="",
                fmt=["%d", "%d", "%.9g", "%.9g", "%d", "%.9g", "%.9g", "%.9g"])
@@ -216,6 +228,8 @@ def paired(a: Arm, b: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict
     """A - B on the same positions: both resampled with the same chunk draws."""
     if not same_positions(a, b):
         raise ValueError(f"{a.name} and {b.name} hold different positions")
+    if not np.array_equal(a.nll_base, b.nll_base, equal_nan=True):
+        raise ValueError(f"{a.name} and {b.name} were scored against different references (their nll_base differ)")
     weights, inverse = _weights(a.chunk, resamples, seed)
     da, db = resampled(a, weights, inverse), resampled(b, weights, inverse)
     pa, pb = point(a), point(b)
@@ -225,11 +239,15 @@ def paired(a: Arm, b: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict
 def restrict(arm: Arm, to: Arm) -> Arm:
     """ARM's rows at the positions TO holds (TO's (chunk, position) pairs must all be in ARM; both are chunk-major
     in ascending position, as every arm writes them), so an arm that scores a subset compares on its own positions."""
-    keys = arm.chunk * (1 << 20) + arm.position
-    wanted = to.chunk * (1 << 20) + to.position
-    index = np.searchsorted(keys, wanted)
-    if np.any(index >= keys.size) or not np.array_equal(keys[np.minimum(index, keys.size - 1)], wanted):
+    # The loader allows coordinates below 2^31, so the key is lexicographic over (chunk, position) in 32-bit fields;
+    # an imported arm may be unsorted, so the search runs over its sorted keys.
+    keys = arm.chunk * (1 << 32) + arm.position
+    wanted = to.chunk * (1 << 32) + to.position
+    order = np.argsort(keys, kind="stable")
+    found = np.searchsorted(keys[order], wanted)
+    if np.any(found >= keys.size) or not np.array_equal(keys[order][np.minimum(found, keys.size - 1)], wanted):
         raise ValueError(f"{arm.name} does not hold every position of {to.name}")
+    index = order[found]
     return Arm(arm.prefix, arm.meta, arm.chunk[index], arm.position[index], arm.kld[index], arm.p_diff[index],
                arm.same_top[index], arm.nll[index], arm.nll_base[index], arm.kld_top[index], None)
 
@@ -238,7 +256,8 @@ def same_statistics(a: Arm, b: Arm) -> bool:
     """Whether two arms scored every position to the same values. Equal statistics are not the same outputs: two rows
     that pick different winners the reference weighs alike give one row of values (candidates RX-77)."""
     return same_positions(a, b) and all(np.array_equal(x, y, equal_nan=True) for x, y in
-                                        ((a.kld, b.kld), (a.nll, b.nll), (a.same_top, b.same_top), (a.kld_top, b.kld_top)))
+                                        ((a.kld, b.kld), (a.nll, b.nll), (a.nll_base, b.nll_base),
+                                         (a.same_top, b.same_top), (a.kld_top, b.kld_top)))
 
 
 def same_outputs(a: Arm, b: Arm, prefix: bool = False) -> bool | None:
@@ -254,7 +273,7 @@ def same_outputs(a: Arm, b: Arm, prefix: bool = False) -> bool | None:
 
 # ------------------------------------------------------------------------- llama-perplexity's printout
 
-_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
 
 def parse_printout(text: str) -> dict[str, tuple[float, float | None]]:
@@ -270,11 +289,12 @@ def parse_printout(text: str) -> dict[str, tuple[float, float | None]]:
         if not started or ":" not in line or line.startswith("======"):
             continue
         label, rest = line.split(":", 1)
-        numbers = _NUMBER.findall(rest)
-        if not numbers:
+        # the value is the number before the ± and the uncertainty the one after it
+        value_text, _, error_text = rest.partition("±")
+        values, errors = _NUMBER.findall(value_text), _NUMBER.findall(error_text)
+        if not values:
             continue
-        unc = float(numbers[1]) if "±" in rest and len(numbers) > 1 else None
-        out[" ".join(label.split())] = (float(numbers[0]), unc)
+        out[" ".join(label.split())] = (float(values[0]), float(errors[0]) if errors else None)
     return out
 
 
@@ -295,11 +315,14 @@ def printout_point(text: str) -> dict[str, dict[str, float]]:
     kld, kld_se = parsed["Mean KLD"]
     top, top_se = parsed["Same top p"]
     return {"ppl": row(ppl, ppl_se), "ln_ppl_ratio": row(ratio, ratio_se), "mean_kld": row(kld, kld_se),
-            "p999_kld": row(parsed["99.9% KLD"][0], None), "same_top": row(top / 100, (top_se or 0) / 100)}
+            "p999_kld": row(parsed["99.9% KLD"][0], None), "same_top": row(top / 100, None if top_se is None else top_se / 100)}
 
 
 def printout_diff(ours: str, theirs: str) -> list[tuple[str, tuple | None, tuple | None, bool]]:
     a, b = parse_printout(ours), parse_printout(theirs)
+    for side, parsed in (("ours", a), ("theirs", b)):
+        if "Mean KLD" not in parsed:
+            raise ValueError(f"no KL-divergence summary in the {side} printout: nothing to compare")
     rows = []
     for label in list(dict.fromkeys(list(b) + list(a))):
         rows.append((label, a.get(label), b.get(label), a.get(label) == b.get(label)))
@@ -369,18 +392,32 @@ def main(argv: list[str] | None = None) -> int:
         head(args.base, args.chunks, args.out)
         return 0
     if args.command == "table":
+        if args.json:
+            # the report is not one of the arms' own files (the saved metadata and rows it was computed from)
+            inputs = {os.path.normcase(os.path.abspath(str(p) + suffix)) for p in args.arms
+                      for suffix in (".json", ".positions.csv")}
+            if os.path.normcase(os.path.abspath(args.json)) in inputs:
+                raise SystemExit(f"--json {args.json} is an arm's own metadata or rows: choose another file")
+        names = [Path(p).name for p in args.arms]
         results = {}
         for prefix in args.arms:
             arm = load(prefix)
-            results[arm.name] = {"positions": int(len(arm.kld)), "chunks": int(np.unique(arm.chunk).size),
-                                 "route": arm.meta.get("route"), "arm": arm.meta.get("arm"), **table(arm)}
-            row = results[arm.name]
-            print(f"{arm.name} ({row['positions']} positions, {row['chunks']} chunks)")
+            # arms of the same basename from different folders keep their whole prefix as the id
+            key = arm.name if names.count(arm.name) == 1 else str(prefix)
+            results[key] = {"positions": int(len(arm.kld)), "chunks": int(np.unique(arm.chunk).size),
+                            "route": arm.meta.get("route"), "arm": arm.meta.get("arm"), **table(arm)}
+            row = results[key]
+            print(f"{key} ({row['positions']} positions, {row['chunks']} chunks)")
             for m in METRICS + EXTRA:
                 if m in row:
                     print(f"  {m:13s} {_format(row[m])}")
         if args.json:
-            args.json.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+            partial = args.json.with_name(f"{args.json.name}.partial-{os.getpid()}")
+            try:
+                partial.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                os.replace(partial, args.json)
+            finally:
+                partial.unlink(missing_ok=True)
         return 0
     if args.command == "paired":
         a, b = load(args.a), load(args.b)
@@ -388,7 +425,11 @@ def main(argv: list[str] | None = None) -> int:
         for m, row in paired(a, b).items():
             print(f"  {m:13s} {_format(row)}")
         return 0
-    rows = printout_diff(args.ours.read_text(encoding="utf-8"), args.theirs.read_text(encoding="utf-8"))
+    try:
+        rows = printout_diff(args.ours.read_text(encoding="utf-8"), args.theirs.read_text(encoding="utf-8"))
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     for label, ours, theirs, same in rows:
         print(f"{'same' if same else 'DIFF'}  {label:32s} ours {ours}  llama.cpp {theirs}")
     return 0 if all(same for *_, same in rows) else 1

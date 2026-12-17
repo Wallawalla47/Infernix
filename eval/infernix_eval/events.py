@@ -76,12 +76,22 @@ class EventSink:
             if safe.completed is not None:
                 progress = f" {safe.completed}/{safe.total if safe.total is not None else '?'} {safe.unit or ''}"
             log_method("%s%s%s", prefix, safe.message or safe.kind, progress)
-            self._renderer.handle(safe)
+            try:
+                self._renderer.handle(safe)
+            except Exception as exc:  # noqa: BLE001 - the display is optional, the record above is not
+                # A renderer that fails is dropped: its error must not reach the job whose event it was drawing
+                # (which would replace the job's saved result with a failure).
+                self._logger.warning("progress display failed and is disabled: %s", self.redact_text(str(exc)))
+                self._renderer = NullRenderer()
 
     def close(self) -> None:
         with self._lock:
-            self._renderer.close()
-            self._file.close()
+            try:
+                self._renderer.close()
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning("progress display failed to close: %s", self.redact_text(str(exc)))
+            finally:
+                self._file.close()
 
     def redact_text(self, text: str) -> str:
         """Redact known secret values from text before it reaches any artifact."""

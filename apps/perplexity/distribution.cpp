@@ -17,6 +17,10 @@ constexpr std::uint32_t kEndMarker = std::numeric_limits<std::uint32_t>::max();
 // Bucket 0 holds contexts below 1024 tokens; bucket b>0 holds [1024*2^(b-1), 1024*2^b).
 constexpr std::uint64_t kFirstBucketTokens = 1024;
 
+// The row checks of ReferenceReader (defined below), which ReferenceWriter applies to what it writes.
+void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::filesystem::path& path,
+                std::vector<TokenId>& ids);
+
 template <class T>
 void write_pod(std::ofstream& out, const T& value) {
     out.write(reinterpret_cast<const char*>(&value), sizeof(T));
@@ -92,8 +96,14 @@ std::uint64_t token_fingerprint(std::span<const TokenId> tokens) noexcept {
 }
 
 ReferenceWriter::ReferenceWriter(const std::filesystem::path& path, const ReferenceHeader& header)
-    : path_(path), out_(path, std::ios::binary | std::ios::trunc), top_k_(header.top_k) {
-    if (!out_) { throw std::runtime_error("cannot create top-token reference: " + path.string()); }
+    : path_(path), staging_(path.string() + ".tmp"), out_(staging_, std::ios::binary | std::ios::trunc),
+      top_k_(header.top_k) {
+    const auto abandon = [&] {
+        out_.close();
+        std::error_code ignored;
+        std::filesystem::remove(staging_, ignored);
+    };
+    if (!out_) { throw std::runtime_error("cannot create top-token reference: " + staging_.string()); }
     out_.write(kMagic.data(), kMagic.size());
     write_pod(out_, kVersion);
     write_pod(out_, header.top_k);
@@ -101,7 +111,23 @@ ReferenceWriter::ReferenceWriter(const std::filesystem::path& path, const Refere
     write_pod(out_, header.stride);
     write_string(out_, header.corpus_id);
     write_string(out_, header.mode);
-    if (!out_) { throw std::runtime_error("cannot write top-token reference: " + path.string()); }
+    if (!out_) {
+        abandon();
+        throw std::runtime_error("cannot write top-token reference: " + path.string());
+    }
+}
+
+ReferenceWriter::ReferenceWriter(ReferenceWriter&& other) noexcept
+    : path_(std::move(other.path_)), staging_(std::move(other.staging_)), out_(std::move(other.out_)),
+      top_k_(other.top_k_), finished_(other.finished_), row_ids_(std::move(other.row_ids_)) {
+    other.finished_ = true; // the moved-from writer owns no staging file
+}
+
+ReferenceWriter::~ReferenceWriter() {
+    if (finished_) { return; }
+    out_.close();
+    std::error_code ignored;
+    std::filesystem::remove(staging_, ignored); // never published: the reference of this name, if any, is untouched
 }
 
 void ReferenceWriter::write(const ReferenceWindow& window) {
@@ -110,6 +136,7 @@ void ReferenceWriter::write(const ReferenceWindow& window) {
         window.top_logprobs.size() != positions * top_k_) {
         throw std::logic_error("top-token reference window has inconsistent sizes");
     }
+    check_rows(window, top_k_, path_, row_ids_);
     write_pod(out_, window.stream_index);
     write_pod(out_, window.target_begin);
     write_pod(out_, window.target_end);
@@ -125,6 +152,13 @@ void ReferenceWriter::finish() {
     out_.flush();
     if (!out_) { throw std::runtime_error("cannot write top-token reference: " + path_.string()); }
     out_.close();
+    if (out_.fail()) { throw std::runtime_error("cannot write top-token reference: " + path_.string()); }
+    std::error_code error;
+    std::filesystem::rename(staging_, path_, error); // replaces an earlier reference of this name
+    if (error) {
+        throw std::runtime_error("cannot publish top-token reference " + path_.string() + ": " + error.message());
+    }
+    finished_ = true;
 }
 
 ReferenceReader::ReferenceReader(const std::filesystem::path& path)
@@ -198,6 +232,38 @@ void check_rows(const ReferenceWindow& window, std::uint32_t top_k, const std::f
 }
 
 } // namespace
+
+void check_reference_targets(const ReferenceWindow& window, std::span<const TokenId> targets, std::uint32_t top_k,
+                             const std::filesystem::path& path) {
+    const std::size_t positions = window.target_logprobs.size();
+    if (targets.size() != positions) {
+        throw std::runtime_error("top-token reference " + path.string() + " window " +
+                                 std::to_string(window.stream_index) + " holds " + std::to_string(positions) +
+                                 " positions for " + std::to_string(targets.size()) + " target tokens");
+    }
+    for (std::size_t row = 0; row < positions; ++row) {
+        const TokenId* ids  = window.top_ids.data() + row * top_k;
+        const float* scores = window.top_logprobs.data() + row * top_k;
+        const double stored = window.target_logprobs[row];
+        const auto refuse   = [&](const std::string& what) {
+            throw std::runtime_error("inconsistent top-token reference: " + path.string() + " window " +
+                                     std::to_string(window.stream_index) + " position " +
+                                     std::to_string(window.target_begin + row) + ": " + what);
+        };
+        const TokenId* found = std::find(ids, ids + top_k, targets[row]);
+        if (found != ids + top_k) {
+            const double listed = scores[found - ids];
+            if (std::abs(stored - listed) > kLogProbabilityOvershoot) {
+                refuse("target token " + std::to_string(targets[row]) + " is listed with log-probability " +
+                       std::to_string(listed) + " but stored as " + std::to_string(stored));
+            }
+        } else if (stored > static_cast<double>(scores[top_k - 1]) + kLogProbabilityOvershoot) {
+            refuse("target token " + std::to_string(targets[row]) + " is outside the top tokens, yet its stored "
+                   "log-probability " + std::to_string(stored) + " is above the last listed " +
+                   std::to_string(scores[top_k - 1]));
+        }
+    }
+}
 
 ReferenceWindow ReferenceReader::next() {
     std::optional<ReferenceWindow> window = try_next();

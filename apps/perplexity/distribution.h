@@ -53,17 +53,32 @@ struct ReferenceWindow {
 [[nodiscard]] std::uint64_t token_fingerprint(std::span<const TokenId> tokens) noexcept;
 
 // Native-endian binary reference file: a header, the windows in scoring order, and an end marker.
+// The file is written beside its name (`<path>.tmp`) and put in place by finish(), so a run that fails or stops
+// first leaves an earlier reference of that name as it was (candidates DR-488), and each window is checked as the
+// reader checks it (candidates DR-484): a row the reader would refuse is refused when it is written.
 class ReferenceWriter {
 public:
     ReferenceWriter(const std::filesystem::path& path, const ReferenceHeader& header);
+    ReferenceWriter(ReferenceWriter&& other) noexcept;
+    ReferenceWriter& operator=(ReferenceWriter&&) = delete;
+    ~ReferenceWriter();
     void write(const ReferenceWindow& window);
     void finish();
 
 private:
     std::filesystem::path path_;
+    std::filesystem::path staging_;
     std::ofstream out_;
     std::uint32_t top_k_ = 0;
+    bool finished_       = false;
+    std::vector<TokenId> row_ids_;
 };
+
+// A reference window's stored target log-probabilities against the tokens they were scored for (`targets`, one per
+// position): a target in the row's top tokens must have that entry's log-probability, and one outside them cannot be
+// more probable than the row's last top token (candidates DR-485). Throws std::runtime_error naming the position.
+void check_reference_targets(const ReferenceWindow& window, std::span<const TokenId> targets, std::uint32_t top_k,
+                             const std::filesystem::path& path);
 
 class ReferenceReader {
 public:

@@ -20,11 +20,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from tools.quality.engines.base_file import read_header
+from tools.quality.engines.child import Child, ChildFailed
 
 # Arguments the adapter sets (value-taking) or that do not belong to a scoring run (flags).
 DROP_VALUE = {"--max-context", "--short-read"}
@@ -70,12 +72,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--chunks", type=int, default=0)
     parser.add_argument("--env", action="append", default=[], help="K=V for the engine's environment")
+    parser.add_argument("--startup-timeout", type=float, default=3600.0, help="seconds to READY")
+    parser.add_argument("--request-timeout", type=float, default=3600.0, help="seconds to one chunk's DONE")
     args = parser.parse_args(argv)
     header = read_header(args.base)
     chunks = header.chunks if args.chunks == 0 else args.chunks
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+    # One private directory per invocation: two runs sharing --work cannot read each other's rows. Its paths are
+    # absolute, since the child runs in the configuration's own cwd.
     args.work.mkdir(parents=True, exist_ok=True)
-    rows_path, logpos = args.work / "rows.bin", args.work / "logpos.tsv"
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=args.work)).resolve()
+    rows_path, logpos = work / "rows.bin", work / "logpos.tsv"
     env = dict(os.environ, STRATA_LOGPOS=str(logpos), STRATA_LOGPOS_ROWS=str(rows_path))
     if config.get("lib_dirs"):
         env["PATH"] = os.pathsep.join([*config["lib_dirs"], env.get("PATH", "")])
@@ -84,44 +91,32 @@ def main(argv: list[str] | None = None) -> int:
         env[key] = value
     command = engine_args(config, args.exe, header.context)
     print("strata: " + subprocess.list2cmdline(command), file=sys.stderr, flush=True)
-    with (args.work / "strata.stderr.txt").open("w", encoding="utf-8") as err:
-        engine = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True,
-                                  cwd=config.get("cwd"), env=env, bufsize=1)
-        for line in engine.stdout:
-            if line.startswith("READY"):
-                break
-        else:
-            raise SystemExit(f"Strata ended before READY (exit {engine.wait()}); see {args.work / 'strata.stderr.txt'}")
+    engine = Child(command, work / "strata.stderr.txt", "Strata", cwd=config.get("cwd"), env=env)
+    try:
+        engine.read_until(("READY",), "startup", args.startup_timeout)
         out = sys.stdout.buffer
         wanted = range(header.first_row, header.context - 1)
         for c in range(chunks):
             rows_path.unlink(missing_ok=True)
-            engine.stdin.write("GEN 1 " + ",".join(str(int(t)) for t in header.chunk(c)) + "\n")
-            engine.stdin.flush()
-            done = None
-            for line in engine.stdout:
-                if line.startswith(("DONE", "ERR")):
-                    done = line.strip()
-                    break
-            if done is None or not done.startswith("DONE"):
-                engine.kill()
-                raise SystemExit(f"chunk {c}: Strata answered {done!r}")
+            engine.send("GEN 1 " + ",".join(str(int(t)) for t in header.chunk(c)))
+            done = engine.read_until(("DONE", "ERR"), f"chunk {c}", args.request_timeout)
+            if not done.startswith("DONE"):
+                raise ChildFailed(f"chunk {c}: Strata answered {done!r}")
             rows = read_rows(rows_path, header.vocab)
             missing = [r for r in wanted if r not in rows]
             if missing:
-                engine.kill()
-                raise SystemExit(f"chunk {c}: no logits for positions {missing[:5]}... (the prompt took the batched path?)")
+                raise ChildFailed(f"chunk {c}: no logits for positions {missing[:5]}... (the prompt took the batched "
+                                  "path?)")
             for r in wanted:
                 out.write(np.ascontiguousarray(rows[r], dtype="<f4").tobytes())
             out.flush()
             if (c + 1) % 20 == 0 or c + 1 == chunks:
                 print(f"strata: {c + 1}/{chunks} chunks", file=sys.stderr, flush=True)
-        engine.stdin.write("QUIT\n")
-        engine.stdin.flush()
-        try:
-            engine.wait(timeout=600)
-        except subprocess.TimeoutExpired:
-            engine.kill()
+        engine.finish()
+    except ChildFailed as error:
+        raise SystemExit(str(error)) from None
+    finally:
+        engine.stop()
     rows_path.unlink(missing_ok=True)
     return 0
 

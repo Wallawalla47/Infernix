@@ -27,11 +27,15 @@ class FakeBackend:
         self.fail_message = "boom"
         self.job_status = "completed"
         self.on_run = None
+        self.plan_fail: set[str] = set()
+        self.identities: list | None = None  # successive identify() answers, then revision
 
     def validate(self, job, target, for_run=False):
         pass
 
     def plan(self, job, target):
+        if job.id in self.plan_fail:
+            raise RuntimeError(f"cannot plan {job.id}")
         return WorkPlan(total=1)
 
     def run(self, context, events):
@@ -56,6 +60,8 @@ class FakeBackend:
         )
 
     def identify(self, job, target):
+        if self.identities:
+            return self.identities.pop(0)
         return self.revision
 
 
@@ -68,10 +74,10 @@ class CoordinatorFailureBase(unittest.TestCase):
         os.environ["EVAL_TEST_KEY"] = KEY
         self.addCleanup(os.environ.pop, "EVAL_TEST_KEY", None)
 
-    def config(self, parallel=2, capacity=1, jobs=("first", "second")):
+    def config(self, parallel=2, capacity=1, jobs=("first", "second"), backend="fake"):
         path = self.root / "suite.yaml"
         job_text = "".join(
-            f"      - id: {name}\n        backend: fake\n        dataset: {name}\n"
+            f"      - id: {name}\n        backend: {backend}\n        dataset: {name}\n"
             "        target: api\n"
             for name in jobs
         )
@@ -253,6 +259,114 @@ class ProvenanceTest(CoordinatorFailureBase):
     def test_backend_without_identity_is_unverified(self):
         self.backend.revision = None
         run_dir = self.run_suite()
+        self.assertEqual(self.summary(run_dir)["provenance"]["status"], "unverified")
+
+
+class ResumeAndRecordTest(CoordinatorFailureBase):
+    """DR-024, DR-025, DR-026, DR-049, DR-050, DR-051, DR-073, DR-548."""
+
+    def completed_run(self, **kwargs):
+        return self.run_suite(self.config(**kwargs))
+
+    def test_a_damaged_or_foreign_saved_result_is_run_again(self):
+        run_dir = self.completed_run()
+        first = run_dir / "backends" / "first" / "job-result.json"
+        second = run_dir / "backends" / "second" / "job-result.json"
+        first.write_text("{ not json", encoding="utf-8")
+        # the swap: second's slot holds a valid completed result of the first job
+        foreign = DatasetResult(
+            job_id="first", backend="fake", dataset="first", status="completed", primary_metric="accuracy",
+            metrics={"accuracy": 1.0}, counts=ResultCounts(planned=1, completed=1, scored=1), duration_seconds=1.0,
+        )
+        second.write_text(json.dumps(foreign.to_dict()), encoding="utf-8")
+        self.backend.calls.clear()
+        config, _ = load_resume_config(run_dir)
+        self.run_suite(config, resume=run_dir)
+        self.assertCountEqual(self.backend.calls, ["first", "second"])
+        self.assertEqual(self.statuses(run_dir), {"first": "completed", "second": "completed"})
+        events = (run_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("saved result not reused", events)
+
+    def test_a_planning_failure_is_recorded_for_its_job(self):
+        self.backend.plan_fail = {"first"}
+        run_dir = self.completed_run()
+        self.assertEqual(self.statuses(run_dir), {"first": "failed", "second": "completed"})
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["jobs"]["first"]["status"], "failed")
+        self.assertIn("planning failed", state["jobs"]["first"]["error"])
+        saved = json.loads((run_dir / "backends" / "first" / "job-result.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["status"], saved["counts"]["planned"]), ("failed", None))
+
+    def test_two_runs_starting_in_one_second_get_their_own_directories(self):
+        config = self.config()
+        with mock.patch("infernix_eval.coordinator._utc_compact", lambda: "20260101T000000Z"):
+            first = self.run_suite(config)
+            fingerprint = config.fingerprint("all")[:8]
+            taken = Path(first)
+            real_exists = Path.exists
+
+            def stale_exists(path):  # another process created the directory after the check
+                if path.name == taken.name:
+                    return False
+                return real_exists(path)
+
+            with mock.patch.object(Path, "exists", stale_exists):
+                second = self.run_suite(config)
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.name.startswith(f"20260101T000000Z-{fingerprint}-"))
+
+    def test_a_failing_progress_display_does_not_turn_a_success_into_a_failure(self):
+        class Broken:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def handle(self, event):
+                if event.kind in {"job_end", "run_end"}:
+                    raise RuntimeError("display exploded")
+
+            def close(self):
+                raise RuntimeError("display exploded on close")
+
+        with mock.patch("infernix_eval.coordinator.ProgressRenderer", Broken):
+            run_dir = self.completed_run()
+        self.assertEqual(self.statuses(run_dir), {"first": "completed", "second": "completed"})
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual({j["status"] for j in state["jobs"].values()}, {"completed"})
+
+    def test_a_second_resume_of_a_run_in_progress_is_refused(self):
+        from infernix_eval.config import ConfigError
+        from infernix_eval.coordinator import _RunLock
+
+        run_dir = self.completed_run()
+        lock = _RunLock(run_dir / "run.lock")
+        lock.acquire()
+        try:
+            config, _ = load_resume_config(run_dir)
+            with self.assertRaises(ConfigError) as caught:
+                self.run_suite(config, resume=run_dir)
+            self.assertIn("in use by another process", str(caught.exception))
+        finally:
+            lock.release()
+        self.run_suite(config, resume=run_dir)  # free again
+
+    def test_resume_refuses_changed_backend_package_versions(self):
+        from infernix_eval.config import ConfigError
+
+        config = self.config(backend="evalscope")
+        with mock.patch("infernix_eval.coordinator._package_version", lambda name: "1.0"):
+            run_dir = self.run_suite(config)
+        resumed, _ = load_resume_config(run_dir)
+        with mock.patch("infernix_eval.coordinator._package_version", lambda name: "2.0"):
+            with self.assertRaisesRegex(ConfigError, "backend version mismatch: .*evalscope 1.0 -> 2.0"):
+                self.run_suite(resumed, resume=run_dir)
+        with mock.patch("infernix_eval.coordinator._package_version", lambda name: "1.0"):
+            self.run_suite(resumed, resume=run_dir)
+
+    def test_a_model_replaced_during_a_job_leaves_its_result_unverified(self):
+        self.backend.identities = ["rev-A", "rev-B"]  # before and after the first job
+        run_dir = self.run_suite(self.config(parallel=1, capacity=1, jobs=("first",)))
+        result = self.summary(run_dir)["results"][0]
+        self.assertIsNone(result["identity"])
         self.assertEqual(self.summary(run_dir)["provenance"]["status"], "unverified")
 
 

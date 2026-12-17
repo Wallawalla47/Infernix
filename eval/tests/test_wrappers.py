@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -131,6 +132,77 @@ exit 0
                 self.assertIsNotNone(ran, done.stderr)
                 self.assertNotIn(":18080", ran)
                 self.assertRegex(ran, r"base_url: http://127\.0\.0\.1:\d+/v1")
+
+
+@unittest.skipIf(BASH is None, "bash is not available")
+class ServeChildHelpersTest(unittest.TestCase):
+    """DR-605..608, RX-653: the wrapper helpers' refusals and deadlines, driven by stub commands."""
+
+    def run_snippet(self, root: Path, body: str, stubs: Path | None = None, timeout=60):
+        stubs = stubs or (root / "stubs")
+        stubs.mkdir(exist_ok=True)
+        copy_script(REPO / "eval" / "serve_child.sh", root / "serve_child.sh")
+        script = root / "snippet.sh"
+        write_executable(script, f'source "{posix(root)}/serve_child.sh"\n{body}\n')
+        started = time.monotonic()
+        done = subprocess.run(bash_command(stubs, script, []), capture_output=True, text=True, timeout=timeout)
+        return done, time.monotonic() - started
+
+    def test_the_private_config_names_the_new_port_or_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "good.yaml"
+            good.write_text("a:\n  base_url: http://127.0.0.1:18080/v1\nb: http://127.0.0.1:18080/x\n")
+            moved = root / "moved.yaml"
+            moved.write_text("a:\n  base_url: http://localhost:18080/v1\n")
+            done, _ = self.run_snippet(root, f'private_config "{posix(good)}" 24680 "{posix(root)}/out.yaml"')
+            self.assertEqual(done.returncode, 0, done.stderr)
+            text = (root / "out.yaml").read_text()
+            self.assertEqual(text.count("127.0.0.1:24680"), 2)
+            self.assertNotIn("18080", text)
+            done, _ = self.run_snippet(root, f'private_config "{posix(moved)}" 24680 "{posix(root)}/out2.yaml"')
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("names no http://127.0.0.1:18080 endpoint", done.stderr)
+
+    def test_readiness_is_an_elapsed_deadline_not_a_count_of_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stubs = root / "stubs"
+            # /health answers after its probe's whole 2 s limit with a failure: ten attempts of three seconds in
+            # the old counting, which took thirty seconds for a ten second wait
+            write_executable(stubs / "curl", "#!/usr/bin/env bash\nsleep 2\nexit 22\n")
+            (root / "server.log").write_text("listening on http://127.0.0.1:24681 | model\n")
+            body = (
+                "sleep 60 &\nchild=$!\n"
+                f'(wait_server_ready "$child" "{posix(root)}/server.log" 24681 5) || true\n'  # it ends its shell
+                'kill "$child" 2>/dev/null || true\n'
+            )
+            done, elapsed = self.run_snippet(root, body, stubs)
+            self.assertIn("did not become ready within 5 seconds", done.stderr)
+            self.assertLess(elapsed, 5 + 6, f"waited {elapsed:.1f} s for a 5 s deadline")
+
+    def test_a_server_that_ignores_sigterm_is_killed_after_the_grace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = (
+                "bash -c 'trap \"\" TERM; while true; do sleep 1; done' &\nchild=$!\nsleep 1\n"
+                "stop_server_child \"$child\" 2\n"
+                'if kill -0 "$child" 2>/dev/null; then echo STILL-RUNNING; else echo GONE; fi\n'
+            )
+            done, elapsed = self.run_snippet(root, body, timeout=40)
+            self.assertIn("GONE", done.stdout, done.stderr)
+            self.assertLess(elapsed, 15)
+
+    def test_a_tier_list_is_checked_before_any_server_starts(self):
+        for tiers in (["8k", "bogus"], ["8k", "8k"]):
+            with self.subTest(tiers=tiers):
+                done, ran = ServerWrapperTest().run_wrapper(
+                    "run_qwen3_8_27b_nvfp4_gpqa_budgets.sh", "qwen3_8_27b_nvfp4.ninfer",
+                    "qwen3_8_27b_nvfp4_gpqa_budgets.yaml", tiers, server=ServerWrapperTest.LISTENING)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertNotIn("starting tier", done.stdout)
+                self.assertNotIn("campaign output", done.stdout)
+                self.assertIsNone(ran)
 
 
 @unittest.skipIf(BASH is None, "bash is not available")

@@ -101,8 +101,32 @@ def policy_with(overrides: list[str] | None) -> Policy:
         if name not in names or not value:
             raise Unusable(f"--set {item}: expected NAME=VALUE with NAME one of {sorted(names)}")
         current = getattr(POLICY, name)
-        changes[name] = type(current)(float(value)) if isinstance(current, (int, float)) else value
-    return replace(POLICY, **changes)
+        if isinstance(current, (int, float)):
+            try:
+                number = float(value)
+            except ValueError:
+                raise Unusable(f"--set {item}: {value!r} is not a number") from None
+            if not math.isfinite(number):
+                raise Unusable(f"--set {item}: the value must be finite")
+            if isinstance(current, int):
+                if number != int(number):
+                    raise Unusable(f"--set {item}: {name} counts whole units, got {value}")
+                number = int(number)
+            changes[name] = number
+        else:
+            changes[name] = value
+    policy = replace(POLICY, **changes)
+    if not 0.0 < policy.confidence < 1.0:
+        raise Unusable(f"--set confidence={policy.confidence}: a one-sided confidence lies strictly between 0 and 1")
+    for name in ("resamples", "min_units", "block"):
+        if getattr(policy, name) < 1:
+            raise Unusable(f"--set {name}={getattr(policy, name)}: needs at least 1")
+    for name in ("mean_kl", "flip_rate", "p999_kl", "kappa"):
+        if getattr(policy, name) < 0:
+            raise Unusable(f"--set {name}={getattr(policy, name)}: a budget or factor cannot be negative")
+    if policy.clip_kl <= 0:
+        raise Unusable(f"--set clip_kl={policy.clip_kl}: the clip must be positive")
+    return policy
 
 
 @dataclass
@@ -160,6 +184,14 @@ def check_rows(rows_path: Path, meta: dict, data: np.ndarray) -> None:
     keys = data[:, :3]
     if not np.all(np.isfinite(keys)) or not np.array_equal(keys, np.round(keys)):
         raise Unusable(f"{rows_path}: a window, segment or position is not an integer")
+    # a flip is a 0/1 label and the reference's top mass a probability; a nonfinite KL or NLL row is C0's to count
+    flip, top_mass = data[:, 5], data[:, 4]
+    if not np.all((flip == 0) | (flip == 1)):
+        raise Unusable(f"{rows_path}: a flip is not 0 or 1")
+    measured = np.isfinite(data[:, 3]) & np.isfinite(data[:, 6])
+    mass = top_mass[measured]
+    if not np.all(np.isfinite(mass) & (mass >= 0.0) & (mass <= 1.0 + 1e-3)):
+        raise Unusable(f"{rows_path}: a reference top mass is not a probability")
     keys = keys.astype(np.int64)
     order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
     ordered = keys[order]
@@ -212,6 +244,31 @@ def load_part(prefix: Path) -> tuple[dict, np.ndarray]:
     return meta, data
 
 
+def _corpus_field(name: str):
+    return lambda meta: (meta.get("corpus") or {}).get(name)
+
+
+# What the parts of one arm must share (DR-338); a field a part's metadata lacks is None in both.
+PART_IDENTITY = {"artifact": lambda m: m.get("artifact"), "arm": lambda m: m.get("arm"),
+                 "corpus": _corpus_field("id"), "corpus set": _corpus_field("set"),
+                 "window tokens": _corpus_field("window_tokens"), "logits dtype": lambda m: m.get("logits_dtype"),
+                 "noise": lambda m: (m.get("noise_seed"), m.get("noise_units"), m.get("noise_scale"))}
+
+
+def check_mask(scored: Path, ids: dict[int, str], meta: dict) -> None:
+    """The mask is the artifact's list for one corpus set: refuse one written for another corpus, set or window
+    (DR-339). The content hash is not compared: a layer added later changes it for the same windows."""
+    mask = json.loads(scored.read_text(encoding="utf-8"))
+    corpus, wanted = mask.get("corpus") or {}, meta.get("corpus") or {}
+    for key in ("id", "set", "window_tokens"):
+        if key in corpus and key in wanted and corpus[key] != wanted[key]:
+            raise Unusable(f"{scored} was written for corpus {key} {corpus[key]!r}, the arm ran {wanted[key]!r}")
+    for entry in mask["windows"]:
+        index = int(entry["index"])
+        if index in ids and "id" in entry and entry["id"] != ids[index]:
+            raise Unusable(f"{scored}: window {index} is {entry['id']!r}, the arm's reference has {ids[index]!r}")
+
+
 def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: Policy = POLICY) -> Arm:
     """One arm, from one prefix or from parts (prefixes holding disjoint windows of the same run: a corpus layer
     scored later). The parts must agree on route and KV format."""
@@ -221,6 +278,11 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
     for p, (m, _) in zip(parts[1:], loaded[1:]):
         if (m.get("route"), m.get("kv_dtype")) != (meta.get("route"), meta.get("kv_dtype")):
             raise Unusable(f"{p}: route {m.get('route')}/{m.get('kv_dtype')} differs from {parts[0]}")
+        # One run's parts: the same artifact, arm, corpus set and numeric regime. The corpus content hash and the
+        # build may differ: a corpus layer scored later extends the manifest, so its hash is not the first part's.
+        for label, identity in PART_IDENTITY.items():
+            if identity(m) != identity(meta):
+                raise Unusable(f"{p}: {label} {identity(m)!r} differs from {parts[0]}'s {identity(meta)!r}")
     meta["nonfinite"] = sum(int(m.get("nonfinite", 0)) for m, _ in loaded)
     seen: set[int] = set()
     for p, (_, d) in zip(parts, loaded):
@@ -230,6 +292,7 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
         seen |= windows
     data = np.concatenate([d for _, d in loaded])
     domains: dict[int, str] = {}
+    ids: dict[int, str] = {}
     for m, _ in loaded:
         references = m.get("reference", [])
         for reference in [references] if isinstance(references, str) else references:
@@ -237,12 +300,15 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
             if ref_meta.is_file():
                 for entry in json.loads(ref_meta.read_text(encoding="utf-8")).get("windows", []):
                     domains[int(entry["index"])] = entry["domain"]
+                    if "id" in entry:
+                        ids[int(entry["index"])] = entry["id"]
     prefix = parts[0]
     window, position = data[:, 0].astype(np.int64), data[:, 2].astype(np.int64)
     arm = Arm(prefix=prefix, meta=meta, window=window, kl=data[:, 3], top_mass=data[:, 4], flip=data[:, 5],
               dnll=data[:, 6], position=position, domains=domains)
     if scored is not None:
         flags = load_scored(scored)
+        check_mask(scored, ids, meta)
         keep = np.zeros(len(window), dtype=bool)
         for w in np.unique(window):
             if int(w) not in flags:
@@ -392,6 +458,14 @@ def decide(arm: Arm, policy: Policy = POLICY, floor: dict[str, float] | None = N
 def disclose(arm: Arm, kv: str | None, policy: Policy = POLICY) -> dict:
     """A design error against the lossless route: a KV format's exact codec against its class ceiling, or (kv None)
     an artifact's declared activation quantization, which has no ceiling and is reported only."""
+    nonfinite = nonfinite_positions(arm)
+    if nonfinite:
+        # the same C0 as a decision: a design error measured over nonfinite positions certifies nothing
+        return {"arm": str(arm.prefix), "kv_dtype": kv, "class": "not measured: nonfinite positions",
+                "estimate": {}, "bound": {"mean_kl": math.nan, "flip_rate": math.nan},
+                "criteria": [{"name": "C0 finite", "estimate": nonfinite, "bound": nonfinite, "budget": 0,
+                              "passed": False}],
+                "passed": False, "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored}}
     estimate = point(arm.kl, arm.flip, arm.dnll)
     bound = bootstrap_bounds(arm, policy)
     if kv is None:
@@ -515,10 +589,15 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
             certificate["checks"].append({"name": item["name"], "detail": f"missing {path}", "passed": False})
             continue
         result = json.loads(path.read_text(encoding="utf-8"))
-        unmet = [f"{key}={json.dumps(value)}" for key, value in item.get("require", {}).items() if result.get(key) != value]
+        # literal values only: the string "false" or the number 1 is not a Boolean true (1 == True in Python)
+        unmet = [f"{key}={json.dumps(value)}" for key, value in item.get("require", {}).items()
+                 if type(result.get(key)) is not type(value) or result.get(key) != value]
         detail = str(result.get("detail", "")) + (f"; does not record {', '.join(unmet)}" if unmet else "")
         certificate["checks"].append({"name": item["name"], "detail": detail,
-                                      "passed": bool(result.get("passed")) and not unmet})
+                                      "passed": result.get("passed") is True and not unmet})
+    if not (plan.get("decisions") or plan.get("disclosures") or plan.get("checks")):
+        certificate["unusable"].append({"label": str(plan_path), "error": "the plan lists no decision, disclosure or "
+                                                                          "check: nothing was certified"})
     certificate["passed"] = (not certificate["unusable"] and all(d["passed"] for d in certificate["decisions"])
                              and all(d["passed"] for d in certificate["disclosures"])
                              and all(c["passed"] for c in certificate["checks"]))

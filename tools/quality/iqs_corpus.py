@@ -83,6 +83,8 @@ def at_line(text: str, offset: int) -> int:
 def slice_text(text: str, start: int, chars: int) -> str:
     begin = at_line(text, start)
     end = at_line(text, begin + chars)
+    if end - begin < chars:
+        raise ValueError(f"the source holds {len(text)} characters, too few for {chars} from offset {start}")
     return text[begin:end]
 
 
@@ -143,12 +145,14 @@ def math_chat(items: list[tuple[str, str, str]], first: int, chars: int) -> tupl
 
 def oasst_threads(sources: Path) -> list[list[dict]]:
     """English conversation threads: from each root prompt, the best-ranked reply at every step."""
-    rows = [r for r in read_parquet(sources / "oasst2" / "validation.parquet") if not r.get("deleted")]
+    # English throughout: a reply tagged in another language is not eligible, whatever its rank
+    rows = [r for r in read_parquet(sources / "oasst2" / "validation.parquet")
+            if not r.get("deleted") and r.get("lang") == "en"]
     children: dict[str, list[dict]] = {}
     for row in rows:
         children.setdefault(row["parent_id"], []).append(row)
     threads = []
-    roots = sorted((r for r in rows if r["parent_id"] is None and r["lang"] == "en"), key=lambda r: r["message_id"])
+    roots = sorted((r for r in rows if r["parent_id"] is None), key=lambda r: r["message_id"])
     for root in roots:
         thread, node = [], root
         while node is not None:
@@ -229,6 +233,36 @@ def hermes_json_chat(conversations: list[dict], first: int, chars: int) -> tuple
     while messages and messages[-1]["role"] != "assistant":
         messages.pop()
     return {"enable_thinking": False, "messages": messages}, i
+
+
+MMLU_ITEMS = 500
+
+
+def mmlu_items(rows: list[dict], count: int) -> list[dict]:
+    """The first `count` questions in round-robin over subjects. Every question must have four choices and an
+    answer index 0-3 (an index outside it, such as a missing-label -1, is a malformed row, not the last letter),
+    and the source must hold `count` of them: the file is named for its size."""
+    by_subject: dict[str, list[dict]] = {}
+    for row in rows:
+        answer = row["answer"]
+        if len(row["choices"]) != 4 or isinstance(answer, bool) or int(answer) != answer or not 0 <= int(answer) <= 3:
+            raise ValueError(f"MMLU {row['subject']!r}: {row['question'][:40]!r} has {len(row['choices'])} choices "
+                             f"and answer {answer!r}")
+        by_subject.setdefault(row["subject"], []).append(row)
+    picked: list[dict] = []
+    while len(picked) < count:
+        progressed = False
+        for subject in sorted(by_subject):
+            subject_rows = by_subject[subject]
+            index = sum(1 for p in picked if p["subject"] == subject)
+            if index < len(subject_rows) and len(picked) < count:
+                row = subject_rows[index]
+                picked.append({"subject": subject, "question": row["question"], "choices": list(row["choices"]),
+                               "answer": "ABCD"[int(row["answer"])]})
+                progressed = True
+        if not progressed:
+            raise ValueError(f"the MMLU source holds {len(picked)} questions, fewer than the {count} promised")
+    return picked
 
 
 def build(sources: Path, existing: Path, out: Path, per_domain: int = 8) -> dict:
@@ -357,23 +391,7 @@ def build(sources: Path, existing: Path, out: Path, per_domain: int = 8) -> dict
     (tasks / "gsm8k-250.jsonl").write_text(
         "".join(json.dumps({"question": q, "answer": a}, ensure_ascii=False) + "\n" for q, _, a in gsm_tail),
         encoding="utf-8", newline="\n")
-    mmlu_rows = read_parquet(sources / "mmlu" / "test-00000-of-00001.parquet")
-    by_subject: dict[str, list[dict]] = {}
-    for row in mmlu_rows:
-        by_subject.setdefault(row["subject"], []).append(row)
-    picked: list[dict] = []
-    while len(picked) < 500:
-        progressed = False
-        for subject in sorted(by_subject):
-            rows = by_subject[subject]
-            index = sum(1 for p in picked if p["subject"] == subject)
-            if index < len(rows) and len(picked) < 500:
-                row = rows[index]
-                picked.append({"subject": subject, "question": row["question"], "choices": list(row["choices"]),
-                               "answer": "ABCD"[int(row["answer"])]})
-                progressed = True
-        if not progressed:
-            break
+    picked = mmlu_items(read_parquet(sources / "mmlu" / "test-00000-of-00001.parquet"), MMLU_ITEMS)
     (tasks / "mmlu-500.jsonl").write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in picked),
                                           encoding="utf-8", newline="\n")
     provenance.append({"id": "tasks/gsm8k-250", "source": "openai/gsm8k test, last 250 items", "license": "MIT"})

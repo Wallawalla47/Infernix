@@ -28,6 +28,30 @@ class ReportTest(unittest.TestCase):
                 "| aime25 | mock | aime25 |", (root / "summary.md").read_text()
             )
 
+    def test_labels_cannot_break_the_table(self):
+        # DR-076: a pipe or a line break in a label stays inside its cell; the score and status columns hold
+        # the report's values.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = DatasetResult(
+                job_id="a|b",
+                backend="mock",
+                dataset="gpqa|diamond\nsecond line",
+                status="completed",
+                primary_metric="acc|norm",
+                metrics={"acc|norm": 0.25},
+                counts=ResultCounts(planned=4, completed=4, scored=4),
+                duration_seconds=1.0,
+            )
+            write_summary(root, "run", "completed", [result])
+            row = [
+                line for line in (root / "summary.md").read_text().splitlines() if "mock" in line
+            ][0]
+            cells = [c.strip() for c in row.replace("\\|", "\0").strip("|").split("|")]
+            self.assertEqual(len(cells), 9)
+            self.assertEqual(cells[2].replace("\0", "|"), "gpqa|diamond second line")
+            self.assertEqual((cells[5], cells[3]), ("0.250000", "completed"))
+
 
 if __name__ == "__main__":
     unittest.main()

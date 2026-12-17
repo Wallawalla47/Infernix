@@ -28,6 +28,66 @@ def _utc_compact() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+# The packages whose versions a backend's results depend on, checked when a run resumes.
+BACKEND_PACKAGES = {"evalscope": ("evalscope", "bfcl-eval", "soundfile")}
+
+
+class _RunLock:
+    """The operating system's exclusive lock on a run directory's lock file, held while one process works on the
+    run; released when the process ends, however it ends."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._file = None
+
+    def acquire(self) -> None:
+        handle = self.path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise ConfigError(
+                f"run directory {self.path.parent} is in use by another process"
+            ) from None
+        self._file = handle
+
+    def release(self) -> None:
+        if self._file is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            self._file.close()
+            self._file = None
+
+
+def _load_reusable(path: Path, job: JobConfig) -> tuple[DatasetResult | None, str]:
+    """A saved completed result this job may take instead of running, or why not: a damaged file, a result that
+    is not completed, or one that is another job's (a copied or swapped file) is run again."""
+    try:
+        result = DatasetResult.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return None, f"{path.name} is unreadable ({type(exc).__name__})"
+    if result.status != "completed":
+        return None, f"its stored status is {result.status}"
+    stored = (result.job_id, result.backend, result.dataset)
+    if stored != (job.id, job.backend, job.dataset):
+        return None, f"it holds the result of {stored}, not of {(job.id, job.backend, job.dataset)}"
+    return result, ""
+
+
 class TargetReservations:
     def __init__(self, capacities: dict[str, int]):
         self._capacities = capacities
@@ -168,21 +228,41 @@ class Coordinator:
         validate_suite(self.config, self.suite_name, for_run=True)
         fingerprint = self.config.fingerprint(self.suite_name)
         if resume_dir is None:
-            run_id = f"{_utc_compact()}-{fingerprint[:8]}"
-            run_dir = Path(self.config.runtime.runs_dir).resolve() / run_id
-            if run_dir.exists():
-                suffix = 1
-                while (run_dir.parent / f"{run_id}-{suffix}").exists():
+            base_id = f"{_utc_compact()}-{fingerprint[:8]}"
+            runs = Path(self.config.runtime.runs_dir).resolve()
+            runs.mkdir(parents=True, exist_ok=True)
+            suffix = 0
+            while True:
+                # the directory itself is the reservation: of two equal runs, one creates it and the other
+                # takes the next suffix
+                run_id = base_id if suffix == 0 else f"{base_id}-{suffix}"
+                run_dir = runs / run_id
+                try:
+                    run_dir.mkdir()
+                    break
+                except FileExistsError:
                     suffix += 1
-                run_dir = run_dir.parent / f"{run_id}-{suffix}"
-                run_id = run_dir.name
-            run_dir.mkdir(parents=True)
+        else:
+            run_dir = resume_dir.resolve()
+            run_id = None
+        # One process works on a run directory at a time: a second resume would read the same pending jobs and
+        # write the same results. The lock is the operating system's, so a crashed run leaves none behind.
+        lock = _RunLock(run_dir / "run.lock")
+        lock.acquire()
+        try:
+            return self._run_locked(run_dir, run_id, fingerprint, resume_dir is not None)
+        finally:
+            lock.release()
+
+    def _run_locked(
+        self, run_dir: Path, run_id: str | None, fingerprint: str, resuming: bool
+    ) -> Path:
+        if not resuming:
             dump_config(self.config, run_dir / "effective-config.yaml")
             state_existing = None
             manifest = self._make_manifest(run_id, fingerprint)
             _atomic_json(run_dir / "manifest.json", manifest)
         else:
-            run_dir = resume_dir.resolve()
             manifest = json.loads(
                 (run_dir / "manifest.json").read_text(encoding="utf-8")
             )
@@ -191,6 +271,7 @@ class Coordinator:
                     "resume configuration fingerprint mismatch: "
                     f"stored={manifest.get('config_fingerprint')} current={fingerprint}"
                 )
+            self._check_backend_versions(manifest)
             run_id = manifest["run_id"]
             state_existing = json.loads(
                 (run_dir / "state.json").read_text(encoding="utf-8")
@@ -241,28 +322,35 @@ class Coordinator:
 
         results_by_id: dict[str, DatasetResult] = {}
         runnable: list[JobConfig] = []
-        for job in self.suite.jobs:
-            saved = state.data["jobs"].get(job.id, {})
-            result_path = jobs_dir / job.id / "job-result.json"
-            reused = None
-            if saved.get("status") == "completed" and result_path.exists():
-                reused = DatasetResult.from_dict(
-                    json.loads(result_path.read_text(encoding="utf-8"))
-                )
-            if reused is not None and reused.status == "completed":
-                results_by_id[job.id] = reused
-                events.emit(
-                    RunEvent(
-                        kind="job_skipped",
-                        run_id=run_id,
-                        job_id=job.id,
-                        message="already completed",
-                    )
-                )
-            else:
-                runnable.append(job)
-
         try:
+            for job in self.suite.jobs:
+                saved = state.data["jobs"].get(job.id, {})
+                result_path = jobs_dir / job.id / "job-result.json"
+                reused = None
+                if saved.get("status") == "completed" and result_path.exists():
+                    reused, why = _load_reusable(result_path, job)
+                    if reused is None:
+                        events.emit(
+                            RunEvent(
+                                kind="retry",
+                                run_id=run_id,
+                                job_id=job.id,
+                                message=f"saved result not reused, the job runs again: {why}",
+                                level="warning",
+                            )
+                        )
+                if reused is not None:
+                    results_by_id[job.id] = reused
+                    events.emit(
+                        RunEvent(
+                            kind="job_skipped",
+                            run_id=run_id,
+                            job_id=job.id,
+                            message="already completed",
+                        )
+                    )
+                else:
+                    runnable.append(job)
             with ThreadPoolExecutor(
                 max_workers=self.config.runtime.max_parallel_jobs
             ) as pool:
@@ -276,7 +364,7 @@ class Coordinator:
                         reservations,
                         state,
                         events,
-                        resume_dir is not None,
+                        resuming,
                     ): job
                     for job in runnable
                 }
@@ -332,8 +420,6 @@ class Coordinator:
         events: EventSink,
         resume: bool,
     ) -> DatasetResult:
-        backend = get_backend(job.backend)
-        plan = backend.plan(job, target)
         target_cfg = target.config if target else None
         requested = job.max_concurrency or (
             target_cfg.max_concurrency if target_cfg else 1
@@ -341,7 +427,10 @@ class Coordinator:
         job_dir = jobs_dir / job.id
         granted: int | None = None
         started = time.monotonic()
+        plan = None  # None until planning succeeds: a planning failure is recorded without counts
         try:
+            backend = get_backend(job.backend)
+            plan = backend.plan(job, target)
             # Everything after the acquisition is inside the release guard.
             granted = reservations.acquire(job.target, requested, self.cancel_event)
             if self.cancel_event.is_set():
@@ -379,8 +468,24 @@ class Coordinator:
             )
             started = time.monotonic()
             identity = self._identity(backend, job, target)
+            context.identity = identity
             backend_run = backend.run(context, events)
             result = backend.normalize(context, backend_run)
+            # The model behind the alias may have been replaced while the job ran: the identity stands for the
+            # whole job only if it is the same after it.
+            after = self._identity(backend, job, target)
+            if identity != after:
+                events.emit(
+                    RunEvent(
+                        kind="retry",
+                        run_id=run_id,
+                        job_id=job.id,
+                        message=f"model identity changed during the job ({identity!r} -> {after!r}): "
+                        "its result is unverified",
+                        level="warning",
+                    )
+                )
+                identity = None
             result.identity = identity
             if result.error:
                 result.error = events.redact_text(result.error)
@@ -413,7 +518,7 @@ class Coordinator:
                 job,
                 "cancelled",
                 "run cancelled",
-                plan.total,
+                plan.total if plan is not None else None,
                 time.monotonic() - started,
             )
             _atomic_json(job_dir / "job-result.json", result.to_dict())
@@ -435,13 +540,17 @@ class Coordinator:
         except Exception as exc:
             error = events.redact_text(str(exc))
             result = self._failed_result(
-                job, "failed", error, plan.total, time.monotonic() - started
+                job,
+                "failed",
+                error if plan is not None else f"planning failed: {error}",
+                plan.total if plan is not None else None,
+                time.monotonic() - started,
             )
             _atomic_json(job_dir / "job-result.json", result.to_dict())
             state.update_job(
                 job.id,
                 status="failed",
-                error=error,
+                error=result.error,
                 finished_at=datetime.now(timezone.utc).isoformat(),
             )
             events.emit(
@@ -449,7 +558,7 @@ class Coordinator:
                     kind="job_failed",
                     run_id=run_id,
                     job_id=job.id,
-                    message=error,
+                    message=result.error or error,
                     level="error",
                 )
             )
@@ -457,6 +566,26 @@ class Coordinator:
         finally:
             if granted is not None:
                 reservations.release(job.target, granted)
+
+    def _check_backend_versions(self, manifest: dict[str, Any]) -> None:
+        """A resume may not blend results of other backend package versions (README: resume rejects a changed
+        backend version); a fresh run is the way to measure with the new ones."""
+        recorded = manifest.get("packages", {})
+        changed = []
+        for name in sorted(
+            {
+                package
+                for job in self.suite.jobs
+                for package in BACKEND_PACKAGES.get(job.backend, ())
+            }
+        ):
+            current = _package_version(name)
+            if recorded.get(name) != current:
+                changed.append(f"{name} {recorded.get(name)} -> {current}")
+        if changed:
+            raise ConfigError(
+                "resume backend version mismatch: " + "; ".join(changed) + " (start a new run)"
+            )
 
     @staticmethod
     def _identity(

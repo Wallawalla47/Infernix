@@ -30,12 +30,20 @@ def bf16_values(raw: np.ndarray) -> np.ndarray:
     return (raw.astype(np.uint32) << 16).view(np.float32)
 
 
+def read_rows(path: Path, dtype: str, width: int, tokens: int) -> np.ndarray:
+    """A dump's first `tokens` rows of `width` values: a file that is not whole rows, or holds fewer than `tokens`,
+    is refused (a short row would otherwise broadcast against every token's expected row)."""
+    raw = np.fromfile(path, dtype=dtype)
+    if raw.size % width or raw.size // width < tokens:
+        raise ValueError(f"{path}: {raw.size} values are not {tokens} or more rows of {width}")
+    return raw.reshape(-1, width)[:tokens]
+
+
 def load_dump(directory: Path, chunk: int, name: str, tokens: int, hidden: int) -> np.ndarray | None:
     path = directory / f"chunk{chunk}_{name}.bin"
     if not path.is_file():
         return None
-    raw = np.fromfile(path, dtype="<u2")
-    return bf16_values(raw.reshape(-1, hidden)[:tokens])
+    return bf16_values(read_rows(path, "<u2", hidden, tokens))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -51,6 +59,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="comma-separated delta-net layers whose intermediates are compared too")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if args.chunk != 0:
+        # the shadow always runs the sequence's first tokens, while the engine's later chunks are later prefill
+        # calls over later tokens (text.cpp): the two would not be the same rows
+        raise SystemExit("bisect compares the engine's first prefill call (--chunk 0); a later chunk needs the "
+                         "shadow to replay the preceding context, which it does not")
     if args.threads:
         torch.set_num_threads(args.threads)
     meta = json.loads(Path(str(args.capture) + ".json").read_text(encoding="utf-8"))
@@ -73,14 +86,25 @@ def main(argv: list[str] | None = None) -> int:
                 record=record, stop_after_layers=True, detail=detail)
     layers = int(weights.config["num_hidden_layers"])
     order = ["embed"] + [(i, tag) for i in range(layers) for tag in ("mixer", "layer")]
-    report, first = [], None
+    report, first, first_detail, unverified = [], None, None, []
     for key in order:
-        engine = load_dump(args.dump, args.chunk, key if isinstance(key, str) else f"layer{key[0]:02d}_{key[1]}",
-                           len(tokens), hidden)
+        try:
+            engine = load_dump(args.dump, args.chunk, key if isinstance(key, str) else f"layer{key[0]:02d}_{key[1]}",
+                               len(tokens), hidden)
+        except ValueError as error:
+            report.append({"checkpoint": str(key), "invalid": str(error)})
+            unverified.append(str(key))
+            print(f"{str(key):>18}  INVALID {error}", flush=True)
+            continue
         if engine is None:
             report.append({"checkpoint": str(key), "missing": True})
+            unverified.append(str(key))
             continue
         ours = record[key][0].to(torch.float32).numpy()
+        if ours.shape != engine.shape:
+            report.append({"checkpoint": str(key), "invalid": f"the engine dump is {engine.shape}, the shadow {ours.shape}"})
+            unverified.append(str(key))
+            continue
         differ = engine.view(np.uint32) != ours.view(np.uint32)
         entry = {"checkpoint": str(key), "values": int(engine.size), "different": int(differ.sum()),
                  "tokens_with_a_difference": int(differ.any(axis=1).sum())}
@@ -100,13 +124,25 @@ def main(argv: list[str] | None = None) -> int:
             path = args.dump / f"chunk{args.chunk}_layer{layer:02d}_gdn_{name}{'_f32' if name == 'g' else ''}.bin"
             if key not in record or not path.is_file():
                 print(f"{str(key):>24}  missing")
+                report.append({"checkpoint": str(key), "missing": True})
+                unverified.append(str(key))
                 continue
             ours = record[key][0].to(torch.float32).numpy()
             channels = ours.shape[-1]
-            if name == "g":
-                engine = np.fromfile(path, dtype="<f4").reshape(-1, channels)[: len(tokens)]
-            else:
-                engine = bf16_values(np.fromfile(path, dtype="<u2").reshape(-1, channels)[: len(tokens)])
+            try:
+                if name == "g":
+                    engine = read_rows(path, "<f4", channels, len(tokens))
+                else:
+                    engine = bf16_values(read_rows(path, "<u2", channels, len(tokens)))
+            except ValueError as error:
+                print(f"{str(key):>24}  INVALID {error}")
+                report.append({"checkpoint": str(key), "invalid": str(error)})
+                unverified.append(str(key))
+                continue
+            if engine.shape != ours.shape:
+                report.append({"checkpoint": str(key), "invalid": f"the engine dump is {engine.shape}, the shadow {ours.shape}"})
+                unverified.append(str(key))
+                continue
             differ = engine.view(np.uint32) != ours.view(np.uint32)
             entry = {"checkpoint": str(key), "values": int(engine.size), "different": int(differ.sum())}
             if differ.any():
@@ -115,16 +151,26 @@ def main(argv: list[str] | None = None) -> int:
                                   "shadow": float(ours[t, ch])}
                 entry["max_abs_difference"] = float(np.abs(engine.astype(np.float64) - ours.astype(np.float64)).max())
                 entry["tokens"] = sorted({int(x) for x in np.argwhere(differ)[:, 0]})
+                first_detail = first_detail or entry
             report.append(entry)
             print(f"{str(key):>24}  differ {entry['different']:>7} of {entry['values']}"
                   + (f"  max |d| {entry['max_abs_difference']:.4g}  first {entry['first']}  tokens {entry['tokens']}"
                      if differ.any() else "  identical"), flush=True)
-    result = {"artifact": args.artifact, "tokens": len(tokens), "first_difference": first, "checkpoints": report}
+    # 1: a difference (a layer checkpoint, or a requested detail); 2: nothing differs but a checkpoint could not be
+    # compared (missing, malformed or another shape): bit identity is not shown; 0: every checkpoint compared equal
+    status = 1 if (first or first_detail) else 2 if unverified else 0
+    result = {"artifact": args.artifact, "tokens": len(tokens), "first_difference": first,
+              "first_detail_difference": first_detail, "unverified": unverified,
+              "verdict": {0: "identical", 1: "different", 2: "inconclusive"}[status], "checkpoints": report}
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
-    print("first difference:", first["checkpoint"] if first else "none: every checkpoint is bit-identical")
-    return 0 if first is None else 1
+    if status == 2:
+        print(f"inconclusive: {len(unverified)} checkpoints were not compared ({', '.join(unverified[:4])}...)")
+    else:
+        print("first difference:", (first or first_detail)["checkpoint"] if status else
+              "none: every checkpoint is bit-identical")
+    return status
 
 
 if __name__ == "__main__":

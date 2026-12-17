@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import shutil
 import threading
@@ -78,6 +79,36 @@ _IFBENCH_METRICS = {
 }
 
 
+def _finite(value: Any) -> bool:
+    """A real, finite, non-Boolean number."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _whole_count(value: Any) -> int | None:
+    """The value as a whole non-negative count, or None when it is anything else (-1, 1.5, True, "3")."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
+def _subset_list(job: JobConfig) -> list[str] | None:
+    """The subsets the backend is given: the top-level list, else the one inside dataset_args (the same
+    precedence _task_dict applies), so planning, validation and completeness use what runs."""
+    top = job.backend_args.get("subset_list")
+    if top is not None:
+        return top
+    nested = job.backend_args.get("dataset_args", {})
+    return nested.get("subset_list") if isinstance(nested, dict) else None
+
+
 class EvalScopeBackend:
     name = "evalscope"
     _serpapi_lock = threading.Lock()
@@ -114,7 +145,7 @@ class EvalScopeBackend:
             raise ConfigError(
                 f"EvalScope job {job.id} has unknown backend_args: {', '.join(unknown)}"
             )
-        subsets = job.backend_args.get("subset_list")
+        subsets = _subset_list(job)
         if subsets is not None and (
             not isinstance(subsets, list)
             or not subsets
@@ -129,7 +160,7 @@ class EvalScopeBackend:
             self._require_package("evalscope", _EVALSCOPE_VERSION)
 
     def _validate_bfcl(self, job: JobConfig, for_run: bool) -> None:
-        subsets = set(job.backend_args.get("subset_list") or _DATASET_COUNTS["bfcl_v4"])
+        subsets = set(_subset_list(job) or _DATASET_COUNTS["bfcl_v4"])
         unknown = sorted(subsets - set(_DATASET_COUNTS["bfcl_v4"]))
         if unknown:
             raise ConfigError(
@@ -175,9 +206,7 @@ class EvalScopeBackend:
                 params.get("document_depth_percent_intervals", 10)
             )
             counts = {subset: per_subset for subset in ("english", "chinese")}
-        subsets = tuple(
-            job.backend_args.get("subset_list") or (counts.keys() if counts else ())
-        )
+        subsets = tuple(_subset_list(job) or (counts.keys() if counts else ()))
         total = None
         if counts:
             total = 0
@@ -247,7 +276,8 @@ class EvalScopeBackend:
             raise RuntimeError("EvalScope is not installed")
         from evalscope import TaskConfig, run_task
 
-        task_dict = self._task_dict(context)
+        use_cache = self._prepare_attempt(context)
+        task_dict = self._task_dict(context, use_cache)
         task_path = context.job_dir / "evalscope-task.json"
         safe_task = dict(task_dict)
         if safe_task.get("api_key") not in {None, "EMPTY"}:
@@ -302,14 +332,12 @@ class EvalScopeBackend:
         )
         if report:
             artifacts.append(report)
-        # Count and save the failed requests before retention can prune the records.
+        # Count and save the failed requests before retention can prune the records. The file is this attempt's
+        # whole account, an empty list included: an earlier attempt's failures are not left as the current ones.
         failures = self._prediction_failures(context.job_dir)
-        if failures:
-            failures_path = context.job_dir / "prediction-failures.json"
-            failures_path.write_text(
-                json.dumps(failures, indent=2) + "\n", encoding="utf-8"
-            )
-            artifacts.append(failures_path)
+        failures_path = context.job_dir / "prediction-failures.json"
+        failures_path.write_text(json.dumps(failures, indent=2) + "\n", encoding="utf-8")
+        artifacts.append(failures_path)
         self._apply_sample_retention(context.job_dir, context.sample_retention)
         events.emit(
             RunEvent(
@@ -332,7 +360,43 @@ class EvalScopeBackend:
             prediction_failures=len(failures),
         )
 
-    def _task_dict(self, context: RunContext) -> dict[str, Any]:
+    @staticmethod
+    def _prepare_attempt(context: RunContext) -> bool:
+        """Make this attempt's files its own and say whether it may continue from cached predictions.
+
+        Reports an earlier attempt left are moved aside, so a report found afterwards is this attempt's whatever
+        the file system's clock resolution. Cached predictions are continued only when they were made by the
+        same live model identity: an unknown or different one starts the job again (the earlier predictions are
+        kept beside, not deleted), and the identity is recorded for the next resume.
+        """
+        job_dir = context.job_dir
+        reports = job_dir / "reports"
+        if reports.exists():
+            previous = job_dir / "reports-previous"
+            if previous.exists():
+                shutil.rmtree(previous)
+            reports.rename(previous)
+        stamp = job_dir / "predictions-model.json"
+        cache = False
+        if context.resume and (job_dir / "predictions").exists():
+            recorded = None
+            try:
+                recorded = json.loads(stamp.read_text(encoding="utf-8")).get("identity")
+            except (OSError, ValueError, AttributeError):
+                pass
+            cache = recorded is not None and recorded == context.identity
+            if not cache:
+                for dirname in ("predictions", "reviews"):
+                    path = job_dir / dirname
+                    if path.exists():
+                        discarded = job_dir / f"{dirname}-other-model"
+                        if discarded.exists():
+                            shutil.rmtree(discarded)
+                        path.rename(discarded)
+        stamp.write_text(json.dumps({"identity": context.identity}) + "\n", encoding="utf-8")
+        return cache
+
+    def _task_dict(self, context: RunContext, use_cache: bool = False) -> dict[str, Any]:
         assert context.target is not None
         job = context.job
         args = job.backend_args
@@ -386,7 +450,7 @@ class EvalScopeBackend:
             task["dataset_hub"] = args["dataset_hub"]
         if args.get("dataset_dir") is not None:
             task["dataset_dir"] = args["dataset_dir"]
-        if context.resume and (context.job_dir / "predictions").exists():
+        if use_cache:
             task["use_cache"] = str(context.job_dir)
         return task
 
@@ -399,6 +463,7 @@ class EvalScopeBackend:
     ) -> None:
         path = context.job_dir / "progress.json"
         last: tuple[Any, ...] | None = None
+        warned = False
         while not stop.wait(0.5):
             if context.cancel_event.is_set():
                 return
@@ -406,11 +471,12 @@ class EvalScopeBackend:
                 if path.stat().st_mtime < started_wall:
                     continue
                 data = json.loads(path.read_text(encoding="utf-8"))
-                key = (
-                    data.get("processed_count"),
-                    data.get("total_count"),
-                    data.get("status"),
-                )
+                if not isinstance(data, dict):
+                    raise ValueError(f"the snapshot is a {type(data).__name__}, not an object")
+                completed = _whole_count(data.get("processed_count"))
+                total = _whole_count(data.get("total_count"))
+                status = data.get("status")
+                key = (completed, total, status if isinstance(status, str) else None)
                 if key == last:
                     continue
                 last = key
@@ -420,33 +486,50 @@ class EvalScopeBackend:
                         run_id=context.run_id,
                         job_id=context.job.id,
                         phase="inference",
-                        completed=data.get("processed_count"),
-                        total=data.get("total_count"),
+                        completed=completed,
+                        total=total,
                         unit="samples",
-                        message=f"EvalScope {data.get('status', 'running')}",
+                        message=f"EvalScope {key[2] or 'running'}",
                     )
                 )
-            except (FileNotFoundError, json.JSONDecodeError, OSError):
-                continue
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue  # not written yet, or caught mid-write: the next snapshot is read
+            except (OSError, ValueError, TypeError) as exc:
+                # a snapshot of the wrong shape ends nothing: report it once and wait for the next one
+                if not warned:
+                    warned = True
+                    events.emit(
+                        RunEvent(
+                            kind="progress",
+                            run_id=context.run_id,
+                            job_id=context.job.id,
+                            phase="inference",
+                            message=f"ignoring an unreadable EvalScope progress file: {exc}"[:200],
+                            level="warning",
+                        )
+                    )
 
     def normalize(self, context: RunContext, run: BackendRun) -> DatasetResult:
         report = self._report_dict(context, run.raw_result, run.started_wall)
         score = report.get("score")
-        num = int(report.get("num") or 0)
+        raw_num = report.get("num")
+        num = 0 if raw_num is None else _whole_count(raw_num)
         metrics: dict[str, Any] = {}
         primary = "accuracy"
         problems: list[str] = []
+        if num is None:
+            problems.append(f"the report's sample count {raw_num!r} is not a whole non-negative number")
+            num = 0
         failed = run.prediction_failures
         if failed:
-            problems.append(f"{failed} prediction request failure(s)")
+            problems.append(f"{failed} prediction request failure(s) or unreadable record(s)")
         if context.job.dataset == "needle_haystack":
             score, num, needle_metrics = self._needle_haystack_metrics(report)
             metrics.update(needle_metrics)
         elif context.job.dataset == "bfcl_v4":
             metrics.update(self._bfcl_metrics(report))
             full_subsets = set(
-                context.job.backend_args.get("subset_list")
-                or _DATASET_COUNTS["bfcl_v4"]
+                _subset_list(context.job) or _DATASET_COUNTS["bfcl_v4"]
             )
             is_formal_full = (
                 full_subsets == set(_DATASET_COUNTS["bfcl_v4"])
@@ -478,12 +561,16 @@ class EvalScopeBackend:
             primary = "prompt_level_strict"
             if "prompt_level_strict" in metrics:
                 score = metrics["prompt_level_strict"]
-            elif isinstance(score, (int, float)):
+            elif _finite(score):
                 metrics["prompt_level_strict"] = float(score)
+            else:
+                problems.append("the report holds no usable prompt_level_strict score")
         if primary == "accuracy":
-            metrics["accuracy"] = (
-                float(score) if isinstance(score, (int, float)) else 0.0
-            )
+            # the report's own score, never a substitute: a missing or nonfinite one is a failed job
+            if _finite(score):
+                metrics["accuracy"] = float(score)
+            else:
+                problems.append(f"the report holds no usable primary score ({score!r})")
         if context.job.dataset != "bfcl_v4":
             shortfall = self._coverage_shortfall(context, num)
             if shortfall:
@@ -528,13 +615,13 @@ class EvalScopeBackend:
         planned = context.plan.total
         if num == 0:
             return "the report scored no samples"
-        if (
-            planned is not None
-            and context.job.limit is None
-            and context.job.repeats == 1
-            and num < planned
-        ):
-            return f"the report scored {num} of {planned} planned samples"
+        if planned is not None:
+            # The plan already applies the limit and counts every repeat; the report counts the distinct samples
+            # (or every repeat of them), so it may not fall below the plan's distinct samples. A dataset whose
+            # size is unknown has no plan total and no coverage claim.
+            distinct = planned // context.job.repeats
+            if num < distinct:
+                return f"the report scored {num} of {distinct} planned samples"
         return None
 
     @staticmethod
@@ -546,12 +633,18 @@ class EvalScopeBackend:
         """
         expected = _DATASET_COUNTS["bfcl_v4"]
         seen: dict[str, int] = {}
+        # Each metric entry is a view of the same samples: the first view that lists BFCL's subsets is the
+        # authority, and adding the views together would count one sample several times.
         for metric in report.get("metrics", []):
+            view: dict[str, int] = {}
             for category in metric.get("categories", []):
                 for subset in category.get("subsets", []):
                     name = str(subset.get("name", "")).lower()
                     if name in expected:
-                        seen[name] = seen.get(name, 0) + int(subset.get("num") or 0)
+                        view[name] = view.get(name, 0) + (_whole_count(subset.get("num")) or 0)
+            if view:
+                seen = view
+                break
         if seen:
             short = [
                 f"{name} {seen.get(name, 0)}/{count}"
@@ -572,7 +665,7 @@ class EvalScopeBackend:
             if name.startswith("mean_"):
                 name = name.removeprefix("mean_")
             score = metric.get("score")
-            if name in names and isinstance(score, (int, float)):
+            if name in names and _finite(score):
                 values[name] = float(score)
         return values
 
@@ -592,17 +685,17 @@ class EvalScopeBackend:
         subset_scores: dict[str, float] = {}
         subset_counts: dict[str, int] = {}
         for metric in report.get("metrics", []):
-            metric_num = int(metric.get("num") or 0)
+            metric_num = _whole_count(metric.get("num")) or 0
             metric_score = metric.get("score")
-            if metric_num > 0 and isinstance(metric_score, (int, float)):
+            if metric_num > 0 and _finite(metric_score):
                 weighted_score += float(metric_score) * metric_num
                 total += metric_num
             for category in metric.get("categories", []):
                 for subset in category.get("subsets", []):
                     name = str(subset.get("name", "")).lower()
-                    count = int(subset.get("num") or 0)
+                    count = _whole_count(subset.get("num")) or 0
                     value = subset.get("score")
-                    if not name or count <= 0 or not isinstance(value, (int, float)):
+                    if not name or count <= 0 or not _finite(value):
                         continue
                     subset_scores[name] = subset_scores.get(name, 0.0) + float(value) * count
                     subset_counts[name] = subset_counts.get(name, 0) + count
@@ -632,27 +725,57 @@ class EvalScopeBackend:
             for number, line in enumerate(
                 path.read_text(encoding="utf-8").splitlines(), start=1
             ):
-                try:
-                    record = json.loads(line)
-                    output = record.get("model_output") or {}
-                    if output.get("error") is not None:
-                        failures.append({**where, "line": number})
-                        continue
-                    choices = output.get("choices") or []
-                    content = choices[0]["message"]["content"] if choices else None
-                    wrapped = json.loads(content) if isinstance(content, str) else None
-                    if (
-                        isinstance(wrapped, dict)
-                        and {
-                            "error",
-                            "error_message",
-                        }
-                        <= wrapped.keys()
-                    ):
-                        failures.append({**where, "line": number})
-                except (json.JSONDecodeError, KeyError, TypeError, OSError):
+                if not line.strip():
                     continue
+                verdict = EvalScopeBackend._classify_prediction(line)
+                if verdict == "failed":
+                    failures.append({**where, "line": number})
+                elif verdict != "ok":
+                    # a record that cannot be read is not evidence of a good answer: it counts, with its location
+                    failures.append({**where, "line": number, "invalid": verdict})
         return failures
+
+    @staticmethod
+    def _classify_prediction(line: str) -> str:
+        """"ok", "failed" (an inference exception EvalScope recorded as output), or why the record is unreadable.
+
+        A failure is the backend's own error field, or BFCL's wrapper of a provider error: an assistant message
+        whose content is a JSON object holding "error" (truthy) and "error_message". A model's ordinary
+        structured answer that merely has such keys ({"error": false, ...}) is an answer.
+        """
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return "not JSON"
+        if not isinstance(record, dict):
+            return f"the record is a {type(record).__name__}, not an object"
+        output = record.get("model_output")
+        if output is None:
+            output = {}
+        if not isinstance(output, dict):
+            return f"model_output is a {type(output).__name__}, not an object"
+        if output.get("error") is not None:
+            return "failed"
+        choices = output.get("choices") or []
+        if not isinstance(choices, list):
+            return f"choices is a {type(choices).__name__}, not a list"
+        try:
+            content = choices[0]["message"]["content"] if choices else None
+        except (KeyError, IndexError, TypeError):
+            return "ok"
+        if not isinstance(content, str):
+            return "ok"
+        try:
+            wrapped = json.loads(content)
+        except json.JSONDecodeError:
+            return "ok"
+        if (
+            isinstance(wrapped, dict)
+            and {"error", "error_message"} <= wrapped.keys()
+            and wrapped["error"] not in (None, False, "", 0)
+        ):
+            return "failed"
+        return "ok"
 
     def _report_dict(
         self, context: RunContext, raw: Any, since: float
@@ -692,9 +815,7 @@ class EvalScopeBackend:
             for category in metric.get("categories", []):
                 for subset in category.get("subsets", []):
                     name = str(subset.get("name", "")).lower()
-                    if name in _BFCL_AGGREGATES and isinstance(
-                        subset.get("score"), (int, float)
-                    ):
+                    if name in _BFCL_AGGREGATES and _finite(subset.get("score")):
                         values[name] = float(subset["score"])
         return values
 
@@ -723,6 +844,24 @@ class EvalScopeBackend:
                     os.environ["SERPAPI_API_KEY"] = old
 
     @staticmethod
+    def _holds_error(value: Any) -> bool:
+        """Whether a review record carries an error: an "error" or "error_message" field with a value (a null or
+        false one is none), or a traceback or exception text."""
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ("error", "error_message") and item not in (None, False, "", 0):
+                    return True
+                if EvalScopeBackend._holds_error(item):
+                    return True
+            return False
+        if isinstance(value, list):
+            return any(EvalScopeBackend._holds_error(item) for item in value)
+        if isinstance(value, str):
+            lowered = value.lower()
+            return "traceback" in lowered or "exception" in lowered
+        return False
+
+    @staticmethod
     def _apply_sample_retention(job_dir: Path, policy: str) -> None:
         if policy == "all":
             return
@@ -736,21 +875,17 @@ class EvalScopeBackend:
             for path in root.rglob("*.jsonl"):
                 kept: list[str] = []
                 for line in path.read_text(encoding="utf-8").splitlines():
+                    if dirname == "predictions":
+                        # the classifier that counted the failures: an unreadable record is kept too
+                        if line.strip() and EvalScopeBackend._classify_prediction(line) != "ok":
+                            kept.append(line)
+                        continue
                     try:
                         record = json.loads(line)
                     except json.JSONDecodeError:
                         kept.append(line)
                         continue
-                    encoded = json.dumps(record, ensure_ascii=False).lower()
-                    if any(
-                        marker in encoded
-                        for marker in (
-                            '"error"',
-                            "error_message",
-                            "traceback",
-                            "exception",
-                        )
-                    ):
+                    if EvalScopeBackend._holds_error(record):
                         kept.append(line)
                 if kept:
                     path.write_text("\n".join(kept) + "\n", encoding="utf-8")

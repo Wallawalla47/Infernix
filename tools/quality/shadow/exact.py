@@ -91,9 +91,15 @@ def round_fraction(q: Fraction, dtype: torch.dtype) -> float:
 
 def round_mpf(value, dtype: torch.dtype) -> float:
     """The nearest-even dtype value of an mpmath number known to 160 bits (far beyond any tie)."""
+    value = mpmath.mpf(value)
+    # NaN and the infinities have no rational value to reconstruct: they round to themselves
+    if mpmath.isnan(value):
+        return math.nan
+    if mpmath.isinf(value):
+        return math.inf if value > 0 else -math.inf
     if value == 0:
         return 0.0
-    sign, man, e, _ = mpmath.mpf(value)._mpf_
+    sign, man, e, _ = value._mpf_
     q = Fraction(int(man)) * (Fraction(2) ** e if e >= 0 else Fraction(1, 2 ** -e))
     return round_fraction(-q if sign else q, dtype)
 
@@ -134,6 +140,10 @@ def reduce_sum(x: torch.Tensor, dims, keepdim: bool, dtype: torch.dtype, divisor
     dims = tuple(d % x.dim() for d in dims) if dims else tuple(range(x.dim()))
     r = x.sum(dim=dims, keepdim=True)
     n = math.prod(x.shape[d] for d in dims)
+    if divisor == 0:
+        # a mean over nothing is NaN, as ATen's
+        out = torch.full_like(r, math.nan)
+        return out if keepdim else out.squeeze(dims) if dims else out.reshape(())
     error = x.abs().sum(dim=dims, keepdim=True) * ((n + 4) * U * 1.01) + 2.0 ** -1070
     value, error = r / divisor, error / divisor + (r / divisor).abs() * U
     out = round_to(value, dtype)
@@ -205,6 +215,8 @@ def power_scalar_base(base: float, x: torch.Tensor, dtype: torch.dtype) -> torch
 
 def softmax(x: torch.Tensor, dim: int, dtype: torch.dtype) -> torch.Tensor:
     """softmax(x) along dim, each element the correctly rounded exact value."""
+    if x.numel() == 0:
+        return x.clone()  # an empty tensor keeps its shape, as ATen's
     m = x.max(dim=dim, keepdim=True).values
     e = torch.exp(x - m)
     s = e.sum(dim=dim, keepdim=True)

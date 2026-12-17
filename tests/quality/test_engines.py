@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from tools.quality.engines import base_file, basalt, strata
+from tools.quality.engines.child import Child, ChildFailed
 
 
 def test_the_base_header_gives_each_chunk(tmp_path):
@@ -53,3 +59,96 @@ def test_strata_keeps_the_configuration_and_reads_every_token_through_decode():
     assert args[:2] == ["patched.exe", "--serve"] and args.count("--serve") == 1 and "--vision" not in args
     assert args[args.index("--kv") + 1] == "int8" and args[args.index("--spec") + 1] == "4"
     assert args[args.index("--max-context") + 1] == "1024" and args[args.index("--short-read") + 1] == "576"
+
+
+FAKE = str(Path(__file__).with_name("fake_engine.py"))
+
+
+def _base(path, context=6, vocab=3, chunks=2):
+    tokens = np.arange(context * chunks, dtype="<i4")
+    path.write_bytes(b"_logits_" + np.array([context, vocab, chunks], "<i4").tobytes() + tokens.tobytes())
+    return path
+
+
+def _run_strata(tmp_path, monkeypatch, capsysbinary, mode="ok", work="work", extra=(), chunks=2):
+    base = _base(tmp_path / "b.kld")
+    cwd = tmp_path / "child-cwd"
+    cwd.mkdir(exist_ok=True)
+    config = tmp_path / "c.json"
+    config.write_text(json.dumps({"args": [], "cwd": str(cwd)}), encoding="utf-8")
+    monkeypatch.setattr(strata, "engine_args", lambda config, exe, context: [sys.executable, FAKE])
+    monkeypatch.chdir(tmp_path)
+    return strata.main(["--base", str(base), "--config", str(config), "--exe", "x", "--work", work, "--chunks",
+                        str(chunks), "--env", f"FAKE_MODE={mode}", "--env", "FAKE_VOCAB=3", "--env",
+                        "FAKE_POSITIONS=3,4", *extra])
+
+
+def test_strata_finds_a_relative_work_folder_rows_and_keeps_two_runs_apart(tmp_path, monkeypatch, capsysbinary):
+    # RX-607: the child runs in its own cwd, the rows path it receives must not depend on it; DR-311: a second run
+    # in the same --work has its own directory.
+    for _ in range(2):
+        assert _run_strata(tmp_path, monkeypatch, capsysbinary) == 0
+        out = capsysbinary.readouterr().out
+        assert len(out) == 2 * 2 * 3 * 4
+    assert len(list((tmp_path / "work").glob("run-*"))) == 2
+
+
+def test_strata_fails_when_the_child_exits_badly_or_stalls(tmp_path, monkeypatch, capsysbinary):
+    # RX-608: a nonzero exit after QUIT is a failed run; DR-312: a silent child fails its phase.
+    with pytest.raises(SystemExit, match="exited 7"):
+        _run_strata(tmp_path, monkeypatch, capsysbinary, mode="exit7")
+    with pytest.raises(SystemExit, match="answered nothing for 1 s during startup"):
+        _run_strata(tmp_path, monkeypatch, capsysbinary, mode="silent", extra=["--startup-timeout", "1"])
+    with pytest.raises(SystemExit, match="answered nothing for 1 s during chunk 0"):
+        _run_strata(tmp_path, monkeypatch, capsysbinary, mode="stall", extra=["--request-timeout", "1"])
+
+
+def test_a_child_that_ignores_quit_is_killed_and_reaped(tmp_path):
+    child = Child([sys.executable, FAKE], tmp_path / "e.txt", "fake",
+                  env=dict(os.environ, FAKE_MODE="silent", FAKE_VOCAB="3", FAKE_POSITIONS="3",
+                           STRATA_LOGPOS_ROWS=str(tmp_path / "r.bin")))
+    try:
+        with pytest.raises(ChildFailed, match="did not exit"):
+            child.finish(grace=0.5)
+        assert child.process.poll() is not None
+    finally:
+        child.stop()
+
+
+def test_base_headers_that_cannot_be_scored_are_refused(tmp_path):
+    for context, vocab, chunks in ((8, 0, 2), (2, 5, 2), (8, 5, 0)):
+        path = _base(tmp_path / f"{context}-{vocab}-{chunks}.kld", context, vocab, max(chunks, 1))
+        raw = bytearray(path.read_bytes())
+        raw[8:20] = np.array([context, vocab, chunks], "<i4").tobytes()
+        path.write_bytes(bytes(raw))
+        with pytest.raises(ValueError, match="cannot be scored"):
+            base_file.read_header(path)
+    short = _base(tmp_path / "short.kld")
+    short.write_bytes(short.read_bytes()[:-4])
+    with pytest.raises(ValueError, match="token bytes"):
+        base_file.read_header(short)
+
+
+def test_vllm_adapter_refuses_overridden_identity_and_bad_counts(tmp_path):
+    from types import SimpleNamespace
+    from tools.quality.engines import vllm_rows
+
+    def args(**kw):
+        base = dict(model="m", max_model_len=1024, decode=False, mtp=0, engine_kwargs="{}")
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    assert vllm_rows.engine_kwargs(args(engine_kwargs='{"gpu_memory_utilization": 0.8}'))["gpu_memory_utilization"] == 0.8
+    for override in ('{"model": "other"}', '{"speculative_config": {}}', '{"max_model_len": 9}', "[1]"):
+        with pytest.raises(SystemExit):
+            vllm_rows.engine_kwargs(args(engine_kwargs=override))
+    base = _base(tmp_path / "b.kld")
+    for chunks in ("-1", "3"):
+        with pytest.raises(SystemExit, match="the base holds 2"):
+            vllm_rows.main(["--base", str(base), "--model", "m", "--chunks", chunks])
+    zero = _base(tmp_path / "z.kld", vocab=3)
+    raw = bytearray(zero.read_bytes())
+    raw[12:16] = np.array([0], "<i4").tobytes()
+    zero.write_bytes(bytes(raw))
+    with pytest.raises(SystemExit, match="cannot be scored"):
+        vllm_rows.read_base(str(zero))

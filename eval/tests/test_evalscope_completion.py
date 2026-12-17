@@ -11,13 +11,14 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from infernix_eval.backends.base import RunContext
+from infernix_eval.backends.base import RunContext, WorkPlan
 from infernix_eval.backends.evalscope import _DATASET_COUNTS, EvalScopeBackend
 from infernix_eval.config import JobConfig, RequestConfig, TargetConfig
 from infernix_eval.events import EventSink
@@ -58,7 +59,7 @@ GOOD = {"model_output": {"error": None, "choices": [{"message": {"content": "ok"
 BAD = {"model_output": {"error": "connection refused", "choices": []}}
 
 
-def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False):
+def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume=False, identity=None):
     """Execute backend.run and backend.normalize the way the coordinator does."""
     job_dir = root / "backends" / job.id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -66,7 +67,7 @@ def run_job(root: Path, job: JobConfig, total, run_task, retention="all", resume
     plan = backend.plan(job, TARGET)
     context = RunContext(
         "run", job, job_dir, TARGET, 1, threading.Event(), resume, plan,
-        sample_retention=retention,
+        sample_retention=retention, identity=identity,
     )
     sink = EventSink(root / "events.jsonl", logging.getLogger("test-evalscope"))
     try:
@@ -209,6 +210,198 @@ class ReportBindingTest(unittest.TestCase):
             self.old_report(root / "backends" / "aime")
             result = run_job(root, self.job(), 30, run_task, resume=True)
         self.assertEqual(result.metrics["accuracy"], 0.5)
+
+
+class ReportEvidenceTest(unittest.TestCase):
+    """DR-083, DR-084, DR-085, DR-086, DR-135: a job is completed only on the report's own usable evidence."""
+
+    def job(self, dataset="gpqa_diamond", limit=None, repeats=1, **args):
+        return JobConfig("j", "evalscope", dataset, "api", 1, limit, repeats, {}, args)
+
+    def run_report(self, job, report, total=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_job(Path(tmp), job, total, lambda cfg: {job.dataset: report})
+
+    def test_a_missing_or_nonfinite_primary_score_is_a_failed_job_not_zero(self):
+        for score in (None, float("nan"), float("inf"), True):
+            with self.subTest(score=score):
+                report = {"num": 198, "metrics": []}
+                if score is not None:
+                    report["score"] = score
+                result = self.run_report(self.job(), report)
+                self.assertEqual(result.status, "failed")
+                self.assertNotIn("accuracy", result.metrics)
+                self.assertIn("no usable primary score", result.error)
+
+    def test_a_sample_count_must_be_a_whole_nonnegative_number(self):
+        for num in (-1, 1.5, "3", True):
+            with self.subTest(num=num):
+                result = self.run_report(self.job(limit=5), {"score": 0.5, "num": num, "metrics": []})
+                self.assertEqual(result.status, "failed")
+                self.assertIn("not a whole non-negative number", result.error)
+        ok = self.run_report(self.job(limit=5), {"score": 0.5, "num": 5.0, "metrics": []})
+        self.assertEqual((ok.status, ok.counts.completed), ("completed", 5))
+
+    def test_repeated_metric_views_do_not_double_a_subset(self):
+        half = {name: (count + 1) // 2 for name, count in _DATASET_COUNTS["bfcl_v4"].items()}  # twice: full
+        view = {"categories": [{"subsets": [{"name": n, "score": 0.9, "num": c} for n, c in half.items()]
+                                + [{"name": "OVERALL", "score": 0.91, "num": sum(half.values())}]}]}
+        report = {"score": 0.91, "num": sum(half.values()), "metrics": [view, dict(view)]}
+        result = self.run_report(
+            JobConfig("bfcl", "evalscope", "bfcl_v4", "api", 1, None, 1, {}, {}), report, 5106
+        )
+        self.assertNotEqual(result.status, "completed")
+        self.assertNotIn("overall", result.metrics)
+
+    def test_a_nested_subset_selection_is_the_one_planned_and_checked(self):
+        job = self.job("erqa", dataset_args={"subset_list": ["Pointing"]})
+        plan = EvalScopeBackend().plan(job, TARGET)
+        self.assertEqual((plan.total, plan.subsets), (34, ("Pointing",)))
+        result = self.run_report(job, {"score": 0.5, "num": 34, "metrics": []})
+        self.assertEqual(result.status, "completed")
+        # a top-level list still takes precedence, as in the task passed to EvalScope
+        both = self.job("erqa", subset_list=["Other"], dataset_args={"subset_list": ["Pointing"]})
+        self.assertEqual(EvalScopeBackend().plan(both, TARGET).total, 14)
+
+    def test_a_short_limited_or_repeated_run_is_not_complete(self):
+        job = self.job("aime25", limit=5, repeats=2)
+        self.assertEqual(EvalScopeBackend().plan(job, TARGET).total, 10)
+        short = self.run_report(job, {"score": 0.5, "num": 1, "metrics": []})
+        self.assertEqual(short.status, "failed")
+        self.assertIn("1 of 5 planned", short.error)
+        whole = self.run_report(job, {"score": 0.5, "num": 5, "metrics": []})
+        self.assertEqual(whole.status, "completed")
+        every_repeat = self.run_report(job, {"score": 0.5, "num": 10, "metrics": []})
+        self.assertEqual(every_repeat.status, "completed")
+
+
+class PredictionEvidenceTest(unittest.TestCase):
+    """DR-087, DR-136, DR-137, DR-170, DR-555."""
+
+    def job(self):
+        return JobConfig("gpqa", "evalscope", "gpqa_diamond", "api", 1, None, 1, {}, {})
+
+    @staticmethod
+    def task(lines):
+        def run_task(cfg):
+            directory = Path(cfg["work_dir"]) / "predictions" / "model"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "data.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return {"gpqa_diamond": {"score": 0.5, "num": 198, "metrics": []}}
+
+        return run_task
+
+    def test_unreadable_records_are_located_and_withhold_completion(self):
+        lines = [json.dumps(GOOD), "{ torn", "[]", json.dumps({"model_output": []}), json.dumps(GOOD)]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_job(Path(tmp), self.job(), 198, self.task(lines))
+            saved = json.loads(
+                (Path(tmp) / "backends" / "gpqa" / "prediction-failures.json").read_text(encoding="utf-8")
+            )
+        self.assertEqual((result.status, result.counts.failed), ("failed", 3))
+        self.assertEqual([item["line"] for item in saved], [2, 3, 4])
+        self.assertTrue(all("invalid" in item for item in saved))
+
+    def test_a_structured_answer_with_error_keys_is_an_answer(self):
+        answer = {"model_output": {"error": None, "choices": [{"message": {
+            "content": json.dumps({"error": False, "error_message": "No error"})}}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_job(Path(tmp), self.job(), 198, self.task([json.dumps(answer)]))
+        self.assertEqual((result.status, result.counts.failed), ("completed", 0))
+
+    def test_each_attempt_publishes_its_own_failure_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_job(root, self.job(), 198, self.task([json.dumps(GOOD), json.dumps(BAD)]))
+            path = root / "backends" / "gpqa" / "prediction-failures.json"
+            self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))), 1)
+            result = run_job(root, self.job(), 198, self.task([json.dumps(GOOD)]), resume=True)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [])
+        self.assertEqual(result.status, "completed")
+
+    def test_errors_retention_discards_successful_records_whose_error_field_is_null(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_job(Path(tmp), self.job(), 198, self.task([json.dumps(GOOD), json.dumps(BAD)]),
+                             retention="errors")
+            kept = (Path(tmp) / "backends" / "gpqa" / "predictions" / "model" / "data.jsonl").read_text(
+                encoding="utf-8").splitlines()
+        self.assertEqual(len(kept), 1)
+        self.assertIn("connection refused", kept[0])
+        self.assertEqual(result.counts.failed, 1)
+
+
+class AttemptBindingTest(unittest.TestCase):
+    """DR-088, DR-156, DR-169: what an attempt reads is what it made."""
+
+    def job(self):
+        return JobConfig("aime", "evalscope", "aime25", "api", 1, None, 1, {}, {})
+
+    def test_a_report_in_the_same_clock_tick_as_the_attempt_is_still_an_earlier_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "backends" / "aime" / "reports" / "model" / "aime25.json"
+            report.parent.mkdir(parents=True)
+            report.write_text(json.dumps({"dataset_name": "aime25", "score": 1.0, "num": 30, "metrics": []}),
+                              encoding="utf-8")
+            future = time.time() + 3600  # at least as new as the attempt's marker
+            os.utime(report, (future, future))
+            with self.assertRaisesRegex(RuntimeError, "did not produce a report"):
+                run_job(root, self.job(), 30, lambda cfg: {}, resume=True)
+            self.assertTrue((root / "backends" / "aime" / "reports-previous" / "model" / "aime25.json").exists())
+
+    def test_cached_predictions_are_continued_only_by_the_model_that_made_them(self):
+        seen = []
+
+        def run_task(cfg):
+            seen.append("use_cache" in cfg)
+            directory = Path(cfg["work_dir"]) / "predictions" / "model"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "data.jsonl").write_text(json.dumps(GOOD) + "\n", encoding="utf-8")
+            path = Path(cfg["work_dir"]) / "reports" / "model" / "aime25.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"dataset_name": "aime25", "score": 0.5, "num": 30, "metrics": []}),
+                            encoding="utf-8")
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_job(root, self.job(), 30, run_task, identity="model-A")
+            run_job(root, self.job(), 30, run_task, resume=True, identity="model-B")   # the alias moved
+            run_job(root, self.job(), 30, run_task, resume=True, identity="model-B")
+            run_job(root, self.job(), 30, run_task, resume=True, identity=None)        # not verifiable
+            self.assertTrue((root / "backends" / "aime" / "predictions-other-model").exists())
+        self.assertEqual(seen, [False, False, True, False])
+
+    def test_a_progress_file_of_the_wrong_shape_does_not_stop_the_poller(self):
+        events = []
+
+        class Sink:
+            def emit(self, event):
+                events.append(event)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            progress = job_dir / "progress.json"
+            context = RunContext("run", self.job(), job_dir, TARGET, 1, threading.Event(), False, WorkPlan(5))
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=EvalScopeBackend._poll_progress, args=(context, Sink(), stop, 0.0), daemon=True
+            )
+            thread.start()
+            try:
+                for body in ("[]", '{"processed_count": -3, "total_count": 5}',
+                             '{"processed_count": 2, "total_count": 5, "status": "running"}'):
+                    progress.write_text(body, encoding="utf-8")
+                    deadline = time.time() + 5
+                    while time.time() < deadline and not events:
+                        time.sleep(0.05)
+                    time.sleep(0.7)
+                self.assertTrue(thread.is_alive())
+                self.assertEqual([e.completed for e in events if e.level == "info"][-1], 2)
+                self.assertEqual(sum(1 for e in events if e.level == "warning"), 1)
+            finally:
+                stop.set()
+                thread.join(5)
 
 
 class IdentityTest(unittest.TestCase):
