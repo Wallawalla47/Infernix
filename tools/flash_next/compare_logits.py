@@ -22,7 +22,20 @@ def log_softmax(x: np.ndarray) -> np.ndarray:
     return x - m - np.log(np.exp(x - m).sum())
 
 
+def read_raw(path: Path, dtype, count: int | None = None) -> np.ndarray:
+    """A raw tap file whose size is a whole number of `dtype` elements (and `count` of them when given): bytes
+    past the last whole element, or missing ones, are a damaged file, not a shorter array."""
+    size = Path(path).stat().st_size
+    width = np.dtype(dtype).itemsize
+    if size % width or (count is not None and size != count * width):
+        expected = f"{count * width} bytes" if count is not None else f"a multiple of {width} bytes"
+        raise ValueError(f"{path}: {size} bytes, expected {expected}")
+    return np.fromfile(path, dtype=dtype)
+
+
 def compare(reference: np.ndarray, candidate: np.ndarray) -> dict:
+    if not (np.isfinite(reference).all() and np.isfinite(candidate).all()):
+        raise ValueError("logits must be finite: a NaN or infinite logit has no meaningful agreement metric")
     ref_lp, cand_lp = log_softmax(reference), log_softmax(candidate)
     p = np.exp(ref_lp)
     top_ref = np.argsort(-reference)[:10]
@@ -48,15 +61,20 @@ def compare_blocks(reference: np.lib.npyio.NpzFile, residuals: Path | None, rout
     blocks, tokens = reference["routed"].shape[:2]
     if residuals is not None:
         ref = reference["layer_residuals"].astype(np.float64)
-        got = bf16_to_f32(np.fromfile(residuals, dtype=np.uint16)).reshape(ref.shape).astype(np.float64)
-        error = np.linalg.norm(got - ref, axis=-1) / np.linalg.norm(ref, axis=-1)
+        got = bf16_to_f32(read_raw(residuals, np.uint16, ref.size)).reshape(ref.shape).astype(np.float64)
+        if not (np.isfinite(ref).all() and np.isfinite(got).all()):
+            raise ValueError("residuals must be finite")
+        absolute = np.linalg.norm(got - ref, axis=-1)
+        scale = np.linalg.norm(ref, axis=-1)
+        # A zero reference has no relative error: an exact match is 0, anything else is undefined (null).
+        error = np.where(scale > 0, absolute / np.where(scale > 0, scale, 1.0), np.where(absolute == 0, 0.0, np.nan))
     if routes is not None:
         ref_routes = reference["routed"]
-        got_routes = np.fromfile(routes, dtype=np.int32).reshape(ref_routes.shape)
+        got_routes = read_raw(routes, np.int32, ref_routes.size).reshape(ref_routes.shape)
     for b in range(blocks):
         row = {"block": b}
         if residuals is not None:
-            row["residual_rel_error"] = [round(float(v), 5) for v in error[b]]
+            row["residual_rel_error"] = [None if np.isnan(v) else float(v) for v in error[b]]
         if routes is not None:
             row["routed_overlap"] = [len(set(ref_routes[b, t].tolist()) & set(got_routes[b, t].tolist()))
                                      for t in range(tokens)]
@@ -73,13 +91,13 @@ def main() -> int:
     parser.add_argument("--routes", type=Path)
     args = parser.parse_args()
     reference = np.load(args.reference)["logits"][args.position]
-    candidate = np.fromfile(args.infernix, dtype=np.float32)
+    candidate = read_raw(args.infernix, np.float32, reference.size)
     if candidate.shape != reference.shape:
         raise ValueError(f"shape {candidate.shape} differs from the reference {reference.shape}")
-    print(json.dumps(compare(reference, candidate), indent=2))
+    print(json.dumps(compare(reference, candidate), indent=2, allow_nan=False))
     if args.residuals is not None or args.routes is not None:
         for row in compare_blocks(np.load(args.reference), args.residuals, args.routes):
-            print(json.dumps(row))
+            print(json.dumps(row, allow_nan=False))
     return 0
 
 

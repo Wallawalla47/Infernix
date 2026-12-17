@@ -243,3 +243,32 @@ def test_shards_without_index_reject_duplicate_tensors(tmp_path):
     save_file({"a.weight": torch.ones(2)}, str(tmp_path / "model-00002-of-00002.safetensors"))
     with pytest.raises(ValueError, match="'a.weight' is in both"):
         SafetensorsSource(tmp_path)
+
+
+def test_an_index_opened_by_a_relative_path_keeps_reading_its_own_shards_after_a_cwd_change(tmp_path, monkeypatch):
+    for name, value in (("a", 7), ("b", 9)):
+        (tmp_path / name).mkdir()
+        save_file({"w": torch.tensor([value], dtype=torch.int32)}, str(tmp_path / name / "model-0001.safetensors"))
+        (tmp_path / name / "model.safetensors.index.json").write_text(
+            '{"weight_map": {"w": "model-0001.safetensors"}}', encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "a")
+    with SafetensorsSource(".") as source:
+        monkeypatch.chdir(tmp_path / "b")  # a different checkpoint of the same names and shapes
+        assert source.describe("w").shape == (1,)
+        assert source.read_flat("w").tolist() == [7]
+
+
+def test_a_repeated_tensor_in_a_header_or_an_index_is_refused(tmp_path):
+    shard = tmp_path / "dup" / "model.safetensors"
+    shard.parent.mkdir()
+    header = b'{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"w":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}'
+    shard.write_bytes(struct.pack("<Q", len(header)) + header + bytes([7, 9]))
+    with pytest.raises(ValueError, match="duplicate member 'w'"):
+        SafetensorsSource(shard.parent)
+    indexed = tmp_path / "indexed"
+    indexed.mkdir()
+    save_file({"w": torch.tensor([7], dtype=torch.int32)}, str(indexed / "a.safetensors"))
+    (indexed / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"w": "a.safetensors", "w": "b.safetensors"}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate member 'w'"):
+        SafetensorsSource(indexed)

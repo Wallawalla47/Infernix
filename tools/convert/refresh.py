@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 import torch
 
@@ -28,7 +28,7 @@ from tools.artifact.tensor_output import TensorOutput
 from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
 
 from .model import Model
-from .pipeline import publish_report, stage_report
+from .pipeline import discard_staged, publish_report, stage_report
 from .recipe import Recipe, WeightJob
 
 
@@ -63,6 +63,55 @@ def _in(name: str, components: Sequence[str]) -> bool:
     return any(name.startswith(component + "/") for component in components)
 
 
+def _check_configuration(model: Model, old, components: Sequence[str]) -> None:
+    """A refresh replaces weights only, and the artifact keeps its component configuration: the refreshed
+    components' configurations as the model now builds them must be the artifact's, or the new weights would run
+    under settings they were not converted for (a changed epsilon, say). The n-gram volume binding likewise: an
+    explicit ``--ngram-reuse`` must name the volume the artifact already binds."""
+    for component in components:
+        stored, built = old.components[component].get("config", {}), model.components[component].get("config", {})
+        if component == "text":  # the volume id is the artifact's own, checked below
+            stored = {k: _without_volume(v) if k == "ngram_table" else v for k, v in stored.items()}
+            built = {k: _without_volume(v) if k == "ngram_table" else v for k, v in built.items()}
+        # A value both name differently would run the new weights under settings they were not converted for. A key
+        # only one side names is a converter that has since added (or dropped) a field: the artifact keeps its own
+        # record, which the engine read before, so that is noted, not refused.
+        different = sorted(key for key in stored.keys() & built.keys() if stored[key] != built[key])
+        if different:
+            raise ValueError(
+                f"--refresh {component}: the artifact's configuration differs from the one now built for the model "
+                f"({', '.join(different[:6])}); a refresh replaces weights only, so convert the component afresh"
+            )
+        one_sided = sorted(stored.keys() ^ built.keys())
+        if one_sided:
+            print(f"--refresh {component}: keeping the artifact's configuration; the model now builds it with "
+                  f"other fields ({', '.join(one_sided[:6])})")
+    built_id = (model.components.get("text", {}).get("config", {}).get("ngram_table") or {}).get("volume_id")
+    stored_id = (old.components.get("text", {}).get("config", {}).get("ngram_table") or {}).get("volume_id")
+    if built_id is not None and built_id != stored_id:
+        raise ValueError(f"--refresh keeps the artifact's n-gram volume {stored_id}; --ngram-reuse names {built_id}")
+
+
+def _without_volume(table):
+    return {k: v for k, v in table.items() if k != "volume_id"} if isinstance(table, dict) else table
+
+
+def _check_resource_overrides(model: Model, existing: Artifact, overrides: Mapping[str, object] | None) -> None:
+    """A refresh keeps the artifact's frontend resources, so a ``--resource`` must produce the bytes the artifact
+    already holds (the original command's own overrides do); a different one would be silently ignored."""
+    for role in sorted(overrides or ()):
+        for component, record in model.components.items():
+            reference = (record.get("resources") or {}).get(role)
+            if reference is None:
+                continue
+            kept = (existing.directory.components.get(component, {}).get("resources") or {}).get(role)
+            if kept is None or existing.read_object(kept) != model.resources[reference]:
+                raise ValueError(
+                    f"--refresh keeps the artifact's resources: --resource {role} differs from the {component} "
+                    f"resource the artifact holds, so it would be ignored"
+                )
+
+
 def refresh(
     model: Model,
     recipe: Recipe,
@@ -75,6 +124,7 @@ def refresh(
     rows_per_chunk: int = 512,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     progress: Callable[[int, int, WeightJob], None] | None = None,
+    resource_overrides: Mapping[str, object] | None = None,
 ) -> dict:
     """Write ``output``: ``existing`` with ``components``' objects converted again by ``recipe``. ``sources`` is the
     provenance record of the sources the recipe read (``{name: {"path": ...}}``)."""
@@ -88,8 +138,15 @@ def refresh(
     for component in components:
         if component not in old.components or component not in model.components:
             raise ValueError(f"--refresh {component}: the artifact and the model must both have this component")
+    _check_configuration(model, old, components)
+    _check_resource_overrides(model, existing, resource_overrides)
     start = time.perf_counter()
-    prepared = recipe.prepare(device=str(torch.device(device)), rows_per_chunk=rows_per_chunk)
+    # Only the refreshed jobs are prepared: a kept parameter's source need not be available.
+    prepared = recipe.prepare(
+        device=str(torch.device(device)),
+        rows_per_chunk=rows_per_chunk,
+        only=lambda names: any(_in(name, components) for name in names),
+    )
 
     # The refreshed objects: every job whose parameters are all refreshed, and every auxiliary a refreshed Use
     # names. A job that mixes refreshed and kept parameters cannot be split.
@@ -233,7 +290,7 @@ def refresh(
         try:
             writer.finish()
         except BaseException:
-            staged.unlink(missing_ok=True)
+            discard_staged(staged, f"{path} was not published")
             raise
     publish_report(staged, report_path, path)
     return report

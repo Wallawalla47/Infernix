@@ -9,7 +9,7 @@ import torch
 
 from .model import Parameter
 from .recipe import Recipe
-from .sources.logical import array_source, gather_source
+from .sources.logical import LogicalSource, array_source, gather_source
 
 DEFAULT_RANKING = (
     Path(__file__).resolve().parents[1]
@@ -21,12 +21,16 @@ def select_shortlist(total: np.ndarray, n: int, force_include=()) -> np.ndarray:
     counts = np.asarray(total, dtype=np.int64)
     if counts.ndim != 1 or not 0 < n <= counts.size:
         raise ValueError("shortlist size is outside the frequency domain")
+    if counts.size and int(counts.min()) < 0:
+        raise ValueError("token counts must not be negative")  # also keeps -counts exact (INT64_MIN would wrap)
     order = np.argsort(-counts, kind="stable")
     forced = np.array(
         sorted({int(i) for i in force_include if 0 <= int(i) < counts.size}),
         dtype=np.int64,
     )
-    if forced.size >= n:
+    if forced.size > n:
+        raise ValueError(f"a shortlist of {n} rows cannot hold the {forced.size} required token ids")
+    if forced.size == n:
         return np.ascontiguousarray(
             forced[np.argsort(-counts[forced], kind="stable")][:n]
         )
@@ -102,7 +106,10 @@ def add_token_rank(recipe: Recipe, order: str | Path) -> None:
     model = recipe.model
     if "proposal/token_rank" in model.parameters:
         raise ValueError("token rank already configured")
+    size = Path(order).stat().st_size
     ids = np.fromfile(order, dtype="<i4")
+    if size % 4 or ids.size * 4 != size:
+        raise ValueError(f"{order}: {size} bytes is not a whole number of int32 ranks")
     if ids.size != model.token_count or not np.array_equal(np.sort(ids), np.arange(model.token_count)):
         raise ValueError("the rank order must be a permutation of the model's tokens")
     special = set(int(i) for i in model.special_token_ids)
@@ -123,9 +130,16 @@ def add_token_rank(recipe: Recipe, order: str | Path) -> None:
 def add_official_proposal(
     recipe: Recipe, *, ranking=DEFAULT_RANKING, rows=131072
 ) -> None:
+    # The head as the recipe finally has it (read when the proposal is converted, so a recipe change or an
+    # --override of the LM head is followed): the rows are drawn from the values the engine's main head holds.
+    head = recipe.model.parameters["text/output_head"]
     add_proposal(
         recipe,
         ranking=ranking,
         rows=rows,
-        source=recipe.model.parameters["text/output_head"].source,
+        source=LogicalSource(
+            head.source.shape,
+            head.source.label,
+            lambda begin, end: recipe.effective_source("text/output_head").values(begin, end),
+        ),
     )

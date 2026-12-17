@@ -28,6 +28,7 @@ import struct
 import sys
 
 from tools.convert.sources.safetensors import SafetensorsSource
+from tools.flash_next.outputs import check_report_path, write_report
 
 _EXPERT = re.compile(
     r"^(?P<bank>.*\.experts)\.(?P<expert>\d+)\.(?P<role>gate|up|down)_proj\.(?P<suffix>[A-Za-z0-9_]+)$"
@@ -87,7 +88,13 @@ def _model_shape(config: dict) -> dict:
         "ngram_size", "heads_per_ngram", "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by",
         "seed", "eos_token_id",
     )
-    found = {k: (config if k in config else text)[k] for k in keys if k in config or k in text}
+    # The text model's geometry is text_config's (what the converter reads); only the identity keys are the outer
+    # config's, and the text model's own type is reported beside it.
+    outer_first = ("architectures", "model_type")
+    found = {k: (config if (k in config and (k in outer_first or k not in text)) else text)[k]
+             for k in keys if k in config or k in text}
+    if "model_type" in text and text is not config:
+        found["text_model_type"] = text["model_type"]
     if "layer_types" in found:
         counts: dict[str, int] = defaultdict(int)
         for kind in found["layer_types"]:
@@ -229,9 +236,14 @@ def _summary(facts: dict) -> str:
             for st in stats:
                 for k, v in st["non_scalar_or_non_fp32"].items():
                     other[k] += v
+            # Only the groups that have a range contribute to it; the others are counted, not dropped.
+            lows = [st["min"] for st in stats if st["min"] is not None]
+            highs = [st["max"] for st in stats if st["max"] is not None]
+            no_range = sum(1 for st in stats if st["min"] is None or st["max"] is None)
+            span = f"[{min(lows)}, {max(highs)}]" if lows and highs else "n/a"
             lines.append(
                 f"  {suffix}: {sum(st['scalar_fp32_matrices'] for st in stats)} scalar FP32, other {dict(other)}, "
-                f"range [{min(st['min'] for st in stats)}, {max(st['max'] for st in stats)}], "
+                f"range {span}" + (f" ({no_range} of {len(stats)} banks have no range)" if no_range else "") + ", "
                 f"powers of two {sum(st['powers_of_two'] for st in stats)}"
             )
         shared = [b["gate_up_input_scale"] for b in banks if "gate_up_input_scale" in b]
@@ -251,10 +263,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("checkpoint", help="checkpoint directory (or index/safetensors file)")
     parser.add_argument("--json", type=Path, help="write the full facts as JSON")
     args = parser.parse_args(argv)
+    if args.json:
+        checkpoint = Path(args.checkpoint)  # a directory, an index or a safetensors file (and the shards it lists)
+        check_report_path(args.json, [checkpoint, checkpoint.parent if checkpoint.is_file() else None])
     facts = inspect(args.checkpoint)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(facts, indent=1) + "\n", encoding="utf-8")
+        write_report(args.json, json.dumps(facts, indent=1) + "\n")
     print(_summary(facts))
     return 0
 

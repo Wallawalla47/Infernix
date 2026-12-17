@@ -15,6 +15,7 @@ from math import prod
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 from typing import Mapping
 
@@ -128,8 +129,16 @@ def text_config(source: dict, *, mtp: bool) -> dict:
         or rotary <= 0
         or rotary % 2
         or sum(sections) != rotary // 2
+        or factor > 1
     ):
         raise ValueError("MRoPE sections and rotary width disagree")
+    # The interleaved layout (src/models/qwen4/config.cpp rope): pair p belongs to axis 1 or 2 only while it lies
+    # inside that axis's 3 x section range, else to axis 0; each axis must receive exactly its section's pairs.
+    axes = [0, 0, 0]
+    for pair in range(rotary // 2):
+        axes[1 if pair % 3 == 1 and pair < 3 * sections[1] else 2 if pair % 3 == 2 and pair < 3 * sections[2] else 0] += 1
+    if axes != sections:
+        raise ValueError(f"MRoPE sections {sections} exceed the interleaved axis ranges (they would hold {axes})")
     result["rope_parameters"] = {
         "rope_theta": theta,
         "partial_rotary_factor": factor,
@@ -200,6 +209,8 @@ def text_config(source: dict, *, mtp: bool) -> dict:
     result["seed"] = seed
     result["split_ngram_parts"] = _positive(raw.get("split_ngram_parts", 512), "text.split_ngram_parts")
     result["eos_token_id"] = _eos(raw)
+    if result["eos_token_id"] >= result["vocab_size"]:
+        raise ValueError("text.eos_token_id lies outside the vocabulary")
     # NVIDIA's checkpoints label the table FP8 or NVFP4 (FP4-Local); an unlabelled one is BF16.
     if raw.get("ple_embedding_dtype", "float8_e4m3fn") not in ("float8_e4m3fn", "nvfp4"):
         raise ValueError("this adapter imports an FP8, NVFP4 or BF16 n-gram table")
@@ -300,7 +311,11 @@ def _expert_input_scales(store: SafetensorsSource, prefix: str, experts: int, *,
                     info = store.describe(name)
                     if info.dtype != "F32" or prod(info.shape) != 1:
                         raise ValueError(f"{name}: expected one FP32 scalar")
-                    words.append(store.read_flat(name).reshape(()))
+                    word = store.read_flat(name).reshape(())
+                    # The runtime binds activation calibration only when positive and finite (src/models/qwen4/load.cpp).
+                    if not bool(torch.isfinite(word)) or float(word) <= 0:
+                        raise ValueError(f"{name}: an activation scale must be positive and finite, not {float(word)!r}")
+                    words.append(word)
             cache.append(torch.stack(words))
         return cache[0][begin:end]
 
@@ -474,7 +489,7 @@ class _Qwen4Builder(_Builder):
         packed = store.has(sp + "experts.0.gate_proj.weight_packed")
         bank = ExpertBankSource((e, h, ir), f"{store.path}:{sp}experts", store, sp + "experts.", packed=packed)
         self.model.add(Parameter(p + "experts", (e, h, ir), bank, None, (ffn_input,), "nvfp4_mul", residency="text"))
-        if not packed:
+        if not bank.weight_only:  # a weight-only ModelOpt bank (no input_scale tensors) has no scales to bind
             self.model.add(Parameter(p + "expert_input_scales", (e, 3), _expert_input_scales(store, sp + "experts.", e),
                                      None, (), "fp32", residency="text"))
         if shared_bank:
@@ -622,8 +637,8 @@ class NgramTable:
             if info.dtype != "F32" or prod(info.shape) != 1:
                 raise ValueError(f"{name}: expected one FP32 multiplier")
             value = self.store.read_flat(name).reshape(1).clone()
-            if not bool(torch.isfinite(value).all()) or float(value) <= 0:
-                raise ValueError(f"{name}: the multiplier must be positive and finite")
+            if not bool(torch.isfinite(value).all()) or float(value) <= 0 or float(value) < torch.finfo(torch.float32).tiny:
+                raise ValueError(f"{name}: the multiplier must be positive, finite and normal")
             self._nvfp4_scale = value
         return self._nvfp4_scale
 
@@ -654,6 +669,12 @@ class NgramTable:
                 if not torch.equal(scale.to(value.dtype), value):
                     raise ValueError(f"{name}: the volume's scale must be exact in BF16")
                 self._scale = scale
+            # The volume records this word, and the runtime accepts only a positive finite normal BF16 scale
+            # (src/models/qwen4/program/ngram_volume.cpp valid_fp8_scale).
+            exponent = (bf16_bits(self._scale) >> 7) & 0xFF
+            if bf16_bits(self._scale) & 0x8000 or exponent in (0, 0xFF):
+                scale, self._scale = self._scale, None
+                raise ValueError(f"the n-gram scale {float(scale)!r} must be a positive finite normal BF16 value")
         return self._scale
 
     def codes(self, name: str, begin: int, end: int) -> torch.Tensor:
@@ -1040,6 +1061,12 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
             if not same:
                 raise ValueError(f"{path}: row {row} differs from this checkpoint's n-gram table "
                                  "(a volume written from another checkpoint)")
+    if expected_format == "fp8_e4m3fn" and not bf16:
+        # The header's scale decides what the same codes mean to every consumer of the volume. A volume written
+        # before the header held a scale records zero and stays accepted.
+        recorded = NGRAM_SCALE.unpack_from(fields, NGRAM_SCALE_OFFSET)[0]
+        if recorded and recorded != bf16_bits(table.scale()):
+            raise ValueError(f"{path}: not this checkpoint's FP8 volume (its recorded scale differs)")
     if getattr(table, "nvfp4", False) and not bf16:
         # An NVFP4 volume's rows are only the table with its multiplier, which its header records.
         expected = table.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF
@@ -1117,5 +1144,10 @@ def write_ngram_volume(table: NgramTable, path: Path, volume_id: bytes, *, progr
         temporary.chmod(0o644)  # mkstemp creates it owner-only
         os.link(temporary, path)  # atomic and never overwrites a volume another writer published
     finally:
-        temporary.unlink(missing_ok=True)
+        # The volume may already be published (linked above): a staging file that cannot be removed is named, never
+        # raised, so the caller keeps ownership of the volume it now has.
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"n-gram volume {path} is written; its staging file {temporary} was not removed: {error}", file=sys.stderr)
     return geometry

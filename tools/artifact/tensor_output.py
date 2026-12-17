@@ -6,6 +6,8 @@ ArtifactWriter owns file placement, sharding, write coverage, and publication.
 
 from __future__ import annotations
 
+import struct
+
 import torch
 
 from .codecs.direct import encode_direct
@@ -22,6 +24,7 @@ from .formats import (
     Nvfp4MulFormat,
     QuantFormat,
     get_format,
+    valid_positive_fp32_word,
 )
 from .layouts import (
     block_scale_geometry,
@@ -127,6 +130,13 @@ class TensorOutput:
             if row_begin % 16 or rows % 16 or weight_multiplier is None:
                 raise ValueError(f"{obj.id}: dense nvfp4_mul output needs whole 16-row groups and its multiplier")
             g = rg16_matrix_geometry(self.format, obj.shape)
+            if tuple(codes.shape) != (rows, k // 2) or tuple(scales.shape) != (rows, k // 16):
+                raise TypeError(
+                    f"{obj.id}: dense nvfp4_mul codes and scales must have shapes ({rows}, {k // 2}) and ({rows}, {k // 16})"
+                )
+            word = bytes(weight_multiplier)
+            if len(word) != 4 or not valid_positive_fp32_word(struct.unpack("<I", word)[0]):
+                raise ValueError(f"{obj.id}: the weight multiplier must be one finite positive FP32 word")
             self.write_bytes(row_begin // 16 * g.blocks * 144, encode_nvfp4_rg16_rows(codes, scales))
             if self._divisor is None:
                 self.write_bytes(g.multiplier_offset, weight_multiplier)

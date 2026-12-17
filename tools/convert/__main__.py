@@ -452,6 +452,7 @@ def main(argv=None):
                 rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,
+                resource_overrides=overrides,
             )
             print(f"wrote {args.out}: {', '.join(refreshed)} refreshed from {refresh_path} "
                   f"({len(report['refresh']['objects'])} objects), {report['refresh']['seconds']:.1f}s", flush=True)
@@ -473,7 +474,12 @@ def main(argv=None):
                     bytes.fromhex(table["volume_id"]),
                     progress=ngram_progress,
                 )
-                print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+                try:
+                    print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+                except BaseException:
+                    # convert() gives up only a volume whose hook returned; this one is written and ours.
+                    ngram_out.unlink(missing_ok=True)
+                    raise
 
         # convert() calls this only for a volume this run wrote and a model that was not published.
         rollback_publish = (lambda: ngram_out.unlink(missing_ok=True)) if before_publish is not None else None

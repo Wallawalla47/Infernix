@@ -528,12 +528,16 @@ class Belady(Sim):
         for k, nu in miss:
             if len(self.res) >= self.cap:
                 held = []
-                while True:
+                victim = False
+                while self.h:
                     negnu, v = hq.heappop(self.h)
                     if v not in self.res or self.res[v] != -negnu: continue
                     if v in gs: held.append((negnu, v)); continue
+                    victim = True
                     break
                 for x in held: hq.heappush(self.h, x)
+                if not victim:  # every resident is in this group (or there are no frames): served without admission
+                    continue
                 if self.bypass and -negnu < nu:
                     hq.heappush(self.h, (negnu, v)); continue
                 del self.res[v]
@@ -933,13 +937,15 @@ def engine_comparison(sim, log, notes):
     if len(requests) != len(log.requests):
         print(f'per request: not compared ({len(requests)} requests in the trace, {len(log.requests)} in the log)')
         return out
-    points = [100 * h / k - q.hit_percent for (k, h, _, _), q in zip(requests, log.requests) if k]
+    # Only requests whose routed-expert counts match are paired: a delta between different workloads says nothing.
+    points = [100 * h / k - q.hit_percent for (k, h, _, _), q in zip(requests, log.requests) if k and k == q.routed]
     differing = sum(1 for (k, _, _, _), q in zip(requests, log.requests) if k != q.routed)
     worst = max(points, key=abs) if points else 0.0
     out['per_request'] = {'points': points, 'routed_differing': differing}
     print(f'per request ({len(requests)}): replay - engine mean {np.mean(points) if points else 0.0:+.2f} points, '
-          f'worst {worst:+.2f}; routed experts differ in {differing}'
-          + (' (the log and the trace are not of the same run, or a request was replayed after preemption)'
+          f'worst {worst:+.2f} (matched requests only); routed experts differ in {differing}'
+          + (' (not compared; the log and the trace are not of the same run, or a request was replayed after '
+             'preemption)'
              if differing else ''))
     if engine['routed'] != routed:
         print(f'routed experts: engine {engine["routed"]}, replay {routed}')

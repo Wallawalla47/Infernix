@@ -332,3 +332,29 @@ def test_qwen35_vision_name_map_has_composite_and_no_deepstack_surprises():
         qwen35_vision_name_map(
             1, hidden_size=8, patch_size=4, temporal_patch_size=3
         )
+
+
+def test_a_rank_zero_tensor_reads_as_one_value(tmp_path):
+    path = tmp_path / "scalar.gguf"
+    _write_gguf(path, {"s": np.array(3.5, dtype=np.float32), "v": np.arange(3, dtype=np.float32)})
+    with GGUFSource(path) as source:
+        assert source.describe("s").shape == ()
+        assert source.read_flat("s").tolist() == [3.5]
+        assert source.read_flat("s", 0, 1).tolist() == [3.5]
+        assert source.read_flat("v").tolist() == [0.0, 1.0, 2.0]
+
+
+def test_closing_a_source_releases_its_file_and_the_alias_exit_drops_its_cache(tmp_path):
+    path = tmp_path / "held.gguf"
+    _write_gguf(path, {"matrix": np.arange(8, dtype=np.float32).reshape(2, 4)})
+    with GGUFSource(path) as source:
+        values = source.read_flat("matrix")
+        alias = HFAliasSource(source, {"m": "matrix"})
+        with alias:
+            alias._transform_cache.name = "m"
+        assert not hasattr(alias._transform_cache, "name")  # the exit ran close()
+    # A mapped file cannot be renamed on Windows; the values read stay valid after the release.
+    path.rename(tmp_path / "moved.gguf")
+    assert values.tolist() == list(range(8))
+    with pytest.raises(ValueError, match="closed"):
+        source.read_flat("matrix")

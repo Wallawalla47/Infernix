@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import random
 import struct
@@ -60,6 +61,7 @@ from tools.convert import qwen4
 from tools.convert.methods import bf16_from_float64
 from tools.convert.sources.modelopt import fp8_block_matrix_raw, nvfp4_matrix_words, nvfp4_packed_matrix_words
 from tools.convert.sources.safetensors import SafetensorsSource
+from tools.flash_next.outputs import check_report_path, write_report
 
 _FP8_ROWS = "fp8_e4m3fn_row_bf16"
 _FP8_GROUPS = "fp8_e4m3fn_g32_e8m0"
@@ -103,6 +105,8 @@ def verify_fp8_rows(artifact, store, binding, parameter) -> bool:
         obj = artifact.object(part["object"])
         c, s = decode_fp8_row_scaled_words(artifact.read_object(obj.id), obj.shape)
         begin, end = part.get("range", (0, obj.shape[0] * obj.shape[1]))
+        if obj.shape[1] != k or begin % k or end % k:  # a packed binding must start and end on a row
+            return False
         codes.append(c[begin // k : end // k])
         scales.append(s[begin // k : end // k])
     return torch.equal(torch.cat(codes), expected.codes.reshape(n, k)) and torch.equal(
@@ -120,6 +124,8 @@ def verify_fp8_groups(artifact, store, binding, parameter) -> bool:
         obj = artifact.object(part["object"])
         c, s = decode_fp8_group_scaled_words(artifact.read_object(obj.id), obj.shape)
         begin, end = part.get("range", (0, obj.shape[0] * obj.shape[1]))
+        if obj.shape[1] != k or begin % k or end % k:  # a packed binding must start and end on a row
+            return False
         codes.append(c[begin // k : end // k])
         scales.append(s[begin // k : end // k])
     return torch.equal(torch.cat(codes), expected.codes) and torch.equal(torch.cat(scales), expected.scales)
@@ -188,7 +194,15 @@ def verify_fp8_bank(artifact, binding, source: qwen4.Fp8ExpertBankSource) -> int
     return bad
 
 
+def check_sample_rows(rows: str) -> str:
+    """'all' or a positive row count; a check that reads no row certifies nothing."""
+    if rows != "all" and (not rows.lstrip("+").isdigit() or int(rows) <= 0):
+        raise ValueError(f"--ngram-rows must be 'all' or a positive number of rows, not {rows!r}")
+    return rows
+
+
 def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -> tuple[int, int]:
+    rows = check_sample_rows(rows)
     shards = source.shards
     bf16 = table["format"] == "bf16"
 
@@ -211,19 +225,24 @@ def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -
             raise ValueError("n-gram volume id differs from the artifact's")
         if path.stat().st_size != table["file_bytes"]:
             raise ValueError("n-gram volume size differs from its geometry")
+        # The row format tag: the runtime refuses a tag that differs from the table's, so the check does too. A
+        # volume written before the tag (0) is accepted only for the formats whose row size identifies them.
+        stream.seek(0)
+        fields = stream.read(qwen4.NGRAM_NVFP4_SCALE_OFFSET + qwen4.NGRAM_NVFP4_SCALE.size)
+        tag = qwen4.NGRAM_FORMAT.unpack_from(fields, qwen4.NGRAM_FORMAT_OFFSET)[0]
+        code = qwen4.NGRAM_FORMAT_CODES.get(table["format"])
+        if code is None or tag != code and not (tag == 0 and table["format"] in ("fp8_e4m3fn", "bf16", "iq4_nl")):
+            raise ValueError(f"n-gram volume row format tag {tag} differs from the table's {table['format']}")
         if table["format"] == "nvfp4":
-            stream.seek(0)
-            fields = stream.read(qwen4.NGRAM_NVFP4_SCALE_OFFSET + qwen4.NGRAM_NVFP4_SCALE.size)
-            tag = qwen4.NGRAM_FORMAT.unpack_from(fields, qwen4.NGRAM_FORMAT_OFFSET)[0]
             bits = qwen4.NGRAM_NVFP4_SCALE.unpack_from(fields, qwen4.NGRAM_NVFP4_SCALE_OFFSET)[0]
-            if tag != qwen4.NGRAM_FORMAT_CODES["nvfp4"] or bits != (
-                source.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF
-            ):
-                raise ValueError("NVFP4 n-gram volume header differs from the table's format or multiplier")
+            if bits != (source.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF):
+                raise ValueError("NVFP4 n-gram volume header differs from the table's multiplier")
         starts, total = [], 0
         for name, count in shards:
             starts.append(total)
             total += count
+        if rows != "all" and int(rows) >= nrows:
+            rows = "all"  # a sample as large as the table is the whole table
         if rows == "all":
             checked = bad = 0
             for (name, count), first in zip(shards, starts):
@@ -240,7 +259,7 @@ def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -
                     checked += end - begin
             return checked, bad
         rng = random.Random(7)
-        sample = sorted(rng.randrange(nrows) for _ in range(int(rows)))
+        sample = sorted(rng.sample(range(nrows), int(rows)))  # distinct rows: the count reported is rows checked
         bad = 0
         for r in sample:
             index = max(i for i, s in enumerate(starts) if s <= r)
@@ -265,6 +284,12 @@ def main() -> int:
     parser.add_argument("--drafter", type=Path, help="the bundled DFlash2 drafter's checkpoint (component dflash2)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.ngram is not None:
+        try:
+            check_sample_rows(args.ngram_rows)
+        except ValueError as error:
+            parser.error(str(error))
+    check_report_path(args.report, [args.model, args.artifact, args.ngram, args.drafter])
     start = time.time()
     report = {"experts": 0, "expert_mismatches": 0, "tensors": 0, "tensor_mismatches": [],
               "input_scale_mismatches": 0, "requantized": {}, "rounded": {},
@@ -346,7 +371,7 @@ def main() -> int:
     report["seconds"] = time.time() - start
     print(json.dumps(report, indent=2))
     if args.report:
-        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(args.report, json.dumps(report, indent=2) + "\n")
     # Something must have been compared: an artifact with no expert or tensor, or a volume with no row read, is not
     # qualified by an empty comparison.
     compared = report["experts"] + report["tensors"] > 0 and (args.no_ngram or report.get("ngram_rows_checked", 0) > 0)

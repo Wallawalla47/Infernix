@@ -64,4 +64,6 @@ def decode_direct(
     raw = _payload_tensor(payload, target)
     if sys.byteorder != "little" and target.type == "cpu":
         raw = raw.reshape(-1, spec.word_bytes).flip(1).contiguous().reshape(-1)
+    if raw.storage_offset() % spec.word_bytes:
+        raw = raw.clone()  # a typed view needs an aligned storage offset; a slice of a larger buffer may not have one
     return raw.view(_DIRECT_DTYPES[spec.name]).reshape(dims)

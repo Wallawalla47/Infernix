@@ -67,3 +67,24 @@ def test_fp8_block_matrix_words(tmp_path):
     with SafetensorsSource(tmp_path) as store:
         c, s = fp8_block_matrix_words(store, "mtp.layers.0.mlp.experts.0.gate_proj", (200, 130))
     assert torch.equal(c, codes) and torch.equal(s, scales)
+
+
+def test_an_mxfp8_weight_must_have_exactly_the_declared_shape(tmp_path):
+    from tools.convert.sources.modelopt import mxfp8_matrix_source
+
+    n, k = 2, 32
+    codes = torch.zeros(n, k, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale = torch.full((n, k // 32), 127, dtype=torch.uint8)
+    good = tmp_path / "good"
+    good.mkdir()
+    save_file({"m.weight": codes, "m.weight_scale": scale}, str(good / "model.safetensors"))
+    with SafetensorsSource(good) as store:
+        mxfp8_matrix_source(store, "m", (n, k)).read_encoded(0, n)
+    # (2, 64) holds the same 128 bytes and plausible scale geometry for (2, 32), but its rows are twice as long.
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    save_file({"m.weight": torch.zeros(n, 2 * k, dtype=torch.uint8).view(torch.float8_e4m3fn), "m.weight_scale": scale},
+              str(wide / "model.safetensors"))
+    with SafetensorsSource(wide) as store:
+        with pytest.raises(ValueError, match="F8_E4M3"):
+            mxfp8_matrix_source(store, "m", (n, k))

@@ -28,7 +28,11 @@ infernix_token_ranking MODEL.infernix --corpus CORPUS_DIR/train.jsonl --output O
 
 `V` is the model's vocabulary size. The tool scores with `ScoreOptions::argmax_only`, which finds each position's top
 token on the GPU, and writes `PREFIX.counts.i64` (int64 LE; row 0 the totals, rows 1 to 5 the strata) and
-`PREFIX.manifest.json`. It saves every five minutes and resumes from `PREFIX.state.json` when run again.
+`PREFIX.manifest.json`, both only once the whole corpus was read and at least one position was ranked. It saves
+`PREFIX.checkpoint` (one file: the counts, the progress and what they were measured from) every five minutes and
+resumes from it when run again; a checkpoint of another artifact, vocabulary, context or corpus prefix is refused, and
+a second run on the same `PREFIX` is refused while one holds `PREFIX.lock`. Corpus messages may have the roles `user`,
+`assistant`, `system` and `developer`; any other role stops the run.
 
 Where a chat template writes the reasoning block only on the last assistant turn (Qwen3.6's), the tool counts only the
 turns that open with it. The earlier turns are history in a form the model never writes, and its top token there is

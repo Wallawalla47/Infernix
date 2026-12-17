@@ -81,6 +81,9 @@ def _get(url: str, first: int | None = None, last: int | None = None) -> bytes:
 
 def fetch(repo: str, revision: str, out: Path, patterns: list[str], files: tuple[str, ...] = FRONTEND_FILES) -> dict:
     out = Path(out)
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        # A branch or tag can advance between the many requests of one run; only a full commit pins every file.
+        raise ValueError(f"--revision must be a full 40-hex commit SHA, not {revision!r}")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise FileExistsError(f"{out} already exists and is not empty: fetch into a fresh directory")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +112,11 @@ def _fetch_into(stage: Path, repo: str, revision: str, patterns: list[str], file
     wanted = sorted(name for name in index["weight_map"] if any(fnmatchcase(name, p) for p in patterns))
     if not wanted:
         raise ValueError(f"no tensor of {repo} matches {patterns}")
+    unmatched = [p for p in patterns if not any(fnmatchcase(name, p) for name in index["weight_map"])]
+    if unmatched:
+        # One pattern matching is not enough: a requested family (the vision tower, say) silently skipped would
+        # leave the fetched set incomplete.
+        raise ValueError(f"no tensor of {repo} matches {unmatched}")
     by_shard: dict[str, list[str]] = {}
     for name in wanted:
         by_shard.setdefault(index["weight_map"][name], []).append(name)
@@ -121,6 +129,8 @@ def _fetch_into(stage: Path, repo: str, revision: str, patterns: list[str], file
         url = _url(repo, revision, shard)
         length = struct.unpack("<Q", _get(url, 0, 7))[0]
         info = json.loads(_get(url, 8, 8 + length - 1))
+        for name in names:
+            _check_descriptor(shard, name, info.get(name))
         # Nearby ranges share a request group.
         spans = sorted((info[n]["data_offsets"][0], info[n]["data_offsets"][1], n) for n in names)
         groups: list[list[tuple[int, int, str]]] = []
@@ -153,6 +163,26 @@ def _fetch_into(stage: Path, repo: str, revision: str, patterns: list[str], file
             raise IOError(f"model.safetensors is {stream.tell()} bytes, its header says {8 + len(encoded) + offset}")
     (stage / "fetch_manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     return manifest
+
+
+def _check_descriptor(shard: str, name: str, item) -> None:
+    """A tensor the converter can read: a known dtype whose byte span is exactly its shape's (a U8 [3] with two bytes
+    would be published as fetched and refused only when converted)."""
+    from math import prod
+
+    from .sources.safetensors import _DTYPES
+
+    if not isinstance(item, dict) or "data_offsets" not in item:
+        raise ValueError(f"{shard}: tensor {name!r} is not in the shard's header")
+    begin, end = item["data_offsets"]
+    shape = item.get("shape")
+    if item.get("dtype") not in _DTYPES:
+        raise ValueError(f"{shard}/{name}: unsupported dtype {item.get('dtype')!r}")
+    if (not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape)
+            or type(begin) is not int or type(end) is not int or not 0 <= begin <= end):
+        raise ValueError(f"{shard}/{name}: invalid shape or byte range")
+    if end - begin != prod(shape) * _DTYPES[item["dtype"]][1]:
+        raise ValueError(f"{shard}/{name}: {end - begin} bytes do not hold {item['dtype']} {shape}")
 
 
 def _stream_group(url: str, base: int, group: list[tuple[int, int, str]], stream, hashers: dict) -> None:

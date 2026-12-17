@@ -37,6 +37,8 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import secrets
 from pathlib import Path
 import struct
 import sys
@@ -251,7 +253,8 @@ def write_volume(source: Volume, width: int, out: Path, volume_id: bytes, progre
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"n-gram volume already exists: {out}")
-    temporary = out.with_name(out.name + ".tmp")
+    # A stage of this invocation's own: another job's stage (or leftover) is never opened or removed here.
+    temporary = out.with_name(f"{out.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     batch_rows = 1 << 16
     try:
         with temporary.open("xb") as stream:
@@ -277,7 +280,16 @@ def write_volume(source: Volume, width: int, out: Path, volume_id: bytes, progre
                 stream.write(block_array.tobytes())
         if temporary.stat().st_size != BLOCK_BYTES * (1 + blocks):
             raise ValueError("n-gram volume size differs from its geometry")
-        temporary.replace(out)
+        # Publish without replacing: a volume another job put at `out` meanwhile wins (os.link and the
+        # Windows os.rename both refuse an existing destination).
+        try:
+            os.link(temporary, out)
+        except FileExistsError:
+            raise FileExistsError(f"n-gram volume already exists: {out}") from None
+        except OSError:
+            if os.name != "nt":
+                raise
+            os.rename(temporary, out)
     finally:
         temporary.unlink(missing_ok=True)
     return {"rows": rows, "row_bytes": row_bytes, "rows_per_block": rows_per_block,
@@ -353,6 +365,8 @@ def verify(source: Volume, volume: Volume, rows: str, chunk_rows: int = 1 << 15)
                          f"{width}-value row")
     if volume.rows != source.rows:
         raise ValueError(f"{volume.path}: {volume.rows} rows differ from the source's {source.rows}")
+    if rows != "all" and int(rows) <= 0:  # a check that reads no row certifies nothing
+        raise ValueError("--rows must be 'all' or a positive number of rows")
     checked = 0
     bad = 0
     if rows == "all":

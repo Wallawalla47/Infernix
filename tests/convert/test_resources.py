@@ -288,3 +288,49 @@ def test_defective_prefix_semantics_are_normalized(tmp_path):
     # Untouched source fields are preserved, not dropped.
     assert stored["eos_token"] == "<|im_end|>"
     assert stored["tokenizer_class"] == "Qwen2Tokenizer"
+
+
+@pytest.mark.parametrize("temperature, accepted", [(0.6, True), (0, True), (1.4e-45, True), (1e-50, False), (5e-46, False)])
+def test_a_temperature_must_survive_narrowing_to_fp32(tmp_path, temperature, accepted):
+    _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": {"a": 0}}}, {})
+    sampling = tmp_path / "sampling.json"
+    sampling.write_text(json.dumps({"thinking": _preset(temperature=temperature), "non_thinking": _preset()}))
+    if accepted:
+        load_resources(tmp_path, vocab_size=4, overrides={"sampling.json": sampling})
+    else:
+        with pytest.raises(ValueError, match="rounds to 0 in FP32"):
+            load_resources(tmp_path, vocab_size=4, overrides={"sampling.json": sampling})
+
+
+@pytest.mark.parametrize("field", ["single_word", "lstrip", "rstrip", "normalized"])
+@pytest.mark.parametrize("where", ["tokenizer.json", "tokenizer_config.json"])
+def test_added_token_boundary_flags_the_runtime_tokenizer_rejects_are_refused(tmp_path, field, where):
+    token = {"content": "<end>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+    tokenizer = {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}}
+    config = {}
+    if where == "tokenizer.json":
+        tokenizer["added_tokens"] = [{"id": 2, **token}]
+        tokenizer["added_tokens"][0][field] = True
+        config["added_tokens_decoder"] = {"2": dict(token)}
+    else:
+        config["added_tokens_decoder"] = {"2": {**token, field: "yes"}}
+    _write_text_resources(tmp_path, tokenizer, config)
+    with pytest.raises(ValueError, match=f"{field} is"):
+        load_resources(tmp_path, vocab_size=4)
+
+
+def test_bpe_merges_must_be_unique_pairs_inside_the_vocabulary(tmp_path):
+    vocabulary = {"a": 0, "b": 1, "ab": 2, "abb": 3}
+    for merges, message in (
+        ([["a", "b"], ["a", "b"]], "repeats the pair"),
+        (["a b", ["a", "b"]], "repeats the pair"),
+        ([["a", "c"]], "outside the vocabulary"),
+        ([["a", "a"]], "outside the vocabulary"),  # "aa" is no token
+        (["a  b"], "not a pair"),
+        ([["a", "b", "x"]], "not a pair"),
+    ):
+        _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": vocabulary, "merges": merges}}, {})
+        with pytest.raises(ValueError, match=message):
+            load_resources(tmp_path, vocab_size=4)
+    _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": vocabulary, "merges": [["a", "b"], "ab b"]}}, {})
+    load_resources(tmp_path, vocab_size=4)

@@ -31,6 +31,7 @@ import torch
 from tools.artifact.codecs.fp8_row import decode_fp8_row_scaled_words
 from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words, decode_nvfp4_rg16_words
 from tools.artifact.reader import Artifact
+from tools.flash_next.outputs import check_report_path, write_report
 from tools.convert.expert_banks import ExpertBankSource
 from tools.convert.qwen3_5 import build_model
 from tools.convert.sources.modelopt import nvfp4_matrix_words
@@ -65,6 +66,23 @@ def _binding_values(artifact: Artifact, binding: dict) -> tuple[str, torch.Tenso
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.int16) if t.dtype == torch.bfloat16 else t.view(torch.int32)
+
+
+def stored_words_match(expected: torch.Tensor, stored: torch.Tensor, fmt: str) -> bool:
+    """A direct tensor stores its checkpoint words: the same dtype bit for bit, or BF16 widened exactly to FP32.
+    Nothing else (a BF16 reference stored as INT32 would compare equal after the cast whatever its fractions)."""
+    dtype = _WORD[fmt][0]
+    if expected.dtype == dtype:
+        return torch.equal(_bits(stored), _bits(expected))
+    if expected.dtype == torch.bfloat16 and dtype == torch.float32:
+        return torch.equal(_bits(stored), _bits(expected.to(torch.float32)))
+    return False
+
+
+def requantized_by_recipe(name: str) -> bool:
+    """Whether a requantized binding is expected: only a drafter (MTP, DFlash2) is converted again; the text and
+    vision tensors this verifier checks are stored as the checkpoint has them."""
+    return name.split("/", 1)[0] not in ("text", "vision")
 
 
 def verify_bank(artifact: Artifact, binding: dict, source: ExpertBankSource) -> int:
@@ -111,6 +129,8 @@ def verify_fp8_rows(artifact: Artifact, store, binding: dict, parameter) -> bool
         obj = artifact.object(part["object"])
         c, s = decode_fp8_row_scaled_words(artifact.read_object(obj.id), obj.shape, _FP8_F32)
         begin, end = part.get("range", (0, obj.shape[0] * obj.shape[1]))
+        if begin % k or end % k or obj.shape[1] != k:
+            return False  # a slice that starts or ends inside a physical row (or of another width) is not these rows
         codes.append(c[begin // k : end // k])
         scales.append(s[begin // k : end // k])
     return torch.equal(torch.cat(codes), expected.codes.reshape(n, k)) and torch.equal(
@@ -146,6 +166,7 @@ def main(argv=None) -> int:
     parser.add_argument("--dflash2", type=Path, help="the DFlash2 drafter checkpoint, when the artifact has one")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
+    check_report_path(args.report, [args.model, args.artifact, args.dflash2])  # before any work
     start = time.time()
     report = {"experts": 0, "expert_mismatches": 0, "tensors": 0, "tensor_mismatches": [],
               "input_scales": 0, "input_scale_mismatches": 0, "requantized": {}}
@@ -175,6 +196,10 @@ def main(argv=None) -> int:
                 continue
             formats = _binding_formats(artifact, binding)
             if formats & _REQUANTIZED:
+                if not requantized_by_recipe(name):
+                    report["tensors"] += 1
+                    report["tensor_mismatches"].append(name)  # a text/vision tensor must be the checkpoint's words
+                    continue
                 component = name.split("/", 1)[0]
                 report["requantized"][component] = report["requantized"].get(component, 0) + 1
                 continue
@@ -191,9 +216,7 @@ def main(argv=None) -> int:
             fmt, stored = _binding_values(artifact, binding)
             expected = parameter.source.values()
             # BF16 and FP32 sources: kept bit for bit, or BF16 widened exactly to FP32.
-            if expected.dtype not in (torch.bfloat16, torch.float32) or not torch.equal(
-                _bits(stored), _bits(expected.to(_WORD[fmt][0]))
-            ) or (expected.dtype == torch.float32 and fmt != "fp32"):
+            if not stored_words_match(expected, stored, fmt):
                 report["tensor_mismatches"].append(name)
         report["input_scales"], report["input_scale_mismatches"] = verify_input_scales(
             artifact, store, model, list(artifact.directory.uses), fp8_rows
@@ -201,7 +224,7 @@ def main(argv=None) -> int:
     report["seconds"] = time.time() - start
     print(json.dumps(report, indent=2))
     if args.report:
-        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(args.report, json.dumps(report, indent=2) + "\n")
     ok = not report["expert_mismatches"] and not report["tensor_mismatches"] and not report["input_scale_mismatches"]
     return 0 if ok else 1
 

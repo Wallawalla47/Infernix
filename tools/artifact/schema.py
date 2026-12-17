@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import math
 from math import prod
 from pathlib import Path
 from typing import ClassVar, Mapping, Sequence, TypeAlias
@@ -418,12 +419,20 @@ def _nonfinite(value: str) -> None:
     raise ArtifactError(f"nonfinite JSON number {value}")
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ArtifactError(f"nonfinite JSON number {text}")
+    return value
+
+
 def decode_directory(data: bytes, *, entry_name: str | None = None) -> Directory:
     try:
         value = json.loads(
             data.decode("utf-8"),
             object_pairs_hook=_unique_members,
             parse_constant=_nonfinite,
+            parse_float=_finite_float,
         )
     except (UnicodeError, json.JSONDecodeError) as error:
         raise ArtifactError(f"invalid directory JSON: {error}") from error

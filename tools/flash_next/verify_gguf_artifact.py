@@ -39,7 +39,8 @@ from tools.artifact.reader import Artifact
 from tools.convert import qwen4_gguf
 from tools.convert.sources.gguf_raw import GgufStore
 from tools.convert.sources.safetensors import SafetensorsSource
-from tools.flash_next.verify_artifact import _WORD, _binding_values, _bits, verify_ngram
+from tools.flash_next.verify_artifact import (_WORD, _binding_values, _bits, check_report_path, check_sample_rows,
+                                              verify_ngram, write_report)
 
 _REQUANTIZED_COMPONENTS = ("mtp/", "proposal/")
 
@@ -48,12 +49,30 @@ def _parts(binding: dict) -> list[dict]:
     return binding["parts"] if "parts" in binding else [{"object": binding["object"]}]
 
 
+def config_differences(stored: dict, rebuilt: dict) -> list[str]:
+    """Keys of the rebuilt text config whose stored value differs: the config decides what the native loader expects
+    of the stored weights (the GDN output order and `a` form, the geometry), so weights that match the rebuilt model
+    are not qualified against a stored config that says otherwise. The stored config may hold more (publication
+    metadata, the n-gram volume's id and size); the n-gram table is compared by its format and row geometry."""
+    differences = []
+    for key, want in rebuilt.items():
+        have = stored.get(key)
+        if key == "ngram_table" and isinstance(want, dict) and isinstance(have, dict):
+            if any(have.get(k) != v for k, v in want.items()):
+                differences.append(key)
+        elif have != want:
+            differences.append(key)
+    return differences
+
+
 def verify_bank(artifact: Artifact, binding: dict, bank: qwen4_gguf.GgmlExpertBank) -> int:
     obj = artifact.object(binding["object"])
     g = ggml_expert_geometry(obj.layout, obj.format, obj.shape)
     if (g.gate_up_format, g.down_format) != (bank.gate_up_format, bank.down_format):
         raise ValueError(f"{bank.label}: stored formats differ from the GGUF's")
     experts, hidden, inter = bank.shape
+    if tuple(obj.shape) != tuple(bank.shape):  # the native binding needs the whole configured shape: no surplus or missing experts
+        raise ValueError(f"{bank.label}: stored bank shape {tuple(obj.shape)} differs from the GGUF's {tuple(bank.shape)}")
     pad = bytes(g.record_stride - g.record_bytes)
     bad = 0
     for e in range(experts):
@@ -78,7 +97,8 @@ def tiles16_rows(raw: bytes, n: int, row_bytes: int, block_bytes: int) -> np.nda
 
 def verify_ggml_rows(artifact: Artifact, binding: dict, parameter) -> bool:
     n, k = parameter.shape
-    expected = parameter.source.read_encoded(0, n).codes.numpy()
+    encoded = parameter.source.read_encoded(0, n)
+    expected, expected_format = encoded.codes.numpy(), encoded.format
     stored = []
     for part in _parts(binding):
         obj = artifact.object(part["object"])
@@ -87,6 +107,9 @@ def verify_ggml_rows(artifact: Artifact, binding: dict, parameter) -> bool:
         begin, end = part.get("range", (0, g.n * g.k))
         if begin % k or end % k:
             raise ValueError("a ggml binding must cover whole rows")
+        # Equal bytes of another quantization format or row length are not the same weights.
+        if expected_format != obj.format or g.k != k:
+            return False
         if tiled:  # the whole matrix untiled (its padding checked), then the part's rows
             rows = tiles16_rows(artifact.read_range(obj.offset, g.payload_bytes), g.n, g.row_bytes, g.row_bytes // g.blocks_per_row)
             stored.append(rows[begin // k : end // k])
@@ -129,6 +152,13 @@ def main() -> int:
                         help="an artifact whose vision bindings must equal this one's bit for bit")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.ngram is not None:
+        try:
+            check_sample_rows(args.ngram_rows)
+        except ValueError as error:
+            parser.error(str(error))
+    check_report_path(args.report, [args.model, *args.gguf, args.artifact, args.ngram, args.mmproj,
+                                    args.vision_reference])
     start = time.time()
     report = {"experts": 0, "expert_mismatches": 0, "ggml_tensors": 0, "q8_tensors": 0, "tensors": 0,
               "tensor_mismatches": [], "requantized": {}}
@@ -143,6 +173,7 @@ def main() -> int:
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         text = artifact.directory.components["text"]["config"]
         model = qwen4_gguf.build_model(base, store, components=tuple(artifact.directory.components), mmproj=mmproj)
+        report["config_differences"] = config_differences(text, model.config)
         bindings = {k: v for k, v in artifact.directory.bindings.items() if not k.startswith("proposal/")}
         report["proposal_bindings"] = len(artifact.directory.bindings) - len(bindings)
         if set(bindings) != set(model.parameters):
@@ -194,8 +225,9 @@ def main() -> int:
     report["seconds"] = time.time() - start
     print(json.dumps(report, indent=2))
     if args.report:
-        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(args.report, json.dumps(report, indent=2) + "\n")
     ok = (not report["expert_mismatches"] and not report["tensor_mismatches"] and not report.get("ngram_row_mismatches")
+          and not report["config_differences"]
           and not report.get("vision_reference_mismatches"))
     return 0 if ok else 1
 

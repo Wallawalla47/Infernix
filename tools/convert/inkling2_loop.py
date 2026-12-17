@@ -18,6 +18,7 @@ import json
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
+import struct
 from typing import Mapping
 
 import torch
@@ -68,6 +69,18 @@ def _number(raw: Mapping, key: str) -> float:
     return float(value)
 
 
+def _positive_f32(raw: Mapping, key: str) -> float:
+    """A control the engine reads as a positive finite FP32 (src/models/inkling2/config.cpp positive_float): the value
+    narrowed to FP32 must be positive and finite (1e-50 narrows to zero, 1e50 to infinity). The source value is kept."""
+    value = _number(raw, key)
+    try:
+        narrowed = struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:
+        narrowed = float("inf")
+    _require(narrowed > 0 and narrowed != float("inf"), f"{key} must be a positive finite FP32 value")
+    return value
+
+
 def text_config(source: Mapping, expert_formats: list[str]) -> dict:
     """The mathematical text config. ``expert_formats`` gives each layer's expert arithmetic (NVFP4_EXPERTS or
     MXFP8_EXPERTS), read from the checkpoint's tensors: the activation rule is part of the model, and the loader
@@ -103,6 +116,14 @@ def text_config(source: Mapping, expert_formats: list[str]) -> dict:
     _require(len(expert_formats) == layers and set(expert_formats) <= {NVFP4_EXPERTS, MXFP8_EXPERTS},
              "every layer needs an expert format")
     window = _positive_int(raw, "sliding_window_size")
+    # The shapes the loader (src/models/inkling2/config.cpp text) and its Ops assume.
+    _require(passes >= 2, "the loop needs at least two passes")
+    _require(_positive_int(raw, "num_experts_per_tok") <= _positive_int(raw, "n_routed_experts"),
+             "num_experts_per_tok exceeds n_routed_experts")
+    _require(h % 32 == 0 and _positive_int(raw, "intermediate_size") % 32 == 0,
+             "hidden_size and intermediate_size must be whole 32-element expert blocks")
+    _require(_positive_int(raw, "rel_extent") <= window, "rel_extent exceeds sliding_window_size")
+    _require(0 in local, "layer 0 must be a sliding-attention layer")
     return {
         "architectures": [TEXT_ARCHITECTURE],
         "model_type": "inkling2_loop_text",
@@ -116,9 +137,9 @@ def text_config(source: Mapping, expert_formats: list[str]) -> dict:
         "sliding_window": window,
         "relative_dim": _positive_int(raw, "d_rel"),
         "relative_extent": _positive_int(raw, "rel_extent"),
-        "qk_clip_threshold": _number(raw, "qk_l2_clip_threshold"),
-        "relative_clip_threshold": _number(raw, "rel_l2_clip_threshold"),
-        "log_scaling_alpha": _number(raw, "log_scaling_alpha"),
+        "qk_clip_threshold": _positive_f32(raw, "qk_l2_clip_threshold"),
+        "relative_clip_threshold": _positive_f32(raw, "rel_l2_clip_threshold"),
+        "log_scaling_alpha": _positive_f32(raw, "log_scaling_alpha"),
         "log_scaling_floor": _positive_int(raw, "log_scaling_n_floor"),
         "conv_kernel_size": _positive_int(raw, "sconv_kernel_size"),
         "attention_residual_block": block,
@@ -127,12 +148,12 @@ def text_config(source: Mapping, expert_formats: list[str]) -> dict:
         "num_experts": _positive_int(raw, "n_routed_experts"),
         "num_experts_per_tok": _positive_int(raw, "num_experts_per_tok"),
         "moe_intermediate_size": _positive_int(raw, "intermediate_size"),
-        "route_scale": _number(raw, "route_scale"),
-        "gate_softcap": _number(raw, "mlp_gate_softcap"),
-        "up_softcap": _number(raw, "mlp_up_softcap"),
+        "route_scale": _positive_f32(raw, "route_scale"),
+        "gate_softcap": _positive_f32(raw, "mlp_gate_softcap"),
+        "up_softcap": _positive_f32(raw, "mlp_up_softcap"),
         "expert_formats": list(expert_formats),
-        "final_logit_softcapping": _number(raw, "final_logit_softcapping"),
-        "rms_norm_eps": _number(raw, "rms_norm_eps"),
+        "final_logit_softcapping": _positive_f32(raw, "final_logit_softcapping"),
+        "rms_norm_eps": _positive_f32(raw, "rms_norm_eps"),
         "max_position_embeddings": _positive_int(raw, "model_max_length"),
         "eos_token_id": source.get("eos_token_id"),
     }
@@ -154,6 +175,9 @@ def dspark_config(source: Mapping, text: Mapping) -> dict:
     _require(isinstance(targets, list) and len(targets) >= 2 and all(type(v) is int for v in targets)
              and targets[-1] == visits and all(0 <= v < visits for v in targets[:-1]),
              "mtp_config.target_layer_ids must be visit inputs and then the final state")
+    heads, kv_heads = _positive_int(raw, "num_attention_heads"), _positive_int(raw, "num_key_value_heads")
+    _require(heads % kv_heads == 0, "mtp_config: num_attention_heads must be a multiple of num_key_value_heads")
+    _require(_positive_int(raw, "block_size") >= 2, "mtp_config.block_size must be at least 2")
     return {
         "architectures": [DSPARK_ARCHITECTURE],
         "hidden_size": raw["hidden_size"],
@@ -164,8 +188,8 @@ def dspark_config(source: Mapping, text: Mapping) -> dict:
         "intermediate_size": _positive_int(raw, "intermediate_size"),
         "layer_types": ["sliding_attention" if i in local else "full_attention" for i in range(layers)],
         "sliding_window": _positive_int(raw, "sliding_window_size"),
-        "rope_theta": _number(raw, "rope_theta"),
-        "rms_norm_eps": _number(raw, "rms_norm_eps"),
+        "rope_theta": _positive_f32(raw, "rope_theta"),
+        "rms_norm_eps": _positive_f32(raw, "rms_norm_eps"),
         "block_size": _positive_int(raw, "block_size"),
         "markov_rank": _positive_int(raw, "markov_rank"),
         # Inputs of these visits (0-based over the 48 visits of a forward), then the final state.
@@ -262,6 +286,11 @@ def dflash2_config(raw: Mapping, target: Mapping) -> dict:
     out = {key: _positive_int(draft, key) for key in ("block_size", "conv_kernel_size", "conv_group_size",
                                                        "selector_rank", "selector_top_k")}
     _require(target["hidden_size"] % out["conv_group_size"] == 0, "dflash2: the hidden width must split into conv groups")
+    _require(out["block_size"] >= 2, "dflash2.block_size must be at least 2")
+    # The engine's selector applies a softcap only after its correction (require_dflash2_kernel_geometry): a nonzero
+    # one on the candidates' logits (the default order) is not built, so the companion would not load.
+    _require(not softcap or mode == "after_correction",
+             "dflash2: a nonzero final_logit_softcapping needs selector_softcap_mode after_correction")
     out |= {"target_layer_ids": list(taps), "mask_token_id": mask,
             "final_logit_softcapping": float(softcap or 0.0), "selector_softcap_mode": mode}
     return {
@@ -274,7 +303,7 @@ def dflash2_config(raw: Mapping, target: Mapping) -> dict:
         "head_dim": head_dim,
         "num_hidden_layers": layers,
         "max_position_embeddings": _positive_int(raw, "max_position_embeddings"),
-        "rms_norm_eps": _number(raw, "rms_norm_eps"),
+        "rms_norm_eps": _positive_f32(raw, "rms_norm_eps"),
         "rope_parameters": {"rope_theta": float(theta)},
         "layer_types": list(kinds),
         "sliding_window": _positive_int(raw, "sliding_window"),
@@ -324,11 +353,16 @@ def vision_config(source: Mapping, text: Mapping) -> dict:
     if rope is not None:
         _require(isinstance(rope, Mapping) and rope.get("rope_type", "axial") == "axial", "vision rope must be axial")
         if "rope_theta" in rope:
-            theta = _number(rope, "rope_theta")
+            theta = _positive_f32(rope, "rope_theta")
     hidden, heads = _positive_int(raw, "hidden_size"), _positive_int(raw, "num_attention_heads")
     intermediate = hidden * _number(raw, "mlp_ratio")
     _require(intermediate == int(intermediate) and intermediate > 0, "vision MLP width must be a positive integer")
     _require(hidden % heads == 0 and (hidden // heads) % 4 == 0, "vision heads must split the width into 4k features")
+    # The tower's Ops cover 16 heads of 64 (the packed attention's D64 profile) and even MLP and projector widths
+    # (src/models/inkling2/config.cpp vision).
+    _require(heads == 16 and hidden == 16 * 64, "the vision tower must have 16 heads of 64 features")
+    _require(int(intermediate) % 2 == 0 and _positive_int(raw, "projection_hidden_dim") % 2 == 0,
+             "the vision MLP and projector widths must be even")
     return {
         "architectures": [VISION_ARCHITECTURE],
         "model_type": "inkling2_vision",
@@ -341,7 +375,7 @@ def vision_config(source: Mapping, text: Mapping) -> dict:
         "position_grid": _positive_int(raw, "posemb_grid_size"),
         "projection_hidden_size": _positive_int(raw, "projection_hidden_dim"),
         "output_size": text["hidden_size"],
-        "layer_norm_eps": _number(raw, "layer_norm_eps"),
+        "layer_norm_eps": _positive_f32(raw, "layer_norm_eps"),
         "rope_theta": theta,
         "image_token": IMAGE_TOKEN,
         "image_start_token": IMAGE_START_TOKEN,

@@ -14,6 +14,7 @@ production's file when there is one.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 import urllib.error
@@ -124,6 +125,8 @@ class Engine:
 
     def start(self) -> None:
         self.stop()
+        if self.proc is not None:  # the previous engine is still running: no second one beside it
+            raise EngineError(f"the previous engine (process {self.proc.pid}) did not stop; not starting another")
         self.seed_expert_state()
         self.port = PU.free_port()
         self.proc = PU.start(self.argv(), self.log_path)
@@ -137,7 +140,9 @@ class Engine:
             # command line names.
             write_json(self.run.sub("engines") / f"{self.proc.pid}.json",
                        {"pid": self.proc.pid, "executable": str(Path(self.run.serve_binary).resolve()),
-                        "purpose": self.purpose})
+                        "purpose": self.purpose,
+                        # The launcher ends the process by id only while it still started at this time.
+                        "started": PU.process_start_stamp(self.proc.pid) or 0})
             deadline = time.monotonic() + self.boot_timeout_s
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
@@ -157,8 +162,9 @@ class Engine:
     def stop(self) -> None:
         if self.proc is not None:
             # An engine that did not exit keeps its run/engines record, which names it for whatever ends it later.
-            if PU.stop(self.proc):
-                (self.run.dir / "engines" / f"{self.proc.pid}.json").unlink(missing_ok=True)
+            if not PU.stop(self.proc):
+                return  # still running: keep the handle, so a second stop reaches it and start() refuses
+            (self.run.dir / "engines" / f"{self.proc.pid}.json").unlink(missing_ok=True)
         self.proc = None
 
     def tail(self, n: int = 15) -> str:
@@ -200,10 +206,23 @@ class Engine:
                                       "continuation": self.answer_opener + continuation, "top_k": top_k})
         self._check_rendering(out, enable_thinking)
         positions = (out.get("positions") or [])[self.answer_offset:]
-        if not positions or len(positions[0].get("top_logprobs") or []) != top_k:
-            raise EngineError(f"/v1/score returned {len(positions)} answer position(s) / a top_logprobs width other "
-                              f"than {top_k}")
-        return [{int(t["token_id"]): float(t["logprob"]) for t in p["top_logprobs"]} for p in positions]
+        if not positions:
+            raise EngineError("/v1/score returned no answer position")
+        result = []
+        for index, p in enumerate(positions):  # every position, not only the first: KL compares whole supports
+            entries = p.get("top_logprobs") or []
+            if len(entries) != top_k:
+                raise EngineError(f"/v1/score answer position {index} has {len(entries)} top_logprobs, not {top_k}")
+            support: dict[int, float] = {}
+            for t in entries:
+                token, logprob = t.get("token_id"), t.get("logprob")
+                if type(token) is not int or isinstance(logprob, bool) or not isinstance(logprob, (int, float)) \
+                        or not math.isfinite(logprob) or logprob > 1e-6 or token in support:
+                    raise EngineError(f"/v1/score answer position {index}: a repeated token id, or a log-probability "
+                                      f"that is not a finite number <= 0 ({t!r})")
+                support[token] = float(logprob)
+            result.append(support)
+        return result
 
     def hidden_states(self, prompt: str):
         """POST /v1/score with hidden_states (a --causal-scoring engine): every layer's hidden state at the last token
@@ -218,7 +237,12 @@ class Engine:
         rows = out.get("hidden_states")
         if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
             raise EngineError("/v1/score returned no hidden states, or rows of unequal width")
-        return np.asarray(rows, dtype=np.float32), int(out["usage"]["prompt_tokens"])
+        if not all(type(v) in (int, float) for row in rows for v in row):  # a null is not a number (it casts to NaN)
+            raise EngineError("/v1/score hidden states hold a value that is not a number")
+        states = np.asarray(rows, dtype=np.float32)
+        if not np.isfinite(states).all():
+            raise EngineError("/v1/score hidden states are not finite as FP32")
+        return states, int(out["usage"]["prompt_tokens"])
 
     @staticmethod
     def _check_rendering(out: dict, enable_thinking: bool) -> None:

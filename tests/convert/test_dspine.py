@@ -1,5 +1,7 @@
 """The DSpine drafter's conversion (tools/convert/dspine.py): its stored config and its derived sender table."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -58,6 +60,11 @@ class _Store:
     def has(self, name):
         return name in self.tensors
 
+    def describe(self, name):
+        tensor = self.tensors[name]
+        dtype = {torch.int64: "I64", torch.float32: "F32", torch.bfloat16: "BF16"}[tensor.dtype]
+        return SimpleNamespace(shape=tuple(tensor.shape), dtype=dtype)
+
     def read_flat(self, name):
         return self.tensors[name].reshape(-1)
 
@@ -110,3 +117,96 @@ def test_sender_table_is_the_rounded_fp64_product_of_bf16_codes():
     # Each row is its own code's: the chunking changes nothing.
     assert torch.equal(dspine.sender_table(codebook, predecessor, value, 1e-6).view(torch.int16),
                        table.view(torch.int16))
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(num_hidden_layers=5.0),
+    lambda r: r["dflash_config"]["selected_prefix_last_write_refine"].update(version=1.9),
+    lambda r: r["dflash_config"]["selected_prefix_last_write_refine"].update(head_topk=16.9),
+    lambda r: r["dflash_config"]["selected_prefix_last_write_refine"].update(head_topk=True),
+    lambda r: r["code_bridge_second_pass"].update(first_exact=4.9),
+    lambda r: r["code_bridge_second_pass"].update(head_topk=16.5),
+], ids=["layers", "version", "width", "bool", "exact", "second"])
+def test_integral_metadata_is_refused_not_truncated(change):
+    raw = _raw()
+    change(raw)
+    with pytest.raises(ValueError, match="must be an integer"):
+        dspine.component_config(raw)
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r["dflash_config"]["selected_prefix_code_bridge"].update(eps=0.0),
+    lambda r: r["dflash_config"]["selected_prefix_code_bridge"].update(eps=-1e-6),
+    lambda r: r["dflash_config"]["selected_prefix_code_bridge"].update(eps=1e-50),
+    lambda r: r["dflash_config"]["selected_prefix_code_bridge"].update(eps=1e50),
+    lambda r: r["dflash_config"]["selected_prefix_last_write_refine"].update(head_topk=8),
+    lambda r: r["code_bridge_second_pass"].update(head_topk=8),
+], ids=["zero", "negative", "underflow", "overflow", "width8", "second8"])
+def test_settings_the_engine_refuses_are_refused_before_the_sender_table_is_computed(change):
+    raw = _raw()
+    change(raw)
+    with pytest.raises(ValueError, match="DSpine drafter"):
+        dspine.component_config(raw)
+
+
+def test_a_version_tensor_is_one_integer_element():
+    for changes in (
+        {"draft_block_causal_version": torch.tensor([1.9, 999.0])},
+        {"draft_block_causal_version": torch.tensor([1.0])},
+        {"draft_block_causal_version": torch.tensor([1, 999], dtype=torch.int64)},
+    ):
+        with pytest.raises(ValueError, match="one integer element"):
+            dspine.check_bridge_tensors(_bridge(**changes))
+    dspine.check_bridge_tensors(_bridge(draft_block_causal_version=torch.tensor([1], dtype=torch.int64)))
+
+
+def _tiny_drafter(**shapes):
+    """A DSpine checkpoint at tiny widths: only what build_model reads eagerly (the layer tensors are lazy sources)."""
+    raw = _raw()
+    raw.update(hidden_size=8, intermediate_size=16, num_attention_heads=2, num_key_value_heads=1, head_dim=4,
+               vocab_size=6, num_target_layers=8)
+    raw["dflash_config"].update(mask_token_id=5, target_layer_ids=[1, 3])
+    raw["dflash_config"]["selected_prefix_code_bridge"].update(code_size=8, rank=4)
+    rank, code, h, layers, vocab = 4, 8, 8, 5, 6
+    prefix = "selected_prefix_bridge."
+    tensors = {prefix + n: torch.zeros(2, dtype=torch.bfloat16) for n in dspine._BRIDGE_READ}
+    for name in dspine._BRIDGE_VERSIONS:
+        tensors[prefix + name] = torch.tensor(1, dtype=torch.int64)
+    for name in dspine._MODEL_VERSIONS:
+        tensors[name] = torch.tensor(1, dtype=torch.int64)
+    tensors.update({
+        prefix + "gate.weight": torch.zeros(rank, code, dtype=torch.bfloat16),
+        prefix + "predecessor_gate.weight": torch.zeros(rank, code, dtype=torch.bfloat16),
+        prefix + "prev.weight": torch.zeros(rank, code, dtype=torch.bfloat16),
+        prefix + "codebook": torch.randn(vocab, code).to(torch.bfloat16),
+        prefix + "early_read_weights": torch.zeros(layers - 1, code, h, dtype=torch.bfloat16),
+        prefix + "feature_write_weights": torch.zeros(layers, h, rank, dtype=torch.bfloat16),
+    })
+    tensors.update(shapes)
+    store = _Store(tensors)
+    store.config, store.path = raw, "tiny"
+    return store
+
+
+def test_bridge_planes_must_each_have_the_declared_rank_and_width():
+    from tools.convert.model import Model  # noqa: F401
+
+    dspine.build_model(_tiny_drafter())
+    prefix = "selected_prefix_bridge."
+    # Row counts (2, 1, 3) of gate, predecessor and value sum to the 3 x rank rows the combined shape needs.
+    bad = {prefix + "gate.weight": torch.zeros(2, 8, dtype=torch.bfloat16),
+           prefix + "predecessor_gate.weight": torch.zeros(1, 8, dtype=torch.bfloat16),
+           prefix + "prev.weight": torch.zeros(9, 8, dtype=torch.bfloat16)}
+    with pytest.raises(ValueError, match="not \\[rank"):
+        dspine.build_model(_tiny_drafter(**bad))
+    with pytest.raises(ValueError, match="codebook"):
+        dspine.build_model(_tiny_drafter(**{prefix + "codebook": torch.zeros(5, 8, dtype=torch.bfloat16)}))
+
+
+def test_a_derived_table_cannot_take_another_checkpoint_as_its_source():
+    store = _tiny_drafter()
+    model = dspine.build_model(store)
+    parameter = model.parameters["dspine/bridge/sender_table"]
+    assert parameter.source_factory(store) is parameter.source
+    with pytest.raises(ValueError, match="derived table is computed from its own checkpoint"):
+        parameter.source_factory(_tiny_drafter())

@@ -80,3 +80,17 @@ def test_another_block_count_is_refused(tmp_path, block_count, nextn):
     rows = _gguf(tmp_path / "model.gguf", block_count, nextn)
     with GgufStore([tmp_path / "model.gguf"]) as store, pytest.raises(ValueError, match="block_count"):
         _metadata_checks(store, CONFIG, rows)
+
+
+def test_gdn_a_must_be_finite_and_not_positive():
+    import pytest
+    import torch
+
+    from tools.convert.qwen4_gguf import decay_source
+    from tools.convert.sources.logical import array_source
+
+    ok = decay_source(array_source(torch.tensor([-1.5, -0.0, 0.0], dtype=torch.float64), "a"))
+    assert ok.values().tolist() == [-1.5, -0.0, 0.0]
+    for bad in (0.25, float("inf"), float("nan"), float("-inf")):
+        with pytest.raises(ValueError, match="finite and not positive"):
+            decay_source(array_source(torch.tensor([-1.0, bad], dtype=torch.float64), "a")).values()

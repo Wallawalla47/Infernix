@@ -43,6 +43,25 @@ def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
     return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
 
 
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    """JSON object pairs, refusing a repeated member (the last one would silently decide which tensor is meant)."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate member {key!r}")
+        result[key] = value
+    return result
+
+
+def _load_json(text: str | bytes, where: Path) -> object:
+    try:
+        return json.loads(text, object_pairs_hook=_unique_members)
+    except ValueError as error:
+        if "duplicate member" in str(error):
+            raise ValueError(f"{where}: {error}") from error
+        raise
+
+
 class SafetensorsSource:
     """Read bounded flat regions; retain only a small set of file descriptors."""
 
@@ -57,6 +76,8 @@ class SafetensorsSource:
         self._identities: dict[Path, tuple[int, int, int, int]] = {}
         self._fds: OrderedDict[Path, int] = OrderedDict()
         self.bytes_read = 0
+        # The shards of a relative path are opened later, lazily: anchor them where the index was read.
+        self._anchor = Path.cwd()
         # Parallel conversion workers share this source. Protect the
         # mutable header/FD caches and keep an FD alive across pread().
         self._read_lock = threading.RLock()
@@ -70,7 +91,7 @@ class SafetensorsSource:
                 else self.root / "model.safetensors.index.json"
             )
             if index.is_file():
-                data = json.loads(index.read_text(encoding="utf-8"))
+                data = _load_json(index.read_text(encoding="utf-8"), index)
                 self.weight_map = {
                     name: index.parent / file
                     for name, file in data["weight_map"].items()
@@ -98,10 +119,14 @@ class SafetensorsSource:
                 else:
                     raise FileNotFoundError(self.path)
 
+    def _open_path(self, file: Path) -> Path:
+        """The shard's path anchored at construction (an absolute path is unchanged)."""
+        return self._anchor / file
+
     def _header(self, file: Path) -> dict[str, TensorInfo]:
         if file in self._headers:
             return self._headers[file]
-        with file.open("rb") as stream:
+        with self._open_path(file).open("rb") as stream:
             prefix = stream.read(8)
             if len(prefix) != 8:
                 raise ValueError(f"{file}: truncated safetensors header")
@@ -110,7 +135,7 @@ class SafetensorsSource:
             file_bytes = status.st_size
             if length > file_bytes - 8:
                 raise ValueError(f"{file}: safetensors header exceeds file")
-            data = json.loads(stream.read(length))
+            data = _load_json(stream.read(length), file)
         result = {}
         for name, item in data.items():
             if name == "__metadata__":
@@ -145,7 +170,7 @@ class SafetensorsSource:
             _, fd = self._fds.popitem(last=False)
             discard_cached_pages(fd)
             os.close(fd)
-        fd = os.open(path, os.O_RDONLY | O_BINARY)
+        fd = os.open(self._open_path(path), os.O_RDONLY | O_BINARY)
         # Offsets come from the header parsed on one shard; refuse a replaced file.
         if _identity(os.fstat(fd)) != self._identities[path]:
             os.close(fd)

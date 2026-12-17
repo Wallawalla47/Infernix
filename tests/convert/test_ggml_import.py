@@ -443,3 +443,53 @@ def test_expert_bank_import_is_verbatim(tmp_path):
                     + down.reshape(experts, -1)[e].tobytes())
         assert record[: g.record_bytes] == expected
         assert record[g.record_bytes :] == bytes(g.record_stride - g.record_bytes)
+
+
+def _q8_gguf(path, codes, scales, rows, k):
+    raw = np.concatenate([scales.view(np.uint8).reshape(rows, k // 32, 2), codes.view(np.uint8)], axis=2)
+    writer = gguf.GGUFWriter(str(path), "test")
+    writer.add_tensor("w", raw.reshape(rows, k // 32 * 34), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def test_moving_value_head_columns_keeps_the_row_split_padding(tmp_path):
+    """K = 192 is 6 blocks of 32 but 8 groups in the row-split layout (whole 128 units): the two padding groups stay
+    last, the six logical ones move."""
+
+    from tools.convert.sources.gguf_logical import ggml_matrix, value_head_columns, value_head_slots
+
+    rng = np.random.default_rng(21)
+    rows, heads, key_heads, width = 3, 6, 2, 32
+    k = heads * width
+    codes = rng.integers(-127, 128, size=(rows, k // 32, 32), dtype=np.int8)
+    scales = rng.uniform(1e-3, 1.0, size=(rows, k // 32)).astype(np.float16)
+    _q8_gguf(tmp_path / "q8.gguf", codes, scales, rows, k)
+    order = value_head_slots(heads, key_heads)
+    assert order != list(range(heads))
+    with GgufStore([tmp_path / "q8.gguf"]) as store:
+        moved = value_head_columns(ggml_matrix(store, "w", (rows, k)), heads, width, key_heads).read_encoded(0, rows)
+    assert tuple(moved.codes.shape) == (rows, 8, 32) and tuple(moved.scales.shape) == (rows, 8)
+    assert all(np.array_equal(moved.codes[:, h, :].numpy(), codes[:, g, :]) for h, g in enumerate(order))
+    assert all(np.array_equal(moved.scales[:, h].numpy(), scales[:, g]) for h, g in enumerate(order))
+    assert not moved.codes[:, 6:].any() and not moved.scales[:, 6:].any()
+
+
+def test_a_q8_0_block_with_a_nonfinite_scale_is_refused(tmp_path):
+    from tools.convert.sources.gguf_logical import ggml_matrix
+
+    rows, k = 2, 64
+    codes = np.ones((rows, k // 32, 32), dtype=np.int8)
+    for bad in (np.float16("nan"), np.float16("inf"), -np.float16("inf")):
+        scales = np.full((rows, k // 32), 0.5, dtype=np.float16)
+        scales[1, 1] = bad
+        _q8_gguf(tmp_path / "bad.gguf", codes, scales, rows, k)
+        with GgufStore([tmp_path / "bad.gguf"]) as store:
+            source = ggml_matrix(store, "w", (rows, k))
+            source.read_encoded(0, 1)  # the finite row reads
+            with pytest.raises(ValueError, match="not finite"):
+                source.read_encoded(0, rows)
+            with pytest.raises(ValueError, match="not finite"):
+                source.values(0, rows * k)

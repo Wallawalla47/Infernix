@@ -241,3 +241,13 @@ def test_mse_cuda_matches_cpu(format: str) -> None:
     assert cuda.codes.device.type == "cuda" and cuda.scales.device.type == "cuda"
     assert torch.equal(cuda.codes.cpu(), cpu.codes)
     assert torch.equal(cuda.scales.cpu().view(torch.int16), cpu.scales.view(torch.int16))
+
+
+def test_q2_mse_uses_a_signed_scale_when_the_positive_scale_overflows_binary16():
+    for sign in (1.0, -1.0):
+        weight = torch.zeros(1, 64)
+        weight[0, 5] = sign * 70000.0
+        quantized = quantize_matrix_mse(weight, "q2_g64_fp16", device="cpu")
+        value = (quantized.codes.double() * quantized.scales.double().unsqueeze(-1)).reshape(1, -1)[:, :64]
+        assert abs(float(value[0, 5]) - sign * 70000.0) <= 16.0
+        assert not value[0, :5].any() and not value[0, 6:].any()

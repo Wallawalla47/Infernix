@@ -291,6 +291,13 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // The "cold" rows walk the records round-robin with no eviction: they are cold only while the whole set is far
+    // larger than the last-level cache (the default 256 records are 708 MB); a smaller set would label cache hits cold.
+    if (static_cast<std::size_t>(o.experts) * moe::kRecordBytes < (std::size_t{256} << 20)) {
+        std::fprintf(stderr, "--experts %d is %.0f MB of records: cold rows need at least 256 MB (more than any LLC)\n",
+                     o.experts, static_cast<double>(o.experts) * moe::kRecordBytes / 1e6);
+        return 2;
+    }
     const int hw = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
     if (o.threads.empty()) {
         for (int t = 1; t < hw; t *= 2) { o.threads.push_back(t); }

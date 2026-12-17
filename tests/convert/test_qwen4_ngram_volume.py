@@ -311,6 +311,50 @@ def test_writer_never_removes_a_file_it_did_not_create_nor_overwrites_a_volume(t
     assert racing.read_bytes() == b"the winner" and not list(tmp_path.glob("race.ngram.*"))
 
 
+def test_an_fp8_volume_recorded_with_another_scale_is_not_reused(tmp_path):
+    from tools.convert.qwen4 import NGRAM_SCALE, NGRAM_SCALE_OFFSET
+
+    table = _fp8_table(tmp_path, 21, (40, 9))
+    volume = tmp_path / "scaled.ngram"
+    write_ngram_volume(table, volume, bytes(range(16)))
+    data = bytearray(volume.read_bytes())
+    NGRAM_SCALE.pack_into(data, NGRAM_SCALE_OFFSET, 0x4000)  # BF16 2.0: the same codes mean other values
+    volume.write_bytes(data)
+    with pytest.raises(ValueError, match="recorded scale differs"):
+        read_ngram_volume_id(table, volume)
+    NGRAM_SCALE.pack_into(data, NGRAM_SCALE_OFFSET, 0)  # a volume written before the header held a scale
+    volume.write_bytes(data)
+    assert read_ngram_volume_id(table, volume) == bytes(range(16))
+
+
+@pytest.mark.parametrize("scale", [float("inf"), 0.0, -1.0, 2.0**-130, float("nan")])
+def test_an_fp8_scale_must_be_positive_finite_and_normal(tmp_path, scale):
+    words = torch.zeros(5, ROW_BYTES, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    tensors = {NAME + "shard_0.weight": words, NAME + "shard_1.weight": words.clone(),
+               NAME + "weight_scale": torch.tensor([scale], dtype=torch.float32)}
+    table = NgramTable(_save(tmp_path, "bad", tensors), PREFIX, CONFIG, 10)
+    with pytest.raises(ValueError, match="scale"):
+        table.scale()
+
+
+def test_a_staging_file_that_cannot_be_removed_after_publication_does_not_fail_the_write(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    table = _fp8_table(tmp_path, 22, (30, 7))
+    volume = tmp_path / "kept.ngram"
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name.startswith("kept.ngram.") and self.name.endswith(".tmp"):
+            raise PermissionError("locked")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    write_ngram_volume(table, volume, bytes(range(16)))
+    assert read_ngram_volume_id(table, volume) == bytes(range(16))
+    assert "was not removed" in capsys.readouterr().err
+
+
 def test_an_nvfp4_table_refuses_fp8_scales_and_bf16_volumes(tmp_path):
     table = _nvfp4_table(tmp_path, "nvfp4", 14, (20, 5))
     with pytest.raises(ValueError, match="not an FP8 scale"):

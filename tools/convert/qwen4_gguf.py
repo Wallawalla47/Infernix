@@ -49,7 +49,7 @@ from .qwen3_5 import vision_config
 from .resources import load_resources
 from .sources.gguf_logical import ggml_or_plain, head_rows, permute_vector, plain, value_head_columns
 from .sources.gguf_raw import GgufStore
-from .sources.logical import select_rows, transpose_source
+from .sources.logical import LogicalSource, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource
 
 NGRAM_TABLE = "per_layer_token_embd.weight"
@@ -59,6 +59,19 @@ NGRAM_ROW_FORMATS = {20: "iq4_nl", 8: "q8_0"}
 
 
 # ---------------------------------------------------------------------------- expert banks
+
+
+def decay_source(source: LogicalSource) -> LogicalSource:
+    """GDN's A = -exp(A_log), stored directly (gdn_a: direct): finite and not positive. A positive A turns the state's
+    decay into growth; zero (a very negative A_log's exp underflowing the other way) keeps its documented meaning."""
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        values = source.values(begin, end)
+        if not bool(torch.isfinite(values).all()) or bool((values > 0).any()):
+            raise ValueError(f"{source.label}: GDN A must be finite and not positive (A = -exp(A_log))")
+        return values
+
+    return LogicalSource(source.shape, source.label, read)
 
 
 def _type_name(known, ggml_id: int) -> str:
@@ -254,7 +267,7 @@ class _Builder:
         self.add(p + "z", head_rows(ggml_or_plain(self.store, blk + "attn_gate.weight", (vg, h)), nv, dv, nk), inputs=inputs)
         for role, tensor in (("a_projection", "ssm_alpha.weight"), ("b_projection", "ssm_beta.weight")):
             self.add(p + role, head_rows(ggml_or_plain(self.store, blk + tensor, (nv, h)), nv, 1, nk), inputs=inputs)
-        self.add(p + "a", permute_vector(plain(self.store, blk + "ssm_a", (nv,), bf16_exact=False), nv, nk), direct="fp32")
+        self.add(p + "a", permute_vector(decay_source(plain(self.store, blk + "ssm_a", (nv,), bf16_exact=False)), nv, nk), direct="fp32")
         self.add(p + "dt_bias", permute_vector(plain(self.store, blk + "ssm_dt.bias", (nv,), bf16_exact=False), nv, nk),
                  direct="fp32")
         conv = plain(self.store, blk + "ssm_conv1d.weight", (channels, taps))

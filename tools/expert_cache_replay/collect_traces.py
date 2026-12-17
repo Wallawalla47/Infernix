@@ -32,10 +32,13 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from . import calibrated_order as co
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 MANIFEST = REPOSITORY / 'examples' / 'cli' / 'manifest.json'
@@ -89,6 +92,14 @@ def agent_tasks(plan_path, max_new):
     return tasks
 
 
+def require_free_port(port):
+    """Refuses a port something already listens on: a healthy answer there would not be the server we start."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(2)
+        if probe.connect_ex(('127.0.0.1', port)) == 0:
+            raise RuntimeError(f'port {port} is already in use; the calibration requests would go to that server')
+
+
 def wait_ready(process, port):
     deadline = time.monotonic() + STARTUP_TIMEOUT_S
     while time.monotonic() < deadline:
@@ -98,6 +109,8 @@ def wait_ready(process, port):
             connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
             connection.request('GET', '/health')
             if connection.getresponse().status == 200:
+                if process.poll() is not None:  # the answer was not ours: the child died while something else listened
+                    raise RuntimeError(f'infernix-serve exited with status {process.returncode} during startup')
                 return
         except OSError:
             pass
@@ -133,13 +146,52 @@ def stop(process):
         raise RuntimeError('infernix-serve did not stop; the trace may be incomplete')
 
 
+def split_windows_command_line(text):
+    """Windows command-line rules (CommandLineToArgvW / the C runtime): arguments split at unquoted spaces or tabs;
+    backslashes are literal unless they precede a double quote, where 2n of them give n and toggle the quote, and
+    2n+1 give n and a literal quote."""
+    args, current, started, quoted, i = [], [], False, False, 0
+    while i < len(text):
+        c = text[i]
+        if c == '\\':
+            j = i
+            while j < len(text) and text[j] == '\\':
+                j += 1
+            count = j - i
+            if j < len(text) and text[j] == '"':
+                current.append('\\' * (count // 2))
+                if count % 2:
+                    current.append('"')
+                else:
+                    quoted = not quoted
+                j += 1
+            else:
+                current.append('\\' * count)
+            started, i = True, j
+            continue
+        if c == '"':
+            quoted, started = not quoted, True
+        elif c in ' \t' and not quoted:
+            if started:
+                args.append(''.join(current))
+                current, started = [], False
+        else:
+            current.append(c)
+            started = True
+        i += 1
+    if quoted:
+        raise ValueError('no closing quotation')
+    if started:
+        args.append(''.join(current))
+    return args
+
+
 def split_flags(text):
-    """Option text as arguments: POSIX rules, but on Windows backslashes stay (paths) and the quotes around a value
-    with spaces are taken off, as a shell would (shlex's non-POSIX mode keeps them in the token)."""
+    """Option text as arguments: POSIX rules, except on Windows the command-line rules of the platform (a path's
+    backslashes stay, quotes group a value with spaces, \\" is a quote)."""
     if os.name != 'nt':
         return shlex.split(text)
-    return [token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in '"\'' else token
-            for token in shlex.split(text, posix=False)]
+    return split_windows_command_line(text)
 
 
 def run_arm(args, arm, flags, tasks):
@@ -150,6 +202,8 @@ def run_arm(args, arm, flags, tasks):
         split_flags(args.serve_flags)
     print(f'[{arm}] {" ".join(command)}', flush=True)
     creation = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+    require_free_port(args.port)
+    trace.unlink(missing_ok=True)  # a trace from an earlier run must not stand in for this one
     with open(out / f'{arm}.log', 'wb') as log, open(out / f'{arm}.requests.jsonl', 'w', encoding='utf-8') as rows:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, creationflags=creation)
         try:
@@ -168,7 +222,13 @@ def run_arm(args, arm, flags, tasks):
                       f'{row["completion_tokens"]} generated tokens in {row["seconds"]} s', flush=True)
         finally:
             stop(process)
-    if not trace.exists() or trace.stat().st_size <= 64:
+    if not trace.exists():
+        raise RuntimeError(f'{trace}: no trace was written')
+    try:  # the trace must parse completely and hold execution rounds (not only graph records or a header)
+        traced = sum(1 for _ in co.iter_rounds(trace, 0))
+    except ValueError as error:
+        raise RuntimeError(f'{trace}: {error}') from error
+    if traced == 0:
         raise RuntimeError(f'{trace}: no rounds were traced')
     print(f'[{arm}] wrote {trace} ({trace.stat().st_size >> 20} MiB)', flush=True)
 

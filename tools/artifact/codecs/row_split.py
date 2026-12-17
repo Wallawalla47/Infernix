@@ -124,6 +124,11 @@ def encode_row_split(
         raise TypeError(f"scales must be float16 with shape {expected_scales}")
     if codes.device != scales.device:
         raise ValueError("codes and scales must be on the same device")
+    if spec.bits < 8 and codes.numel():
+        # Packing keeps the low bits: +8 in a signed 4-bit code would store -8 and decode as another weight.
+        low, high = -(1 << (spec.bits - 1)), (1 << (spec.bits - 1)) - 1
+        if int(codes.min()) < low or int(codes.max()) > high:
+            raise ValueError(f"{spec.name} codes must lie in [{low},{high}]")
     grouped = codes.reshape(-1, spec.group_size)
     base, high = _pack_codes(grouped, spec)
     planes = RowPlanes(

@@ -28,7 +28,9 @@ class Artifact:
     """Own file handles; opening the entry does not open unused continuation files."""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        # Continuation files are found beside the entry later; anchor a relative entry now, without normalizing
+        # it (".." beside a symbolic link must keep naming the directory the OS resolves).
+        self.path = Path(os.path.join(os.getcwd(), path))
         self._fds: dict[int, int] = {}
         self._validated: set[str] = set()
         try:
@@ -178,8 +180,10 @@ class Artifact:
 
     def close(self) -> None:
         for fd in self._fds.values():
-            discard_cached_pages(fd)
-            os.close(fd)
+            try:
+                discard_cached_pages(fd)
+            finally:
+                os.close(fd)
         self._fds.clear()
 
     def __enter__(self) -> Artifact:

@@ -187,7 +187,8 @@ def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
 def bf16_from_float64(values: torch.Tensor) -> torch.Tensor:
     """Round binary64 values to BF16 once, to nearest even. PyTorch's conversion passes through
     binary32, a double rounding that differs at BF16 ties (1 + 2^-8 + 2^-30 becomes 1, not
-    1 + 2^-7). Results below BF16's normal range are refused: no exact source here produces them."""
+    1 + 2^-7). BF16's subnormals (multiples of 2^-133 below 2^-126) are rounded the same way; a nonzero source
+    that would round to zero is refused: no exact source here produces one."""
 
     bits = values.contiguous().view(torch.int64)
     sign = (bits >> 63) & 1
@@ -197,15 +198,19 @@ def bf16_from_float64(values: torch.Tensor) -> torch.Tensor:
     if bool((exponent == 0x7FF).any()):
         raise ValueError("BF16 conversion source holds a non-finite value")
     biased = exponent - 1023 + 127
-    if bool(((biased < 1) & ~zero).any()):
-        raise ValueError("BF16 conversion source holds a value below BF16's normal range")
+    subnormal = (biased < 1) & ~zero
+    # Below the normal range the word is the source in units of 2^-133, rounded to nearest even (scaling by a
+    # power of two is exact; a result of 128 is the smallest normal's word).
+    units = torch.round(values.contiguous().abs() * 2.0**133).to(torch.int64)
+    if bool((subnormal & (units == 0)).any()):
+        raise ValueError("BF16 conversion source holds a value below BF16's subnormal range")
     kept = (biased << 7) | (mantissa >> 45)
     round_bit = (mantissa >> 44) & 1
     sticky = (mantissa & ((1 << 44) - 1)) != 0
     kept = kept + (round_bit & (sticky | (kept & 1)).to(torch.int64))
-    if bool((kept >= 0xFF << 7).any()):
+    if bool(((kept >= 0xFF << 7) & ~subnormal).any()):
         raise ValueError("BF16 conversion source holds a value beyond BF16's range")
-    words = torch.where(zero, 0, kept) | (sign << 15)
+    words = torch.where(subnormal, units, torch.where(zero, 0, kept)) | (sign << 15)
     words = torch.where(words >= 0x8000, words - 0x10000, words)  # the signed 16-bit view of each word
     return words.to(torch.int16).view(torch.bfloat16).reshape(values.shape)
 
@@ -226,9 +231,12 @@ def cast_direct(request: PrepareRequest, *, exact: bool = False) -> PreparedMeth
     def produce(output):
         for begin in range(0, elements, chunk):
             values = request.values(begin, min(elements, begin + chunk))
+            # A floating source compares against the exact bounds -2^31 and 2^31 (both representable): 2^31 - 1
+            # would round up to 2^31 in FP32 or BF16 and let 2^31 through to wrap to INT_MIN.
             if dtype == torch.int32 and (
-                bool((values < -(1 << 31)).any())
-                or bool((values > (1 << 31) - 1).any())
+                bool(((values < -(2.0**31)) | (values >= 2.0**31)).any())
+                if values.is_floating_point()
+                else bool(((values < -(1 << 31)) | (values > (1 << 31) - 1)).any())
             ):
                 raise ValueError(
                     "int32 conversion source is outside the representable range"
@@ -240,6 +248,13 @@ def cast_direct(request: PrepareRequest, *, exact: bool = False) -> PreparedMeth
                 stored = bf16_from_float64(values)
             else:
                 stored = values.to(dtype=dtype)
+            if stored.is_floating_point() and values.is_floating_point():
+                # A finite source must stay finite at the target precision (1e50 is not FP32 infinity).
+                overflow = torch.isfinite(values) & ~torch.isfinite(stored)
+                if bool(overflow.any()):
+                    raise ValueError(
+                        f"{request.target.id}: {int(overflow.sum())} finite {values.dtype} values overflow {request.target.format}"
+                    )
             if exact:
                 wide, source = stored.to(torch.float64), values.to(torch.float64)
                 changed = ~((wide == source) | (wide.isnan() & source.isnan()))

@@ -152,3 +152,16 @@ def test_zero_groups_and_signs(quantize):
     assert words.codes[1].tolist() == [0] * 16
     first = words.codes[0, 8:].tolist()
     assert all(byte == 0x7F for byte in first)  # -6 (0xF) in the low nibble, +6 (0x7) high
+
+
+@pytest.mark.parametrize("shift", [70, -80])
+def test_mse_choice_is_invariant_to_a_common_power_of_two_scale(shift):
+    # Scaling the weights by 2^s and the divisor by 2^-s changes no value of the represented matrix relative to its
+    # scale words: the squared errors overflowed (s > 0) or underflowed (s < 0) in FP32 and collapsed the choice.
+    generator = torch.Generator().manual_seed(4)
+    values = torch.randn(8, 64, generator=generator)
+    divisor = 4.0
+    reference = quantize_nvfp4_mse(values, divisor)
+    scaled = quantize_nvfp4_mse(values * 2.0**shift, divisor * 2.0**-shift)
+    assert torch.equal(scaled.codes, reference.codes) and torch.equal(scaled.scales, reference.scales)
+    assert reference.scales.unique().numel() > 1

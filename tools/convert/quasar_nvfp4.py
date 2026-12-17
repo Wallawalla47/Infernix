@@ -31,7 +31,7 @@ from tools.artifact.schema import ResourceSpec, TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
 from tools.convert.methods import cast_direct, grouped_absmax, import_encoded
-from tools.convert.pipeline import _json_default
+from tools.convert.pipeline import _json_default, publish_report, stage_report
 from tools.convert.proposal import DEFAULT_RANKING, add_official_proposal
 from tools.convert.qwen3_5 import build_model
 from tools.convert.recipe import Recipe
@@ -112,6 +112,15 @@ def apply_quasar_recipe(model, recipe, sources, q8_scope="full") -> None:
         # dflash2 is grafted after preparation, so it is not assigned here.
 
 
+def _ref_objects(ref) -> list[str]:
+    """The object ids a binding or an auxiliary reference names: its whole object or each part's."""
+    if not isinstance(ref, dict):
+        return []
+    if "object" in ref:
+        return [ref["object"]]
+    return [part["object"] for part in ref.get("parts", [])]
+
+
 def _collect_dflash2(official: Artifact) -> dict:
     """Collect the dflash2 objects, bindings, uses and component for a byte-copy graft."""
     bindings: dict = {}
@@ -120,19 +129,16 @@ def _collect_dflash2(official: Artifact) -> dict:
         if not name.startswith("dflash2"):
             continue
         bindings[name] = deepcopy(binding)
-        if isinstance(binding, dict):
-            if "object" in binding:
-                object_ids.add(binding["object"])
-            for part in binding.get("parts", []):
-                object_ids.add(part["object"])
+        object_ids.update(_ref_objects(binding))
     uses = [
         deepcopy(use)
         for use in official.directory.uses
         if use.get("parameter", "").startswith("dflash2")
     ]
     for use in uses:
+        # An auxiliary is a binding too: a whole object or slices (parts) of one.
         for ref in (use.get("auxiliaries") or {}).values():
-            object_ids.add(ref["object"])
+            object_ids.update(_ref_objects(ref))
     component = deepcopy(official.directory.components["dflash2"])
 
     old_ids = sorted(object_ids)
@@ -154,8 +160,8 @@ def _collect_dflash2(official: Artifact) -> dict:
         return binding
 
     for use in uses:
-        for role, ref in (use.get("auxiliaries") or {}).items():
-            ref["object"] = id_map[ref["object"]]
+        for ref in (use.get("auxiliaries") or {}).values():
+            remap(ref)  # slices keep their ranges: only the object ids move
 
     return {
         "specs": specs,
@@ -249,20 +255,18 @@ def main() -> None:
     if args.proposal:
         add_official_proposal(
             recipe, ranking=args.ranking, rows=args.proposal_rows)
+    # One open of the reference serves its head policies, its identity and its payload: the three come from the same
+    # artifact, whatever happens to the file afterwards.
     with Artifact(args.dflash2) as official:
         head_policies = _reference_head_policies(official)
-    _add_dflash2_head_uses(recipe, model.parameters, head_policies)
-    prepared = recipe.prepare(device=args.device, rows_per_chunk=args.rows_per_chunk)
-
-    # Read the grafted dflash2 payload while the reference is still open.
-    dflash2_artifact_id = None
-    with Artifact(args.dflash2) as official:
         dflash2_artifact_id = official.artifact_id.hex()
         graft = _collect_dflash2(official)
         dflash2_data = {
             graft["id_map"][old_id]: official.read_object(old_id)
             for old_id in graft["old_ids"]
         }
+    _add_dflash2_head_uses(recipe, model.parameters, head_policies)
+    prepared = recipe.prepare(device=args.device, rows_per_chunk=args.rows_per_chunk)
 
     resources = [
         ResourceSpec(key, len(value)) for key, value in model.resources.items()
@@ -352,16 +356,11 @@ def main() -> None:
             for i, file in enumerate(writer.directory.files)
         ]
         report["payload_bytes"] = writer.directory.payload_bytes
-
-    report["seconds"] = time.perf_counter() - start
-    temporary = Path(str(report_path) + ".tmp")
-    with temporary.open("x", encoding="utf-8") as stream:
-        json.dump(
-            report, stream, ensure_ascii=False, allow_nan=False,
-            default=_json_default, indent=2,
-        )
-        stream.write("\n")
-    temporary.replace(report_path)
+        report["seconds"] = time.perf_counter() - start
+        # Staged before the writer publishes the artifact on leaving this block (as tools.convert.pipeline.convert
+        # does), so a report that cannot be written never leaves a published model behind.
+        staged = stage_report(report_path, report, _json_default)
+    publish_report(staged, report_path, out)
     base.close()
     print(f"wrote {out} ({report['payload_bytes']} payload bytes, {len(specs)} objects) in {report['seconds']:.1f}s")
     print("formats:", report["formats"])

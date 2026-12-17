@@ -113,6 +113,11 @@ def quantize_nvfp4_mse(values: torch.Tensor, divisor: float) -> Nvfp4Words:
 
     groups = _groups(values)
     magnitude = groups.abs()
+    # Each group's errors are compared in units of the power of two at its largest magnitude: an exact scaling (the
+    # sums keep their order and rounding), so the objective neither overflows for large weights nor underflows to
+    # zero for small ones, where every scale would otherwise tie.
+    amax = magnitude.amax(dim=-1)
+    unit = torch.ldexp(torch.ones_like(amax), torch.frexp(amax)[1]).where(amax > 0, torch.ones_like(amax))
     magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float32, device=groups.device)
     midpoints = torch.tensor(_MIDPOINTS, dtype=torch.float32, device=groups.device)
     best_error = None
@@ -123,7 +128,7 @@ def quantize_nvfp4_mse(values: torch.Tensor, divisor: float) -> Nvfp4Words:
         # A value on a midpoint has the same error at either neighbouring code, so the search
         # rounds ties down; the stored codes round them to even (_encode).
         code = torch.bucketize(normalized, midpoints)
-        error = (magnitudes[code] * step - magnitude).square().sum(dim=-1)
+        error = ((magnitudes[code] * step - magnitude) / unit.unsqueeze(-1)).square().sum(dim=-1)
         if best_error is None:
             best_error = error
             best_words = torch.full(error.shape, word, dtype=torch.uint8, device=groups.device)

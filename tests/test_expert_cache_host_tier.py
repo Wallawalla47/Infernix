@@ -21,6 +21,30 @@ def _record(kind, rows, width, tokens, budget, position, lanes, live, routes, fr
     return out
 
 
+def _small_trace(path, expert):
+    rounds = [ht.Round(ht.DECODE, 1, 1, 1, 1, ht.UNKNOWN_POSITION, np.zeros(1, np.int32), np.ones(1, bool),
+                       np.full((1, 1, 1), expert, np.int32))]
+    ht.write_trace(path, {'layers': 1, 'experts': 3, 'top_k': 1}, rounds)
+
+
+def test_use_counts_mask_unrouted_entries_and_a_replaced_trace_is_read_again(tmp_path):
+    # DR-369: layer 1's -1 (no expert routed) must not become layer 0's last expert once the offset is added.
+    live = np.ones(1, bool)
+    routes = np.array([[[1]], [[-1]]], np.int32)  # [layers=2, columns=1, top_k=1]
+    r = ht.Round(ht.DECODE, 1, 1, 1, 1, ht.UNKNOWN_POSITION, np.zeros(1, np.int32), live, routes)
+    counts = ht.use_counts([ht.Trace({}, [r])], 6, 3)
+    assert counts.tolist() == [0, 1, 0, 0, 0, 0]
+    r.routes[0, 0, 0] = 3
+    with pytest.raises(ValueError, match='outside'):
+        ht.use_counts([ht.Trace({}, [r])], 6, 3)
+    # DR-381: the same path with other contents is parsed again by the sweep's cached loader.
+    path = tmp_path / 't.bin'
+    _small_trace(path, 1)
+    assert ht._load((str(path),))[0].rounds[0].routes[0, 0, 0] == 1
+    _small_trace(path, 2)
+    assert ht._load((str(path),))[0].rounds[0].routes[0, 0, 0] == 2
+
+
 def test_parser_reads_the_engine_record_layout(tmp_path):
     # route_trace.h: 64-byte header (version 2), rounds with lanes, a padded live mask,
     # [layers][top_k * columns] routes and the round's pool frame count, and payload-free graphs.
@@ -257,3 +281,32 @@ def test_policy_choice_keeps_decayed_lfu_unless_another_reads_five_percent_less(
     switch = ht.policy_verdict({'lfu:64': 100, 'lru': 95, 'clock': 97})
     assert switch['policy'] == 'lru' and switch['deviation']
     assert not ht.policy_verdict({'lfu:64': 0, 'lru': 0})['deviation']
+
+
+def test_profile_priors_keep_their_identity_geometry_and_the_decode_denominator(tmp_path, capsys):
+    # DR-761, DR-762, DR-763
+    import json
+    measured = ht.synthetic_trace(layers=2, experts=8, top_k=2, requests=2, prompt=16, decode=12, chunk=8, seed=1)
+    measured.header['frames'] = 6
+    profile_a = ht.synthetic_trace(layers=2, experts=8, top_k=2, requests=1, prompt=8, decode=8, chunk=8, seed=2)
+    profile_b = ht.synthetic_trace(layers=2, experts=8, top_k=2, requests=1, prompt=8, decode=8, chunk=8, seed=3)
+    wrong = ht.synthetic_trace(layers=2, experts=4, top_k=2, requests=1, prompt=8, decode=8, chunk=8, seed=4)
+    paths = {}
+    for name, trace in (("m", measured), ("a", profile_a), ("b", profile_b), ("w", wrong)):
+        paths[name] = tmp_path / f"{name}.bin"
+        ht.write_trace(paths[name], trace.header, trace.rounds)
+    out = tmp_path / "out.json"
+    base = [str(paths["m"]), "--vram", "6", "--ram-slots", "4", "--policies", "lfu:8,lru", "--json", str(out)]
+    assert ht.main([*base, "--priors", f"profile:{paths['a']},profile:{paths['b']}"]) == 0
+    report = json.loads(out.read_text())
+    assert {r["config"]["prior_id"] for r in report["results"]} == {f"profile:{paths['a']}", f"profile:{paths['b']}"}
+    assert {o["prior"] for o in report["overall"]} == {f"profile:{paths['a']}", f"profile:{paths['b']}"}
+    assert all(o["vram_policy"] == "lfru" for o in report["overall"] + report["verdicts"])
+    with pytest.raises(SystemExit, match="layers"):
+        ht.main([*base, "--priors", f"profile:{paths['w']}"])
+    # A forced token's own misses are not in the decode misses, so its token is not in their denominator.
+    metrics = ht.Metrics()
+    metrics.by_kind[ht.DECODE].update(tokens=10, live_keys=20, live_vram_hits=10)
+    metrics.by_kind[ht.FORCED].update(tokens=30)
+    summary = metrics.summary()
+    assert summary["decode_tokens"] == 10 and summary["decode_vram_misses_per_token"] == pytest.approx(1.0)

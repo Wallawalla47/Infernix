@@ -36,6 +36,8 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
+import os
 import re
 import struct
 import sys
@@ -84,6 +86,7 @@ def iter_rounds(path, max_columns):
     header = read_header(path)
     layers, top_k = header['layers'], header['top_k']
     with open(path, 'rb') as f:
+        size = os.fstat(f.fileno()).st_size
         f.seek(64)
         offset = 64
         while True:
@@ -105,6 +108,8 @@ def iter_rounds(path, max_columns):
             routes_bytes = 4 * layers * top_k * columns
             if columns > max_columns:
                 f.seek(routes_bytes, 1)
+                if f.tell() > size:  # a seek past the end succeeds: the skipped routes must exist
+                    raise ValueError(f'{path}: truncated round at byte {offset - 32}')
                 routes = None
             else:
                 raw = f.read(routes_bytes)
@@ -221,16 +226,31 @@ def calibrated_order(arms, weights, max_columns=DEFAULT_MAX_COLUMNS, expect=None
     experts], score [layers, experts], shape (layers, experts, top_k), per-arm ArmCounts, the weights used)."""
     shape = tuple(expect) if expect else None
     counted, used = {}, {}
+    seen = []
+    for name, paths in arms.items():
+        for path in paths:  # one trace is one set of requests: it cannot stand in for two arms (or twice in one)
+            for other_name, other in seen:
+                if os.path.samefile(path, other):
+                    raise ValueError(f'{path} is given for the {name} arm and for the {other_name} arm: '
+                                     f'each trace is one arm\'s requests')
+            seen.append((name, path))
     for name, paths in arms.items():
         if not paths:
             continue
+        weight = float(weights[name])
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(f'the {name} weight must be finite and nonnegative')
         arm, shape = arm_counts(paths, max_columns, shape)
         if arm.requests == 0:
             raise ValueError(f'the {name} traces hold no request with a round of at most {max_columns} columns')
-        counted[name], used[name] = arm, float(weights[name])
+        counted[name], used[name] = arm, weight
     if not counted:
         raise ValueError('no traces given')
     total = sum(used.values())
+    if not math.isfinite(total):  # finite weights whose sum overflows: normalize by the largest first
+        largest = max(used.values())
+        used = {name: w / largest for name, w in used.items()}
+        total = sum(used.values())
     if total <= 0:
         raise ValueError('the weights of the arms given sum to zero')
     used = {name: w / total for name, w in used.items()}
@@ -296,7 +316,7 @@ def read_table(path=TABLE_122B):
     if start < 0 or end < 0:
         raise ValueError(f'{path}: no kTable{{{{ ... }}}} literal')
     body = re.sub(r'//[^\n]*', '', text[start + len('kTable{{'):end])
-    values = np.array([int(x) for x in re.findall(r'\d+', body)], np.int64)
+    values = np.array([int(x) for x in re.findall(r'-?\d+', body)], np.int64)  # signed: a negative id fails below
     if values.size != layers * experts:
         raise ValueError(f'{path}: {values.size} entries, not {layers} x {experts}')
     order = values.reshape(layers, experts)
@@ -336,12 +356,18 @@ def main(argv=None):
         values = [float(x) for x in args.weights.split(',')]
     except ValueError:
         values = []
-    if len(values) != len(ARMS) or any(not w >= 0 for w in values):  # counted before zip could drop a fourth
+    if len(values) != len(ARMS) or any(not (math.isfinite(w) and w >= 0) for w in values):  # counted before zip drops a fourth
         raise SystemExit('--weights takes three nonnegative numbers: plain,mtp,dflash')
     weights = dict(zip(ARMS, values))
     expect = tuple(int(x) for x in args.expect.split(',')) if args.expect else None
     if expect is not None and len(expect) != 3:
         raise SystemExit('--expect takes layers,experts,top_k')
+    outputs = [args.out] + ([args.json] if args.json else [])
+    for i, path in enumerate(outputs):  # an output must not be another output or a trace it reads
+        for other in outputs[:i] + args.plain + args.mtp + args.dflash:
+            if os.path.exists(path) and os.path.exists(other) and os.path.samefile(path, other) \
+                    or os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(other)):
+                raise SystemExit(f'{path} and {other} are the same file')
     try:
         order, score, shape, counted, used = calibrated_order(
             {'plain': args.plain, 'mtp': args.mtp, 'dflash': args.dflash}, weights, args.max_columns, expect)

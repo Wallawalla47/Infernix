@@ -55,6 +55,7 @@ etc. -- a few KB, no need to keep the multi-GB weight files) and use
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 from pathlib import Path
 import threading
 from typing import Callable
@@ -116,6 +117,8 @@ class GGUFSource:
         return name in self._tensors
 
     def _tensor(self, name: str):
+        if self._reader is None:
+            raise ValueError(f"{self.path}: the GGUF source is closed")
         try:
             return self._tensors[name]
         except KeyError as error:
@@ -142,9 +145,11 @@ class GGUFSource:
             raise ValueError(f"{name}: source element range [{begin},{end}) exceeds {shape}")
         if begin == end:
             return torch.empty(0, dtype=torch.float32)
+        # A rank-zero tensor is one stored value (its data is a 0-d array: no rows to slice).
         row_width = elements // shape[0] if shape else 1
         row_begin, row_end = begin // row_width, -(-end // row_width)
-        decoded = gguf.dequantize(tensor.data[row_begin:row_end], tensor.tensor_type)
+        rows = tensor.data[row_begin:row_end] if shape else tensor.data.reshape(1)
+        decoded = gguf.dequantize(rows, tensor.tensor_type)
         flat = np.ascontiguousarray(decoded.reshape(-1), dtype=np.float32)
         offset = begin - row_begin * row_width
         result = flat[offset : offset + (end - begin)].copy()
@@ -162,6 +167,8 @@ class GGUFSource:
         """Raw GGUF key/value metadata (architecture, hyperparameters, tokenizer, ...). A field gguf-py cannot
         decode raises, naming it: a None in its place read as a missing or different value and named the wrong
         cause (or passed a check that only asked for a value's absence)."""
+        if self._reader is None:
+            raise ValueError(f"{self.path}: the GGUF source is closed")
         result = {}
         for key, field in self._reader.fields.items():
             try:
@@ -171,7 +178,12 @@ class GGUFSource:
         return result
 
     def close(self) -> None:
-        pass
+        """Release the mapped file (a Windows file cannot be renamed or deleted while it is mapped). Every value
+        read is a copy, so nothing returned keeps the map alive."""
+        self._tensors = {}
+        reader, self._reader = self._reader, None
+        del reader
+        gc.collect()
 
     def __enter__(self) -> "GGUFSource":
         return self
@@ -306,7 +318,7 @@ class HFAliasSource:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        return None
+        self.close()
 
 
 def _shift_norm(values: torch.Tensor, shape: tuple[int, ...]) -> tuple[torch.Tensor, tuple[int, ...]]:

@@ -69,6 +69,13 @@ void inventory() {
     CUDA_CHECK(cudaGetDevice(&device));
     cudaDeviceProp p{};
     CUDA_CHECK(cudaGetDeviceProperties(&p, device));
+    // Which card the numbers below belong to: its UUID and PCI address (compare with nvidia-smi's, whatever
+    // CUDA_VISIBLE_DEVICES did to the numbering).
+    std::printf("== device %d uuid GPU-", device);
+    for (int i = 0; i < 16; ++i) {
+        std::printf("%02x%s", static_cast<unsigned char>(p.uuid.bytes[i]), (i == 3 || i == 5 || i == 7 || i == 9) ? "-" : "");
+    }
+    std::printf(" pci %04x:%02x:%02x.0\n", p.pciDomainID, p.pciBusID, p.pciDeviceID);
     auto attr = [&](cudaDeviceAttr a) {
         int v = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&v, a, device));
@@ -153,13 +160,18 @@ void copy_sizes() {
     CUDA_CHECK(cudaFreeHost(host));
 }
 
-// Streams `count` copies of `bytes` on `s` and returns the GB/s seen by events on that stream.
-double timed_stream(cudaStream_t s, void* dst, const void* src, std::size_t bytes, int count, cudaMemcpyKind kind) {
+// Streams `count` copies of `bytes` on `s` and returns the GB/s seen by events on that stream. `started` (when given)
+// is set once the first copy is enqueued, so a caller can begin a second transfer only while this one is in flight.
+double timed_stream(cudaStream_t s, void* dst, const void* src, std::size_t bytes, int count, cudaMemcpyKind kind,
+                    std::atomic<bool>* started = nullptr) {
     cudaEvent_t a, b;
     CUDA_CHECK(cudaEventCreate(&a));
     CUDA_CHECK(cudaEventCreate(&b));
     CUDA_CHECK(cudaEventRecord(a, s));
-    for (int i = 0; i < count; ++i) { CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, s)); }
+    for (int i = 0; i < count; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, s));
+        if (i == 0 && started != nullptr) { started->store(true); }
+    }
     CUDA_CHECK(cudaEventRecord(b, s));
     CUDA_CHECK(cudaEventSynchronize(b));
     float ms = 0;
@@ -182,10 +194,18 @@ void duplex() {
     CUDA_CHECK(cudaStreamCreateWithFlags(&down, cudaStreamNonBlocking));
     const double alone = timed_stream(up, d_up, h_up, bytes, 64, cudaMemcpyHostToDevice);
     double with_down   = 0;
-    std::thread t([&] { (void)timed_stream(down, h_down, d_down, bytes, 96, cudaMemcpyDeviceToHost); });
+    std::atomic<bool> down_started{false}, down_done{false};
+    std::thread t([&] {
+        (void)timed_stream(down, h_down, d_down, bytes, 96, cudaMemcpyDeviceToHost, &down_started);
+        down_done.store(true);
+    });
+    // The H2D measurement starts once the D2H transfer is in flight, and counts only if D2H outlasted it.
+    while (!down_started.load()) { std::this_thread::yield(); }
     with_down = timed_stream(up, d_up, h_up, bytes, 64, cudaMemcpyHostToDevice);
+    const bool overlapped = !down_done.load();
     t.join();
-    std::printf("H2D alone %.2f GB/s, H2D with concurrent D2H %.2f GB/s\n", alone, with_down);
+    std::printf("H2D alone %.2f GB/s, H2D with concurrent D2H %.2f GB/s%s\n", alone, with_down,
+                overlapped ? "" : " (the D2H transfer ended before the H2D one: not a duplex measurement)");
     CUDA_CHECK(cudaStreamDestroy(up));
     CUDA_CHECK(cudaStreamDestroy(down));
     CUDA_CHECK(cudaFree(d_up));
@@ -237,7 +257,8 @@ void contention() {
     cudaStream_t s;
     CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
 
-    auto cpu_read = [&](double seconds) {
+    std::atomic<bool> readers_active{false}; // set while the CPU reader threads of the "during" phase run
+    auto cpu_read = [&](double seconds, bool announce) {
         std::atomic<bool> stop{false};
         std::vector<std::uint64_t> words(static_cast<std::size_t>(threads) * 8);
         std::vector<std::thread> pool;
@@ -254,7 +275,9 @@ void contention() {
                 words[static_cast<std::size_t>(t) * 8] = count + (acc == 42);
             });
         }
+        if (announce) { readers_active.store(true); }
         std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+        if (announce) { readers_active.store(false); }
         stop.store(true);
         for (auto& th : pool) { th.join(); }
         std::uint64_t total = 0;
@@ -262,23 +285,31 @@ void contention() {
         return static_cast<double>(total) * 8 / seconds_since(t0) / 1e9;
     };
 
-    const double cpu_alone = cpu_read(1.0);
+    const double cpu_alone = cpu_read(1.0, false);
     const double dma_alone = timed_stream(s, d, h, dma_bytes, 4, cudaMemcpyHostToDevice);
     std::atomic<bool> dma_stop{false};
     double dma_during = 0;
+    int dma_samples   = 0;
     std::thread dma([&] {
         double sum = 0;
         int n      = 0;
         while (!dma_stop.load()) {
-            sum += timed_stream(s, d, h, dma_bytes, 1, cudaMemcpyHostToDevice);
-            ++n;
+            // A copy counts as "during CPU reads" only if the readers were running before it began and after it ended.
+            const bool before = readers_active.load();
+            const double rate = timed_stream(s, d, h, dma_bytes, 1, cudaMemcpyHostToDevice);
+            if (before && readers_active.load()) {
+                sum += rate;
+                ++n;
+            }
         }
-        dma_during = n ? sum / n : 0;
+        dma_during  = n ? sum / n : 0;
+        dma_samples = n;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    const double cpu_during = cpu_read(1.5);
+    const double cpu_during = cpu_read(1.5, true);
     dma_stop.store(true);
     dma.join();
+    if (dma_samples == 0) { std::printf("(no H2D copy completed while the CPU readers ran: no during-reads figure)\n"); }
     std::printf("%d CPU threads: alone %.1f GB/s, during H2D %.1f GB/s; H2D alone %.2f GB/s, during CPU reads %.2f GB/s\n",
                 threads, cpu_alone, cpu_during, dma_alone, dma_during);
     CUDA_CHECK(cudaStreamDestroy(s));
@@ -428,8 +459,19 @@ void submission() {
                                            kRecordBytes, cudaMemcpyHostToDevice, s));
             }
             flag_kernel<<<1, 1, 0, s>>>(dflag, seq);
+            CUDA_CHECK(cudaGetLastError()); // a launch that failed would never set the flag
             const double e = seconds_since(t0);
-            while (*reinterpret_cast<volatile std::uint32_t*>(flag) != seq) {}
+            // Bounded wait that also looks at the stream, so an asynchronous error or a lost flag ends the probe.
+            for (std::uint64_t spins = 0; *reinterpret_cast<volatile std::uint32_t*>(flag) != seq;) {
+                if ((++spins & 0xFFFFF) == 0) {
+                    const cudaError_t state = cudaStreamQuery(s);
+                    if (state != cudaSuccess && state != cudaErrorNotReady) { CUDA_CHECK(state); }
+                    if (seconds_since(t0) > 10.0) {
+                        std::fprintf(stderr, "submit: the completion flag was not set within 10 s\n");
+                        std::exit(EXIT_FAILURE);
+                    }
+                }
+            }
             vis.push_back(seconds_since(t0) * 1e6);
             enq.push_back(e * 1e6);
         }

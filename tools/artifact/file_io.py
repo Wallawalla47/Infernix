@@ -56,14 +56,18 @@ _install_pread_pwrite()
 
 
 def discard_cached_pages(fd: int, offset: int = 0, count: int | None = None) -> None:
+    """Advisory: a file system that does not support the hint (EOPNOTSUPP, EINVAL) just keeps its pages."""
     if not hasattr(os, "posix_fadvise"):
         return
-    if count is None:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    elif count > 0:
-        begin = offset // _PAGE_BYTES * _PAGE_BYTES
-        end = (offset + count + _PAGE_BYTES - 1) // _PAGE_BYTES * _PAGE_BYTES
-        os.posix_fadvise(fd, begin, end - begin, os.POSIX_FADV_DONTNEED)
+    try:
+        if count is None:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        elif count > 0:
+            begin = offset // _PAGE_BYTES * _PAGE_BYTES
+            end = (offset + count + _PAGE_BYTES - 1) // _PAGE_BYTES * _PAGE_BYTES
+            os.posix_fadvise(fd, begin, end - begin, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
 
 
 class Writeback:

@@ -33,6 +33,7 @@ class QuantizedMatrix:
 def _canonical_scale_words(
     max_abs: torch.Tensor,
     qmax: int,
+    saturate: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return canonical binary16 scales and binary32 reciprocals on the host.
 
@@ -53,6 +54,10 @@ def _canonical_scale_words(
     if underflow.any():
         scale = scale.copy()
         scale[underflow] = np.array(_FP16_MIN_SUBNORMAL, dtype=np.float16)
+    if saturate:
+        # Q2's sweep also tries signed scales of half the maximum: a maximum above twice binary16's range has no
+        # canonical (positive, qmax = 1) scale, so the group starts from the largest one and the sweep decides.
+        scale = np.where(np.isposinf(scale), np.float16(65504), scale).astype(np.float16)
     if np.any((host_max > 0) & (~np.isfinite(scale) | (scale <= 0))):
         raise ValueError("grouped quantization scale is not finite and positive")
 
@@ -165,7 +170,7 @@ def quantize_matrix_mse(
 
     grouped = logical.reshape(geometry.n, geometry.groups_per_row, spec.group_size)
     max_abs = grouped.abs().amax(dim=2)
-    base_scales, base_reciprocal = _canonical_scale_words(max_abs, spec.qmax)
+    base_scales, base_reciprocal = _canonical_scale_words(max_abs, spec.qmax, saturate=spec.bits == 2)
     base_codes = torch.clamp(
         torch.round(grouped * base_reciprocal.to(target).unsqueeze(-1)),
         spec.qmin,

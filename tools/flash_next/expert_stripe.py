@@ -35,6 +35,7 @@ from tools.artifact.layouts import (
 )
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ArtifactError, TensorObject
+from tools.flash_next.outputs import check_report_path
 
 MAGIC = b"INFXSTR1"
 VERSION = 1
@@ -113,10 +114,22 @@ def read_header(path: Path) -> tuple[bytes, list[Bank]]:
         if magic != MAGIC or version != VERSION:
             raise ArtifactError(f"{path}: not an expert stripe v1 (or not completely written)")
         rows = file.read(LAYER.size * layers)
+        file_bytes = os.fstat(file.fileno()).st_size
+    # The runtime's structural rules (read_expert_stripe): a stripe it would refuse is not a stripe to verify.
+    if (layers == 0 or experts == 0 or size % ALIGN or len(rows) != LAYER.size * layers
+            or size < FIXED.size + LAYER.size * layers):
+        raise ArtifactError(f"{path}: inconsistent header")
     banks = []
+    end = size
     for layer in range(layers):
         stride, head, offset = LAYER.unpack_from(rows, LAYER.size * layer)
+        if (stride == 0 or stride % ALIGN or head % ALIGN or head >= stride or offset % ALIGN
+                or offset < end):
+            raise ArtifactError(f"{path}: layer {layer} is misaligned, has no tail or overlaps another")
+        end = offset + (stride - head) * experts
         banks.append(Bank(-1, experts, stride, head, offset))
+    if file_bytes < end:
+        raise ArtifactError(f"{path}: holds {file_bytes} bytes of {end}")
     if banks and banks[0].tail_offset != size:
         raise ArtifactError(f"{path}: the first tail does not follow the header")
     return artifact_id, banks
@@ -125,6 +138,9 @@ def read_header(path: Path) -> tuple[bytes, list[Bank]]:
 def write(artifact_path: Path, out: Path, tail_fraction: float) -> dict:
     started = time.monotonic()
     partial = out.with_name(out.name + ".partial")
+    # Neither the stripe nor its staging file may be the artifact's entry or one of its continuation files.
+    check_report_path(out, [artifact_path])
+    check_report_path(partial, [artifact_path])
     with Artifact(artifact_path) as artifact:
         banks = plan(artifact, tail_fraction)
         written = 0

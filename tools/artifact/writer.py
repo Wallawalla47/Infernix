@@ -243,6 +243,15 @@ class ArtifactWriter:
 
     def write_zeros(self, object_id: str, offset: int, length: int) -> None:
         integer(length, f"{object_id} zero length")
+        # The whole range is validated before any chunk is written or covered.
+        try:
+            size = self.by_id[object_id].bytes
+        except KeyError as error:
+            raise ArtifactError(f"unknown output object {object_id!r}") from error
+        integer(offset, f"{object_id} relative offset")
+        end = integer(offset + length, f"{object_id} output end")
+        if end > size:
+            raise ArtifactError(f"{object_id}: output [{offset},{end}) exceeds {size} bytes")
         self.write_region(object_id, offset, b"")
         zero = bytes(min(length, ZERO_CHUNK_BYTES))
         while length:
@@ -256,8 +265,9 @@ class ArtifactWriter:
             chunks = (chunks,)
         offset = 0
         for chunk in chunks:
-            self.write_region(object_id, offset, chunk)
-            offset += len(chunk)
+            view = memoryview(chunk).cast("B")  # a typed buffer advances by its bytes, not its elements
+            self.write_region(object_id, offset, view)
+            offset += view.nbytes
 
     def finish(self) -> Directory:
         if self._finished:

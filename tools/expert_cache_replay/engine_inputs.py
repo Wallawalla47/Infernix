@@ -82,6 +82,8 @@ def read_expert_state(path):
         fail('truncated expert state (no footer)')
     if ranked.size and int(ranked.max()) >= keys:
         fail('an expert state key is out of range')
+    if np.unique(ranked).size != ranked.size:  # load_expert_state refuses a repeated key
+        fail('an expert state ranks a key twice')
     return ExpertState(identity, counts, ranked)
 
 
@@ -118,20 +120,30 @@ def read_pools(path, layers):
     """The expert pools of `layers` layers from a JSON file (module docstring): each pool's layers,
     ascending, in increasing record stride when strides are given (the engine's order)."""
     spec = json.loads(Path(path).read_text(encoding='utf-8'))
+
+    def layer_id(x):  # an actual JSON integer: 0.8 is not layer 0
+        if type(x) is not int:
+            raise ValueError(f'{path}: layer id {x!r} is not an integer')
+        return x
+
     if 'pool_of_layer' in spec:
         of = spec['pool_of_layer']
         items = enumerate(of) if isinstance(of, list) else ((int(k), v) for k, v in of.items())
         by_pool = {}
         for layer, pool in items:
-            by_pool.setdefault(pool, []).append(int(layer))
+            by_pool.setdefault(pool, []).append(layer_id(layer))
         pools = [sorted(by_pool[p]) for p in sorted(by_pool)]
     elif 'pools' in spec:
         entries = spec['pools']
         if all(isinstance(e, dict) for e in entries):
-            entries = sorted(entries, key=lambda e: e.get('stride', 0))
-            pools = [sorted(int(x) for x in e['layers']) for e in entries]
+            # The engine makes one pool per record stride: declarations of the same stride are one pool.
+            by_stride = {}
+            for i, e in enumerate(entries):  # an entry without a stride is its own pool
+                key = (e['stride'], -1) if 'stride' in e else (0, i)
+                by_stride.setdefault(key, []).extend(layer_id(x) for x in e['layers'])
+            pools = [sorted(by_stride[s]) for s in sorted(by_stride)]
         else:
-            pools = [sorted(int(x) for x in e) for e in entries]
+            pools = [sorted(layer_id(x) for x in e) for e in entries]
     else:
         raise ValueError(f'{path}: expected "pools" or "pool_of_layer"')
     if any(not p for p in pools) or sorted(x for p in pools for x in p) != list(range(layers)):
@@ -185,6 +197,7 @@ def read_engine_log(path):
     """The expert-cache lines of an engine log. Every session logs its warm start once at startup, so the
     requests of a log holding several sessions are the last session's."""
     log = EngineLog()
+    pending = None  # the link split logged since the last warm-start line: the next session's (startup logs it first)
     with open(path, encoding='utf-8', errors='replace') as f:
         for line in f:
             if m := CACHE_LINE.search(line):
@@ -194,11 +207,15 @@ def read_engine_log(path):
                 continue
             if m := LINK_LINE.search(line):
                 share, divisor = m.groups()
-                log.link_share, log.link_divisor = (int(share), 0) if share else (0, int(divisor))
+                pending = (int(share), 0) if share else (0, int(divisor))
                 continue
             for pattern, source in SEED_LINES:
                 if m := pattern.search(line):
                     log.seed, log.seeded = source, int(m.group(1)) if m.groups() else 0
-                    log.requests = []  # a new session
+                    log.requests = []  # a new session, with its own split or none
+                    log.link_share, log.link_divisor = pending or (0, 0)
+                    pending = None
                     break
+    if pending is not None:
+        log.link_share, log.link_divisor = pending
     return log

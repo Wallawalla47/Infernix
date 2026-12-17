@@ -39,7 +39,10 @@ def available_ram_bytes() -> int:
 
 def free_disk_bytes(path: Path) -> int:
     path = Path(path)
+    original = path
     while not path.exists():
+        if path.parent == path:  # a root that does not exist (an unavailable drive or share) is its own parent
+            raise RuntimeError(f"{original}: no part of this path exists (is the drive or share available?)")
         path = path.parent
     return shutil.disk_usage(path).free
 
@@ -74,10 +77,41 @@ def card_busy(device: int = 0, run=subprocess.run) -> str | None:
     holders = [p for p in procs if p[2] is not None and p[2] >= BUSY_PROCESS_MIB]
     if holders:
         return "held by " + ", ".join(f"{name} (process {pid}, {mib} MiB)" for pid, name, mib in holders)
-    if used >= BUSY_CARD_MIB and not any(p[2] is not None for p in procs):
+    # Memory no listed process accounts for, while the driver gives a process (or none) no figure: a holder of the
+    # card whose usage is not reported must not be hidden by another process that does report a little.
+    unattributed = used - sum(p[2] for p in procs if p[2] is not None)
+    if used >= BUSY_CARD_MIB and unattributed >= BUSY_CARD_MIB and (not procs or any(p[2] is None for p in procs)):
         names = ", ".join(f"{name} ({pid})" for pid, name, _ in procs) or "no process listed"
         return f"{used} MiB of the card in use (compute processes: {names})"
     return None
+
+
+def process_start_stamp(pid: int) -> int | None:
+    """When process `pid` was created, as the launcher compares it before ending a leftover engine by its id (which
+    the system may have given to another program since): Windows, the creation FILETIME (GetProcessTimes); Linux,
+    field 22 of /proc/<pid>/stat. None when it cannot be read."""
+    if os.name == "nt":
+        class FileTime(ctypes.Structure):
+            _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            created, exited, kernel, user = FileTime(), FileTime(), FileTime(), FileTime()
+            if not kernel32.GetProcessTimes(ctypes.c_void_p(handle), ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user)):
+                return None
+            return (created.high << 32) | created.low
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    fields = text[text.rfind(")") + 1:].split()  # fields[0] is field 3 (the state)
+    return int(fields[19]) if len(fields) > 19 and fields[19].isdigit() else None
 
 
 def free_port() -> int:

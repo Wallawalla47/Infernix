@@ -21,6 +21,7 @@ import struct
 
 import numpy as np
 
+from tools.flash_next.outputs import check_report_path, write_report_bytes
 from tools.flash_next.reference import Reference
 
 _MAGIC = b"NINFTOPK"
@@ -74,6 +75,7 @@ def main() -> int:
     parser.add_argument("--reference-points", action="store_true")
     parser.add_argument("--a16-experts", action="store_true")
     args = parser.parse_args()
+    check_report_path(args.out, [args.tokens, args.model])  # before the oracle runs: the output may not be an input
     saved = json.loads(args.tokens.read_text(encoding="utf-8"))
     ref = Reference(args.model, reference_points=args.reference_points, a16_experts=args.a16_experts)
     out = bytearray(_MAGIC + struct.pack("<IIII", _VERSION, _TOP, saved["context"], saved["stride"]))
@@ -84,7 +86,7 @@ def main() -> int:
         record = ref.forward(window["tokens"], log=lambda line: print(f"window {index}: {line}", flush=True))
         out += window_record(window, record["logits"])
     out += struct.pack("<I", _END)
-    args.out.write_bytes(bytes(out))
+    write_report_bytes(args.out, bytes(out))
     print(f"wrote {len(saved['windows'])} windows to {args.out}")
     return 0
 

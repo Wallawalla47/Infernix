@@ -13,7 +13,7 @@ import pytest
 
 from tools.convert import fetch_tensors
 
-REPO, REVISION = "org/model", "abc123"
+REPO, REVISION = "org/model", "0123456789abcdef0123456789abcdef01234567"
 TENSORS = {
     "mtp.a": bytes(range(100)),
     "mtp.b": bytes(range(50, 100)),  # adjacent to mtp.a: shares its request group
@@ -165,3 +165,32 @@ def test_a_pinned_fetch_does_not_mix_in_files_of_another_revision(tmp_path, monk
     fresh.mkdir()
     fetch_tensors.fetch(REPO, REVISION, fresh, ["mtp.*"], files=("config.json", "chat_template.jinja"))
     assert sorted(p.name for p in fresh.iterdir()) == ["config.json", "fetch_manifest.json", "model.safetensors"]
+
+
+def test_only_a_full_commit_pins_a_fetch(tmp_path, monkeypatch, small_limits):
+    hub = _hub(monkeypatch)
+    for revision in ("main", "abc123", "0123456789ABCDEF0123456789ABCDEF01234567"):
+        with pytest.raises(ValueError, match="40-hex"):
+            fetch_tensors.fetch(REPO, revision, tmp_path / "ckpt", ["mtp.*"], files=("config.json",))
+    assert hub.requests == 0 and not (tmp_path / "ckpt").exists()
+
+
+def test_every_requested_pattern_must_match_something(tmp_path, monkeypatch, small_limits):
+    _hub(monkeypatch)
+    with pytest.raises(ValueError, match=r"matches \['vision\.\*'\]"):
+        fetch_tensors.fetch(REPO, REVISION, tmp_path / "ckpt", ["mtp.*", "vision.*"], files=("config.json",))
+    assert not (tmp_path / "ckpt").exists()
+
+
+def test_a_descriptor_whose_bytes_do_not_hold_its_shape_is_refused_before_publishing(tmp_path, monkeypatch, small_limits):
+    monkeypatch.setitem(TENSORS, "mtp.short", b"ab")
+    hub = _hub(monkeypatch)
+    header = json.loads(hub.files["s.safetensors"][8 : hub.base])
+    header["mtp.short"]["shape"] = [3]  # U8 [3] with two bytes
+    encoded = json.dumps(header).encode()
+    hub.files["s.safetensors"] = struct.pack("<Q", len(encoded)) + encoded + hub.files["s.safetensors"][hub.base :]
+    hub.files["model.safetensors.index.json"] = json.dumps(
+        {"weight_map": {n: "s.safetensors" for n in TENSORS}}).encode()
+    with pytest.raises(ValueError, match="do not hold U8"):
+        fetch_tensors.fetch(REPO, REVISION, tmp_path / "ckpt", ["mtp.*"], files=("config.json",))
+    assert not (tmp_path / "ckpt").exists()

@@ -73,6 +73,10 @@ class PreparedRecipe:
     auxiliaries: tuple[tuple[TensorSpec, bytes], ...]
 
 
+def _not_prepared(output) -> None:
+    raise RuntimeError("this job was not prepared (Recipe.prepare(only=...) skipped its method)")
+
+
 def default_layout(format: str) -> str:
     kind = get_format(format)
     if isinstance(kind, DirectFormat):
@@ -146,8 +150,12 @@ class Recipe:
 
     def effective_source(self, name: str) -> LogicalSource:
         """The values ``name`` converts from under the recipe as it stands: the parameter's source, or the
-        sources the recipe's selections replaced it with (row ranges included), in logical order."""
-        selections = sorted(self.selections[name], key=lambda s: s.begin)
+        sources the recipe's selections replaced it with (row ranges included), in logical order. A shared
+        parameter has its target's, as the target stands now (the same chain the emitted bindings follow)."""
+        shared = name
+        while shared in self.aliases:
+            shared = self.aliases[shared]
+        selections = sorted(self.selections[shared], key=lambda s: s.begin)
         slices = [_slice_source(s.source, s.begin, s.end) for s in selections]
         if len(slices) == 1:
             return slices[0]
@@ -322,7 +330,10 @@ class Recipe:
         self.aliases[parameter] = target
         self.selections[parameter] = list(self.selections[target])
 
-    def prepare(self, *, device="cuda", rows_per_chunk=512) -> PreparedRecipe:
+    def prepare(self, *, device="cuda", rows_per_chunk=512, only=None) -> PreparedRecipe:
+        """``only``: a predicate on a job's parameter names; a job it rejects keeps its spec and bindings but its
+        method is not prepared (its sources are not read, and it has no producer): a refresh converts only the
+        jobs it replaces."""
         weights = []
         fragments = {name: [] for name in self.selections}
         auxiliary_values = dict(self.auxiliary_overrides)
@@ -398,12 +409,15 @@ class Recipe:
                 rows_per_chunk,
                 self.auxiliary_overrides,
             )
-            try:
-                prepared = selection.method(request)
-            except Exception as error:
-                raise ValueError(
-                    f"{','.join(name for name, _ in items)}: {error}"
-                ) from error
+            if only is not None and not only([name for name, _ in items]):
+                prepared = PreparedMethod(_not_prepared, {})
+            else:
+                try:
+                    prepared = selection.method(request)
+                except Exception as error:
+                    raise ValueError(
+                        f"{','.join(name for name, _ in items)}: {error}"
+                    ) from error
             if not isinstance(prepared, PreparedMethod):
                 raise TypeError("conversion method must return request.job(...)")
             for key, value in prepared.auxiliaries.items():
@@ -528,6 +542,15 @@ class Recipe:
                 and key not in auxiliary_values
             ):
                 raise ValueError(f"{name}: provide its independent activation divisor")
+            # A multiplier-form NVFP4 parent (nvfp4_mul) carries the activation scale instead; the engine refuses an
+            # A4 input without it (src/ops/weight_input.cpp).
+            if (
+                name in self.aliases
+                and policy == "AllowA4"
+                and any(s.format == "nvfp4_mul" for s in self.selections[target])
+                and (name, input_name, "activation_input_scale") not in auxiliary_values
+            ):
+                raise ValueError(f"{name}: provide its independent activation scale")
             use = {"parameter": name, "input": input_name, "activation_policy": policy}
             referenced = {}
             for (parameter, source_input, role), value in auxiliary_values.items():

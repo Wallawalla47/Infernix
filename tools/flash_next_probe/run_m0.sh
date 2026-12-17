@@ -26,7 +26,7 @@ nvcc -O3 -std=c++17 -arch=sm_120a tools/flash_next_probe/gpu_probe.cu -o "$build
   grep -E 'MemTotal|Hugepagesize|HugePages_Total' /proc/meminfo
   cat /sys/kernel/mm/transparent_hugepage/enabled
   ulimit -l
-  nvidia-smi --query-gpu=name,driver_version,pcie.link.gen.max,pcie.link.width.max,clocks.max.mem --format=csv
+  nvidia-smi --query-gpu=index,uuid,pci.bus_id,name,driver_version,pcie.link.gen.max,pcie.link.width.max,clocks.max.mem --format=csv
   sudo -n dmidecode -t memory 2>/dev/null | grep -E 'Size|Speed|Part' || echo "dmidecode unavailable (needs sudo)"
   cat /sys/module/nvme/parameters/poll_queues 2>/dev/null || true
 } > "$out/inventory.txt" 2>&1
@@ -45,7 +45,7 @@ if ! kill -0 "$load_pid" 2>/dev/null; then
   echo "PCIe load worker exited (status $load_status) before the link was sampled" >&2
   exit 1
 fi
-nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current,clocks.mem --format=csv \
+nvidia-smi --query-gpu=uuid,pci.bus_id,pcie.link.gen.current,pcie.link.width.current,clocks.mem --format=csv \
   > "$out/pcie_under_load.txt.partial"
 if ! wait "$load_pid"; then
   rm -f "$out/pcie_under_load.txt.partial"

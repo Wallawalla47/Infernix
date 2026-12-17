@@ -31,9 +31,10 @@ URL = "https://github.com/bblanchon/pdfium-binaries/releases/download/{release}/
 # What a whole tree holds: the config, the headers, the library (and its import library on Windows) and the
 # licences the release packaging copies. PIN_FILE is written last, once the archive checked out.
 REQUIRED = {
-    "win-x64": ("PDFiumConfig.cmake", "include/fpdfview.h", "bin/pdfium.dll", "lib/pdfium.dll.lib", "LICENSE",
-                "licenses"),
-    "linux-x64": ("PDFiumConfig.cmake", "include/fpdfview.h", "lib/libpdfium.so", "LICENSE", "licenses"),
+    "win-x64": ("PDFiumConfig.cmake", "include/fpdfview.h", "include/fpdf_text.h", "bin/pdfium.dll",
+                "lib/pdfium.dll.lib", "LICENSE", "licenses"),
+    "linux-x64": ("PDFiumConfig.cmake", "include/fpdfview.h", "include/fpdf_text.h", "lib/libpdfium.so", "LICENSE",
+                  "licenses"),
 }
 PIN_FILE = ".infernix-pdfium-pin"
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -78,6 +79,8 @@ def main() -> int:
     dest = args.dest or REPOSITORY / "build-deps" / "pdfium" / RELEASE.replace("/", "-") / target
     if args.archive is not None and not args.archive.is_file():
         raise SystemExit(f"{args.archive}: no such archive")
+    if args.archive is not None and sha256(args.archive) != pinned:  # a supplied archive must match the pin, installed or not
+        raise SystemExit(f"{args.archive}: SHA-256 {sha256(args.archive)} is not the pinned {pinned}")
     if installed(dest, target, pinned):
         print(dest)
         return 0
@@ -87,24 +90,57 @@ def main() -> int:
     staging = Path(tempfile.mkdtemp(prefix=dest.name + ".staging-", dir=dest.parent))
     try:
         install(args.archive, staging, target, name, pinned)
-        if dest.exists():
-            shutil.rmtree(dest)  # an incomplete or foreign tree
-        os.replace(staging, dest)
+        publish(staging, dest, target, pinned)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     print(dest)
     return 0
 
 
-def pin_text(target: str, pinned: str) -> str:
-    return f"{RELEASE} {target} {pinned}\n"
+def publish(staging: Path, dest: Path, target: str, pinned: str) -> None:
+    """Renames the checked tree into place. A complete tree of the pin that another run installed meanwhile is kept
+    (it wins); an incomplete or foreign one is moved aside first and removed only once the new tree is in place, so
+    an interruption never leaves a successful install deleted and nothing in its place."""
+    aside = None
+    if dest.exists():
+        if installed(dest, target, pinned):
+            return
+        aside = dest.with_name(f"{dest.name}.old-{os.getpid()}")
+        shutil.rmtree(aside, ignore_errors=True)
+        os.replace(dest, aside)
+    try:
+        os.replace(staging, dest)
+    except OSError:
+        if not installed(dest, target, pinned):  # (else a peer installed it between the check and the rename: it wins)
+            if aside is not None and not dest.exists():
+                os.replace(aside, dest)  # put the earlier tree back
+            raise
+    if aside is not None:
+        shutil.rmtree(aside, ignore_errors=True)
+
+
+def manifest_of(tree: Path) -> list[str]:
+    """`sha256  relative/path` for every file of the tree but the pin record, sorted: what the install holds."""
+    lines = []
+    for path in sorted(p for p in tree.rglob("*") if p.is_file() and p.name != PIN_FILE):
+        lines.append(f"{sha256(path)}  {path.relative_to(tree).as_posix()}")
+    return lines
+
+
+def pin_text(target: str, pinned: str, manifest: list[str] | tuple[str, ...] = ()) -> str:
+    return "".join(f"{line}\n" for line in (f"{RELEASE} {target} {pinned}", *manifest))
 
 
 def installed(dest: Path, target: str, pinned: str) -> bool:
     """True when `dest` is a whole tree of the pinned archive: the pin record written after the checks below."""
     record = dest / PIN_FILE
-    return record.is_file() and record.read_text(encoding="utf-8") == pin_text(target, pinned) \
-        and not missing(dest, target)
+    try:
+        text = record.read_text(encoding="utf-8") if record.is_file() else None
+    except (OSError, UnicodeDecodeError):  # an unreadable or corrupt record is no record: the tree gets replaced
+        return False
+    # The record holds the digest of every file the install had when it was checked: a library or header that
+    # changed since (or a file added or removed) no longer matches, whatever the pin line says.
+    return text is not None and not missing(dest, target) and text == pin_text(target, pinned, manifest_of(dest))
 
 
 def missing(tree: Path, target: str) -> list[str]:
@@ -127,7 +163,7 @@ def install(archive: Path | None, staging: Path, target: str, name: str, pinned:
         absent = missing(staging, target)
         if absent:
             raise SystemExit(f"{archive} lacks {', '.join(absent)}")
-        (staging / PIN_FILE).write_text(pin_text(target, pinned), encoding="utf-8")
+        (staging / PIN_FILE).write_text(pin_text(target, pinned, manifest_of(staging)), encoding="utf-8")
 
 
 if __name__ == "__main__":

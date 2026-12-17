@@ -1,0 +1,207 @@
+"""The Flash-Next qualification scripts (tools/flash_next/verify_artifact.py, verify_gguf_artifact.py,
+ngram_p12.py) must not pass on partial evidence: the n-gram row format tag, sampled rows, packed row slices,
+quantization formats and report paths (candidates DR-152, DR-153, DR-595, DR-325, DR-326, DR-273, DR-133,
+DR-150, DR-151). CPU only, synthetic inputs."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from tools.convert import qwen4
+from tools.flash_next import ngram_p12 as p12
+from tools.flash_next import verify_artifact as va
+from tools.flash_next import verify_gguf_artifact as vg
+
+ROWS, ROW_BYTES, PER_BLOCK = 5, 16, 256
+VOLUME_ID = bytes(range(16))
+
+
+def _volume(path, truth: np.ndarray, *, tag: int) -> None:
+    header = bytearray(4096)
+    qwen4.NGRAM_HEADER.pack_into(header, 0, qwen4.NGRAM_MAGIC, qwen4.NGRAM_VERSION, 4096, ROWS, ROW_BYTES,
+                                 PER_BLOCK, 4096, 1, VOLUME_ID)
+    qwen4.NGRAM_FORMAT.pack_into(header, qwen4.NGRAM_FORMAT_OFFSET, tag)
+    body = np.zeros(4096, np.uint8)
+    body[: ROWS * ROW_BYTES] = truth.reshape(-1)
+    path.write_bytes(bytes(header) + body.tobytes())
+
+
+def _table(fmt="fp8_e4m3fn"):
+    return {"format": fmt, "header_bytes": 4096, "rows": ROWS, "row_bytes": ROW_BYTES, "rows_per_block": PER_BLOCK,
+            "block_bytes": 4096, "blocks": 1, "volume_id": VOLUME_ID.hex(), "file_bytes": 8192}
+
+
+class _Source:
+    def __init__(self, truth):
+        self.truth = torch.from_numpy(truth)
+        self.shards = [("shard", ROWS)]
+
+    def codes(self, name, begin, end):
+        return self.truth[begin:end]
+
+
+def _damaged(tmp_path, tag=1):
+    truth = np.arange(ROWS * ROW_BYTES, dtype=np.uint8).reshape(ROWS, ROW_BYTES)
+    stored = truth.copy()
+    stored[2, 3] ^= 0xFF
+    path = tmp_path / "t.ngram"
+    _volume(path, stored, tag=tag)
+    return path, _Source(truth)
+
+
+def test_a_sample_as_large_as_the_table_checks_every_row_and_counts_distinct_rows(tmp_path):
+    # DR-153: five draws with replacement can repeat a row and miss the damaged one.
+    path, source = _damaged(tmp_path)
+    for rows in ("5", "9"):
+        assert va.verify_ngram(source, path, _table(), rows) == (ROWS, 1)
+    checked, bad = va.verify_ngram(source, path, _table(), "3")
+    assert checked == 3  # distinct rows
+
+
+@pytest.mark.parametrize("rows", ["0", "-1", "x", ""])
+def test_a_sample_that_reads_no_row_is_refused(tmp_path, rows):
+    # DR-595
+    path, source = _damaged(tmp_path)
+    with pytest.raises(ValueError, match="positive"):
+        va.verify_ngram(source, path, _table(), rows)
+
+
+def test_the_row_format_tag_must_match_the_table(tmp_path):
+    # DR-152: FP8 codes under a BF16 tag are rejected by the runtime, so by the check; untagged FP8 still passes.
+    path, source = _damaged(tmp_path, tag=3)
+    with pytest.raises(ValueError, match="row format tag"):
+        va.verify_ngram(source, path, _table(), "all")
+    path, source = _damaged(tmp_path, tag=0)
+    assert va.verify_ngram(source, path, _table(), "all") == (ROWS, 1)
+    path, source = _damaged(tmp_path, tag=1)
+    assert va.verify_ngram(source, path, _table(), "all") == (ROWS, 1)
+
+
+def test_a_packed_row_slice_that_crosses_a_physical_row_is_a_mismatch(monkeypatch):
+    # DR-325: [1, 129) of 128-wide rows is not row 0.
+    rows = torch.arange(2 * 128, dtype=torch.int32).reshape(2, 128).to(torch.uint8)
+    scales = torch.arange(2, dtype=torch.int16).reshape(2).to(torch.bfloat16)
+    monkeypatch.setattr(va, "decode_fp8_row_scaled_words", lambda raw, shape: (rows, scales))
+    obj = SimpleNamespace(id=0, shape=(2, 128))
+    artifact = SimpleNamespace(object=lambda _: obj, read_object=lambda _: b"")
+    expected = SimpleNamespace(codes=rows[:1].reshape(-1), scales=scales[:1].to(torch.float32))
+    parameter = SimpleNamespace(shape=(1, 128), source_factory=lambda store, fmt: SimpleNamespace(
+        read_encoded=lambda a, b: expected))
+    whole = {"parts": [{"object": 0, "range": (0, 128)}]}
+    assert va.verify_fp8_rows(artifact, None, whole, parameter)
+    shifted = {"parts": [{"object": 0, "range": (1, 129)}]}
+    assert not va.verify_fp8_rows(artifact, None, shifted, parameter)
+
+
+def test_equal_bytes_of_another_ggml_format_do_not_verify(monkeypatch):
+    # DR-326: IQ4_NL bytes are not Q4_K weights, whatever the bytes are.
+    n, k, row_bytes = 2, 256, 144
+    codes = torch.arange(n * row_bytes, dtype=torch.int32).reshape(n, row_bytes).to(torch.uint8)
+    monkeypatch.setattr(vg, "ggml_rows_geometry", lambda fmt, shape: SimpleNamespace(
+        n=n, k=k, row_bytes=row_bytes, blocks_per_row=1, payload_bytes=n * row_bytes))
+    stored = codes.numpy().tobytes()
+    artifact = SimpleNamespace(read_range=lambda offset, size: stored[offset:offset + size])
+
+    def run(stored_format):
+        obj = SimpleNamespace(layout="ggml_rows_v1", format=stored_format, shape=(n, k), offset=0)
+        artifact.object = lambda _: obj
+        parameter = SimpleNamespace(shape=(n, k), source=SimpleNamespace(
+            read_encoded=lambda a, b: SimpleNamespace(codes=codes, format="ggml_q4_k")))
+        return vg.verify_ggml_rows(artifact, {"object": 0}, parameter)
+
+    assert run("ggml_q4_k")
+    assert not run("ggml_iq4_nl")
+
+
+def test_a_report_path_may_not_name_an_input_and_is_published_by_replacement(tmp_path):
+    # DR-273
+    model = tmp_path / "model"
+    model.mkdir()
+    shard = model / "model.safetensors"
+    shard.write_bytes(b"x")
+    artifact = tmp_path / "a-00001.infernix"
+    artifact.write_bytes(b"x")
+    part = tmp_path / "a-00002.infernix"
+    part.write_bytes(b"x")
+    for report in (shard, artifact, part):
+        with pytest.raises(SystemExit, match="would overwrite"):
+            va.check_report_path(report, [model, artifact, None])
+    va.check_report_path(tmp_path / "report.json", [model, artifact, None])
+    target = tmp_path / "report.json"
+    target.write_text("old")
+    va.write_report(target, "new")
+    assert target.read_text() == "new" and not list(tmp_path.glob("report.json.*"))
+
+
+def _p12_source(tmp_path, width=8):
+    rows = 4
+    words = np.zeros((rows, width), np.uint16) + 0x3F80
+    row_bytes = 2 * width
+    per_block = p12.BLOCK_BYTES // row_bytes
+    header = bytearray(p12.BLOCK_BYTES)
+    p12.NGRAM_HEADER.pack_into(header, 0, p12.NGRAM_MAGIC, p12.NGRAM_VERSION, p12.BLOCK_BYTES, rows, row_bytes,
+                               per_block, p12.BLOCK_BYTES, 1, VOLUME_ID)
+    import struct
+    struct.pack_into("<H", header, p12.NGRAM_FORMAT_OFFSET, 3)
+    body = np.zeros(p12.BLOCK_BYTES, np.uint8)
+    body[: rows * row_bytes] = words.astype("<u2").view(np.uint8).reshape(-1)
+    path = tmp_path / "bf16.ngram"
+    path.write_bytes(bytes(header) + body.tobytes())
+    return p12.Volume(path), width
+
+
+def test_p12_writer_never_replaces_or_removes_another_jobs_files(tmp_path):
+    # DR-133: a volume published during the conversion wins; DR-150: a stage that already exists is not removed.
+    source, width = _p12_source(tmp_path)
+    out = tmp_path / "out.ngram"
+    stale_stage = tmp_path / "out.ngram.tmp"
+    stale_stage.write_bytes(b"another job's stage")
+    winner = b"published by another job"
+
+    def publish_peer(done, total):
+        out.write_bytes(winner)
+
+    with pytest.raises(FileExistsError):
+        p12.write_volume(source, width, out, p12.packed_volume_id(source.volume_id), progress=publish_peer)
+    assert out.read_bytes() == winner
+    assert stale_stage.read_bytes() == b"another job's stage"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")) == ["out.ngram.tmp"]
+
+
+def test_p12_verify_refuses_a_request_that_reads_no_row(tmp_path):
+    # DR-151: zero rows checked "found no mismatch" in a damaged volume.
+    source, width = _p12_source(tmp_path)
+    out = tmp_path / "out.ngram"
+    p12.write_volume(source, width, out, p12.packed_volume_id(source.volume_id))
+    volume = p12.Volume(out)
+    assert p12.verify(source, volume, "all")["rows_checked"] == 4
+    for rows in ("0", "-3"):
+        with pytest.raises(ValueError, match="positive"):
+            p12.verify(source, volume, rows)
+
+
+def test_a_stored_bank_with_more_experts_than_the_gguf_is_refused(monkeypatch):
+    # DR-926
+    monkeypatch.setattr(vg, "ggml_expert_geometry", lambda layout, fmt, shape: SimpleNamespace(
+        gate_up_format="q4_k", down_format="q4_k", record_stride=4096, record_bytes=4096))
+    obj = SimpleNamespace(layout="l", format="f", shape=(2, 256, 256), offset=0)
+    artifact = SimpleNamespace(object=lambda _: obj)
+    bank = SimpleNamespace(shape=(1, 256, 256), gate_up_format="q4_k", down_format="q4_k", label="bank")
+    with pytest.raises(ValueError, match="stored bank shape"):
+        vg.verify_bank(artifact, {"object": 0}, bank)
+
+
+def test_a_stored_gdn_configuration_must_match_the_rebuilt_one():
+    # DR-927
+    rebuilt = {"hidden_size": 64, "gdn_output_order": "ggml_tiled", "gdn_a": "direct",
+               "ngram_table": {"format": "iq4_nl", "rows": 5}}
+    stored = {**rebuilt, "ngram_table": {"format": "iq4_nl", "rows": 5, "volume_id": "00"}, "published": "x"}
+    assert vg.config_differences(stored, rebuilt) == []
+    for key in ("gdn_a", "gdn_output_order"):
+        broken = {k: v for k, v in stored.items() if k != key}
+        assert vg.config_differences(broken, rebuilt) == [key]
+    assert vg.config_differences({**stored, "ngram_table": {"format": "q8_0", "rows": 5}}, rebuilt) == ["ngram_table"]

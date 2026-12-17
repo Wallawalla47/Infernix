@@ -392,3 +392,40 @@ def test_private_component_storage_cannot_be_packed_with_target_weights():
     prepared = shared.prepare(device="cpu")
     assert len(prepared.weights) == 1
     assert prepared.bindings["draft"] == prepared.bindings["target"]
+
+
+def test_a_shared_parameters_effective_source_follows_its_targets_current_source():
+    model = _model(("key", "context_key"))
+    recipe = Recipe(model)
+    recipe.share("context_key", "key")
+    replacement = torch.full((4, 128), 8, dtype=torch.bfloat16)
+    recipe.assign("key", source=array_source(replacement, "replacement"))  # after the alias was made
+    assert torch.equal(recipe.effective_source("key").values(), replacement.reshape(-1))
+    assert torch.equal(recipe.effective_source("context_key").values(), replacement.reshape(-1))
+    own = torch.full((4, 128), 3, dtype=torch.bfloat16)
+    recipe.assign("context_key", source=array_source(own, "own"))  # a physical assignment ends the sharing
+    assert torch.equal(recipe.effective_source("context_key").values(), own.reshape(-1))
+    assert torch.equal(recipe.effective_source("key").values(), replacement.reshape(-1))
+
+
+def test_an_a4_alias_of_a_multiplier_nvfp4_parent_needs_its_own_activation_scale():
+    codes = torch.zeros(128, 32, dtype=torch.uint8)
+    scales = torch.full((128, 4), 0x38, dtype=torch.uint8)
+    word = struct.pack("<f", 0.5)
+
+    def no_values(begin, end):
+        raise AssertionError("encoded import must not require decoded source values")
+
+    source = LogicalSource((128, 64), "mul", no_values,
+                           lambda begin, end: EncodedRows("nvfp4_mul", codes[begin:end], scales[begin:end], None, word))
+    model = Model({"text": {"config": {}}})
+    for name in ("key", "context_key"):
+        model.add(Parameter(name, (128, 64), source, inputs=(name + "/input",)))
+    recipe = Recipe(model)
+    recipe.share("context_key", "key")
+    recipe.assign("key", format="nvfp4_mul", layout="block_scale_k16_m128x4_v1", method=import_encoded)
+    recipe.use("context_key", "context_key/input", activation_policy="AllowA4")
+    with pytest.raises(ValueError, match="independent activation scale"):
+        recipe.prepare(device="cpu")
+    recipe.use("context_key", "context_key/input", activation_policy="A16Only")  # weight-only alias needs none
+    recipe.prepare(device="cpu")

@@ -58,12 +58,21 @@ def _blocks(v: torch.Tensor) -> torch.Tensor:
     return v.to(torch.float32).reshape(*v.shape[:-1], v.shape[-1] // 16, 16)
 
 
+def _input_scale(input_scale: float | torch.Tensor) -> torch.Tensor:
+    """The global input scale as FP32; zero, negative, NaN and infinite scales are not scales (they would
+    make every block a guarded or unexplained one)."""
+    g = torch.as_tensor(input_scale, dtype=torch.float32)
+    if not bool((torch.isfinite(g) & (g > 0)).all()):
+        raise ValueError(f"the A4 input scale must be finite and positive, not {input_scale!r}")
+    return g
+
+
 def a4_quantize(v: torch.Tensor, input_scale: float | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Design §16.2: returns doubled E2M1 values ``c2`` (int8, [..., K]) and E4M3FN scale words."""
 
     if v.dtype != torch.bfloat16:
         raise ValueError("A4 quantizes BF16 vectors")
-    g = torch.as_tensor(input_scale, dtype=torch.float32)
+    g = _input_scale(input_scale)
     x = _blocks(v)
     amax = x.abs().amax(dim=-1)
     s = _e4m3_rn_satfinite(amax / (g * 6.0))
@@ -78,7 +87,7 @@ def a4_quantize(v: torch.Tensor, input_scale: float | torch.Tensor) -> tuple[tor
 def a4_dequantize(c2: torch.Tensor, scale_words: torch.Tensor, input_scale: float | torch.Tensor) -> torch.Tensor:
     """FP32 value of each A4 element: (c2 / 2) * fl(e4m3(s) * g), as ModelOpt's fake quant forms it."""
 
-    g = torch.as_tensor(input_scale, dtype=torch.float32)
+    g = _input_scale(input_scale)
     d = (_e4m3_value(scale_words) * g).unsqueeze(-1)
     q = c2.to(torch.float32).reshape(*c2.shape[:-1], c2.shape[-1] // 16, 16) * 0.5
     return (q * d).reshape(c2.shape)
@@ -90,7 +99,7 @@ def modelopt_rule(v: torch.Tensor, input_scale: float | torch.Tensor) -> tuple[t
     Returns the FP32 fake-quantized values and a per-block mask of blocks where the 1e-5 guard fired.
     """
 
-    g = torch.as_tensor(input_scale, dtype=torch.float32)
+    g = _input_scale(input_scale)
     x = _blocks(v)
     amax = x.abs().amax(dim=-1, keepdim=True)
     scale = _e4m3_value(_e4m3_rn_satfinite(amax / (g * 6.0))) * g

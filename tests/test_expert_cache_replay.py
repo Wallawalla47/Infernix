@@ -434,6 +434,69 @@ def test_pools_are_read_from_any_of_their_forms(tmp_path):
         ei.read_pools(path, 4)
 
 
+def test_per_request_deltas_pair_only_matching_workloads(tmp_path, capsys):
+    # DR-437: a request whose routed count differs from the log's is reported, not turned into a delta.
+    trace = ht.synthetic_trace(layers=4, experts=32, top_k=4, requests=3, prompt=64, decode=48, chunk=32, seed=6)
+    trace.header['frames'] = 40
+    path = tmp_path / 'trace.bin'
+    ht.write_trace(path, trace.header, trace.rounds)
+    routed = [sum(np.unique(r.routes[layer][r.live]).size for layer in range(4)) for r in trace.rounds]
+    per_request, previous = [], None
+    for r, n in zip(trace.rounds, routed):
+        if r.kind == ht.PREFILL and previous != ht.PREFILL:
+            per_request.append(0)
+        per_request[-1] += n
+        previous = r.kind
+    per_request[1] += 5  # the log's second request is another workload
+    log = tmp_path / 'engine.log'
+    log.write_text('expert cache: no saved state yet, so it starts empty and fills as requests arrive\n'
+                   + ''.join(f'expert cache: 40 frames; request 50.0% of {n} routed experts hit, 10 promotions, '
+                             f'5 landed, 7 misses CPU-served; since start 50.0%\n' for n in per_request))
+    out = tmp_path / 'validate.json'
+    assert rp.main([str(path), '--validate', '--engine-log', str(log), '--json', str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert report['per_request']['routed_differing'] == 1 and len(report['per_request']['points']) == 2
+
+
+def test_replay_inputs_refuse_what_the_engine_refuses(tmp_path):
+    # RX-628: a ranking that repeats a key (load_expert_state refuses it).
+    path = tmp_path / 'dup.state'
+    _write_state(path, 'id', np.arange(8), [1, 1])
+    with pytest.raises(ValueError, match='twice'):
+        ei.read_expert_state(path)
+    # RX-630: fractional layer ids are not layers 0 and 1, in both forms.
+    pools = tmp_path / 'pools.json'
+    for spec in ({'pools': [[0.8, 1.4]]}, {'pools': [{'stride': 8, 'layers': [0.8, 1.4]}]},
+                 {'pool_of_layer': {'0.8': 0, '1.4': 0}}, {'pool_of_layer': [0, 0], 'x': 1}):
+        pools.write_text(json.dumps(spec))
+        if 'x' in spec:
+            assert ei.read_pools(pools, 2) == [[0, 1]]
+            continue
+        with pytest.raises(ValueError):
+            ei.read_pools(pools, 2)
+    # DR-380: two declarations of one stride are one pool (the engine makes one pool per stride); different
+    # strides, and entries with no stride, stay separate.
+    pools.write_text(json.dumps({'pools': [{'stride': 4096, 'layers': [0]}, {'stride': 4096, 'layers': [1]}]}))
+    assert ei.read_pools(pools, 2) == [[0, 1]]
+    pools.write_text(json.dumps({'pools': [{'stride': 4096, 'layers': [0]}, {'stride': 512, 'layers': [1]}]}))
+    assert ei.read_pools(pools, 2) == [[1], [0]]
+    pools.write_text(json.dumps({'pools': [{'layers': [0]}, {'layers': [1]}]}))
+    assert ei.read_pools(pools, 2) == [[0], [1]]
+
+
+def test_a_new_session_does_not_inherit_the_previous_link_split(tmp_path):
+    # RX-629: only the first session logs a split; the second must read none, not the first's 11/256.
+    log = tmp_path / 'engine.log'
+    log.write_text('CPU expert team: 6 workers; decode misses kept on the link: 11/256 (the share form)\n'
+                   'expert cache: no saved state yet, so it starts empty and fills as requests arrive\n'
+                   'expert cache: no saved state yet, so it starts empty and fills as requests arrive\n')
+    parsed = ei.read_engine_log(log)
+    assert (parsed.link_share, parsed.link_divisor) == (0, 0)
+    log.write_text('CPU expert team: 6 workers; decode misses kept on the link: 11/256 (the share form)\n'
+                   'expert cache: no saved state yet, so it starts empty and fills as requests arrive\n')
+    assert ei.read_engine_log(log).link_share == 11
+
+
 def test_engine_log_parser_reads_the_expert_cache_lines(tmp_path):
     log = tmp_path / 'engine.log'
     log.write_text('\n'.join([
@@ -521,3 +584,12 @@ def test_headroom_takes_the_warm_start_and_the_pools(tmp_path):
     seeded = engine.sim.seeded_keys
     assert len(seeded) == 24 and sum(1 for k in seeded if k < 2 * 32) == 12
     assert seeded[:12] == [int(k) for k in ranked if k < 2 * 32][:12]
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_belady_serves_uncached_when_every_resident_is_protected_or_there_are_no_frames(bypass):
+    # DR-786: one frame, two keys in one group (and zero frames) exhausted the eviction heap.
+    sim = _belady(1, [[0, 1], [0, 1]], bypass=bypass)
+    assert sim.miss + sim.hits == 4 and len(sim.res) <= 1
+    empty = _belady(0, [[0], [1], [0]], bypass=bypass)
+    assert (empty.hits, empty.miss) == (0, 3) and not empty.res

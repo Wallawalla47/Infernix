@@ -106,6 +106,9 @@ def _parse(path: Path) -> tuple[dict, list[GgufTensor]]:
     metadata = {}
     for _ in range(kvs):
         key = cursor.string()
+        if key in metadata:
+            # A repeated key would let the last entry silently decide (an alignment, say, that places every tensor).
+            raise ValueError(f"{path}: duplicate GGUF metadata key {key!r}")
         metadata[key] = cursor.value(cursor.take("<I"))
     infos = []
     for _ in range(count):
@@ -116,15 +119,33 @@ def _parse(path: Path) -> tuple[dict, list[GgufTensor]]:
         offset = cursor.take("<Q")
         infos.append((name, dims, kind, offset))
     alignment = int(metadata.get("general.alignment", 32))
+    if alignment <= 0:
+        raise ValueError(f"{path}: general.alignment must be positive")
     data_start = (cursor.at + alignment - 1) // alignment * alignment
+    file_bytes = path.stat().st_size
     tensors = []
     for name, dims, kind, offset in infos:
         elems, size = block_geometry(kind)
         total = prod(dims)
         if total % elems:
             raise ValueError(f"{path}: {name} is not whole blocks")
-        tensors.append(GgufTensor(name, dims, kind, path, data_start + offset, total // elems * size))
+        if offset % alignment:
+            raise ValueError(f"{path}: {name} starts at {offset}, not a multiple of the alignment {alignment}")
+        tensor = GgufTensor(name, dims, kind, path, data_start + offset, total // elems * size)
+        if tensor.offset + tensor.nbytes > file_bytes:
+            raise ValueError(f"{path}: {name} extends past the end of the file")
+        tensors.append(tensor)
+    # Distinct tensors own distinct bytes: overlapping spans would return one region as two weights.
+    ordered = sorted(tensors, key=lambda t: t.offset)
+    for earlier, later in zip(ordered, ordered[1:]):
+        if later.offset < earlier.offset + earlier.nbytes:
+            raise ValueError(f"{path}: {earlier.name} and {later.name} overlap")
     return metadata, tensors
+
+
+def _identity(path: Path) -> tuple[int, int, int, int]:
+    status = path.stat()
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
 
 
 def _split_int(path: Path, metadata: dict, key: str, required: bool = True) -> int | None:
@@ -188,7 +209,13 @@ class GgufStore:
             raise ValueError("a GGUF store needs at least one file")
         self.metadata: dict = {}
         self.tensors: dict[str, GgufTensor] = {}
+        # The offsets below are those of the file as parsed: a file replaced before it is mapped would return
+        # unrelated bytes for them, so each file's identity is taken first and checked again after the parse and
+        # whenever it is mapped.
+        self._identities = {path: _identity(path) for path in self.paths}
         parsed = [(path, *_parse(path)) for path in self.paths]
+        for path in self.paths:
+            self._check_unchanged(path)
         _check_split(parsed)
         for path, metadata, tensors in parsed:
             for key, value in metadata.items():
@@ -217,9 +244,16 @@ class GgufStore:
         except KeyError as error:
             raise ValueError(f"GGUF store has no tensor {name!r}") from error
 
+    def _check_unchanged(self, path: Path) -> None:
+        if _identity(path) != self._identities[path]:
+            raise ValueError(f"{path}: the GGUF file changed after its header was read")
+
     def _map(self, path: Path) -> np.memmap:
         if path not in self._maps:
-            self._maps[path] = np.memmap(path, dtype=np.uint8, mode="r")
+            self._check_unchanged(path)
+            mapped = np.memmap(path, dtype=np.uint8, mode="r")
+            self._maps[path] = mapped
+            self._check_unchanged(path)  # the file that was mapped is the one that was parsed
         return self._maps[path]
 
     def raw(self, name: str, row_begin: int = 0, row_end: int | None = None) -> np.ndarray:

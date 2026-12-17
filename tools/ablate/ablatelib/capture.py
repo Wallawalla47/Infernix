@@ -53,13 +53,17 @@ def run_capture(run, kinds: dict[str, list[str]], log=print) -> dict:
     shape = previous.get("shape") if previous.get("identity") == ident else None
     index: dict = {"identity": ident, "shape": shape, "prompts": {}}
     todo: list[tuple[str, str]] = []
+    queued: set[str] = set()
     for kind, prompts in kinds.items():
         for i, prompt in enumerate(prompts):
             fp = fingerprint(prompt, ident)
             entry = {"fingerprint": fp, "prompt_tokens": (known.get(fp) or {}).get("prompt_tokens")}
             index["prompts"][f"{kind}:{i}"] = entry
             if shape is None or entry["prompt_tokens"] is None or not _complete(out / f"{fp}.f32", shape):
-                todo.append((f"{kind}:{i}", prompt))
+                # One recording per fingerprint: the same prompt listed twice is recorded once and shared.
+                if fp not in queued:
+                    queued.add(fp)
+                    todo.append((f"{kind}:{i}", prompt))
     if not todo:
         log("  every prompt is already recorded")
         write_json(previous_path, index)
@@ -82,6 +86,9 @@ def run_capture(run, kinds: dict[str, list[str]], log=print) -> dict:
             rows.astype("<f4").tofile(tmp)
             replace_file(tmp, target)
             entry["prompt_tokens"] = prompt_tokens
+            for other in index["prompts"].values():  # every entry sharing this recording
+                if other["fingerprint"] == entry["fingerprint"]:
+                    other["prompt_tokens"] = prompt_tokens
             if n % 40 == 0 or n == len(todo):
                 log(f"  recorded {n}/{len(todo)} ({time.monotonic() - started:.0f} s with the engine's start)")
                 write_json(previous_path, index)     # an interruption keeps what is recorded

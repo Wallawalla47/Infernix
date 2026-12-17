@@ -313,11 +313,42 @@ def run_kl(arm_stock: Arm, arm_cand: Arm, prompts: list[str]) -> dict:
 
 
 def mcnemar(a: dict[str, bool], b: dict[str, bool]) -> dict:
-    only_a = sum(1 for k in a if a[k] and not b.get(k))
-    only_b = sum(1 for k in a if b.get(k) and not a[k])
+    """McNemar's test over the questions both arms answered; the ones only one arm has are counted, not paired."""
+    common = a.keys() & b.keys()
+    if not common:
+        raise ValueError("the two arms share no question, so there is nothing to pair")
+    only_a = sum(1 for k in common if a[k] and not b[k])
+    only_b = sum(1 for k in common if b[k] and not a[k])
     n = only_a + only_b
     p = 1.0 if n == 0 else min(1.0, 2 * sum(math.comb(n, i) for i in range(min(only_a, only_b) + 1)) / 2 ** n)
-    return {"stock_only": only_a, "candidate_only": only_b, "p_two_sided": p}
+    return {"stock_only": only_a, "candidate_only": only_b, "p_two_sided": p, "paired": len(common),
+            "unpaired_stock": len(a.keys() - common), "unpaired_candidate": len(b.keys() - common)}
+
+
+def task_inputs() -> dict:
+    """What the stock results depend on besides the engine: the tasks' definitions, the evaluation frameworks'
+    versions and the pinned HumanEval+ file. A changed scorer or task implementation is another stock result."""
+    from importlib import metadata
+    versions = {}
+    for name in ("lm_eval", "datasets", "evalplus", "numpy"):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    return {"lm_tasks": LM_TASKS, "packages": versions, "humaneval": HUMANEVAL_SHA, "ask": ASK}
+
+
+def reserve_dir(parent: Path, name: str) -> Path:
+    """A new directory `name` under `parent` (a numeric suffix when taken): created here and now, so two runs that
+    start in the same second never share one."""
+    for attempt in range(1000):
+        path = parent / (name if attempt == 0 else f"{name}-{attempt + 1}")
+        try:
+            path.mkdir(parents=True)
+            return path
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"no free directory name {name} under {parent}")
 
 
 def evaluate(run, candidate: str, tasks: str, context: int | None, limit: int | None, kl_prompts: str | None,
@@ -330,13 +361,14 @@ def evaluate(run, candidate: str, tasks: str, context: int | None, limit: int | 
     if unknown:
         raise SystemExit(f"unknown task(s) {unknown}")
     label = Path(candidate).parent.name if candidate.endswith(".json") else candidate
-    out = run.sub("eval", f"{label}-{time.strftime('%Y%m%dT%H%M%S')}")
+    out = reserve_dir(run.sub("eval"), f"{label}-{time.strftime('%Y%m%dT%H%M%S')}")
     # The stock results are reused while the engine's command line and binary are the same (an Infernix update is
     # another stock model).
     argv = Engine(run, "generate", context=context).argv(port=1)
     # The files the command line names as they are now (a LoRA adapter replaced in place is another stock model).
     stamps = [files_stamp(a) for a in argv]
-    setup = hashlib.sha256(json.dumps([argv, limit, sha256_file(run.serve_binary), stamps]).encode()).hexdigest()[:16]
+    setup = hashlib.sha256(json.dumps([argv, limit, sha256_file(run.serve_binary), stamps, task_inputs()],
+                                      sort_keys=True).encode()).hexdigest()[:16]
     stock_dir = run.sub("eval", "stock", setup)
     results: dict = {"candidate": str(sc), "context": context, "limit": limit, "stock_cache": str(stock_dir), "tasks": {}}
     for task in wanted:
@@ -391,7 +423,11 @@ def compare(task: str, stock: dict, cand: dict, limited: bool = False) -> dict:
                      "band_95": None if limited else band,
                      "reading": None if band is None or limited or key.startswith(NO_READING) else
                      ("within the noise band" if abs(diff) <= band else "outside the noise band")}
-    return {"metrics": rows, "truncated": {"stock": stock.get("truncated"), "candidate": cand.get("truncated")}}
+    result = {"metrics": rows, "truncated": {"stock": stock.get("truncated"), "candidate": cand.get("truncated")}}
+    if not rows:  # no metric in common: not a comparison, and not a clean result either
+        result["inconclusive"] = (f"the arms report no metric in common (stock: {sorted(stock['metrics'])}, "
+                                  f"candidate: {sorted(cand['metrics'])})")
+    return result
 
 
 def summary_md(results: dict) -> str:
@@ -409,6 +445,9 @@ def summary_md(results: dict) -> str:
                   f"{h['mcnemar_plus']['p_two_sided']:.3g}; cap hits {h['stock']['cap_hits']} / {h['candidate']['cap_hits']}", ""]
     for task in LM_TASKS:
         if task in t:
+            if t[task].get("inconclusive"):
+                lines += [f"**{task}**: INCONCLUSIVE, {t[task]['inconclusive']}", ""]
+                continue
             lines += [f"**{task}**", "", "| metric | stock | candidate | difference | 95% band | reading |", "|---|---|---|---|---|---|"]
             for key, r in t[task]["metrics"].items():
                 band = "-" if r["band_95"] is None else f"{r['band_95']:.4f}"

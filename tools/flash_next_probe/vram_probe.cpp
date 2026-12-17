@@ -170,10 +170,10 @@ struct Dxgi {
         }
         return n;
     }
-    DXGI_QUERY_VIDEO_MEMORY_INFO query(DXGI_MEMORY_SEGMENT_GROUP group) const {
-        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        adapter->QueryVideoMemoryInfo(0, group, &info);
-        return info;
+    // `info` is only meaningful when this returns true: a failed query is no zero usage or availability.
+    bool query(DXGI_MEMORY_SEGMENT_GROUP group, DXGI_QUERY_VIDEO_MEMORY_INFO& info) const {
+        info = {};
+        return SUCCEEDED(adapter->QueryVideoMemoryInfo(0, group, &info));
     }
 };
 
@@ -212,12 +212,16 @@ struct Kmt {
     bool device_segments(std::uint64_t& limit, std::uint64_t& committed, std::uint64_t& resident) const {
         limit = committed = resident = 0;
         bool any                     = false;
+        bool complete                = true; // every segment answered: a failed one may be a local segment
         for (ULONG s = 0; s < segments; ++s) {
             D3DKMT_QUERYSTATISTICS q{};
             q.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
             q.AdapterLuid            = luid;
             q.QuerySegment.SegmentId = s;
-            if (D3DKMTQueryStatistics(&q) < 0) { continue; }
+            if (D3DKMTQueryStatistics(&q) < 0) {
+                complete = false;
+                continue;
+            }
             const auto& seg = q.QueryResult.SegmentInformation;
             if (seg.Aperture != 0) { continue; }
             if (seg.SegmentProperties.SystemMemory != 0) { continue; }
@@ -226,7 +230,8 @@ struct Kmt {
             resident += seg.BytesResident;
             any = true;
         }
-        return any;
+        // Totals over only some of the segments would understate the committed bytes: report them as unavailable.
+        return any && complete;
     }
 };
 #endif
@@ -278,10 +283,11 @@ struct Probe {
         Snapshot s;
         check(cudaMemGetInfo(&s.cuda_free, &s.cuda_total), "cudaMemGetInfo");
 #ifdef _WIN32
-        if (has_dxgi) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonlocal{};
+        // The DXGI figures are marked present only when both queries answered.
+        if (has_dxgi && dxgi.query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL, local) &&
+            dxgi.query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, nonlocal)) {
             s.dxgi                = true;
-            const auto local      = dxgi.query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
-            const auto nonlocal   = dxgi.query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
             s.local_budget        = local.Budget;
             s.local_usage         = local.CurrentUsage;
             s.local_avail_res     = local.AvailableForReservation;
@@ -534,7 +540,10 @@ void section_query_cost(const Probe& probe) {
                        }});
 #ifdef _WIN32
     if (probe.has_dxgi) {
-        queries.push_back({"DXGI QueryVideoMemoryInfo LOCAL", [&] { (void)probe.dxgi.query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL); }});
+        queries.push_back({"DXGI QueryVideoMemoryInfo LOCAL", [&] {
+                               DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                               (void)probe.dxgi.query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info);
+                           }});
         queries.push_back({"DXGI IsCurrent + EnumOutputs", [&] {
                                (void)probe.dxgi.factory->IsCurrent();
                                (void)probe.dxgi.outputs();

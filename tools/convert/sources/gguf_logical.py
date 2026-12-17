@@ -30,6 +30,8 @@ def ggml_matrix(store: GgufStore, name: str, shape: tuple[int, int]) -> LogicalS
             codes, scales = decode_q8_0(np.ascontiguousarray(store.raw(name, begin, end)), end - begin, k)
             if (codes == -128).any():
                 raise ValueError(f"{name}: Q8_0 code -128 has no q8_g32_fp16 encoding")
+            if not np.isfinite(np.ascontiguousarray(scales).view("<f2")).all():
+                raise ValueError(f"{name}: a Q8_0 scale is not finite (every weight of its block would be)")
             return EncodedRows("q8_g32_fp16", torch.from_numpy(codes.copy()).reshape(end - begin, k // 32, 32),
                                torch.from_numpy(scales.copy()).view(torch.float16))
 
@@ -165,7 +167,11 @@ def value_head_columns(source: LogicalSource, heads: int, head_width: int, key_h
         rows = source.read_encoded(begin, end)
         if rows.format != "q8_g32_fp16":
             raise ValueError(f"{source.label}: {rows.format} rows cannot move column blocks exactly")
-        return EncodedRows(rows.format, rows.codes[:, index].contiguous(), rows.scales[:, index].contiguous())
+        # The row-split layout pads K to whole 128-element units with zero groups after the logical ones: only the
+        # logical groups move, the padding stays where the writer requires it.
+        groups = rows.codes.shape[1]
+        moved = torch.cat((index, torch.arange(len(index), groups)))
+        return EncodedRows(rows.format, rows.codes[:, moved].contiguous(), rows.scales[:, moved].contiguous())
 
     return LogicalSource((n, k), f"value_head_columns({source.label})", read,
                          encoded if source.read_encoded is not None else None)

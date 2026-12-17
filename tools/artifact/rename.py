@@ -89,25 +89,27 @@ def _plan(
         + bytes(payload_offset - HEADER.size - new_json_bytes)
     )
     new_entry = entry.parent / names[0]
-    targets = [new for _, new in renames] + [new_entry]
-    if entry.with_name(entry.name + REPORT_SUFFIX).exists():
-        # The report follows the files (_rename_report): a stale report at its new name must refuse the rename
-        # before anything moves.
-        targets.append(new_entry.with_name(new_entry.name + REPORT_SUFFIX))
+    # The report follows the files (_renamed_report_text). A report already at the new name must refuse the
+    # rename before anything moves, whether or not the entry has one of its own: it would otherwise be
+    # adopted as this artifact's provenance.
+    targets = [new for _, new in renames] + [new_entry, new_entry.with_name(new_entry.name + REPORT_SUFFIX)]
     for target in targets:
         if target.exists():
             raise ArtifactError(f"{target} already exists")
     return new_entry, renames, old_region, new_region
 
 
-def _renamed_report_text(entry: Path, paths: dict[str, str]) -> str | None:
+def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
     """The entry's conversion report with the moved output files updated, or None without a report.
 
     Only the fields that name the moved output set change, and only where the whole value is one of
-    the old paths: `output`, and each `files` item (a path string or an object's `path`). Provenance
-    and every other field are copied as they are, so a source or companion whose name merely contains
-    an old file name is left alone. A report that does not parse or lacks that shape refuses the
-    rename before anything moves."""
+    the old files: `output`, and each `files` item (a path string or an object's `path`). A value names an
+    old file by its bare name or by a path to it, relative or absolute whatever the spelling of the
+    invocation; it keeps its own form. Provenance and every other field are copied as they are, so a
+    source or companion whose name merely contains an old file name is left alone. A report that does not
+    parse or lacks that shape refuses the rename before anything moves."""
+    bare = {old.name: new.name for old, new in moves.items()}
+    identity = {os.path.normcase(os.path.abspath(old)): new.name for old, new in moves.items()}
     report = entry.with_name(entry.name + REPORT_SUFFIX)
     if not report.exists():
         return None
@@ -118,18 +120,30 @@ def _renamed_report_text(entry: Path, paths: dict[str, str]) -> str | None:
     if not isinstance(value, dict):
         raise ArtifactError(f"{report}: the conversion report is not a JSON object")
 
-    def moved(item):
-        return paths.get(item, item) if isinstance(item, str) else item
+    def moved(item: str) -> str:
+        if item in bare:
+            return bare[item]
+        base = os.path.basename(item)
+        try:
+            new_name = identity.get(os.path.normcase(os.path.abspath(item))) if base else None
+        except ValueError:
+            new_name = None
+        return item[: len(item) - len(base)] + new_name if new_name is not None else item
 
+    files = value.get("files", [])
+    if "output" in value and not isinstance(value["output"], str):
+        raise ArtifactError(f"{report}: the report's output is not a path string")
+    if not isinstance(files, list) or not all(
+        isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("path"), str)) for item in files
+    ):
+        raise ArtifactError(f"{report}: the report's files are not a list of path strings or objects with a path")
     if "output" in value:
         value["output"] = moved(value["output"])
-    files = value.get("files")
-    if isinstance(files, list):
-        for index, item in enumerate(files):
-            if isinstance(item, dict) and "path" in item:
-                item["path"] = moved(item["path"])
-            else:
-                files[index] = moved(item)
+    for index, item in enumerate(files):
+        if isinstance(item, dict):
+            item["path"] = moved(item["path"])
+        else:
+            files[index] = moved(item)
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -138,11 +152,7 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
     new_entry, renames, old_region, new_region = _plan(entry, new_name, numbered)
     names = {entry.name: new_entry.name}
     names.update({old.name: new.name for old, new in renames})
-    # Old path or bare name -> new, for the report's exact-value matches.
-    paths = dict(names)
-    paths[str(entry)] = str(new_entry)
-    paths.update({str(old): str(new) for old, new in renames})
-    report_text = _renamed_report_text(entry, paths)
+    report_text = _renamed_report_text(entry, {entry: new_entry, **dict(renames)})
     old_report = entry.with_name(entry.name + REPORT_SUFFIX)
     new_report = new_entry.with_name(new_entry.name + REPORT_SUFFIX)
     staged = None
@@ -169,6 +179,13 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
             os.fsync(stream.fileno())
         os.rename(entry, new_entry)
         entry_moved = True
+        # The set is checked at its new names inside the transaction: a failure here undoes the rename.
+        with Artifact(new_entry) as artifact:
+            offset = 0
+            for file in artifact.directory.files[:-1]:
+                offset += file.payload_bytes
+                artifact.read_range(offset, 1)
+            artifact_id = artifact.artifact_id.hex()
         if staged is not None:
             os.rename(staged, new_report)
             report_published = True
@@ -188,12 +205,6 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
         if staged is not None:
             staged.unlink(missing_ok=True)
     report = new_report if staged is not None else None
-    with Artifact(new_entry) as artifact:
-        offset = 0
-        for file in artifact.directory.files[:-1]:
-            offset += file.payload_bytes
-            artifact.read_range(offset, 1)
-        artifact_id = artifact.artifact_id.hex()
     others = sorted(
         str(path) for path in entry.parent.glob(entry.name + ".*") if path.is_file()
     )

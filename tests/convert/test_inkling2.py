@@ -340,7 +340,8 @@ def test_a_floating_point_final_dspark_visit_is_refused_before_publishing(tmp_pa
         assert artifact.directory.components["dspark"]["config"]["target_layer_ids"] == [1, 3, 5, 8]
 
 
-VH, VHEADS, VLAYERS, VPATCH, VMERGE, VGRID, VPROJ = 16, 2, 2, 2, 2, 4, 24
+# 16 heads of 64: the tower geometry the engine loads (the converter refuses any other)
+VH, VHEADS, VLAYERS, VPATCH, VMERGE, VGRID, VPROJ = 1024, 16, 2, 2, 2, 4, 24
 
 
 def _vision_checkpoint(source):
@@ -535,3 +536,135 @@ def test_a_different_image_processor_is_refused(tmp_path):
     with pytest.raises(ValueError, match="image_mean"):
         main(["--model", str(source), "--recipe", "inkling2_mini", "--components", "text,vision", "--out",
               str(tmp_path / "model.infernix"), "--device", "cpu"])
+
+
+def test_the_verifier_of_a_text_only_artifact_does_not_need_the_drafter_file(tmp_path):
+    from tools.convert.verify_inkling2 import verify
+
+    source = tmp_path / "source"
+    source.mkdir()
+    _checkpoint(source)
+    out = tmp_path / "model.infernix"
+    main(["--model", str(source), "--recipe", "inkling2_mini", "--components", "text", "--out", str(out),
+          "--device", "cpu"])
+    (source / "mtp.safetensors").unlink()
+    assert "unconverted_drafter" in verify(source, out)
+
+
+def _edit_directory(path, change) -> None:
+    """Rewrites the entry's directory JSON in place (the same length: the edit pads with spaces)."""
+    from tools.artifact.framing import HEADER
+    from tools.artifact.schema import encode_directory
+
+    with path.open("r+b") as stream:
+        magic, reserve, identity = HEADER.unpack(stream.read(HEADER.size))
+        value = json.loads(stream.read(reserve))
+        change(value)
+        data = encode_directory(value)
+        assert len(data) <= reserve
+        stream.seek(HEADER.size)
+        stream.write(data + b" " * (reserve - len(data)))
+
+
+def test_the_verifier_refuses_the_right_bytes_under_the_wrong_shape(tmp_path):
+    from tools.convert.verify_inkling2 import verify
+
+    source, _, _, out = _convert(tmp_path)
+
+    def reshape(value):
+        binding = value["bindings"]["text/embedding_norm"]
+        for obj in value["objects"]:
+            if obj["id"] == binding["object"]:
+                obj["shape"] = [H // 2, 2]
+
+    _edit_directory(out, reshape)
+    with pytest.raises(AssertionError, match="shape"):
+        verify(source, out)
+
+
+def test_the_verifier_refuses_a_drafter_artifact_without_its_fold_bindings(tmp_path):
+    from tools.convert.verify_inkling2 import verify
+
+    source, _, _, out = _convert(tmp_path)
+
+    def drop(value):
+        names = ("dspark/markov/fold", "dspark/markov/fold_bias")
+        for name in names:
+            del value["bindings"][name]
+        value["uses"] = [use for use in value["uses"] if use["parameter"] not in names]
+
+    _edit_directory(out, drop)
+    with pytest.raises(AssertionError, match="derived bindings"):
+        verify(source, out)
+
+
+def test_the_rank_verifier_uses_the_converters_special_token_domain(tmp_path):
+    from tools.convert.verify_inkling2 import _verify_rank
+
+    tokenizer = {"model": {"vocab": {c: i for i, c in enumerate("abcdefghij")}}, "added_tokens": [
+        {"id": 10, "content": "<|endoftext|>", "special": True}]}
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": {
+        "11": {"content": "<|end|>", "special": True}}}), encoding="utf-8")
+
+    def stored(order):
+        return b"".join(i.to_bytes(4, "little", signed=True) for i in order)
+
+    _verify_rank(stored([11, 10, *range(10)]), tmp_path, 12, None)  # both specials first, in either order
+    with pytest.raises(AssertionError, match="special tokens do not come first"):
+        _verify_rank(stored([10, 0, 11, *range(1, 10)]), tmp_path, 12, None)
+
+
+def _text_config(**edit):
+    from tools.convert.inkling2_loop import MXFP8_EXPERTS, text_config
+
+    config = _config()
+    config["text_config"].update({key: value for key, value in edit.items() if key != "loop"})
+    config["text_config"]["loop_config"].update(edit.get("loop", {}))
+    return text_config(config, [MXFP8_EXPERTS] * LAYERS)
+
+
+@pytest.mark.parametrize(("edit", "message"), [
+    ({"num_experts_per_tok": E + 1}, "exceeds n_routed_experts"),
+    ({"loop": {"num_passes": 1}}, "at least two passes"),
+    ({"hidden_size": 48}, "32-element"),
+    ({"intermediate_size": 40}, "32-element"),
+    ({"rel_extent": 9}, "rel_extent exceeds"),
+    ({"local_layer_ids": [1, 2, 4]}, "layer 0"),
+    ({"route_scale": 0.0}, "route_scale must be a positive finite FP32"),
+    ({"mlp_gate_softcap": -4.0}, "mlp_gate_softcap must be a positive finite FP32"),
+    ({"rms_norm_eps": 1e-50}, "rms_norm_eps must be a positive finite FP32"),
+    ({"final_logit_softcapping": 1e50}, "final_logit_softcapping must be a positive finite FP32"),
+])
+def test_text_settings_the_engine_refuses_are_refused_at_conversion(edit, message):
+    with pytest.raises(ValueError, match=message):
+        _text_config(**edit)
+    _text_config()  # the unedited config converts
+
+
+def test_drafter_and_tower_geometry_the_engine_refuses_is_refused_at_conversion():
+    from tools.convert.inkling2_loop import dspark_config, vision_config
+
+    text = _text_config()
+    base = _config()
+    for edit, message in (({"num_key_value_heads": 3}, "multiple of num_key_value_heads"), ({"block_size": 1}, "block_size"),
+                          ({"rope_theta": 0.0}, "rope_theta must be a positive finite FP32")):
+        source = {**base, "mtp_config": {**base["mtp_config"], **edit}}
+        with pytest.raises(ValueError, match=message):
+            dspark_config(source, text)
+    dspark_config(base, text)
+    vision = {"model_type": "inkling2_vision", "text_hidden_size": H, "native_patch_size": VPATCH,
+              "adapter_merge_size": VMERGE, "projection_hidden_dim": VPROJ, "projector_bias": False,
+              "hidden_size": 1024, "num_hidden_layers": 2, "num_attention_heads": 16, "mlp_ratio": 2.0,
+              "posemb_grid_size": VGRID, "layer_norm_eps": 1e-5}
+    vision_config({"vision_config": vision}, text)
+    for edit, message in (({"num_attention_heads": 8}, "16 heads of 64"), ({"projection_hidden_dim": 25}, "even"),
+                          ({"layer_norm_eps": 0.0}, "layer_norm_eps must be a positive finite FP32")):
+        with pytest.raises(ValueError, match=message):
+            vision_config({"vision_config": {**vision, **edit}}, text)
+
+
+def test_a_dflash2_softcap_before_the_correction_is_refused_at_conversion(tmp_path):
+    # The engine's selector applies a softcap only after its correction; the default order with a nonzero cap is unloadable.
+    with pytest.raises(ValueError, match="needs selector_softcap_mode after_correction"):
+        _dflash2_convert(tmp_path, mode="before_correction")

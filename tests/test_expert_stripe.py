@@ -77,3 +77,21 @@ def test_fraction_outside_the_record_is_refused(tmp_path):
     _artifact(tmp_path / "m.infernix")
     with pytest.raises(ArtifactError):
         write(tmp_path / "m.infernix", tmp_path / "m.stripe", 1.0)
+
+
+def test_the_stripe_may_not_replace_its_artifact_and_a_tail_less_header_is_refused(tmp_path):
+    # DR-784, DR-785
+    _artifact(tmp_path / "m.infernix")
+    with pytest.raises(SystemExit, match="would overwrite"):
+        write(tmp_path / "m.infernix", tmp_path / "m.infernix", 0.5)
+    out = tmp_path / "m.stripe"
+    write(tmp_path / "m.infernix", out, 0.5)
+    data = bytearray(out.read_bytes())
+    layer = struct.calcsize("<8sIIII16s")  # the first layer's record: stride, head, offset
+    stride, head, offset = struct.unpack_from("<QQQ", data, layer)
+    struct.pack_into("<QQQ", data, layer, stride, stride, offset)  # head == stride: no tail to compare
+    out.write_bytes(bytes(data))
+    with pytest.raises(ArtifactError, match="no tail"):
+        read_header(out)
+    with pytest.raises(ArtifactError, match="no tail"):
+        verify(tmp_path / "m.infernix", out)

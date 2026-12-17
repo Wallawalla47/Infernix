@@ -21,6 +21,7 @@ TREE = {
     "LICENSE": b"licence\n",
     "licenses/freetype.txt": b"ft\n",
     "include/fpdfview.h": b"// header\n",
+    "include/fpdf_text.h": b"// text header\n",
     "bin/pdfium.dll": b"MZ dll\n",
     "lib/pdfium.dll.lib": b"import lib\n",
 }
@@ -97,3 +98,71 @@ def test_an_archive_without_the_library_installs_nothing(tmp_path: Path, monkeyp
         run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive))
     assert not dest.exists()
     assert not [p for p in tmp_path.iterdir() if p.name not in ("pdfium.tgz",)]  # no staging left behind
+
+
+def test_a_corrupt_pin_record_is_replaced_not_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # DR-119
+    archive = tmp_path / "pdfium.tgz"
+    pinned = make_archive(archive, TREE)
+    dest = tmp_path / "tree"
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    (dest / fetch_pdfium.PIN_FILE).write_bytes(b"\xff\xfe\x00 not utf-8")
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    assert (dest / fetch_pdfium.PIN_FILE).read_text(encoding="utf-8") == fetch_pdfium.pin_text("win-x64", pinned, fetch_pdfium.manifest_of(dest))
+
+
+def test_a_complete_tree_installed_meanwhile_is_kept_and_a_failed_swap_restores_the_old_tree(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # DR-198
+    archive = tmp_path / "pdfium.tgz"
+    pinned = make_archive(archive, TREE)
+    dest = tmp_path / "tree"
+    real_install = fetch_pdfium.install
+
+    def install_then_peer(archive_path, staging, target, name, pin):
+        real_install(archive_path, staging, target, name, pin)
+        for item, data in TREE.items():  # the peer finishes first
+            (dest / item).parent.mkdir(parents=True, exist_ok=True)
+            (dest / item).write_bytes(data)
+        (dest / "peer.marker").write_bytes(b"first")
+        (dest / fetch_pdfium.PIN_FILE).write_text(fetch_pdfium.pin_text(target, pin, fetch_pdfium.manifest_of(dest)), encoding="utf-8")
+
+    monkeypatch.setattr(fetch_pdfium, "install", install_then_peer)
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    assert (dest / "peer.marker").read_bytes() == b"first"  # not deleted and replaced
+    assert [p.name for p in tmp_path.iterdir()] == ["pdfium.tgz", "tree"]
+    # An incomplete tree is moved aside, and put back when the new tree cannot take its place.
+    monkeypatch.setattr(fetch_pdfium, "install", real_install)
+    (dest / fetch_pdfium.PIN_FILE).unlink()
+    real_replace = fetch_pdfium.os.replace
+
+    def fail_staging(src, dst):
+        if ".staging-" in str(src):
+            raise PermissionError("denied")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fetch_pdfium.os, "replace", fail_staging)
+    with pytest.raises(PermissionError):
+        run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive))
+    assert (dest / "peer.marker").read_bytes() == b"first"
+
+
+def test_a_corrupted_library_or_lost_header_is_not_an_install_and_a_supplied_archive_must_match(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # DR-717, DR-743
+    archive = tmp_path / "pdfium.tgz"
+    pinned = make_archive(archive, TREE)
+    dest = tmp_path / "tree"
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    (dest / "bin" / "pdfium.dll").write_bytes(b"corrupt")  # the pin record still matches
+    assert not fetch_pdfium.installed(dest, "win-x64", pinned)
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0  # repaired from the archive
+    assert (dest / "bin" / "pdfium.dll").read_bytes() == TREE["bin/pdfium.dll"]
+    (dest / "include" / "fpdf_text.h").unlink()  # pdf.cpp includes it
+    assert not fetch_pdfium.installed(dest, "win-x64", pinned)
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    assert fetch_pdfium.installed(dest, "win-x64", pinned)
+    other = tmp_path / "other.tgz"
+    make_archive(other, TREE | {"extra.txt": b"x"})
+    with pytest.raises(SystemExit, match="not the pinned"):  # installed, but the archive handed in is not the pin
+        run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(other))

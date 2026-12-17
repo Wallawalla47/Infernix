@@ -43,7 +43,7 @@ def bf16_file(path: Path, shape: tuple[int, ...]) -> torch.Tensor:
 
 def relative(got: torch.Tensor, ref: torch.Tensor) -> list[float]:
     error = (got - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-30)
-    return [round(float(v), 5) for v in error]
+    return [float(v) for v in error]  # full precision: a drift of 2e-6 must not read as exact agreement
 
 
 def main() -> int:
@@ -95,7 +95,7 @@ def main() -> int:
         if not args.summary:
             print(json.dumps(row))
     if args.summary:
-        print(json.dumps({key: {"mean": round(sum(v) / len(v), 6), "max": round(max(v), 6), "count": len(v)}
+        print(json.dumps({key: {"mean": sum(v) / len(v), "max": max(v), "count": len(v)}
                           for key, v in chains.items()}, indent=2))
     return 0
 

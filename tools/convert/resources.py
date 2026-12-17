@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import struct
 from typing import Mapping
 
 TEXT_RESOURCES = (
@@ -47,6 +48,11 @@ def validate_sampling(value: dict, path: Path) -> None:
             x = preset.get(field)
             if isinstance(x, bool) or not isinstance(x, (int, float)) or not low <= x <= high:
                 raise ValueError(f"{path}: {mode}.{field} must be a number in [{low},{high}]")
+        temperature = preset["temperature"]
+        if temperature > 0 and struct.unpack("<f", struct.pack("<f", temperature))[0] == 0.0:
+            # The runtime narrows to FP32 and refuses a positive value that becomes zero (greedy) silently.
+            raise ValueError(f"{path}: {mode}.temperature {temperature!r} is positive but rounds to 0 in FP32; "
+                             "write 0 for greedy decoding or a value of at least 1.4e-45")
         top_k = preset.get("top_k")
         if type(top_k) is not int or not 1 <= top_k <= 20:
             raise ValueError(f"{path}: {mode}.top_k must be an integer in [1,20]")
@@ -323,8 +329,55 @@ def load_resources(
     tokenizer_config = parsed["tokenizer_config.json"]
     if qwen_normalizers:
         _apply_qwen_normalizers(tokenizer_json, tokenizer_config, payloads)
+    _validate_added_tokens(tokenizer_json, tokenizer_config)
+    _validate_merges(tokenizer_json)
     count, special = token_domain(tokenizer_json, tokenizer_config, vocab_size)
     return references, payloads, count, special
+
+
+def _validate_merges(tokenizer: dict) -> None:
+    """The BPE merge list the runtime tokenizer loads (src/text/tokenizer.cpp load_bpe_merge_rules): each entry a pair
+    of two strings (or one string of two parts split by one space), both parts and their concatenation in the
+    vocabulary, and no pair twice."""
+    model = tokenizer.get("model", {})
+    merges = model.get("merges")
+    if merges is None:
+        return
+    vocabulary = model.get("vocab")
+    if not isinstance(merges, list) or not isinstance(vocabulary, dict):
+        raise ValueError("tokenizer model merges must be a list beside a vocabulary mapping")
+    seen: set[tuple[str, str]] = set()
+    for rank, item in enumerate(merges):
+        if isinstance(item, list) and len(item) == 2 and all(isinstance(part, str) for part in item):
+            left, right = item
+        elif isinstance(item, str) and item.count(" ") == 1 and not item.startswith(" ") and not item.endswith(" "):
+            left, right = item.split(" ")
+        else:
+            raise ValueError(f"tokenizer merge {rank} is not a pair of symbols: {item!r}")
+        if left not in vocabulary or right not in vocabulary or left + right not in vocabulary:
+            raise ValueError(f"tokenizer merge {rank} ({left!r}, {right!r}) names a symbol outside the vocabulary")
+        if (left, right) in seen:
+            raise ValueError(f"tokenizer merge {rank} repeats the pair ({left!r}, {right!r})")
+        seen.add((left, right))
+
+
+ADDED_TOKEN_BOUNDARY_FLAGS =("single_word", "lstrip", "rstrip", "normalized")
+
+
+def _validate_added_tokens(tokenizer: dict, config: dict) -> None:
+    """The added-token boundary handling the runtime tokenizer loads (src/text/tokenizer.cpp
+    validate_supported_added_token): a flag a resource states is the boolean false. A published tokenizer with
+    single_word, lstrip, rstrip or normalized true (or not a boolean) would not load."""
+    entries = [(f"tokenizer.json added_tokens[{i}]", t) for i, t in enumerate(tokenizer.get("added_tokens", []))]
+    decoder = config.get("added_tokens_decoder", {})
+    entries += [(f"tokenizer_config.json added_tokens_decoder[{k}]", t) for k, t in decoder.items()]
+    for where, token in entries:
+        for field in ADDED_TOKEN_BOUNDARY_FLAGS:
+            if isinstance(token, dict) and field in token and token[field] is not False:
+                raise ValueError(
+                    f"{where}: {field} is {token[field]!r}; the runtime tokenizer supports only added tokens with "
+                    f"{', '.join(ADDED_TOKEN_BOUNDARY_FLAGS)} all false"
+                )
 
 
 def _apply_qwen_normalizers(tokenizer_json: dict, tokenizer_config: dict, payloads: dict[str, bytes]) -> None:

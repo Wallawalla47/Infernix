@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,7 +84,13 @@ def _resolve(value: str, launch_dir: Path) -> str:
 def named_serve_binary(tokens: list[str], launch_dir: Path) -> Path | None:
     """The infernix-serve a command line starts with, when its first word names one."""
     if tokens and Path(tokens[0]).name.lower().startswith("infernix-serve"):
-        return Path(_resolve(tokens[0], launch_dir))
+        first = tokens[0]
+        if os.sep not in first and "/" not in first and "\\" not in first and not first.startswith("."):
+            # A bare command name is looked up on PATH (as the shell that wrote the line would), not taken for a
+            # file beside the launch directory.
+            found = shutil.which(first)
+            return Path(found).resolve() if found else None
+        return Path(_resolve(first, launch_dir))
     return None
 
 

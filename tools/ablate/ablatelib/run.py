@@ -65,6 +65,9 @@ class Run:
         return p
 
 
+STAMP_HASH_LIMIT = 64 << 20  # files up to this size are hashed in full (an n-gram volume is tens of GB: size and time)
+
+
 def files_stamp(value: str | None) -> list | None:
     """The size and modification time of the file an option names, or of each file directly in the folder it names (a
     LoRA adapter's PEFT folder): an option's string says where its file is, not what it holds, so a file replaced in
@@ -72,12 +75,18 @@ def files_stamp(value: str | None) -> list | None:
     if not value:
         return None
     path = Path(value)
+    def stamp(f: Path) -> list:
+        st = f.stat()
+        out = [f.name, st.st_size, st.st_mtime_ns]
+        if st.st_size <= STAMP_HASH_LIMIT:  # a small file (an adapter) by content: a copy with its time restored differs
+            out.append(sha256_file(f))
+        return out
+
     try:
         if path.is_file():
-            st = path.stat()
-            return [path.name, st.st_size, st.st_mtime_ns]
+            return stamp(path)
         if path.is_dir():
-            return sorted([f.name, f.stat().st_size, f.stat().st_mtime_ns] for f in path.iterdir() if f.is_file())
+            return sorted(stamp(f) for f in path.iterdir() if f.is_file())
     except OSError:
         return None
     return None

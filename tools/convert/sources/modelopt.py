@@ -187,6 +187,8 @@ def mxfp8_matrix_source(store: SafetensorsSource, prefix: str, shape: tuple[int,
     groups = k // 32
     if not is_mxfp8_matrix(store, prefix, shape):
         raise ValueError(f"{prefix}: expected an MXFP8 matrix of shape {shape}")
+    # The stored weight is exactly [N, K]: a [2, 64] weight read as [2, 32] rows would start row 1 inside row 0.
+    _signature(store, prefix + ".weight", (n, k), "F8_E4M3")
 
     def encoded(begin: int, end: int) -> EncodedRows:
         if not 0 <= begin < end <= n:

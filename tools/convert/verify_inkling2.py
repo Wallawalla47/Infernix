@@ -38,6 +38,8 @@ from tools.artifact.codecs.mxfp8_expert import decode_mxfp8_expert_bank_words
 from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words
 from tools.artifact.reader import Artifact
 
+from .resources import token_table
+
 _DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "U8": torch.uint8, "F8_E4M3": torch.uint8}
 _WIDTH = {"bf16": 2, "fp32": 4}
 
@@ -82,6 +84,22 @@ def _bound(artifact: Artifact, name: str) -> bytes:
 def _object_format(artifact: Artifact, name: str) -> str:
     binding = artifact.directory.bindings[name]
     return artifact.object(binding["object"] if "object" in binding else binding["parts"][0]["object"]).format
+
+
+_FORMAT_OF = {torch.bfloat16: "bf16", torch.float32: "fp32"}
+
+
+def _check_geometry(artifact: Artifact, name: str, expected: torch.Tensor) -> None:
+    """A whole-tensor binding stores the checkpoint's element type and logical shape (equal bytes under another shape
+    would bind wrongly); a sliced binding (parts) is checked by its bytes. Unit dimensions are not compared."""
+    binding = artifact.directory.bindings[name]
+    if "object" not in binding:
+        return
+    obj = artifact.object(binding["object"])
+    if _FORMAT_OF.get(expected.dtype, obj.format) != obj.format:
+        raise AssertionError(f"{name}: stored as {obj.format}, the checkpoint's tensor is {expected.dtype}")
+    if [d for d in obj.shape if d != 1] != [d for d in expected.shape if d != 1]:
+        raise AssertionError(f"{name}: shape {tuple(obj.shape)} differs from the checkpoint's {tuple(expected.shape)}")
 
 
 def _lag_major(weight: torch.Tensor) -> torch.Tensor:
@@ -239,8 +257,12 @@ def _verify_rank(stored: bytes, model: Path, vocab: int, token_rank: Path | None
     order = [int.from_bytes(stored[i : i + 4], "little", signed=True) for i in range(0, len(stored), 4)]
     if sorted(order) != list(range(vocab)):
         raise AssertionError("proposal/token_rank: not a permutation of the vocabulary")
-    added = json.loads((model / "tokenizer.json").read_text(encoding="utf-8"))["added_tokens"]
-    special = {int(token["id"]) for token in added if token.get("special")}
+    # The converter's own domain: the union of tokenizer.json's added tokens and tokenizer_config.json's decoder.
+    tokenizer = json.loads((model / "tokenizer.json").read_text(encoding="utf-8"))
+    config_path = model / "tokenizer_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    _, flags = token_table(tokenizer, config, vocab)
+    special = {index for index, flag in flags.items() if flag}
     if set(order[: len(special)]) != special:
         raise AssertionError("proposal/token_rank: the special tokens do not come first")
     if token_rank is not None and token_rank.read_bytes() != stored:
@@ -257,11 +279,17 @@ def verify(model: Path, artifact_path: Path, token_rank: Path | None = None) -> 
         ck = _Checkpoint(model / files.pop())
     else:
         ck = _Checkpoint(model / "model.safetensors")
-    mtp = _Checkpoint(model / "mtp.safetensors")
     counts = {"direct": 0, "nvfp4_banks": 0, "mxfp8_banks": 0, "derived": 0}
     with Artifact(artifact_path) as artifact:
         config = artifact.directory.components["text"]["config"]
         vocab = config["vocab_size"]
+        # The drafter's file is opened only for an artifact that has the dspark component.
+        with_dspark = "dspark" in artifact.directory.components
+        mtp = _Checkpoint(model / "mtp.safetensors") if with_dspark else None
+        if with_dspark:
+            absent = [n for n in ("dspark/markov/fold", "dspark/markov/fold_bias") if n not in artifact.directory.bindings]
+            if absent:
+                raise AssertionError(f"the dspark component lacks its derived bindings {absent}")
         for name in sorted(artifact.directory.bindings):
             match = re.fullmatch(r"text/layers/(\d+)/moe/experts", name)
             if match:
@@ -296,6 +324,7 @@ def verify(model: Path, artifact_path: Path, token_rank: Path | None = None) -> 
                 if expected is None:
                     raise AssertionError(f"{name}: no checkpoint source is known")
                 counts["direct"] += 1
+            _check_geometry(artifact, name, expected)
             if _bound(artifact, name) != _bytes(expected):
                 raise AssertionError(f"{name}: the artifact's words differ from the checkpoint's")
         with_vision = "vision" in artifact.directory.components
@@ -303,9 +332,7 @@ def verify(model: Path, artifact_path: Path, token_rank: Path | None = None) -> 
             refs = artifact.directory.components["vision"]["resources"]
             if artifact.read_object(refs["processor_config.json"]) != (model / "processor_config.json").read_bytes():
                 raise AssertionError("processor_config.json differs from the checkpoint's")
-        with_dspark = "dspark" in artifact.directory.components
-    mtp.used.add("markov_head.hidden_out.weight")
-    mtp.used.add("markov_head.hidden_out.bias")
+    # hidden_out is consumed by the fold bindings (checked above), which read it through mtp.get.
     unused = sorted(n for n in ck.header
                     if n not in ck.used and (with_vision or not n.startswith("model.visual.")))
     # The drafter's file is consumed only by an artifact with the dspark component (--components text has none).

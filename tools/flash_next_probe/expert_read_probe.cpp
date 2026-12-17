@@ -344,6 +344,7 @@ struct Probe {
     DirectReads& io;
     std::mt19937_64 rng;
     double seconds = 5;
+    std::uint64_t seed = 0; // every measured arm starts its address stream from it again (see run)
 };
 
 // A stream of reads, each one request of `pieces` I/Os into its slot of `slots`.
@@ -413,6 +414,9 @@ Stream make_stream(Stream::Kind kind, int depth, std::byte* base, int id) {
 
 // Runs the streams together for probe.seconds; returns the elapsed seconds.
 double run(Probe& probe, std::vector<Stream*> streams) {
+    // The arms of a comparison read the same addresses: a time-bounded arm that ran faster must not have consumed
+    // draws the next arm would otherwise have used.
+    probe.rng.seed(probe.seed);
     std::vector<Piece> scratch;
     const auto begin    = Clock::now();
     const auto deadline = begin + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(probe.seconds));
@@ -561,7 +565,9 @@ void section_subread(Probe& probe, const Pinned& slots, const Pinned& sub) {
     report("256 KiB sub-reads, alone", subs, t_subs);
 }
 
-void section_straddlers(Probe& probe, const Pinned& slots) {
+// Whether every straddling record read back equal to the buffered read.
+bool section_straddlers(Probe& probe, const Pinned& slots) {
+    bool all_equal = true;
     std::printf("\n== records split across part files: unbuffered pieces against a buffered read\n");
     std::vector<Piece> pieces;
     std::vector<std::byte> expected(kRecord);
@@ -589,7 +595,9 @@ void section_straddlers(Probe& probe, const Pinned& slots) {
                         static_cast<unsigned long long>(pieces[i].bytes));
         }
         std::printf("): %s\n", same ? "bytes equal" : "MISMATCH");
+        all_equal = all_equal && same;
     }
+    return all_equal;
 }
 
 // RM0g; skipped when the machine has too little available RAM to run it.
@@ -754,14 +762,16 @@ int main(int argc, char** argv) {
         int max_depth = 1;
         for (const int d : depths) { max_depth = std::max(max_depth, d); }
         for (const int d : quarter_depths) { max_depth = std::max(max_depth, d); }
+        max_depth = std::max(max_depth, 4); // section_load's "whole QD 4" arm runs whatever the depth lists say
         DirectReads io(records.paths(), static_cast<std::size_t>(max_depth * kMaxPieces + kMaxPieces));
         Pinned slots(static_cast<std::uint64_t>(max_depth) * kRecord);
         Pinned sub(kRecord);
-        Probe probe{records, io, std::mt19937_64(seed), seconds};
+        Probe probe{records, io, std::mt19937_64(seed), seconds, static_cast<std::uint64_t>(seed)};
         std::printf("pinned slots: %d x %llu B (cudaHostAlloc Portable | Mapped); available RAM %.1f GiB\n", max_depth,
                     static_cast<unsigned long long>(kRecord), static_cast<double>(available_ram()) / kGiB);
 
-        if (wanted("straddlers")) { section_straddlers(probe, slots); }
+        bool verified = true;
+        if (wanted("straddlers")) { verified = section_straddlers(probe, slots); }
         if (wanted("reads")) { section_reads(probe, slots, depths, Stream::Kind::Whole, "whole"); }
         if (wanted("quarters")) { section_reads(probe, slots, quarter_depths, Stream::Kind::Quarters, "quarters"); }
         if (wanted("load")) { section_load(probe, slots); }
@@ -773,6 +783,10 @@ int main(int argc, char** argv) {
             } else {
                 section_pinlimit(pin_limit_gib);
             }
+        }
+        if (!verified) {
+            std::fprintf(stderr, "error: a record read through its pieces differs from the buffered read\n");
+            return 1;
         }
         return 0;
     } catch (const std::exception& e) {

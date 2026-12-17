@@ -86,22 +86,29 @@ int main(int argc, char** argv) {
     std::printf("%s: %.1f GB, random %zu-byte O_DIRECT reads, %.1f s per depth\n", path,
                 static_cast<double>(st.st_size) / 1e9, kBlock, seconds);
     std::printf("%6s %10s %10s %9s %9s %9s %9s\n", "depth", "IOPS", "MB/s", "p50 us", "p90 us", "p99 us", "max us");
+    bool failed = false;
     for (int depth : depths) {
         std::atomic<bool> stop{false};
         std::vector<std::vector<double>> lat(static_cast<std::size_t>(depth));
         std::vector<std::thread> pool;
         std::atomic<int> errors{0};
-        const auto t0 = Clock::now();
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
         for (int t = 0; t < depth; ++t) {
             pool.emplace_back([&, t] {
                 void* buf = nullptr;
                 if (posix_memalign(&buf, kBlock, kBlock) != 0) {
                     errors.fetch_add(1);
+                    ready.fetch_add(1);
                     return;
                 }
                 std::mt19937_64 rng(0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(t + 1));
                 auto& mine = lat[static_cast<std::size_t>(t)];
                 mine.reserve(1 << 16);
+                // Every worker is set up before the interval starts: the depth is the full depth from its first
+                // read, and no worker's setup time is part of another's measurement.
+                ready.fetch_add(1);
+                while (!go.load(std::memory_order_acquire)) { std::this_thread::yield(); }
                 while (!stop.load(std::memory_order_relaxed)) {
                     const off_t off = static_cast<off_t>((rng() % blocks) * kBlock);
                     const auto a    = Clock::now();
@@ -114,6 +121,9 @@ int main(int argc, char** argv) {
                 std::free(buf);
             });
         }
+        while (ready.load() < depth) { std::this_thread::yield(); }
+        const auto t0 = Clock::now();
+        go.store(true, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
         stop.store(true);
         for (auto& th : pool) { th.join(); }
@@ -123,9 +133,20 @@ int main(int argc, char** argv) {
         const double iops = static_cast<double>(all.size()) / wall;
         const double mx   = all.empty() ? 0 : *std::max_element(all.begin(), all.end());
         const double p50 = percentile(all, 0.50), p90 = percentile(all, 0.90), p99 = percentile(all, 0.99);
-        std::printf("%6d %10.0f %10.1f %9.1f %9.1f %9.1f %9.1f%s\n", depth, iops, iops * kBlock / 1e6, p50, p90, p99,
-                    mx, errors.load() ? "  (read errors)" : "");
+        std::printf("%6d %10.0f %10.1f %9.1f %9.1f %9.1f %9.1f", depth, iops, iops * kBlock / 1e6, p50, p90, p99, mx);
+        if (errors.load() != 0) {
+            std::printf("  (%d of %d workers failed: effective depth at most %d)", errors.load(), depth,
+                        depth - errors.load());
+        }
+        std::printf("\n");
+        // A depth without a usable measurement (no completed read, or a worker that failed) is not a result: the
+        // probe reports it and exits non-zero, so calibration never reads its numbers as a device's.
+        if (all.empty() || errors.load() != 0) { failed = true; }
     }
     close(fd);
+    if (failed) {
+        std::fprintf(stderr, "nvme_probe: at least one depth had failed workers or no completed read\n");
+        return 1;
+    }
     return 0;
 }

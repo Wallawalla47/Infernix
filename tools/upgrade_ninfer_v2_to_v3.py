@@ -47,6 +47,20 @@ CHUNK = 8 * 1024 * 1024
 WRITEBACK = 64 * 1024 * 1024
 
 
+def discard_pages(fd, offset=0, length=0):
+    """Release cached pages where the platform has the hint (POSIX); advisory, so nothing elsewhere."""
+    if hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def sync_data(fd):
+    """Flush a descriptor's data to the device (fdatasync where it exists, else fsync)."""
+    (os.fdatasync if hasattr(os, "fdatasync") else os.fsync)(fd)
+
+
 def align(value, amount=4096):
     return (value + amount - 1) // amount * amount
 
@@ -828,12 +842,7 @@ def upgrade(input_path, output_path):
                             )
                             if not chunk:
                                 raise ValueError("v2 payload ended prematurely")
-                            os.posix_fadvise(
-                                source.fileno(),
-                                source.tell() - len(chunk),
-                                len(chunk),
-                                os.POSIX_FADV_DONTNEED,
-                            )
+                            discard_pages(source.fileno(), source.tell() - len(chunk), len(chunk))
                         elif cursor < template_offset:
                             chunk = bytes(min(remaining, template_offset - cursor))
                         else:
@@ -845,15 +854,13 @@ def upgrade(input_path, output_path):
                         pending += len(chunk)
                         if pending >= WRITEBACK:
                             output.flush()
-                            os.fdatasync(output.fileno())
-                            os.posix_fadvise(
-                                output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED
-                            )
+                            sync_data(output.fileno())
+                            discard_pages(output.fileno())
                             pending = 0
                     output.flush()
-                    os.fdatasync(output.fileno())
-                    os.posix_fadvise(output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    sync_data(output.fileno())
+                    discard_pages(output.fileno())
+            discard_pages(source.fileno())
         for index in [*range(1, len(targets)), 0]:
             os.link(temporary[index], targets[index])
             published.append(targets[index])

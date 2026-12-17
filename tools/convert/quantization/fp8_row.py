@@ -99,6 +99,13 @@ def _quantize_host_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         normalized = (
             host.astype(np.float64) * reciprocal[:, None].astype(np.float64)
         ).astype(np.float32)
+        # A tiny scale's reciprocal exceeds binary32 (1/scale = inf) though the ratio value/scale is small: those
+        # rows divide directly (the scale format holds subnormals). Rows with a finite reciprocal are unchanged.
+        overflow = ~zero_rows & ~np.isfinite(reciprocal)
+        if overflow.any():
+            normalized[overflow] = (
+                host[overflow].astype(np.float64) / scale32[overflow, None].astype(np.float64)
+            ).astype(np.float32)
     if not np.isfinite(normalized[~zero_rows]).all():
         raise ValueError("FP8 quantization normalization produced a non-finite value")
     bounded = np.clip(normalized, -_E4M3FN_MAX, _E4M3FN_MAX)

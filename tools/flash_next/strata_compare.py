@@ -51,6 +51,10 @@ def log_softmax(row: np.ndarray) -> np.ndarray:
 
 def compare(ids: list[int], logits, strata: list[dict]) -> dict:
     nll_n, nll_s, kl, agree, top_n, top_s = [], [], [], 0, 0, 0
+    # Every target position of the text, in order: a truncated export would drop exactly where a model diverges.
+    if [row["pos"] for row in strata] != list(range(len(ids) - 1)):
+        raise ValueError(f"Strata scored positions {[row['pos'] for row in strata][:3]}... of {len(strata)}, "
+                         f"but the text of {len(ids)} ids has targets at 0..{len(ids) - 2}")
     for row in strata:
         pos, target = row["pos"], row["target"]
         if pos + 1 >= len(ids) or ids[pos + 1] != target:
@@ -63,10 +67,17 @@ def compare(ids: list[int], logits, strata: list[dict]) -> dict:
         top_n += mine == target
         top_s += row["top"] == target
         ids_k = [i for i, _ in row["topk"]]
-        p = np.exp([v for _, v in row["topk"]])
-        q = np.exp(lp[ids_k])
+        if not ids_k:
+            raise ValueError(f"Strata position {pos} has no top-k entries: the KL needs the export's top-k rows")
+        if len(set(ids_k)) != len(ids_k) or min(ids_k) < 0 or max(ids_k) >= lp.size:
+            raise ValueError(f"Strata position {pos}: top-k ids are repeated or outside the vocabulary")
+        log_p = np.array([v for _, v in row["topk"]], np.float64)
+        p = np.exp(log_p)
+        log_q = lp[ids_k]
+        q = np.exp(log_q)
         p_rest, q_rest = max(1.0 - p.sum(), 1e-12), max(1.0 - q.sum(), 1e-12)
-        kl.append(float((p * (np.log(p) - np.log(q))).sum() + p_rest * (math.log(p_rest) - math.log(q_rest))))
+        # From the log probabilities themselves: a mass that underflows to 0 contributes 0, not log(0).
+        kl.append(float((p * (log_p - log_q)).sum() + p_rest * (math.log(p_rest) - math.log(q_rest))))
     n = len(strata)
     diff = np.array(nll_n) - np.array(nll_s)
     return {

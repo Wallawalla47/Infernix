@@ -255,3 +255,22 @@ def test_dflash2_options_the_drafter_does_not_implement_are_refused(scope, key, 
     (raw if scope == "raw" else raw["dflash_config"])[key] = value
     with pytest.raises(ValueError):
         dflash2_config(raw, _TARGET_35B)
+
+
+@pytest.mark.parametrize(
+    ("edit", "match"),
+    [
+        (lambda t: t.update(eos_token_id=248320), "outside the vocabulary"),
+        (lambda t: t["rope_parameters"].update(mrope_section=[0, 32, 0]), "interleaved axis ranges"),
+        (lambda t: t["rope_parameters"].update(mrope_section=[11, 10, 11]), "interleaved axis ranges"),
+        (lambda t: t.update(partial_rotary_factor=1.5) or t["rope_parameters"].update(partial_rotary_factor=1.5), "disagree"),
+    ],
+)
+def test_qwen4_config_values_the_runtime_would_refuse_are_refused_at_conversion(edit, match) -> None:
+    source = _qwen4_35b_config()
+    edit(source["text_config"])
+    with pytest.raises(ValueError, match=match):
+        text_config(source, mtp=True)
+    last = _qwen4_35b_config()
+    last["text_config"]["eos_token_id"] = 248319  # the last token of the vocabulary is valid
+    assert text_config(last, mtp=True)["eos_token_id"] == 248319

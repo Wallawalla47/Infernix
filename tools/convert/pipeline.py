@@ -15,7 +15,7 @@ import torch
 
 from tools.artifact.schema import ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
+from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES, _report_cleanup
 
 from .graft import Graft
 from .model import Model
@@ -62,7 +62,16 @@ def publish_report(staged: Path, report_path: Path, artifact: Path) -> None:
             f"{artifact} was written, but its report could not be published as {report_path} ({error}); "
             f"the report is kept at {staged}"
         ) from error
-    staged.unlink(missing_ok=True)
+    discard_staged(staged, f"{artifact} and its report {report_path} are published")
+
+
+def discard_staged(staged: Path, context: str) -> None:
+    """Remove a staging file; one that cannot be removed is named on stderr and never replaces the outcome
+    (the published report, or the error being handled)."""
+    try:
+        staged.unlink(missing_ok=True)
+    except OSError as error:
+        _report_cleanup(f"{context}; its staging file {staged} was not removed: {error}")
 
 
 class _BufferedObjectWriter:
@@ -326,7 +335,7 @@ def convert(
             prepared_publish = True
             writer.finish()
         except BaseException:
-            staged.unlink(missing_ok=True)
+            discard_staged(staged, f"{path} was not published")
             # Only an artifact that was not published gives up what it needed; a committed one keeps it.
             if rollback_publish is not None and prepared_publish and not writer.committed:
                 rollback_publish()

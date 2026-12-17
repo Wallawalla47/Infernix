@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -127,27 +128,61 @@ def main() -> None:
     parser.add_argument("--train-tokens", type=int, default=12_000_000, help="assistant tokens of the train split")
     parser.add_argument("--heldout-fraction", type=int, default=10, help="one conversation in this many is held out")
     args = parser.parse_args()
+    if args.heldout_fraction < 2:
+        parser.error("--heldout-fraction must be at least 2 (one conversation in that many is held out, the rest train)")
+    # The source provenance is required, so a missing manifest is found before anything is read or replaced.
+    sources_manifest = json.loads((args.raw / "MANIFEST.json").read_text(encoding="utf-8"))
     args.out.mkdir(parents=True, exist_ok=True)
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     vocab = tokenizer.get_vocab_size(with_added_tokens=True)
 
     by_stratum: dict[str, list] = defaultdict(list)
+    first_seen: dict[str, list[dict]] = {}
     skipped = 0
+    duplicates = 0
+    conflicting = 0
     for identifier, stratum, source, messages in conversations(args.raw):
         messages = well_formed(messages)
         if messages is None:
             skipped += 1
             continue
+        if identifier in first_seen:
+            # One conversation id is counted once, however many raw partitions repeat it: the first occurrence is
+            # kept. Real sets reuse an id for different messages too (WildChat's conversation_hash): those are
+            # counted and reported, not fatal.
+            if first_seen[identifier] != messages:
+                conflicting += 1
+            duplicates += 1
+            continue
+        first_seen[identifier] = messages
         digest = hashlib.sha256(identifier.encode("utf-8")).digest()
         by_stratum[stratum].append((digest, identifier, source, messages))
+    if conflicting:
+        print(f"{duplicates} repeated conversation id(s) dropped, {conflicting} of them with different messages "
+              "(the first occurrence kept)")
+    if not first_seen:
+        raise ValueError(f"{args.raw}: no usable conversation (are the parquet shards present?)")
 
+    # The corpus is written beside its names and replaces an existing one only when it is complete.
+    names = ("train.jsonl", "heldout.jsonl", "groundtruth.counts.i64", "corpus.manifest.json")
+    stages = [args.out / (name + ".tmp") for name in names]
+    try:
+        _write_corpus(args, tokenizer, vocab, by_stratum, skipped, duplicates, sources_manifest, stages)
+        for stage, name in zip(stages, names):
+            os.replace(stage, args.out / name)
+    finally:
+        for stage in stages:
+            stage.unlink(missing_ok=True)
+
+
+def _write_corpus(args, tokenizer, vocab, by_stratum, skipped, duplicates, sources_manifest, stages) -> None:
     counts = np.zeros(vocab, dtype=np.int64)
     budgets = {s: int(args.train_tokens * SHARES[s]) for s in STRATA}
     taken: Counter = Counter()
     sources: Counter = Counter()
     conversations_taken: Counter = Counter()
-    with open(args.out / "train.jsonl", "w", encoding="utf-8", newline="\n") as train, \
-            open(args.out / "heldout.jsonl", "w", encoding="utf-8", newline="\n") as heldout:
+    with open(stages[0], "w", encoding="utf-8", newline="\n") as train, \
+            open(stages[1], "w", encoding="utf-8", newline="\n") as heldout:
         for stratum in STRATA:
             items = sorted(by_stratum[stratum], key=lambda item: item[0])
             for start in range(0, len(items), 2048):
@@ -176,21 +211,22 @@ def main() -> None:
                     (heldout if held else train).write(json.dumps(record, ensure_ascii=False) + "\n")
             print(stratum, "usable", len(items), "train", taken[(stratum, "train")], "heldout", taken[(stratum, "heldout")], flush=True)
 
-    counts.tofile(args.out / "groundtruth.counts.i64")
+    counts.tofile(stages[2])
     report = {
         "artifact_type": "freq_corpus",
         "tokenizer": str(args.tokenizer),
         "vocab": vocab,
         "skipped_malformed": skipped,
+        "duplicate_ids_dropped": duplicates,
         "budgets": budgets,
         "usable_conversations": {s: len(by_stratum[s]) for s in STRATA},
         "assistant_tokens": {f"{s}/{split}": n for (s, split), n in sorted(taken.items())},
         "conversations": {f"{s}/{split}": n for (s, split), n in sorted(conversations_taken.items())},
         "by_source": {f"{s}/{split}/{source}": n for (s, split, source), n in sorted(sources.items())},
         "groundtruth_tokens": int(counts.sum()),
-        "sources": json.loads((args.raw / "MANIFEST.json").read_text(encoding="utf-8")),
+        "sources": sources_manifest,
     }
-    (args.out / "corpus.manifest.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    stages[3].write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(json.dumps({k: report[k] for k in ("vocab", "skipped_malformed", "assistant_tokens", "groundtruth_tokens")}, indent=1))
 
 

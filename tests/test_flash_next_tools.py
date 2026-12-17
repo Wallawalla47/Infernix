@@ -123,3 +123,126 @@ def test_reference_refuses_a_nan_mxfp8_scale(tmp_path):
     weights, _ = _mxfp8_checkpoint(tmp_path, torch.tensor([[127, 255], [127, 127]], dtype=torch.uint8))
     with pytest.raises(ValueError, match="NaN UE8M0"):
         weights.get("a.weight")
+
+
+def test_summary_survives_a_group_that_mixes_missing_and_present_scale_ranges():
+    # RX-574
+    from tools.flash_next.inspect_checkpoint import _summary
+
+    def bank(low, high):
+        stats = {"scalar_fp32_matrices": 3, "non_scalar_or_non_fp32": {}, "min": low, "max": high, "powers_of_two": 0}
+        return {"experts": 3, "dtypes": {"weight_scale_2": ["float32"]}, "weight_scale_2": stats}
+
+    facts = {"path": "p", "tensors": 1, "bytes": 1, "quantization": {"source": "x"}, "ngram": {}, "classes": [],
+             "expert_banks": {"layers.0.mlp.experts": bank(None, None), "layers.1.mlp.experts": bank(0.25, 1.0)}}
+    text = _summary(facts)
+    assert "range [0.25, 1.0]" in text and "1 of 2 banks have no range" in text
+
+
+def test_logit_comparison_refuses_nonfinite_values_and_damaged_files(tmp_path):
+    # RX-573, RX-621
+    import numpy as np
+    from tools.flash_next import compare_logits as cl
+
+    good = np.arange(8, dtype=np.float32)
+    bad = good.copy()
+    bad[3] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        cl.compare(good.astype(np.float64), bad)
+    path = tmp_path / "logits.bin"
+    path.write_bytes(good.tobytes())
+    assert cl.read_raw(path, np.float32, 8).tolist() == good.tolist()
+    path.write_bytes(good.tobytes() + b"\x00")  # a stray byte after the last whole float
+    with pytest.raises(ValueError, match="expected"):
+        cl.read_raw(path, np.float32, 8)
+    with pytest.raises(ValueError, match="multiple"):
+        cl.read_raw(path, np.float32)
+
+
+def test_block_errors_keep_full_precision():
+    # DR-562: 1.000002 against 1 is a nonzero error, not exact agreement.
+    from tools.flash_next.block_check import relative
+
+    got = torch.tensor([[1.000002]], dtype=torch.float64)
+    assert relative(got, torch.ones(1, 1, dtype=torch.float64))[0] == pytest.approx(2e-6, rel=1e-3)
+
+
+def test_a4_refuses_scales_that_are_not_scales():
+    # DR-563
+    v = torch.ones(1, 16, dtype=torch.bfloat16)
+    for g in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            a4_quantize(v, g)
+        with pytest.raises(ValueError, match="finite and positive"):
+            modelopt_rule(v, g)
+    assert a4_quantize(v, 0.01)[0].shape == v.shape
+
+
+def test_strata_comparison_needs_complete_distinct_top_k_and_survives_underflow():
+    # RX-599, RX-600, DR-310, DR-490
+    import numpy as np
+    from tools.flash_next.strata_compare import compare
+
+    ids = [5, 1, 0]
+    logits = np.array([[0.0, -1000.0], [0.0, -1000.0]], np.float32)  # two positions over a 2-token vocabulary
+
+    def row(pos, target, topk, top=0):
+        return {"pos": pos, "target": target, "logprob": -0.0, "top": top, "topk": topk}
+
+    identical = [row(0, 1, [(0, 0.0), (1, -1000.0)]), row(1, 0, [(0, 0.0), (1, -1000.0)])]
+    result = compare(ids, logits, identical)
+    assert np.isfinite(result["kl_mean"]) and result["kl_mean"] == pytest.approx(0.0, abs=1e-9)
+    with pytest.raises(ValueError, match="no top-k"):
+        compare(ids, logits, [row(0, 1, []), row(1, 0, [(0, 0.0)])])
+    with pytest.raises(ValueError, match="repeated"):
+        compare(ids, logits, [row(0, 1, [(0, -0.5), (0, -0.5)]), row(1, 0, [(0, 0.0)])])
+    with pytest.raises(ValueError, match="targets at 0"):  # only the first of two target positions scored
+        compare(ids, logits, identical[:1])
+
+
+def test_inspection_reports_text_geometry_and_never_overwrites_its_checkpoint(tmp_path):
+    # DR-799, DR-798
+    _checkpoint(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"architectures": ["Qwen4ExpForCausalLM"], "model_type": "qwen4_exp", "hidden_size": 1, "vocab_size": 1,
+         "text_config": {"model_type": "qwen4_exp_text", "hidden_size": 64, "vocab_size": 10, "num_experts": 3}}))
+    facts = inspect(tmp_path / "model.safetensors")
+    assert facts["model"]["hidden_size"] == 64 and facts["model"]["vocab_size"] == 10
+    assert facts["model"]["model_type"] == "qwen4_exp" and facts["model"]["text_model_type"] == "qwen4_exp_text"
+    from tools.flash_next.inspect_checkpoint import main
+    for target in (tmp_path / "model.safetensors", tmp_path / "config.json"):
+        before = target.read_bytes()
+        with pytest.raises(SystemExit, match="would overwrite"):
+            main([str(tmp_path / "model.safetensors"), "--json", str(target)])
+        assert target.read_bytes() == before
+    report = tmp_path / "facts.json"
+    assert main([str(tmp_path / "model.safetensors"), "--json", str(report)]) == 0
+    assert json.loads(report.read_text(encoding="utf-8"))["model"]["hidden_size"] == 64
+
+
+def test_fp64_reference_output_may_not_be_its_token_windows(tmp_path, monkeypatch):
+    # DR-489
+    import sys
+    from tools.flash_next import fp64_kl_reference as fk
+
+    tokens = tmp_path / "windows.json"
+    tokens.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["fk", "--model", str(tmp_path), "--tokens", str(tokens), "--out", str(tokens)])
+    with pytest.raises(SystemExit, match="would overwrite"):
+        fk.main()
+    assert tokens.read_text(encoding="utf-8") == "{}"
+
+
+def test_equal_zero_residuals_are_exact_agreement_not_nan(tmp_path):
+    # DR-921
+    import numpy as np
+    from tools.flash_next import compare_logits as cl
+
+    reference = {"layer_residuals": np.zeros((1, 2, 4), np.float32), "routed": np.zeros((1, 2, 1), np.int32)}
+    path = tmp_path / "res.bin"
+    path.write_bytes(np.zeros(8, np.uint16).tobytes())
+    rows = cl.compare_blocks(reference, path, None)
+    assert rows[0]["residual_rel_error"] == [0.0, 0.0]
+    json.dumps(rows, allow_nan=False)
+    path.write_bytes(np.array([0, 0, 0, 0, 0x3F80, 0, 0, 0], np.uint16).tobytes())  # position 1 differs from a zero reference
+    assert cl.compare_blocks(reference, path, None)[0]["residual_rel_error"] == [0.0, None]
