@@ -397,9 +397,9 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
-**Status 2026-12-17:** the text component converts (`python -m tools.convert --model <checkpoint> --recipe
-mistral5_nano`): 904 weight objects (57.91 GB), 457 Uses (104 MXFP8, 217 Q8, 136 as stored) and 104 BF16 scale planes
-(77.1 MB) on the downloaded checkpoint. The MTP drafting forms, vision tower, proposal head and screens are not built yet.
+**Status 2026-12-17:** the text component converts end to end on a tiny synthetic checkpoint (`python -m
+tools.convert --model <checkpoint> --recipe mistral5_nano`); on the downloaded checkpoint the recipe prepares 904 weight
+objects (57.91 GB), 457 Uses (104 MXFP8, 217 Q8, 136 as stored) and 104 BF16 scale planes (77.1 MB). The MTP drafting forms, vision tower, proposal head and screens are not built yet.
 
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when
@@ -886,10 +886,13 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
     two GEMVs stay separate.
   - **Inputs checked in the fork (2026-12-17).** The router and the latent down read the same normed shortcut
     (`moe.py:383-402`), GDP q|k|v|`wo_gate` one input (`gdp.py:732`, `wqkv_gate`) and decay|beta the mixer input in
-    that order (`w_decay_beta`); the indexer's `wq_b` alone reads its own LayerNorm (§9.5). **Open (served set,
-    §14.3):** the block boundary can hand the latent down its input as an MXFP8 `QuantizedActivation`
-    (`model.py:508-513`), although the checkpoint stores no scale for that matrix. R1's captures record whatever the
-    reference does; the served set's definition waits for that reading.
+    that order (`w_decay_beta`); the indexer's `wq_b` alone reads its own LayerNorm (§9.5). **Settled (served set,
+    §14.3):** the block boundary hands the latent down an MXFP8 `QuantizedActivation` only when that linear declares
+    an MXFP8 input (`wide_residual.py:529-535`). On this checkpoint it does not: the config hook
+    (`MistralLarge5ForCausalLMConfig`, `fp8_scales.py`) adds every module stored without `qscale_weight` (the whole
+    GDP mixer and both latent projections) to the MXFP8 config's `exclude_modules`, so they are BF16 linears that read
+    the BF16 normed shortcut, as the router does. The latent projections' A16-only Uses and the router|latent down
+    group stand. R1's log should show the hook's "Serving ... in BF16" line.
   - **The fusion and D4(b) conflict.** The fused launch reads BF16 weights, so it keeps the latent down-projection in
     BF16 (4.72 MB a layer read against Q8's 2.51 MB: +2.2 MB, 62 MB a token over 28 layers). D4(b) instead stores that projection in Q8
     for a separate Q8 GEMV. The Phase 1 op bench compares fused BF16 against a BF16 router plus a Q8 down GEMV, and
