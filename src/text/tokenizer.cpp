@@ -31,11 +31,16 @@ constexpr std::string_view kQwenSplitPattern =
 constexpr std::string_view kInklingSplitPattern =
     R"ink([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)ink";
 
+// tekken.json v15's config.pattern (tiktoken's pat_str), which load_tekken requires verbatim.
+constexpr std::string_view kTekkenSplitPattern =
+    R"tek([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)tek";
+
 const char* pipeline_name(TokenizerPipeline pipeline) {
     switch (pipeline) {
     case TokenizerPipeline::Qwen: return "Qwen";
     case TokenizerPipeline::Qwen4: return "Qwen4";
     case TokenizerPipeline::Inkling: return "Inkling";
+    case TokenizerPipeline::Tekken: return "Tekken";
     }
     return "unknown";
 }
@@ -697,8 +702,73 @@ std::size_t inkling_word_end(std::string_view text, std::size_t begin) {
     return after_first; // unreachable: every codepoint starts one of the alternatives
 }
 
+// The end of the piece starting at `begin` under tekken's Split pattern (kTekkenSplitPattern): Inkling's alternatives
+// without the contraction suffix, and numbers grouped in threes from the right.
+std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = codepoint_at(text, begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+    // [^\r\n\p{L}\p{N}]? then the letter runs (alternatives 1 and 2).
+    const bool prefix = !is_newline(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
+    for (const bool lower_required : {true, false}) {
+        for (const std::size_t start : {prefix ? after_first : std::string_view::npos, begin}) {
+            if (start == std::string_view::npos) { continue; }
+            const std::size_t end = inkling_letters_end(text, start, lower_required);
+            if (end != std::string_view::npos) { return end; }
+        }
+    }
+    // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the longest group of at most three that leaves a multiple of three numbers
+    // after it, so a run of n numbers opens with ((n - 1) mod 3) + 1 of them and continues in threes. The fallback
+    // \p{N}{1,2} never matches (some group length always qualifies). A piece that follows a number is the
+    // continuation of a run whose remainder is already a multiple of three, so only a run's first group counts it:
+    // a long run stays linear.
+    if (uni::is_number(cp)) {
+        std::size_t take = 3;
+        if (begin == 0 || !uni::is_number(codepoint_at(text, previous_codepoint(text, begin)).value)) {
+            std::size_t run = 0;
+            for (std::size_t at = begin; at < text.size(); ++run) {
+                const uni::CodepointSpan value = codepoint_at(text, at);
+                if (!uni::is_number(value.value)) { break; }
+                at += value.length;
+            }
+            take = (run - 1U) % 3U + 1U;
+        }
+        std::size_t end = after_first;
+        for (std::size_t count = 1; count < take && end < text.size(); ++count) {
+            const uni::CodepointSpan value = codepoint_at(text, end);
+            if (!uni::is_number(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+    //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    const auto punctuation = [](std::int32_t value) {
+        return !uni::is_whitespace(value) && !uni::is_letter(value) && !uni::is_number(value);
+    };
+    const bool spaced = cp == ' ' && after_first < text.size() && punctuation(codepoint_at(text, after_first).value);
+    if (spaced || punctuation(cp)) {
+        std::size_t end = spaced ? after_first : begin;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = codepoint_at(text, end);
+            if (!punctuation(value.value)) { break; }
+            end += value.length;
+        }
+        while (end < text.size() && (text[end] == '\r' || text[end] == '\n' || text[end] == '/')) { ++end; }
+        return end;
+    }
+    // \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (uni::is_whitespace(cp)) { return whitespace_end(text, begin); }
+    return after_first; // unreachable: every codepoint starts one of the alternatives
+}
+
 std::size_t word_end(TokenizerPipeline pipeline, std::string_view text, std::size_t begin) {
-    return pipeline == TokenizerPipeline::Inkling ? inkling_word_end(text, begin) : qwen_word_end(text, begin);
+    switch (pipeline) {
+    case TokenizerPipeline::Inkling: return inkling_word_end(text, begin);
+    case TokenizerPipeline::Tekken: return tekken_word_end(text, begin);
+    case TokenizerPipeline::Qwen:
+    case TokenizerPipeline::Qwen4: break;
+    }
+    return qwen_word_end(text, begin);
 }
 
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
@@ -1014,9 +1084,151 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     return complete;
 }
 
+// Standard base64 with padding (tekken.json's token_bytes), strictly: a malformed value throws.
+std::string decode_base64(std::string_view encoded, std::string_view label) {
+    const auto value = [&](char c) -> std::uint32_t {
+        if (c >= 'A' && c <= 'Z') { return static_cast<std::uint32_t>(c - 'A'); }
+        if (c >= 'a' && c <= 'z') { return static_cast<std::uint32_t>(c - 'a' + 26); }
+        if (c >= '0' && c <= '9') { return static_cast<std::uint32_t>(c - '0' + 52); }
+        if (c == '+') { return 62U; }
+        if (c == '/') { return 63U; }
+        throw std::invalid_argument("malformed base64 in " + std::string(label));
+    };
+    if (encoded.size() % 4U != 0U || encoded.empty()) {
+        throw std::invalid_argument("malformed base64 in " + std::string(label));
+    }
+    const std::size_t padding = encoded.ends_with("==") ? 2U : encoded.ends_with('=') ? 1U : 0U;
+    std::string bytes;
+    bytes.reserve(encoded.size() / 4U * 3U);
+    for (std::size_t at = 0; at < encoded.size(); at += 4U) {
+        const bool last = at + 4U == encoded.size();
+        std::uint32_t word = 0;
+        for (std::size_t k = 0; k < 4U; ++k) {
+            const char c = encoded[at + k];
+            word = (word << 6U) | (last && k >= 4U - padding ? 0U : value(c));
+        }
+        bytes.push_back(static_cast<char>((word >> 16U) & 0xffU));
+        if (!last || padding < 2U) { bytes.push_back(static_cast<char>((word >> 8U) & 0xffU)); }
+        if (!last || padding < 1U) { bytes.push_back(static_cast<char>(word & 0xffU)); }
+    }
+    return bytes;
+}
+
+std::int64_t require_integer(const Json& object, const char* field, std::string_view label) {
+    if (!object.is_object() || !object.contains(field) || !object.at(field).is_number_integer()) {
+        throw std::invalid_argument("missing integer field " + std::string(field) + " in " + std::string(label));
+    }
+    return object.at(field).get<std::int64_t>();
+}
+
 } // namespace
 
+// tekken.json (mistral-common's Tekkenizer): special tokens take ids 0 .. specials-1 by rank, ordinary token r takes
+// specials + r. Byte-pair merges follow tiktoken: adjacent parts (each always a token) merge when their joined bytes
+// are a token, the lowest joined rank first and the leftmost on equal ranks. The pair table therefore holds every
+// split of each token into two tokens, each split carrying the joined token's own rank; with the encoder's
+// (rank, leftmost) order that is tiktoken's merge exactly. A word that is itself a token is emitted whole, as
+// tiktoken looks a piece up before merging it.
+void Tokenizer::load_tekken(std::string_view tekken_json) {
+    constexpr std::string_view label = "tekken.json";
+    if (tekken_json.empty()) { throw std::invalid_argument("embedded tokenizer resources are empty"); }
+    pipeline_          = TokenizerPipeline::Tekken;
+    const Json root    = read_json_asset(tekken_json, label);
+    const Json& config = require_object_field(root, "config", label);
+    if (config.value("pattern", std::string{}) != kTekkenSplitPattern) {
+        throw std::invalid_argument("tekken.json config.pattern is not tekken v15's Split pattern");
+    }
+    const std::int64_t specials   = require_integer(config, "default_num_special_tokens", label);
+    const std::int64_t vocab_size = require_integer(config, "default_vocab_size", label);
+    if (!root.contains("vocab") || !root.at("vocab").is_array() || !root.contains("special_tokens") ||
+        !root.at("special_tokens").is_array()) {
+        throw std::invalid_argument("tekken.json needs vocab and special_tokens arrays");
+    }
+    const Json& vocab        = root.at("vocab");
+    const std::int64_t inner = vocab_size - specials;
+    if (specials <= 0 || vocab_size > kMaxTokenId || inner < 256 || inner > static_cast<std::int64_t>(vocab.size())) {
+        throw std::invalid_argument("tekken.json declares an inconsistent vocabulary size");
+    }
+    const auto size = static_cast<std::size_t>(vocab_size);
+    decoded_token_bytes_.assign(size, std::string{});
+    valid_token_ids_.assign(size, true);
+    special_token_ids_.assign(size, false);
+
+    // Special tokens by rank; ranks the file leaves out get mistral-common's filler names.
+    std::vector<bool> named(static_cast<std::size_t>(specials), false);
+    std::unordered_set<std::string> special_names;
+    for (const Json& item : root.at("special_tokens")) {
+        const std::int64_t rank = require_integer(item, "rank", label);
+        if (rank < 0 || rank >= specials || named[static_cast<std::size_t>(rank)] || !item.contains("token_str") ||
+            !item.at("token_str").is_string()) {
+            throw std::invalid_argument("tekken.json holds a malformed or repeated special token");
+        }
+        named[static_cast<std::size_t>(rank)]                 = true;
+        decoded_token_bytes_[static_cast<std::size_t>(rank)] = item.at("token_str").get<std::string>();
+    }
+    for (std::size_t rank = 0; rank < named.size(); ++rank) {
+        if (!named[rank]) { decoded_token_bytes_[rank] = "<SPECIAL_" + std::to_string(rank) + ">"; }
+        if (!special_names.insert(decoded_token_bytes_[rank]).second) {
+            throw std::invalid_argument("tekken.json repeats a special token's name");
+        }
+        special_token_ids_[rank] = true;
+        added_tokens_.push_back(AddedToken{.id = static_cast<int>(rank), .content = decoded_token_bytes_[rank],
+                                           .special = true});
+        if (decoded_token_bytes_[rank] == "</s>") { default_stop_token_ids_.push_back(static_cast<int>(rank)); }
+    }
+    if (default_stop_token_ids_.empty()) { throw std::invalid_argument("tekken.json has no </s> special token"); }
+
+    // Ordinary tokens: ranks 0-255 are the single bytes, as mistral-common requires.
+    whole_words_.reserve(static_cast<std::size_t>(inner));
+    for (std::int64_t rank = 0; rank < inner; ++rank) {
+        const Json& item = vocab.at(static_cast<std::size_t>(rank));
+        if (require_integer(item, "rank", label) != rank || !item.contains("token_bytes") ||
+            !item.at("token_bytes").is_string()) {
+            throw std::invalid_argument("tekken.json vocab entry " + std::to_string(rank) + " is malformed");
+        }
+        std::string bytes = decode_base64(item.at("token_bytes").get<std::string>(), label);
+        if (rank < 256 ? bytes != std::string(1, static_cast<char>(rank)) : bytes.size() < 2U) {
+            throw std::invalid_argument("tekken.json vocab entry " + std::to_string(rank) + " has the wrong bytes");
+        }
+        const int id = static_cast<int>(specials + rank);
+        if (!whole_words_.emplace(bytes, id).second) {
+            throw std::invalid_argument("tekken.json repeats the bytes of vocab entry " + std::to_string(rank));
+        }
+        decoded_token_bytes_[static_cast<std::size_t>(id)] = std::move(bytes);
+    }
+    for (std::size_t byte = 0; byte < byte_token_ids_.size(); ++byte) {
+        byte_token_ids_[byte] = static_cast<int>(specials + static_cast<std::int64_t>(byte));
+    }
+
+    // Every split of a token into two tokens, in rank order (the frequent rules claim their home slots first).
+    const auto splits = [&](const auto& visit) {
+        for (std::int64_t rank = 256; rank < inner; ++rank) {
+            const int id                  = static_cast<int>(specials + rank);
+            const std::string_view joined = decoded_token_bytes_[static_cast<std::size_t>(id)];
+            for (std::size_t cut = 1; cut < joined.size(); ++cut) {
+                const auto left  = whole_words_.find(joined.substr(0, cut));
+                const auto right = whole_words_.find(joined.substr(cut));
+                if (left != whole_words_.end() && right != whole_words_.end()) {
+                    visit(left->second, right->second, static_cast<int>(rank), id);
+                }
+            }
+        }
+    };
+    std::size_t rule_count = 0;
+    splits([&](int, int, int, int) { ++rule_count; });
+    bpe_merge_rules_.reset(rule_count);
+    splits([&](int left, int right, int rank, int result) {
+        if (!bpe_merge_rules_.insert(merge_pair_key(left, right), BpeMergeRule{.rank = rank, .result = result})) {
+            throw std::logic_error("tekken: two tokens join the same pair of tokens");
+        }
+    });
+}
+
 Tokenizer::Tokenizer(TokenizerResources resources) {
+    if (resources.pipeline == TokenizerPipeline::Tekken) {
+        load_tekken(resources.tokenizer_json);
+        return;
+    }
     if (resources.tokenizer_json.empty() || resources.tokenizer_config_json.empty() ||
         resources.generation_config_json.empty()) {
         throw std::invalid_argument("embedded tokenizer resources are empty");

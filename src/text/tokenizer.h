@@ -27,6 +27,11 @@ enum class TokenizerPipeline {
     Qwen4,
     // Inkling 2: no normalizer, then the o200k-style Split pattern with case classes (kInklingSplitPattern).
     Inkling,
+    // Mistral 5 (tekken v15, tiktoken's semantics): the resource is tekken.json, not tokenizer.json. No normalizer;
+    // the tekken Split pattern (Inkling's without contractions, digits grouped in threes from the right); a word
+    // that is itself a token is emitted whole, otherwise byte-pair merges by the joined bytes' rank, leftmost first.
+    // Its special tokens are never recognised in text: control tokens come only from the chat encoder.
+    Tekken,
 };
 
 // The Qwen pipeline a Qwen-family tokenizer.json describes: Qwen4 when its BPE model sets ignore_merges (Qwen4's
@@ -60,6 +65,7 @@ struct DecodedTokenView {
 };
 
 struct TokenizerResources {
+    // tokenizer.json; for the Tekken pipeline, tekken.json (the two config files are then not read).
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
     std::string_view generation_config_json;
@@ -193,6 +199,8 @@ public:
     using WordTable = std::unordered_map<std::string, int, WordHash, std::equal_to<>>;
 
 private:
+    void load_tekken(std::string_view tekken_json);
+
     TokenizerPipeline pipeline_ = TokenizerPipeline::Qwen;
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
