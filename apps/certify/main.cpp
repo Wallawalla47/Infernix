@@ -673,6 +673,17 @@ json reference_paths(const Options& options) {
     return out;
 }
 
+// The windows an arm scored, as its reference was checked to hold them (index, id, domain): kept with the arm, so its
+// evaluation reads them there rather than from a reference file that may since have moved or been rebuilt (RX-1333).
+json window_identity(const Options& options, const std::vector<certify::Window>& windows) {
+    json out = json::array();
+    for (const certify::Window& window : windows) {
+        if (!selected(options, window.index)) { continue; }
+        out.push_back({{"index", window.index}, {"id", window.id}, {"domain", window.domain}});
+    }
+    return out;
+}
+
 // One scored window of a reference: positions 1 .. window-1 (row r predicts token r + 1).
 perplexity::ReferenceWindow score_reference_window(infernix::Engine& engine, const certify::Window& window) {
     infernix::ScoreResult scored =
@@ -915,7 +926,8 @@ int run_verify(Options options) {
             }
         }
     }
-    if (options.windows.empty()) { options.windows = {0}; }
+    // Without --windows every window is scored again, as the usage says (a window-0 default verified one window of
+    // many and passed with the others diverging; RX-1253). The IQS spot check names its window.
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     // Checked before the Engine loads.
     require_windows(options, corpus);
@@ -1099,6 +1111,7 @@ int run_prefill(const Options& options) {
     meta["kv_dtype"]         = options.kv;
     meta["logits_dtype"]     = options.logits;
     meta["reference"]        = reference_paths(options);
+    meta["window_identity"]  = window_identity(options, windows);
     meta["prefill_chunk"]    = engine.options().prefill_chunk;
     meta["load"]             = load_json(engine);
     meta["rows"]             = rows.rows;
@@ -1265,6 +1278,7 @@ int run_decode(const Options& options) {
     meta["kv_dtype"]             = options.kv;
     meta["logits_dtype"]         = options.logits;
     meta["reference"]            = reference_paths(options);
+    meta["window_identity"]      = window_identity(options, windows);
     meta["windows"]              = options.windows;
     meta["concurrency"]          = options.concurrency;
     meta["spec"]                 = infernix::product::speculative_backend_name(options.speculative.backend);
@@ -1338,10 +1352,22 @@ void finish_llama_arm(const Options& options, json meta, const llama::Summary& s
                       const std::vector<std::uint64_t>& chunk_digests, std::string_view digest_of) {
     rows.close();
     const std::string text = summary.text();
-    std::ofstream out(std::filesystem::path(options.out.string() + ".summary.txt"), std::ios::binary);
-    out << text;
-    out.close();
-    if (out.fail()) { throw std::runtime_error("cannot write " + options.out.string() + ".summary.txt"); }
+    // Staged too, then the rows, the summary and (last) the metadata take the report's names: a run that failed
+    // before here replaced none of a previous run's (RX-1299).
+    const std::filesystem::path summary_path(options.out.string() + ".summary.txt");
+    const std::filesystem::path summary_staging(summary_path.string() + ".partial");
+    {
+        std::ofstream out(summary_staging, std::ios::binary);
+        out << text;
+        out.close();
+        if (out.fail()) {
+            std::error_code ignored;
+            std::filesystem::remove(summary_staging, ignored);
+            throw std::runtime_error("cannot write " + summary_staging.string());
+        }
+    }
+    rows.publish();
+    std::filesystem::rename(summary_staging, summary_path);
     std::cout << text;
     meta["rows"]    = rows.rows();
     meta["summary"] = summary.to_json();
@@ -1353,6 +1379,17 @@ void finish_llama_arm(const Options& options, json meta, const llama::Summary& s
 
 void llama_base_json(json& meta, const Options& options, const llama::BaseHeader& header) {
     meta["llama_base"] = std::filesystem::absolute(options.llama_base).string();
+    // Which file that path held (its size and modification time): two arms scored against different references can
+    // agree on every target's NLL, so the pairing compares the reference itself (RX-1405).
+    {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(options.llama_base, error);
+        const auto time = error ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(options.llama_base, error);
+        if (!error) {
+            meta["llama_base_identity"] =
+                std::to_string(size) + ";" + std::to_string(time.time_since_epoch().count());
+        }
+    }
     meta["context"]    = header.context;
     meta["chunks"]     = header.chunks;
     meta["vocab"]      = header.vocab;

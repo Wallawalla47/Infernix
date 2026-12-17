@@ -271,6 +271,52 @@ def test_output_after_the_terminal_is_a_protocol_error() -> None:
     assert run_stream(chunk_frame("a") + finish_frame() + "data: [DONE]\n\n").protocol_error is None
 
 
+def test_output_after_an_error_event_is_a_protocol_error_and_never_observed() -> None:
+    # RX-730: a failed stream (its error event) ends the output; Chat's closing [DONE] may still follow it.
+    error = "data: " + json.dumps({"error": {"message": "engine failed", "code": "internal_error"}}) + "\n\n"
+    observed = []
+    from tools.infernix_serve.client import PreparedServeExchange
+
+    request = ProtocolRequest("openai_chat", "/v1/chat/completions", {})
+    late = PreparedServeExchange(request, b"{}", FakeExchange([(chunk_frame("a") + error + chunk_frame("late")).encode()]))
+    result = late.execute(on_event=observed.append)
+    assert result.protocol_error is not None and "after the protocol error" in result.protocol_error
+    assert [e.output for e in observed if e.kind == "model_output"] == ["a"]
+    closed = run_stream(chunk_frame("a") + error + "data: [DONE]\n\n")
+    assert closed.protocol_error is None and [e.kind for e in closed.events][-2:] == ["error", "terminal"]
+
+
+def test_a_long_stream_is_classified_in_linear_time() -> None:
+    # RX-716: each frame is checked against the exchange's own state, not a rescan of every earlier event.
+    import time
+
+    from tools.infernix_serve.client import PreparedServeExchange
+
+    def run(frames: int) -> float:
+        # one receive chunk per frame, as a server streams them
+        wire = [chunk_frame("x").encode()] * frames + [finish_frame().encode(), b"data: [DONE]\n\n"]
+        request = ProtocolRequest("openai_chat", "/v1/chat/completions", {})
+        started = time.perf_counter()
+        result = PreparedServeExchange(request, b"{}", FakeExchange(wire)).execute()
+        assert result.protocol_error is None and len(result.events) == frames + 2
+        return time.perf_counter() - started
+
+    run(2000)  # warm-up
+    assert run(32000) < 40 * run(2000)  # 16x the frames: linear is ~16x, quadratic ~256x
+
+
+def test_responses_output_before_created_is_a_protocol_error() -> None:
+    # RX-744: a delta before response.created is not the accepted response's first output.
+    from tools.infernix_serve.openai_responses import ResponsesStreamAdapter
+
+    delta = ("message", {"type": "response.output_text.delta", "delta": "x"})
+    created = ("message", {"type": "response.created", "response": {"id": "r1"}})
+    with pytest.raises(ServeProtocolError):
+        _sse(ResponsesStreamAdapter(), delta, created)
+    failed = ("message", {"type": "response.failed", "response": {"error": {"message": "x"}}})
+    assert [e.kind for e in _sse(ResponsesStreamAdapter(), failed)] == ["error"]  # an early failure stays allowed
+
+
 def test_a_lone_done_is_no_completion_but_a_finished_empty_reply_is() -> None:
     # DR-817
     assert "done" not in {e.event_type for e in run_stream("data: [DONE]\n\n").events}

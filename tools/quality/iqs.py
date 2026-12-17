@@ -293,15 +293,36 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
     data = np.concatenate([d for _, d in loaded])
     domains: dict[int, str] = {}
     ids: dict[int, str] = {}
-    for m, _ in loaded:
+    # The windows' identities as the arm recorded them (RX-1333); a reference file still at its path must agree
+    # (one rebuilt since holds other windows). An arm written before the record reads them from its reference, and
+    # one whose reference has gone says so (window_source "missing") rather than losing its domain checks unseen.
+    source = "arm"
+    for p, (m, _) in zip(parts, loaded):
+        recorded = {int(e["index"]): e for e in m.get("window_identity", [])}
         references = m.get("reference", [])
+        found = False
         for reference in [references] if isinstance(references, str) else references:
             ref_meta = Path(str(reference) + ".json")
-            if ref_meta.is_file():
-                for entry in json.loads(ref_meta.read_text(encoding="utf-8")).get("windows", []):
-                    domains[int(entry["index"])] = entry["domain"]
+            if not ref_meta.is_file():
+                continue
+            found = True
+            for entry in json.loads(ref_meta.read_text(encoding="utf-8")).get("windows", []):
+                index = int(entry["index"])
+                if index in recorded and (recorded[index].get("id"), recorded[index].get("domain")) != (
+                        entry.get("id", recorded[index].get("id")), entry["domain"]):
+                    raise Unusable(f"{p}: window {index} of its reference {reference} is now {entry.get('id')!r} "
+                                   f"({entry['domain']}), the arm scored {recorded[index].get('id')!r}")
+                if not recorded:
+                    domains[index] = entry["domain"]
                     if "id" in entry:
-                        ids[int(entry["index"])] = entry["id"]
+                        ids[index] = entry["id"]
+        for index, entry in recorded.items():
+            domains[index] = entry["domain"]
+            if "id" in entry:
+                ids[index] = entry["id"]
+        if not recorded:
+            source = "reference" if found and source != "missing" else "missing"
+    meta["window_source"] = source
     prefix = parts[0]
     window, position = data[:, 0].astype(np.int64), data[:, 2].astype(np.int64)
     arm = Arm(prefix=prefix, meta=meta, window=window, kl=data[:, 3], top_mass=data[:, 4], flip=data[:, 5],
@@ -452,7 +473,8 @@ def decide(arm: Arm, policy: Policy = POLICY, floor: dict[str, float] | None = N
             "windows": int(np.unique(arm_f.window).size), "reference_top_mass": float(np.mean(arm_f.top_mass)),
             "noise_floor": floor, "estimate": estimate, "bound": bound, "budget": budget, "perplexity": perplexity,
             "domains": by_domain, "criteria": criteria, "passed": all(c["passed"] for c in criteria),
-            "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored}}
+            "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored},
+            "window_source": arm.meta.get("window_source", "arm")}
 
 
 def disclose(arm: Arm, kv: str | None, policy: Policy = POLICY) -> dict:
@@ -466,6 +488,16 @@ def disclose(arm: Arm, kv: str | None, policy: Policy = POLICY) -> dict:
                 "criteria": [{"name": "C0 finite", "estimate": nonfinite, "bound": nonfinite, "budget": 0,
                               "passed": False}],
                 "passed": False, "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored}}
+    # The class is the arm's own KV format, as it recorded it (RX-1348): an INT8 arm read as NVFP4 would be held to
+    # the 4-bit ceiling, and one disclosed without a format would be reported with no ceiling at all.
+    recorded = arm.meta.get("kv_dtype")
+    if recorded is None:
+        raise Unusable(f"{arm.prefix}: the arm records no kv_dtype, so its design class cannot be checked")
+    if kv is not None and recorded != kv:
+        raise Unusable(f"{arm.prefix}: the arm ran KV {recorded}; the plan discloses it as {kv}")
+    if kv is None and recorded in KV_CLASSES:
+        raise Unusable(f"{arm.prefix}: the arm ran KV {recorded}, whose class has a ceiling: disclose it as kv "
+                       f"{recorded}")
     estimate = point(arm.kl, arm.flip, arm.dnll)
     bound = bootstrap_bounds(arm, policy)
     if kv is None:
@@ -485,12 +517,18 @@ def disclose(arm: Arm, kv: str | None, policy: Policy = POLICY) -> dict:
 
 
 def floor_of(twin: Path | Sequence[Path] | None, scored: Path | None = None,
-             policy: Policy = POLICY) -> dict[str, float] | None:
+             policy: Policy = POLICY, artifact: str | None = None) -> dict[str, float] | None:
+    """The noise floor a twin sets; `artifact`, the decided arm's (its metadata's), must be the twin's own: another
+    model's twin sets another floor (RX-1335). The set and the KV format may differ by design (a long-set arm takes
+    the main-set BF16 twin)."""
     if twin is None:
         return None
     arm = load_arm(twin, scored)
     if arm.meta.get("route") != "noise_twin":
         raise Unusable(f"{twin} is not a noise-twin run")
+    measured = arm.meta.get("artifact")
+    if artifact is not None and measured is not None and measured != artifact:
+        raise Unusable(f"{twin}: the noise twin was measured on {measured}, not on the arm's artifact {artifact}")
     # The twin's measurement must be valid as an arm's (C0): an infinite KL in it would raise every budget it sets
     # without bound and clip C4's to a permissive floor (candidates RX-184).
     nonfinite = nonfinite_positions(arm)
@@ -569,8 +607,10 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
             scored = base / item["scored"] if item.get("scored") else None
             # the noise twin always ran on the main set, whatever set the arm ran on
             twin_scored = base / item["twin_scored"] if item.get("twin_scored") else scored
-            floor = floor_of(parts(base, item["twin"]), twin_scored, policy) if item.get("twin") else None
-            decision = decide(load_arm(parts(base, item["arm"]), scored, policy), policy, floor)
+            arm = load_arm(parts(base, item["arm"]), scored, policy)
+            floor = (floor_of(parts(base, item["twin"]), twin_scored, policy, arm.meta.get("artifact"))
+                     if item.get("twin") else None)
+            decision = decide(arm, policy, floor)
             decision["label"] = item.get("label", item["arm"])
             certificate["decisions"].append(decision)
         except Unusable as error:
@@ -637,7 +677,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "certificate":
             return run_certificate(args.plan, args.out, policy)
         if args.command == "decide":
-            result = decide(load_arm(args.arm, args.scored, policy), policy, floor_of(args.twin, args.scored, policy))
+            arm = load_arm(args.arm, args.scored, policy)
+            result = decide(arm, policy, floor_of(args.twin, args.scored, policy, arm.meta.get("artifact")))
             print_decision(result)
         else:
             result = disclose(load_arm(args.arm, args.scored, policy), args.kv, policy)

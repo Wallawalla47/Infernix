@@ -243,8 +243,9 @@ What is exact and what is estimated (`estimated` is always `true`):
 
 Anthropic SDKs append `/v1/messages` to their base URL, so their base URL is
 `http://127.0.0.1:8080`, while OpenAI SDKs take `http://127.0.0.1:8080/v1`. A client given the
-OpenAI-style base URL requests `/v1/v1/...`; every path above except `/health` also answers under
-that doubled prefix, with the same behavior, errors, and request IDs.
+OpenAI-style base URL requests `/v1/v1/...`; every `/v1/...` path above also answers under that
+doubled prefix, with the same behavior, errors, and request IDs. `/health`, `/metrics`, `/monitor` and
+`/slots` have no `/v1` prefix to double and answer only at the paths shown.
 
 `GET /health` returns HTTP 200 with `{"status":"ok"}` while the Engine can accept work. After an
 Engine-wide failure it returns HTTP 503 with `{"status":"unavailable"}`. Temporary queue
@@ -1540,7 +1541,10 @@ Ordinary model/string stops produce `completed`. Output-token or context-capacit
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`, the protocol's only
 reason for running out of room: a hosted `tool_search` continuation whose prompt no longer fits the
 context reports it too, and there a larger `max_output_tokens` does not help (shorten the history or
-serve a longer `--max-context`). Errors accepted after
+serve a longer `--max-context`). The request log and `/metrics` record such a Response's
+`finish_reason` as the limit that ended it (`output_limit` or `context_capacity`), with the last
+generation's own reason in the log's `model_finish_reason` (null when they agree); Anthropic's tool
+search loop logs its `max_tokens` and `model_context_window_exceeded` ends the same way. Errors accepted after
 an SSE response has started produce `response.failed`; validation and preparation errors remain
 normal HTTP error responses, except a streamed request's prompt over the context limit, which
 fails inside its stream after `response.created` and `response.in_progress`, as described with
@@ -2423,7 +2427,7 @@ The table lists executable defaults. The startup example selects a long-context 
 |---|---|---:|
 | `--config FILE` | read options, and the artifact path, from a TOML file ([Configuration file](#configuration-file)); command-line options override it, except that a repeatable option's values add to the file's and a flag the file sets stays set | unset |
 | `--option-table` | print, as JSON, which model kinds each option that does not apply to every model applies to (`{"models": [...], "options": [{"flag", "applies", "why"}]}`; the table the Engine's starts enforce, `include/infernix/option_table.h`) and exit; the launcher reads it. Given alone | unset |
-| `--plan FILE` | size a start with the other options on this machine without loading the model, write the plan to `FILE` as JSON and exit `0` (fits), `3` (does not fit) or `1` (no plan) ([Sizing a start without loading](#sizing-a-start-without-loading)) | unset: start the server |
+| `--plan FILE` | size a start with the other options on this machine without loading the model, write the plan to `FILE` (`-`: standard output) as JSON and exit `0` (fits), `3` (does not fit) or `1` (no plan) ([Sizing a start without loading](#sizing-a-start-without-loading)) | unset: start the server |
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |
@@ -2483,7 +2487,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--ngram-volume FILE` | Qwen3.8-Flash-Next: the PLE n-gram embedding volume, the artifact's own or any FP8, IQ4_NL, Q8_0, NVFP4, BF16 or BF16 P12 volume of the same table in place of its own ([formats](qwen3_8-flash-next.md#n-gram-table-formats)); without it the sibling `.ngram` must be the artifact's own table (its format and volume ID), else the start is refused naming this option | the artifact path + `.ngram` |
 | `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next: where the PLE n-gram table lives. `ram` reads the whole table into Host RAM at startup, locked for the CPU but not page-locked for the GPU (27.1 GiB for a GGUF import's IQ4_NL table, 48.8 GiB for the FP8 table) and never reads the volume again; `volume` reads rows on demand through a 2^20-row cache; `auto` takes RAM only when the RAM ledger still keeps every expert in RAM beside it ([details](qwen3_8-flash-next.md#n-gram-table-in-ram)) | `auto` |
 | `--expert-pin-mib N\|auto` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): at most N MiB of the experts' RAM page-locked for the GPU; the rest stays in RAM unpinned and the CPU serves it ([Page-locking limit](qwen3_8-flash-next.md#page-locking-limit)) | `auto` (what Windows lets the GPU page-lock) |
-| `--context-cost-presets FILE` | optional runtime context-cost preset registry for the Qwen3.5 models; the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and Inkling 2 refuse it (their prefix caches weigh a read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate) | generic + compiled defaults |
+| `--context-cost-presets FILE` | optional runtime context-cost preset registry for the Qwen3.5 models; the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and Inkling 2 refuse it (their prefix caches weigh a read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate); refused with `--no-prefix-reuse`, which leaves nothing for them to price | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--media-cache-mib N` | LRU-retained prepared BF16 media payloads; `0` disables retention | `1024` |
 | `--media-live-mib N` | all live prepared BF16 media payloads | `2048` |

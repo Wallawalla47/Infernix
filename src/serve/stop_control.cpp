@@ -100,8 +100,11 @@ void StopControl::exit_locked() {
             message += " | the prefix cache was already saved";
             break;
         case PrefixCacheSaveControl::Abandon::StillWriting:
-            message = "Ctrl+C: exiting without saving the prefix cache | the save did not stop in "
-                      "time, so its unfinished .tmp file may remain; the previous file is kept";
+            // The save may already have renamed its file over the previous one and be making it durable (RX-1202):
+            // which file is there is not known here.
+            message = "Ctrl+C: exiting without waiting for the prefix cache save | it did not stop in "
+                      "time: the previous file is kept unless the save had already replaced it, and an unfinished "
+                      ".tmp file may remain";
             break;
         }
     }

@@ -89,9 +89,8 @@ struct RequestPlanSummary {
     std::uint32_t effective_output_tokens = 0;
     FinishReason effective_limit_reason   = FinishReason::None;
     bool publish_continuation             = true;
-    // ResolvedExecutionOptions::publish_endpoint, as the Program plans it. Qwen3.5's Program reads it;
-    // Inkling 2's publishes no endpoint at a finish anyway, and Qwen3.8-Flash-Next's (whose snapshots
-    // live in its Host tier, no Device slot) publishes one regardless.
+    // ResolvedExecutionOptions::publish_endpoint, as the Program plans it. Qwen3.5's and Qwen4's Programs read
+    // it; Inkling 2's publishes no endpoint at a finish anyway.
     bool publish_endpoint                 = true;
 };
 

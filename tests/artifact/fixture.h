@@ -149,7 +149,11 @@ struct Fixture {
             for (std::size_t j = 0; j < magic.size(); ++j) { header[j] = std::byte(magic[j]); }
             put_word(header, 8, i == 0 ? text.size() : i, 8);
             header[16]      = std::byte{0x71};
-            const auto path = i == 0 ? entry : directory / record.at("path").get<std::string>();
+            // The directory's names are UTF-8, written as such whatever the narrow code page.
+            const std::string name = i == 0 ? std::string() : record.at("path").get<std::string>();
+            const auto path        = i == 0 ? entry
+                                            : directory / std::filesystem::path(std::u8string(
+                                                              reinterpret_cast<const char8_t*>(name.data()), name.size()));
             std::ofstream file(path, std::ios::binary | std::ios::trunc);
             file.exceptions(std::ios::badbit | std::ios::failbit);
             file.write(reinterpret_cast<const char*>(header.data()), header.size());

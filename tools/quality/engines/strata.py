@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request-timeout", type=float, default=3600.0, help="seconds to one chunk's DONE")
     args = parser.parse_args(argv)
     header = read_header(args.base)
-    chunks = header.chunks if args.chunks == 0 else args.chunks
+    chunks = header.selected_chunks(args.chunks)
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     # One private directory per invocation: two runs sharing --work cannot read each other's rows. Its paths are
     # absolute, since the child runs in the configuration's own cwd.
@@ -98,8 +99,8 @@ def main(argv: list[str] | None = None) -> int:
         wanted = range(header.first_row, header.context - 1)
         for c in range(chunks):
             rows_path.unlink(missing_ok=True)
-            engine.send("GEN 1 " + ",".join(str(int(t)) for t in header.chunk(c)))
-            done = engine.read_until(("DONE", "ERR"), f"chunk {c}", args.request_timeout)
+            done = engine.request("GEN 1 " + ",".join(str(int(t)) for t in header.chunk(c)), ("DONE", "ERR"),
+                                  f"chunk {c}", args.request_timeout)
             if not done.startswith("DONE"):
                 raise ChildFailed(f"chunk {c}: Strata answered {done!r}")
             rows = read_rows(rows_path, header.vocab)
@@ -117,7 +118,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(str(error)) from None
     finally:
         engine.stop()
-    rows_path.unlink(missing_ok=True)
+        rows_path.unlink(missing_ok=True)  # the last chunk's full logits dump (RX-826), on failure too
+    # A successful run keeps nothing: its logs only explain a failure (RX-826).
+    shutil.rmtree(work, ignore_errors=True)
     return 0
 
 

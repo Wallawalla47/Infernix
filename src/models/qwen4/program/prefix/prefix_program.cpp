@@ -1269,9 +1269,12 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index, bool pausing) {
     // arithmetic, and its output would depend on when the service turns paused it.
     const bool far_enough = F >= lane.prefix.deepest + kBlock || (pausing && F > lane.prefix.deepest) ||
                             (lane.prefix.close_endpoint && F >= lane.prefix.deepest + pc::kMinimumForwardTokens);
-    if (far_enough && full_blocks && lane.prefix.path.size() >= F / kBlock) {
+    // A request planned without its endpoint (a /v1/decide decision) leaves none at its finish; its blocks still go to
+    // the Host below (RX-1280).
+    const bool endpoint_wanted = lane.prefix.publish_endpoint || pausing;
+    if (endpoint_wanted && far_enough && full_blocks && lane.prefix.path.size() >= F / kBlock) {
         prefix_capture(lane, index, pc::SnapshotKind::Endpoint, true, pausing);
-    } else if (!full_blocks) {
+    } else if (endpoint_wanted && !full_blocks) {
         ++prefix_->counters().endpoint_skipped_mtp;
     }
     // Blocks reach the Host after the endpoint (one transfer stream, FIFO).
@@ -1344,6 +1347,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.deepest   = 0;
     lane.prefix.reused    = 0;
     lane.prefix.reuse     = false;
+    lane.prefix.publish_endpoint = true;
     lane.prefix.close_endpoint = false;
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;

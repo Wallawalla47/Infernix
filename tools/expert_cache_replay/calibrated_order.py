@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -65,6 +66,36 @@ class ArmCounts:
     rounds: int = 0              # counted rounds
     columns: int = 0             # counted columns
     traces: list = field(default_factory=list)
+    sources: list = field(default_factory=list)  # each trace's checkpoint (trace_source), None when it has no record
+
+
+# How much of an artifact's entry file identifies its checkpoint: its container header and tensor directory (RX-710).
+IDENTITY_BYTES = 1 << 20
+
+
+def checkpoint_identity(artifact):
+    """The checkpoint an artifact holds, as collect_traces records it beside each trace (<arm>.source.json): its entry
+    file's name and size and the SHA-256 of its first IDENTITY_BYTES (the container header and tensor directory), so two
+    checkpoints of one shape, which route the same expert ids to different experts, are told apart (RX-710)."""
+    path = Path(artifact)
+    with path.open('rb') as f:
+        head = f.read(IDENTITY_BYTES)
+    return {'artifact': path.name, 'size': path.stat().st_size, 'head_sha256': hashlib.sha256(head).hexdigest()}
+
+
+def source_path(trace):
+    return Path(trace).with_suffix('.source.json')
+
+
+def trace_source(trace):
+    """The checkpoint identity recorded beside a trace, or None for a trace without that record."""
+    path = source_path(trace)
+    if not path.exists():
+        return None
+    value = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(value, dict) or not {'artifact', 'size', 'head_sha256'} <= set(value):
+        raise ValueError(f'{path}: not a checkpoint identity')
+    return {key: value[key] for key in ('artifact', 'size', 'head_sha256')}
 
 
 def read_header(path):
@@ -211,6 +242,7 @@ def arm_counts(paths, max_columns, shape=None):
             arm.frequency += c / np.maximum(totals, 1)
             arm.requests += 1
         arm.traces.append(str(path))
+        arm.sources.append(trace_source(path))
     return arm, shape
 
 
@@ -221,9 +253,31 @@ def rank(score):
     return np.stack([np.lexsort((ids, -score[layer])) for layer in range(layers)]).astype(np.int64)
 
 
-def calibrated_order(arms, weights, max_columns=DEFAULT_MAX_COLUMNS, expect=None):
+def check_checkpoints(counted, allow_unverified=False, allow_mixed=False):
+    """The checkpoint every trace was made with (RX-710): one, unless `allow_mixed`; each trace's recorded, unless
+    `allow_unverified` (a trace from before the record). Returns ('matched' | 'unverified' | 'mixed', identities)."""
+    sources = [(trace, source) for arm in counted.values() for trace, source in zip(arm.traces, arm.sources)]
+    missing = [trace for trace, source in sources if source is None]
+    identities = []
+    for _, source in sources:
+        if source is not None and source not in identities:
+            identities.append(source)
+    if missing and not allow_unverified:
+        raise ValueError(f'{missing[0]}: no checkpoint record ({source_path(missing[0]).name}) says which model it '
+                         f'was traced on; pass --allow-unverified-traces to use traces from before that record')
+    if len(identities) > 1 and not allow_mixed:
+        raise ValueError(f'the traces were made with {len(identities)} different checkpoints '
+                         f'({", ".join(i["artifact"] for i in identities)}): an expert id names a different expert in '
+                         f'each; pass --allow-mixed-checkpoints to combine them knowingly')
+    status = 'mixed' if len(identities) > 1 else 'unverified' if missing else 'matched'
+    return status, identities
+
+
+def calibrated_order(arms, weights, max_columns=DEFAULT_MAX_COLUMNS, expect=None, allow_unverified=False,
+                     allow_mixed=False):
     """`arms`: {name: [trace paths]} (empty arms dropped); `weights`: {name: weight}. Returns (order [layers,
-    experts], score [layers, experts], shape (layers, experts, top_k), per-arm ArmCounts, the weights used)."""
+    experts], score [layers, experts], shape (layers, experts, top_k), per-arm ArmCounts, the weights used). Every trace
+    must have been made with one checkpoint (check_checkpoints)."""
     shape = tuple(expect) if expect else None
     counted, used = {}, {}
     seen = []
@@ -246,6 +300,7 @@ def calibrated_order(arms, weights, max_columns=DEFAULT_MAX_COLUMNS, expect=None
         counted[name], used[name] = arm, weight
     if not counted:
         raise ValueError('no traces given')
+    check_checkpoints(counted, allow_unverified, allow_mixed)
     total = sum(used.values())
     if not math.isfinite(total):  # finite weights whose sum overflows: normalize by the largest first
         largest = max(used.values())
@@ -351,6 +406,10 @@ def main(argv=None):
                     help='the table to write (src/models/qwen3_5/program/calibrated_order.inc, or '
                          'src/models/qwen4/program/calibrated_order_35b.inc)')
     ap.add_argument('--json', default=None, help='also write the order and scores as JSON')
+    ap.add_argument('--allow-unverified-traces', action='store_true',
+                    help='use traces without a checkpoint record (made before collect_traces wrote one)')
+    ap.add_argument('--allow-mixed-checkpoints', action='store_true',
+                    help='combine traces of different checkpoints of one shape knowingly')
     args = ap.parse_args(argv)
     try:
         values = [float(x) for x in args.weights.split(',')]
@@ -370,9 +429,13 @@ def main(argv=None):
                 raise SystemExit(f'{path} and {other} are the same file')
     try:
         order, score, shape, counted, used = calibrated_order(
-            {'plain': args.plain, 'mtp': args.mtp, 'dflash': args.dflash}, weights, args.max_columns, expect)
+            {'plain': args.plain, 'mtp': args.mtp, 'dflash': args.dflash}, weights, args.max_columns, expect,
+            args.allow_unverified_traces, args.allow_mixed_checkpoints)
+        checked, identities = check_checkpoints(counted, args.allow_unverified_traces, args.allow_mixed_checkpoints)
     except ValueError as error:
         raise SystemExit(str(error))
+    if checked != 'matched':
+        print(f'warning: the checkpoints of the traces are {checked} ({len(identities)} recorded)', file=sys.stderr)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(format_table(order, shape, counted, used, args.max_columns, reader=reader_of(args.out)),
                               encoding='utf-8', newline='\n')
@@ -390,6 +453,7 @@ def main(argv=None):
             'layers': shape[0], 'experts': shape[1], 'top_k': shape[2], 'max_columns': args.max_columns,
             'weights': used, 'arms': {name: {'requests': arm.requests, 'rounds': arm.rounds, 'columns': arm.columns,
                                              'traces': arm.traces} for name, arm in counted.items()},
+            'checkpoints': {'status': checked, 'identities': identities},
             'order': order.tolist(), 'score': score.tolist()}), encoding='utf-8')
     return 0
 

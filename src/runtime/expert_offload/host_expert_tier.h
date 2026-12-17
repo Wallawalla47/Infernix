@@ -149,7 +149,8 @@ public:
         std::uint64_t read_ns = 0; // demand reads, submit to landing, summed
         // Scatter reads of records that follow each other in a file, and the records they read.
         std::uint64_t run_reads = 0, run_records = 0;
-        std::uint64_t stream_reads = 0; // records read into stream slots
+        std::uint64_t stream_reads    = 0; // records read into stream slots
+        std::uint64_t stream_failures = 0; // stream records whose read failed (not counted in stream_reads)
         // Unpinned records served: in place to the CPU, and copied into ring slots for fetches.
         std::uint64_t unpinned_served = 0, unpinned_copies = 0;
         // Demand landings no RAM slot admitted, kept in a free unpinned record instead (record fills).
@@ -714,6 +715,7 @@ private:
     std::vector<std::uint8_t> stream_class_;              // by stream slot: its class
     std::unique_ptr<std::atomic<std::uint32_t>[]> stream_state_;
     std::atomic<std::uint64_t> agent_stream_reads_{0};
+    std::atomic<std::uint64_t> agent_stream_failures_{0};
     // Refills: queued reads (key, slot, id) (guarded by mutex_), each id's state (0 in flight, 1 landed, 2 failed),
     // and the free ids (the engine thread's).
     struct RefillJob {

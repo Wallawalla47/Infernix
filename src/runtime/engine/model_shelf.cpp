@@ -54,6 +54,10 @@ void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
 
 } // namespace
 
+std::string text_sha256(std::string_view text) {
+    return models::qwen3_5::frontend::sha256_hex(models::qwen3_5::frontend::sha256(text));
+}
+
 std::string content_sha256(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) { return {}; }
@@ -83,7 +87,11 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
         // configuration's alpha scales every module), not whatever else its folder holds.
         stamp(lora.weights, key.files);
         stamp(lora.config, key.files);
-        if (!lora.config.empty()) { key.lora_config_sha256 = content_sha256(lora.config); }
+        if (!lora.config_text.empty()) {
+            key.lora_config_sha256 = text_sha256(lora.config_text);
+        } else if (!lora.config.empty()) {
+            key.lora_config_sha256 = content_sha256(lora.config);
+        }
         stamp(load.ablate, key.files);
     } else {
         key.load.lora.clear();

@@ -1081,6 +1081,12 @@ void test_router() {
     check(a1 && a1->port() == 1001, "the first request loads its model");
     auto a2 = router.acquire("a", nullptr, refusal);
     check(a2 && a2->instance() == a1->instance(), "a request for the loaded model is admitted at once");
+    // RX-1230: a client that has already gone takes no lease, even for the loaded model.
+    {
+        Router::Refusal gone;
+        const auto none = router.acquire("a", [] { return true; }, gone);
+        check(!none && gone.status == 499, "a closed client's request for the loaded model was forwarded");
+    }
 
     // Waits (up to 30 s) for what another thread does next, rather than sleeping a fixed time a loaded machine can
     // outlast before that thread runs.
@@ -1239,6 +1245,56 @@ void test_router() {
         check(router.request_load_if_idle("attached:9"), "an idle router admits the attach");
         check(settle([&] { return snapshot().back() == "load:attached:9"; }), "...and loads it");
     }
+    router.shutdown();
+}
+
+// RX-1425: a failing change notice (the launcher's observer builds JSON) or a throwing cancellation probe leaves no
+// phantom waiter behind: a request for another model is still served, not timed out behind an epoch that never pops.
+void test_router_observer_failure() {
+    using namespace std::chrono_literals;
+    std::atomic<bool> fail_notice{false};
+    std::atomic<std::uint32_t> instance{0};
+    Router router(Router::Hooks{
+        .load =
+            [&](const std::string& key) {
+                Router::Loaded loaded;
+                loaded.instance      = ++instance;
+                loaded.port          = 2000 + static_cast<int>(loaded.instance);
+                loaded.alias         = key;
+                loaded.stop_seconds  = 0.01;
+                loaded.start_seconds = 0.01;
+                return loaded;
+            },
+        .stop = [] {},
+        .changed =
+            [&] {
+                if (fail_notice.exchange(false)) { throw std::bad_alloc(); }
+            },
+        .switched        = [](const Router::Switch&) {},
+        .drain_timeout_s = [] { return 1; },
+        .load_timeout_s  = [] { return 1; },
+        .idle_unload_min = [](const std::string&) { return 0; },
+    });
+    Router::Refusal refusal;
+    fail_notice = true;
+    {
+        std::shared_ptr<Router::Lease> a;
+        try {
+            a = router.acquire("a", nullptr, refusal);
+        } catch (const std::exception&) {}
+        check(a && a->port() > 0, "a failed change notice failed the request it announced");
+    }
+    {
+        bool threw = false;
+        try {
+            (void)router.acquire("b", [] () -> bool { throw std::runtime_error("probe"); }, refusal);
+        } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "a throwing cancellation probe was not passed to its caller");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto c       = router.acquire("c", nullptr, refusal);
+    check(c && std::chrono::steady_clock::now() - started < 20s,
+          "a request for another model waited behind a failed request's phantom waiter");
     router.shutdown();
 }
 
@@ -3020,6 +3076,7 @@ int main(int argc, char** argv) {
     test_library_sidecars();
     test_old_sidecar_conversion();
     test_router();
+    test_router_observer_failure();
     test_router_cancel();
     test_router_abandoned_and_refused_switches();
     test_downloads();

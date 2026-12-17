@@ -183,7 +183,9 @@ UrlParts parse_url(std::string_view value) {
     return out;
 }
 
-std::string resolve_public(const UrlParts& url, const Policy& policy) {
+// Every address the host resolves to that the policy allows, IPv4 first, each once (RX-707: a host with several
+// endpoints is reached through any healthy one of them, all checked here).
+std::vector<std::string> resolve_public(const UrlParts& url, const Policy& policy) {
     const bool allow_private = policy.allow_private_network;
 #ifdef _WIN32
     static std::once_flag winsock_init;
@@ -249,8 +251,9 @@ std::string resolve_public(const UrlParts& url, const Policy& policy) {
 #endif
     }
     std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
-    std::string selected;
+    std::vector<std::string> v4, v6;
     for (const addrinfo* it = raw; it != nullptr; it = it->ai_next) {
+        if (it->ai_family != AF_INET && it->ai_family != AF_INET6) { continue; }
         if (!allow_private && private_address(it->ai_addr)) { continue; }
         std::array<char, INET6_ADDRSTRLEN> text{};
         const void* bytes =
@@ -260,14 +263,15 @@ std::string resolve_public(const UrlParts& url, const Policy& policy) {
                 : static_cast<const void*>(
                       &reinterpret_cast<const sockaddr_in6*>(it->ai_addr)->sin6_addr);
         if (inet_ntop(it->ai_family, bytes, text.data(), text.size()) != nullptr) {
-            selected = text.data();
-            if (it->ai_family == AF_INET) { break; }
+            auto& family = it->ai_family == AF_INET ? v4 : v6;
+            if (std::find(family.begin(), family.end(), text.data()) == family.end()) { family.emplace_back(text.data()); }
         }
     }
-    if (selected.empty()) {
+    if (v4.empty() && v6.empty()) {
         throw std::invalid_argument("media URL resolves only to disallowed network addresses");
     }
-    return selected;
+    v4.insert(v4.end(), v6.begin(), v6.end());
+    return v4;
 }
 
 constexpr std::size_t kMaximumIgnoredBodyBytes = 4U << 20;
@@ -342,10 +346,15 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
     for (int redirect = 0; redirect <= policy.max_redirects; ++redirect) {
         check_control(policy);
         const UrlParts parts = parse_url(url);
-        const std::string ip = resolve_public(parts, policy);
+        const std::vector<std::string> ips = resolve_public(parts, policy);
         check_control(policy);
+        // libcurl connects to these addresses only, trying the next when one cannot be reached, within the transfer's
+        // own connect and total limits.
         std::string resolve = parts.host + ":" + parts.port + ":";
-        resolve += ip.find(':') == std::string::npos ? ip : "[" + ip + "]";
+        for (std::size_t i = 0; i < ips.size(); ++i) {
+            if (i != 0) { resolve += ","; }
+            resolve += ips[i].find(':') == std::string::npos ? ips[i] : "[" + ips[i] + "]";
+        }
         curl_slist* resolve_list = curl_slist_append(nullptr, resolve.c_str());
         if (resolve_list == nullptr) { throw std::bad_alloc(); }
         std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> resolve_guard(
@@ -448,10 +457,14 @@ std::vector<std::uint8_t> read_path(const Source& source, const Policy& policy) 
     }
     stream.seekg(0, std::ios::beg);
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
-    if (!bytes.empty()) {
-        stream.read(reinterpret_cast<char*>(bytes.data()),
-                    static_cast<std::streamsize>(bytes.size()));
+    // In pieces, each followed by the cancellation and deadline check: a large video on a slow disk no longer holds
+    // the worker and its buffer past a cancellation for the whole read (RX-1316). One piece may still block.
+    constexpr std::size_t kPiece = std::size_t{8} << 20U;
+    for (std::size_t at = 0; at < bytes.size(); at += kPiece) {
+        const std::size_t piece = std::min(kPiece, bytes.size() - at);
+        stream.read(reinterpret_cast<char*>(bytes.data() + at), static_cast<std::streamsize>(piece));
         if (!stream) { throw std::invalid_argument("failed to read media path: " + path.string()); }
+        check_control(policy);
     }
     check_control(policy);
     return bytes;

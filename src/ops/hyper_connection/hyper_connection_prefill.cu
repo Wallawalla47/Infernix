@@ -13,6 +13,8 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -505,14 +507,20 @@ CUtensorMap striped_map(const bf16* pointer, int hidden, int k, int block_rows, 
     return tensor_map(pointer, 4, dimensions, strides, box);
 }
 
+// The current device's SM count, kept per device ordinal: GPUs of one process may differ (RX-1046).
 int sm_count() {
-    static const int count = [] {
-        int device = 0, value = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, device));
-        return value;
-    }();
-    return count;
+    constexpr int kDevices = 64;
+    static std::array<std::atomic<int>, kDevices> counts{};
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    std::atomic<int>* slot = device >= 0 && device < kDevices ? &counts[static_cast<std::size_t>(device)] : nullptr;
+    if (slot != nullptr) {
+        if (const int known = slot->load(std::memory_order_relaxed); known > 0) { return known; }
+    }
+    int value = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, device));
+    if (slot != nullptr) { slot->store(value, std::memory_order_relaxed); }
+    return value;
 }
 
 // `persistent`: at most S::kMinBlocksPerSm CTAs an SM, each taking every gridDim.x-th tile (an epilogue that keeps to

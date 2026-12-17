@@ -10,6 +10,23 @@
 
 namespace infernix::artifact {
 
+namespace {
+
+// The directory's names are UTF-8 (the manifest is JSON): a part's path is made from them as UTF-8, and the entry's
+// own name compared as UTF-8, never through the narrow code page, which on Windows reads a Han or emoji name as other
+// characters (RX-1031).
+std::filesystem::path sibling(const std::filesystem::path& entry, std::string_view utf8_name) {
+    return entry.parent_path() /
+           std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8_name.data()), utf8_name.size()));
+}
+
+std::string utf8_filename(const std::filesystem::path& entry) {
+    const std::u8string name = entry.filename().u8string();
+    return {reinterpret_cast<const char*>(name.data()), name.size()};
+}
+
+} // namespace
+
 struct Reader::Impl {
     std::filesystem::path entry;
     Directory directory;
@@ -42,7 +59,7 @@ struct Reader::Impl {
         std::string text(static_cast<std::size_t>(json_bytes), '\0');
         file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
         directory =
-            parse_directory(parse_json(text, "artifact directory"), entry.filename().string());
+            parse_directory(parse_json(text, "artifact directory"), utf8_filename(entry));
         entry_payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
                                        kPayloadAlignment, "entry payload start");
         const auto expected =
@@ -64,7 +81,7 @@ struct Reader::Impl {
         if (index >= files.size()) { throw ArtifactError("invalid continuation index"); }
         if (!files[index]) {
             const auto& record = directory.files[index];
-            auto input         = std::make_unique<InputFile>(entry.parent_path() / *record.path);
+            auto input         = std::make_unique<InputFile>(sibling(entry, *record.path));
             std::array<std::byte, kHeaderBytes> header{};
             input->read_exact(0, header);
             if (!std::equal(kPartMagic.begin(), kPartMagic.end(), header.begin()) ||
@@ -122,7 +139,7 @@ void Reader::validate_object(ObjectHandle handle) const {
 std::filesystem::path Reader::file_path(std::size_t file_index) const {
     (void)impl_->file(file_index); // opens and validates a part's header once
     if (file_index == 0) { return impl_->entry; }
-    return impl_->entry.parent_path() / *impl_->directory.files[file_index].path;
+    return sibling(impl_->entry, *impl_->directory.files[file_index].path);
 }
 
 const FileIdentity& Reader::identity(std::size_t file_index) const {

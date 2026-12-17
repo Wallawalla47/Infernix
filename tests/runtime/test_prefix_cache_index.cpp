@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -18,6 +20,21 @@
 
 using namespace infernix;
 using namespace infernix::runtime::prefix_cache;
+
+
+// test_withdrawal_allocation_faults: > 0, allocations on this thread before one throws; -1: never.
+thread_local long t_allocations_left = -1;
+
+void* operator new(std::size_t bytes) {
+    if (t_allocations_left > 0 && --t_allocations_left == 0) { throw std::bad_alloc(); }
+    if (void* p = std::malloc(bytes != 0 ? bytes : 1)) { return p; }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -621,6 +638,61 @@ void test_withdrawal() {
     require(index.valid(clean) && only_clean(), "the earlier snapshot still serves");
     require(backend.live.size() == live - 4, "every withdrawn page returns");
     index.check_invariants();
+}
+
+// A withdrawal whose allocation fails (host pressure, RX-1062: the retry another lane's release makes) leaves the index
+// whole and the entries pending, and a later call withdraws them all: every allocation of the call fails in turn.
+void test_withdrawal_allocation_faults() {
+    for (long fail_at = 1;; ++fail_at) {
+        RecordingBackend backend;
+        PrefixCacheIndex index(small_config(64, 6), backend);
+        const auto tokens = make_tokens(64 * 6 + 10, 71);
+        const auto n      = static_cast<std::uint32_t>(tokens.size());
+        const auto hashes = block_lookup_hashes(tokens, {});
+        const std::vector<TokenId> prompt(tokens.begin(), tokens.begin() + 64 * 2);
+        const auto cached       = insert_sequence(index, backend, prompt);
+        const SnapshotRef clean = publish_tap(index, cached[1]);
+        index.release_path(cached);
+        std::vector<NodeRef> path = cached, owned;
+        index.acquire_path(cached);
+        for (std::size_t b = 2; b < 6; ++b) {
+            const std::span<const TokenId> block(tokens.data() + b * kBlockTokens, kBlockTokens);
+            const InsertResult result = index.insert_block(path.back(), hashes[b], block, 0, backend.allocate(), true);
+            path.push_back(result.node);
+            owned.push_back(result.node);
+        }
+        const SnapshotRef tap4 = publish_tap(index, path[3]);
+        const SnapshotRef tap5 = publish_tap(index, path[4]);
+        const SnapshotRef tap6 = publish_tap(index, path[5]);
+        index.release_path(path);
+        const std::size_t live = backend.live.size();
+        Withdrawal withdrawal{owned, {tap4, tap5, tap6}};
+        backend.released.reserve(backend.released.size() + 64); // its noexcept release records without allocating
+        bool failed = false;
+        t_allocations_left = fail_at;
+        try {
+            (void)index.withdraw(withdrawal);
+        } catch (const std::bad_alloc&) { failed = true; }
+        const bool fired   = t_allocations_left == 0;
+        t_allocations_left = -1;
+        index.check_invariants();
+        require(failed == fired, "a withdrawal throws only when an allocation failed");
+        while (!withdrawal.empty()) { (void)index.withdraw(withdrawal); }
+        for (const NodeRef node : owned) { require(!index.valid(node), "a withdrawn block is gone after a failed call"); }
+        require(!index.valid(tap4) && !index.valid(tap5) && !index.valid(tap6),
+                "the snapshots are gone after a failed call");
+        require(index.valid(clean) && index.valid(cached[0]) && index.valid(cached[1]),
+                "what was cached before stays after a failed call");
+        require(backend.live.size() == live - 4, "every withdrawn page returns after a failed call");
+        const MatchResult match = index.match(tokens, hashes, {}, n);
+        require(match.path.size() == 2 && match.candidates.size() == 1 && match.candidates[0].snapshot == clean,
+                "a resend resumes from the earlier snapshot after a failed call");
+        index.check_invariants();
+        if (!fired) {
+            std::cout << "withdrawal allocation faults: " << fail_at - 1 << " allocations failed in turn\n";
+            return;
+        }
+    }
 }
 
 // A saved Host tier keeps exactly the Host-backed snapshots whose paths are Host-resident, and a
@@ -3433,6 +3505,7 @@ int main() {
         test_host_only_reattach();
         test_resident_duplicate_replacement();
         test_withdrawal();
+        test_withdrawal_allocation_faults();
         test_tail_device_fill();
         test_persistence_roundtrip();
         test_failed_restore_returns_its_slabs();

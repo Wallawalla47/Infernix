@@ -45,6 +45,8 @@ export async function run(): Promise<string[]> {
   // The launcher's read endpoints: logs and telemetry can be held back and released by the test.
   let serverLogs: { seq: number }[] = [];
   let serverSamples: { t: number }[] = [];
+  let serverState: unknown = null;
+  let serverMetrics: unknown = null;
   const held: { resolve: () => void; kind: string }[] = [];
   let hold: string | null = null;
   const requests: string[] = [];
@@ -62,6 +64,8 @@ export async function run(): Promise<string[]> {
       }
       if (url.includes("/telemetry")) return json({ interval_ms: 1000, samples: serverSamples.map((sample) => sample) });
       if (url.includes("/eventlog")) return json({ lines: [] });
+      if (url.endsWith("/state")) return json(serverState);
+      if (url.endsWith("/metrics")) return json(serverMetrics);
       return json(null);
     };
     // The answer is what the launcher said when asked; a held one is only delivered later.
@@ -164,6 +168,49 @@ export async function run(): Promise<string[]> {
     emit("hello", hello("run-c")); // another run
     await settle();
     check(qc.getQueryState(["catalog"])?.isInvalidated === true, "a restarted launcher makes the download catalog stale");
+  }
+
+  // RX-714: a gap's state read that a newer hello superseded (a restarted launcher) is dropped.
+  {
+    serverState = hello("run-old");
+    hold = "/state";
+    emit("gap", {});
+    await settle();
+    hold = null;
+    emit("hello", hello("run-new"));
+    await settle();
+    await release();
+    check(getLive().launcher?.run === "run-new", `a late gap snapshot does not replace the new run's state (got ${getLive().launcher?.run})`);
+  }
+
+  // RX-727: a snapshot read while a newer live value arrived does not roll it back.
+  {
+    serverMetrics = { requests: 1 };
+    hold = "/metrics";
+    emit("hello", hello("run-new"));
+    await settle();
+    emit("metrics", { requests: 2 });
+    hold = null;
+    await release();
+    const metrics = getLive().metrics as unknown as { requests: number } | null;
+    check(metrics?.requests === 2, `the live metrics stay over an older snapshot (got ${JSON.stringify(metrics)})`);
+    serverState = { ...hello("run-new"), instance: { state: "idle", model_key: null } };
+    hold = "/state";
+    emit("gap", {});
+    await settle();
+    emit("instance", { state: "running", model_key: "m" });
+    hold = null;
+    await release();
+    check(getLive().instance?.state === "running", `the live instance stays over an older gap snapshot (got ${getLive().instance?.state})`);
+  }
+
+  // RX-878: the launcher's clock set back: the newest live sample is the current one, though stamped earlier.
+  {
+    emit("system", sample(5_000_000));
+    emit("system", sample(4_000_000));
+    check(getLive().system?.t === 4_000_000, `a live sample after a clock change is the current one (got ${getLive().system?.t})`);
+    emit("system", sample(4_001_000));
+    check(getLive().system?.t === 4_001_000 && getLive().history.at(-1)?.t === 4_001_000, "...and the ones after it follow");
   }
 
   stop();

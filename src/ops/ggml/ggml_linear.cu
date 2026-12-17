@@ -817,6 +817,7 @@ constexpr int kTiledMinBlocks  = 4;
 struct TiledDevice {
     int sms   = 0;
     int limit = 0;
+    int id    = -1; // the device these describe
 };
 
 TiledDevice tiled_device() {
@@ -827,37 +828,40 @@ TiledDevice tiled_device() {
     if (current != device) {
         CUDA_CHECK(cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, current));
         CUDA_CHECK(cudaDeviceGetAttribute(&d.limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, current));
+        d.id   = current;
         device = current;
     }
     return d;
 }
 
-// Lets `kernel` take up to the device's opt-in shared memory (once per kernel and thread).
+// Lets `kernel` take up to the device's opt-in shared memory (once per kernel, device and thread: the attribute is the
+// current device's, RX-1105).
 template <class Kernel>
-void tiled_allow_shared(Kernel kernel, int limit) {
-    thread_local std::vector<const void*> done;
-    const void* key = reinterpret_cast<const void*>(kernel);
+void tiled_allow_shared(Kernel kernel, const TiledDevice& dev) {
+    thread_local std::vector<std::pair<const void*, int>> done;
+    const std::pair<const void*, int> key{reinterpret_cast<const void*>(kernel), dev.id};
     if (std::find(done.begin(), done.end(), key) != done.end()) { return; }
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, limit));
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dev.limit));
     done.push_back(key);
 }
 
 template <class Kernel>
-int tiled_resident(Kernel kernel, int threads, std::size_t shared) {
+int tiled_resident(Kernel kernel, int threads, std::size_t shared, int device) {
     struct Entry {
         const void* kernel;
         int threads;
         std::size_t shared;
+        int device;
         int resident;
     };
     thread_local std::vector<Entry> cache;
     const void* key = reinterpret_cast<const void*>(kernel);
     for (const Entry& e : cache) {
-        if (e.kernel == key && e.threads == threads && e.shared == shared) { return e.resident; }
+        if (e.kernel == key && e.threads == threads && e.shared == shared && e.device == device) { return e.resident; }
     }
     int resident = 0;
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, threads, shared));
-    cache.push_back({key, threads, shared, resident});
+    cache.push_back({key, threads, shared, device, resident});
     return resident;
 }
 
@@ -873,7 +877,7 @@ TiledShape tiled_shape(Kernel kernel, int tiles, int blocks, int slot_bytes, con
         if (shared > static_cast<std::size_t>(dev.limit)) { continue; }
         const int per_cta = s.warps / s.split;
         const int ctas    = (tiles + per_cta - 1) / per_cta * groups;
-        if (ctas <= tiled_resident(kernel, 32 * s.warps, shared) * dev.sms) { return s; }
+        if (ctas <= tiled_resident(kernel, 32 * s.warps, shared, dev.id) * dev.sms) { return s; }
     }
     return kTiledManyWaves;
 }
@@ -922,7 +926,7 @@ void launch_tiled_mma(Kernel kernel, RowsGroup g, int k, const Columns& in, int 
     int tiles = 0;
     for (int i = 0; i < g.count; ++i) { tiles += (g.rows[i] + 15) / 16; }
     const TiledDevice dev = tiled_device();
-    tiled_allow_shared(kernel, dev.limit);
+    tiled_allow_shared(kernel, dev);
     const TiledShape shape = tiled_shape(kernel, tiles, k / 256, slot_bytes, dev);
     const int per_cta      = shape.warps / shape.split;
     g.first[0]             = 0;
@@ -941,7 +945,7 @@ void launch_tiled_wide(Kernel kernel, RowsGroup g, int k, const Columns& in, int
     for (int i = 0; i < g.count; ++i) { tiles += (g.rows[i] + 15) / 16; }
     const int groups      = (columns + kWideColumns - 1) / kWideColumns;
     const TiledDevice dev = tiled_device();
-    tiled_allow_shared(kernel, dev.limit);
+    tiled_allow_shared(kernel, dev);
     const TiledShape shape = tiled_shape(kernel, tiles, k / 256, slot_bytes, dev, groups, true);
     const int per_cta      = shape.warps / shape.split;
     g.first[0]             = 0;

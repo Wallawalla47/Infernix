@@ -1807,8 +1807,14 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
             index.release_path(state.path);
         }
         if (state.withdraw) { hybrid_withdraw(state); }
-        // Entries an earlier withdrawal found pinned go once nothing pins them.
-        if (!hybrid_withdrawal_.empty()) { (void)index.withdraw(hybrid_withdrawal_); }
+        // Entries an earlier withdrawal found pinned go once nothing pins them. Another lane's withdrawal retried here
+        // is not this lane's to finish (RX-1062): an allocation failing under host pressure leaves the index whole (its
+        // removals allocate before they change anything) and the entries pending, retried at the next release.
+        if (!hybrid_withdrawal_.empty()) {
+            try {
+                (void)index.withdraw(hybrid_withdrawal_);
+            } catch (...) {}
+        }
     } catch (...) { std::terminate(); }
     state = HybridLaneState{};
 }

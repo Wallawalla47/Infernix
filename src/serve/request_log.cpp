@@ -764,6 +764,8 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
     record["request"] = request_json(context);
     record["result"] =
         Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
+             {"model_finish_reason", outcome.model_finish_reason ? Json(finish_reason_name(*outcome.model_finish_reason))
+                                                                 : Json(nullptr)},
              {"prompt_tokens", outcome.prompt_tokens},
              {"completion_tokens", outcome.completion_tokens},
              {"generated_token_ids", outcome.generated_token_ids},
@@ -782,6 +784,11 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"reasoning_loop_coverage", outcome.thinking.loop_coverage},
              {"reasoning_loop_run_on_chars", outcome.thinking.loop_run_on_chars},
              {"tool_call_count", outcome.tool_calls.size()},
+             // Whether the reply's published content holds anything but whitespace (RX-703): the committed ids above
+             // still hold an excluded stop string the reply never showed. The text itself is not logged.
+             {"published_content", std::any_of(outcome.text.begin(), outcome.text.end(),
+                                               [](char c) { return c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
+                                                                   c != '\f' && c != '\v'; })},
              {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
     const std::optional<double> per_output_token = time_per_output_token(outcome);
     record["timings_seconds"] = Json{

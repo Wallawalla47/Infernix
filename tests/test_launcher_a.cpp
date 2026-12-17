@@ -711,6 +711,11 @@ void test_stream_ends_decide_the_exchange() {
          "a Responses stream that ends with response.incomplete is a successful exchange"},
         {"/v1/responses", "event: response.created\ndata: {}\n\nevent: response.failed\ndata: {}\n\n", true,
          "a Responses stream that ends with response.failed is a failed exchange"},
+        // RX-715: a record the stream ended inside (no blank line after it) was never dispatched to an SSE client.
+        {"/v1/chat/completions", "data: {\"a\":1}\n\ndata: [DONE]", true,
+         "a Chat Completions stream whose [DONE] record is unfinished is a failed exchange"},
+        {"/v1/messages", "event: message_start\ndata: {}\n\nevent: message_stop\ndata: {}\n", true,
+         "an Anthropic stream whose message_stop record is unfinished is a failed exchange"},
     };
     for (const Case& c : cases) {
         std::string received;

@@ -499,8 +499,11 @@ def main(argv=None):
             before_publish=before_publish,
             rollback_publish=rollback_publish,
         )
+        volume = (f" (n-gram volume {report['before_publish_seconds']:.1f}s)"
+                  if "before_publish_seconds" in report else "")
         print(
-            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
+            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
+            f"{report['seconds']:.1f}s{volume}",
             flush=True,
         )
 

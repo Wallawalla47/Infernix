@@ -78,6 +78,11 @@ Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaSt
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         throw std::runtime_error(std::string("quantize_bf16_q8_g32: ") + cudaGetErrorString(e));
     }
+    return q8_g32_weight(src, codes, scales);
+}
+
+Weight q8_g32_weight(const Weight& src, void* codes, void* scales) {
+    const int n = src.n, k = src.k, padded_k = padded_columns(k);
     const std::size_t scale_row = static_cast<std::size_t>(padded_k / 32) * 2;
     Weight w           = src;
     w.qtype            = QType::Q8_G32_FP16;

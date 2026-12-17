@@ -190,17 +190,25 @@ template <class T>
 // Position's fields (kld, p_diff, same_top, nll, nll_base, kld_top). A row that cannot be written throws, and close()
 // flushes and closes the file, throwing if that fails: an arm publishes its summary and JSON (which declare rows())
 // only after close(), so a short CSV never stands beside success metadata (candidates RX-131).
+// Rows written to PATH.partial; publish() renames it to PATH once the run's input was whole, and a writer destroyed
+// unpublished removes it: a rerun that fails leaves the previous report as it was (RX-1299).
 class PositionWriter {
 public:
     explicit PositionWriter(const std::filesystem::path& path);
+    ~PositionWriter();
+    PositionWriter(const PositionWriter&)            = delete;
+    PositionWriter& operator=(const PositionWriter&) = delete;
     void add(std::uint32_t chunk, std::uint32_t position, const Position& value);
     void close();
+    void publish();
     [[nodiscard]] std::uint64_t rows() const noexcept { return rows_; }
 
 private:
     std::filesystem::path path_;
+    std::filesystem::path staging_;
     std::ofstream out_;
     std::uint64_t rows_ = 0;
+    bool published_     = false;
 };
 
 } // namespace infernix::certify::llama

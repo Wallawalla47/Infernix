@@ -208,6 +208,10 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
             const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
             device_.synchronize();
         }
+        // The replay's calls reported a read or row failure in the mapped error word: the lane is not restored, and
+        // its routes and residency effects below are not applied (RX-1345; the other prefill and decode paths check
+        // it after their fence the same way).
+        check_device_error();
         trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
                     static_cast<std::uint32_t>(begin));
         apply_prompt_routes(lane, width, promotions);

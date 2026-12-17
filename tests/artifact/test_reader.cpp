@@ -2,6 +2,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
+#include "artifact/materializer.h"
 #include "core/direct_read_queue.h"
 #include "core/weight_view.h"
 
@@ -88,6 +89,18 @@ void geometry_and_views() {
     require(std::to_integer<int>(planes.codes[0]) == 0x52 &&
                 std::to_integer<int>(planes.scales[1]) == 0x40,
             "row view selected the wrong represented values");
+
+    // RX-977: a ggml_tiles16_v1 matrix (Q4_K, 256-element blocks of 144 bytes; 48 rows of one block) is addressed
+    // from its first tile, so a native Weight starts on a 16-row tile: rows 16-31 are tile 1, rows 1-16 are refused.
+    std::vector<std::byte> tiled(48 * 144);
+    const WeightParent tiled_parent{weight_geometry(QType::GGML_Q4_K, QuantLayout::GgmlTiles16,
+                                                    std::array<std::uint64_t, 2>{48, 256}),
+                                    tiled.data()};
+    const auto tile_one = native_weight(WeightView{{16, 256}, {{&tiled_parent, 16 * 256, 32 * 256}}});
+    require(tile_one.n == 16 && tile_one.qdata == tiled.data() + 16 * 144, "a tile-aligned tiled view starts at its tile");
+    rejects<std::invalid_argument>(
+        [&] { (void)native_weight(WeightView{{16, 256}, {{&tiled_parent, 1 * 256, 17 * 256}}}); },
+        "a tiled ggml view starting inside a tile was accepted");
 
     std::vector<std::byte> fp8(16896);
     WeightParent fp8_parent{weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
@@ -364,6 +377,19 @@ void load_forms() {
 // RX-385: the identity a Reader records for each file comes from the handle it validated, and it is what the streamed
 // expert tier compares when it opens the same path again: unchanged files open, a continuation replaced after the
 // Reader validated it (a new file renamed over the path) is refused naming the file.
+// RX-1031: a continuation named outside ASCII (Han characters and an emoji, UTF-8 in the directory) is found by its
+// UTF-8 name, not through the narrow code page.
+void utf8_continuation_names() {
+    Fixture fixture;
+    fixture.root["files"][1]["path"] = "\xE6\xAC\x8A\xE9\x87\x8D-\xF0\x9F\x98\x80.bin"; // 權重-😀.bin
+    fixture.write();
+    Reader reader(fixture.entry);
+    const auto bytes = reader.read_object(reader.find("q5"));
+    require(!bytes.empty(), "a continuation named in UTF-8 was not read");
+    require(reader.file_path(1).filename().u8string() == u8"權重-\U0001F600.bin",
+            "a continuation named in UTF-8 resolved to another file name");
+}
+
 void replaced_continuation_is_detected() {
     Fixture fixture;
     fixture.write(true);
@@ -398,6 +424,18 @@ void replaced_continuation_is_detected() {
 
 } // namespace
 
+// RX-1097: pins that come only after the load (no pinned weights, a packed embedding's pinned block later) meet the
+// reserve check as the load's own do; nothing pinned at all needs no check.
+void later_pins_meet_the_reserve() {
+    constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+    MaterializationPlan plan;
+    plan.host_reserve_bytes = 4 * gib;
+    require(pinned_shortfall(plan, 1 * gib).empty(), "nothing pinned needs no check");
+    plan.later_pinned_bytes = 10 * gib;
+    require(!pinned_shortfall(plan, 12 * gib).empty(), "later pins alone past the reserve were not refused");
+    require(pinned_shortfall(plan, 14 * gib).empty(), "later pins exactly within the reserve were refused");
+}
+
 int main(int argc, char** argv) {
     // --ggml-expert-geometry LAYOUT FORMAT ...: the C++ geometry of a (2, 256, 256) bank for each pair, one line each
     // ("LAYOUT FORMAT record_bytes record_stride", or "LAYOUT FORMAT refused"), for ggml_expert_interop.py to compare
@@ -419,6 +457,8 @@ int main(int argc, char** argv) {
         invalid_directories();
         load_forms();
         replaced_continuation_is_detected();
+        utf8_continuation_names();
+        later_pins_meet_the_reserve();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);

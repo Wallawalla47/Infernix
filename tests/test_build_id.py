@@ -53,6 +53,19 @@ def test_supplied_id_overrides_git_in_a_checkout(tmp_path: Path) -> None:
     assert stamp(tmp_path / "repo", tmp_path / "out", "windows-confirmed-override")[0] == "windows-confirmed-override"
 
 
+def test_a_supplied_id_naming_another_commit_is_marked(tmp_path: Path) -> None:
+    # RX-810: the checkout is one commit past the tag the override names.
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    (repo / "notes.txt").write_text("later\n", encoding="utf-8")
+    git(repo, "add", "notes.txt")
+    git(repo, "commit", "-q", "-m", "later")
+    identity, stderr = stamp(repo, tmp_path / "out", "windows-2026.12.11")
+    assert identity == "windows-2026.12.11-not-head" and "names commit" in stderr
+    git(repo, "tag", "windows-2026.12.12")
+    assert stamp(repo, tmp_path / "head", "windows-2026.12.12")[0] == "windows-2026.12.12"  # names HEAD: kept
+
+
 def test_unset_and_empty_override_use_git(tmp_path: Path) -> None:
     make_repo(tmp_path / "repo")
     assert stamp(tmp_path / "repo", tmp_path / "unset", None)[0] == "windows-2026.12.11"

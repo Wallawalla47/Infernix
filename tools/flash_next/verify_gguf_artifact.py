@@ -125,8 +125,12 @@ def verify_q8(artifact: Artifact, binding: dict, parameter) -> bool:
     codes, scales = [], []
     for part in _parts(binding):
         obj = artifact.object(part["object"])
-        s, c = decode_row_split_codes(artifact.read_object(obj.id), obj.format, obj.shape)
         begin, end = part.get("range", (0, obj.shape[0] * obj.shape[1]))
+        # Whole rows of this parameter's width, as the engine binds them (weight_view: row-aligned parts only): a
+        # range off the row grid would be rounded down onto other rows and could compare equal (RX-1421).
+        if obj.shape[1] != k or begin % k or end % k or not 0 <= begin < end <= obj.shape[0] * k:
+            raise ValueError("a Q8 binding must cover whole rows of the parameter's width")
+        s, c = decode_row_split_codes(artifact.read_object(obj.id), obj.format, obj.shape)
         codes.append(c[begin // k : end // k])
         scales.append(s[begin // k : end // k])
     # The GGUF's own blocks are the first K / 32 groups; a K that is not whole 128-element units (the
@@ -161,7 +165,7 @@ def main() -> int:
                                     args.vision_reference])
     start = time.time()
     report = {"experts": 0, "expert_mismatches": 0, "ggml_tensors": 0, "q8_tensors": 0, "tensors": 0,
-              "tensor_mismatches": [], "requantized": {}}
+              "vision_tensors": 0, "tensor_mismatches": [], "requantized": {}}
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         store = stack.enter_context(GgufStore(args.gguf))
@@ -186,6 +190,8 @@ def main() -> int:
                 component = name.split("/", 1)[0]
                 report["requantized"][component] = report["requantized"].get(component, 0) + 1
                 continue
+            if name.startswith("vision/"):
+                report["vision_tensors"] += 1
             if isinstance(parameter.source, qwen4_gguf.GgmlExpertBank):
                 report["expert_mismatches"] += verify_bank(artifact, binding, parameter.source)
                 report["experts"] += parameter.shape[0]
@@ -222,13 +228,17 @@ def main() -> int:
                 if fmt != ref_fmt or not torch.equal(_bits(stored), _bits(ref_stored)):
                     mismatches.append(name)
             report["vision_reference_tensors"], report["vision_reference_mismatches"] = len(names), mismatches
+    # An --mmproj proof that compared no vision tensor (an artifact without the vision component) proved nothing
+    # about the vision tower: a failure, as --vision-reference refuses an empty vision set (RX-1420).
+    if args.mmproj is not None and report["vision_tensors"] == 0:
+        report["vision_unverified"] = "--mmproj was given but the artifact holds no vision tensor to compare"
     report["seconds"] = time.time() - start
     print(json.dumps(report, indent=2))
     if args.report:
         write_report(args.report, json.dumps(report, indent=2) + "\n")
     ok = (not report["expert_mismatches"] and not report["tensor_mismatches"] and not report.get("ngram_row_mismatches")
           and not report["config_differences"]
-          and not report.get("vision_reference_mismatches"))
+          and not report.get("vision_reference_mismatches") and not report.get("vision_unverified"))
     return 0 if ok else 1
 
 

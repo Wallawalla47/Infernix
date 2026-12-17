@@ -28,6 +28,7 @@ PackedWeights pack_bf16_objects(const artifact::MaterializedArtifact& backing,
         std::int32_t n, k;
         bool host;
         std::uint64_t scratch, escapes, offset;
+        bool raw = false; // more escapes than bf16_p12 holds: kept as BF16, copied into the block
     };
     std::vector<Item> items;
     std::uint64_t scratch_bytes = 0;
@@ -40,7 +41,7 @@ PackedWeights pack_bf16_objects(const artifact::MaterializedArtifact& backing,
             }
             const auto n = static_cast<std::int32_t>(g.shape[0]);
             const auto k = static_cast<std::int32_t>(g.shape[1]);
-            items.push_back({&parent, n, k, list == &host_objects, scratch_bytes, 0, 0});
+            items.push_back({&parent, n, k, list == &host_objects, scratch_bytes, 0, 0, false});
             scratch_bytes += align_256(ops::bf16_p12_pack_scratch_bytes(n));
         }
     }
@@ -65,11 +66,19 @@ PackedWeights pack_bf16_objects(const artifact::MaterializedArtifact& backing,
     for (std::size_t i = 0; i < items.size(); ++i) {
         auto& item   = items[i];
         item.escapes = escapes[i];
+        // A matrix whose escapes pass the format's bound (a sparse one: every zero weight escapes, RX-1052) keeps its
+        // BF16 bytes, copied into the block like a packed one, so the views are repointed and the transient copy
+        // freed alike. It holds the BF16 bytes in place of the plan's packed estimate.
+        item.raw     = item.escapes >= kBf16P12MaxEscapes;
+        if (item.raw && item.host) {
+            throw std::invalid_argument("bf16 packing: a host-gathered matrix has more escapes than bf16_p12 holds");
+        }
         auto& end    = item.host ? host_total : total;
         item.offset  = end;
-        end          = align_256(end + bf16_p12_geometry(item.n, item.k, item.escapes).bytes);
+        end          = align_256(end + (item.raw ? item.source->geometry.bytes
+                                                 : bf16_p12_geometry(item.n, item.k, item.escapes).bytes));
         out.source_bytes += item.source->geometry.bytes;
-        out.escapes += item.escapes;
+        if (!item.raw) { out.escapes += item.escapes; }
     }
     out.phase_seconds[0] = lap();
     out.storage          = DeviceBuffer(total);
@@ -82,10 +91,16 @@ PackedWeights pack_bf16_objects(const artifact::MaterializedArtifact& backing,
     out.phase_seconds[1] = lap();
     for (const auto& item : items) {
         auto* at = static_cast<std::byte*>(item.host ? staging.p : out.storage.p) + item.offset;
-        ops::bf16_p12_pack(item.source->device, item.n, item.k, item.escapes, scratch_base + item.scratch, at,
-                           device.stream);
-        auto parent      = std::make_unique<WeightParent>();
-        parent->geometry = bf16_p12_geometry(item.n, item.k, item.escapes);
+        auto parent = std::make_unique<WeightParent>();
+        if (item.raw) {
+            CUDA_CHECK(cudaMemcpyAsync(at, item.source->device, item.source->geometry.bytes, cudaMemcpyDeviceToDevice,
+                                       device.stream));
+            *parent = *item.source;
+        } else {
+            ops::bf16_p12_pack(item.source->device, item.n, item.k, item.escapes, scratch_base + item.scratch, at,
+                               device.stream);
+            parent->geometry = bf16_p12_geometry(item.n, item.k, item.escapes);
+        }
         parent->data     = item.host ? out.host_storage->data() + item.offset : at;
         parent->device   = item.host ? out.host_storage->device_data() + item.offset : at;
         out.replaced.emplace(item.source, parent.get());

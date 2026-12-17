@@ -57,6 +57,13 @@ int run_tests() {
                                        "--choice", "yes"});
                       }),
                       "regex and choice were accepted together");
+    // RX-1034: a positive temperature FP32 cannot hold is refused, not narrowed to 0 (greedy); 0 and a small
+    // representable value are kept.
+    failures += check(rejects([] { (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--temperature", "1e-50"}); }),
+                      "a temperature that narrows to 0 was accepted");
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--temperature", "0"}).sampling.temperature == 0.0F &&
+                          parse({"infernix", "model.ninfer", "--prompt", "hello", "--temperature", "1e-30"}).sampling.temperature > 0.0F,
+                      "an exact 0 or a small representable temperature was not kept");
     failures += check(rejects([] {
                           (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--regex",
                                        "a", "--json-object"});

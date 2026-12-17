@@ -538,11 +538,11 @@ void test_download_resume_and_commit() {
         check(refused, "DR-346: ...and still tells an installed update from a new one");
         downloads.shutdown();
     }
-    // DR-838: a same-size file that is not the revision's is not skipped as already there.
+    // DR-838: a same-size file that is not the revision's is not skipped as already there; RX-713: nor is it replaced
+    // outside a Replace job's transaction. The job stops before downloading, and the file stays as it was.
     {
         const fs::path target = dir / "stale-same-size";
         write_text(target / "w.json", "abc"); // 3 bytes; the blob id below is of other bytes
-        std::atomic<Downloads*> self{nullptr};
         std::atomic<bool> skipped{false}, downloading{false};
         Downloads::Hooks hooks;
         HfListing served = listing("rev1", {hf_file("w.json", 3, kEmptyBlob)});
@@ -551,18 +551,33 @@ void test_download_resume_and_commit() {
             for (const Json& job : jobs) {
                 for (const Json& file : job["files"]) {
                     if (file.value("state", "") == "skipped") { skipped = true; }
-                    if (file.value("state", "") == "downloading" && !downloading.exchange(true)) {
-                        if (Downloads* downloads = self.load()) { downloads->cancel(job.value("id", "")); }
-                    }
+                    if (file.value("state", "") == "downloading") { downloading = true; }
                 }
             }
         };
         Downloads downloads(hooks);
-        self.store(&downloads);
         const Json job = downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(target)}, {"files", Json::array({"w.json"})},
                                            {"subfolder", false}});
-        (void)wait_state(downloads, job.value("id", ""), "cancelled");
-        check(downloading.load() && !skipped.load(), "DR-838: a file of the right size and the wrong checksum is fetched, not skipped");
+        check(wait_state(downloads, job.value("id", ""), "failed") && !skipped.load() && !downloading.load(),
+              "DR-838, RX-713: a file of the right size and the wrong checksum is neither skipped nor fetched over");
+        check(slurp(target / "w.json") == "abc", "RX-713: ...and stays as it was");
+        downloads.shutdown();
+    }
+    // RX-713: a file of another size already there is refused when the job is created.
+    {
+        const fs::path target = dir / "stale-other-size";
+        write_text(target / "w.json", "abcd");
+        Downloads::Hooks hooks;
+        HfListing served = listing("rev1", {hf_file("w.json", 3, kEmptyBlob)});
+        hooks.list_files = [&](const std::string&, const std::string&) { return served; };
+        Downloads downloads(hooks);
+        bool refused = false;
+        try {
+            (void)downloads.create({{"repo", "org/model"}, {"dest_dir", path_utf8(target)}, {"files", Json::array({"w.json"})},
+                                    {"subfolder", false}});
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused && downloads.list().empty() && slurp(target / "w.json") == "abcd",
+              "RX-713: a download onto a different file of another size is refused before anything runs");
         downloads.shutdown();
     }
     std::error_code ignored;
@@ -918,6 +933,20 @@ void test_aliases_and_advice() {
     check(aliases.size() == 3, "RX-534: three models get three aliases though one is named like another's suffixed alias");
     check(default_alias(scan, scan.models[0]) == "Foo" && default_alias(scan, scan.models[1]) == "Foo-2",
           "...the first keeps the plain name");
+    // RX-1251: an explicit id another artifact's configuration holds is never a derived default (a newly installed
+    // "Foo" would have advertised the id twice); an artifact's own configuration's id does not move its name.
+    const std::map<std::string, std::string> held_elsewhere{{"foo", "k9"}};
+    std::set<std::string> distinct;
+    for (const ScannedModel& model : scan.models) {
+        const std::string alias = lower(default_alias(scan, model, held_elsewhere));
+        check(alias != "foo", "RX-1251: no derived alias takes another configuration's explicit id");
+        distinct.insert(alias);
+    }
+    check(distinct.size() == 3 && default_alias(scan, scan.models[0], held_elsewhere) == "Foo-2" &&
+              default_alias(scan, scan.models[1], held_elsewhere) == "Foo-3",
+          "RX-1251: the derived aliases step past the held id, deterministically");
+    check(default_alias(scan, scan.models[0], {{"foo", "k1"}}) == "Foo",
+          "RX-1251: an artifact's own configuration's id leaves its name");
 
     // DR-792 and DR-793: advice from the effective placement and the plan's own host cache size.
     ScannedModel resident;

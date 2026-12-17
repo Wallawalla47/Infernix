@@ -271,6 +271,11 @@ infernix_add_test(infernix_http_stream_failures_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_failures.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
+# cpp-httplib's worker pool under injected allocation failures (RX-1014): refused or retained jobs, no termination.
+infernix_add_test(infernix_http_thread_pool_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_thread_pool.cpp"
+  LIBRARIES infernix_serve)
+
 # The server-side tool loops (Anthropic tool search, Responses hosted tool_search) over loopback HTTP against a
 # scripted backend: every way a loop ends, and one streamed answer per API.
 infernix_add_test(infernix_http_server_tool_rounds_test CPU

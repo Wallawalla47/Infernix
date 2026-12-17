@@ -231,7 +231,7 @@ for (const DSparkStatePart& part : dflash2_->snapshot_parts()) {
                 char text[160];
                 std::snprintf(text, sizeof(text), "Inkling 2: the startup capture raised shared system memory by %.1f MiB",
                               static_cast<double>(reading.shared_rise) / (1024.0 * 1024.0));
-                o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Debug, .message = text});
+                report(DiagnosticLevel::Debug, text); // never throws (RX-1000)
             }
             if (reading.spilled != 0) {
                 throw GraphMemoryExhausted("CUDA Graph preparation: " + std::to_string(reading.spilled >> 20) +
@@ -244,7 +244,7 @@ char text[200];
 std::snprintf(text, sizeof(text), "Inkling 2: %u CUDA graphs captured at startup, %.1f MiB (KV pool: %zu planes)",
               graph_executables_.load(std::memory_order_relaxed),
               static_cast<double>(graph_bytes_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), pool_->plane_count());
-o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Debug, .message = text});
+report(DiagnosticLevel::Debug, text);
             }
             // Past the plan's allowance the graphs took the device headroom: say so (the allowance is a measured figure).
             if (graph_bytes_.load(std::memory_order_relaxed) > plan_.graphs && o_.diagnostics.callback) {
@@ -253,7 +253,7 @@ std::snprintf(text, sizeof(text),
               "Inkling 2: the startup CUDA graphs took %.1f MiB, past their %.1f MiB allowance",
               static_cast<double>(graph_bytes_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
               static_cast<double>(plan_.graphs) / (1024.0 * 1024.0));
-o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = text});
+report(DiagnosticLevel::Warning, text);
             }
         }
     }

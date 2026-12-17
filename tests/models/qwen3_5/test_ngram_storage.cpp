@@ -4,6 +4,8 @@
 #include "runtime/speculative/ngram_proposer.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <new>
 #include <cstdio>
 #include <iostream>
 #include <memory>
@@ -23,6 +25,27 @@
 #endif
 
 using infernix::runtime::speculative::NgramProposer;
+
+namespace {
+
+// While set on a thread, its every allocation fails (RX-1041's memory pressure).
+thread_local bool t_allocation_fails = false;
+
+void* allocate(std::size_t size) {
+    if (t_allocation_fails) { throw std::bad_alloc(); }
+    void* p = std::malloc(size == 0 ? 1 : size);
+    if (p == nullptr) { throw std::bad_alloc(); }
+    return p;
+}
+
+} // namespace
+
+void* operator new(std::size_t size) { return allocate(size); }
+void* operator new[](std::size_t size) { return allocate(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -165,6 +188,25 @@ int main() {
                 require(recycled == (round == 0 ? 0U : 8U), "the pool kept " + std::to_string(recycled) + " blocks after round " +
                                                               std::to_string(round) + ", expected 0 then 8");
             }
+        }
+
+        // RX-1041: blocks given back while no memory can be allocated (a request finishing, or unwinding, under memory
+        // pressure). Proposers of many block sizes no other part uses grow the pool's list past its capacity; a pool that
+        // cannot record a block frees it, and the proposers after the pressure still work and reuse blocks.
+        {
+            std::vector<std::unique_ptr<NgramProposer>> held;
+            for (std::size_t capacity = 1U << 6; capacity <= (1U << 16); capacity <<= 1U) {
+                for (std::size_t buckets = 1U << 3; buckets <= (1U << 12); buckets <<= 1U) {
+                    held.push_back(std::make_unique<NgramProposer>(capacity, buckets, true));
+                }
+            }
+            t_allocation_fails = true;
+            held.clear(); // every block goes back, or is freed, without an allocation
+            t_allocation_fails = false;
+            NgramProposer after(1U << 6, 1U << 3, true);
+            after.ingest(std::vector<int>{1, 2, 3, 1, 2, 3, 1, 2});
+            require(after.generation() >= 1, "a proposer after the memory pressure does not work");
+            std::cout << "blocks given back under allocation failure: no termination\n";
         }
 
         // Cost of a short request's proposer: construction plus a 512-token ingest, eight of them held at once (the

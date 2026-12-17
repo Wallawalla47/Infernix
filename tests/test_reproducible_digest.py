@@ -181,6 +181,35 @@ def test_several_artifacts_and_routes_report_each_run(tmp_path, monkeypatch, cap
     assert rd.main() == 2
 
 
+def test_a_warm_up_that_gave_no_warm_prefix_is_reported_and_can_fail_the_run(tmp_path, monkeypatch, capsys):
+    # RX-1402: identical digests from requests that restored nothing did not check the warm-prefix case.
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"label": "greedy", "body": {"messages": []}}]), encoding="utf-8")
+    warmup = tmp_path / "warmup.json"
+    warmup.write_text(json.dumps([{"label": "warm", "body": {"messages": []}}]), encoding="utf-8")
+    hits = {"b": 0}
+
+    def fake(tag, args, out, model, route, serve, extra, port, warm, reqs, at_once, cold):
+        record = done("greedy", [1, 2, 3])
+        record["result"]["prefix_cache_hit_tokens"] = hits.get(tag, 0)
+        log = out / f"{tag}.jsonl"
+        write_log(log, [record])
+        return log
+
+    monkeypatch.setattr(rd, "run_process", fake)
+    argv = ["reproducible_digest.py", "--serve", "s", "--model", "m.infernix", "--requests", str(requests),
+            "--out", str(tmp_path), "--b-warmup", str(warmup)]
+    monkeypatch.setattr("sys.argv", argv)
+    assert rd.main() == 0
+    assert "B restored no cached prefix for 1 of 1" in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", argv + ["--b-require-warm-prefix"])
+    assert rd.main() == 2
+    capsys.readouterr()
+    hits["b"] = 64
+    assert rd.main() == 0
+    assert "B restored no cached prefix" not in capsys.readouterr().out
+
+
 def test_repeatable_option_tokens_keep_a_path_with_spaces_whole(tmp_path, monkeypatch):
     """--a/--b/--models args are token lists: a companion path with a space reaches infernix-serve as one argument."""
     requests = tmp_path / "requests.json"

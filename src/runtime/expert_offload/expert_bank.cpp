@@ -26,7 +26,12 @@ CsfTables::CsfTables(std::size_t words, std::uint64_t expanded_bytes, std::uint6
     CUDA_CHECK(cudaHostAlloc(&p, words * sizeof(std::uint32_t), cudaHostAllocMapped | cudaHostAllocPortable));
     host_ = static_cast<std::uint32_t*>(p);
     void* d = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&d, p, 0));
+    // A constructor that throws runs no destructor: the pages go back here when the mapping fails (RX-1073).
+    if (const cudaError_t mapped = cudaHostGetDevicePointer(&d, p, 0); mapped != cudaSuccess) {
+        (void)cudaFreeHost(p);
+        host_ = nullptr;
+        CUDA_CHECK(mapped);
+    }
     device_ = static_cast<const std::uint32_t*>(d);
 }
 
@@ -50,8 +55,15 @@ CsfTables& CsfTables::operator=(CsfTables&& other) noexcept {
 }
 
 CsfTables compress_banks(std::span<ExpertBank> banks) {
-    // The banks the host holds as NVFP4 records at a registered geometry.
+    // The banks the host holds as NVFP4 records at a registered geometry. Several layers may bind one parent (the
+    // container allows it, RX-1074): such an alias shares its first bank's records and so its tables, and is compressed
+    // once; banks whose records overlap otherwise are refused before any record is written.
     std::vector<ExpertBank*> chosen;
+    std::vector<std::pair<ExpertBank*, std::size_t>> aliases; // (bank, the chosen bank it aliases)
+    const auto span_of = [](const ExpertBankPlanes& p) {
+        const auto* begin = reinterpret_cast<const std::uint8_t*>(p.records);
+        return std::pair{begin, begin + static_cast<std::uint64_t>(p.experts) * p.record_stride};
+    };
     std::size_t words = 0;
     std::uint64_t expanded = 0;
     for (ExpertBank& bank : banks) {
@@ -61,6 +73,21 @@ CsfTables compress_banks(std::span<ExpertBank> banks) {
             p.record_stride < bank.shape().record_bytes() || p.experts == 0) {
             continue;
         }
+        const auto [begin, end] = span_of(p);
+        bool aliased            = false;
+        for (std::size_t c = 0; c < chosen.size() && !aliased; ++c) {
+            const ExpertBankPlanes& q   = chosen[c]->planes;
+            const auto [qbegin, qend]   = span_of(q);
+            if (end <= qbegin || qend <= begin) { continue; }
+            if (begin != qbegin || p.experts != q.experts || p.record_stride != q.record_stride ||
+                bank.shape().hidden != chosen[c]->shape().hidden ||
+                bank.shape().intermediate != chosen[c]->shape().intermediate) {
+                throw std::invalid_argument("CSF: two expert banks overlap in host memory without being one bank");
+            }
+            aliases.emplace_back(&bank, c);
+            aliased = true;
+        }
+        if (aliased) { continue; }
         chosen.push_back(&bank);
         words += static_cast<std::size_t>(p.experts) * csf::Geometry::of(bank.shape()).table_words();
         expanded += static_cast<std::uint64_t>(p.experts) * bank.shape().record_bytes();
@@ -116,6 +143,7 @@ CsfTables compress_banks(std::span<ExpertBank> banks) {
     for (std::size_t b = 0; b < chosen.size(); ++b) {
         chosen[b]->csf = {tables.host() + first[b], tables.device() + first[b]};
     }
+    for (const auto& [bank, c] : aliases) { bank->csf = chosen[c]->csf; }
     return tables;
 }
 

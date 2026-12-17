@@ -80,7 +80,7 @@ std::uint64_t weight_element_count(std::span<const std::uint64_t> shape) {
 
 WeightGeometry bf16_p12_geometry(std::uint64_t n, std::uint64_t k, std::uint64_t escapes) {
     if (n == 0 || k == 0 || k % 8 != 0) { throw std::invalid_argument("bf16_p12 needs [n, k] with k a multiple of 8"); }
-    if (escapes >= (1ULL << 24)) { throw std::invalid_argument("bf16_p12 holds at most 2^24 - 1 escapes a parent"); }
+    if (escapes >= kBf16P12MaxEscapes) { throw std::invalid_argument("bf16_p12 holds at most 2^24 - 1 escapes a parent"); }
     WeightGeometry out;
     out.format             = QType::BF16_P12;
     out.layout             = QuantLayout::P12Rows;
@@ -472,8 +472,13 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.weight_multiplier = region.parent->weight_multiplier;
         return out;
     }
-    if (g.layout == QuantLayout::Q8Tiles16 && region.begin % (16 * g.shape[1]) != 0) {
-        throw std::invalid_argument("a q8_tiles16 native Weight starts on a 16-row tile");
+    // A tiled Weight's codes are its first tile's origin (the kernels address row r at its tile, r / 16 * 16 rows
+    // in): a view starting inside a tile would read another row's bytes (RX-977).
+    if ((g.layout == QuantLayout::Q8Tiles16 || g.layout == QuantLayout::GgmlTiles16) &&
+        region.begin % (16 * g.shape[1]) != 0) {
+        throw std::invalid_argument(g.layout == QuantLayout::Q8Tiles16
+                                        ? "a q8_tiles16 native Weight starts on a 16-row tile"
+                                        : "a ggml_tiles16_v1 native Weight starts on a 16-row tile");
     }
     const auto planes = weight_row_planes(region);
     if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4 ||

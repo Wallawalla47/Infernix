@@ -1533,6 +1533,7 @@ void HostExpertTier::begin_round(std::uint32_t allowance) {
     stats_.run_reads       = agent_run_reads_.load(std::memory_order_relaxed);
     stats_.run_records     = agent_run_records_.load(std::memory_order_relaxed);
     stats_.stream_reads    = agent_stream_reads_.load(std::memory_order_relaxed);
+    stats_.stream_failures = agent_stream_failures_.load(std::memory_order_relaxed);
     stats_.unpinned_served = unpinned_served_.load(std::memory_order_relaxed);
     stats_.unpinned_copies = unpinned_copies_.load(std::memory_order_relaxed);
     stats_.csf_compressed  = csf_compressed_.load(std::memory_order_relaxed);
@@ -1913,10 +1914,20 @@ void HostExpertTier::run_copies(std::vector<Copy>& batch) {
     if (batch.empty()) { return; }
     std::uint32_t left = static_cast<std::uint32_t>(batch.size());
     {
+        // Published whole or not at all (RX-1088): every record names this frame's countdown, so a queue that cannot
+        // take them all gives back the ones it took (still at its back: nothing pops while the lock is held) before
+        // the exception leaves the frame.
         std::lock_guard<std::mutex> lock(copy_mutex_);
-        for (Copy& copy : batch) {
-            copy.left = &left;
-            copies_.push_back(copy);
+        std::size_t published = 0;
+        try {
+            for (Copy& copy : batch) {
+                copy.left = &left;
+                copies_.push_back(copy);
+                ++published;
+            }
+        } catch (...) {
+            for (; published > 0; --published) { copies_.pop_back(); }
+            throw;
         }
     }
     copy_wake_.notify_all();
@@ -2276,6 +2287,13 @@ void HostExpertTier::agent_loop() {
                                                 static_cast<std::uint32_t>(request.experts[i]));
                     // A read-ahead ticket of this key is adopted: it lands as this request's record i
                     // (finish_ticket, or now if it already has), and becomes the round's ticket of k.
+                    if (const std::uint32_t known = ahead_of_key[k]; known != 0 &&
+                        tickets_[known - 1].state.load(std::memory_order_acquire) == 2) {
+                        // A guess whose read already failed is not this request's record (RX-976): its slot goes back
+                        // and the request reads the record itself below, as if it had not been guessed.
+                        ahead_of_key[k] = 0;
+                        release_device(known - 1);
+                    }
                     if (const std::uint32_t known = ahead_of_key[k]; known != 0) {
                         const std::uint32_t t = known - 1;
                         ahead_of_key[k] = 0;
@@ -2560,7 +2578,8 @@ void HostExpertTier::agent_loop() {
             entry.failed              = entry.failed || !ok;
             if (--entry.remaining == 0) {
                 stream_state_[entry.slot].store(entry.failed ? 2 : 1, std::memory_order_release);
-                agent_stream_reads_.fetch_add(1, std::memory_order_relaxed);
+                // A failed record transferred nothing usable: counted apart, not in the bytes read (RX-972).
+                (entry.failed ? agent_stream_failures_ : agent_stream_reads_).fetch_add(1, std::memory_order_relaxed);
                 if (--streaming.left == 0) { streaming.entries.clear(); }
             }
         };

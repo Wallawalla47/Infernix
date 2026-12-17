@@ -15,8 +15,8 @@ its status beside it) and exits 0 even when a request-invariance or CUDA-graph c
 A work directory belongs to the inputs that produced it: its first run writes WORK/manifest.json (the artifact's files
 by path, size and modification time, the text's SHA-256, infernix-certify's build id from `--version`, or its file
 where that id is `-dirty` or absent, the context, chunks, logits, KV format, companions and twin seeds), and each
-finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments and the files they name outside
-WORK). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
+finished step WORK/identity/STEP.json (the manifest's digest, the step's arguments, the files they name outside
+WORK and the generated reference it was measured against: its metadata's SHA-256 and its base file's size and time). A later run or report under a CONFIG that differs refuses with the reason and leaves the run as it is (use
 another work directory); a step whose own arguments or files changed is refused the same way. The budget and the
 bootstrap's resamples are the report's and may change. A run whose reference base file was removed is archived: it
 still reports, but does not resume. A directory from before run identities reports only with `report --unverified`,
@@ -158,6 +158,26 @@ def _work(config: dict) -> Path:
     return Path(config["work"])
 
 
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill a child and everything it started (an adapter's engine): its process group on POSIX (started with
+    start_new_session), its process tree on Windows (taskkill /T). The child itself is killed whatever happens."""
+    pid = getattr(process, "pid", None)
+    try:
+        if pid is None:
+            pass
+        elif os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+        else:
+            import signal
+
+            os.killpg(pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if process.poll() is None:
+        process.kill()
+
+
 def _base(config: dict) -> Path:
     return _work(config) / "reference.kld"
 
@@ -244,14 +264,37 @@ def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _reference_fingerprint(config: dict) -> dict:
+    """The generated reference every arm is scored against (RX-704): its metadata's SHA-256 and its base file by size
+    and modification time. The base is None once an archived run removed it."""
+    base = _base(config)
+    sidecar = Path(str(base) + ".json")
+    stat = base.stat() if base.is_file() else None
+    return {"sidecar_sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest() if sidecar.is_file() else None,
+            "base": {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns} if stat else None}
+
+
 def step_identity(config: dict, step: Step) -> dict:
-    """A step's identity: the run's manifest, its own resolved arguments and the files they name."""
+    """A step's identity: the run's manifest, its own resolved arguments and the files they name, and the reference
+    the run measures against (a replaced reference makes every measurement against the earlier one stale)."""
     certify = config["certify"]
     files = _named_files([a for a in step.argv if a != certify], _work(config), config["artifact"])
     if step.engine is not None and step.engine.get("kind") == "positions":
         # An imported arm runs nothing: its rows are the files themselves, read again at report time (RX-142).
         files += [_file_identity(step.engine["prefix"] + suffix) for suffix in (".positions.csv", ".json")]
-    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine}
+    return {"manifest": _digest(manifest(config)), "argv": step.argv, "files": files, "engine": step.engine,
+            "reference": _reference_fingerprint(config)}
+
+
+def _same_identity(recorded: dict, current: dict) -> bool:
+    """Whether a recorded identity is the current one. An archived run's removed base is not a different reference:
+    its metadata still identifies it (and the run no longer resumes)."""
+    if recorded == current:
+        return True
+    reference = recorded.get("reference")
+    if current.get("reference", {}).get("base") is None and isinstance(reference, dict):
+        return {**recorded, "reference": {**reference, "base": None}} == current
+    return False
 
 
 def _identity_path(config: dict, step: Step) -> Path:
@@ -285,7 +328,7 @@ def _done(config: dict, step: Step) -> bool:
     if not _payload(config, step):
         return False
     path = _identity_path(config, step)
-    return path.exists() and json.loads(path.read_text(encoding="utf-8")) == step_identity(config, step)
+    return path.exists() and _same_identity(json.loads(path.read_text(encoding="utf-8")), step_identity(config, step))
 
 
 def _differences(old: dict, new: dict) -> list[str]:
@@ -317,7 +360,7 @@ def resume_problems(config: dict, steps: list[Step], resuming: bool, unverified:
             problems.append(f"{step.id}: finished without an identity (identity/{step.id}.json)")
             continue
         old = json.loads(identity.read_text(encoding="utf-8"))
-        if old != step_identity(config, step):
+        if not _same_identity(old, step_identity(config, step)):
             problems.append(f"{step.id}: measured with other {', '.join(_differences(old, step_identity(config, step)))}")
     if resuming and not _base(config).exists() and Path(str(_base(config)) + ".json").exists():
         problems.append(f"the reference base {_base(config)} was removed: the run is archived (it reports) and does not "
@@ -577,7 +620,10 @@ def _run_engine(config: dict, step: Step, log) -> int:
                   "--out", str(prefix) + ".rows", "--label", engine["name"], "--chunks", str(config["chunks"]),
                   "--round-logits", "bf16" if config["logits"] == "bf16" else "none", *engine.get("scorer_args", [])]
         meta["scorer_args"] = engine.get("scorer_args", [])
-        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env)
+        # Its own process group (POSIX): the adapter starts its own engine, which a kill of the adapter alone would
+        # leave running into the next arm (RX-1373).
+        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env,
+                                    start_new_session=os.name != "nt")
         consumer = None
         try:
             consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log)
@@ -596,7 +642,7 @@ def _run_engine(config: dict, step: Step, log) -> int:
             for child in (producer, consumer):
                 if child is not None:
                     if child.poll() is None:
-                        child.kill()
+                        _kill_tree(child)
                     child.wait()
         meta["positions"] = str(prefix) + ".rows"
     else:  # positions an engine's own tool wrote (an adapter's conversion)
@@ -853,8 +899,19 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
                       f"{100 * floor['disagreement']:.3f} %); brackets divide the row's 95 % interval by the floor.", "",
                       "| Engine / route | Path | Mean KLD / floor | KLD 99.9% / floor | Top-1 disagreement / floor |",
                       "|---|---|---|---|---|"]
+            # The floor is the twins' over their positions: a row scored on other positions (an adapter's stride, or
+            # equal-length but different coverage) has no ratio here; its own section compares it on its positions
+            # (RX-1374).
+            twin_arm = next((arms[s.id] for s in steps if s.role == "twin" and s.id in arms), None)
             for step in defaults:
                 s = stats[step.id]
+                if twin_arm is not None and step.id in arms and not llama_kld.same_positions(arms[step.id], twin_arm):
+                    out.setdefault("default_ratio_status", {})[step.id] = {
+                        m: "other positions" for m in ("mean_kld", "p999_kld", "disagreement")}
+                    path = "prompt" if step.protocol == "P" else "decode"
+                    lines.append(f"| {_describe(step, config)} | {path} | n/a (other positions: see its own section) "
+                                 "| n/a | n/a |")
+                    continue
                 ratios = {"mean_kld": tuple(_over_floor(s["mean_kld"][k], floor["mean_kld"]) for k in ("value", "low", "high")),
                           "p999_kld": tuple(_over_floor(s["p999_kld"][k], floor["p999_kld"]) for k in ("value", "low", "high")),
                           # Disagreement's interval: 1 - agreement's, so its low end is the agreement's high end.
@@ -893,9 +950,11 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES, unverified: bool 
     # An arm that scores a subset of the positions (an adapter's --stride: an engine that gives a row one request at a
     # time) is set beside every other arm on its own positions, with the twin's ratio there.
     full = max((a.kld.size for a in arms.values()), default=0)
+    widest = next((a for a in arms.values() if a.kld.size == full), None)
     notes_out: list[str] = []
     for sub_id, sub in arms.items():
-        if sub.kld.size >= full:
+        # By position, not count: an arm of equal length but other positions is a subset of its own (RX-1374).
+        if widest is None or llama_kld.same_positions(sub, widest):
             continue
         sub_step = next(s for s in steps if s.id == sub_id)
         lines += [f"## On the positions of {_describe(sub_step, config)}", "",

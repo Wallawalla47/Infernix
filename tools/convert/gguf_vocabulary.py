@@ -27,6 +27,32 @@ def _byte_level_alphabet() -> dict[int, str]:
     return {b: chr(b if b in printable else next(extra)) for b in range(256)}
 
 
+def _check_merges(metadata: Mapping[str, object], tokenizer: Mapping[str, object], where: object) -> None:
+    """The GGUF's BPE merges in the tokenizer's rank order (RX-1347): two tokenizers with the same IDs and spellings
+    but merges in another order segment the same text differently ("abc" as [ab, c] or [a, bc]). A GGUF without
+    merges cannot be shown to segment as the tokenizer does (llama.cpp's BPE needs them too), unless the tokenizer
+    has none either (a GGUF writer omits an empty array)."""
+    model = tokenizer.get("model") if isinstance(tokenizer, Mapping) else None
+    merges = model.get("merges", []) if isinstance(model, Mapping) else []
+    if not isinstance(merges, list):
+        raise ValueError(f"{where}: the --model tokenizer.json's BPE merges are not a list")
+    # As llama.cpp's gguf-py writes them: a "a b" string as is; a [a, b] pair (transformers 4.45's form, whose parts
+    # may hold spaces) joined by a space, each space inside a part written as U+0120 (chr(ord(" ") + 256)).
+    expected = [m if isinstance(m, str) else " ".join(part.replace(" ", chr(ord(" ") + 256)) for part in m)
+                for m in merges]
+    stored = metadata.get("tokenizer.ggml.merges")
+    if stored is None and not expected:
+        return
+    if not isinstance(stored, list) or not all(isinstance(m, str) for m in stored):
+        raise ValueError(f"{where}: the GGUF has no BPE merge list (tokenizer.ggml.merges), so its segmentation "
+                         "cannot be shown to be the --model tokenizer's")
+    if stored != expected:
+        first = next((i for i, (a, b) in enumerate(zip(stored, expected)) if a != b), min(len(stored), len(expected)))
+        raise ValueError(f"{where}: the GGUF's BPE merges differ from the --model tokenizer's ({len(stored)} against "
+                         f"{len(expected)}; first difference at rank {first}): the same text would be split into "
+                         "other tokens")
+
+
 def check_vocabulary(metadata: Mapping[str, object], resources: Mapping[str, bytes], vocab_size: int, where: object) -> None:
     """Refuse a GGUF whose token-by-ID list differs from the selected tokenizer's table.
 
@@ -74,6 +100,7 @@ def check_vocabulary(metadata: Mapping[str, object], resources: Mapping[str, byt
             f"{where}: the GGUF's token IDs differ from the --model tokenizer at {len(wrong)} IDs (first: "
             + "; ".join(wrong[:_SHOWN]) + "). Its embedding and head rows would pair with other tokens: "
             "use the tokenizer files of the checkpoint this GGUF was made from")
+    _check_merges(metadata, json.loads(resources["resource/text/tokenizer.json"]), where)
     config = json.loads(resources["resource/text/tokenizer_config.json"])
     by_spelling = {spelling: index for index, spelling in table.items()}
     for role, field in _SPECIAL_IDS:

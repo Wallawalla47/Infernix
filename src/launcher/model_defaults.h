@@ -9,6 +9,7 @@
 #include "launcher/serve_help.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -23,7 +24,10 @@ namespace infernix::launcher {
 [[nodiscard]] Args default_args(const OptionTable& table, const LibraryScan& scan, const ScannedModel& model);
 
 // The artifact's file name without its part numbering and extension; unique within the library
-// (a numeric suffix separates two artifacts that would share one).
-[[nodiscard]] std::string default_alias(const LibraryScan& scan, const ScannedModel& model);
+// (a numeric suffix separates two artifacts that would share one). `reserved`: the explicit model ids the
+// configurations hold (lowered id -> the artifact key whose configuration holds it, Store::explicit_aliases), which
+// another artifact's name never takes (RX-1251: a newly installed artifact advertised an id a configuration held).
+[[nodiscard]] std::string default_alias(const LibraryScan& scan, const ScannedModel& model,
+                                        const std::map<std::string, std::string>& reserved = {});
 
 } // namespace infernix::launcher

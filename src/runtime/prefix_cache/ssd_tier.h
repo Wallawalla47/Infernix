@@ -196,7 +196,10 @@ private:
     void start_decode(std::uint64_t tag, Job& job);
     void start_write_backs(PrefixCacheIndex& index);
     [[nodiscard]] std::uint64_t write_back_target(const PrefixCacheIndex& index) const noexcept;
-    [[nodiscard]] bool compute_wanted(const PrefixCacheIndex& index) const noexcept;
+    // `count_budget` false: whether a write would be wanted but for the write budget.
+    [[nodiscard]] bool compute_wanted(const PrefixCacheIndex& index, bool count_budget) const noexcept;
+    // When the blocked budget has refilled to the level that lets a write through (now when it has).
+    [[nodiscard]] std::chrono::steady_clock::time_point budget_ready_at(const PrefixCacheIndex& index) const noexcept;
     // Publishes compute_wanted and the next attempt's time for write_back_due / write_back_retry_at.
     void publish_due(const PrefixCacheIndex& index) noexcept;
     // A promotion's reads have finished (`ok`): it lands now, or once its codec-thread tasks have.
@@ -216,6 +219,9 @@ private:
 
     std::atomic<bool> wanted_{false};
     std::atomic<std::chrono::steady_clock::rep> retry_at_{0}; // next_write_attempt_, as its count since the epoch
+    // Before the file: the budget owns the directory's budget state (one owner a file, RX-419), so a second tier on
+    // the directory is refused before it reserves any disk, and the file is released before the budget (RX-1219).
+    std::optional<SsdWriteBudget> budget_;
     DirectScratchFile file_;
     std::size_t slab_bytes_ = 0;
     // Kept file: every slab's content hash, and the slabs of the previous run not read back since.
@@ -253,7 +259,6 @@ private:
     // Records a failure's text in last_error_ without throwing (a failed copy leaves it empty): every failure path
     // settles its job whatever memory is left.
     void note_error(const std::exception& error) noexcept;
-    std::optional<SsdWriteBudget> budget_;
     std::chrono::steady_clock::time_point last_budget_save_{};
     // A scan the budget declined entirely: not repeated before a snapshot is published (the index's
     // epoch moves) or the budget allows another image's bytes.

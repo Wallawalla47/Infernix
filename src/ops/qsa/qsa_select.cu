@@ -16,8 +16,10 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1288,27 +1290,39 @@ ScoreTiles score_tiles(std::int32_t begin, std::int32_t limit, std::int32_t widt
 
 // Opts a kernel into `bytes` of dynamic shared memory where that and its static shared memory pass the default 48 KiB
 // (the default limit covers both: a dynamic size just under 48 KiB, Qwen4-35B-A3B's selection at a 518,592-token
-// context, failed its launch without the opt-in). `reserved`: the largest size already checked.
+// context, failed its launch without the opt-in). `reserved`: the largest size already set, per device (the attribute
+// is the device context's). The setting is serialized, so the attribute and the mark only rise together: two callers
+// that both saw an old mark could otherwise set the larger size first and the smaller last, leaving a mark above the
+// attribute and a later launch refused (RX-1400).
+constexpr int kReservedDevices = 16;
+using ReservedMarks            = std::array<std::atomic<std::size_t>, kReservedDevices>;
+
+std::mutex g_reserve_mutex;
+
 template <class Kernel>
-void reserve_shared(Kernel kernel, std::size_t bytes, std::atomic<std::size_t>& reserved) {
+void reserve_shared(Kernel kernel, std::size_t bytes, ReservedMarks& marks) {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    require(device >= 0 && device < kReservedDevices, "QSA selection supports devices 0-15");
+    std::atomic<std::size_t>& reserved = marks[static_cast<std::size_t>(device)];
     if (bytes <= reserved.load(std::memory_order_acquire)) { return; }
+    const std::lock_guard<std::mutex> lock(g_reserve_mutex);
+    if (bytes <= reserved.load(std::memory_order_relaxed)) { return; }
     cudaFuncAttributes attributes{};
     CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
     if (bytes + attributes.sharedSizeBytes > 48 * 1024) {
-        int device = 0, limit = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
+        int limit = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
         require(bytes + attributes.sharedSizeBytes <= static_cast<std::size_t>(limit),
                 "max_context needs more shared memory than a CTA has");
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
     }
-    std::size_t seen = reserved.load(std::memory_order_relaxed);
-    while (seen < bytes && !reserved.compare_exchange_weak(seen, bytes, std::memory_order_acq_rel)) {}
+    reserved.store(bytes, std::memory_order_release);
 }
 
-std::atomic<std::size_t> g_global_reserved{0};
-std::atomic<std::size_t> g_screened_reserved{0};
-std::atomic<std::size_t> g_screen_reserved{0};
+ReservedMarks g_global_reserved{};
+ReservedMarks g_screened_reserved{};
+ReservedMarks g_screen_reserved{};
 
 } // namespace
 

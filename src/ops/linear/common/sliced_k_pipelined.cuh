@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -571,12 +572,17 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 
 // ---- host side
 
-// Opt-in dynamic shared memory for a kernel's deepest ring (once per kernel).
+// Opt-in dynamic shared memory for a kernel's deepest ring (once per kernel and device: the attribute is the current
+// device's, RX-1105; a call that failed is tried again).
 template <auto Kernel, std::size_t Bytes>
 void sliced_k_allow_shared() {
-    static const cudaError_t attribute = cudaFuncSetAttribute(
-        Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Bytes));
-    CUDA_CHECK(attribute);
+    static std::atomic<std::uint64_t> configured{0}; // bit d: set on device d (devices past 63 set it every time)
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const std::uint64_t bit = device >= 0 && device < 64 ? std::uint64_t{1} << device : 0;
+    if (bit != 0 && (configured.load(std::memory_order_acquire) & bit) != 0) { return; }
+    CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Bytes)));
+    configured.fetch_or(bit, std::memory_order_acq_rel);
 }
 
 // The device's SMs (cached per thread and device).
@@ -592,23 +598,29 @@ inline int sliced_k_multiprocessors() {
     return sms;
 }
 
-// `kernel`'s resident CTAs per SM at `threads` threads and `shared` dynamic bytes (cached: the
-// answer never changes for a kernel).
+// `kernel`'s resident CTAs per SM at `threads` threads and `shared` dynamic bytes on the current device (cached per
+// thread: the answer never changes for a kernel, its threads, its bytes and a device).
 template <class Kernel>
 int sliced_k_resident(Kernel kernel, int threads, std::size_t shared) {
     struct Entry {
         const void* kernel;
+        int threads;
         std::size_t shared;
+        int device;
         int resident;
     };
     thread_local std::vector<Entry> cache;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
     const void* key = reinterpret_cast<const void*>(kernel);
     for (const Entry& entry : cache) {
-        if (entry.kernel == key && entry.shared == shared) { return entry.resident; }
+        if (entry.kernel == key && entry.threads == threads && entry.shared == shared && entry.device == device) {
+            return entry.resident;
+        }
     }
     int resident = 0;
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, threads, shared));
-    cache.push_back({key, shared, resident});
+    cache.push_back({key, threads, shared, device, resident});
     return resident;
 }
 

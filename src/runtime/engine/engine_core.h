@@ -20,6 +20,7 @@
 #include "runtime/engine/submission_guards.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/prefix_cache/persist_file.h"
 #include "runtime/expert_offload/placement.h"
 
 #include <algorithm>
@@ -2012,8 +2013,9 @@ private:
             }
             if (control.resumed) {
                 // The prefix cache may hold a snapshot at the paused frontier itself: the request
-                // then resumes from it without replay.
-                if (!progress.replaying) {
+                // then resumes from it without replay. A resume that reused nothing (a request without the
+                // prefix cache, paused in its prefill, starts again from the root) restored no snapshot (RX-933).
+                if (!progress.replaying && control.summary.reused_prompt_tokens != 0) {
                     ++cumulative_stats_.snapshot_restores;
                     ++request->snapshot_restores;
                 }
@@ -3208,9 +3210,23 @@ private:
         next_prefix_save_ = Clock::now() + prefix_save_interval_;
         // The save is work the requests wait on, not a stall: the no-progress watch leaves it out.
         stall_.exclude(Clock::now() - started);
-        if (!saved) { return; }
+        if (!saved) {
+            // Nothing new to save: a published file whose rename is not yet durable has its directory synced again
+            // (RX-717), without waiting for the cache to change.
+            if (prefix_durability_pending_) {
+                const std::string why = prefix_cache::sync_published_file(prefix_save_file_);
+                if (why.empty()) {
+                    prefix_durability_pending_ = false;
+                    publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
+                                       "prefix cache file %s is now durable", prefix_save_file_.c_str());
+                }
+            }
+            return;
+        }
         const double paused = std::chrono::duration<double>(Clock::now() - started).count();
-        if (saved->ok) {
+        if (saved->ok && !saved->message.empty()) {
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Info, "prefix cache: %s", saved->message.c_str());
+        } else if (saved->ok) {
             publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
                                "prefix cache saved: %llu blocks and %llu snapshots (%.2f GiB) in %.1f s; "
                                "requests waited %.1f s",
@@ -3218,6 +3234,14 @@ private:
                                static_cast<unsigned long long>(saved->snapshots),
                                static_cast<double>(saved->bytes) / static_cast<double>(1ULL << 30),
                                saved->seconds, paused);
+            // Published is not durable (RX-717): say so, and retry the directory sync at the next interval.
+            prefix_durability_pending_ = !saved->durability_unconfirmed.empty();
+            if (prefix_durability_pending_) {
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
+                                   "prefix cache saved, but the file may not survive a crash: %s; retried at the "
+                                   "next save interval",
+                                   saved->durability_unconfirmed.c_str());
+            }
         } else {
             publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
                                "periodic prefix cache save not written (%s); the previous file is kept",
@@ -3448,6 +3472,12 @@ private:
                 if (stopping_) {
                     lock.unlock();
                     std::scoped_lock execution_lock(execution_mutex_);
+                    // Answers the model has finished are delivered, not failed by the stop (RX-1078); a request a
+                    // context transaction still holds back, and anything a failure here leaves, is failed below.
+                    try {
+                        auto boundary = begin_host_phase();
+                        (void)settle_terminal_requests(boundary);
+                    } catch (...) {}
                     fail_all_locked(
                         std::make_exception_ptr(RequestError(RequestErrorKind::Unavailable,
                                                              "inference engine is shutting down")),
@@ -3824,6 +3854,7 @@ private:
     std::chrono::seconds prefix_save_interval_{0}; // zero: the Host tier is saved only at shutdown
     Clock::time_point next_prefix_save_{};
     std::string prefix_save_file_; // empty: no prefix cache file to save at shutdown
+    bool prefix_durability_pending_ = false; // the last periodic save's rename is not yet durable (RX-717)
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
     // The default route mixes a request bound to an n-gram session with fresh entropy, so retained proposals
@@ -3832,7 +3863,9 @@ private:
     bool separate_ngram_seed_ = false;
     DiagnosticObserver diagnostics_;
 
-    mutable std::mutex execution_mutex_;
+    // Recursive: the worker publishes diagnostics while it holds it, and an observer may call memory_summary or
+    // reset_memory_peaks from that callback on the same thread (RX-1235: a plain mutex deadlocked the worker).
+    mutable std::recursive_mutex execution_mutex_;
     mutable std::mutex queue_mutex_;
     mutable std::mutex stats_mutex_;
     std::condition_variable queue_cv_;

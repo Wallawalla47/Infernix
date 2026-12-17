@@ -377,7 +377,9 @@ void MaterializedArtifact::bind_host_objects(const Reader& reader, std::vector<H
 }
 
 std::string pinned_shortfall(const MaterializationPlan& plan, std::uint64_t available_bytes) {
-    if (plan.pinned_capacity_bytes == 0) { return {}; }
+    // Nothing pinned at all: no check. Pins that come only later (a packed embedding's pinned block, with SSD-backed
+    // banks and no pinned weights) are checked as much as the load's own (RX-1097).
+    if (plan.pinned_capacity_bytes == 0 && plan.later_pinned_bytes == 0) { return {}; }
     // Pinned pages cannot be paged out: refuse a lock that would push the rest of the system
     // into the page file.
     const auto need = plan.pinned_capacity_bytes + plan.later_pinned_bytes + plan.host_reserve_bytes;
@@ -491,12 +493,14 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     if (plan.transient_capacity_bytes) {
         out.transient_ = std::make_unique<DeviceArena>(static_cast<std::size_t>(plan.transient_capacity_bytes));
     }
-    if (plan.pinned_capacity_bytes) {
+    if (plan.pinned_capacity_bytes || plan.later_pinned_bytes) {
         // Checked against memory available now, not the caller's earlier snapshot, so other
         // programs' growth since then is seen.
         if (std::string shortfall = pinned_shortfall(plan, available_host_memory_bytes()); !shortfall.empty()) {
             throw ArtifactError(shortfall);
         }
+    }
+    if (plan.pinned_capacity_bytes) {
         out.pinned_ =
             std::make_unique<RegisteredHostBuffer>(static_cast<std::size_t>(plan.pinned_capacity_bytes));
     }

@@ -97,6 +97,21 @@ def test_a_packed_row_slice_that_crosses_a_physical_row_is_a_mismatch(monkeypatc
     assert not va.verify_fp8_rows(artifact, None, shifted, parameter)
 
 
+def test_a_q8_binding_off_the_row_grid_is_refused(monkeypatch):
+    # RX-1421: [1, 129) of a 3-row parent with 64-wide rows rounds down onto rows 0-1, the expected rows.
+    n, k = 2, 64
+    codes = torch.arange(3 * k, dtype=torch.int32).reshape(3, k).to(torch.uint8)
+    scales = torch.arange(3 * 2, dtype=torch.int16).reshape(3, 2)
+    monkeypatch.setattr(vg, "decode_row_split_codes", lambda raw, fmt, shape: (scales, codes))
+    obj = SimpleNamespace(id=0, format="q8", shape=(3, k))
+    artifact = SimpleNamespace(object=lambda _: obj, read_object=lambda _: b"")
+    expected = SimpleNamespace(codes=codes[:n].reshape(n, -1, 32), scales=scales[:n])
+    parameter = SimpleNamespace(shape=(n, k), source=SimpleNamespace(read_encoded=lambda a, b: expected))
+    assert vg.verify_q8(artifact, {"parts": [{"object": 0, "range": (0, n * k)}]}, parameter)
+    with pytest.raises(ValueError, match="whole rows"):
+        vg.verify_q8(artifact, {"parts": [{"object": 0, "range": (1, n * k + 1)}]}, parameter)
+
+
 def test_equal_bytes_of_another_ggml_format_do_not_verify(monkeypatch):
     # DR-326: IQ4_NL bytes are not Q4_K weights, whatever the bytes are.
     n, k, row_bytes = 2, 256, 144

@@ -490,6 +490,20 @@ public:
         if (s.thinking.loop != ReasoningLoopAction::Off) {
             throw std::invalid_argument("the reasoning-loop guard is not available for Inkling 2 yet");
         }
+        // Raw output is one content channel, with no thinking accounting: a reasoning stop could never match and a
+        // thinking budget would not be enforced. Refused rather than ignored (RX-956, RX-968).
+        if (s.output.raw) {
+            if (s.thinking.budget) {
+                throw std::invalid_argument("Inkling 2: a thinking budget needs split output; raw output does not count "
+                                            "thinking");
+            }
+            for (const StopString& stop : s.policy.strings) {
+                if (stop.channel == OutputChannel::Reasoning) {
+                    throw std::invalid_argument("a reasoning stop string needs split output; raw output has one "
+                                                "channel");
+                }
+            }
+        }
         if (s.thinking_control == nullptr || s.thinking_control->empty() ||
             s.thinking_control->back() != s.markers.end_message) {
             throw std::invalid_argument("inkling2 output session: the thinking control must end with <|end_message|>");

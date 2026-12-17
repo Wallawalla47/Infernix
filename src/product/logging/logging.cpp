@@ -928,7 +928,8 @@ struct LoggingRuntime::Impl {
         // next redraw would leave footer rows behind in the scrollback.
         previous_media_log = media::decode::set_library_log_handler(media_log_handler(logger));
         // A CUDA_CHECK failure aborts without flushing stdio, so its record must reach the file
-        // before that; the reporter writes the bare stderr line first, then publishes here.
+        // before that; the reporter publishes here first, and writes a bare stderr line only when
+        // this observer does not show the record (its level filtered out).
         previous_cuda_diagnostics =
             set_cuda_diagnostic_observer(engine_diagnostic_observer(logger));
     }

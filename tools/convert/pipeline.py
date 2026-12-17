@@ -324,18 +324,24 @@ def convert(
             for i, file in enumerate(writer.directory.files)
         ]
         report["payload_bytes"] = writer.directory.payload_bytes
-        report["seconds"] = time.perf_counter() - start
-        # Staged before the writer publishes the model on leaving this block, so a report that cannot be
-        # written never leaves a published model behind.
-        staged = stage_report(report_path, report, _json_default)
         prepared_publish = False
+        staged = None
         try:
+            # What the model needs published first (Flash-Next's n-gram volume, tens of GB) is part of the
+            # conversion's time: `seconds` is the whole wall time, `before_publish_seconds` that part (RX-1326).
+            body_end = time.perf_counter()
             if before_publish is not None:
                 before_publish()
+                report["before_publish_seconds"] = time.perf_counter() - body_end
             prepared_publish = True
+            report["seconds"] = time.perf_counter() - start
+            # Staged before the writer publishes the model on leaving this block, so a report that cannot be
+            # written never leaves a published model behind.
+            staged = stage_report(report_path, report, _json_default)
             writer.finish()
         except BaseException:
-            discard_staged(staged, f"{path} was not published")
+            if staged is not None:
+                discard_staged(staged, f"{path} was not published")
             # Only an artifact that was not published gives up what it needed; a committed one keeps it.
             if rollback_publish is not None and prepared_publish and not writer.committed:
                 rollback_publish()

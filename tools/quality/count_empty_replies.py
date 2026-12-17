@@ -2,14 +2,17 @@
 
 Qwen3.8 reports (Qwen3.8 issue #216, Flash-Next HF discussion #50) describe turns that stop with no
 visible content: `finish_reason: stop` after an empty answer, or a stop inside the reasoning block that
-never closed. The request log keeps each request's generated token ids, so this script classifies every
-`request_done` record without the text:
+never closed. The request log keeps each request's generated token ids and whether its published content held
+anything but whitespace (`published_content`), so this script classifies every `request_done` record without the
+text:
 
   tool_call           the reply holds at least one structured tool call
   empty_content       a stop (stop_token or stop_string), no tool call, and nothing but whitespace (or
                       end-of-turn tokens) after the last reasoning close
   unclosed_reasoning  thinking was on, a stop, no tool call, and no reasoning close at all
   content             any other stop with visible content
+  uncertain           a stop_string reply from a log without published_content whose ids hold text: the excluded
+                      stop string is among those ids but was never shown, so the reply may have been empty
   undecodable         with a tokenizer: the reply after the close has ids the tokenizer does not hold and no
                       other visible text, so it is neither shown to be empty nor to have content
   output_limit        the output budget ended the reply
@@ -95,6 +98,20 @@ def classify(record: dict, vocabulary: Vocabulary) -> str:
         return "output_limit"
     if finish not in STOP_REASONS:
         return "other"
+    kind = _classify_ids(record, result, vocabulary)
+    published = result.get("published_content")
+    if type(published) is bool:
+        # What the reply showed decides (RX-703): the committed ids end with an excluded stop string it never showed.
+        if published:
+            return "content"
+        return kind if kind in ("empty_content", "unclosed_reasoning") else "empty_content"
+    if finish == "stop_string" and kind in ("content", "undecodable"):
+        return "uncertain"  # an older log: the ids' text may be only the hidden stop string
+    return kind
+
+
+def _classify_ids(record: dict, result: dict, vocabulary: Vocabulary) -> str:
+    """The reply's kind from its committed ids alone."""
     tokens = result.get("generated_token_ids") or []
     close = vocabulary.ids[THINK_CLOSE]
     ends = {vocabulary.ids[name] for name in END_OF_TURN}

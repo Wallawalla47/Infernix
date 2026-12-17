@@ -4,7 +4,7 @@
         --heldout ranking.heldout.counts.i64 --groundtruth groundtruth.counts.i64 --tokenizer tokenizer.json --out OUT_DIR
 
 Each stratum's argmax counts are normalised to frequencies and mixed by WEIGHTS (English text and code first). Tokens are
-ordered by that mix, ties and never-predicted tokens by their count in the corpus text, then by id; the tokenizer's special
+ordered by that mix, ties and never-predicted tokens by their count in the train split's text, then by id; the tokenizer's special
 tokens come first, so a shortlist of any length can stop a turn or open a tool call. Several --train files are added
 (a measurement extended later). Writes rank.order.i32 (int32 LE [vocab]) and coverage.report.json: the share of the held-out
 split's argmax positions each shortlist length holds, per stratum and under the same mix.
@@ -15,10 +15,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
+import sys
 from pathlib import Path
 
 import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.file_set import FileSet  # noqa: E402
+from tools.convert.resources import token_domain  # noqa: E402
 
 STRATA = ("en_chat", "zh_chat", "other_chat", "code", "math")
 WEIGHTS = {"en_chat": 0.50, "zh_chat": 0.20, "other_chat": 0.12, "code": 0.15, "math": 0.03}
@@ -48,12 +55,14 @@ def rows_of(path: Path, vocab: int, rows: int) -> np.ndarray:
     return counts
 
 
-def special_ids(tokenizer: Path) -> np.ndarray:
-    added = json.loads(tokenizer.read_text(encoding="utf-8"))["added_tokens"]
-    ids = np.asarray(sorted(int(token["id"]) for token in added if token.get("special")), dtype=np.int64)
-    if ids.size and int(ids[0]) < 0:
-        raise ValueError(f"{tokenizer}: a special token has a negative id ({int(ids[0])})")
-    return ids
+def special_ids(tokenizer: Path, vocab: int) -> np.ndarray:
+    """The special tokens as the converter reads them (tools/convert/resources.py token_domain): tokenizer.json's added
+    tokens and, beside it, tokenizer_config.json's added_tokens_decoder (RX-774: a special token only the config names
+    is still first in the rank the converter checks)."""
+    config_path = Path(tokenizer).with_name("tokenizer_config.json")
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    _, special = token_domain(json.loads(Path(tokenizer).read_text(encoding="utf-8")), config, vocab)
+    return np.asarray(special, dtype=np.int64)
 
 
 def mixed(counts: np.ndarray) -> np.ndarray:
@@ -108,9 +117,9 @@ def main() -> None:
         empty = [name for i, name in enumerate(STRATA) if WEIGHTS[name] > 0 and int(counts[i + 1].sum()) == 0]
         if empty:
             raise ValueError(f"the {split} counts hold no positions for the weighted strata {empty}")
-    special = special_ids(args.tokenizer)
-    if special.size == 0 or special[-1] >= vocab:
-        raise ValueError("the tokenizer's special tokens must lie in the vocabulary")
+    special = special_ids(args.tokenizer, vocab)
+    if special.size == 0:
+        raise ValueError("the tokenizer names no special token")
 
     order = order_of(mixed(train), corpus, special)
     if not np.array_equal(np.sort(order), np.arange(vocab)):
@@ -137,26 +146,10 @@ def main() -> None:
     }
     # Both files are staged beside their names before either replaces an existing one.
     report_path = args.out / "coverage.report.json"
-    staged = [(path, rank_bytes), (report_path, json.dumps(report, indent=1).encode("utf-8"))]
-    stages = [target.with_name(target.name + ".tmp") for target, _ in staged]
-    replaced: list[tuple[Path, bytes | None]] = []
-    try:
-        for stage, (_, data) in zip(stages, staged):
-            stage.write_bytes(data)
-        for stage, (target, _) in zip(stages, staged):
-            old = target.read_bytes() if target.is_file() else None
-            os.replace(stage, target)
-            replaced.append((target, old))
-    except BaseException:
-        for target, old in reversed(replaced):  # a rank is never left without its matching report
-            if old is None:
-                target.unlink(missing_ok=True)
-            else:
-                target.write_bytes(old)
-        raise
-    finally:
-        for stage in stages:
-            stage.unlink(missing_ok=True)
+    with FileSet() as files:  # a rank is never left without its matching report
+        files.stage(path).write_bytes(rank_bytes)
+        files.stage(report_path).write_bytes(json.dumps(report, indent=1).encode("utf-8"))
+        files.publish()
     print(json.dumps({key: report[key] for key in ("train_positions", "heldout_positions", "tokens_the_model_predicted_in_train")}))
     for rows in GRID:
         key = str(rows)

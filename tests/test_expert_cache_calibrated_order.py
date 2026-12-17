@@ -30,9 +30,15 @@ def _request(prompt, prompt_experts, decode, decode_experts, lane=0):
     return rounds
 
 
-def _trace(tmp_path, name, rounds):
+SOURCE = {'artifact': 'model.infernix', 'size': 1, 'head_sha256': '0' * 64}
+
+
+def _trace(tmp_path, name, rounds, source=SOURCE):
+    """A trace and, unless `source` is None, the checkpoint record collect_traces writes beside it."""
     path = tmp_path / name
     ht.write_trace(path, HEADER, rounds)
+    if source is not None:
+        co.source_path(path).write_text(__import__('json').dumps(source), encoding='utf-8')
     return path
 
 
@@ -223,7 +229,9 @@ def _run_arm(monkeypatch, tmp_path, rounds, port=8090):
     monkeypatch.setattr(ct, 'wait_ready', lambda process, port: None)
     monkeypatch.setattr(ct, 'stop', lambda process: None)
     monkeypatch.setattr(ct, 'send', lambda port, body, seed: {'usage': {}, 'choices': [{}]})
-    args = argparse.Namespace(out=tmp_path, serve='serve', artifact='a', port=port, serve_flags='', seed=1)
+    artifact = tmp_path / 'model.infernix'
+    artifact.write_bytes(b'checkpoint')
+    args = argparse.Namespace(out=tmp_path, serve='serve', artifact=artifact, port=port, serve_flags='', seed=1)
     ct.run_arm(args, 'plain', [], [('t', 'code', {})])
 
 
@@ -242,10 +250,27 @@ def test_collection_refuses_stale_graph_only_and_truncated_traces(monkeypatch, t
     monkeypatch.setattr(ct, 'stop', lambda process: None)
     monkeypatch.setattr(ct, 'send', lambda port, body, seed: {'usage': {}, 'choices': [{}]})
     import argparse
-    args = argparse.Namespace(out=tmp_path, serve='serve', artifact='a', port=8090, serve_flags='', seed=1)
+    args = argparse.Namespace(out=tmp_path, serve='serve', artifact=tmp_path / 'model.infernix', port=8090, serve_flags='',
+                              seed=1)
     with pytest.raises(RuntimeError, match='no rounds were traced'):
         ct.run_arm(args, 'plain', [], [('t', 'code', {})])
     _run_arm(monkeypatch, tmp_path, _request(4, [0, 1], 2, [0, 1]))  # a real trace passes
+    # RX-710: with the checkpoint it was traced on recorded beside it
+    assert co.trace_source(path) == co.checkpoint_identity(tmp_path / 'model.infernix')
+
+
+def test_traces_of_different_or_unrecorded_checkpoints_are_not_combined(tmp_path):
+    # RX-710: two checkpoints of one shape route the same ids to different experts.
+    weights = dict(zip(co.ARMS, co.DEFAULT_WEIGHTS))
+    plain = _trace(tmp_path, 'plain.bin', _request(4, [0, 1], 2, [0, 1]))
+    other = _trace(tmp_path, 'mtp.bin', _request(4, [0, 1], 2, [2, 3]), source={**SOURCE, 'head_sha256': '1' * 64})
+    with pytest.raises(ValueError, match='2 different checkpoints'):
+        co.calibrated_order({'plain': [plain], 'mtp': [other], 'dflash': []}, weights)
+    assert co.calibrated_order({'plain': [plain], 'mtp': [other], 'dflash': []}, weights, allow_mixed=True)[0] is not None
+    legacy = _trace(tmp_path, 'dflash.bin', _request(4, [0, 1], 2, [4, 5]), source=None)
+    with pytest.raises(ValueError, match='no checkpoint record'):
+        co.calibrated_order({'plain': [plain], 'mtp': [], 'dflash': [legacy]}, weights)
+    assert co.calibrated_order({'plain': [plain], 'mtp': [], 'dflash': [legacy]}, weights, allow_unverified=True)[0] is not None
 
 
 def _write_graph_only(path):

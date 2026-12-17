@@ -38,6 +38,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <optional>
@@ -169,6 +170,15 @@ private:
 #endif
     std::string error_;
 };
+
+} // namespace
+
+std::string sync_published_file(const std::filesystem::path& file) {
+    RenameDurability durability(file);
+    return durability.sync();
+}
+
+namespace {
 
 // Issues one batch and waits for it; a failed transfer throws.
 void run_batch(DirectScratchFile& file, DirectScratchFile::Batch&& batch, const char* what) {
@@ -318,6 +328,33 @@ std::vector<KeptSsdFile> other_kept_ssd_files(const std::filesystem::path& ssd_d
     return out;
 }
 
+namespace {
+
+// A save replaces only what it may (RX-1265): no file, an empty one, or this family's prefix cache file (any version).
+// Anything else at the path, read through any link (a model artifact, a companion, another family's cache, a
+// directory), is left as it is and the save fails with the reason.
+void require_replaceable(const std::filesystem::path& path, const std::array<char, 8>& magic) {
+    std::error_code error;
+    const std::filesystem::file_status status = std::filesystem::status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found) { return; }
+    if (error) { throw std::runtime_error(path.string() + ": " + error.message()); }
+    if (!std::filesystem::is_regular_file(status)) {
+        throw std::runtime_error(path.string() + " is not a regular file: the prefix cache is not saved over it");
+    }
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (!error && size == 0) { return; }
+    std::array<char, 8> head{};
+    std::ifstream in(path, std::ios::binary);
+    in.read(head.data(), static_cast<std::streamsize>(head.size()));
+    if (error || in.gcount() != static_cast<std::streamsize>(head.size()) || head != magic) {
+        throw std::runtime_error(path.string() +
+                                 " holds a file other than this model's prefix cache: it is not replaced (choose "
+                                 "another --prefix-cache-file)");
+    }
+}
+
+} // namespace
+
 PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBinding& binding,
                                 const std::filesystem::path& path, std::string_view fingerprint,
                                 const CancellationView& abandoned) {
@@ -335,11 +372,21 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
         if (binding.slab_bytes == 0 || binding.slab_bytes % kBlock != 0) {
             throw std::logic_error("prefix cache file slabs must be whole 4 KiB blocks");
         }
+        require_replaceable(path, binding.magic);
         // The tables name SSD slabs only once their bytes are durable.
         if (ssd) { binding.ssd->flush(); }
         std::vector<NodeRef> nodes;
         std::vector<SnapshotRef> snapshots;
         index.collect_persistable(nodes, snapshots, ssd);
+        // Nothing to keep: a file already there stays (RX-1196: a run that restored nothing, such as one with another
+        // KV format, and did no work replaced the last sound cache with an empty one).
+        std::error_code exists_error;
+        if (nodes.empty() && snapshots.empty() && binding.extra.empty() && std::filesystem::exists(path, exists_error)) {
+            out.ok      = true;
+            out.message = "nothing to save; the existing file is kept";
+            out.seconds = seconds_since(started);
+            return out;
+        }
 
         // The head, with a zero where each Host slab's hash goes (hash_at, in file order) and where its own
         // size and the slab count go.

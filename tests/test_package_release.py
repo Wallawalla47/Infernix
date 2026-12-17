@@ -22,12 +22,40 @@ BUILD_ID = "windows-2026.12.11"
 
 pytestmark = pytest.mark.skipif(POWERSHELL is None, reason="needs Windows PowerShell")
 
+# The files a release takes from the checkout (package_release.ps1's $shippedInputs and its licences).
+SHIPPED = ["/LICENSE", "/packaging/", "/tools/chat_templates/", "/tools/ablate/", "/apps/launcher/assets/",
+           "/third_party/**/LICENSE*", "/third_party/**/NOTICE", "/third_party/**/UNICODE-LICENSE",
+           "/third_party/**/fmt.license.rst"]
+
+
+@pytest.fixture(scope="module")
+def checkout(tmp_path_factory) -> Path:
+    """A sparse clone of this repository at HEAD, with BUILD_ID tagging HEAD and this working tree's script: the script
+    packages only from the checkout of the commit the build id names (DR-718), which this repository's own HEAD is
+    not."""
+    repo = tmp_path_factory.mktemp("checkout") / "repo"
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], check=True, capture_output=True, text=True)
+
+    git("clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(repo))
+    git("-C", str(repo), "sparse-checkout", "set", "--no-cone", *SHIPPED)
+    git("-C", str(repo), "checkout", "--quiet", "HEAD")
+    git("-C", str(repo), "tag", "--force", BUILD_ID, "HEAD")
+    shutil.copyfile(SCRIPT, repo / "packaging" / "windows" / "package_release.ps1")
+    return repo
+
+
+@pytest.fixture(autouse=True)
+def _cloned_script(checkout: Path, monkeypatch) -> None:
+    monkeypatch.setattr(Fixture, "script", checkout / "packaging" / "windows" / "package_release.ps1")
+
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def pe_image(imports: list[str], tail: bytes = b"") -> bytes:
+def pe_image(imports: list[str], tail: bytes = b"", machine: int = 0x8664) -> bytes:
     """A minimal 64-bit PE image whose import table names `imports`, followed by `tail`."""
     section_rva, section_raw = 0x1000, 0x200
     names = b"".join(name.encode() + b"\x00" for name in imports)
@@ -41,7 +69,7 @@ def pe_image(imports: list[str], tail: bytes = b"") -> bytes:
     optional = bytearray(240)
     struct.pack_into("<H", optional, 0, 0x20B)
     struct.pack_into("<II", optional, 112 + 8, section_rva, descriptors)  # data directory 1: imports
-    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 240, 0x22)
     section = struct.pack("<8sIIIIIIHHI", b".idata", len(data), section_rva, len(data), section_raw, 0, 0, 0, 0, 0)
     header = bytearray(b"MZ" + bytes(62)) + b"PE\x00\x00" + coff + bytes(optional) + section
     struct.pack_into("<I", header, 0x3C, 0x40)
@@ -100,10 +128,12 @@ class Fixture:
             "".join(f"{name} {sha(data)}\n" for name, data in files.items()) + "triplet x64-windows\n",
             encoding="utf-8")
 
-    def run(self) -> subprocess.CompletedProcess:
+    script = SCRIPT
+
+    def run(self, *extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
-             "-BuildDir", str(self.apps), "-OutDir", str(self.out), "-VcpkgRoot", str(self.vcpkg)],
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.script),
+             "-BuildDir", str(self.apps), "-OutDir", str(self.out), "-VcpkgRoot", str(self.vcpkg), *extra],
             capture_output=True, text=True)
 
     def published(self) -> list[str]:
@@ -226,4 +256,49 @@ def test_a_publication_that_cannot_replace_both_archives_restores_the_earlier_re
     assert result.returncode != 0
     assert binary.read_bytes() == b"earlier binaries"  # not the new binaries beside the old source
     assert source.read_bytes() == b"earlier source"
+    assert not list(fixture.out.glob(".publishing-*"))
+
+
+def test_an_empty_executable_list_publishes_nothing(tmp_path: Path) -> None:
+    # RX-887: a release of DLLs alone is not a release.
+    fixture = Fixture(tmp_path)
+    result = fixture.run("-Executables", "")
+    assert result.returncode != 0 and "-Executables must name" in result.stderr + result.stdout
+    assert fixture.published() == []
+
+
+def test_a_dll_built_for_another_machine_is_not_shipped_as_x64(tmp_path: Path) -> None:
+    # RX-885
+    fixture = Fixture(tmp_path)
+    x86 = pe_image(["KERNEL32.dll"], b"pdfium dll 1", machine=0x14C)
+    (fixture.pdfium / "bin" / "pdfium.dll").write_bytes(x86)
+    (fixture.apps / "pdfium.dll").write_bytes(x86)
+    result = fixture.run()
+    assert result.returncode != 0 and "not x64" in result.stderr + result.stdout
+    assert fixture.published() == []
+
+
+def test_a_directory_in_an_archives_place_is_left_alone(tmp_path: Path) -> None:
+    # RX-886: only an earlier archive is set aside; a directory of its name is refused before anything moves.
+    fixture = Fixture(tmp_path)
+    occupied = fixture.out / "infernix-2026.12.11-windows-x64.zip"
+    occupied.mkdir(parents=True)
+    (occupied / "keep.txt").write_text("mine", encoding="utf-8")
+    result = fixture.run()
+    assert result.returncode != 0 and "is not a file" in result.stderr + result.stdout
+    assert (occupied / "keep.txt").read_text(encoding="utf-8") == "mine"
+    assert not (fixture.out / "ffmpeg-8.1.1-source.zip").exists()
+
+
+def test_a_second_packager_does_not_publish_while_one_is(tmp_path: Path) -> None:
+    # RX-763: the publication lock is held, so this run changes nothing.
+    fixture = Fixture(tmp_path)
+    fixture.out.mkdir()
+    binary = fixture.out / "infernix-2026.12.11-windows-x64.zip"
+    binary.write_bytes(b"earlier binaries")
+    lock = fixture.out / ".publishing.lock"
+    with open(lock, "w"):  # Python's open shares the file, but the script's exclusive open is then refused
+        result = fixture.run()
+    assert result.returncode != 0 and "another packager" in result.stderr + result.stdout
+    assert binary.read_bytes() == b"earlier binaries" and fixture.published() == [binary.name]
     assert not list(fixture.out.glob(".publishing-*"))

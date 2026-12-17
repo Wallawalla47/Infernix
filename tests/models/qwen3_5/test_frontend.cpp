@@ -3368,6 +3368,17 @@ int test_thinking_tokens_without_budget(const Frontend& frontend) {
                          "thinking tokens were not counted without a thinking budget");
     // DR-367: the canonical count (the n-gram archive's) is the split output's reasoning count, and raw output, which
     // shows no reasoning, keeps it.
+    // RX-956: raw output has one channel, so a reasoning stop could never match: refused, not ignored.
+    {
+        infernix::StopPolicy reasoning_stop;
+        reasoning_stop.strings.push_back(
+            infernix::StopString{.text = "loop", .channel = infernix::OutputChannel::Reasoning});
+        bool refused = false;
+        try {
+            (void)frontend.make_output_session(prompt, reasoning_stop, infernix::OutputOptions{.raw = true});
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "a reasoning stop string was accepted with raw output");
+    }
     auto raw = frontend.make_output_session(prompt, {}, infernix::OutputOptions{.raw = true});
     (void)raw.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
     (void)raw.commit_preview();
@@ -4441,6 +4452,59 @@ int test_media_live_bytes_follow_last_payload_reference() {
     return failures;
 }
 
+// RX-975: a request's cache hits count against its media budget before its misses allocate. Live capacity equals the
+// request's vision budget (5 tokens; a 64x64 still is 4 tokens and 12,288 bytes, a 32x32 one 1 token and 3,072
+// bytes). A warm still plus a new one (8 tokens) is refused at once; the old code let the miss wait for live bytes its
+// own hit held, without end. A warm still plus a small new one (5 tokens) is served.
+int test_media_hits_count_against_the_request_budget() {
+    constexpr std::size_t kStill = 16 * infernix::models::qwen3_5::kPreparedStillPatchSamples;
+    fi::ProcessorOptions options;
+    options.max_vision_tokens = 5;
+    fi::Processor processor(fixture_tokenizer(), thinking_toggle_template(), options,
+                            std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, kStill + kStill / 4));
+    const auto message_of = [](std::vector<std::vector<std::uint8_t>> images) {
+        fi::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        for (auto& bytes : images) {
+            message.parts.push_back(fi::ChatPart::image(fi::MediaData{
+                .bytes = std::move(bytes), .media_type = "image/x-portable-pixmap", .source_name = "budget.ppm"}));
+        }
+        return std::vector<fi::ChatMessage>{std::move(message)};
+    };
+    std::vector<std::uint8_t> other = gradient_ppm();
+    other.back() ^= 0xFFU; // another 64x64 still
+    // Bounded: the old code's wait has no end, and a hung check must fail rather than hang the suite.
+    const auto within = [](auto&& work) {
+        auto done = std::async(std::launch::async, std::forward<decltype(work)>(work));
+        if (done.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: a request with a cache hit waited for its own media bytes\n");
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
+        return done.get();
+    };
+    int failures = check(within([&] {
+                             (void)processor.process(message_of({gradient_ppm()}));
+                             return true;
+                         }),
+                         "the first still is prepared");
+    failures += check(within([&] {
+                          try {
+                              (void)processor.process(message_of({gradient_ppm(), other}));
+                          } catch (const fi::ProcessorError&) { return true; }
+                          return false;
+                      }),
+                      "a warm still and a new one over the vision budget are refused");
+    failures += check(within([&] {
+                          try {
+                              (void)processor.process(message_of({gradient_ppm(), block_ppm(32, 32, 9)}));
+                          } catch (const std::exception&) { return false; }
+                          return true;
+                      }),
+                      "a warm still and a small new one within the budget are served");
+    return failures;
+}
+
 int test_media_cache_singleflight() {
     auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
     fi::MediaCacheKey key;
@@ -5460,6 +5524,7 @@ int main() try {
     failures += test_media_cache_reuses_immutable_payload();
     failures += test_media_payload_outlives_frontend_cache();
     failures += test_media_live_bytes_follow_last_payload_reference();
+    failures += test_media_hits_count_against_the_request_budget();
     failures += test_media_cache_singleflight();
     failures += test_media_cache_producer_failures();
     failures += test_processor_waiter_survives_cancelled_producer();

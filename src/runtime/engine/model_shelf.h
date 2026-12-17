@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -76,7 +77,13 @@ static_assert(std::is_nothrow_move_constructible_v<ModelKey>);
 struct LoraFiles {
     std::filesystem::path weights;
     std::filesystem::path config;
+    // The configuration's bytes as the binding parsed them (PeftLoraAdapter::config_text), which the key's digest is
+    // taken of; empty: the file is read (RX-1234).
+    std::string config_text;
 };
+
+// The SHA-256 of `text`, in hex.
+[[nodiscard]] std::string text_sha256(std::string_view text);
 
 // The key of a start of `architecture` with `options` whose loader takes `load` from the artifact `reader` opened
 // (Inkling 2: a start without a drafter loads the same weights for generation and scoring, so the purpose is left out

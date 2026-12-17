@@ -69,6 +69,10 @@ LAYER = 32  # main-set windows per corpus layer (tools/quality/iqs_corpus.py)
 # normalizer (log1p beside the maximum) and DR-329's exact forced-token log-probability (ConstrainedDraw::log_mass),
 # 2026-12-17.
 SCORING = 3
+# The end-to-end checks' own scoring (tools/quality/iqs_e2e.py): raised when it changes, so --reuse makes them again
+# (2: GSM8K answers parse whole numbers only, RX-1336; the task gate takes Newcombe's paired bound, RX-1339;
+# specdist's homogeneity is a permutation test, RX-1341).
+E2E_SCORING = 2
 TWIN_SEED = 20261022
 # The one-request decode arms: a window's segments run in order, each resuming from the previous segment's
 # cached prompt (the prefix cache), so a window prefills about 3,840 tokens instead of 7,168.
@@ -130,6 +134,9 @@ class Step:
     minutes: int                      # watchdog
     env: dict[str, str] = field(default_factory=dict)
     check: str | None = None          # a pass/fail step: the result JSON the orchestrator writes from its exit code
+    # Files the step reads that another step makes: while one is missing or incomplete the step is not run, and a
+    # check records itself blocked (retried by the next run), not failed (RX-1327).
+    needs: list[str] = field(default_factory=list)
 
 
 def compared(design: Path) -> list[Path]:
@@ -390,7 +397,8 @@ class Planner:
             name = f"verify-{ref.parent.name}-{ref.stem}"
             result = self.run / "checks" / f"{name}.json"
             argv = [self.certify, "verify", *self.artifact_args(c), *self.reference_args(ref), "--windows", "0"]
-            self.add(Step("C0", name, argv, [str(result)], 30, check=str(result)))
+            self.add(Step("C0", name, argv, [str(result)], 30, check=str(result),
+                          needs=[str(self.parts(ref)[0])]))
             self.checks.append({"name": f"C0 {ref.parent.name} {ref.stem} unchanged", "result": str(result)})
 
     def arm_steps(self, c: Config, kv: str, block: str, arms: list[tuple[str, str, list[str]]],
@@ -493,8 +501,9 @@ class Planner:
             qwen4 = {c.artifact for c in CONFIGS if c.family == "qwen4"}
             draft = self.local["rc"].get("draft_model") or next(
                 (v.get("draft_model") for k, v in self.local.items() if k in qwen4 and v.get("draft_model")), None)
-            if draft:
-                env["INFERNIX_QWEN4_DFLASH2"] = draft
+            # Always set, blank without a drafter (the tests read blank as unset): an INFERNIX_QWEN4_DFLASH2 in
+            # certify's own environment must not reach the suite unrecorded by its reuse identity (RX-719).
+            env["INFERNIX_QWEN4_DFLASH2"] = draft or ""
             suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
                                                                 "-E", "lossless"], env, 240))
         for name, argv, env, minutes in suites:
@@ -510,17 +519,18 @@ class Planner:
         entry = self.local[key]
         return [entry["path"], entry.get("ngram_volume", ""), entry.get("draft_model", "")]
 
-    def same_inputs(self, name: str, files: list[str], scoring: bool = False) -> bool:
+    def same_inputs(self, name: str, files: list[str], scoring: bool = False, extra: dict | None = None) -> bool:
         """Records what result NAME is made from here and says whether the earlier run made it from the same: every
-        part of every file by path, size and modification time and, for a scored result, the scoring generation."""
-        identity = {"files": input_identity(files), **({"scoring": SCORING} if scoring else {})}
+        part of every file by path, size and modification time, for a scored result the scoring generation, and what
+        else the check reads (`extra`)."""
+        identity = {"files": input_identity(files), **({"scoring": SCORING} if scoring else {}), **(extra or {})}
         self.inputs[name] = identity
         return self.earlier_inputs.get(name) == identity
 
-    def reused(self, name: str, files: list[str]) -> Path | None:
+    def reused(self, name: str, files: list[str], extra: dict | None = None) -> Path | None:
         """The earlier run's result of a check this build leaves unchanged, made from the same files."""
         found = self.reuse / "checks" / f"{name}.json" if self.reuse else None
-        same = self.same_inputs(name, files)
+        same = self.same_inputs(name, files, extra=extra)
         return found if found and found.is_file() and same else None
 
     def sensitivity(self) -> None:
@@ -552,7 +562,12 @@ class Planner:
         if c.representative:
             jobs += [("longgen", [], 60), ("tasks", [], 90)]
         for check, args, minutes in jobs:
-            if earlier := self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact)):
+            # The check's scoring generation and, for the identity check, the golden it compares with (by content): a
+            # result scored otherwise or against another baseline is not this one (RX-1328, RX-1336).
+            extra = {"e2e_scoring": E2E_SCORING}
+            if check == "identity":
+                extra["golden"] = content_digest(golden)
+            if earlier := self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact), extra):
                 self.checks.append({"name": f"F {c.key} {check} (from {self.reuse.name})", "result": str(earlier)})
                 continue
             result = self.run / "checks" / f"e2e-{c.key}-{check}.json"
@@ -567,6 +582,16 @@ def input_identity(files: list[str]) -> list[dict]:
     from tools.quality.engine_compare import _artifact_files, _file_identity
 
     return [_file_identity(p) for f in files if f for p in _artifact_files(f)]
+
+
+def content_digest(path: Path) -> str | None:
+    """A file's SHA-256, or None when there is none."""
+    import hashlib
+
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def complete(path: Path) -> bool:
@@ -686,18 +711,66 @@ def rerun(step: Step, retry_failed: bool) -> bool:
     return result.get("passed") is not True and (bool(result.get("retryable")) or retry_failed)
 
 
+def step_fingerprint(step: Step, build: Path | None) -> str:
+    """What a step's result was made by: its command line, its environment and every file of the build it names (path,
+    size, time). A run folder planned again on another build keeps its old results under the same names (RX-1334)."""
+    import hashlib
+
+    files = []
+    if build is not None:
+        for token in step.argv:
+            path = Path(token)
+            try:
+                if path.is_file() and path.resolve().is_relative_to(build):
+                    stat = path.stat()
+                    files.append([str(path.resolve()), stat.st_size, stat.st_mtime_ns])
+            except (OSError, ValueError):
+                continue
+    text = json.dumps({"argv": step.argv, "env": step.env, "files": files}, sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def in_run(step: Step, run: Path) -> bool:
+    """The step's results are this run's own (the store's design references and noise twins are build-independent and
+    shared by later runs on purpose)."""
+    return all(Path(o).resolve().is_relative_to(run) for o in step.outputs)
+
+
 def run_command(args) -> int:
     run = Path(args.run).resolve()
     steps = [Step(**s) for s in json.loads((run / "steps.json").read_text(encoding="utf-8"))]
     status = run / "status.jsonl"
     blocks = set(args.blocks.split(",")) if args.blocks else None
+    try:
+        build = Path(json.loads((run / "plan.json").read_text(encoding="utf-8"))["provenance"]["build"]).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        build = None
+    stamps_path = run / "stamps.json"
+    try:
+        stamps = json.loads(stamps_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stamps = {}
+
+    def stamped(step: Step) -> bool:
+        return not in_run(step, run) or stamps.get(step.name) == step_fingerprint(step, build)
+
     for step in steps:
-        if all(complete(Path(o)) for o in step.outputs) and not rerun(step, args.retry_failed):
+        if all(complete(Path(o)) for o in step.outputs) and stamped(step) and not rerun(step, args.retry_failed):
             continue
         if blocks is not None and step.block not in blocks:
             continue
         if args.dry_run:
             print(f"[{step.block}] {step.name}: {subprocess.list2cmdline(step.argv)}")
+            continue
+        if missing := [n for n in step.needs if not complete(Path(n))]:
+            # Its input was not made (its step failed or has not run): nothing of this step's own is judged.
+            if step.check:
+                Path(step.check).parent.mkdir(parents=True, exist_ok=True)
+                Path(step.check).write_text(json.dumps({"passed": False, "retryable": True, "blocked": True,
+                                                        "detail": "not run: its input " + ", ".join(missing) +
+                                                                  " is missing or incomplete"}, indent=1) + "\n",
+                                            encoding="utf-8")
+            print(f"[{step.block}] {step.name} blocked: {', '.join(missing)} missing", flush=True)
             continue
         print(f"[{step.block}] {step.name} ...", flush=True)
         code, seconds = run_step(step, run)
@@ -708,6 +781,13 @@ def run_command(args) -> int:
                                                     "detail": f"exit {code}; " + tail.strip().splitlines()[-1]
                                                     if tail.strip() else f"exit {code}"}, indent=1) + "\n",
                                         encoding="utf-8")
+        if in_run(step, run):
+            # Results made now are this command line's and this build's; an incomplete one is not stamped.
+            if all(complete(Path(o)) for o in step.outputs):
+                stamps[step.name] = step_fingerprint(step, build)
+            else:
+                stamps.pop(step.name, None)
+            stamps_path.write_text(json.dumps(stamps, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         with status.open("a", encoding="utf-8") as out:
             out.write(json.dumps({"step": step.name, "block": step.block, "exit": code, "seconds": round(seconds, 1),
                                   "finished": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")

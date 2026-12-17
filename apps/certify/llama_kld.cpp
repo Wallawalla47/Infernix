@@ -566,8 +566,9 @@ std::string digest_hex(std::uint64_t digest) {
     return text;
 }
 
-PositionWriter::PositionWriter(const std::filesystem::path& path) : path_(path), out_(path) {
-    if (!out_) { throw std::runtime_error("cannot write " + path.string()); }
+PositionWriter::PositionWriter(const std::filesystem::path& path)
+    : path_(path), staging_(path.string() + ".partial"), out_(staging_) {
+    if (!out_) { throw std::runtime_error("cannot write " + staging_.string()); }
     out_ << "chunk,position,kld,p_diff,same_top,nll,nll_base,kld_top\n";
     out_.precision(9);
 }
@@ -581,7 +582,19 @@ void PositionWriter::add(std::uint32_t chunk, std::uint32_t position, const Posi
 
 void PositionWriter::close() {
     out_.close();
-    if (out_.fail()) { throw std::runtime_error("cannot finish " + path_.string()); }
+    if (out_.fail()) { throw std::runtime_error("cannot finish " + staging_.string()); }
+}
+
+void PositionWriter::publish() {
+    std::filesystem::rename(staging_, path_);
+    published_ = true;
+}
+
+PositionWriter::~PositionWriter() {
+    if (published_) { return; }
+    if (out_.is_open()) { out_.close(); }
+    std::error_code ignored;
+    std::filesystem::remove(staging_, ignored);
 }
 
 } // namespace infernix::certify::llama

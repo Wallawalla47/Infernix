@@ -284,14 +284,20 @@ private:
             }
             return false;
         }
-        // Whether the pool kept the block (otherwise the caller frees it).
-        [[nodiscard]] bool give(const Block& block) {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            std::size_t same = 0;
-            for (const Block& held : free_) { same += held.bytes == block.bytes && held.element == block.element ? 1U : 0U; }
-            if (same >= kPoolBlocks) { return false; }
-            free_.push_back(block);
-            return true;
+        // Whether the pool kept the block (otherwise the caller frees it). It never throws: a Storage gives its block back
+        // from its destructor, also while a request unwinds, and a pool that cannot record the block (no memory for its
+        // list) refuses it instead of ending the process (RX-1041).
+        [[nodiscard]] bool give(const Block& block) noexcept {
+            try {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                std::size_t same = 0;
+                for (const Block& held : free_) { same += held.bytes == block.bytes && held.element == block.element ? 1U : 0U; }
+                if (same >= kPoolBlocks) { return false; }
+                free_.push_back(block);
+                return true;
+            } catch (...) {
+                return false;
+            }
         }
 
     private:

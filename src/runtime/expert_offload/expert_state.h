@@ -40,6 +40,9 @@ struct StateSaveSchedule {
         attempted = now;
         routed    = routed_now;
     }
+    // Nothing routed since the file was read or last written: a save would only put back what the program started
+    // from, over whatever another engine has saved since (RX-1294).
+    [[nodiscard]] bool unchanged(std::uint64_t routed_now) const { return routed_now == routed; }
     [[nodiscard]] bool due(Clock::time_point now, std::uint64_t routed_now, Clock::duration interval) const {
         return routed_now != routed && now - attempted >= interval;
     }

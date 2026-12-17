@@ -129,6 +129,9 @@ int main() {
                           "an exit after a finished save must say the cache was saved");
         failures += check(contains(exit_record(Abandon::StillWriting), "may remain"),
                           "an exit while the save still writes must say its file may remain");
+        // RX-1202: the save may already have replaced the previous file; the exit does not promise it is kept.
+        failures += check(contains(exit_record(Abandon::StillWriting), "unless the save had already replaced it"),
+                          "an exit while the save still writes must not promise the previous file");
     }
 
     {

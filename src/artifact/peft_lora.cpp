@@ -98,8 +98,9 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         std::ifstream in(config_path_, std::ios::binary);
         std::stringstream text;
         text << in.rdbuf();
+        config_text_ = text.str();
         try {
-            config = ConfigJson::parse(text.str());
+            config = ConfigJson::parse(config_text_);
         } catch (const Json::exception& error) {
             throw ArtifactError("LoRA adapter " + config_path_.parent_path().string() + " is refused: " +
                                 config_path_.string() + " is not JSON (" + error.what() + ")");

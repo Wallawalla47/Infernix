@@ -43,13 +43,18 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     const auto consume = [&](std::uint32_t position, const float* device_row) {
         const std::uint32_t scored = position + 1 - first_target;
         CUDA_CHECK(cudaMemcpy(row.data(), device_row, row.size() * 4, cudaMemcpyDeviceToHost));
+        bool any_finite = false;
         for (const float v : row) {
             // A NaN or +infinity logit is a failed forward: the row would poison the normalizer and the ordering below
             // (a masked -infinity is fine, DR-572).
             if (std::isnan(v) || v == std::numeric_limits<float>::infinity()) {
                 throw std::runtime_error("Inkling 2 scoring: the model produced a non-finite logit");
             }
+            any_finite = any_finite || std::isfinite(v);
         }
+        // Every entry masked: there is no distribution to normalize (its maximum, -infinity, minus itself is NaN), and
+        // the row is refused as the device scoring route refuses it (RX-955).
+        if (!any_finite) { throw std::runtime_error("Inkling 2 scoring: the model produced a row with no finite logit"); }
         // log1p of the sum beside the maximum: a near-certain token keeps its tiny log-probability (DR-613).
         const LogNormalizer norm = log_normalizer(row);
         out.logprobs.push_back(static_cast<float>(norm.logprob(row[static_cast<std::size_t>(tokens[position + 1])])));

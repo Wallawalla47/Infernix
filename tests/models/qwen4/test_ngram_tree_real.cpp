@@ -569,14 +569,16 @@ int compare(const char* label, Reference& reference, const std::vector<Tokens>& 
                                                              answer_length(other->streams[p], other->end_of_text)));
             }
         }
-        // Before the first difference the tree arm's tokens are the chain arm's own choices.
-        const auto [tree_worst, tree_worst_at] = worst(tree_regret, at, na);
+        // Before the first difference the tree arm's tokens are the chain arm's own choices. From it on the tree's
+        // answer is judged through its own end token: an answer that stops while the chain's continues (a strict
+        // prefix, at == na) differs exactly there, at its end token (RX-722).
+        const auto [tree_worst, tree_worst_at] = worst(tree_regret, at, std::min(na + 1, a.size()));
         const double prefix_worst              = worst(tree_regret, 0, at).first;
         const double chain_worst               = worst(chain_regret, 0, nb).first;
         std::printf("  %s: answers of %zu and %zu tokens, first difference at %zu (regret tree %.3f, chain %.3f); worst "
                     "regret from there tree %.3f at %zu (before it %.3f), chain %.3f; tokens above 1 nat tree %u, chain "
                     "%u, most of the chain arms %u\n",
-                    name.c_str(), na, nb, at, at < na ? tree_regret[at] : 0.0, at < nb ? chain_regret[at] : 0.0,
+                    name.c_str(), na, nb, at, at < a.size() ? tree_regret[at] : 0.0, at < b.size() ? chain_regret[at] : 0.0,
                     tree_worst, tree_worst_at, prefix_worst, chain_worst, misses(tree_regret, na),
                     misses(chain_regret, nb), chain_misses);
         // After the answer (the text the stops would have cut): reported, as these tokens carry no answer.

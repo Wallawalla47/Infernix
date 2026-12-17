@@ -33,4 +33,13 @@ void hyper_connection_repack_q8(Weight& w, void* scratch, cudaStream_t stream) {
     w            = quantize_bf16_q8_g32(copy, base, scales, stream);
 }
 
+Weight hyper_connection_q8_view(const Weight& w) {
+    if (hyper_connection_repack_q8_scratch_bytes(w) == 0) {
+        throw std::invalid_argument("hyper_connection_q8_view: not a matrix hyper_connection_repack_q8 rewrites");
+    }
+    void* base   = const_cast<void*>(w.qdata);
+    auto* scales = static_cast<std::uint8_t*>(base) + static_cast<std::size_t>(w.n) * q8_g32_padded_columns(w.k);
+    return q8_g32_weight(w, base, scales);
+}
+
 } // namespace infernix::ops

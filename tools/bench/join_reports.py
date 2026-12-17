@@ -317,10 +317,24 @@ def rejected_by_abba(directory: Path, stem: str) -> bool:
     if not isinstance(summary, dict):
         raise SystemExit(f"join_reports: {summary_path}: not an ABBA summary object; fix it or pass "
                          "--include-rejected to join every sample knowingly")
-    if isinstance(summary.get("samples"), list):
-        return stem not in {s.get("tag") for s in summary["samples"] if s.get("accepted")}
+    unusable = (f"join_reports: {summary_path}: {{}}, so its acceptance inventory is unknown; fix it or pass "
+                "--include-rejected to join every sample knowingly")
+    # RX-721: only a recognised inventory decides; a malformed one (a non-Boolean "accepted", entries of the wrong
+    # shape, or neither list) is an error, never an admission.
+    if "samples" in summary:
+        samples = summary["samples"]
+        if not isinstance(samples, list) or not all(
+                isinstance(s, dict) and isinstance(s.get("tag"), str) and type(s.get("accepted")) is bool
+                for s in samples):
+            raise SystemExit(unusable.format('its "samples" are not entries of a tag and a Boolean "accepted"'))
+        return stem not in {s["tag"] for s in samples if s["accepted"]}
+    excluded = summary.get("excluded")
+    if not isinstance(excluded, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("arm"), str) and type(e.get("block")) is int for e in excluded):
+        raise SystemExit(unusable.format('it has neither a "samples" inventory nor an "excluded" list of arms and '
+                                         'blocks'))
     block, arm = int(tag.group(1)), ABBA_TAG.sub("", stem)
-    return any(e.get("arm") == arm and e.get("block") == block for e in summary.get("excluded") or [])
+    return any(e["arm"] == arm and e["block"] == block for e in excluded)
 
 
 def load_runs(runs: Sequence[tuple[str, Path]], metrics: Sequence[str], excludes: Sequence[str],

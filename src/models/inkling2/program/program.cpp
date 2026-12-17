@@ -145,7 +145,7 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     if (options.use_cuda_graph && !options.causal_scoring && !options.lossless) {
         // The startup set (ProgramImpl::capture_decode_graphs, capture_round_graphs): the decode graphs and their
         // forward-only forms; with a drafter or copies a one-row round's verify graph per (lane, 1 .. the widest
-        // columns, sampled or forward-only), the drafter's draft graphs (DSpark's 7 step counts; DFlash2's one, its whole
+        // columns, sampled or forward-only), the drafter's draft graphs (DSpark's 7 step counts at each launch width; DFlash2's one, its whole
         // block, and its commit context's per row count), and with several lanes the rounds of several rows' graphs
         // (rows_graph keeps kRowsGraphs; copies alone take decode_dspark_rows too).
         std::uint64_t executables = 2ULL * out.graph_bound;
@@ -157,7 +157,9 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
             if (dflash2) {
                 executables += 1U + lanes;
             } else if (dspark) {
-                executables += static_cast<std::uint64_t>(ops::inkling2::kMarkovSteps);
+                // A one-row draft graph per step count and full-layer launch width (the whole launch and each of
+                // kFullLaunchBuckets, draft_graph's key): the startup set is the whole launch's (RX-1042).
+                executables += static_cast<std::uint64_t>(ops::inkling2::kMarkovSteps) * (1U + kFullLaunchBuckets.size());
             }
             if (lanes >= 2) { executables += static_cast<std::uint64_t>(detail::kRowsGraphs); }
         }

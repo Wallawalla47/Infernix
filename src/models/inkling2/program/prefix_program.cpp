@@ -308,12 +308,12 @@ void ProgramImpl::release_prefix(std::uint32_t idx, bool pausing) noexcept {
             prefix_withdrawal_.empty() ? 0U : prefix_->index().withdraw(prefix_withdrawal_);
         if (withdrew && o_.diagnostics.callback) {
             const std::size_t waiting = prefix_withdrawal_.nodes.size() + prefix_withdrawal_.snapshots.size();
-            o_.diagnostics.callback(Diagnostic{
-                .level   = DiagnosticLevel::Warning,
-                .message = "Inkling 2: withdrew " + std::to_string(removed) +
-                           " prefix-cache entries a failed request published" +
-                           (waiting != 0 ? "; " + std::to_string(waiting) + " go once other requests release them"
-                                         : std::string())});
+            const std::string text = "Inkling 2: withdrew " + std::to_string(removed) +
+                                     " prefix-cache entries a failed request published" +
+                                     (waiting != 0 ? "; " + std::to_string(waiting) +
+                                                         " go once other requests release them"
+                                                   : std::string());
+            report(DiagnosticLevel::Warning, text.c_str()); // never throws (RX-1000)
         }
         if (!pausing) {
             for (const std::uint64_t id : p.captures) { prefix_->forget_capture(id); }

@@ -973,8 +973,62 @@ void expect_throws_invalid(std::function<void()> fn, const char* what) {
     }
 }
 
+// A 16-bit grayscale PNG of one row, its IDAT a stored (uncompressed) deflate block.
+std::vector<std::uint8_t> gray16_png(const std::vector<std::uint16_t>& samples) {
+    const auto crc32 = [](const std::uint8_t* data, std::size_t size) {
+        std::uint32_t crc = 0xFFFFFFFFU;
+        for (std::size_t i = 0; i < size; ++i) {
+            crc ^= data[i];
+            for (int k = 0; k < 8; ++k) { crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U))); }
+        }
+        return crc ^ 0xFFFFFFFFU;
+    };
+    const auto be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+        for (int s = 24; s >= 0; s -= 8) { out.push_back(static_cast<std::uint8_t>(v >> s)); }
+    };
+    std::vector<std::uint8_t> out = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    const auto chunk = [&](const char* type, const std::vector<std::uint8_t>& body) {
+        be32(out, static_cast<std::uint32_t>(body.size()));
+        std::vector<std::uint8_t> typed(type, type + 4);
+        typed.insert(typed.end(), body.begin(), body.end());
+        out.insert(out.end(), typed.begin(), typed.end());
+        be32(out, crc32(typed.data(), typed.size()));
+    };
+    std::vector<std::uint8_t> header;
+    be32(header, static_cast<std::uint32_t>(samples.size()));
+    be32(header, 1);
+    header.insert(header.end(), {16, 0, 0, 0, 0});
+    chunk("IHDR", header);
+    std::vector<std::uint8_t> raw = {0}; // filter type None
+    for (const std::uint16_t v : samples) { raw.insert(raw.end(), {static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v)}); }
+    std::vector<std::uint8_t> zlib = {0x78, 0x01, 0x01};
+    const auto len = static_cast<std::uint16_t>(raw.size());
+    zlib.insert(zlib.end(), {static_cast<std::uint8_t>(len), static_cast<std::uint8_t>(len >> 8),
+                             static_cast<std::uint8_t>(~len), static_cast<std::uint8_t>(~len >> 8)});
+    zlib.insert(zlib.end(), raw.begin(), raw.end());
+    std::uint32_t a = 1, b = 0;
+    for (const std::uint8_t byte : raw) {
+        a = (a + byte) % 65521U;
+        b = (b + a) % 65521U;
+    }
+    be32(zlib, (b << 16) | a);
+    chunk("IDAT", zlib);
+    chunk("IEND", {});
+    return out;
+}
+
 void test_png_decoders() {
     using namespace infernix::media::decode;
+    // RX-1321: 16-bit grayscale saturates at 255 as Pillow's I;16 -> RGB conversion does (the high byte gave 0, 16).
+    {
+        const auto png   = gray16_png({0, 128, 255, 4096, 65535});
+        const Image image = decode_image(std::span<const std::uint8_t>(png), {});
+        expect_exact(image, 0, 0, {0, 0, 0});
+        expect_exact(image, 1, 0, {128, 128, 128});
+        expect_exact(image, 2, 0, {255, 255, 255});
+        expect_exact(image, 3, 0, {255, 255, 255});
+        expect_exact(image, 4, 0, {255, 255, 255});
+    }
 
     // 8-bit RGB, 4x2.
     {

@@ -84,6 +84,22 @@ def check_owned_options(extra: Sequence[str]) -> None:
                              "the route and the expert state), so a further argument may not override it")
 
 
+def prefix_hits_from_log(path: Path, labels: list[str]) -> dict[str, int]:
+    """Each label's prompt tokens restored from the prefix cache (request_done.result.prefix_cache_hit_tokens): what
+    says whether a warm-up actually gave a compared request a warm prefix (RX-1402)."""
+    out: dict[str, int] = {}
+    wanted = set(labels)
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        label = (record.get("request") or {}).get("label")
+        if record.get("event") == "request_done" and label in wanted:
+            hits = (record.get("result") or {}).get("prefix_cache_hit_tokens", 0)
+            out[label] = hits if type(hits) is int and hits >= 0 else 0
+    return out
+
+
 def digests_from_log(path: Path, labels: list[str]) -> dict[str, tuple[str, int, str]]:
     """Each label's (SHA-256 of its generated token ids, token count, finish reason), from one server's request
     log. A label must finish exactly once."""
@@ -257,6 +273,9 @@ def main() -> int:
     ap.add_argument("--route", choices=("reproducible", "lossless", "both"), default="reproducible",
                     help="the route both processes run on (both: each artifact on each route)")
     ap.add_argument("--b-warmup", type=Path, help="requests process B serves first (JSON list)")
+    ap.add_argument("--b-require-warm-prefix", action="store_true",
+                    help="fail a run in which a compared request of B restored no prefix from the cache (with "
+                         "--b-warmup: the warm-prefix case was not exercised)")
     ap.add_argument("--b-concurrent", action="store_true", help="B sends the compared requests at once")
     ap.add_argument("--expert-state", help="a state file each process starts from (a copy); default off")
     ap.add_argument("--b-cold", action="store_true", help="process B starts without the expert state")
@@ -266,6 +285,8 @@ def main() -> int:
     args = ap.parse_args()
     if {args.port, args.port + 1} & {8080, 8081}:
         ap.error("--port must leave 8080 and 8081 alone (the tool uses --port and --port + 1)")
+    if args.b_require_warm_prefix and not args.b_warmup:
+        ap.error("--b-require-warm-prefix needs --b-warmup (the requests that warm B's prefix cache)")
     try:
         requests = read_requests(args.requests)
         warmup = read_requests(args.b_warmup) if args.b_warmup else []
@@ -295,6 +316,7 @@ def main() -> int:
                                     [*both, *args.b], args.port + 1, warmup, requests, args.b_concurrent, args.b_cold)
                 a = digests_from_log(log_a, labels)
                 b = digests_from_log(log_b, labels)
+                b_hits = prefix_hits_from_log(log_b, labels)
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"reproducible_digest: {title or 'run'}: {error}", file=sys.stderr)
                 failed.append(title)
@@ -305,9 +327,17 @@ def main() -> int:
             for label in labels:
                 mark = "DIFFERENT" if label in differ else "same"
                 print(f"{title + '  ' if title else ''}{label:24s} {a[label][1]:5d} / {b[label][1]:5d} tokens  "
-                      f"{a[label][0][:16]}  {b[label][0][:16]}  {mark}")
+                      f"{a[label][0][:16]}  {b[label][0][:16]}  B reused {b_hits.get(label, 0):6d}  {mark}")
             print(f"{title + ': ' if title else ''}{len(labels) - len(differ)} of {len(labels)} requests give the same "
                   "digest in both processes")
+            cold = [label for label in labels if b_hits.get(label, 0) == 0]
+            if warmup and cold:
+                # The same digest from a request that restored nothing did not test the warm prefix (RX-1402).
+                print(f"{title + ': ' if title else ''}B restored no cached prefix for {len(cold)} of {len(labels)} "
+                      f"compared requests ({', '.join(cold[:5])}{', ...' if len(cold) > 5 else ''}): those checked "
+                      "no warm prefix")
+                if args.b_require_warm_prefix:
+                    failed.append(title or "run")
     runs = len(models) * len(routes)
     if runs > 1:
         print(f"{runs - len(differed) - len(failed)} of {runs} runs the same; different: {', '.join(differed) or '-'}; "

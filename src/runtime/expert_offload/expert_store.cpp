@@ -141,7 +141,8 @@ ExpertStripe read_expert_stripe(const std::filesystem::path& path) {
         fail("not an expert stripe (or not completely written)");
     }
     ExpertStripe out;
-    out.path = path;
+    out.path     = path;
+    out.identity = file->identity();
     if (le(&header[8], 4) != ExpertStripe::kVersion) { fail("version " + std::to_string(le(&header[8], 4)) + " is not 1"); }
     const auto layers         = static_cast<std::uint32_t>(le(&header[12], 4));
     out.experts               = static_cast<std::uint32_t>(le(&header[16], 4));
@@ -183,7 +184,7 @@ ExpertStore with_stripe(const ExpertStore& base, const ExpertStripe& stripe, con
     files.push_back(stripe.path);
     std::vector<std::optional<FileIdentity>> identities;
     for (std::size_t i = 0; i < base.files().size(); ++i) { identities.push_back(base.identity(i)); }
-    identities.emplace_back(); // the stripe: no artifact Reader validated it
+    identities.emplace_back(stripe.identity); // the stripe: the file read_expert_stripe checked
     const auto tail_file = static_cast<std::uint32_t>(files.size() - 1);
     std::vector<std::uint64_t> strides;
     std::vector<std::vector<float>> multipliers;

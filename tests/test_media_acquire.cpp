@@ -5,6 +5,7 @@
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -102,6 +103,32 @@ void test_paths() {
     check(acquired(source, policy) == "dots", "a file named ..preview.png under the media root was refused");
     source.value = (root / "inside" / ".." / "outside.png").string();
     check(acquired(source, policy).starts_with("<error"), "a path out of the media root was read");
+    // RX-1316: a file of several read pieces is checked for cancellation between them, and still read whole.
+    {
+        std::string large(20U << 20U, '\0');
+        for (std::size_t i = 0; i < large.size(); ++i) { large[i] = static_cast<char>(i * 131U); }
+        { std::ofstream(root / "inside" / "large.bin", std::ios::binary) << large; }
+        int checks = 0;
+        media::Policy counted;
+        counted.is_cancelled = [&checks] {
+            ++checks;
+            return false;
+        };
+        source.value = (root / "inside" / "large.bin").string();
+        const auto bytes = media::acquire_bytes(source, counted);
+        check(bytes.size() == large.size() && std::equal(bytes.begin(), bytes.end(), large.begin(),
+                                                         [](std::uint8_t b, char c) { return b == static_cast<std::uint8_t>(c); }),
+              "a large local file was not read whole");
+        check(checks >= 5, "a large local file's read was not checked for cancellation between its pieces");
+        int calls = 0;
+        media::Policy cancelled;
+        cancelled.is_cancelled = [&calls] { return ++calls >= 3; }; // after the size check: during the read
+        bool stopped = false;
+        try {
+            (void)media::acquire_bytes(source, cancelled);
+        } catch (const media::Error& error) { stopped = error.kind() == media::ErrorKind::Cancelled; }
+        check(stopped && calls == 3, "a cancellation during the read did not stop it at the next piece");
+    }
     std::error_code ignored;
     fs::remove_all(root, ignored);
 }
@@ -147,12 +174,41 @@ void test_http() {
     listener.join();
 }
 
+// RX-707: a host with several allowed addresses is reached through one that answers. `localhost` resolves to
+// 127.0.0.1 and ::1; the server listens on ::1 alone, so the IPv4 address, tried first, refuses the connection.
+void test_http_failover() {
+    httplib::Server server;
+    server.Get("/ok", [](const httplib::Request&, httplib::Response& res) { res.set_content("hello", "application/octet-stream"); });
+    const int port = server.bind_to_any_port("::1");
+    if (port <= 0) {
+        std::cout << "skip: no IPv6 loopback to listen on\n";
+        return;
+    }
+    std::thread listener([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    media::Policy policy;
+    policy.max_bytes             = 16;
+    policy.allow_private_network = true;
+    media::Source source;
+    source.kind  = media::SourceKind::Url;
+    source.value = "http://localhost:" + std::to_string(port) + "/ok";
+    std::string got;
+    try {
+        got = acquired(source, policy);
+    } catch (const std::exception& error) { got = std::string("threw: ") + error.what(); }
+    const std::string what = "RX-707: an unreachable first address was not followed by the next allowed one (" + got + ")";
+    check(got == "hello", what.c_str());
+    server.stop();
+    listener.join();
+}
+
 } // namespace
 
 int main() {
     test_data_uris();
     test_paths();
     test_http();
+    test_http_failover();
     if (failures != 0) { return 1; }
     std::cout << "ok\n";
     return 0;

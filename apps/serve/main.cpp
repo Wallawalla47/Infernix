@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -29,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -243,14 +245,32 @@ int run_plan(const infernix::serve::ServeOptions& options, const std::shared_ptr
         body = render_plan_error_json(error.what());
         logger->error("plan: no plan could be made: {}", error.what());
     }
+    // Standard output by name ("-", or /dev/stdout, which a shell redirection would otherwise resolve to the regular
+    // file behind it) is written as the stream it is (RX-1174).
+    if (options.plan_path == "-" || options.plan_path == "/dev/stdout") {
+        std::cout << body << std::flush;
+        if (!std::cout) {
+            logger->error("plan: cannot write standard output");
+            return kPlanFailedExitStatus;
+        }
+        return status;
+    }
     // A regular file (or one not yet there) is written whole beside the report and renamed over it, so a failed write
-    // leaves the previous report in place; a pipe, device or /dev/stdout is written directly.
+    // leaves the previous report in place; a pipe or device is written directly. The staging name is this run's own:
+    // two plans of one file never write, publish or remove each other's (RX-1163).
     std::error_code status_error;
     const std::filesystem::file_status target = std::filesystem::status(options.plan_path, status_error);
     const bool replace_file = std::filesystem::is_regular_file(target) || std::filesystem::status_known(target) == false ||
                               target.type() == std::filesystem::file_type::not_found;
     std::filesystem::path staging = options.plan_path;
-    if (replace_file) { staging += ".tmp"; }
+    if (replace_file) {
+        std::random_device entropy;
+        const std::uint64_t unique = (static_cast<std::uint64_t>(entropy()) << 32U) ^ entropy() ^
+                                     static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        char suffix[32];
+        std::snprintf(suffix, sizeof(suffix), ".%016llx.tmp", static_cast<unsigned long long>(unique));
+        staging += suffix;
+    }
     bool written = false;
     {
         std::ofstream file(replace_file ? staging : options.plan_path, std::ios::binary | std::ios::trunc);

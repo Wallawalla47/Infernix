@@ -7,8 +7,9 @@ other_chat, code, math) and one split (a tenth, by the hash of its id, is held o
 are taken in the order of that hash until the stratum's assistant tokens reach its budget, so a run is deterministic.
 The default budgets keep the proportions of NInfer's Qwen ranking (42 / 35 / 15 / 6 / 2 %).
 
-Writes train.jsonl and heldout.jsonl ({"id", "stratum", "source", "messages"}), the assistant tokens of EVERY usable
-conversation as groundtruth.counts.i64 (int64 LE [vocab], the tie-break for tokens the model's own counts never reach)
+Writes train.jsonl and heldout.jsonl ({"id", "stratum", "source", "messages"}), the assistant tokens of the train split
+as groundtruth.counts.i64 (int64 LE [vocab], the tie-break for tokens the model's own counts never reach; never the
+held-out split, on which the rank is judged)
 and corpus.manifest.json.
 """
 
@@ -17,14 +18,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.file_set import FileSet  # noqa: E402
 
 STRATA = ("en_chat", "zh_chat", "other_chat", "code", "math")
 SHARES = {"en_chat": 0.42, "zh_chat": 0.35, "other_chat": 0.15, "code": 0.06, "math": 0.02}
@@ -170,16 +177,13 @@ def main() -> None:
     if not first_seen:
         raise ValueError(f"{args.raw}: no usable conversation (are the parquet shards present?)")
 
-    # The corpus is written beside its names and replaces an existing one only when it is complete.
+    # The corpus is written beside its names and replaces an existing one only when it is complete, all four files
+    # together or none of them (RX-773).
     names = ("train.jsonl", "heldout.jsonl", "groundtruth.counts.i64", "corpus.manifest.json")
-    stages = [args.out / (name + ".tmp") for name in names]
-    try:
+    with FileSet() as files:
+        stages = [files.stage(args.out / name) for name in names]
         _write_corpus(args, tokenizer, vocab, by_stratum, skipped, duplicates, sources_manifest, stages)
-        for stage, name in zip(stages, names):
-            os.replace(stage, args.out / name)
-    finally:
-        for stage in stages:
-            stage.unlink(missing_ok=True)
+        files.publish()
 
 
 def _write_corpus(args, tokenizer, vocab, by_stratum, skipped, duplicates, sources_manifest, stages) -> None:
@@ -201,17 +205,23 @@ def _write_corpus(args, tokenizer, vocab, by_stratum, skipped, duplicates, sourc
                             texts.append(message["content"])
                             owners.append(index)
                 lengths = [0] * len(chunk)
+                encoded: list[list[np.ndarray]] = [[] for _ in chunk]
                 for owner, encoding in zip(owners, tokenizer.encode_batch(texts, add_special_tokens=False)):
                     ids = np.asarray(encoding.ids, dtype=np.int64)
-                    np.add.at(counts, ids, 1)
+                    encoded[owner].append(ids)
                     lengths[owner] += len(ids)
-                for (digest, identifier, source, messages), length in zip(chunk, lengths):
+                for (digest, identifier, source, messages), length, ids_of in zip(chunk, lengths, encoded):
                     held = int.from_bytes(digest[:8], "little") % args.heldout_fraction == 0
                     split = "heldout" if held else "train"
                     limit = budgets[stratum] if split == "train" else budgets[stratum] // (args.heldout_fraction - 1)
                     if taken[(stratum, split)] >= limit:
                         continue
                     taken[(stratum, split)] += length
+                    # The text counts break the rank's ties, and the rank is judged on the held-out split: only the
+                    # train split's text is counted, so no held-out frequency reaches the rank (RX-772).
+                    if split == "train":
+                        for ids in ids_of:
+                            np.add.at(counts, ids, 1)
                     sources[(stratum, split, source)] += length
                     conversations_taken[(stratum, split)] += 1
                     record = {"id": identifier, "stratum": stratum, "source": source, "messages": messages}
@@ -231,6 +241,7 @@ def _write_corpus(args, tokenizer, vocab, by_stratum, skipped, duplicates, sourc
         "conversations": {f"{s}/{split}": n for (s, split), n in sorted(conversations_taken.items())},
         "by_source": {f"{s}/{split}/{source}": n for (s, split, source), n in sorted(sources.items())},
         "groundtruth_tokens": int(counts.sum()),
+        "groundtruth_split": "train",
         "sources": sources_manifest,
     }
     stages[3].write_text(json.dumps(report, indent=1), encoding="utf-8")

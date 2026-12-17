@@ -344,6 +344,28 @@ int prefetch(infernix::Engine& engine) {
     return failures + check(waited.generated_token_ids == reference, "prefetch: the head equals an uncached run");
 }
 
+// RX-1280: a decision's finish leaves no endpoint snapshot (ResolvedExecutionOptions::publish_endpoint), as on Qwen3.5;
+// the same request asked normally does (where free-cache-resume captures endpoints at all).
+int decision_endpoint(infernix::Engine& engine) {
+    const auto endpoints = [&] {
+        // Captures publish when their copies land: a later request's rounds collect them.
+        (void)run(engine, synthetic_tokens(8, 71), greedy(1, false));
+        return engine.runtime_stats().hybrid_endpoints_created;
+    };
+    infernix::RequestOptions asked = greedy(40, true);
+    asked.execution.decision       = true;
+    const std::uint64_t before     = endpoints();
+    (void)run(engine, synthetic_tokens(700, 72), asked);
+    const std::uint64_t decided = endpoints();
+    (void)run(engine, synthetic_tokens(700, 73), greedy(40, true));
+    const std::uint64_t ordinary = endpoints();
+    if (ordinary == decided) {
+        std::printf("        decision endpoint: the ordinary control left no endpoint (free-cache-resume off)\n");
+    }
+    return check(decided == before, "decision endpoint: a decision published no endpoint (" +
+                                        std::to_string(decided - before) + " created)");
+}
+
 int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vector<infernix::FastPath>& candidates,
              bool fast_paths, bool readout_only, std::size_t suffix) {
     std::printf("== %s%s\n", mtp ? "MTP drafter (--spec mtp, 3 drafts)" : "plain decode", fast_paths ? "" : ", fast paths off");
@@ -359,6 +381,7 @@ int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vecto
         failures += readout(engine, !mtp && ::infernix::test::test_env("INFERNIX_DECIDE_DUMP") != nullptr, suffix);
         if (readout_only) { return failures; }
         failures += forced(engine);
+        failures += decision_endpoint(engine);
         if (!screened) { failures += chain(engine, mtp ? 12U : 6U, mtp ? "chain (MTP verify)" : "chain"); }
         failures += cross(engine);
         if (!mtp) {

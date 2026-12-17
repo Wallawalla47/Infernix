@@ -39,6 +39,10 @@ inline constexpr const char* kMaxContextAutoOffloaded =
 inline constexpr const char* kMaxContextAutoScoring = "--max-context auto sizes a generation server: causal scoring takes N";
 inline constexpr const char* kMaxContextNoFit = "--max-context auto: no context fits beside the weights in the free VRAM";
 
+// Whether `path` names an artifact by its extension: .infernix or .ninfer (the same v3 container; Infernix began as a
+// fork of NInfer), in any case, as Windows names files and as the launcher's scan finds them (RX-987).
+[[nodiscard]] bool artifact_extension(const std::filesystem::path& path);
+
 // The .infernix and .ninfer artifacts in `artifact_path`'s folder, other than that artifact itself, that open and
 // that `accepts` takes, sorted by path (a continuation part or an unreadable file is skipped). The families' DFlash2
 // companion searches (dflash2_companions_beside, inkling2_dflash2_companions_beside) differ only in `accepts`.
@@ -82,6 +86,10 @@ void report_weights_reused(const EngineOptions& options, const char* prefix, std
 // there). Nothing without a sidecar.
 void report_ablate_sidecar(const EngineOptions& options, const models::AblateSidecarBinding* ablate,
                            const artifact::ArtifactId& loaded);
+
+// The running executable (path, size and time): the build a persisted prefix cache is bound to when the caller gives no
+// HybridContextCacheOptions::persistent_identity (RX-1262). Empty when the file cannot be named.
+[[nodiscard]] std::string process_binary_identity();
 
 // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the startup log states the rule the gate applies.
 void report_ablation_gate(const EngineOptions& options, const artifact::AblateSidecar::Gate& gate);

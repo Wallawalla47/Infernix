@@ -75,6 +75,15 @@ with tempfile.TemporaryDirectory() as name:
     fits = manifest(directory, "fits.json", starts=(496,), forced=16, window=512)
     result = run(directory, "mask", fits, "--out", str(directory / "m"))
     check("leaves no room" not in result.stderr, "a decode start that fits was refused")
+
+    # RX-1358: a start listed twice would be decoded twice under two segment numbers; overlapping starts are fine.
+    twice = manifest(directory, "twice.json", starts=(100, 200, 100), forced=16, window=512)
+    result = run(directory, "mask", twice, "--out", str(directory / "m"))
+    check(result.returncode == 2 and "is listed twice" in result.stderr,
+          f"a repeated decode start was accepted ({result.returncode}: {result.stderr.strip()})")
+    overlapping = manifest(directory, "overlap.json", starts=(100, 108), forced=16, window=512)
+    result = run(directory, "mask", overlapping, "--out", str(directory / "m"))
+    check("is listed twice" not in result.stderr, "overlapping distinct decode starts were refused")
 if failures == 0:
     print("certify corpus checks: all checks passed")
 sys.exit(1 if failures else 0)

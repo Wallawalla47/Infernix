@@ -94,6 +94,18 @@ export function useLive<T>(selector: (live: LiveState) => T): T {
   );
 }
 
+/** A live sample from the stream is the current one, in arrival order: the launcher's clock may have been set back
+ * (RX-878), and a sample stamped before the newest held must still show. Such a sample starts the history afresh, as
+ * the chart's time axis cannot hold both clocks. */
+function appendLiveSample(sample: SystemSample): void {
+  const last = state.history.length > 0 ? state.history[state.history.length - 1].t : -Infinity;
+  if (sample.t > last) {
+    appendSamples([sample]);
+    return;
+  }
+  update({ system: sample, history: [sample] });
+}
+
 /** Takes samples in time order: one older than what the page already holds (a seed read that arrived after live
  * samples) goes in its place, not over the newer ones. */
 function appendSamples(samples: readonly SystemSample[]): void {
@@ -166,6 +178,9 @@ function mergeEvents(base: readonly EventRecord[], records: readonly EventRecord
 let helloCount = 0;
 let eventsSynced = false;
 let streamedEvents: EventRecord[] = [];
+/** Live events of each snapshot topic so far: a snapshot read while one arrived is older than it (RX-727), so the live
+ * value stays. */
+const liveCounts = { metrics: 0, activity: 0, instance: 0 };
 
 function appendEvents(records: readonly EventRecord[]): void {
   if (records.length === 0) return;
@@ -182,6 +197,7 @@ async function seed(qc: QueryClient, hello: number, restarted: boolean): Promise
   const lastSeq = state.logs.length > 0 ? state.logs[state.logs.length - 1].seq : -1;
   // Lines up to the one the user cleared the view at are not read again.
   const after = Math.max(lastSeq, clearedLogSeq);
+  const before = { ...liveCounts };
   const [telemetry, logs, metrics, activity, events] = await Promise.allSettled([
     api.telemetry(),
     after < 0 ? api.logs({ limit: LOG_LIMIT }) : api.logs({ after, limit: LOG_LIMIT }),
@@ -194,8 +210,8 @@ async function seed(qc: QueryClient, hello: number, restarted: boolean): Promise
   if (hello !== helloCount) return;
   if (telemetry.status === "fulfilled") appendSamples(telemetry.value.samples);
   if (logs.status === "fulfilled") appendLogs(logs.value.lines);
-  if (metrics.status === "fulfilled") update({ metrics: metrics.value });
-  if (activity.status === "fulfilled") update({ activity: activity.value });
+  if (metrics.status === "fulfilled" && liveCounts.metrics === before.metrics) update({ metrics: metrics.value });
+  if (activity.status === "fulfilled" && liveCounts.activity === before.activity) update({ activity: activity.value });
   // A failed read keeps the history and what the stream has added to it.
   if (events.status === "fulfilled") update({ eventLog: mergeEvents(events.value.lines, streamedEvents) });
   eventsSynced = true;
@@ -309,12 +325,16 @@ export function startEvents(qc: QueryClient): () => void {
       streamedEvents = [];
       void seed(qc, helloCount, restarted);
     });
-    listen(es, "system", (sample: SystemSample) => appendSamples([sample]));
+    listen(es, "system", (sample: SystemSample) => appendLiveSample(sample));
     listen(es, "instance", (instance: InstanceInfo) => {
+      liveCounts.instance += 1;
       update({ instance });
       patchState(qc, { instance });
     });
-    listen(es, "metrics", (metrics: MetricsSnapshot | null) => update({ metrics }));
+    listen(es, "metrics", (metrics: MetricsSnapshot | null) => {
+      liveCounts.metrics += 1;
+      update({ metrics });
+    });
     listen(es, "log", (payload) => appendLogs(payload.lines));
     listen(es, "eventlog", (payload) => appendEvents(payload.lines));
     listen(es, "logs", (logs: LogPaths) => patchState(qc, { logs }));
@@ -355,16 +375,25 @@ export function startEvents(qc: QueryClient): () => void {
           : old,
       );
     });
-    listen(es, "activity", (activity: Activity) => update({ activity }));
+    listen(es, "activity", (activity: Activity) => {
+      liveCounts.activity += 1;
+      update({ activity });
+    });
     // The launcher dropped events this stream was too slow to take: everything is read again.
     es.addEventListener("gap", () => {
       helloCount += 1;
       eventsSynced = false;
       streamedEvents = [];
+      // The state read belongs to this gap (RX-714): a hello or another gap since supersedes it (it may describe the
+      // launcher a restart replaced), and an instance event since is newer than its instance (RX-727).
+      const generation = helloCount;
+      const instances = liveCounts.instance;
       void api.state().then((launcher) => {
-        update({ launcher, instance: launcher.instance });
-        qc.setQueryData(["state"], launcher);
-        qc.setQueryData(["settings"], launcher.settings);
+        if (generation !== helloCount) return;
+        const current = liveCounts.instance === instances ? launcher : { ...launcher, instance: state.instance ?? launcher.instance };
+        update({ launcher: current, instance: current.instance });
+        qc.setQueryData(["state"], current);
+        qc.setQueryData(["settings"], current.settings);
       }, () => undefined);
       void seed(qc, helloCount, false);
       void qc.invalidateQueries();

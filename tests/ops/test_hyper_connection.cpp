@@ -391,8 +391,15 @@ std::vector<float> repack_and_check(infernix::Weight& w, const std::vector<float
     check(scratch > 0, what + ": repackable");
     if (scratch == 0) { return values; }
     Device s(scratch);
+    const infernix::Weight bf16 = w;
     infernix::ops::hyper_connection_repack_q8(w, s.p, stream);
     t::cuda_check(cudaStreamSynchronize(stream), "repack");
+    // A later reader of the same bytes (a kept Model's next Parameters, RX-1211) describes them as the repack did.
+    const infernix::Weight view = infernix::ops::hyper_connection_q8_view(bf16);
+    check(view.qtype == w.qtype && view.layout == w.layout && view.qdata == w.qdata && view.scales == w.scales &&
+              view.payload_bytes == w.payload_bytes && view.padded_shape[1] == w.padded_shape[1] &&
+              view.scale_nb[1] == w.scale_nb[1] && view.group_size == w.group_size,
+          what + ": the Q8 view of the rewritten bytes is the repack's Weight");
     const int padded = w.padded_shape[1];
     check(w.qtype == infernix::QType::Q8_G32_FP16 && w.layout == infernix::QuantLayout::RowSplit && padded % 128 == 0 &&
               padded >= k && w.scales == static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::size_t>(n) * padded,

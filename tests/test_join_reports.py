@@ -190,7 +190,7 @@ def test_join_warns_when_a_group_pools_runs_that_are_not_the_same_build(tmp_path
 def test_join_reads_an_abba_out_directory_and_pairs_its_blocks(tmp_path, capsys):
     out_dir = tmp_path / "abba-x8"
     out_dir.mkdir()
-    (out_dir / "summary.json").write_text(json.dumps({"noisy": False}), encoding="utf-8")
+    (out_dir / "summary.json").write_text(json.dumps({"noisy": False, "excluded": []}), encoding="utf-8")
     for block, decode in enumerate([100.0, 104.0]):
         (out_dir / f"b{block:02d}-0-base.json").write_text(json.dumps(report(width=8, decode=decode)),
                                                            encoding="utf-8")
@@ -198,7 +198,7 @@ def test_join_reads_an_abba_out_directory_and_pairs_its_blocks(tmp_path, capsys)
                                                           encoding="utf-8")
     other = tmp_path / "abba-x16"
     other.mkdir()
-    (other / "summary.json").write_text(json.dumps({"noisy": False}), encoding="utf-8")
+    (other / "summary.json").write_text(json.dumps({"noisy": False, "excluded": []}), encoding="utf-8")
     for block, decode in enumerate([110.0, 114.0]):
         (other / f"b{block:02d}-0-base.json").write_text(json.dumps(report(width=16, decode=decode)),
                                                          encoding="utf-8")
@@ -272,6 +272,23 @@ def test_join_without_an_inventory_uses_the_summarys_excluded_list_and_ignores_s
                             width=16)
     reports, notes = join_reports.load_runs([("b", second)], ["decode_output_tok_s"], ["warmup"])
     assert [r.path.stem for r in reports] == ["b00-0-new"] and any("b07-0-new" in note for note in notes)
+    capsys.readouterr()
+
+
+def test_join_refuses_a_parseable_summary_that_is_not_an_inventory(tmp_path, capsys):
+    # RX-721: a string "false" is not acceptance, and a summary with neither list decides nothing.
+    tags = {"b00-0-base": 100.0, "b00-1-new": 900.0}
+    for name, summary in (
+            ("string-flag", {"samples": [{"tag": "b00-0-base", "accepted": True},
+                                         {"tag": "b00-1-new", "accepted": "false"}]}),
+            ("no-inventory", {"noisy": False}),
+            ("bad-exclusion", {"excluded": [{"arm": "new", "block": "0"}]})):
+        directory = abba_directory(tmp_path, name, summary, tags)
+        with pytest.raises(SystemExit, match="acceptance inventory is unknown"):
+            join_reports.load_runs([("a", directory)], ["decode_output_tok_s"], ["warmup"])
+        reports, _ = join_reports.load_runs([("a", directory)], ["decode_output_tok_s"], ["warmup"],
+                                            include_rejected=True)
+        assert len(reports) == 2
     capsys.readouterr()
 
 

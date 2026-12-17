@@ -473,6 +473,51 @@ void test_read_ahead(const ExpertStore& store) {
     tier.end_round();
 }
 
+// A read-ahead whose reads failed (a brief I/O fault, RX-976) does not fail the next request naming its records: the
+// failed guesses are dropped and the request reads those records itself, after the drive recovered. The faults are
+// the read queue's issues right after the startup fill's (the first fault issue the fill survives), each record's
+// read and its one retry.
+void test_read_ahead_failure(const ExpertStore& store) {
+    constexpr std::uint32_t kAhead = 6;
+    std::vector<std::uint32_t> layer0(kExperts);
+    for (std::uint32_t k = 0; k < kExperts; ++k) { layer0[k] = k; } // layer 1 (keys 40..79) stays on disk
+    const auto configured = [&](infernix::ops::offloaded_moe::FetchChannel& channel, std::uint64_t first_fault) {
+        auto o                 = options();
+        o.fetch                = &channel;
+        o.ahead_min            = 16;
+        o.ahead                = kAhead;
+        o.io_faults.fail_read  = first_fault;
+        o.io_faults.fail_count = 2 * kAhead;
+        return o;
+    };
+    std::uint64_t first_fault = 0;
+    for (std::uint64_t f = 1; f <= 2 * kExperts + 1 && first_fault == 0; ++f) {
+        infernix::ops::offloaded_moe::FetchChannel channel;
+        HostExpertTier tier(store, configured(channel, f));
+        try {
+            if (tier.prefill(layer0) == kExperts) { first_fault = f; }
+        } catch (const std::runtime_error&) {}
+    }
+    check(first_fault != 0, "read-ahead failure: a fault issue the startup fill survives");
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    HostExpertTier tier(store, configured(channel, first_fault));
+    check(tier.prefill(layer0) == kExperts, "read-ahead failure: the startup fill lands");
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    std::vector<std::int32_t> experts;
+    for (std::int32_t e = 0; e < 20; ++e) { experts.push_back(e); }
+    // Layer 0 from RAM, wide: layer 1's first six records (keys 40..45) are read ahead, and every read fails.
+    check(fetch_all(device, 0, experts), "read-ahead failure: the wide request served from RAM lands");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the failed reads (and retries) complete at once
+    // Layer 1, keys 40..49: the six failed guesses are read again with the four others.
+    experts.resize(10);
+    check(fetch_all(device, 1, experts), "read-ahead failure: a request naming failed guesses lands with its bytes");
+    tier.end_round();
+    tier.begin_round(32);
+    tier.controller().check();
+    tier.end_round();
+}
+
 // Stream slots (Options::stream), lent from the resident slots: lending evicts the lowest-ranked
 // residents; a read lands with the file's bytes whether or not a round is open and whatever the
 // key's RAM state; the slots run out and come back on release; the loan returns them to RAM.
@@ -791,6 +836,21 @@ void test_stripe(const ExpertStore& base) {
         } catch (const infernix::artifact::ArtifactError&) { return true; }
         return false;
     };
+    // RX-1320: a stripe replaced after its header was checked (a refresh renamed over it, every check still passing)
+    // is refused when the tier opens it, not read as tails of the checked one.
+    {
+        const ExpertStore checked = with_stripe(base, read_expert_stripe(path), id);
+        const auto fresh          = infernix::test::unique_temp_path("infernix_host_tier_fresh.stripe");
+        write_stripe(fresh, id, 4096, kRecord);
+        std::filesystem::rename(fresh, path);
+        bool opened = false;
+        try {
+            HostExpertTier tier(checked, options());
+            opened = true;
+        } catch (const std::exception&) {}
+        check(!opened, "stripe: a stripe replaced after its check is refused at open");
+        HostExpertTier again(with_stripe(base, read_expert_stripe(path), id), options());
+    }
     infernix::artifact::ArtifactId other = id;
     other[0] = std::byte{0x7F};
     check(refused([&] { return with_stripe(base, read_expert_stripe(path), other); }), "stripe: another artifact's is refused");
@@ -1479,7 +1539,8 @@ void test_agent_read_edges(const ExpertStore& store) {
             tier.end_round();
         };
         const std::uint32_t keys[] = {61, 62, 63, 64};
-        std::uint64_t reads = 1, tries = 0;
+        // RX-972: the failed read above is counted as a failure, not as a record read (its bytes never landed).
+        std::uint64_t reads = 0, tries = 0;
         bool all = true, ran = false;
         while (!ran && tries < 50) {
             boundary();
@@ -1495,8 +1556,12 @@ void test_agent_read_edges(const ExpertStore& store) {
         }
         // A read's state is published before the agent counts it: boundaries until the count catches up (2 s at most).
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (tier.stats().stream_reads != reads && std::chrono::steady_clock::now() < until) { boundary(); }
+        while ((tier.stats().stream_reads != reads || tier.stats().stream_failures != 1) &&
+               std::chrono::steady_clock::now() < until) {
+            boundary();
+        }
         check(all && tier.stats().stream_reads == reads, "stream edges: the next stream reads land");
+        check(tier.stats().stream_failures == 1, "stream edges: the failed stream read is counted as a failure only");
         std::cout << "stream edges: four neighbouring stream reads " << (ran ? "took a scatter run" : "never took a scatter run")
                   << " after " << tries << " batch(es)\n";
         tier.return_stream();
@@ -2291,6 +2356,7 @@ int main(int argc, char** argv) {
             test_fetch_cancel_report(store);
             test_fetch_round_change_before_poll(store);
             test_read_ahead(store);
+            test_read_ahead_failure(store);
             test_fetch_unpinned(store);
             test_fetch_shared_ticket(store);
         }

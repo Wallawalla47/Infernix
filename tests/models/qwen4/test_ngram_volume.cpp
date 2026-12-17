@@ -101,11 +101,13 @@ std::uint64_t distinct_blocks(const std::vector<std::uint32_t>& rows) {
     return blocks.size();
 }
 
-// A volume header alone (resolve_ngram_volume reads nothing else): rows of `row_bytes`, as the
-// converter lays them out, with `id`, an FP8 scale word (0: none recorded), the row format tag (0: a
-// volume written before the tag) and an NVFP4 multiplier (FP32 bits).
+// A volume's header and its length (resolve_ngram_volume reads nothing else; the blocks stay zero): rows of
+// `row_bytes`, as the converter lays them out, with `id`, an FP8 scale word (0: none recorded), the row format tag
+// (0: a volume written before the tag) and an NVFP4 multiplier (FP32 bits). `missing`: bytes cut from the end (an
+// incomplete copy).
 void write_header(const std::filesystem::path& path, std::uint64_t rows, std::uint32_t row_bytes, std::uint8_t id,
-                  std::uint16_t scale = 0, std::uint16_t tag = 0, std::uint32_t multiplier = 0) {
+                  std::uint16_t scale = 0, std::uint16_t tag = 0, std::uint32_t multiplier = 0,
+                  std::uint64_t missing = 0) {
     std::vector<std::byte> header(4096);
     const std::uint32_t per_block = row_bytes == 0 ? 1 : kBlockBytes / row_bytes; // 0: a corrupt header
     std::memcpy(header.data(), "NINFERNG", 8);
@@ -120,8 +122,12 @@ void write_header(const std::filesystem::path& path, std::uint64_t rows, std::ui
     put<std::uint16_t>(header, 60, scale);
     put<std::uint16_t>(header, 62, tag);
     put<std::uint32_t>(header, 64, multiplier);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    }
+    const std::uint64_t blocks = (rows + per_block - 1) / per_block;
+    if (row_bytes != 0) { std::filesystem::resize_file(path, 4096 + blocks * kBlockBytes - missing); } // 0: corrupt
 }
 
 // resolve_ngram_volume: the artifact's own volume (its format and id) keeps the artifact's table; a
@@ -155,6 +161,10 @@ void test_resolve(const std::filesystem::path& path) {
         ple.table.rows            = rows;
         ple.table.row_bytes       = row_bytes[own];
         ple.table.volume_id.fill(0xAA);
+        {
+            const std::uint32_t per_block = kBlockBytes / row_bytes[own];
+            ple.table.file_bytes          = 4096 + (rows + per_block - 1) / per_block * kBlockBytes;
+        }
         const std::string name = "artifact table " + std::to_string(own) + ": ";
         const auto refused = [&] {
             try {
@@ -163,6 +173,13 @@ void test_resolve(const std::filesystem::path& path) {
             return false;
         };
 
+        // RX-1075: an incomplete copy of the artifact's own volume, or of another, is refused when planning.
+        write_header(path, rows, row_bytes[own], 0xAA, 0, tags[own], multiplier_of(own), 4096);
+        check(refused(), name + "an incomplete copy of the artifact's own volume is refused");
+        write_header(path, rows, row_bytes[own], 0x55, 0, tags[own], multiplier_of(own), 4096);
+        if (formats[own] != q4::NgramRowFormat::Fp8E4m3) {
+            check(refused(), name + "an incomplete copy of another volume is refused");
+        }
         write_header(path, rows, row_bytes[own], 0xAA, 0, tags[own], multiplier_of(own));
         const q4::NgramTableConfig mine = q4::resolve_ngram_volume(path, ple);
         check(mine.format == formats[own] && mine.volume_id == ple.table.volume_id && !mine.fp8_scale &&
@@ -313,6 +330,7 @@ void test_default_sidecar(const std::filesystem::path& path) {
     ple.table.format          = q4::NgramRowFormat::Iq4Nl;
     ple.table.rows            = rows;
     ple.table.row_bytes       = 90;
+    ple.table.file_bytes      = 4096 + (rows + 44) / 45 * kBlockBytes; // 45 rows a block, as config.json gives it
     ple.table.volume_id.fill(0xAA);
     // Refused with a message that names the explicit option; otherwise the message is "".
     const auto refusal = [&] {

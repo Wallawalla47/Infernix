@@ -443,7 +443,9 @@ It consumes bytes already acquired by the CLI or server, decodes images/video fr
 through libjpeg with Pillow's settings, and lossy WebP through FFmpeg's VP8 planes with libwebp's
 fancy upsampling and YUV conversion, so their pixels equal the Hugging Face processor's input;
 lossless WebP and GIF through FFmpeg and PNG through FFmpeg or the Windows build's native decoder,
-also equal to Pillow's; other images and every video through FFmpeg, chroma interpolated bilinearly).
+also equal to Pillow's, except a 16-bit grayscale PNG on FFmpeg, which takes each sample's high byte where
+Pillow and the native decoder saturate it at 255; other images and every video through FFmpeg, chroma
+interpolated bilinearly).
 An image's alpha is dropped, as `load_image` drops it and most engines do (llama.cpp, Ollama,
 LMDeploy, mlx-vlm, TGI; vLLM, SGLang and TensorRT-LLM composite over a background instead); video
 frames with alpha are composited over white. It then resizes to

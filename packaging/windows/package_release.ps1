@@ -43,6 +43,15 @@ function Compress-Directory([string]$directory, [string]$archivePath) {
 }
 function Remove-Tree([string]$path) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force } }
 
+# The machine a PE image is built for (its COFF header's Machine field): 0x8664 is x64.
+function Get-PeMachine([string]$path) {
+    $b = [System.IO.File]::ReadAllBytes($path)
+    if ($b.Length -lt 0x40 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw "$path is not a PE image" }
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ($pe -lt 0 -or $pe + 24 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$path is not a PE image" }
+    return [BitConverter]::ToUInt16($b, $pe + 4)
+}
+
 # The DLLs a PE image imports (its import directory), by name.
 function Get-PeImports([string]$path) {
     $b = [System.IO.File]::ReadAllBytes($path)
@@ -109,6 +118,12 @@ $compiled = [ordered]@{
     'apps\launcher\assets\THIRD_PARTY_LICENSES.txt'               = 'launcher-web-ui-LICENSES.txt'
 }
 
+# A release ships runnable programs: an empty list (or a blank name) would publish the DLLs alone (RX-887).
+if (@($Executables).Count -eq 0 -or @($Executables | Where-Object { -not $_ -or $_ -notlike '*.exe' }).Count -gt 0) {
+    throw "-Executables must name one or more .exe files (given: '$($Executables -join "', '")')"
+}
+# The archive is named windows-x64: everything in it must be built for x64 (RX-885).
+if ($Triplet -notlike 'x64-*') { throw "triplet $Triplet does not build x64 DLLs, which a windows-x64 release ships" }
 foreach ($exe in $Executables) {
     if (-not (Test-Path -LiteralPath "$BuildDir\$exe")) { throw "$BuildDir\$exe not found: build the Release apps first" }
 }
@@ -157,6 +172,7 @@ function Test-Identity([string]$path, [string]$id) {
 $name  = "infernix-$($build -replace '^windows-', '')-windows-x64"
 # Everything is assembled under $work and only moved into $OutDir once both archives are complete.
 $work  = "$OutDir\.publishing-$PID"
+$keepWork = $false
 $stage = "$work\$name"
 Remove-Tree $work
 New-Dir "$stage\licenses"
@@ -203,6 +219,10 @@ foreach ($dll in Get-ChildItem -LiteralPath $BuildDir -Filter '*.dll' -File | Wh
 # (the launcher's libcurl, say) would otherwise leave a release that does not start.
 $system = "$env:SystemRoot\System32"
 foreach ($binary in Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {
+    $machine = Get-PeMachine $binary.FullName
+    if ($machine -ne 0x8664) {
+        throw "$($binary.Name) is built for machine 0x$('{0:X4}' -f $machine), not x64 (0x8664): a windows-x64 release cannot load it"
+    }
     foreach ($import in Get-PeImports $binary.FullName) {
         if ((Test-Path -LiteralPath "$stage\$import") -or $import -like 'api-ms-win-*' -or $import -like 'ext-ms-*' -or
             (Test-Path -LiteralPath "$system\$import")) { continue }
@@ -253,45 +273,55 @@ if ($needed['ffmpeg']) {
         if ($recorded -notcontains "$Triplet/bin/$dllName") { throw "$dllName is not in the installed FFmpeg package ($($list.Name))" }
     }
     $portDir = "$VcpkgRoot\ports\ffmpeg"
-    $portVersion = (Get-Content -Raw -LiteralPath "$portDir\vcpkg.json" | ConvertFrom-Json).version
+    # The port, its build record and the source archive are copied into the source stage first and checked there:
+    # a dependency repair between a check and the copy cannot put unchecked bytes into the archive (RX-800).
+    $sourceStage = "$work\$sourceName"
+    $stagedPort = "$sourceStage\vcpkg-port"
+    New-Dir $stagedPort
+    $portFiles = @(Get-ChildItem -LiteralPath $portDir -File | ForEach-Object { $_.Name })
+    foreach ($file in $portFiles) { Copy-To "$portDir\$file" $stagedPort }
+    if ($portFiles -notcontains 'vcpkg.json') { throw "the vcpkg ffmpeg port lacks vcpkg.json, which built the installed FFmpeg" }
+    $portVersion = (Get-Content -Raw -LiteralPath "$stagedPort\vcpkg.json" | ConvertFrom-Json).version
     if ($portVersion -ne $version) { throw "the vcpkg ffmpeg port is $portVersion but $version is installed" }
     # vcpkg recorded the SHA-256 of every port file when it built the package: the port to publish must be that one.
     $abiFile = "$installed\share\ffmpeg\vcpkg_abi_info.txt"
     if (-not (Test-Path -LiteralPath $abiFile)) { throw "no vcpkg build record at ${abiFile}: reinstall ffmpeg" }
+    if ($portFiles -contains 'vcpkg_abi_info.txt') { throw "the vcpkg ffmpeg port holds a vcpkg_abi_info.txt of its own" }
+    Copy-To $abiFile $stagedPort 'vcpkg_abi_info.txt'
     $abi = @{}
-    foreach ($line in Get-Content -LiteralPath $abiFile) {
+    foreach ($line in Get-Content -LiteralPath "$stagedPort\vcpkg_abi_info.txt") {
         $field = $line.Trim() -split ' ', 2
         if ($field.Count -eq 2) { $abi[$field[0]] = $field[1].Trim() }
     }
     # The files the port is made of: the build recipe and manifest, every patch the build recorded, and whatever else
     # the port directory holds (each of those must match its recorded hash).
     foreach ($required in 'portfile.cmake', 'vcpkg.json') {
-        if (-not (Test-Path -LiteralPath "$portDir\$required")) { throw "the vcpkg ffmpeg port lacks $required, which built the installed FFmpeg" }
+        if ($portFiles -notcontains $required) { throw "the vcpkg ffmpeg port lacks $required, which built the installed FFmpeg" }
         if (-not $abi.ContainsKey($required)) { throw "the vcpkg build record lacks ${required}: reinstall ffmpeg" }
     }
-    foreach ($file in Get-ChildItem -LiteralPath $portDir -File) {
-        if ($abi[$file.Name] -ne (Get-Sha256 $file.FullName).ToLower()) {
-            throw "the vcpkg ffmpeg port file $($file.Name) is not the one that built the installed FFmpeg: reinstall ffmpeg"
+    foreach ($file in $portFiles) {
+        if ($abi[$file] -ne (Get-Sha256 "$stagedPort\$file").ToLower()) {
+            throw "the vcpkg ffmpeg port file $file is not the one that built the installed FFmpeg: reinstall ffmpeg"
         }
     }
     foreach ($patch in $abi.Keys | Where-Object { $_ -like '*.patch' }) {
-        if (-not (Test-Path -LiteralPath "$portDir\$patch")) { throw "the vcpkg ffmpeg port lacks $patch, which built the installed FFmpeg" }
+        if ($portFiles -notcontains $patch) { throw "the vcpkg ffmpeg port lacks $patch, which built the installed FFmpeg" }
     }
-    # The source release the port downloads: its portfile names the SHA-512 of that archive, which the cached copy
+    # The source release the port downloads: its portfile names the SHA-512 of that archive, which the staged copy
     # must have (a partial or replaced download can still carry the right name).
-    if ((Get-Content -Raw -LiteralPath "$portDir\portfile.cmake") -notmatch '(?m)^\s*SHA512\s+([0-9a-fA-F]{128})\s*$') {
+    if ((Get-Content -Raw -LiteralPath "$stagedPort\portfile.cmake") -notmatch '(?m)^\s*SHA512\s+([0-9a-fA-F]{128})\s*$') {
         throw 'the vcpkg ffmpeg portfile records no source SHA512'
     }
     $sourceSha = $Matches[1].ToLower()
-    $tarball = Get-ChildItem -LiteralPath "$VcpkgRoot\downloads" -Filter "ffmpeg-ffmpeg-n$version.tar.*" -File -ErrorAction SilentlyContinue |
-        Where-Object { (Get-FileHash -Algorithm SHA512 -LiteralPath $_.FullName).Hash.ToLower() -eq $sourceSha } | Select-Object -First 1
+    $tarball = $null
+    foreach ($candidate in Get-ChildItem -LiteralPath "$VcpkgRoot\downloads" -Filter "ffmpeg-ffmpeg-n$version.tar.*" -File -ErrorAction SilentlyContinue) {
+        Copy-To $candidate.FullName $sourceStage
+        $staged = "$sourceStage\$($candidate.Name)"
+        if ((Get-FileHash -Algorithm SHA512 -LiteralPath $staged).Hash.ToLower() -eq $sourceSha) { $tarball = $staged; break }
+        Remove-Item -LiteralPath $staged -Force
+    }
     if (-not $tarball) { throw "no FFmpeg $version source with the port's SHA512 in $VcpkgRoot\downloads: run vcpkg install ffmpeg again" }
-    $sourceStage = "$work\$sourceName"
-    New-Dir "$sourceStage\vcpkg-port"
-    Copy-To $tarball.FullName $sourceStage
-    foreach ($file in Get-ChildItem -LiteralPath $portDir -File) { Copy-To $file.FullName "$sourceStage\vcpkg-port" }
     Copy-To "$installed\share\ffmpeg\copyright" $sourceStage 'LICENSE.txt'
-    Copy-To $abiFile "$sourceStage\vcpkg-port" 'vcpkg_abi_info.txt'
     $sourceZip = "$work\$sourceName.zip"
     Compress-Directory $sourceStage $sourceZip
     $outputs += $sourceZip
@@ -308,31 +338,66 @@ foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
 
 # Publish: both archives are complete, so replace the earlier release's. Each earlier file is set aside first and
 # put back if any archive cannot be placed, so the binaries and their source are never left from different releases.
-$replaced = @()
+# One packager publishes into a directory at a time (RX-763): two runs interleaving their replacements could leave one
+# run's binaries beside the other's source. The lock file goes when its handle closes.
 try {
+    $lock = [System.IO.FileStream]::new("$OutDir\.publishing.lock", [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose)
+}
+catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+    throw "another packager is publishing into ${OutDir}: package again once it has finished"
+}
+try {
+    # Only a file is set aside: a directory of that name is not an earlier release (RX-886).
     foreach ($output in $outputs) {
         $destination = "$OutDir\$(Split-Path -Leaf $output)"
-        $backup = $null
-        if (Test-Path -LiteralPath $destination) {
-            $backup = "$work\replaced-$(Split-Path -Leaf $output)"
-            Move-Item -LiteralPath $destination -Destination $backup
+        if ((Test-Path -LiteralPath $destination) -and -not (Test-Path -LiteralPath $destination -PathType Leaf)) {
+            throw "$destination is not a file: move it away, then package again"
         }
-        $replaced += ,@($destination, $backup)
-        Move-Item -LiteralPath $output -Destination $destination
+    }
+    $replaced = @()
+    try {
+        foreach ($output in $outputs) {
+            $destination = "$OutDir\$(Split-Path -Leaf $output)"
+            $backup = $null
+            if (Test-Path -LiteralPath $destination) {
+                $backup = "$work\replaced-$(Split-Path -Leaf $output)"
+                Move-Item -LiteralPath $destination -Destination $backup
+            }
+            $replaced += ,@($destination, $backup)
+            Move-Item -LiteralPath $output -Destination $destination
+        }
+    }
+    catch {
+        $failure = $_
+        # Every entry is restored on its own: one that cannot be does not stop the others, and an earlier file not
+        # put back stays where it was set aside, which the cleanup below then keeps (RX-712).
+        $unrecovered = @()
+        for ($i = $replaced.Count - 1; $i -ge 0; $i--) {
+            $destination, $backup = $replaced[$i]
+            try {
+                if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }
+                if ($backup -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $destination }
+            }
+            catch {
+                $entry = if ($backup -and (Test-Path -LiteralPath $backup)) { "$destination (its earlier file is $backup)" }
+                         else { "$destination (holds this run's archive)" }
+                $unrecovered += $entry
+            }
+        }
+        if ($unrecovered.Count -gt 0) {
+            $keepWork = $true
+            throw "publishing failed ($failure), and the earlier release could not be fully restored: $($unrecovered -join '; ')"
+        }
+        throw $failure
     }
 }
-catch {
-    $failure = $_
-    for ($i = $replaced.Count - 1; $i -ge 0; $i--) {
-        $destination, $backup = $replaced[$i]
-        if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }
-        if ($backup -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $destination }
-    }
-    throw $failure
+finally {
+    $lock.Dispose()
 }
 if ($sourceZip) { "FFmpeg source: $OutDir\$(Split-Path -Leaf $sourceZip)" }
 "Release: $OutDir\$name.zip"
 }
 finally {
-    Remove-Tree $work
+    if (-not $keepWork) { Remove-Tree $work }
 }
