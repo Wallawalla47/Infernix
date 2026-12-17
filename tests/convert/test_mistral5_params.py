@@ -32,7 +32,7 @@ def test_published_pattern_blocks():
 
 def test_text_config_carries_params_verbatim():
     config = text_config(PARAMS)
-    assert config["architectures"] == ["Mistral5ForCausalLM"] and config["params"] == PARAMS
+    assert config["architectures"] == ["MistralLarge5ForCausalLM"] and config["params"] == PARAMS
 
 
 def test_detection(tmp_path):

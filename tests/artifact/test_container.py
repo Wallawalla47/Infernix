@@ -204,7 +204,7 @@ def _load_forms(path: Path) -> dict:
         TensorSpec("w_scale", (2, 2), "bf16", "contiguous_le_v1"),
         TensorSpec("f", (2, 64), "fp32", "contiguous_le_v1"),
     ]
-    components = {"text": {"config": {"architectures": ["Mistral5ForCausalLM"], "hidden_size": 64}}}
+    components = {"text": {"config": {"architectures": ["MistralLarge5ForCausalLM"], "hidden_size": 64}}}
     bindings = {"text/weight": {"object": "w"}, "text/float": {"object": "f"},
                 "text/half": {"parts": [{"object": "w", "range": [64, 128]}]}}
     uses = [{"parameter": "text/weight", "input": "text/input", "activation_policy": "A16Only",

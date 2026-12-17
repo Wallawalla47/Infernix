@@ -105,7 +105,7 @@ def test_every_word_converts_and_every_use_declares_its_load_forms(tmp_path):
     with Artifact(out) as artifact:
         directory = artifact.directory
         config = directory.components["text"]["config"]
-        assert config["architectures"] == ["Mistral5ForCausalLM"] and config["params"] == params
+        assert config["architectures"] == ["MistralLarge5ForCausalLM"] and config["params"] == params
         tekken = directory.components["text"]["resources"]["tekken.json"]
         assert json.loads(artifact.read_object(tekken))["config"]["default_vocab_size"] == 64
         uses = {use["parameter"]: use for use in directory.uses}
@@ -188,7 +188,7 @@ def test_the_mtp_converts_to_its_drafting_forms(tmp_path):
     assert result["mtp_drafting"] == 11 + 8 and "mtp" not in result["unconverted"]
     with Artifact(out) as artifact:
         directory = artifact.directory
-        assert directory.components["mtp"]["config"] == {"architectures": ["Mistral5MTP"]}
+        assert directory.components["mtp"]["config"] == {"architectures": ["MistralLarge5MTP"]}
         formats = {name: {artifact.object(p["object"]).format for p in b.get("parts", [b])}
                    for name, b in directory.bindings.items() if name.startswith("mtp/")}
         assert formats["mtp/stem"] == {"q8_g32_fp16"} and formats["mtp/moe/experts/3/down"] == {"q2_g64_fp16"}

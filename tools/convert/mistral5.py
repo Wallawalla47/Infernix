@@ -31,8 +31,8 @@ from .model import Model, Parameter
 from .sources.logical import LogicalSource
 from .sources.safetensors import SafetensorsSource, tensor_source
 
-ARCHITECTURE = "Mistral5ForCausalLM"
-MTP_ARCHITECTURE = "Mistral5MTP"
+ARCHITECTURE = "MistralLarge5ForCausalLM"
+MTP_ARCHITECTURE = "MistralLarge5MTP"
 PARAMS = "params.json"
 TOKENIZER = "tekken.json"
 MIXERS = {"M": "gdp", "*": "sparse_mqa"}
@@ -183,7 +183,7 @@ def validate_params(params: Mapping) -> list[Block]:
 def text_config(params: Mapping) -> dict:
     """The text component's config: params.json verbatim, read by the C++ family (design §5.1)."""
     validate_params(params)
-    return {"architectures": [ARCHITECTURE], "model_type": "mistral5", "params": dict(params)}
+    return {"architectures": [ARCHITECTURE], "model_type": "mistral_large5", "params": dict(params)}
 
 
 # ---------------------------------------------------------------------------- logical parameters

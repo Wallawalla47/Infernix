@@ -259,6 +259,13 @@ def verify(model: Path, artifact_path: Path) -> dict:
         text = directory.components["text"]
         if text["config"].get("params") != params:
             raise AssertionError("the text config does not carry params.json")
+        # The reference's own names (owner decision O1).
+        if (text["config"].get("architectures"), text["config"].get("model_type")) != (
+                ["MistralLarge5ForCausalLM"], "mistral_large5"):
+            raise AssertionError("the text config does not name MistralLarge5ForCausalLM / mistral_large5")
+        if "mtp" in directory.components and \
+                directory.components["mtp"]["config"].get("architectures") != ["MistralLarge5MTP"]:
+            raise AssertionError("the mtp config does not name MistralLarge5MTP")
         if artifact.read_object(text["resources"]["tekken.json"]) != (model / "tekken.json").read_bytes():
             raise AssertionError("tekken.json differs from the checkpoint's")
         for name in sorted(directory.bindings):
