@@ -124,13 +124,30 @@ def test_every_word_converts_and_every_use_declares_its_load_forms(tmp_path):
                 assert torch.equal(words["down_scales"][expert], tensors[prefix + "w2.weight_scale"])
 
 
-def test_a_scale_that_is_not_a_power_of_two_is_refused(tmp_path):
+@pytest.mark.parametrize("value", [
+    0.75,                       # a mantissa
+    -0.0078125,                 # a negative power of two: the sign bit
+    0.0,                        # zero
+    float(2.0 ** -125),         # UE8M0 word 2, below 3
+    float(2.0 ** 120),          # UE8M0 word 247, above 246
+    float("inf"),
+])
+def test_a_scale_that_is_not_an_admissible_power_of_two_is_refused(tmp_path, value):
     def break_scale(tensors):
         name = next(k for k in tensors if k.endswith("attention.wq.qscale_weight"))
-        tensors[name][0, 0] = 0.75
+        tensors[name][0, 0] = value
 
     with pytest.raises(ValueError, match="power of two"):
         _convert(tmp_path, scale=break_scale)
+
+
+@pytest.mark.parametrize("exponent", [-124, 119])  # UE8M0 words 3 and 246, the admissible ends
+def test_scales_at_the_ends_of_the_range_convert(tmp_path, exponent):
+    def edge_scale(tensors):
+        name = next(k for k in tensors if k.endswith("attention.wq.qscale_weight"))
+        tensors[name][0, 0] = float(2.0 ** exponent)
+
+    _convert(tmp_path, scale=edge_scale)
 
 
 def test_other_options_are_refused_until_built(tmp_path):
