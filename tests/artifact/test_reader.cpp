@@ -200,6 +200,33 @@ void geometry_and_views() {
     rejects<std::invalid_argument>(
         [&] { (void)weight_geometry(QType::FP8_E4M3FN_B128, QuantLayout::Mxfp8ExpertRg16, std::array<std::uint64_t, 3>{2, 256, 128}); },
         "MXFP8 expert bank layout accepted another format");
+
+    // MXFP4 banks (mxfp4_expert_rg16_v1): Mistral 5's ungated latent experts, sizes equal tools/artifact/layouts.py's
+    // mxfp4_expert_geometry (tests/artifact/test_mxfp4_expert.py: 3,342,336-byte records, already 4 KiB multiples),
+    // and a small bank whose record is padded.
+    const auto fp4_bank = weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Mxfp4ExpertRg16,
+                                          std::array<std::uint64_t, 3>{512, 768, 4096});
+    require(fp4_bank.record_bytes == 3342336 && fp4_bank.record_stride == 3342336 &&
+                fp4_bank.bytes == 512ULL * 3342336 && fp4_bank.alignment == 4096 && fp4_bank.scale_bytes == 0 &&
+                fp4_bank.group_size == 32,
+            "MXFP4 expert bank size differs from the Python layout");
+    const auto small_fp4 = weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Mxfp4ExpertRg16,
+                                           std::array<std::uint64_t, 3>{3, 64, 96});
+    require(small_fp4.record_bytes == 6528 && small_fp4.record_stride == 8192 && small_fp4.bytes == 3ULL * 8192,
+            "a padded MXFP4 expert record differs from the Python layout");
+    std::vector<std::byte> fp4_bytes(fp4_bank.bytes);
+    const auto fp4_planes = expert_bank_planes(WeightParent{fp4_bank, fp4_bytes.data()});
+    require(fp4_planes.experts == 512 && fp4_planes.hidden == 768 && fp4_planes.intermediate == 4096 &&
+                fp4_planes.gate_up_bytes == 1671168 && fp4_planes.record_stride == 3342336 &&
+                fp4_planes.multipliers == nullptr && fp4_planes.gate_up_format == QType::MXFP4_E2M1_G32_E8M0 &&
+                fp4_planes.down_format == QType::MXFP4_E2M1_G32_E8M0,
+            "MXFP4 expert bank planes lost their geometry");
+    rejects<std::invalid_argument>(
+        [&] { (void)weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Mxfp4ExpertRg16, std::array<std::uint64_t, 3>{2, 48, 64}); },
+        "MXFP4 expert bank accepted a partial 32-element block");
+    rejects<std::invalid_argument>(
+        [&] { (void)weight_geometry(QType::FP8_E4M3FN_G32_E8M0, QuantLayout::Mxfp4ExpertRg16, std::array<std::uint64_t, 3>{2, 256, 128}); },
+        "MXFP4 expert bank layout accepted another format");
 }
 
 void invalid_directories() {

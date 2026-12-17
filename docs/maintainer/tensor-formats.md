@@ -1,6 +1,6 @@
 # Infernix Persistent Tensor Numeric Formats
 
-This reference defines the twenty-two persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the twenty-seven persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -34,6 +34,7 @@ The block-scaled floating-point weight formats are:
 |---|---|---:|---|---|
 | `nvfp4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor |
 | `nvfp4_mul` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight multiplier |
+| `mxfp4_e2m1_g32_e8m0` | E2M1, 4 bits/weight | 32 | one UE8M0 power of two/group (Section 3.9, MXFP4) | none |
 
 The scaled FP8 weight formats are:
 
@@ -429,6 +430,27 @@ that partial times the group's power of two (exact) to the row; the tensor-core 
 widened BF16 code pair by its power of two (exact) before a BF16 MMA with FP32 accumulation. A
 small MXFP8 projection may instead be stored as its exact BF16 values (`bf16`), which no format
 change rounds.
+
+### 3.9 `mxfp4_e2m1_g32_e8m0`
+
+OCP MXFP4 weights as Mistral stores Mistral 5's routed experts (`experts.N.w1.weight` / `w2.weight` U8 `[N, K/2]`,
+`weight_scale` U8 `[N, K/32]`), kept verbatim. A matrix `[N, K]` (`K` a multiple of 32) has one E2M1 code per weight,
+two a byte with the even K element in the low nibble, and one UE8M0 word per 32 consecutive K elements of a row:
+
+```text
+W[n,k] = decode_e2m1(c[n,k]) * 2^(e[n, floor(k/32)] - 127)
+```
+
+Every nibble is a value (E2M1 has no NaN or infinity; `0x8` is negative zero). A scale word must satisfy
+`3 <= e <= 246`, the range `fp8_e4m3fn_g32_e8m0` uses: every weight is then an exact, normal binary32 value (the
+smallest nonzero magnitude is `0.5 * 2^-124 = 2^-125`, the largest `6 * 2^119`), and its product with a BF16
+activation is exact in binary64. [`tools/artifact/codecs/mxfp4_expert.py`](../../tools/artifact/codecs/mxfp4_expert.py)
+holds the exact decoder and validator.
+
+The only producer is the Mistral 5 converter's import of the checkpoint's words; the only layout is
+`mxfp4_expert_rg16_v1` ([storage layouts §9.2](storage-layouts.md#92-mxfp4_expert_rg16_v1)), whose units re-pair the
+nibbles in `nvfp4_expert_rg16_v1`'s quad order. The converter refuses a row whose live scale words span more
+than 90 binades, the most the exact A16 expert route's int128 sums hold ([design](mistral5_nano-design.md) §9.8).
 
 ## 4. Grouped signed-integer tensor model
 

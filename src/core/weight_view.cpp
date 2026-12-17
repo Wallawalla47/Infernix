@@ -152,6 +152,24 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.bytes              = out.code_bytes;
         return out;
     }
+    if (layout == QuantLayout::Mxfp4ExpertRg16) {
+        if (format != QType::MXFP4_E2M1_G32_E8M0 || shape.size() != 3 || shape[1] % 32 || shape[2] % 32) {
+            throw std::invalid_argument(
+                "mxfp4_expert_rg16_v1 requires mxfp4_e2m1_g32_e8m0 [experts, hidden, intermediate] with hidden and "
+                "intermediate divisible by 32");
+        }
+        constexpr std::uint64_t kUnit = 272;
+        const auto experts = shape[0], hidden = shape[1], inter = shape[2];
+        const auto up      = mul(mul(inter / 16, hidden / 32), kUnit);
+        out.group_size     = 32;
+        out.alignment      = 4096;
+        out.record_bytes   = add(up, mul(mul(hidden / 16, inter / 32), kUnit));
+        out.record_stride  = aligned(out.record_bytes, 4096);
+        out.code_bytes     = mul(experts, out.record_stride);
+        out.scale_offset   = out.code_bytes;
+        out.bytes          = out.code_bytes;
+        return out;
+    }
     if (is_ggml_expert_layout(layout)) {
         const QType down = ggml_expert_down_format(layout);
         if (!is_ggml_expert_gate_up(format) || shape.size() != 3 || shape[1] % ggml_block_elems(format) ||
@@ -571,6 +589,18 @@ ExpertBankPlanes expert_bank_layout(const WeightGeometry& g, const float* multip
         out.gate_up_format = g.format;
         out.down_format    = g.format;
         out.gate_up_bytes  = 2ULL * out.intermediate / 16 * (out.hidden / 32) * 528;
+        return out;
+    }
+    if (g.layout == QuantLayout::Mxfp4ExpertRg16) { // ungated: gate_up_bytes is the up matrix alone
+        ExpertBankPlanes out;
+        out.record_bytes   = g.record_bytes;
+        out.record_stride  = g.record_stride;
+        out.experts        = static_cast<std::uint32_t>(dimension(g.shape[0]));
+        out.hidden         = static_cast<std::uint32_t>(dimension(g.shape[1]));
+        out.intermediate   = static_cast<std::uint32_t>(dimension(g.shape[2]));
+        out.gate_up_format = g.format;
+        out.down_format    = g.format;
+        out.gate_up_bytes  = static_cast<std::uint64_t>(out.intermediate) / 16 * (out.hidden / 32) * 272;
         return out;
     }
     if (g.layout != QuantLayout::ExpertRg16) {

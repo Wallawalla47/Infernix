@@ -90,6 +90,16 @@ class Fp8GroupFormat:
     group: int
 
 
+@dataclass(frozen=True, slots=True)
+class Fp4GroupFormat:
+    """E2M1 weights with one UE8M0 power-of-two scale per ``group`` K-axis elements of a row (OCP MXFP4, as
+    Mistral 5 stores its routed experts; tools/artifact/codecs/mxfp4_expert.py holds the exact decoder):
+    ``W[n, k] = e2m1(c[n, k]) * 2^(e[n, k // group] - 127)``, two codes a byte, the even element in the low nibble."""
+
+    name: str
+    group: int
+
+
 NumericFormat: TypeAlias = (
     DirectFormat
     | QuantFormat
@@ -99,6 +109,7 @@ NumericFormat: TypeAlias = (
     | GgmlFormat
     | Fp8BlockFormat
     | Fp8GroupFormat
+    | Fp4GroupFormat
 )
 
 
@@ -132,6 +143,7 @@ GGML_IQ4_XS = GgmlFormat("ggml_iq4_xs", 256, 136)
 GGML_IQ4_NL = GgmlFormat("ggml_iq4_nl", 32, 18)
 FP8_E4M3FN_B128 = Fp8BlockFormat("fp8_e4m3fn_b128", 128)
 FP8_E4M3FN_G32_E8M0 = Fp8GroupFormat("fp8_e4m3fn_g32_e8m0", 32)
+MXFP4_E2M1_G32_E8M0 = Fp4GroupFormat("mxfp4_e2m1_g32_e8m0", 32)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
@@ -154,6 +166,7 @@ GGML_FORMATS = MappingProxyType(
 )
 FP8_BLOCK_FORMATS = MappingProxyType({FP8_E4M3FN_B128.name: FP8_E4M3FN_B128})
 FP8_GROUP_FORMATS = MappingProxyType({FP8_E4M3FN_G32_E8M0.name: FP8_E4M3FN_G32_E8M0})
+FP4_GROUP_FORMATS = MappingProxyType({MXFP4_E2M1_G32_E8M0.name: MXFP4_E2M1_G32_E8M0})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -164,6 +177,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **GGML_FORMATS,
         **FP8_BLOCK_FORMATS,
         **FP8_GROUP_FORMATS,
+        **FP4_GROUP_FORMATS,
     }
 )
 
@@ -259,6 +273,7 @@ __all__ = [
     "NVFP4_MUL",
     "FP8_E4M3FN_B128",
     "FP8_E4M3FN_G32_E8M0",
+    "MXFP4_E2M1_G32_E8M0",
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
@@ -267,10 +282,12 @@ __all__ = [
     "GGML_FORMATS",
     "FP8_BLOCK_FORMATS",
     "FP8_GROUP_FORMATS",
+    "FP4_GROUP_FORMATS",
     "NUMERIC_FORMATS",
     "GgmlFormat",
     "Fp8BlockFormat",
     "Fp8GroupFormat",
+    "Fp4GroupFormat",
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",
