@@ -4,9 +4,23 @@
 
 #include <httplib.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <fstream>
+#include <system_error>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace infernix::launcher {
 namespace {
@@ -26,7 +40,124 @@ std::optional<std::uint64_t> progress_counter(const Json& metrics) {
     return sum;
 }
 
+// A file opened for reading, with its identity (volume and file id) and size from the same handle.
+class OpenedLog {
+public:
+    explicit OpenedLog(const std::filesystem::path& file) {
+#ifdef _WIN32
+        handle_ = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            error_ = std::system_category().message(static_cast<int>(GetLastError()));
+            return;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle_, &info)) {
+            error_ = std::system_category().message(static_cast<int>(GetLastError()));
+            return;
+        }
+        identity_ = std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(info.nFileIndexHigh) + ":" +
+                    std::to_string(info.nFileIndexLow);
+        size_ = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+#else
+        fd_ = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            error_ = std::generic_category().message(errno);
+            return;
+        }
+        struct stat status {};
+        if (::fstat(fd_, &status) != 0) {
+            error_ = std::generic_category().message(errno);
+            return;
+        }
+        identity_ = std::to_string(status.st_dev) + ":" + std::to_string(status.st_ino);
+        size_     = static_cast<std::uint64_t>(status.st_size);
+#endif
+    }
+    ~OpenedLog() {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) { CloseHandle(handle_); }
+#else
+        if (fd_ >= 0) { ::close(fd_); }
+#endif
+    }
+    OpenedLog(const OpenedLog&)            = delete;
+    OpenedLog& operator=(const OpenedLog&) = delete;
+
+    [[nodiscard]] const std::optional<std::string>& error() const { return error_; }
+    [[nodiscard]] const std::string& identity() const { return identity_; }
+    [[nodiscard]] std::uint64_t size() const { return size_; }
+
+    // Up to `count` bytes from `offset` (fewer at the end of the file or on a read error).
+    [[nodiscard]] std::string read(std::uint64_t offset, std::size_t count) const {
+        std::string out(count, '\0');
+        std::size_t got = 0;
+#ifdef _WIN32
+        while (got < count) {
+            OVERLAPPED at{};
+            const std::uint64_t where = offset + got;
+            at.Offset                 = static_cast<DWORD>(where & 0xFFFFFFFFULL);
+            at.OffsetHigh             = static_cast<DWORD>(where >> 32);
+            DWORD read                = 0;
+            const DWORD ask = static_cast<DWORD>(std::min<std::size_t>(count - got, 1U << 30));
+            if (!ReadFile(handle_, out.data() + got, ask, &read, &at) || read == 0) { break; }
+            got += read;
+        }
+#else
+        while (got < count) {
+            const ssize_t read = ::pread(fd_, out.data() + got, count - got, static_cast<off_t>(offset + got));
+            if (read < 0 && errno == EINTR) { continue; }
+            if (read <= 0) { break; }
+            got += static_cast<std::size_t>(read);
+        }
+#endif
+        out.resize(got);
+        return out;
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+    std::optional<std::string> error_;
+    std::string identity_;
+    std::uint64_t size_ = 0;
+};
+
 } // namespace
+
+LogFollowRead follow_log_file(const std::filesystem::path& file, LogFollowState& state, std::uint64_t backfill) {
+    LogFollowRead result;
+    const OpenedLog log(file);
+    if (log.error()) {
+        result.error = *log.error();
+        return result;
+    }
+    const std::uint64_t size = log.size();
+    bool skip_partial        = false;
+    if (!state.started) {
+        state.started  = true;
+        state.identity = log.identity();
+        state.offset   = size > backfill ? size - backfill : 0;
+        skip_partial   = state.offset > 0;
+    } else if (log.identity() != state.identity || size < state.offset) {
+        // Another file under the name (rotated, at any size) or this one truncated: read from its start.
+        state.identity   = log.identity();
+        state.offset     = 0;
+        result.restarted = true;
+    }
+    if (size == state.offset) { return result; }
+    std::string chunk = log.read(state.offset, static_cast<std::size_t>(std::min<std::uint64_t>(size - state.offset, 1 << 20)));
+    state.offset += chunk.size();
+    if (skip_partial) {
+        const std::size_t line_end = chunk.find('\n');
+        chunk.erase(0, line_end == std::string::npos ? chunk.size() : line_end + 1);
+    }
+    result.text = std::move(chunk);
+    return result;
+}
 
 std::string exit_status_meaning(int code, bool serving) {
     // infernix-serve's own exit statuses first. Status 1 is its startup failure; a server ended while
@@ -328,49 +459,24 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
     const std::string where = "127.0.0.1:" + std::to_string(port);
     using Clock = std::chrono::steady_clock;
 
-    // Its log file from its last 256 KiB on (whole lines), then what it appends; a truncated or rotated file is read
-    // again from its start.
+    // Its log file from its last 256 KiB on (whole lines), then what it appends; a truncated file, or another file
+    // renamed over it (at any size), is read again from its start (follow_log_file, DR-309).
     constexpr std::uint64_t kLogBackfill = 256 << 10;
-    std::uint64_t log_offset             = 0;
-    bool log_started                     = false;
-    bool log_reported                    = false;
+    LogFollowState log_state;
+    bool log_reported = false;
     const auto follow_log = [&] {
         if (log_file.empty()) { return; }
-        std::error_code error;
-        const std::uint64_t size = std::filesystem::file_size(log_file, error);
-        if (error) {
+        const LogFollowRead read = follow_log_file(log_file, log_state, kLogBackfill);
+        if (read.error) {
             if (!log_reported) {
                 log_reported = true;
-                logs_.add(instance, "warn", "launcher", "cannot read " + path_utf8(log_file) + ": " + error.message());
+                logs_.add(instance, "warn", "launcher", "cannot read " + path_utf8(log_file) + ": " + *read.error);
             }
             return;
         }
-        bool skip_partial = false;
-        if (!log_started) {
-            log_started  = true;
-            log_offset   = size > kLogBackfill ? size - kLogBackfill : 0;
-            skip_partial = log_offset > 0;
-        }
-        if (size < log_offset) {
-            // Truncated or replaced by a shorter file: read again from its start, and an unfinished line of the old
-            // content is not joined to the new file's first record.
-            logs_.settle_partial();
-            log_offset = 0;
-        }
-        if (size == log_offset) { return; }
-        std::ifstream in(log_file, std::ios::binary);
-        if (!in) { return; }
-        in.seekg(static_cast<std::streamoff>(log_offset));
-        std::string chunk(static_cast<std::size_t>(std::min<std::uint64_t>(size - log_offset, 1 << 20)), '\0');
-        in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-        chunk.resize(static_cast<std::size_t>(in.gcount()));
-        log_offset += chunk.size();
-        std::string_view text = chunk;
-        if (skip_partial) {
-            const std::size_t line_end = text.find('\n');
-            text = line_end == std::string_view::npos ? std::string_view() : text.substr(line_end + 1);
-        }
-        if (!text.empty()) { logs_.append_output(instance, text); }
+        // An unfinished line of the old content is not joined to the new file's first record.
+        if (read.restarted) { logs_.settle_partial(); }
+        if (!read.text.empty()) { logs_.append_output(instance, read.text); }
     };
 
     bool ready = false;

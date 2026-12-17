@@ -108,6 +108,7 @@ struct Sample {
     std::uint64_t id = 0;
     double time      = 0;
     std::string label;
+    std::string proxy_id; // X-Infernix-Proxy-Id, as infernix-serve reports it
     std::string protocol;
     double ttft_s          = 0;
     std::uint64_t prompt   = 0;
@@ -130,6 +131,7 @@ struct Sample {
 struct Active {
     std::uint64_t id = 0;
     std::string label;
+    std::string proxy_id;
     std::string protocol;
     std::string phase = "prefill";
     std::uint64_t prompt = 0, cached = 0, processed = 0, output = 0;
@@ -294,6 +296,7 @@ Json metrics_json() {
     for (const auto& [id, request] : g_state.active) {
         active.push_back({{"id", id},
                           {"label", request.label.empty() ? Json(nullptr) : Json(request.label)},
+                          {"proxy_id", request.proxy_id.empty() ? Json(nullptr) : Json(request.proxy_id)},
                           {"protocol", metrics_protocol(request.protocol)},
                           {"phase", request.phase},
                           {"prompt_tokens", request.prompt},
@@ -311,6 +314,7 @@ Json metrics_json() {
                         {"protocol", metrics_protocol(it->protocol)},
                         {"finish", "stop_token"}, // as infernix-serve's finish_reason_name
                         {"label", it->label.empty() ? Json(nullptr) : Json(it->label)},
+                        {"proxy_id", it->proxy_id.empty() ? Json(nullptr) : Json(it->proxy_id)},
                         {"prompt_tokens", it->prompt},
                         {"reused", it->cached},
                         {"prefilled_tokens", it->prefilled},
@@ -492,7 +496,8 @@ struct Generation {
         sample.drafted   = sample.output * 2;
         sample.accepted  = sample.output * 13 / 10;
         std::lock_guard lock(g_state.mutex);
-        sample.label = g_state.active[id].label;
+        sample.label    = g_state.active[id].label;
+        sample.proxy_id = g_state.active[id].proxy_id;
         if (g_state.experts) {
             sample.lookups = sample.output * 40 * 8;
             sample.hits    = sample.lookups * (70 + g_state.random() % 20) / 100;
@@ -520,7 +525,8 @@ T member(const Json& object, const char* name, T fallback) {
     }
 }
 
-std::shared_ptr<Generation> begin_generation(const std::string& protocol, const Json& body, const std::string& label) {
+std::shared_ptr<Generation> begin_generation(const std::string& protocol, const Json& body, const std::string& label,
+                                             const std::string& proxy_id) {
     auto g       = std::make_shared<Generation>();
     g->protocol  = protocol;
     g->stream    = member(body, "stream", false);
@@ -553,6 +559,7 @@ std::shared_ptr<Generation> begin_generation(const std::string& protocol, const 
     Active active;
     active.id       = g->id;
     active.label    = label;
+    active.proxy_id = proxy_id;
     active.protocol = protocol;
     active.prompt   = g->prompt;
     active.cached   = g->cached;
@@ -586,9 +593,10 @@ Json chat_chunk(const Json& delta) {
             {"choices", Json::array({{{"index", 0}, {"delta", delta}}})}};
 }
 
-void generate(const std::string& protocol, const Json& body, const std::string& label, httplib::Response& response) {
+void generate(const std::string& protocol, const Json& body, const std::string& label, const std::string& proxy_id,
+              httplib::Response& response) {
     hang_point();
-    auto g = begin_generation(protocol, body, label);
+    auto g = begin_generation(protocol, body, label, proxy_id);
     if (!g->stream) {
         while (!g->prefill_step()) {}
         for (int i = 0; i < g->thinking + g->answer; ++i) {
@@ -920,7 +928,8 @@ int main(int argc, char** argv) {
                                      "application/json");
                 return;
             }
-            generate(protocol, body, request.get_header_value("X-Infernix-Request-Label"), response);
+            generate(protocol, body, request.get_header_value("X-Infernix-Request-Label"),
+                     request.get_header_value("X-Infernix-Proxy-Id"), response);
         };
     };
     server.Post(R"((?:/v1)?/v1/chat/completions)", route("openai"));

@@ -563,6 +563,12 @@ void Launcher::scan_loop() {
         std::vector<std::filesystem::path> dirs;
         for (const std::string& dir : settings.model_dirs) { dirs.push_back(utf8_path(dir)); }
         LibraryScan scan = scan_library(dirs, settings.scan_depth);
+        // The inference GPU (listed first) decides whether a Qwen4-35B-A3B's experts stay resident (DR-935).
+        std::optional<std::uint64_t> vram_total;
+        if (const std::optional<SystemReading> reading = telemetry_->latest(); reading && !reading->gpus.empty()) {
+            if (reading->gpus.front().vram_total > 0) { vram_total = reading->gpus.front().vram_total; }
+        }
+        for (ScannedModel& model : scan.models) { place_expert_banks(model, vram_total); }
         lock.lock();
         library_  = std::move(scan);
         scanning_ = false;

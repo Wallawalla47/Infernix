@@ -6,6 +6,7 @@
 #include "launcher/route_support.h"
 
 #include <algorithm>
+#include <cctype>
 #include <set>
 
 namespace infernix::launcher {
@@ -77,20 +78,19 @@ void Launcher::activity_update(std::uint64_t id, const std::string& state, int s
 
 void Launcher::absorb_metrics(const Json& metrics) {
     if (!metrics.is_object()) { return; }
-    // The launcher's record of a server row by its label: launcher-<n>, or a client's own label
-    // (the newest record that sent it). The activity lock held.
-    const auto activity_of = [this](const Json& label) -> std::optional<std::uint64_t> {
-        if (!label.is_string()) { return std::nullopt; }
-        const std::string& text = label.get_ref<const std::string&>();
-        if (text.starts_with("launcher-")) {
-            try {
-                return std::stoull(text.substr(9));
-            } catch (const std::exception&) { return std::nullopt; }
+    // The launcher's record of a server row: its proxy_id, the launcher-<n> the proxy sent with the request (never the
+    // client's label, which several requests can share: DR-502). A row without one did not come through the launcher.
+    const auto activity_of = [](const Json& row) -> std::optional<std::uint64_t> {
+        const Json id = row.value("proxy_id", Json(nullptr));
+        if (!id.is_string()) { return std::nullopt; }
+        const std::string& text = id.get_ref<const std::string&>();
+        if (!text.starts_with("launcher-") || text.size() == 9 ||
+            !std::all_of(text.begin() + 9, text.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            return std::nullopt;
         }
-        for (auto it = activity_.rbegin(); it != activity_.rend(); ++it) {
-            if (it->label == text) { return it->id; }
-        }
-        return std::nullopt;
+        try {
+            return std::stoull(text.substr(9));
+        } catch (const std::exception&) { return std::nullopt; }
     };
     bool changed = false;
     // Running requests' progress.
@@ -99,7 +99,7 @@ void Launcher::absorb_metrics(const Json& metrics) {
         std::lock_guard lock(activity_mutex_);
         std::set<std::uint64_t> active;
         for (const Json& item : live.value("active", Json::array())) {
-            const std::optional<std::uint64_t> id = activity_of(item.value("label", Json(nullptr)));
+            const std::optional<std::uint64_t> id = activity_of(item);
             if (!id) { continue; }
             active.insert(*id);
             for (ProxyRecord& record : activity_) {
@@ -159,8 +159,7 @@ void Launcher::absorb_metrics(const Json& metrics) {
             sample.decode_s          = row.value("decode_ms", 0.0) / 1000.0;
             sample.config_id         = serving;
             sample.client            = "unknown";
-            const Json label         = row.value("label", Json(nullptr));
-            if (const std::optional<std::uint64_t> id = activity_of(label)) {
+            if (const std::optional<std::uint64_t> id = activity_of(row)) {
                 for (ProxyRecord& record : activity_) {
                     if (record.id != *id) { continue; }
                     if (record.model_key) { sample.config_id = *record.model_key; }

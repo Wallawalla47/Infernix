@@ -97,6 +97,8 @@ struct Bridge {
 
     // The part of an event stream not yet relayed because its last record is incomplete (see pump_stream).
     std::string held;
+    // Whether the stream's own last event went by (stream_terminal): one that ends without it is not a whole answer.
+    bool terminal_seen = false;
 };
 
 // How many bytes of `text` end with a complete server-sent-events record (up to and including the last blank line);
@@ -118,26 +120,50 @@ bool has_error_event(const std::string& records) {
         std::size_t end = records.find('\n', at);
         if (end == std::string::npos) { end = records.size(); }
         const std::string_view line = std::string_view(records).substr(at, end - at);
-        if (line == "event: error" || line == "event: error\r" || line.starts_with("data: {\"error\"")) { return true; }
+        if (line == "event: error" || line == "event: error\r" || line == "event: response.failed" ||
+            line == "event: response.failed\r" || line.starts_with("data: {\"error\"")) {
+            return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+// Whether `records` hold the event a server's stream ends with (DR-775): Chat Completions' `data: [DONE]`, Anthropic's
+// `event: message_stop`, the Responses API's `event: response.completed` or `response.incomplete` (its
+// `response.failed` is an error event).
+bool stream_terminal(const std::string& records) {
+    for (std::size_t at = 0; at < records.size();) {
+        std::size_t end = records.find('\n', at);
+        if (end == std::string::npos) { end = records.size(); }
+        std::string_view line = std::string_view(records).substr(at, end - at);
+        if (line.ends_with('\r')) { line.remove_suffix(1); }
+        if (line == "data: [DONE]" || line == "event: message_stop" || line == "event: response.completed" ||
+            line == "event: response.incomplete") {
+            return true;
+        }
         at = end + 1;
     }
     return false;
 }
 
 // The request for infernix-serve: the client's method, raw target, body and end-to-end headers,
-// with the launcher's label when the client sent none.
+// with the launcher's label when the client sent none, and always the launcher's own id for the
+// request as X-Infernix-Proxy-Id (a client's copy is dropped): the server reports it beside the
+// label, and the Usage page credits the request by it, as labels can repeat (DR-502).
 httplib::Request make_upstream(const httplib::Request& request, const std::string& label) {
     httplib::Request upstream;
     upstream.method = request.method;
     upstream.path   = request.target.empty() ? request.path : request.target;
     for (const auto& [name, value] : request.headers) {
         if (!hop_by_hop(name) && !iequals(name, "REMOTE_ADDR") && !iequals(name, "REMOTE_PORT") &&
-            !iequals(name, "LOCAL_ADDR") && !iequals(name, "LOCAL_PORT")) {
+            !iequals(name, "LOCAL_ADDR") && !iequals(name, "LOCAL_PORT") && !iequals(name, "X-Infernix-Proxy-Id")) {
             upstream.headers.emplace(name, value);
         }
     }
-    if (!label.empty() && !request.has_header("X-Infernix-Request-Label")) {
-        upstream.headers.emplace("X-Infernix-Request-Label", label);
+    if (!label.empty()) {
+        upstream.headers.emplace("X-Infernix-Proxy-Id", label);
+        if (!request.has_header("X-Infernix-Request-Label")) { upstream.headers.emplace("X-Infernix-Request-Label", label); }
     }
     upstream.body = request.body;
     return upstream;
@@ -263,6 +289,7 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
             if (bridge->outcome.error.empty() && has_error_event(out)) {
                 bridge->outcome.error = "the server's stream carried an error event";
             }
+            if (!bridge->terminal_seen && stream_terminal(out)) { bridge->terminal_seen = true; }
             if (!sink.write(out.data(), out.size())) {
                 bridge->abandon_stream();
                 return false;
@@ -286,11 +313,16 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
             // The upstream ended cleanly: what it sent last is relayed as it is.
             const std::string rest = std::move(bridge->held);
             bridge->held.clear();
+            if (!bridge->terminal_seen && stream_terminal(rest)) { bridge->terminal_seen = true; }
             if (!sink.write(rest.data(), rest.size())) {
                 bridge->abandon_stream();
                 return false;
             }
             bridge->delivered(rest);
+        }
+        // A clean end before the stream's last event is relayed as it is, but the exchange is not a success (DR-775).
+        if (!cut_off && !bridge->terminal_seen && bridge->outcome.error.empty()) {
+            bridge->outcome.error = "infernix-serve ended the stream before its final event";
         }
         sink.done();
         return true;

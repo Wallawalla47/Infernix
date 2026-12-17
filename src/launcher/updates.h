@@ -6,7 +6,8 @@
 // Wallawalla47/Infernix; an update downloads the release's Windows zip (checked against GitHub's
 // SHA-256 digest), and installing it hands over to a small script that waits for the launcher to
 // exit, copies the new program files over the old ones (the memory file, logs and chats stay) and
-// starts the launcher again with the same arguments.
+// starts the launcher again with the same arguments; a copy that fails restores the old files and
+// starts the old launcher (update_hand_over_script).
 
 #include "launcher/hf_hub.h"
 #include "launcher/util.h"
@@ -37,6 +38,30 @@ namespace infernix::launcher {
 // that is absent or null (a release without notes, an asset GitHub did not hash) reads as empty;
 // nullopt when `body` is not a JSON object.
 [[nodiscard]] std::optional<Json> parse_release(const std::string& body);
+
+// The Infernix update's hand-over (DR-002): the files a release replaces are copied aside first, so a copy that fails
+// part-way (a locked file) can be rolled back and the old launcher started again, never leaving a mixed install.
+// prepare_update_rollback copies the installed version of every file under `release` that `install` already holds into
+// `backup` (same relative paths) and returns the release's files `install` does not hold yet (relative, '\'-separated):
+// the files a rollback removes. Throws std::runtime_error when a copy fails (nothing is handed over then).
+[[nodiscard]] std::vector<std::string> prepare_update_rollback(const std::filesystem::path& release,
+                                                               const std::filesystem::path& install,
+                                                               const std::filesystem::path& backup);
+
+struct UpdateHandOver {
+    std::uint32_t wait_pid = 0;           // the launcher the script waits for
+    std::string release, install, backup; // folders (UTF-8)
+    std::vector<std::string> added;       // prepare_update_rollback's result
+    std::string start_new;                // the command line that starts the updated launcher ("" in tests)
+    std::string start_old;                // the same for the launcher a rollback restores ("" in tests)
+    int retries      = 10;                // robocopy /R and /W for each copy
+    int wait_seconds = 2;
+};
+
+// The hand-over script (cmd, UTF-8): waits for `wait_pid` to exit, copies the release over the install folder (copy,
+// not mirror: the memory file, logs and chats stay), and on success drops the backup and starts the new launcher; on
+// failure restores the backup, removes the added files, starts the old launcher and exits 1.
+[[nodiscard]] std::string update_hand_over_script(const UpdateHandOver& hand_over);
 
 class ModelUpdates {
 public:

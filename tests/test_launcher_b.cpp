@@ -993,6 +993,76 @@ void test_ablation_packages() {
     fs::remove_all(dir, ignored);
 }
 
+// DR-002: the update's hand-over copies the release over the install folder, or, when a copy fails part-way (a file
+// the old launcher's folder holds locked), restores every replaced file and removes the added ones.
+void test_update_rollback() {
+    const fs::path dir     = fresh_dir("infernix-launcher-b-update");
+    const fs::path release = dir / "release";
+    const fs::path install = dir / "install";
+    const auto put = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream(path, std::ios::binary) << text;
+    };
+    const auto text = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const auto reset = [&] {
+        std::error_code ignored;
+        fs::remove_all(release, ignored);
+        fs::remove_all(install, ignored);
+        put(install / "a.txt", "old a");
+        put(install / "z.txt", "old z");
+        put(install / "chats" / "keep.json", "user data");
+        put(release / "a.txt", "new a");
+        put(release / "z.txt", "new z");
+        put(release / "sub" / "new.dll", "new file");
+    };
+    reset();
+    const std::vector<std::string> added = prepare_update_rollback(release, install, dir / "backup");
+    check(added == std::vector<std::string>{"sub\\new.dll"}, "DR-002: the release's new file is listed for a rollback");
+    check(text(dir / "backup" / "a.txt") == "old a" && text(dir / "backup" / "z.txt") == "old z" &&
+              !fs::exists(dir / "backup" / "chats"),
+          "DR-002: only the files the release replaces are backed up");
+#ifdef _WIN32
+    const auto run = [&](const std::vector<std::string>& files_added) {
+        UpdateHandOver hand_over;
+        hand_over.wait_pid     = 4294967293u; // no such process
+        hand_over.release      = path_utf8(release);
+        hand_over.install      = path_utf8(install);
+        hand_over.backup       = path_utf8(dir / "backup");
+        hand_over.added        = files_added;
+        hand_over.retries      = 0;
+        hand_over.wait_seconds = 0;
+        const fs::path script  = dir / "apply-update.bat";
+        std::ofstream(script, std::ios::binary) << update_hand_over_script(hand_over);
+        return std::system(("cmd /d /c \"\"" + path_utf8(script) + "\"\"").c_str());
+    };
+    // A locked file fails the copy after a.txt was replaced: everything comes back.
+    {
+        const HANDLE locked = CreateFileW((install / "z.txt").wstring().c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(locked != INVALID_HANDLE_VALUE, "DR-002: the test could not lock a file");
+        const int code = run(added);
+        CloseHandle(locked);
+        check(code == 1, "DR-002: a failed copy did not end the hand-over with exit 1");
+        check(text(install / "a.txt") == "old a" && text(install / "z.txt") == "old z" &&
+                  !fs::exists(install / "sub" / "new.dll") && text(install / "chats" / "keep.json") == "user data",
+              "DR-002: a failed copy left a mixed install instead of the old one");
+    }
+    // Unlocked, the release replaces the old files, keeps the user's and drops the backup.
+    reset();
+    (void)prepare_update_rollback(release, install, dir / "backup");
+    check(run(added) == 0, "DR-002: an update copy that succeeds did not exit 0");
+    check(text(install / "a.txt") == "new a" && text(install / "z.txt") == "new z" &&
+              text(install / "sub" / "new.dll") == "new file" && text(install / "chats" / "keep.json") == "user data" &&
+              !fs::exists(dir / "backup"),
+          "DR-002: a successful update did not install the release and drop the backup");
+#endif
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -1010,6 +1080,7 @@ int main() {
     test_aliases_and_advice();
     test_help_cache_identity();
     test_ablation_packages();
+    test_update_rollback();
     if (failures != 0) {
         std::cerr << failures << " launcher-b checks failed\n";
         return 1;

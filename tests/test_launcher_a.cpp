@@ -11,6 +11,7 @@
 #include "launcher/proxy.h"
 #include "launcher/router.h"
 #include "launcher/store.h"
+#include "launcher/supervisor.h"
 #include "launcher/telemetry.h"
 #include "launcher/usage.h"
 #include "launcher/util.h"
@@ -126,9 +127,11 @@ void test_usage_ledger() {
     // A failed save leaves the book dirty: once the file can be written, a flush alone saves the totals.
     std::error_code ignored;
     fs::remove(dir / UsageBook::kFile, ignored);
-    fs::create_directories(dir / UsageBook::kFile, ignored); // a folder where the file goes: the replacement fails
     {
         UsageBook book(dir);
+        // A folder where the file goes, made after the book loaded (on Linux a load moves a folder there aside as an
+        // unreadable ledger): the replacement fails.
+        fs::create_directories(dir / UsageBook::kFile, ignored);
         book.add(sample_now()); // the first add saves at once, and fails
         fs::remove_all(dir / UsageBook::kFile, ignored);
         book.flush();
@@ -583,6 +586,45 @@ void test_log_partial_line_settles() {
     fs::remove_all(dir, ignored);
 }
 
+// DR-309: an attached server's log is followed by file identity, so a file renamed over it is read from its start
+// whatever its size (the same size, or larger than what was read), as is the same file truncated.
+void test_log_follow_rotation() {
+    const fs::path dir  = fresh_dir("infernix-launcher-a-follow");
+    const fs::path file = dir / "serve.log";
+    const auto put = [](const fs::path& path, const std::string& text) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+    };
+    const auto rotate = [&](const std::string& text) {
+        put(dir / "next.log", text);
+        fs::rename(dir / "next.log", file);
+    };
+    LogFollowState state;
+    put(file, "first\nsecond\n");
+    LogFollowRead read = follow_log_file(file, state, 1 << 20);
+    check(!read.error && read.text == "first\nsecond\n" && !read.restarted, "the log is read from its start");
+    std::ofstream(file, std::ios::binary | std::ios::app) << "third\n";
+    read = follow_log_file(file, state, 1 << 20);
+    check(read.text == "third\n" && !read.restarted, "what the server appends is read");
+    rotate("rotated, same size\n"); // 19 bytes, as the 19 read so far
+    read = follow_log_file(file, state, 1 << 20);
+    check(read.restarted && read.text == "rotated, same size\n", "a file of the same size renamed over the log is read");
+    rotate("a longer rotated file than the one before it\n");
+    read = follow_log_file(file, state, 1 << 20);
+    check(read.restarted && read.text == "a longer rotated file than the one before it\n",
+          "a larger file renamed over the log is read from its start");
+    put(file, "cut\n");
+    read = follow_log_file(file, state, 1 << 20);
+    check(read.restarted && read.text == "cut\n", "the same file truncated is read from its start");
+    read = follow_log_file(dir / "missing.log", state, 1 << 20);
+    check(read.error.has_value(), "a log that cannot be opened says why");
+    LogFollowState late;
+    put(file, "older line\nnewer line\n");
+    read = follow_log_file(file, late, 12);
+    check(read.text == "newer line\n", "the first read backfills whole lines only");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
 // DR-371: this program is the stand-in infernix-serve (see main).
 void test_plan_report_needs_a_finished_run(const std::string& self) {
     const fs::path dir = fresh_dir("infernix-launcher-a-plan");
@@ -602,11 +644,12 @@ void test_plan_report_needs_a_finished_run(const std::string& self) {
     fs::remove_all(dir, ignored);
 }
 
-// DR-775
-void test_stream_error_event_is_a_failed_exchange() {
+// DR-775: a stream is a successful exchange only when it ends with its protocol's last event; an error event or a
+// clean end before that last event is recorded as a failure, and the relayed bytes stay as the server sent them.
+ProxyOutcome relay_stream(const std::string& path, const std::string& body, std::string& received) {
     httplib::Server upstream;
-    upstream.Post("/v1/chat/completions", [](const httplib::Request&, httplib::Response& response) {
-        response.set_content("data: {\"a\":1}\n\ndata: {\"error\":{\"message\":\"the engine failed\"}}\n\n", "text/event-stream");
+    upstream.Post(path, [&](const httplib::Request&, httplib::Response& response) {
+        response.set_content(body, "text/event-stream");
     });
     const int upstream_port = upstream.bind_to_any_port("127.0.0.1");
     std::thread upstream_thread([&] { upstream.listen_after_bind(); });
@@ -614,7 +657,7 @@ void test_stream_error_event_is_a_failed_exchange() {
     std::promise<ProxyOutcome> finished;
     std::atomic<bool> set{false};
     httplib::Server front;
-    front.Post("/v1/chat/completions", [&](const httplib::Request& request, httplib::Response& response) {
+    front.Post(path, [&](const httplib::Request& request, httplib::Response& response) {
         forward_request(request, response, upstream_port, nullptr,
                         [&](const ProxyOutcome& outcome) {
                             if (!set.exchange(true)) { finished.set_value(outcome); }
@@ -626,20 +669,55 @@ void test_stream_error_event_is_a_failed_exchange() {
     {
         httplib::Client client("127.0.0.1", front_port);
         client.set_read_timeout(10, 0);
-        const auto answer = client.Post("/v1/chat/completions", "{}", "application/json");
-        check(answer && answer->body.find("the engine failed") != std::string::npos, "the error event reaches the client unchanged");
+        const auto answer = client.Post(path, "{}", "application/json");
+        received          = answer ? answer->body : std::string();
     }
+    ProxyOutcome outcome;
     auto future = finished.get_future();
     if (future.wait_for(std::chrono::seconds(10)) == std::future_status::ready) {
-        const ProxyOutcome outcome = future.get();
-        check(!outcome.error.empty(), "a stream that carries an error event is recorded as a failed exchange");
+        outcome = future.get();
     } else {
         check(false, "the exchange ends");
+        outcome.error = "the exchange did not end";
     }
     front.stop();
     upstream.stop();
     front_thread.join();
     upstream_thread.join();
+    return outcome;
+}
+
+void test_stream_ends_decide_the_exchange() {
+    struct Case {
+        const char* path;
+        const char* body;
+        bool failed;
+        const char* what;
+    };
+    const Case cases[] = {
+        {"/v1/chat/completions", "data: {\"a\":1}\n\ndata: {\"error\":{\"message\":\"the engine failed\"}}\n\n", true,
+         "a stream that carries an error event is recorded as a failed exchange"},
+        {"/v1/chat/completions", "data: {\"a\":1}\n\ndata: [DONE]\n\n", false,
+         "a Chat Completions stream that ends with [DONE] is a successful exchange"},
+        {"/v1/chat/completions", "data: {\"a\":1}\n\n", true,
+         "a Chat Completions stream that ends cleanly without [DONE] is a failed exchange"},
+        {"/v1/messages", "event: message_start\ndata: {}\n\nevent: message_stop\ndata: {}\n\n", false,
+         "an Anthropic stream that ends with message_stop is a successful exchange"},
+        {"/v1/messages", "event: message_start\ndata: {}\n\n", true,
+         "an Anthropic stream that ends cleanly without message_stop is a failed exchange"},
+        {"/v1/responses", "event: response.created\ndata: {}\n\nevent: response.completed\ndata: {}\n\n", false,
+         "a Responses stream that ends with response.completed is a successful exchange"},
+        {"/v1/responses", "event: response.created\ndata: {}\n\nevent: response.incomplete\ndata: {}\n\n", false,
+         "a Responses stream that ends with response.incomplete is a successful exchange"},
+        {"/v1/responses", "event: response.created\ndata: {}\n\nevent: response.failed\ndata: {}\n\n", true,
+         "a Responses stream that ends with response.failed is a failed exchange"},
+    };
+    for (const Case& c : cases) {
+        std::string received;
+        const ProxyOutcome outcome = relay_stream(c.path, c.body, received);
+        check(received == c.body, (std::string("the stream reaches the client unchanged: ") + c.what).c_str());
+        check(outcome.error.empty() != c.failed, c.what);
+    }
 }
 
 } // namespace
@@ -654,11 +732,12 @@ int main(int argc, char** argv) {
         return kind == "exit139" ? 139 : kind == "exit3" ? 3 : 0;
     }
     test_plan_report_needs_a_finished_run(argv[0]);
-    test_stream_error_event_is_a_failed_exchange();
+    test_stream_ends_decide_the_exchange();
     test_router_targeted_unload_and_restart();
     test_event_streams();
     test_store_idle_limit();
     test_log_partial_line_settles();
+    test_log_follow_rotation();
     test_router_stale_lease_does_not_block_switch();
     test_router_does_not_admit_a_gone_client();
     test_router_force_of_the_loading_model_keeps_its_waiters();

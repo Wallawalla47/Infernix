@@ -603,10 +603,14 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   server that ends its stream inside a record gives the client that record's predecessors, then one error event of
   its own (`upstream_unavailable`), never the cut record with the error glued to it. A client that disconnects
   from a running stream is recorded as `499 client disconnected` (failed in the request log), as one that leaves
-  before the first byte already was, and its request is cancelled in the server.
-- Every forwarded request carries `X-Infernix-Request-Label: launcher-<n>` (unless the client sent
-  its own label), which ties the server's per-request figures to the launcher's record, and the
-  answer carries `X-Infernix-Request-Id: <n>`.
+  before the first byte already was, and its request is cancelled in the server. A stream is recorded as done only
+  when its protocol's last event went by (`data: [DONE]`, `message_stop`, `response.completed` or
+  `response.incomplete`): one that carries an error event (`response.failed` included) or ends without that last
+  event is recorded as failed, its bytes relayed as the server sent them.
+- Every forwarded request carries `X-Infernix-Proxy-Id: launcher-<n>` (replacing any the client
+  sent), which ties the server's per-request figures to the launcher's record even when clients'
+  labels repeat, and `X-Infernix-Request-Label: launcher-<n>` unless the client sent its own label;
+  the answer carries `X-Infernix-Request-Id: <n>`.
 - Stored Responses (`previous_response_id`, `GET /v1/responses/{id}`) live in the running server and
   end with it: after a switch, earlier response ids are unknown.
 

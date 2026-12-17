@@ -592,6 +592,23 @@ void test_library() {
             check(contains(q35_args, {"--max-context", "auto"}) && supports_context_auto(q35_model),
                   "the 35B's context is the server's to size");
             check(contains(q35_args, {"--spec", "auto"}), "the 35B drafts with what it bundles");
+            // DR-935: the NVFP4 artifact (24.19 GiB) stays resident on a 32 GB card, but not on a 24 GB one, where the
+            // Engine refuses --max-context auto: the defaults take the offloaded family's finite context there.
+            {
+                ScannedModel placed = q35_model;
+                placed.bytes        = 25'973'000'000ULL;
+                place_expert_banks(placed, 34'190'000'000ULL);
+                check(!placed.offloaded_experts, "DR-935: the NVFP4 35B stays resident on a 32 GB card");
+                place_expert_banks(placed, std::nullopt);
+                check(!placed.offloaded_experts, "DR-935: unknown VRAM changes no placement");
+                place_expert_banks(placed, 25'757'000'000ULL);
+                LibraryScan placed_scan;
+                placed_scan.models.push_back(placed);
+                const Args placed_args = default_args(serve_table(), placed_scan, placed);
+                check(placed.offloaded_experts && contains(placed_args, {"--max-context", "262144"}) &&
+                          !contains(placed_args, {"--max-context", "auto"}) && !supports_context_auto(placed),
+                      "DR-935: on a 24 GB card the NVFP4 35B defaults to a finite context, not auto");
+            }
             const std::vector<std::string> specs = spec_values(q35_model);
             check(std::find(specs.begin(), specs.end(), "dflash2") != specs.end() &&
                       std::find(specs.begin(), specs.end(), "mtp") != specs.end(),

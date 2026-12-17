@@ -224,6 +224,13 @@ struct ParsedEntry {
 // its tables name no layer past the model's.
 [[nodiscard]] bool sidecar_fits(const ScannedModel& model, const ScannedSidecar& sidecar);
 
+// Where the Engine will put a Qwen4-35B-A3B artifact's routed experts on this GPU (DR-935): an artifact the scan reads
+// as resident (NVFP4 banks) is marked offloaded when it and the Engine's margin for KV, workspace and graphs would not
+// fit `vram_total` (qwen4_instance.cpp resident_expert_banks: the dense weights + experts + 6 GiB; estimated from the
+// artifact's size with 1 GiB more, so a borderline card gets the offloaded defaults, which also run resident). Then
+// its defaults take a finite context, as --max-context auto is refused on offloaded experts. Unknown VRAM changes nothing.
+void place_expert_banks(ScannedModel& model, std::optional<std::uint64_t> vram_total);
+
 // The API's Library object without each model's `config` (the launcher adds it).
 [[nodiscard]] Json to_json(const LibraryScan& scan);
 

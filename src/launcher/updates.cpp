@@ -129,6 +129,76 @@ std::optional<std::filesystem::path> release_root(const std::filesystem::path& d
 
 } // namespace
 
+std::vector<std::string> prepare_update_rollback(const std::filesystem::path& release,
+                                                 const std::filesystem::path& install,
+                                                 const std::filesystem::path& backup) {
+    std::error_code error;
+    std::filesystem::remove_all(backup, error);
+    if (error) { throw std::runtime_error("cannot clear " + path_utf8(backup) + ": " + error_text(error)); }
+    std::filesystem::create_directories(backup, error);
+    if (error) { throw std::runtime_error("cannot create " + path_utf8(backup) + ": " + error_text(error)); }
+    std::vector<std::string> added;
+    for (std::filesystem::recursive_directory_iterator it(release, error), end; !error && it != end;
+         it.increment(error)) {
+        if (!it->is_regular_file()) { continue; }
+        const std::filesystem::path relative = std::filesystem::relative(it->path(), release);
+        const std::filesystem::path installed = install / relative;
+        if (!std::filesystem::is_regular_file(installed)) {
+            std::string name = path_utf8(relative);
+            std::replace(name.begin(), name.end(), '/', '\\');
+            added.push_back(std::move(name));
+            continue;
+        }
+        std::filesystem::create_directories((backup / relative).parent_path(), error);
+        if (!error) {
+            std::filesystem::copy_file(installed, backup / relative, std::filesystem::copy_options::overwrite_existing,
+                                       error);
+        }
+        if (error) {
+            throw std::runtime_error("cannot back up " + path_utf8(installed) + " before the update: " + error_text(error));
+        }
+    }
+    if (error) { throw std::runtime_error("cannot read the release at " + path_utf8(release) + ": " + error_text(error)); }
+    return added;
+}
+
+std::string update_hand_over_script(const UpdateHandOver& h) {
+    const auto batch = [](const std::string& text) {
+        std::string out;
+        for (const char c : text) {
+            out.push_back(c);
+            if (c == '%') { out.push_back('%'); }
+        }
+        return out;
+    };
+    const std::string copy_options = " /E /R:" + std::to_string(h.retries) + " /W:" + std::to_string(h.wait_seconds) +
+                                     " /NFL /NDL /NJH /NJS /NP >nul";
+    std::string script =
+        "@echo off\r\n"
+        "chcp 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
+        "rem Infernix update: written by infernix-launcher\r\n"
+        "set \"PID=" + std::to_string(h.wait_pid) + "\"\r\n"
+        ":wait\r\n"
+        "tasklist /FI \"PID eq %PID%\" /NH 2>nul | find \" %PID% \" >nul\r\n"
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto wait\r\n"
+        ")\r\n" +
+        batch("robocopy \"" + h.release + "\" \"" + h.install + "\"" + copy_options) + "\r\n"
+        "if errorlevel 8 goto rollback\r\n" +
+        batch("rmdir /s /q \"" + h.backup + "\" 2>nul") + "\r\n";
+    if (!h.start_new.empty()) { script += batch(h.start_new) + "\r\n"; }
+    script += "exit /b 0\r\n"
+              ":rollback\r\n" +
+              batch("robocopy \"" + h.backup + "\" \"" + h.install + "\"" + copy_options) + "\r\n";
+    for (const std::string& added : h.added) {
+        script += batch("del /f /q \"" + h.install + "\\" + added + "\" 2>nul") + "\r\n";
+    }
+    if (!h.start_old.empty()) { script += batch(h.start_old) + "\r\n"; }
+    script += "exit /b 1\r\n";
+    return script;
+}
+
 std::optional<std::string> release_version(std::string_view build_or_tag) {
     static const std::regex pattern(R"((\d{4}\.\d{2}\.\d{2}(?:\.\d+)?))");
     std::match_results<std::string_view::const_iterator> match;
@@ -640,39 +710,25 @@ void InfernixUpdate::install() {
     const std::optional<std::filesystem::path> root = release_root(unpacked);
     if (!root) { fail("the release zip holds no infernix-launcher.exe"); }
 
-    // The hand-over: wait for this process to exit, copy the release over the install folder
-    // (copy, not mirror: the memory file, logs and chats stay), start the new launcher.
-    const auto batch = [](const std::string& text) {
-        std::string out;
-        for (const char c : text) {
-            out.push_back(c);
-            if (c == '%') { out.push_back('%'); }
-        }
-        return out;
-    };
-    const std::string source = path_utf8(*root);
+    // The hand-over: the files the release replaces are copied aside first (DR-002); the script waits for this process
+    // to exit, copies the release over the install folder (copy, not mirror: the memory file, logs and chats stay) and
+    // starts the new launcher, or on a failed copy restores the old files and starts the old launcher.
+    const std::filesystem::path backup = options_.work_dir / ("rollback-" + version);
+    UpdateHandOver hand_over;
+    try {
+        hand_over.added = prepare_update_rollback(*root, options_.install_dir, backup);
+    } catch (const std::exception& error) { fail(error.what()); }
     const std::string target = path_utf8(options_.install_dir);
     // The line before the arguments leaves cmd outside its quotes.
     const std::string arguments =
         options_.restart_args.empty() ? std::string() : " " + batch_command_line(options_.restart_args);
-    const std::string script =
-        "@echo off\r\n"
-        "chcp 65001>nul\r\n" // the file is UTF-8, which cmd reads only in code page 65001
-        "rem Infernix update: written by infernix-launcher\r\n"
-        "set \"PID=" + std::to_string(GetCurrentProcessId()) + "\"\r\n"
-        ":wait\r\n"
-        "tasklist /FI \"PID eq %PID%\" /NH 2>nul | find \" %PID% \" >nul\r\n"
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto wait\r\n"
-        ")\r\n" +
-        batch("robocopy \"" + source + "\" \"" + target + "\" /E /R:10 /W:2 /NFL /NDL /NJH /NJS /NP >nul") + "\r\n"
-        "if errorlevel 8 (\r\n" +
-        batch("  echo The update could not copy its files into \"" + target + "\".") + "\r\n"
-        "  pause\r\n"
-        "  exit /b 1\r\n"
-        ")\r\n" +
-        batch("start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments) + "\r\n";
+    hand_over.wait_pid  = GetCurrentProcessId();
+    hand_over.release   = path_utf8(*root);
+    hand_over.install   = target;
+    hand_over.backup    = path_utf8(backup);
+    hand_over.start_new = "start \"\" /D \"" + target + "\" \"" + target + "\\infernix-launcher.exe\"" + arguments;
+    hand_over.start_old = hand_over.start_new; // the same file, restored
+    const std::string script = update_hand_over_script(hand_over);
     const std::filesystem::path script_path = options_.work_dir / "apply-update.bat";
     try {
         write_file_atomic(script_path, script);

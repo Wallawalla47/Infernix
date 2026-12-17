@@ -96,6 +96,23 @@ struct WatchdogConfig {
 // was starting or (`serving`) had started.
 [[nodiscard]] std::string exit_status_meaning(int code, bool serving);
 
+// Following an attached server's log file (DR-309): where it was read up to, in which file (its identity on the
+// volume, read from the handle the bytes are read through, so a file renamed over it is told apart even at the same
+// size). The first read starts `backfill` bytes before its end, at a whole line.
+struct LogFollowState {
+    bool started = false;
+    std::string identity;
+    std::uint64_t offset = 0;
+};
+struct LogFollowRead {
+    std::string text;      // the new bytes (at most 1 MiB a read)
+    bool restarted = false; // the file was replaced or truncated: read again from its start, after the old file's
+                            // unfinished line was settled
+    std::optional<std::string> error;
+};
+[[nodiscard]] LogFollowRead follow_log_file(const std::filesystem::path& file, LogFollowState& state,
+                                            std::uint64_t backfill);
+
 class Supervisor {
 public:
     struct Callbacks {
