@@ -231,7 +231,11 @@ void prime_decode_graph(infernix::Engine& engine, infernix::bench::BenchEnvironm
 // The report appears at its path only when it was written, flushed and closed without error.
 void write_output(const infernix::bench::BenchOptions& options, const std::string& text) {
     if (options.output_file.empty()) {
+        // Standard output may be a redirected file: a report it could not take (a full disk, a closed pipe) fails the
+        // run rather than ending it with status 0 (RX-1365).
         std::cout << text;
+        std::cout.flush();
+        if (!std::cout) { throw std::runtime_error("the report could not be written to standard output"); }
         return;
     }
     const std::filesystem::path path(options.output_file);
