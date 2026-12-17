@@ -403,6 +403,13 @@ public:
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
+        // Raw output is one content channel: a reasoning stop would be matched against a channel no text reaches,
+        // so it would never stop the request. Refused rather than ignored (RX-956).
+        if (output.raw && std::ranges::any_of(policy.strings, [](const StopString& stop) {
+                return stop.channel == OutputChannel::Reasoning;
+            })) {
+            throw std::invalid_argument("a reasoning stop string needs split output; raw output has one channel");
+        }
         state.in_reasoning            = split_reasoning;
         state.exact_reasoning_framing = grammar != nullptr && split_reasoning;
         state.reasoning_line_break    = reasoning_format.line_break();

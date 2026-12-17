@@ -994,11 +994,8 @@ private:
     // A probe that read a non-finite hidden state (the prompt's own activations): the request runs stock and its
     // decision reports the score as it is (a null in the request log).
     void warn_gate_score() const {
-        if (o_.diagnostics.callback) {
-            o_.diagnostics.callback(Diagnostic{.level   = DiagnosticLevel::Warning,
-                                               .message = "Inkling 2: --dynamic-ablation read a non-finite gate score; "
-                                                          "the request runs on the stock model"});
-        }
+        report(DiagnosticLevel::Warning,
+               "Inkling 2: --dynamic-ablation read a non-finite gate score; the request runs on the stock model");
     }
     // A Cut block key's extra and a prompt's cut extras (models/ablate/gate.h).
     static std::uint64_t cut_extra(std::uint64_t extra) noexcept { return ablate::cut_extra(extra); }

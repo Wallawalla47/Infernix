@@ -300,7 +300,7 @@ void ProgramImpl::instantiate_graph(DecodeGraphExecutable& exec, const DecodeGra
                       count, static_cast<unsigned long long>(key), static_cast<double>(taken) / kMiB, count,
                       static_cast<double>(graph_bytes_.load(std::memory_order_relaxed)) / kMiB,
                       static_cast<double>(plan_.graphs) / kMiB);
-        o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Debug, .message = text});
+        report(DiagnosticLevel::Debug, text); // never throws: the graph is not yet the cache's (RX-1000)
     }
 }
 

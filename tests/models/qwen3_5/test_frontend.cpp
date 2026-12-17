@@ -3368,6 +3368,17 @@ int test_thinking_tokens_without_budget(const Frontend& frontend) {
                          "thinking tokens were not counted without a thinking budget");
     // DR-367: the canonical count (the n-gram archive's) is the split output's reasoning count, and raw output, which
     // shows no reasoning, keeps it.
+    // RX-956: raw output has one channel, so a reasoning stop could never match: refused, not ignored.
+    {
+        infernix::StopPolicy reasoning_stop;
+        reasoning_stop.strings.push_back(
+            infernix::StopString{.text = "loop", .channel = infernix::OutputChannel::Reasoning});
+        bool refused = false;
+        try {
+            (void)frontend.make_output_session(prompt, reasoning_stop, infernix::OutputOptions{.raw = true});
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "a reasoning stop string was accepted with raw output");
+    }
     auto raw = frontend.make_output_session(prompt, {}, infernix::OutputOptions{.raw = true});
     (void)raw.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
     (void)raw.commit_preview();

@@ -803,6 +803,17 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                                       std::to_string(planned->ram.planned_bytes >> 20U) + " MiB of RAM, and " +
                                       std::to_string(spare >> 20U) + " MiB is available beyond --ram-free-mib");
         }
+        // Both are committed allocations: an explicit --host-context-mib bypasses the automatic tier's commit bound,
+        // so the plan checks the commit left too, past the same reserve (RX-1037: physical headroom, page file short).
+        const std::uint64_t commit_spare = host.available_commit > options.ram_free_bytes
+                                               ? host.available_commit - options.ram_free_bytes
+                                               : 0U;
+        if (planned->ram.planned_bytes > commit_spare) {
+            plan_refuse(*planned, "the pinned weights and the Host tier need " +
+                                      std::to_string(planned->ram.planned_bytes >> 20U) + " MiB of committed memory, and " +
+                                      std::to_string(commit_spare >> 20U) +
+                                      " MiB of the system's commit limit (RAM and page file) remains beyond --ram-free-mib");
+        }
         return {};
     }
     // --chat-template is read before the weights load, so a file that cannot be read fails the start at once (a
@@ -1073,8 +1084,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     }
     summary.dynamic_ablation = options.dynamic_ablation;
 
-    ModelMetadata metadata  = base_metadata(instance->model->info().name, text.vocab_size, text.hidden_size,
-                                            text.max_position_embeddings);
+    // n_vocab is the tokenizer's public domain, not the head's padded rows: the SDK and Serve guards read it (RX-1115).
+    ModelMetadata metadata  = base_metadata(instance->model->info().name, instance->model->resources().public_token_count,
+                                            text.hidden_size, text.max_position_embeddings);
     metadata.weights_id     = "nvfp4_mul";
     metadata.weight_bytes   = instance->model->device_weight_bytes();
     return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved)};
