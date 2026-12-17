@@ -96,6 +96,9 @@ public:
         shrinkable_ = shrinkable;
         growable_   = growable;
     }
+    // A reading failed: the time above the growth floor is no longer known to have been sustained, so the growth hold
+    // starts over with the next reading that exceeds the floor.
+    void unavailable() noexcept { above_since_ = -1.0; }
 
 private:
     std::uint64_t pressure_, relieve_;
@@ -145,8 +148,19 @@ public:
 
 private:
     void run();
-    // read_ with a failure held back: the last good reading (the monitor thread and the engine thread both read).
-    [[nodiscard]] std::uint64_t read_available();
+    // One reading: `bytes` is the reading, or the last good one when the reader failed (`fresh` false: it is only for
+    // display and for releases, never evidence for a growth). `sequence` orders readings: they are taken and
+    // published one at a time, so a reading applied after a later one is superseded and ignored.
+    struct Reading {
+        std::uint64_t bytes    = 0;
+        std::uint64_t sequence = 0;
+        bool fresh             = false;
+    };
+    // The monitor thread and the engine thread both read.
+    [[nodiscard]] Reading read_available();
+    // mutex_ held: records `reading` in the control state. False when it cannot be observed (the reader failed, which
+    // also restarts the growth hold, or a later reading was applied already).
+    [[nodiscard]] bool apply(const Reading& reading) noexcept;
     [[nodiscard]] double now() const noexcept;
 
     std::function<std::uint64_t()> read_;
@@ -162,6 +176,9 @@ private:
     std::atomic<bool> due_{false};
     std::atomic<bool> busy_{false};
     std::atomic<bool> read_failed_{false}; // the last reading failed (reported once per run of failures)
+    std::mutex read_mutex_;                // one reading at a time, taken and published under it
+    std::uint64_t read_sequence_ = 0;      // read_mutex_
+    std::uint64_t applied_sequence_ = 0;   // mutex_
     HostMemoryWorker worker_;
     std::thread thread_;
 };

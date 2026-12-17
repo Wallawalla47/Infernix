@@ -123,6 +123,10 @@ int main() {
         const q::Frontend frontend = q::make_frontend(resources, options);
 
         int failures = 0;
+        if (!golden.at("cases").is_array() || golden.at("cases").empty()) {
+            std::cerr << "FAIL: the video golden holds no cases\n";
+            return 1;
+        }
         for (const Json& item : golden.at("cases")) {
             const std::string name = item.at("name").get<std::string>();
             infernix::MessagePart video;
@@ -144,7 +148,15 @@ int main() {
             const std::vector<TokenId> expected = item.at("ids").get<std::vector<TokenId>>();
             std::size_t at = 0;
             while (at < ids.size() && at < expected.size() && ids[at] == expected[at]) { ++at; }
-            if (at == ids.size() && at == expected.size()) {
+            // The sampled grid is a result in its own right (DR-897): equal placeholder counts can hide another layout.
+            const auto& grid_view = q::PreparedPromptAccess::view(prepared);
+            const Json& grid      = item.at("grid");
+            const bool geometry =
+                grid_view.vision_items.size() == 1 && grid.is_array() && grid.size() == 3 &&
+                grid_view.vision_items.front().grid.temporal == grid.at(0).get<std::int32_t>() &&
+                grid_view.vision_items.front().grid.height == grid.at(1).get<std::int32_t>() &&
+                grid_view.vision_items.front().grid.width == grid.at(2).get<std::int32_t>();
+            if (at == ids.size() && at == expected.size() && geometry) {
                 std::cout << "PASS " << name << ": " << ids.size() << " ids\n";
                 continue;
             }

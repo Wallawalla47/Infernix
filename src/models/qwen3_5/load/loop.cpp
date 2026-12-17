@@ -80,8 +80,9 @@ std::string coda_prefix(const LoopConfig& loop, std::uint32_t layer) {
 }
 
 std::uint32_t member(const Json& value, const char* key, const std::filesystem::path& source) {
-    if (!value.contains(key) || !value.at(key).is_number_integer() || value.at(key).get<std::int64_t>() < 0) {
-        refuse(source, std::string("its loop_config has no non-negative integer '") + key + "'");
+    if (!value.contains(key) || !value.at(key).is_number_integer() || value.at(key).get<std::int64_t>() < 0 ||
+        value.at(key).get<std::int64_t>() > std::numeric_limits<std::uint32_t>::max()) {
+        refuse(source, std::string("its loop_config has no integer '") + key + "' in [0, 4294967295]");
     }
     return static_cast<std::uint32_t>(value.at(key).get<std::int64_t>());
 }
@@ -157,7 +158,14 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
     loop.stored_layers  = text.num_hidden_layers;
     loop.core_begin     = member(c, "core_start", out.source);
     loop.core_end       = member(c, "core_end", out.source);
-    loop.coda_end       = loop.core_end + member(c, "coda_lora_layers", out.source);
+    {
+        // The sum is taken wide: a wrapped end would pass for a valid layer.
+        const std::uint64_t coda_end = std::uint64_t{loop.core_end} + member(c, "coda_lora_layers", out.source);
+        if (coda_end > std::numeric_limits<std::uint32_t>::max()) {
+            refuse(out.source, "its core_end and coda_lora_layers lie past 4294967295");
+        }
+        loop.coda_end = static_cast<std::uint32_t>(coda_end);
+    }
     loop.lora_rank      = member(c, "lora_rank", out.source);
     loop.mixer_rank     = member(c, "mixer_rank", out.source);
     loop.entry_rank     = member(c, "entry_rank", out.source);

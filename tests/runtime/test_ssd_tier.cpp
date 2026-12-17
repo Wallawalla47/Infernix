@@ -193,6 +193,28 @@ void test_codec() {
     std::mt19937 rng(9);
     for (std::byte& b : in) { b = static_cast<std::byte>(rng()); }
     require(round_trip("random bytes") == 4U + kBytes, "an incompressible slab is stored raw");
+    // RX-598: a slab whose rows shrink it is packed even when a worst-case row would not fit after it: a single
+    // all-zero row (455 packed bytes against 512 raw) and a two-row slab.
+    for (const std::size_t rows : {std::size_t{1}, std::size_t{2}}) {
+        const std::size_t bytes = rows * kCodecRowBytes;
+        std::vector<std::byte> zero(bytes, std::byte{0}), coded(codec_payload_bound(bytes)), back(bytes);
+        const std::size_t coded_size = encode_slab(zero.data(), bytes, coded.data());
+        require(coded_size < 4U + bytes && decode_slab(coded.data(), coded_size, back.data(), bytes) && back == zero,
+                "a compressible " + std::to_string(rows) + "-row slab is not stored raw");
+    }
+    // DR-100: the first block's extra key is recorded even when no earlier block exists to spell the others out.
+    {
+        std::vector<TokenId> history(2 * kBlockTokens + 5, 7);
+        std::vector<std::uint64_t> hashes, extras;
+        extend_history_keys(history, hashes, extras, 0);
+        require(hashes.size() == 2 && extras.empty(), "an untagged history keeps its extras empty");
+        hashes.clear();
+        extend_history_keys(history, hashes, extras, 9);
+        require(hashes.size() == 2 && extras == std::vector<std::uint64_t>{9, 9}, "a tagged first block records its extra");
+        history.resize(3 * kBlockTokens + 1, 7);
+        extend_history_keys(history, hashes, extras, 9);
+        require(hashes.size() == 3 && extras == std::vector<std::uint64_t>{9, 9, 9}, "a later block of the tag extends them");
+    }
     // A damaged payload is refused.
     fill_state(in.data(), kBytes, 11);
     const std::size_t size = encode_slab(in.data(), kBytes, payload.data());
@@ -1263,6 +1285,34 @@ void test_file_extra(const std::filesystem::path& directory) {
     std::vector<std::byte> oversized(kMaxExtraBytes + 1);
     const PersistResult refused = write(std::move(oversized));
     require(!refused.ok && !refused.message.empty(), "bytes past the bound are refused");
+
+    // RX-550: a failure after the payload was read (the family refuses its bytes) is reported to the startup observer
+    // as the phase's one terminal event, Failed, not as a Complete followed by another; a restore that works reports
+    // Complete once.
+    require(write(bytes).ok, "the file is saved again");
+    const auto terminal_events = [&](bool throws) {
+        std::vector<StartupStatus> terminal;
+        StartupObserver observer;
+        observer.callback = [&](const StartupEvent& event) {
+            if (event.phase == StartupPhase::PrefixCacheLoad &&
+                (event.status == StartupStatus::Complete || event.status == StartupStatus::Failed)) {
+                terminal.push_back(event.status);
+            }
+        };
+        Backend other;
+        PrefixCacheIndex fresh(config(), other);
+        PersistBinding binding = host_binding([&](std::uint32_t id) { return other.slab(id); }, 4);
+        binding.take_extra     = [&](std::span<const std::byte>) {
+            if (throws) { throw std::runtime_error("the family refuses its bytes"); }
+        };
+        const PersistResult loaded = load_prefix_cache(fresh, binding, file, "fp", observer);
+        require(loaded.ok != throws, "the restore's result follows the family's bytes");
+        return terminal;
+    };
+    require(terminal_events(true) == std::vector<StartupStatus>{StartupStatus::Failed},
+            "a restore whose payload step failed reports Failed once, never Complete");
+    require(terminal_events(false) == std::vector<StartupStatus>{StartupStatus::Complete},
+            "a restore that worked reports Complete once");
 }
 
 // A Host slab whose bytes changed on the drive (§5.5): its content hash no longer matches, and the entry

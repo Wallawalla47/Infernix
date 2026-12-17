@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -51,8 +52,21 @@ RouteTrace::RouteTrace(const std::filesystem::path& path, const RouteTraceSetup&
     write(header.data(), sizeof(header));
 }
 
+// fclose flushes the last buffered records, so it is where a deferred write error shows: a trace that lost its tail is
+// reported rather than left looking complete.
+void RouteTrace::close() {
+    if (file_ == nullptr) { return; }
+    std::FILE* file = file_;
+    file_           = nullptr;
+    if (std::fclose(file) != 0) { throw std::runtime_error("route trace: the final flush failed; the trace is incomplete"); }
+}
+
 RouteTrace::~RouteTrace() {
-    if (file_ != nullptr) { (void)std::fclose(file_); }
+    try {
+        close();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[engine] %s\n", error.what());
+    }
 }
 
 void RouteTrace::write(const void* data, std::size_t bytes) {

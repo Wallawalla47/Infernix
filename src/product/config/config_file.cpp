@@ -128,6 +128,7 @@ private:
             for (const toml::node& item : *values) {
                 std::optional<std::string> text = scalar_text(item);
                 if (!text) { fail(setting.at, "'" + key + "' takes strings or numbers"); }
+                if (text->find('\0') != std::string::npos) { fail(setting.at, "'" + key + "' contains a NUL character, which an argument cannot carry"); }
                 file.arguments.push_back(name);
                 file.arguments.push_back(std::move(*text));
             }
@@ -135,6 +136,7 @@ private:
         }
         std::optional<std::string> text = scalar_text(value);
         if (!text) { fail(setting.at, "'" + key + "' takes a string or a number"); }
+        if (text->find('\0') != std::string::npos) { fail(setting.at, "'" + key + "' contains a NUL character, which an argument cannot carry"); }
         file.arguments.push_back(name);
         file.arguments.push_back(std::move(*text));
     }

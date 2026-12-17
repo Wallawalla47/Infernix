@@ -132,12 +132,22 @@ GpuTelemetrySample GpuTelemetry::sample() const {
     if (l.device == nullptr) { return out; }
     out.valid = true;
     unsigned value = 0;
-    if (l.clock != nullptr && l.clock(l.device, Library::kClockSm, &value) == 0) { out.sm_clock_mhz = value; }
-    if (l.clock != nullptr && l.clock(l.device, Library::kClockMemory, &value) == 0) { out.memory_clock_mhz = value; }
-    if (l.temperature != nullptr && l.temperature(l.device, Library::kTemperatureGpu, &value) == 0) {
-        out.temperature_c = value;
+    if (l.clock != nullptr && l.clock(l.device, Library::kClockSm, &value) == 0) {
+        out.sm_clock_mhz = value;
+        out.has_sm_clock = true;
     }
-    if (l.power != nullptr && l.power(l.device, &value) == 0) { out.power_watts = static_cast<double>(value) * 1e-3; }
+    if (l.clock != nullptr && l.clock(l.device, Library::kClockMemory, &value) == 0) {
+        out.memory_clock_mhz = value;
+        out.has_memory_clock = true;
+    }
+    if (l.temperature != nullptr && l.temperature(l.device, Library::kTemperatureGpu, &value) == 0) {
+        out.temperature_c   = value;
+        out.has_temperature = true;
+    }
+    if (l.power != nullptr && l.power(l.device, &value) == 0) {
+        out.power_watts = static_cast<double>(value) * 1e-3;
+        out.has_power   = true;
+    }
     unsigned long long wide = 0;
     if (l.energy != nullptr && l.energy(l.device, &wide) == 0) {
         out.has_energy         = true;
@@ -145,11 +155,13 @@ GpuTelemetrySample GpuTelemetry::sample() const {
     }
     if (l.reasons != nullptr && l.reasons(l.device, &wide) == 0) { out.clock_event_reasons = wide; }
     Library::ViolationTime power{}, thermal{};
-    if (l.violation != nullptr && l.violation(l.device, Library::kPolicyPower, &power) == 0 &&
-        l.violation(l.device, Library::kPolicyThermal, &thermal) == 0) {
-        out.has_violations       = true;
-        out.power_violation_ns   = power.violation_time;
-        out.thermal_violation_ns = thermal.violation_time;
+    if (l.violation != nullptr && l.violation(l.device, Library::kPolicyPower, &power) == 0) {
+        out.has_power_violation = true;
+        out.power_violation_ns  = power.violation_time;
+    }
+    if (l.violation != nullptr && l.violation(l.device, Library::kPolicyThermal, &thermal) == 0) {
+        out.has_thermal_violation = true;
+        out.thermal_violation_ns  = thermal.violation_time;
     }
     return out;
 }

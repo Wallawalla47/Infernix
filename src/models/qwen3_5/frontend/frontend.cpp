@@ -31,6 +31,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -599,7 +600,19 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
 ModelSamplingDefaults sampling_presets(std::string_view json) {
     nlohmann::json value;
     try {
-        value = nlohmann::json::parse(json);
+        // A repeated member would silently keep the last one (a greedy preset turned into a sampled one): refused (RX-519).
+        std::vector<std::set<std::string>> seen;
+        value = nlohmann::json::parse(
+            json, [&seen](int, nlohmann::json::parse_event_t event, nlohmann::json& parsed) mutable {
+                if (event == nlohmann::json::parse_event_t::object_start) {
+                    seen.emplace_back();
+                } else if (event == nlohmann::json::parse_event_t::object_end) {
+                    seen.pop_back();
+                } else if (event == nlohmann::json::parse_event_t::key && !seen.back().insert(parsed.get<std::string>()).second) {
+                    throw std::invalid_argument("sampling.json: repeated member " + parsed.get<std::string>());
+                }
+                return true;
+            });
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument(std::string("sampling.json: ") + error.what());
     }

@@ -94,6 +94,9 @@ struct CpuRateReading {
     double columns    = 0.0;
     double busy_share = -1.0; // other processes' CPU share when they kept the CPU busy through it, else < 0
     std::string note;         // how it was taken (the startup report's parenthesis)
+    // The host's CPU load could not be measured through it (a failed counter read, host_load.h): neither a quiet
+    // reading nor one with a known busy share, so it never counts as quiet. busy_share is then 0.
+    bool unverified = false;
 };
 // A settled reading an earlier start of the same machine and configuration took (load_cpu_rate_reference): it lets a
 // start whose own readings agree with it end without the settling pause. The session always takes its own readings.
@@ -110,6 +113,7 @@ struct SettledCpuRates {
     std::vector<double> readings; // each reading's experts/s in order (none: no expert record in RAM, the
                                   // reference rates stand)
     double busy_share = -1.0;     // the last reading's when every reading was busy (the startup warns), else < 0
+    bool unverified   = false;    // no reading was quiet and the last one's CPU load could not be measured
     std::string note;             // the last reading's
     // The readings ended early because their best agreed with this reference (settle_cpu_rates); a start that
     // settled in full records its own rates as the next reference instead (never this one, which would ratchet).
@@ -154,17 +158,20 @@ inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: 
                                                       const std::function<void()>& pause = {},
                                                       const CpuRateReference* reference = nullptr) {
     SettledCpuRates out;
-    bool quiet = false; // some reading was taken on a quiet CPU
-    // One reading: false when there is none; `improved` when it beats the best experts/s by more than the rise.
+    bool quiet = false; // some reading was taken on a quiet, verified CPU
+    // One reading: false when there is none; `improved` when it beats the best experts/s, or the best columns/s, by
+    // more than the rise (the two rates settle independently, DR-262).
     const auto take = [&](bool& improved) {
         const std::optional<CpuRateReading> reading = read();
         if (!reading) { return false; }
-        improved       = reading->experts > out.experts * (1.0 + kRateSettleRise);
+        improved = reading->experts > out.experts * (1.0 + kRateSettleRise) ||
+                   reading->columns > out.columns * (1.0 + kRateSettleRise);
         out.experts    = std::max(out.experts, reading->experts);
         out.columns    = std::max(out.columns, reading->columns);
+        quiet          = quiet || (reading->busy_share < 0.0 && !reading->unverified);
         out.note       = reading->note;
-        quiet          = quiet || reading->busy_share < 0.0;
-        out.busy_share = quiet ? -1.0 : reading->busy_share;
+        out.busy_share = quiet ? -1.0 : (reading->unverified ? 0.0 : reading->busy_share);
+        out.unverified = !quiet && reading->unverified;
         out.readings.push_back(reading->experts);
         return true;
     };
@@ -181,7 +188,10 @@ inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: 
         if (!take(improved)) { return out; }
         (void)take(improved);
         const double low = reference->experts / (1.0 + kRateSettleGain), high = reference->experts * (1.0 + kRateSettleGain);
-        if (out.experts >= low && out.experts <= high) {
+        // The columns/s rate the session consumes must agree with the saved one as well (DR-262).
+        const bool columns_agree = !(reference->columns > 0.0) || (out.columns >= reference->columns / (1.0 + kRateSettleGain) &&
+                                                                    out.columns <= reference->columns * (1.0 + kRateSettleGain));
+        if (out.experts >= low && out.experts <= high && columns_agree) {
             out.confirmed = *reference;
             return out;
         }

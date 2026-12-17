@@ -498,7 +498,8 @@ void plan_qwen3_5_program(EnginePlan& plan, const EngineOptions& options, const 
         const OffloadedFrames estimate =
             estimate_offloaded_frames(*instance.model, sequence, reservation,
                                       planned_start_device_bytes(vram.weights_bytes, vram.draft_screen_bytes.value_or(0),
-                                                                 0, vram.adapter_bytes.value_or(0)),
+                                                                 vram.dspine_head_write_bytes.value_or(0),
+                                                                 vram.adapter_bytes.value_or(0)),
                                       open_vram_budget_source(device.device, options.vram_past_budget)->query(),
                                       *offload, device);
         vram.expert_frames      = estimate.frames;
@@ -1496,6 +1497,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (planned != nullptr) {
         if (const std::uint64_t screen = instance->parameters.draft_screen_bytes(); screen != 0) {
             planned->vram.draft_screen_bytes = screen;
+        }
+        if (const std::uint64_t dspine = instance->parameters.dspine_head_write_bytes(); dspine != 0) {
+            planned->vram.dspine_head_write_bytes = dspine;
         }
         if (const std::uint64_t adapter = instance->parameters.adapter_bytes(); adapter != 0) {
             planned->vram.adapter_bytes = adapter;

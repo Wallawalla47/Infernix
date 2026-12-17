@@ -152,9 +152,13 @@ def cubin_accesses(cubin: Path) -> dict[str, dict[str, int]]:
         shstrndx = first[6] if shstrndx == 0xFFFF else shstrndx
         f.seek(shoff)
         table = f.read(shentsize * shnum)
+        if len(table) != shentsize * shnum:
+            raise SystemExit(f"{cubin}: the section table is truncated")
         sections = [struct.unpack_from(entry, table, i * shentsize) for i in range(shnum)]
         f.seek(sections[shstrndx][4])
         names = f.read(sections[shstrndx][5])
+        if len(names) != sections[shstrndx][5]:
+            raise SystemExit(f"{cubin}: the section name table is truncated")
         functions: dict[str, dict[str, int]] = {}
         for name_offset, kind, flags, _, offset, size, *_ in sections:
             name = names[name_offset:names.index(b"\0", name_offset)].decode("utf-8", "replace")
@@ -162,7 +166,11 @@ def cubin_accesses(cubin: Path) -> dict[str, dict[str, int]]:
             if kind != 1 or not flags & 0x4 or not name.startswith(".text."):
                 continue
             f.seek(offset)
-            functions[stable_name(name[len(".text."):])] = opcode_counts(f.read(size))
+            code = f.read(size)
+            if len(code) != size:  # a section that extends past the end of the file was not read in full
+                raise SystemExit(f"{cubin}: section {name} declares {size} bytes at {offset} but the file holds "
+                                 f"{len(code)}")
+            functions[stable_name(name[len(".text."):])] = opcode_counts(code)
     return functions
 
 

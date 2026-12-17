@@ -2855,6 +2855,15 @@ void test_tap_planner() {
     const auto carried = plan_taps(5056, 5000, late_marker, at_base, {}, config, true);
     require(find(carried, 5030) && find(carried, 5030)->forward && !find(carried, 5050),
             "a boundary past the base that absorbs a forward opener must carry the forward mark");
+    // DR-966: a structural boundary less than kMinimumForwardTokens past the base cannot carry the opener: it is
+    // dropped as covered by the base, so the explicitly eligible opener stays as its own forward tap.
+    {
+        const std::vector<TapHint> near_base{{105, TapHintKind::Structural}, {140, TapHintKind::GenerationOpener}};
+        const std::vector<std::uint32_t> at_hundred{100};
+        const auto kept_opener = plan_taps(200, 100, near_base, at_hundred, {}, config, true);
+        require(find(kept_opener, 140) && find(kept_opener, 140)->forward && !find(kept_opener, 105),
+                "an opener clustered with a boundary that cannot be a forward tap must stay");
+    }
     for (const PlannedTap& tap : plan_taps(30020, 0, hints, {}, {}, config, true)) {
         require(!tap.forward || tap.position == 30010, "only the opener may be planned forward");
     }

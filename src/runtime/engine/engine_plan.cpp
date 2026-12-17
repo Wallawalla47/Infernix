@@ -74,7 +74,7 @@ std::uint64_t planned_start_device_bytes(std::uint64_t weights_bytes, std::uint6
 }
 
 std::uint64_t planned_beside_weights_bytes(const EnginePlanVram& vram) noexcept {
-    return vram.draft_screen_bytes.value_or(0) + vram.adapter_bytes.value_or(0);
+    return vram.draft_screen_bytes.value_or(0) + vram.dspine_head_write_bytes.value_or(0) + vram.adapter_bytes.value_or(0);
 }
 
 std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapacityPolicy& policy,

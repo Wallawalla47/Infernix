@@ -70,8 +70,23 @@ void check_probe(const char* name, const infernix::OwnedMedia& media, int width,
 
 } // namespace
 
+// DR-007: the low-detail long-side cap bounds the aligned canvas: a 512-pixel source of 40-pixel cells is 13 cells wide
+// unscaled (520 pixels), so it is downscaled to 12 (480), as 481 and 513 are; 480 fits and is left alone.
+void check_long_side_cap() {
+    ink::VisionConfig config;
+    config.patch_size = 20;
+    config.merge      = 2;
+    for (const std::int32_t width : {480, 481, 512, 513}) {
+        const auto cells = ink::image_cells(width, width, config, 100000, 512);
+        require(cells.cols == 12 && cells.rows == 12, "a " + std::to_string(width) + "-pixel image under the 512 cap was " +
+                                                              std::to_string(cells.cols) + " x " + std::to_string(cells.rows) + " cells");
+        require(cells.resized == (width != 480), "resize flag at width " + std::to_string(width));
+    }
+}
+
 int main() {
     try {
+        check_long_side_cap();
         const auto& jpeg = jpeg_fixtures::cases[0];
         check_probe("jpeg", image_of(decode_base64(jpeg.encoded)), jpeg.width, jpeg.height);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG

@@ -102,8 +102,10 @@ TemporarySibling::TemporarySibling(const std::filesystem::path& target, unsigned
     std::error_code error;
     for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
         unsigned long pid = 0;
-        if (parse_name(it->path().filename().native(), prefix, pid) && !process_runs(pid)) {
-            std::error_code ignored;
+        std::error_code ignored;
+        // Only a regular file is a leftover: this helper creates no other kind (an empty folder of that name is not
+        // its own, DR-586).
+        if (parse_name(it->path().filename().native(), prefix, pid) && it->is_regular_file(ignored) && !process_runs(pid)) {
             std::filesystem::remove(it->path(), ignored);
         }
     }

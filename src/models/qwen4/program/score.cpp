@@ -140,13 +140,22 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     // The bound sequence is released exactly once, on success or failure: a sampled prompt's pending token is discarded
     // with its lane, one that sampled nothing is aborted.
     bool released = false;
-    const auto release_sequence = [&]() noexcept {
-        if (std::exchange(released, true)) { return; }
+    // What the release reports: a lane that was not consumed, or the device failure it hit (generation reads the same
+    // result at engine_core.h's release sites); the success path throws it instead of returning a result over a lane
+    // in an unknown state (DR-911), the failure path keeps its own error.
+    const auto release_sequence = [&]() noexcept -> std::exception_ptr {
+        if (std::exchange(released, true)) { return {}; }
+        const char* const unconsumed = "Qwen4: the scored sequence could not be released";
         if (pending) {
-            (void)discard(std::move(*pending));
-        } else {
-            (void)abort(sequence);
+            if (discard(std::move(*pending)).status != runtime::ConsumeStatus::Consumed) {
+                return std::make_exception_ptr(std::logic_error(unconsumed));
+            }
+            return {};
         }
+        const AbortResult aborted = abort(sequence);
+        if (aborted.device_error) { return aborted.device_error; }
+        if (aborted.status != runtime::ConsumeStatus::Consumed) { return std::make_exception_ptr(std::logic_error(unconsumed)); }
+        return {};
     };
     try {
         scoring_ = true;
@@ -265,14 +274,14 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             output.candidate_logprobs.insert(output.candidate_logprobs.end(), floats + candidate_logprobs_at,
                                              floats + candidate_logprobs_at + static_cast<std::size_t>(columns) * per_position);
         }
-        release_sequence();
+        if (const std::exception_ptr failure = release_sequence()) { std::rethrow_exception(failure); }
     } catch (...) {
         scoring_               = false;
         score_hidden_position_ = -1;
         // A tile's logits copies may still be in flight into the result and the staging above, which outlive this
         // block: the stream finishes (or its error is already the one thrown) before the lane goes.
         try { device_.synchronize(); } catch (...) {}
-        release_sequence();
+        (void)release_sequence();
         throw;
     }
     return output;

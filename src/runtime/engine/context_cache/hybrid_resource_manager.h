@@ -67,9 +67,12 @@ public:
             if (state == prefetch_.end()) {
                 prefetch_.push_back(PrefetchState{.id = target.id});
                 state = std::prev(prefetch_.end());
-            } else if (!state->retry && program.hybrid_prefetch_room() <= state->room) {
+            } else if (!state->retry && state->spare_only == (rank != 0) && program.hybrid_prefetch_room() <= state->room) {
+                // (A target promoted to the head is tried again: the head's eligibility is broader than a later
+                // one's, so the same room can serve it now, DR-953.)
                 continue;
             }
+            state->spare_only = rank != 0;
             const std::optional<std::uint32_t> started =
                 program.hybrid_prefetch(*target.base, rank != 0);
             // A prefetch still in flight, or one that copied blocks, may leave more to copy.
@@ -209,6 +212,7 @@ private:
     struct PrefetchState {
         std::uint64_t id   = 0;
         bool retry         = false;
+        bool spare_only    = false; // the attempt took spare room only (a target behind the head)
         std::uint32_t room = 0;
     };
     std::vector<PrefetchState> prefetch_;

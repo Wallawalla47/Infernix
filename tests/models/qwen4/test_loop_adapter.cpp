@@ -295,6 +295,18 @@ void check_refusals() {
             "missing entry_a");
     refused([](Fixture& f) { f.tensors[3].shape = {kRank, kWidth}; }, "another shape", "entry_b transposed");
     refused([](Fixture& f) { f.config["loop_config"]["mixer_layers"] = {3}; }, "mixer_layers differ", "mixer_layers");
+    // DR-810, DR-813: an unknown s_hat_mode spelling and a mixer list that is not a list of distinct core layers.
+    refused([](Fixture& f) { f.config["loop_config"]["s_hat_mode"] = "rms_mach"; }, "s_hat_mode", "s_hat_mode typo");
+    refused([](Fixture& f) { f.config["loop_config"]["mixer_layers"] = "3"; }, "mixer_layers", "mixer_layers type");
+    // The stored mixers (layers 3 and 5) listed with a duplicate, and with one more layer outside the core: both passed
+    // before (the list was reduced to a set and compared over the core only).
+    refused([](Fixture& f) { f.config["loop_config"]["mixer_layers"] = {3, 3, 5}; }, "distinct layers of its core",
+            "mixer_layers duplicate");
+    refused([](Fixture& f) { f.config["loop_config"]["mixer_layers"] = {3, 5, kLayers - 1}; }, "distinct layers of its core",
+            "mixer_layers outside the core");
+    // A coda end that wraps in 32 bits (core_end 6 + 4294967295) is refused, not read as layer 5.
+    refused([](Fixture& f) { f.config["loop_config"]["coda_lora_layers"] = std::uint64_t{0xFFFFFFFFU}; }, "past 4294967295",
+            "coda end wrapping");
     refused([](Fixture& f) { f.config["loop_config"]["hc_count"] = 4; }, "hc_count differs", "hc_count");
     refused([](Fixture& f) { f.config["loop_config"]["mixer_source"] = "layer_tap"; }, "core_exit", "layer_tap mixers");
     refused([](Fixture& f) { f.config["loop_config"]["core_end"] = kLayers + 1; }, "outside this model's", "core end");

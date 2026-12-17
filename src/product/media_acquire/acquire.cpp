@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace infernix::product::media_acquire {
@@ -48,6 +50,40 @@ long bounded_timeout_ms(const Policy& policy, int configured) {
         std::chrono::duration_cast<std::chrono::milliseconds>(policy.deadline - Clock::now())
             .count();
     return std::min<long>(configured, std::max<std::int64_t>(1, remaining));
+}
+
+bool starts_with_ignore_case(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) { return false; }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        if (lower(text[i]) != lower(prefix[i])) { return false; }
+    }
+    return true;
+}
+
+// One round of RFC 3986 percent-decoding (a literal '+' stays '+').
+std::string percent_decode(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    const auto hex = [](char c) {
+        if (c >= '0' && c <= '9') { return c - '0'; }
+        if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+        if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+        return -1;
+    };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '%') {
+            out += text[i];
+            continue;
+        }
+        if (i + 2 >= text.size()) { throw std::invalid_argument("malformed percent escape in media data"); }
+        const int high = hex(text[i + 1]);
+        const int low  = hex(text[i + 2]);
+        if (high < 0 || low < 0) { throw std::invalid_argument("malformed percent escape in media data"); }
+        out += static_cast<char>(high * 16 + low);
+        i += 2;
+    }
+    return out;
 }
 
 std::vector<std::uint8_t> decode_base64(std::string_view text) {
@@ -147,7 +183,8 @@ UrlParts parse_url(std::string_view value) {
     return out;
 }
 
-std::string resolve_public(const UrlParts& url, bool allow_private) {
+std::string resolve_public(const UrlParts& url, const Policy& policy) {
+    const bool allow_private = policy.allow_private_network;
 #ifdef _WIN32
     static std::once_flag winsock_init;
     std::call_once(winsock_init, [] {
@@ -159,11 +196,50 @@ std::string resolve_public(const UrlParts& url, bool allow_private) {
         }
     });
 #endif
-    addrinfo hints{};
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* raw     = nullptr;
-    const int rc      = getaddrinfo(url.host.c_str(), url.port.c_str(), &hints, &raw);
+    // getaddrinfo cannot be interrupted: it runs on its own thread while this one waits in short slices, so a
+    // cancelled request or an exhausted deadline is noticed within one slice. An abandoned lookup frees its own
+    // result when it ends.
+    struct Lookup {
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool done      = false;
+        bool abandoned = false;
+        int rc         = 0;
+        addrinfo* raw  = nullptr;
+    };
+    const auto lookup = std::make_shared<Lookup>();
+    std::thread([lookup, host = url.host, port = url.port] {
+        addrinfo hints{};
+        hints.ai_family   = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* found   = nullptr;
+        const int result  = getaddrinfo(host.c_str(), port.c_str(), &hints, &found);
+        std::lock_guard lock(lookup->mutex);
+        lookup->rc  = result;
+        lookup->raw = found;
+        lookup->done = true;
+        if (lookup->abandoned && found != nullptr) {
+            freeaddrinfo(found);
+            lookup->raw = nullptr;
+        }
+        lookup->ready.notify_all();
+    }).detach();
+    {
+        std::unique_lock lock(lookup->mutex);
+        while (!lookup->done) {
+            lookup->ready.wait_for(lock, std::chrono::milliseconds(50));
+            if (lookup->done) { break; }
+            try {
+                check_control(policy);
+            } catch (...) {
+                lookup->abandoned = true;
+                throw;
+            }
+        }
+    }
+    addrinfo* raw = lookup->raw;
+    lookup->raw   = nullptr;
+    const int rc  = lookup->rc;
     if (rc != 0) {
         throw Error(ErrorKind::RemoteUnavailable,
 #ifdef _WIN32
@@ -194,13 +270,30 @@ std::string resolve_public(const UrlParts& url, bool allow_private) {
     return selected;
 }
 
-struct CurlBuffer {
+constexpr std::size_t kMaximumIgnoredBodyBytes = 4U << 20;
+
+// One transfer's state shared with libcurl's C callbacks. Only a 2xx response's body is the media: a redirect's or
+// an error's body is dropped (the status and Location are what the caller needs) and never counts against the byte
+// limit, and an exception from the buffer's allocation is kept for the caller instead of crossing libcurl.
+struct Transfer {
+    const Policy* policy = nullptr;
+    CURL* curl           = nullptr;
     std::vector<std::uint8_t> bytes;
-    std::size_t limit = 0;
+    std::size_t limit    = 0;
+    std::size_t ignored_bytes = 0;
+    bool body_ignored    = false; // a redirect's or error's body ran past kMaximumIgnoredBodyBytes
+    bool too_large       = false;
+    bool allocation_failed = false;
+
+    [[nodiscard]] bool success_status() const {
+        long status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        return status >= 200 && status < 300;
+    }
 };
 
 int curl_progress(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
-    const auto& policy = *static_cast<const Policy*>(opaque);
+    const auto& policy = *static_cast<Transfer*>(opaque)->policy;
     try {
         return (policy.is_cancelled && policy.is_cancelled()) ||
                        (policy.deadline != Clock::time_point{} && Clock::now() >= policy.deadline)
@@ -209,13 +302,31 @@ int curl_progress(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t) 
     } catch (...) { return 1; }
 }
 
-std::size_t curl_write(char* data, std::size_t size, std::size_t count, void* opaque) {
-    auto& out = *static_cast<CurlBuffer*>(opaque);
+std::size_t curl_write(char* data, std::size_t size, std::size_t count, void* opaque) noexcept {
+    auto& out = *static_cast<Transfer*>(opaque);
     if (size != 0 && count > std::numeric_limits<std::size_t>::max() / size) { return 0; }
     const std::size_t amount = size * count;
-    if (amount > out.limit - std::min(out.limit, out.bytes.size())) { return 0; }
-    out.bytes.insert(out.bytes.end(), reinterpret_cast<std::uint8_t*>(data),
-                     reinterpret_cast<std::uint8_t*>(data) + amount);
+    if (!out.success_status()) {
+        // The body of a redirect or an error is read and dropped (the transfer must finish for the redirect's
+        // Location to be known), up to a bound that keeps a runaway response from holding the request.
+        out.ignored_bytes += amount;
+        if (out.ignored_bytes > kMaximumIgnoredBodyBytes) {
+            out.body_ignored = true;
+            return 0;
+        }
+        return amount;
+    }
+    if (amount > out.limit - std::min(out.limit, out.bytes.size())) {
+        out.too_large = true;
+        return 0;
+    }
+    try {
+        out.bytes.insert(out.bytes.end(), reinterpret_cast<std::uint8_t*>(data),
+                         reinterpret_cast<std::uint8_t*>(data) + amount);
+    } catch (...) {
+        out.allocation_failed = true;
+        return 0;
+    }
     return amount;
 }
 
@@ -231,7 +342,7 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
     for (int redirect = 0; redirect <= policy.max_redirects; ++redirect) {
         check_control(policy);
         const UrlParts parts = parse_url(url);
-        const std::string ip = resolve_public(parts, policy.allow_private_network);
+        const std::string ip = resolve_public(parts, policy);
         check_control(policy);
         std::string resolve = parts.host + ":" + parts.port + ":";
         resolve += ip.find(':') == std::string::npos ? ip : "[" + ip + "]";
@@ -242,7 +353,10 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
         std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
                                                                  curl_easy_cleanup);
         if (!curl) { throw std::runtime_error("failed to create libcurl handle"); }
-        CurlBuffer buffer{.bytes = {}, .limit = policy.max_bytes};
+        Transfer transfer;
+        transfer.policy = &policy;
+        transfer.curl   = curl.get();
+        transfer.limit  = policy.max_bytes;
         curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https");
         curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
@@ -256,22 +370,26 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
         curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
         curl_easy_setopt(curl.get(), CURLOPT_PROXY, "");
         curl_easy_setopt(curl.get(), CURLOPT_RESOLVE, resolve_list);
-        curl_easy_setopt(curl.get(), CURLOPT_MAXFILESIZE_LARGE,
-                         static_cast<curl_off_t>(policy.max_bytes));
         curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, curl_write);
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &buffer);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &transfer);
         curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, curl_progress);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &policy);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &transfer);
+        // A gzip, deflate or brotli response is decoded, so the bytes (and the limit) are the media's own.
+        curl_easy_setopt(curl.get(), CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "infernix/vision");
         const CURLcode code = curl_easy_perform(curl.get());
+        if (transfer.allocation_failed) { throw std::bad_alloc(); }
+        if (code == CURLE_WRITE_ERROR && transfer.body_ignored) {
+            throw Error(ErrorKind::RemoteUnavailable, "media URL returned an oversized HTTP error or redirect body");
+        }
         if (code != CURLE_OK) {
             check_control(policy);
             if (code == CURLE_OPERATION_TIMEDOUT) {
                 throw Error(ErrorKind::RemoteTimeout,
                             "media URL fetch timed out: " + std::string(curl_easy_strerror(code)));
             }
-            if (code == CURLE_FILESIZE_EXCEEDED || code == CURLE_WRITE_ERROR) {
+            if (transfer.too_large || code == CURLE_FILESIZE_EXCEEDED || code == CURLE_WRITE_ERROR) {
                 throw Error(ErrorKind::BudgetExceeded, "media URL exceeds byte limit");
             }
             throw Error(ErrorKind::RemoteUnavailable,
@@ -281,7 +399,7 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
         curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
         if (status >= 200 && status < 300) {
             check_control(policy);
-            return buffer.bytes;
+            return transfer.bytes;
         }
         if (status < 300 || status >= 400 || redirect == policy.max_redirects) {
             throw Error(ErrorKind::RemoteUnavailable,
@@ -300,14 +418,17 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
 std::vector<std::uint8_t> read_path(const Source& source, const Policy& policy) {
     check_control(policy);
     std::error_code ec;
-    std::filesystem::path path = std::filesystem::weakly_canonical(source.value, ec);
+    // The text is UTF-8 (a JSON string): a native path is made from it explicitly, not from the ANSI code page.
+    const std::filesystem::path given{std::u8string(source.value.begin(), source.value.end())};
+    std::filesystem::path path = std::filesystem::weakly_canonical(given, ec);
     if (ec || !std::filesystem::is_regular_file(path, ec)) {
         throw std::invalid_argument("media path is not a regular file: " + source.value);
     }
     if (!policy.media_root.empty()) {
         const std::filesystem::path root = std::filesystem::weakly_canonical(policy.media_root, ec);
         const auto relative              = std::filesystem::relative(path, root, ec);
-        if (ec || relative.empty() || relative.generic_string().starts_with("..")) {
+        // Outside the root when the way there starts with a ".." component ("..preview.png" is a file name).
+        if (ec || relative.empty() || *relative.begin() == "..") {
             throw std::invalid_argument("media path is outside configured media root");
         }
     }
@@ -359,16 +480,29 @@ std::vector<std::uint8_t> acquire_bytes(const Source& source, const Policy& poli
     }
     if (source.kind == SourceKind::Data) {
         const std::size_t comma = source.value.find(',');
-        if (!source.value.starts_with("data:") || comma == std::string::npos ||
-            source.value.substr(0, comma).find(";base64") == std::string::npos) {
+        // The scheme and the base64 marker are case-insensitive (RFC 3986, RFC 2397); the payload is not.
+        std::string header = source.value.substr(0, comma == std::string::npos ? 0 : comma);
+        std::transform(header.begin(), header.end(), header.begin(),
+                       [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
+        if (!starts_with_ignore_case(source.value, "data:") || comma == std::string::npos ||
+            header.find(";base64") == std::string::npos) {
             throw std::invalid_argument("media data source must be a base64 data URI");
         }
-        const std::size_t encoded = source.value.size() - comma - 1;
-        if (encoded > (policy.max_bytes / 3 + 1) * 4) {
+        // A URI-encoded payload (%2B, %3D) is decoded once; the size gate counts the base64 characters that
+        // carry data, not the line breaks a wrapped payload carries, so the decoded byte limit alone decides.
+        std::string unescaped;
+        std::string_view payload = std::string_view(source.value).substr(comma + 1);
+        if (payload.find('%') != std::string_view::npos) {
+            unescaped = percent_decode(payload);
+            payload   = unescaped;
+        }
+        const auto significant = static_cast<std::size_t>(std::count_if(payload.begin(), payload.end(), [](char c) {
+            return c != ' ' && c != '\n' && c != '\r' && c != '\t' && c != '=';
+        }));
+        if (significant > (policy.max_bytes / 3 + 1) * 4) {
             throw Error(ErrorKind::BudgetExceeded, "media data exceeds byte limit");
         }
-        std::vector<std::uint8_t> bytes =
-            decode_base64(std::string_view(source.value).substr(comma + 1));
+        std::vector<std::uint8_t> bytes = decode_base64(payload);
         check_control(policy);
         if (bytes.size() > policy.max_bytes) {
             throw Error(ErrorKind::BudgetExceeded, "media data exceeds byte limit");

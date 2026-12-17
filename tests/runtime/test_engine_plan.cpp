@@ -98,13 +98,14 @@ int main() {
         plan.vram.weights_bytes      = 20000;
         plan.vram.draft_screen_bytes = 3000;
         plan.vram.adapter_bytes      = 2000;
+        plan.vram.dspine_head_write_bytes = 700;
         const SequenceCapacityCurve curve = curve_for(8192, 1);
         // A start's free memory after the weights also excludes them (allocated before the KV sizing).
         const std::size_t free_bytes = planned_free_after_weights(60000, plan.vram.weights_bytes, 5000);
         failures += check(free_bytes == 35000, "the free memory a start sizes against excludes the screen and adapter");
         const auto resolved = plan_capacity(plan, KvCapacityPolicy::automatic(), curve, free_bytes, 1000);
-        failures += check(resolved && plan.vram.planned_bytes == 20000 + 3000 + 2000 + resolved->runtime_reservation_bytes,
-                          "planned bytes: weights, screen, adapter and the reservation");
+        failures += check(resolved && plan.vram.planned_bytes == 20000 + 3000 + 700 + 2000 + resolved->runtime_reservation_bytes,
+                          "planned bytes: weights, screen, DSpine table, adapter and the reservation");
         EnginePlan refused;
         refused.vram.weights_bytes = 20000;
         refused.vram.adapter_bytes = 2000;

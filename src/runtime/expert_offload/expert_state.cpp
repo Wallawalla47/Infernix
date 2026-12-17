@@ -55,7 +55,7 @@ std::string save_expert_state(const std::filesystem::path& path, std::string_vie
         out.write(reinterpret_cast<const char*>(state.ranked.data()),
                   static_cast<std::streamsize>(state.ranked.size() * sizeof(std::uint32_t)));
         out.write(kMagic.data(), kMagic.size());
-        out.flush();
+        out.close(); // the final flush happens here: its error must be seen before the file replaces the good one
         if (!out) { return "writing " + temporary->path().string() + " failed"; }
     }
     std::error_code error;

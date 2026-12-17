@@ -89,9 +89,6 @@ def main() -> int:
     parser.add_argument("resources", type=Path)
     args = parser.parse_args()
     resources = read_resources(args.source)
-    args.resources.mkdir(parents=True, exist_ok=True)
-    for name, payload in resources.items():
-        (args.resources / name).write_bytes(payload)
 
     tokenizer = Tokenizer.from_str(resources["tokenizer.json"].decode("utf-8"))
     texts = sweep() if args.sweep else corpus(INKLING, size=2600)
@@ -106,6 +103,11 @@ def main() -> int:
     # One case per line, so a regenerated file diffs by case.
     head = json.dumps({key: value for key, value in golden.items() if key != "cases"}, ensure_ascii=False, indent=0)
     lines = [json.dumps(case, ensure_ascii=False, separators=(",", ":")) for case in cases]
+    # Nothing is written before the oracle has produced every case: a failure leaves the old inputs beside the old
+    # golden. The resources and the golden are then published together.
+    args.resources.mkdir(parents=True, exist_ok=True)
+    for name, payload in resources.items():
+        (args.resources / name).write_bytes(payload)
     args.golden.write_text(head[:-2] + ',\n"cases": [\n' + ",\n".join(lines) + "\n]\n}\n", encoding="utf-8")
     print(f"{len(cases)} cases, tokenizer {golden['tokenizer_json_sha256'][:16]}, tokenizers {tokenizers.__version__}")
     return 0

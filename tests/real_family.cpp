@@ -81,6 +81,13 @@ RealTestRegistration::RealTestRegistration(const char* name, RealTestEntry entry
 int run_real_cases(int argc, char** argv) {
     auto& tests = registry();
     std::sort(tests.begin(), tests.end(), [](const Member& a, const Member& b) { return a.name < b.name; });
+    // A name registered twice would run whichever came first for both: refuse the executable (DR-833).
+    const auto twin = std::adjacent_find(tests.begin(), tests.end(),
+                                         [](const Member& a, const Member& b) { return a.name == b.name; });
+    if (twin != tests.end()) {
+        std::printf("FAIL: the real case %s is registered twice in this executable\n", std::string(twin->name).c_str());
+        return 2;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--list") == 0) {
         for (const Member& member : tests) { std::printf("%s\n", std::string(member.name).c_str()); }
         return 0;

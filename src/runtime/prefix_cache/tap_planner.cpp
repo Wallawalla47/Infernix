@@ -119,10 +119,11 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
         std::vector<bool> dropped(candidates.size(), false);
         std::optional<std::size_t> kept;
         for (const std::size_t index : semantic) {
-            // A forward opener stays when its cluster's earliest boundary is at or behind the base, where
-            // it can serve nothing new.
+            // A forward opener stays when its cluster's earliest boundary cannot be a forward tap itself: at or
+            // behind the base it serves nothing new, and less than kMinimumForwardTokens past it the tap would be
+            // dropped as covered by the base, taking the opener with it (DR-966).
             const bool forward_alone = opener_near_base && candidates[index].opener && kept &&
-                                       candidates[*kept].position <= base;
+                                       candidates[*kept].position < base + kMinimumForwardTokens;
             if (kept && !forward_alone &&
                 candidates[index].position - candidates[*kept].position < kMinimumTapSeparation) {
                 dropped[index] = true;

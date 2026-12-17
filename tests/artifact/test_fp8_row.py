@@ -77,3 +77,11 @@ def test_row_scaled_fp8_rejects_invalid_words_and_signatures():
     nonzero_codes[0, 0] = 0x38
     with pytest.raises(ValueError, match="zero row scale"):
         encode_fp8_row_scaled(nonzero_codes, _bf16_words(0x0000), (1, 2))
+
+
+def test_a_tiny_row_whose_scale_reciprocal_overflows_still_quantizes():
+    from tools.convert.quantization.fp8_row import quantize_bf16_rows
+
+    weight = torch.tensor([[1e-36, 0.0], [1e-35, 0.0]], dtype=torch.bfloat16)
+    words = quantize_bf16_rows(weight)
+    assert words.codes[:, 0].tolist() == [126, 126] and words.codes[:, 1].tolist() == [0, 0]  # the row's maximum is 448

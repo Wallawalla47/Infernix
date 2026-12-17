@@ -142,6 +142,25 @@ int main() {
             } catch (const std::invalid_argument&) { rejected = true; }
             require(rejected, "a main chain deeper than 15 is refused");
         }
+        // A candidate that continues an earlier side branch grows its leaf: it adds columns, not a path (DR-662), so it
+        // neither uses up the path budget nor is refused at the cap.
+        {
+            const std::vector<infernix::runtime::speculative::NgramMatch> grown{
+                candidate({1, 2, 3, 4, 5, 6, 7}, 40), candidate({1, 2, 40}, 30), candidate({1, 2, 40, 41, 42}, 25),
+                candidate({1, 60}, 20)};
+            const infernix::runtime::speculative::NgramTreeLimits three_paths{.depth = 7, .nodes = 16, .paths = 3};
+            const infernix::runtime::speculative::NgramTree roomy = build_ngram_tree(grown, three_paths, kDomain);
+            check_layout(roomy, grown, three_paths);
+            require(roomy.columns == 12 && roomy.row.paths == 3,
+                    "a grown leaf is one path: the later branch still fits (" + std::to_string(roomy.columns) + " columns, " +
+                        std::to_string(roomy.row.paths) + " paths)");
+            const infernix::runtime::speculative::NgramTreeLimits two_paths{.depth = 7, .nodes = 16, .paths = 2};
+            const infernix::runtime::speculative::NgramTree capped = build_ngram_tree(grown, two_paths, kDomain);
+            check_layout(capped, grown, two_paths);
+            require(capped.columns == 11 && capped.row.paths == 2,
+                    "at the path cap a leaf still grows and a new branch is refused (" + std::to_string(capped.columns) +
+                        " columns, " + std::to_string(capped.row.paths) + " paths)");
+        }
         // The proposer's candidates: propose()'s choice first, one per source, others after it.
         {
             infernix::runtime::speculative::NgramProposer proposer(1U << 12, 1U << 10);

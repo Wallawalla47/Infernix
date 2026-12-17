@@ -689,7 +689,11 @@ std::optional<std::uint32_t> largest_context(const EngineOptions& options, const
         return models::inkling2::Program::plan_device(program, config).fixed_bytes() + headroom <= free_bytes;
     };
     std::uint32_t upper = config.text.max_position_embeddings;
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit) { upper = std::min(upper, options.kv_capacity.explicit_tokens); }
+    // An explicit --kv-capacity sizes the generation pool: a scoring start has none (its window is its own
+    // reservation), so it is not bounded by it (DR-597).
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit && !program_options(options, lora_rank).causal_scoring) {
+        upper = std::min(upper, options.kv_capacity.explicit_tokens);
+    }
     const auto found = largest_fitting_context(upper, std::min(options.max_context, upper), fits);
     if (!found) { return std::nullopt; }
     const std::uint32_t unit = static_cast<std::uint32_t>(ops::inkling2::kKeyUnit);

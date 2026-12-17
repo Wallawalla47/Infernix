@@ -44,7 +44,14 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         const std::uint32_t scored = position + 1 - first_target;
         CUDA_CHECK(cudaMemcpy(row.data(), device_row, row.size() * 4, cudaMemcpyDeviceToHost));
         double max = -std::numeric_limits<double>::infinity();
-        for (const float v : row) { max = std::max(max, static_cast<double>(v)); }
+        for (const float v : row) {
+            // A NaN or +infinity logit is a failed forward: the row would poison the normalizer and the ordering below
+            // (a masked -infinity is fine, DR-572).
+            if (std::isnan(v) || v == std::numeric_limits<float>::infinity()) {
+                throw std::runtime_error("Inkling 2 scoring: the model produced a non-finite logit");
+            }
+            max = std::max(max, static_cast<double>(v));
+        }
         double sum = 0;
         for (const float v : row) { sum += std::exp(static_cast<double>(v) - max); }
         const double lse = max + std::log(sum);

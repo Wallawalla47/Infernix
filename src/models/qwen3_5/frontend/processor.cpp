@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <locale>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -449,8 +450,17 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         return;
     }
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    const int aligned_h = round_even(static_cast<double>(image.height) / kFactor) * kFactor;
-    const int aligned_w = round_even(static_cast<double>(image.width) / kFactor) * kFactor;
+    // The requested low-detail cap is applied first, as the canvas is (DR-283): an image the cap shrinks is judged at
+    // its capped size, not its source's.
+    int height = image.height;
+    int width  = image.width;
+    if (const std::uint32_t cap = part.media.image_max_long_side; cap != 0 && std::max(height, width) > static_cast<int>(cap)) {
+        const double scale = static_cast<double>(cap) / std::max(height, width);
+        height             = std::max(1, static_cast<int>(std::floor(height * scale)));
+        width              = std::max(1, static_cast<int>(std::floor(width * scale)));
+    }
+    const int aligned_h = round_even(static_cast<double>(height) / kFactor) * kFactor;
+    const int aligned_w = round_even(static_cast<double>(width) / kFactor) * kFactor;
     const std::uint64_t area =
         checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
     if (area > options.image_max_pixels) {
@@ -508,6 +518,7 @@ void append_placeholder(std::string& out, const VisionItem& item, std::size_t it
     }
     for (std::size_t frame = 0; frame < item.timestamps.size(); ++frame) {
         std::ostringstream time;
+        time.imbue(std::locale::classic()); // a protocol literal: never the host's decimal separator (DR-093)
         time << '<' << std::fixed << std::setprecision(1) << item.timestamps[frame] << " seconds>";
         out += time.str();
         out += kVisionStart;
@@ -1038,7 +1049,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         .checkpoint = [&worker_control] { check_preparation_control(worker_control); },
     };
     try {
-        for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, policy); }
+        // The synchronous probe answers to the caller's own control; the worker-local stop flag is only for owned workers (DR-508).
+        media::decode::Policy caller_policy = policy;
+        caller_policy.checkpoint            = [&control] { check_preparation_control(control); };
+        for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, caller_policy); }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     ProcessedInput output;
     std::vector<VisionItem> items;

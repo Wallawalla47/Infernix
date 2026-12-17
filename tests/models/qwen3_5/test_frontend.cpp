@@ -4959,6 +4959,14 @@ int test_chat_template_role_support_probe() {
     failures += check(mentioned.role_support() == kAllRolesSupported,
                       "a template that only mentions the guard phrase lowered roles it could have "
                       "rendered under their real role");
+    // DR-890: a template that drops a late developer turn without raising does not support the position, so
+    // preparation lowers it instead of sending a request whose instruction vanished.
+    const auto drops_late_developer = fi::CompiledChatTemplate::resolve(
+        "{% for m in messages %}{% if m.role != 'developer' or loop.first %}{{ m.role }}:{{ m.content }};{% endif %}"
+        "{% endfor %}");
+    failures += check(!drops_late_developer.role_support().late_developer &&
+                          drops_late_developer.role_support().leading_developer,
+                      "a template that silently drops a late developer turn was taken to support it");
     // A template with no System role at all is stating its own rule about instructions rather than
     // placing one, so preparation reports it as unsupported without lowering anything.
     const auto no_system = fi::CompiledChatTemplate::resolve(
@@ -5006,6 +5014,24 @@ int test_chat_template_framing_probe() {
                           qwen4.reasoning_format().separator().empty() && !qwen4.reasoning_format().line_break() &&
                           qwen4.calls_joined(),
                       "a Qwen4-framed template was not read as \"<think>\" ... \"</think>\" with calls joined directly");
+    // DR-961: a template that joins calls directly only when tools are declared is framed for the request that
+    // declares them, the only one the constrained call grammar serves.
+    constexpr std::string_view kJoinedWithTools =
+        "{%- for message in messages -%}"
+        "{%- if message.role == 'assistant' -%}"
+        "{{- '<|im_start|>assistant\\n<think>' -}}"
+        "{%- if message.reasoning_content is defined -%}{{- message.reasoning_content -}}{%- endif -%}"
+        "{{- '</think>' + message.content -}}"
+        "{%- if message.tool_calls is defined -%}{%- for call in message.tool_calls -%}"
+        "{{- '<tool_call>\\n<function=' + call.function.name + '>\\n</function>\\n</tool_call>' -}}"
+        "{%- if not tools -%}{{- '\\n' -}}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}"
+        "{{- '<|im_end|>\\n' -}}"
+        "{%- else -%}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- endif -%}";
+    failures += check(fi::CompiledChatTemplate::resolve(kJoinedWithTools).calls_joined(),
+                      "a template that joins calls directly when tools are declared was probed without them");
     constexpr std::string_view kNoReasoning =
         "{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
         "{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";

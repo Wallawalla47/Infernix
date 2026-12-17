@@ -63,6 +63,10 @@ int main() {
                                                    .tokenizer_config_json  = tokenizer_config,
                                                    .generation_config_json = generation,
                                                    .pipeline               = pipeline});
+        if (!golden.at("cases").is_array() || golden.at("cases").empty()) {
+            std::cerr << "FAIL: the tokenizer golden holds no cases\n";
+            return 1;
+        }
         int failures         = 0;
         std::size_t compared = 0;
         for (const Json& item : golden.at("cases")) {

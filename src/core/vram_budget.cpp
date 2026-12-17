@@ -228,7 +228,10 @@ public:
             out.local_usage     = local;
         }
 #endif
-        (void)nvml_->memory_info(out.physical_used, out.physical_free);
+        // A successful reading of zero free memory on a full card is a reading (the cap below then applies), not an
+        // unknown (DR-201); an all-zero answer (a driver path that succeeds without filling the record) still is.
+        const bool physical_known = nvml_->memory_info(out.physical_used, out.physical_free) &&
+                                    out.physical_used + out.physical_free != 0;
         // Free memory never exceeds what NVML finds free over every process: the OS budget does not see another
         // process's VRAM, so past the budget (whose allowance is the card's usable memory less the budget, read
         // once) the budget less this process's usage counted other programs' memory as this process's to take
@@ -236,7 +239,7 @@ public:
         // expert frames then left ~180 MiB of the card free, and VRAM pressure from another program put the W4A4
         // row-pair decode into a slow state that outlasted the process). Startup sizing, the frames' growth and
         // the pressure check all read it here.
-        if (out.physical_free != 0 && out.physical_free < out.device_free) {
+        if (physical_known && out.physical_free < out.device_free) {
             out.device_free = static_cast<std::size_t>(out.physical_free);
         }
         const int active = nvml_->display_active();

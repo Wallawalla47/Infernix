@@ -43,8 +43,69 @@ std::string media_value(const Json& part, MediaKind kind) {
     return {};
 }
 
+// A URI scheme is case-insensitive (RFC 3986 3.1): `prefix` is lowercase.
+bool has_scheme(std::string_view value, std::string_view prefix) {
+    if (value.size() < prefix.size()) { return false; }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const char c = value[i];
+        if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) != prefix[i]) { return false; }
+    }
+    return true;
+}
+
+// The local path a `file:` URI names (RFC 8089): an empty or `localhost` authority, a percent-encoded path, and on
+// Windows `/C:/dir/file` for drive C. A host that is not this machine's is refused.
+std::string file_uri_path(std::string_view uri) {
+    std::string_view rest = uri.substr(7); // after "file://"
+    std::string_view authority;
+    if (!rest.empty() && rest.front() != '/') {
+        const std::size_t slash = rest.find('/');
+        authority               = rest.substr(0, slash == std::string_view::npos ? rest.size() : slash);
+        // `file://C:/dir/file`, written without the third slash, names the drive, not a host.
+        const bool drive = authority.size() == 2 && authority[1] == ':' &&
+                           ((authority[0] >= 'A' && authority[0] <= 'Z') || (authority[0] >= 'a' && authority[0] <= 'z'));
+        if (drive) {
+            authority = {};
+        } else {
+            rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
+            if (!authority.empty() && authority != "localhost") {
+                throw std::invalid_argument("a file URI must name this machine: " + std::string(uri));
+            }
+            authority = {};
+        }
+    }
+    std::string path;
+    path.reserve(rest.size());
+    const auto hex = [](char c) {
+        if (c >= '0' && c <= '9') { return c - '0'; }
+        if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+        if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+        return -1;
+    };
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        if (rest[i] != '%') {
+            path += rest[i];
+            continue;
+        }
+        if (i + 2 >= rest.size() || hex(rest[i + 1]) < 0 || hex(rest[i + 2]) < 0) {
+            path += rest[i]; // not an escape: a literal percent sign in the file name
+            continue;
+        }
+        path += static_cast<char>(hex(rest[i + 1]) * 16 + hex(rest[i + 2]));
+        i += 2;
+    }
+#ifdef _WIN32
+    if (path.size() >= 3 && path[0] == '/' && path[2] == ':' &&
+        ((path[1] >= 'A' && path[1] <= 'Z') || (path[1] >= 'a' && path[1] <= 'z'))) {
+        path.erase(0, 1);
+    }
+#endif
+    if (path.empty()) { throw std::invalid_argument("a file URI names no path: " + std::string(uri)); }
+    return path;
+}
+
 std::string data_media_type(std::string_view value) {
-    if (!value.starts_with("data:")) { return {}; }
+    if (!has_scheme(value, "data:")) { return {}; }
     const std::size_t separator = value.find(';', 5);
     const std::size_t comma     = value.find(',', 5);
     const std::size_t end       = separator == std::string_view::npos ? comma : separator;
@@ -52,7 +113,7 @@ std::string data_media_type(std::string_view value) {
     return std::string(value.substr(5, end - 5));
 }
 
-OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t message_index,
+OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t& remaining_media_bytes, std::size_t message_index,
                          std::size_t part_index) {
     std::string value = media_value(part, kind);
     std::string media_type;
@@ -66,21 +127,29 @@ OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t message_i
 
     media_acquire::Source source;
     source.media_type = media_type;
-    if (value.starts_with("http://") || value.starts_with("https://")) {
+    if (has_scheme(value, "http://") || has_scheme(value, "https://")) {
         source.kind = media_acquire::SourceKind::Url;
-    } else if (value.starts_with("data:")) {
+    } else if (has_scheme(value, "data:")) {
         source.kind = media_acquire::SourceKind::Data;
         if (media_type.empty()) { media_type = data_media_type(value); }
     } else {
         source.kind = media_acquire::SourceKind::Path;
-        if (value.starts_with("file://")) { value.erase(0, 7); }
+        if (has_scheme(value, "file://")) { value = file_uri_path(value); }
     }
     source.value = value;
 
     media_acquire::Policy policy;
     // Local product inputs include loopback URLs just as naturally as filesystem paths.
-    policy.allow_private_network    = true;
+    policy.allow_private_network = true;
+    // The prompt's media share one byte budget: each attachment may take what the earlier ones left, so an
+    // over-limit batch is refused while it is read, not after all of it is held.
+    if (remaining_media_bytes == 0) {
+        throw std::invalid_argument("message " + std::to_string(message_index) + " content part " +
+                                    std::to_string(part_index) + ": the prompt's media exceed the byte budget");
+    }
+    policy.max_bytes                = remaining_media_bytes;
     std::vector<std::uint8_t> bytes = media_acquire::acquire_bytes(source, policy);
+    remaining_media_bytes -= bytes.size();
 
     OwnedMedia result;
     result.kind       = kind;
@@ -91,7 +160,7 @@ OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t message_i
     return result;
 }
 
-std::vector<MessagePart> parse_content(const Json& content, std::size_t message_index,
+std::vector<MessagePart> parse_content(const Json& content, std::size_t& remaining_media_bytes, std::size_t message_index,
                                        bool vision_enabled) {
     if (content.is_null()) { return {}; }
     if (content.is_string()) {
@@ -155,7 +224,7 @@ std::vector<MessagePart> parse_content(const Json& content, std::size_t message_
                 throw std::invalid_argument("Vision is disabled for this Engine");
             }
             part.kind  = MessagePartKind::Media;
-            part.media = acquire_media(item, kind == Kind::Image ? MediaKind::Image : MediaKind::Video,
+            part.media = acquire_media(item, kind == Kind::Image ? MediaKind::Image : MediaKind::Video, remaining_media_bytes,
                                        message_index, i);
         } else {
             throw std::invalid_argument("message " + std::to_string(message_index) +
@@ -197,12 +266,18 @@ std::vector<ToolCall> parse_tool_calls(const Json& value, std::size_t message_in
         } else {
             throw std::invalid_argument("tool call arguments must be an object or JSON string");
         }
+        // One id names one call: a result could not otherwise be bound to the call it answers.
+        if (!call.id.empty() && std::any_of(result.begin(), result.end(),
+                                            [&](const ToolCall& earlier) { return earlier.id == call.id; })) {
+            throw std::invalid_argument("message " + std::to_string(message_index) + " repeats tool call id \"" +
+                                        call.id + "\"");
+        }
         result.push_back(std::move(call));
     }
     return result;
 }
 
-ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabled) {
+ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabled, std::size_t& remaining_media_bytes) {
     if (!item.is_object() || !item.contains("role") || !item.contains("content")) {
         throw std::invalid_argument("message " + std::to_string(index) +
                                     " must be an object containing role and content");
@@ -221,7 +296,7 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
 
     ChatMessage message;
     message.role  = parse_chat_role(item.at("role").get_ref<const std::string&>());
-    message.parts = parse_content(item.at("content"), index, vision_enabled);
+    message.parts = parse_content(item.at("content"), remaining_media_bytes, index, vision_enabled);
 
     if (item.contains("reasoning_content")) {
         if (!item.at("reasoning_content").is_string()) {
@@ -328,8 +403,9 @@ PromptInput prompt_from_messages(const std::filesystem::path& path,
         throw std::invalid_argument("messages JSON must be a non-empty array");
     }
     input.messages.reserve(root.size());
+    std::size_t remaining_media_bytes = kMaximumPromptMediaBytes;
     for (std::size_t i = 0; i < root.size(); ++i) {
-        input.messages.push_back(parse_message(root.at(i), i, vision_enabled));
+        input.messages.push_back(parse_message(root.at(i), i, vision_enabled, remaining_media_bytes));
     }
     validate_tool_results(input.messages);
     order_tool_results(input.messages);

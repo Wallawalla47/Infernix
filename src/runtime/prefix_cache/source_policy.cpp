@@ -25,13 +25,15 @@ void extend_history_keys(std::span<const TokenId> history, std::vector<std::uint
                          std::vector<std::uint64_t>& extras, std::uint64_t trailing_extra) {
     const std::size_t blocks = history.size() / kBlockTokens;
     if (blocks <= hashes.size()) { return; }
-    // Empty extras mean every block's is 0; a non-zero trailing key needs them spelled out.
-    if (trailing_extra != 0 && extras.empty()) { extras.assign(hashes.size(), 0ULL); }
+    // Empty extras mean every block's is 0; a non-zero trailing key needs them spelled out, also when there is no
+    // earlier block to spell out (the first block's extra then still has to be recorded, DR-100).
+    const bool spelled = trailing_extra != 0 || !extras.empty();
+    if (spelled && extras.size() < hashes.size()) { extras.resize(hashes.size(), 0ULL); }
     for (std::size_t block = hashes.size(); block < blocks; ++block) {
         const std::uint64_t previous = block == 0 ? kRootLookupHash : hashes[block - 1U];
         hashes.push_back(block_lookup_hash(previous, history.subspan(block * kBlockTokens, kBlockTokens),
                                            trailing_extra));
-        if (!extras.empty()) { extras.push_back(trailing_extra); }
+        if (spelled) { extras.push_back(trailing_extra); }
     }
 }
 

@@ -10,6 +10,11 @@ namespace infernix {
 // library or the device is unavailable).
 struct GpuTelemetrySample {
     bool valid                       = false;
+    // Which of the fields below NVML read (RX-601): an unread field keeps zero, which is not a reading.
+    bool has_sm_clock                = false;
+    bool has_memory_clock            = false;
+    bool has_temperature             = false;
+    bool has_power                   = false;
     std::uint32_t sm_clock_mhz       = 0;
     std::uint32_t memory_clock_mhz   = 0;
     std::uint32_t temperature_c      = 0;
@@ -18,7 +23,9 @@ struct GpuTelemetrySample {
     std::uint64_t energy_millijoules = 0; // cumulative since the driver loaded
     // nvmlClocksEventReasons bits at the reading (idle, application clocks, power cap, slowdowns...).
     std::uint64_t clock_event_reasons = 0;
-    bool has_violations               = false;
+    // Each policy's counter is read on its own (DR-387): a device that supports one keeps its reading.
+    bool has_power_violation          = false;
+    bool has_thermal_violation        = false;
     // Cumulative time the clocks were held below their target by the power and thermal policies.
     std::uint64_t power_violation_ns   = 0;
     std::uint64_t thermal_violation_ns = 0;

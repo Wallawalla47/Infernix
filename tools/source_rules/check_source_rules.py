@@ -39,11 +39,47 @@ LAYERS: dict[str, frozenset[str]] = {
     "launcher": frozenset({"serve"}),
 }
 SOURCE_SUFFIXES = {".h", ".hpp", ".cuh", ".cpp", ".cu", ".inl", ".inc"}
-INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+# A quoted include, or an angle-bracket one: the build's include roots (src/, include/) make both reach a project
+# header; target_area leaves external headers (<vector>, <cuda_runtime.h>) alone.
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:"([^"]+)"|<([^>]+)>)', re.M)
 SWITCH_LITERAL = re.compile(r'"(INFERNIX_TMP_[A-Z0-9_]+)"')
 SWITCH_ENV_READ = re.compile(r'getenv\s*\(\s*"INFERNIX_TMP_')
 REGISTRATION = re.compile(r'\{"(INFERNIX_TMP_[A-Z0-9_]+)",\s*Scope::\w+,\s*Kind::\w+(?:,\s*"([^"]*)")?\}')
 REGISTRY = "src/core/temporary_switches.cpp"
+
+
+def strip_comments(text: str) -> str:
+    """The text with its C++ comments blanked (newlines kept, so lines stay lines): an #include inside a block or a
+    line comment is not a dependency. String and character literals are skipped over, so a comment marker inside
+    one does not start a comment."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            while j < n and text[j - 1] == "\\":  # a backslash continues a line comment onto the next line
+                k = text.find("\n", j + 1)
+                j = n if k < 0 else k
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        elif two == "/*":
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def sources(root: pathlib.Path):
@@ -111,8 +147,8 @@ def check(root: pathlib.Path, allowlist_path: pathlib.Path) -> list[str]:
     seen_cross: set[tuple[str, str]] = set()
     for rel, text in sources(root):
         area = area_of(rel)
-        for m in INCLUDE.finditer(text):
-            include = canonical_include(rel, m.group(1))
+        for m in INCLUDE.finditer(strip_comments(text)):
+            include = canonical_include(rel, m.group(1)) if m.group(1) else m.group(2)
             if include is None:
                 continue
             target = target_area(include, areas)

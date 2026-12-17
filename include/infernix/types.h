@@ -2495,6 +2495,8 @@ struct EnginePlanVram {
     // LoRA adapter's factors (--lora, Qwen3.5 dense) and an ablation sidecar's direction (--ablate, every model); their
     // per-call workspace is in workspace_bytes. Empty when the start has none.
     std::optional<std::uint64_t> draft_screen_bytes;
+    // --spec dspine's head-write table (the drafter's rank x the vocabulary in BF16), read every round (DR-581).
+    std::optional<std::uint64_t> dspine_head_write_bytes;
     std::optional<std::uint64_t> adapter_bytes;
     // Left free for the display and other programs (--vram-headroom-mib or the automatic headroom).
     std::uint64_t headroom_bytes = 0;

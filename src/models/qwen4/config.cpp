@@ -128,8 +128,14 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
         throw ArtifactError("n-gram volume_id must be 32 hex digits");
     }
     const std::string hex = id.get<std::string>();
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') { return c - '0'; }
+        if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+        if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+        throw ArtifactError("n-gram volume_id must be 32 hex digits");
+    };
     for (std::size_t i = 0; i < 16; ++i) {
-        out.volume_id[i] = static_cast<std::uint8_t>(std::stoul(hex.substr(2 * i, 2), nullptr, 16));
+        out.volume_id[i] = static_cast<std::uint8_t>(nibble(hex[2 * i]) * 16 + nibble(hex[2 * i + 1]));
     }
     return out;
 }

@@ -28,6 +28,7 @@ infernix::HostCpuTimes sample(std::uint64_t busy_ns, std::uint64_t own_ns, std::
     t.own_ns  = own_ns;
     t.at      = std::chrono::steady_clock::time_point{} + at;
     t.cpus    = cpus;
+    t.valid   = true;
     return t;
 }
 
@@ -36,16 +37,22 @@ void test_arithmetic() {
     // 1 s on 32 CPUs: 10 CPU-seconds busy, 2 of them this process's: others 8 / 32.
     const auto a = sample(0, 0, milliseconds(0), 32);
     const auto b = sample(10'000'000'000ULL, 2'000'000'000ULL, milliseconds(1000), 32);
-    check(std::abs(infernix::other_process_cpu_share(a, b) - 0.25) < 1e-12, "others' share is (busy - own) / capacity");
+    const auto share_ab = infernix::other_process_cpu_share(a, b);
+    check(share_ab && std::abs(*share_ab - 0.25) < 1e-12, "others' share is (busy - own) / capacity");
     // This process alone busy: no other process's share.
     const auto c = sample(6'000'000'000ULL, 6'000'000'000ULL, milliseconds(1000), 32);
     check(infernix::other_process_cpu_share(a, c) == 0.0, "the process's own time is not another's");
-    // Clamped to [0, 1]; no time or a counter going back gives 0.
+    // Clamped to [0, 1].
     const auto d = sample(64'000'000'000ULL, 0, milliseconds(1000), 32);
     check(infernix::other_process_cpu_share(a, d) == 1.0, "the share is clamped to 1");
-    check(infernix::other_process_cpu_share(a, a) == 0.0, "no wall time gives 0");
-    check(infernix::other_process_cpu_share(b, sample(1, 0, milliseconds(2000), 32)) == 0.0,
-          "a busy counter going back gives 0");
+    // RX-549, RX-537: an interval that cannot be measured is no share, not a quiet one: no wall time, a counter going
+    // back, and a sample whose counters were not all read or do not cover the logical CPUs.
+    check(!infernix::other_process_cpu_share(a, a), "no wall time is no share");
+    check(!infernix::other_process_cpu_share(b, sample(1, 0, milliseconds(2000), 32)), "a busy counter going back is no share");
+    auto failed  = b;
+    failed.valid = false;
+    check(!infernix::other_process_cpu_share(a, failed) && !infernix::other_process_cpu_share(failed, b),
+          "a sample that was not read in full is no share");
 }
 
 void test_live_samples() {
@@ -73,7 +80,7 @@ void test_live_samples() {
     for (auto& t : spinners) { t.join(); }
     const double own_s = static_cast<double>(second.own_ns - first.own_ns) / 1e9;
     const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    const double share = infernix::other_process_cpu_share(first, second);
+    const double share = infernix::other_process_cpu_share(first, second).value_or(0.0);
     std::printf("own CPU %.3f s over %.3f s with two spinning threads; other processes' share %.3f of %u CPUs\n",
                 own_s, wall_s, share, second.cpus);
     check(own_s > 0.3, "the process's own CPU time counts its spinning threads");

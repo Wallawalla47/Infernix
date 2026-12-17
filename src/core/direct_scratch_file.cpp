@@ -127,9 +127,9 @@ struct DirectScratchFile::Impl {
         }
         file_path = keep_file ? std::filesystem::absolute(options.kept_file)
                               : unique_name(std::filesystem::absolute(directory));
-        open_file();
         const std::uint32_t count = options.read_depth + options.write_depth;
-        threads.reserve(count);
+        threads.reserve(count); // before the file is opened: a failure here then leaves nothing to close
+        open_file();
         try {
             for (std::uint32_t i = 0; i < count; ++i) { threads.start([this] { work(); }); }
         } catch (...) {

@@ -272,7 +272,10 @@ NgramVolume::ReadProbe NgramVolume::probe_reads(std::size_t reads, double max_se
 }
 
 std::filesystem::path default_ngram_volume(const std::filesystem::path& artifact) {
-    return std::filesystem::path(artifact.string() + ".ngram");
+    // The suffix goes onto the native path: a narrow string would lose characters the system code page lacks.
+    std::filesystem::path sidecar = artifact;
+    sidecar += ".ngram";
+    return sidecar;
 }
 
 namespace {

@@ -370,7 +370,10 @@ struct Frontend::Impl {
         const Json ctx = context(input, media);
         text::TemplateOutput rendered;
         try {
-            rendered = tmpl.render(ctx);
+            // The caller's control is polled inside the render (DR-814), as the Qwen renderer does.
+            text::TemplateRenderOptions render_options;
+            if (control != nullptr) { render_options.checkpoint = [control] { check_control(control, "chat template"); }; }
+            rendered = tmpl.render(ctx, render_options);
         } catch (const RequestError&) {
             throw;
         } catch (const std::exception& error) {
@@ -592,18 +595,17 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    const auto limit = static_cast<std::size_t>(impl_->max_context) + 1U;
+    // A count-only contract, as Qwen's: the prompt is measured whatever the generation context (the caller sizes a prompt
+    // it means to shorten); the request's deadline and cancellation still bound the work (DR-790).
     std::vector<const OwnedMedia*> media;
-    const Rendered rendered = impl_->render(input, limit, media, &control);
+    const Rendered rendered = impl_->render(input, std::numeric_limits<std::size_t>::max(), media, &control);
     check_control(&control, "prompt preparation");
-    const bool exact        = rendered.ids.size() < limit;
-    std::size_t total       = rendered.ids.size();
-    if (!media.empty() && total <= impl_->max_context) {
+    std::size_t total = rendered.ids.size();
+    if (!media.empty()) {
         total -= media.size();
         for (const std::int32_t c : impl_->geometry_cells(media, &control)) { total += static_cast<std::size_t>(c); }
     }
-    if (total > impl_->max_context) { context_exceeded(total, impl_->max_context, exact); }
-    return static_cast<std::uint32_t>(total);
+    return static_cast<std::uint32_t>(std::min<std::size_t>(total, std::numeric_limits<std::uint32_t>::max()));
 }
 
 VisionImageBudget Frontend::vision_image_budget() const noexcept {

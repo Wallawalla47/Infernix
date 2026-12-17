@@ -81,6 +81,10 @@ public:
     void graph(RouteTraceGraph family, std::uint32_t batch, std::uint32_t width, std::uint64_t free_before,
                std::uint64_t free_after);
 
+    // Flushes and closes the file; throws if the final flush fails (the trace lost records). The destructor does the
+    // same and reports a failure on stderr.
+    void close();
+
 private:
     void write(const void* data, std::size_t bytes);
 

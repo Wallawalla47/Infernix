@@ -43,6 +43,8 @@ VramSnapshot VramMonitor::latest() const {
 }
 
 VramSnapshot VramMonitor::refresh() {
+    // Read and publish under one lock: a background reading taken before this one cannot publish after it.
+    const std::lock_guard<std::mutex> reading(read_mutex_);
     const VramSnapshot snapshot = source_.query();
     const std::lock_guard<std::mutex> lock(mutex_);
     latest_ = snapshot;
@@ -77,12 +79,13 @@ void VramMonitor::run() {
             if (stop_cv_.wait_for(lock, period_, [this] { return stopping_; })) { return; }
         }
         VramSnapshot snapshot;
-        try {
-            snapshot = source_.query();
-        } catch (...) {
-            continue;
-        }
         {
+            const std::lock_guard<std::mutex> reading(read_mutex_); // read and publish in order (see refresh)
+            try {
+                snapshot = source_.query();
+            } catch (...) {
+                continue;
+            }
             const std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_) { return; }
             latest_ = snapshot;

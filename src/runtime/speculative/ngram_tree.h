@@ -106,7 +106,7 @@ struct NgramTree {
         (void)add(static_cast<std::int32_t>(i), candidates.front().tokens[i]);
     }
     std::uint32_t leaves = 1;
-    for (std::size_t k = 1; k < candidates.size() && leaves < limits.paths; ++k) {
+    for (std::size_t k = 1; k < candidates.size(); ++k) {
         const auto& tokens = candidates[k].tokens;
         std::int32_t at    = 0;
         std::size_t step   = 0;
@@ -122,14 +122,17 @@ struct NgramTree {
         if (step >= tokens.size() || step >= depth_of_main) { continue; } // nothing new within the depth
         // A sibling under `at`, then its continuation, as far as the depth and the columns allow. A
         // node takes at most kSlots children (its law's candidates).
+        // Growing a leaf (an earlier side branch this candidate continues) adds a column but no path: only a new
+        // branch is charged to the path budget, and a leaf may still grow at the cap.
+        const bool grows_leaf = children[static_cast<std::size_t>(at)].empty();
         if (children[static_cast<std::size_t>(at)].size() >= static_cast<std::size_t>(kSlots) ||
-            parent.size() >= limits.nodes) {
+            parent.size() >= limits.nodes || (!grows_leaf && leaves >= limits.paths)) {
             continue;
         }
         for (; step < tokens.size() && step < depth_of_main && parent.size() < limits.nodes; ++step) {
             at = add(at, tokens[step]);
         }
-        ++leaves;
+        if (!grows_leaf) { ++leaves; }
     }
     out.columns = static_cast<std::uint32_t>(parent.size());
     const bool tree = leaves > 1;

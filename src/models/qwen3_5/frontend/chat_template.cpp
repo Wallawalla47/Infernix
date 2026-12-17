@@ -98,21 +98,28 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
     const text::TemplateRenderOptions execution{.control_variables = control_variables};
-    const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
+    // An effort counts as accepted only if the template renders it with and without tool declarations: a custom template
+    // may enforce its effort constraints inside its tool branch (DR-648).
+    const Json tools = Json::array({Json{{"type", "function"},
+                                         {"function", {{"name", "probe_tool"}, {"description", ""},
+                                                      {"parameters", {{"type", "object"}, {"properties", Json::object()}}}}}}});
     const auto renders  = [&](std::optional<std::string_view> effort, bool thinking = true) {
-        Json context               = Json::object();
-        context["enable_thinking"] = thinking;
-        if (effort) context["reasoning_effort"] = *effort;
-        context["continue_final_message"] = false;
-        context["messages"]               = messages;
-        context["add_generation_prompt"]  = true;
-        context.update(special_tokens);
-        try {
-            (void)compiled.render(context, execution);
-            return true;
-        } catch (const std::exception&) {
-            return false;
+        for (const bool with_tools : {false, true}) {
+            Json context               = Json::object();
+            context["enable_thinking"] = thinking;
+            if (effort) context["reasoning_effort"] = *effort;
+            context["continue_final_message"] = false;
+            context["messages"]               = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
+            context["add_generation_prompt"]  = true;
+            if (with_tools) context["tools"] = tools;
+            context.update(special_tokens);
+            try {
+                (void)compiled.render(context, execution);
+            } catch (const std::exception&) {
+                return false;
+            }
         }
+        return true;
     };
     constexpr std::uint8_t kAll = (kNoneEffortAccepted << 1U) - 1U;
     // A template that cannot render the probe at all says nothing about its efforts.
@@ -136,10 +143,13 @@ ChatTemplateRoleSupport probe_role_support(const text::JinjaTemplate& compiled,
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
     const text::TemplateRenderOptions execution{.control_variables = control_variables};
+    // Every message carries its own marker, and a role counts as rendered only when its content reaches the output: a
+    // template that skips a role without raising does not support it (DR-890).
     const auto conversation = [](std::initializer_list<std::string_view> roles) {
         Json messages = Json::array();
-        for (const std::string_view role : roles)
-            messages.push_back(Json{{"role", std::string(role)}, {"content", "probe"}});
+        for (const std::string_view role : roles) {
+            messages.push_back(Json{{"role", std::string(role)}, {"content", "probe-" + std::to_string(messages.size())}});
+        }
         return messages;
     };
     const auto renders = [&](const Json& messages) {
@@ -150,7 +160,10 @@ ChatTemplateRoleSupport probe_role_support(const text::JinjaTemplate& compiled,
         context["add_generation_prompt"]  = true;
         context.update(special_tokens);
         try {
-            (void)compiled.render(context, execution);
+            const std::string text = compiled.render(context, execution).text;
+            for (const Json& message : messages) {
+                if (text.find(message.at("content").get<std::string>()) == std::string::npos) { return false; }
+            }
             return true;
         } catch (const std::exception&) {
             return false;
@@ -222,6 +235,16 @@ bool probe_calls_joined(const text::JinjaTemplate& compiled, const Json& special
     context["enable_thinking"]        = true;
     context["continue_final_message"] = false;
     context["add_generation_prompt"]  = false;
+    // The calls are framed for a request that declares tools, the only one the constrained call grammar serves: a template
+    // may join calls differently with and without them (DR-961).
+    const auto declaration = [](std::string_view name) {
+        return Json{{"type", "function"},
+                    {"function",
+                     {{"name", std::string(name)},
+                      {"description", ""},
+                      {"parameters", {{"type", "object"}, {"properties", Json::object()}}}}}};
+    };
+    context["tools"] = Json::array({declaration("first_probe"), declaration("second_probe")});
     context["messages"]               = Json::array(
         {Json{{"role", "user"}, {"content", "probe"}},
                        Json{{"role", "assistant"},
@@ -234,7 +257,8 @@ bool probe_calls_joined(const text::JinjaTemplate& compiled, const Json& special
     } catch (const std::exception&) {
         return false;
     }
-    const std::size_t first = text.find("first_probe");
+    // The calls come after any tool declaration in the text, so the last mention is the first call's.
+    const std::size_t first = text.rfind("first_probe");
     if (first == std::string::npos) return false;
     const std::size_t close = text.find(kClose, first);
     if (close == std::string::npos) return false;

@@ -642,16 +642,26 @@ def object_loads(job: tuple[str, str]) -> dict[str, Kernel]:
 def kernel_loads(objects: list[Path], cuobjdump: str, jobs: int) -> dict[str, Kernel]:
     """Kernel name -> its pre-wait load origins and parameter layout over every object (a header kernel may be
     compiled in several)."""
-    origins: dict[str, set[str]] = {}
-    layouts: dict[str, set[str]] = {}
     # Largest first, so the few objects that take a minute do not start last and leave the other workers idle.
     objects = sorted(objects, key=lambda path: path.stat().st_size, reverse=True)
     with ProcessPoolExecutor(max_workers=jobs) as pool:
-        for kernels in pool.map(object_loads, [(cuobjdump, str(path)) for path in objects]):
-            for name, kernel in kernels.items():
-                origins.setdefault(name, set()).update(kernel.origins)
-                layouts.setdefault(name, set()).update([kernel.parameters] if kernel.parameters is not None else [])
-    return {name: Kernel(sorted(found), " | ".join(sorted(layouts[name])) or None)
+        return merge_kernels(pool.map(object_loads, [(cuobjdump, str(path)) for path in objects]))
+
+
+def merge_kernels(per_object) -> dict[str, Kernel]:
+    """One kernel per name over the objects' copies: the union of their origins and their layouts. A copy that loads
+    before its wait but whose layout was not read leaves the kernel without a layout: another copy's layout is no
+    evidence for it, and the check then refuses to match its reviewed origins to operands."""
+    origins: dict[str, set[str]] = {}
+    layouts: dict[str, set[str]] = {}
+    unread: set[str] = set()
+    for kernels in per_object:
+        for name, kernel in kernels.items():
+            origins.setdefault(name, set()).update(kernel.origins)
+            layouts.setdefault(name, set()).update([kernel.parameters] if kernel.parameters is not None else [])
+            if kernel.origins and kernel.parameters is None:
+                unread.add(name)
+    return {name: Kernel(sorted(found), None if name in unread else " | ".join(sorted(layouts[name])) or None)
             for name, found in sorted(origins.items())}
 
 

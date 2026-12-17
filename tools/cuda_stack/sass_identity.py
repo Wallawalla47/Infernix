@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,12 +27,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_cuda_stack import stable_name  # noqa: E402
 
 ADDRESS = "/*"
+ENCODING = re.compile(r"/\*\s*(0x[0-9a-fA-F]+)\s*\*/")
+SEPARATOR = "  // "  # between an instruction's text and its encoded words
 
 
-def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[str]]:
-    """(architecture, stable kernel name) -> its normalized instruction lines."""
+def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str]]]:
+    """(architecture, stable kernel name) -> its instances, each one function's normalized instruction lines. Two
+    functions that share a key (nvcc's per-file ids are replaced by the file's name) stay two instances."""
     text = subprocess.run([cuobjdump, "-sass", str(binary)], capture_output=True, text=True, check=True).stdout
-    out: dict[tuple[str, str], list[str]] = {}
+    out: dict[tuple[str, str], list[list[str]]] = {}
     arch, current = "", None
     for raw in text.splitlines():
         line = raw.strip()
@@ -39,24 +43,41 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[str]]:
             arch, current = line[len("code for "):], None
         elif line.startswith("Function :"):
             key = (arch, stable_name(line[len("Function :"):].strip()))
-            current = out.setdefault(key, [])
+            current = []
+            out.setdefault(key, []).append(current)
         elif current is not None and line.startswith(ADDRESS):
             # `/*0040*/   IMAD R1, ... ;   /* 0x... */`: the instruction between the two comments.
             body = line.split("*/", 1)[1]
+            words = ENCODING.findall(line)
             body = body.split("/*", 1)[0].strip()
             if body:
-                current.append(body)
+                # The instruction's two 64-bit words are its machine code: the text, then both words (the second,
+                # which holds the control bits, is on the raw line that follows).
+                current.append(body + SEPARATOR + " ".join(words))
+            elif words and current:
+                current[-1] += " " + " ".join(words)
     # A function header alone is no parsed kernel: a listing in another format, or a truncated one, would otherwise
     # compare equal with nothing decoded.
-    empty = sorted(f"{name} ({arch})" for (arch, name), lines in out.items() if not lines)
+    empty = sorted(f"{name} ({arch})" for (arch, name), instances in out.items() if any(not i for i in instances))
     if empty:
         shown = ", ".join(empty[:5]) + (f" and {len(empty) - 5} more" if len(empty) > 5 else "")
         raise SystemExit(f"{binary}: {len(empty)} function(s) with no decoded instruction: {shown}")
     return out
 
 
-def digest(lines: list[str]) -> str:
-    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+def digest(instances: list[list[str]], *, encoded: bool = True) -> str:
+    """The digest of a key's instances as a multiset: each instance on its own (so NOP + EXIT as two functions is not
+    one function of NOP and EXIT), and their order, which cuobjdump may change, does not matter. `encoded`: the
+    machine-code words count (identical code); without them only the instruction text does (the same disassembly)."""
+    keep = (lambda line: line) if encoded else (lambda line: line.split(SEPARATOR, 1)[0])
+    parts = sorted(hashlib.sha256("\n".join(keep(line) for line in lines).encode()).hexdigest()
+                   for lines in instances)
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def flatten(instances: list[list[str]]) -> list[str]:
+    """One listing of a key's instances for display and counting, each behind a boundary line."""
+    return [line for index, lines in enumerate(sorted(instances)) for line in (f"---- instance {index}", *lines)]
 
 
 def main() -> int:
@@ -76,7 +97,7 @@ def main() -> int:
     added = sorted(set(after) - set(before))
     changed = sorted(k for k in set(before) & set(after) if digest(before[k]) != digest(after[k]))
     unchanged = sorted(k for k in set(before) & set(after) if k not in set(changed))
-    instructions = sum(len(after[k]) for k in unchanged)
+    instructions = sum(len(lines) for k in unchanged for lines in after[k])
     print(f"{len(unchanged)} kernels identical ({instructions} instructions compared), {len(changed)} changed, "
           f"{len(added)} added, {len(removed)} removed")
     for arch, name in removed:
@@ -84,9 +105,10 @@ def main() -> int:
     for arch, name in added:
         print(f"  added    {arch}  {name}")
     for index, (arch, name) in enumerate(changed):
-        print(f"  changed  {arch}  {name}")
+        same_text = digest(before[(arch, name)], encoded=False) == digest(after[(arch, name)], encoded=False)
+        print(f"  changed  {arch}  {name}" + ("  (same disassembly, different encoding)" if same_text else ""))
         if index < args.show:
-            diff = difflib.unified_diff(before[(arch, name)], after[(arch, name)], lineterm="", n=1)
+            diff = difflib.unified_diff(flatten(before[(arch, name)]), flatten(after[(arch, name)]), lineterm="", n=1)
             for line in list(diff)[2:42]:
                 print(f"           {line}")
     return 0 if not (removed or added or changed) else 1

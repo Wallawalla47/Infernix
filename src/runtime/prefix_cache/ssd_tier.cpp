@@ -218,7 +218,12 @@ void SsdTier::note_error(const std::exception& error) noexcept {
 
 void SsdTier::give_staging(Staging staging) noexcept {
     if (!staging) { return; }
-    if (spare_staging_.size() < kSpareStaging) { spare_staging_.push_back(std::move(staging)); }
+    if (spare_staging_.size() >= kSpareStaging) { return; }
+    try {
+        spare_staging_.push_back(std::move(staging));
+    } catch (...) {
+        // A spare buffer is optional: if the list cannot grow, `staging` is freed on return (this is noexcept).
+    }
 }
 
 void SsdTier::codec_done(std::uint64_t tag) {

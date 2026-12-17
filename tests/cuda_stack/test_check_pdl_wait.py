@@ -308,6 +308,14 @@ def main() -> int:
         raise AssertionError("objects without a waiting kernel must fail the check")
     except SystemExit as stop:
         assert "nothing was checked" in str(stop.code), stop.code
+    # DR-974: one object's copy has the reviewed origins and a layout; another copy has the same origins and none.
+    with_layout = {"k": tool.Kernel(["p+0x0"], "0x0:8")}
+    without = {"k": tool.Kernel(["p+0x0"], None)}
+    merged = tool.merge_kernels([with_layout, without])
+    assert merged["k"].parameters is None and merged["k"].origins == ["p+0x0"]
+    assert tool.check(merged, {"k": {"origins": ["p+0x0"], "parameters": "0x0:8"}}), "no borrowed layout"
+    assert tool.merge_kernels([with_layout, {"k": tool.Kernel([], None)}])["k"].parameters == "0x0:8"
+    assert tool.merge_kernels([with_layout, with_layout])["k"].parameters == "0x0:8"
     print("check_pdl_wait tool checks passed")
     return 0
 

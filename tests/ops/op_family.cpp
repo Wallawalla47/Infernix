@@ -26,6 +26,13 @@ OpTestRegistration::OpTestRegistration(const char* name, OpTestEntry entry) {
 int run_op_family(int argc, char** argv) {
     auto& tests = registry();
     std::sort(tests.begin(), tests.end());
+    // A name registered twice would run whichever came first for both: refuse the executable (DR-833).
+    const auto twin = std::adjacent_find(tests.begin(), tests.end(),
+                                         [](const auto& a, const auto& b) { return a.first == b.first; });
+    if (twin != tests.end()) {
+        std::cerr << "FAIL: the op test " << twin->first << " is registered twice in this executable\n";
+        return 2;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--list") == 0) {
         for (const auto& [name, entry] : tests) { std::cout << name << '\n'; }
         return 0;

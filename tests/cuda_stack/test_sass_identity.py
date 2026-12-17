@@ -56,6 +56,21 @@ def main() -> int:
     # One empty function among parsed ones is refused too, so it cannot hide behind the others.
     code, text = run(same + HEADER.format(name="k_empty"), same + HEADER.format(name="k_empty"))
     assert code != 0 and "k_empty" in text, (code, text)
+    # DR-523: two functions that share a key (NOP / EXIT) are not one function of NOP and EXIT, nor equal when
+    # listed in another order.
+    split = listing(k_a=["NOP"]) + HEADER.format(name="k_a").replace("code for sm_120\n", "") \
+        + f"        /*0000*/ EXIT ;   /* 0x00000a0000017a02 */\n{RAW}"
+    combined = listing(k_a=["NOP", "EXIT"])
+    code, text = run(split, combined)
+    assert code == 1 and "1 changed" in text, (code, text)
+    reordered = listing(k_a=["EXIT"]) + HEADER.format(name="k_a").replace("code for sm_120\n", "") \
+        + f"        /*0000*/ NOP ;   /* 0x00000a0000017a02 */\n{RAW}"
+    code, text = run(split, reordered)
+    assert code == 0 and "1 kernels identical (2 instructions compared)" in text, (code, text)
+    # DR-973: the same disassembly with a different control word is not the same machine code.
+    recoded = same.replace("0x000fd00000000f00", "0x000fd00000000f01")
+    code, text = run(same, recoded)
+    assert code == 1 and "2 changed" in text and "same disassembly, different encoding" in text, (code, text)
     print("sass_identity: ok")
     return 0
 

@@ -39,6 +39,7 @@ private:
     std::function<void(const VramSnapshot&)> on_snapshot_;
     std::chrono::milliseconds period_;
     mutable std::mutex mutex_;
+    std::mutex read_mutex_; // a reading and its publication, one at a time (before mutex_)
     std::condition_variable stop_cv_;
     bool stopping_ = false;
     VramSnapshot latest_;

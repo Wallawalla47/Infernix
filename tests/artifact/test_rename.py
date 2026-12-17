@@ -154,3 +154,73 @@ def test_rejects_a_path_as_the_new_name(tmp_path):
     _sharded(old)
     with pytest.raises(ArtifactError, match="file name"):
         rename(old, "sub/model.infernix")
+
+
+def _set_report(tmp_path: Path, report) -> None:
+    (tmp_path / "model.ninfer.conversion.json").write_text(json.dumps(report))
+
+
+def test_report_paths_match_by_file_identity_and_keep_their_form(tmp_path, monkeypatch):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    parts = [f"model.ninfer.part-{i:04d}" for i in (1, 2, 3)]
+    # An absolute report named by a relative invocation, and the reverse.
+    for invocation, output, files in (
+        ("model.ninfer", str(old), [str(tmp_path / p) for p in parts]),
+        (str(old), "./model.ninfer", ["./" + p for p in parts]),
+    ):
+        _set_report(tmp_path, {"output": output, "files": [output] + files})
+        monkeypatch.chdir(tmp_path)
+        rename(invocation, "model.infernix")
+        report = json.loads((tmp_path / "model.infernix.conversion.json").read_text())
+        stem = output[: len(output) - len("model.ninfer")]
+        assert report["output"] == stem + "model.infernix"
+        assert report["files"][1:] == [file[: len(file) - len(part)] + part.replace("ninfer", "infernix") for file, part in zip(files, parts)]
+        rename(tmp_path / "model.infernix", "model.ninfer")
+        (tmp_path / "model.ninfer.conversion.json").unlink()
+
+
+def test_a_foreign_report_at_the_new_name_refuses_a_rename_without_its_own_report(tmp_path):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    (tmp_path / "model.ninfer.conversion.json").unlink()
+    (tmp_path / "model.infernix.conversion.json").write_text('{"other": true}')
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ArtifactError, match="already exists"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("report", [{"output": 7, "files": []}, {"output": "x", "files": "model.ninfer"}, {"files": [3]}, {"files": [{"payload_bytes": 1}]}])
+def test_a_malformed_report_refuses_before_anything_moves(tmp_path, report):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    _set_report(tmp_path, report)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ArtifactError, match="report"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_a_failed_check_of_the_renamed_set_undoes_the_rename(tmp_path, monkeypatch):
+    import tools.artifact.rename as module
+
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real = module.Artifact
+
+    def reopen(path):
+        if Path(path).name == "model.infernix":
+            raise ArtifactError("injected failure of the final check")
+        return real(path)
+
+    monkeypatch.setattr(module, "Artifact", reopen)
+    with pytest.raises(ArtifactError, match="injected"):
+        rename(old, "model.infernix")
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before

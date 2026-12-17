@@ -75,6 +75,25 @@ def main() -> int:
         second.write_bytes(cubin({"k_spill": instruction(0x0000000401007387)}, extended=True))
         accesses = tool.local_accesses([tool.cubin_accesses(first), tool.cubin_accesses(second)])
     assert accesses == {"k_spill": {"stl": 1, "ldl": 2}, "k_none": {"stl": 0, "ldl": 0}}, accesses
+    # DR-547: a code section that declares more bytes than the file holds was not read in full.
+    with tempfile.TemporaryDirectory() as scratch:
+        whole = cubin({"k_spill": k_spill}, extended=False)
+        # The section table and names are at the end, so move the code's end past the file's: declare a longer
+        # section for the same offset by cutting the code short (the tail of the file is the tables).
+        truncated = Path(scratch, "t.cubin")
+        raw = bytearray(whole)
+        shoff = struct.unpack_from("<Q", raw, 0x28)[0]
+        entry = shoff + 2 * struct.calcsize(SECTION)  # section 2: the function's `.text` entry
+        offset, size = struct.unpack_from("<QQ", raw, entry + 24)
+        raw += bytes(-(len(raw) - offset) % 16)  # what is left of the file is whole instructions
+        struct.pack_into("<Q", raw, entry + 32, len(raw) - offset + 16)  # declared 16 bytes past the file's end
+        truncated.write_bytes(bytes(raw))
+        try:
+            tool.cubin_accesses(truncated)
+        except SystemExit as exit_:
+            assert "declares" in str(exit_.code), exit_.code
+        else:
+            raise AssertionError("a section extending past the end of the file must be refused")
     spilled = dict(clean, k_none={"stack": 0, "local": 0, "stl": 2, "ldl": 2})
     assert len(tool.check(spilled, full)) == 2, "local stores and loads in an unlisted kernel must fail"
     assert tool.check(dict(clean, k_spill=dict(full["k_spill"])), full) == [], "listed counts must pass"

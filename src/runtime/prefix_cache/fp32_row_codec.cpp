@@ -105,13 +105,15 @@ std::size_t decode_row(const std::byte* in, std::size_t available, std::byte* ou
 std::size_t encode_slab(const std::byte* in, std::size_t bytes, std::byte* out) noexcept {
     std::byte* body  = out + 4;
     std::size_t used = 0;
+    std::array<std::byte, 1U + kCodecRowBytes> row; // a row takes up to 513 bytes: encoded aside, then placed if it fits
     for (std::size_t offset = 0; offset < bytes; offset += kCodecRowBytes) {
-        // A row may take 513 bytes: one that might not fit leaves the slab raw (it is not shrinking).
-        if (used + 1U + kCodecRowBytes > bytes) {
+        const std::size_t size = encode_row(in + offset, row.data());
+        if (used + size > bytes) { // the slab would not shrink
             used = bytes;
             break;
         }
-        used += encode_row(in + offset, body + used);
+        std::memcpy(body + used, row.data(), size);
+        used += size;
     }
     if (used >= bytes) {
         // Rows that would not shrink the slab: it is stored as it is.

@@ -626,8 +626,9 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                                 StartupProgressUnit::Bytes, out.stats_.peak_staging_bytes);
     for (std::size_t i = 0; i < slot_count; ++i) {
         slots.push_back(std::make_unique<Slot>(slot_bytes));
+        pin_phase.progress((i + 1) * slot_bytes, out.stats_.peak_staging_bytes);
     }
-    pin_phase.complete();
+    pin_phase.complete(out.stats_.peak_staging_bytes, out.stats_.peak_staging_bytes);
     TransferCompletion completion{device.transfer_stream};
     std::size_t next_slot  = 0;
     std::size_t next_range = 0;

@@ -160,7 +160,18 @@ int main() {
                                      "non_thinking": {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
                                      "presence_penalty": 1.5, "frequency_penalty": 0.0}})";
         const char* unknown    = R"({"thinking": {}, "non_thinking": {}, "greedy": true})";
-        for (const char* bad : {missing, wide_k, repetition, unknown}) {
+        // RX-519: a repeated member (a field, or a whole preset) is refused, not resolved to its last value.
+        const char* repeated_field = R"({"thinking": {"temperature": 0, "temperature": 0.7, "top_k": 20, "top_p": 0.95,
+                                     "min_p": 0.0, "presence_penalty": 1.5, "frequency_penalty": 0.0},
+                                     "non_thinking": {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
+                                     "presence_penalty": 1.5, "frequency_penalty": 0.0}})";
+        const char* repeated_preset = R"({"thinking": {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
+                                     "presence_penalty": 1.5, "frequency_penalty": 0.0},
+                                     "thinking": {"temperature": 0.5, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
+                                     "presence_penalty": 1.5, "frequency_penalty": 0.0},
+                                     "non_thinking": {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
+                                     "presence_penalty": 1.5, "frequency_penalty": 0.0}})";
+        for (const char* bad : {missing, wide_k, repetition, unknown, repeated_field, repeated_preset}) {
             failures += check(throws_invalid([&] { (void)sampling_presets(bad); }),
                               "a malformed sampling.json was accepted");
         }

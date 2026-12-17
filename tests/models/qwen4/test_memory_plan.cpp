@@ -1133,6 +1133,60 @@ void test_ram_monitor_reader_failure() {
     require(std::chrono::steady_clock::now() - begin < std::chrono::seconds(3), "reader failure: stopping joins promptly");
 }
 
+// RX-500, DR-655: one high reading followed only by failed ones is not a sustained headroom, so no growth becomes due
+// once the hold has passed; the hold restarts with the next fresh reading above the growth floor.
+void test_ram_growth_needs_fresh_readings() {
+    RamControl control(8 * kGiB);
+    control.set_room(0, 4 * kGiB);
+    (void)control.observe(20 * kGiB, 0.0);
+    control.unavailable(); // every later reading failed
+    require(control.decide(20 * kGiB, 11.0).grow == 0, "a failed reading restarts the growth hold");
+    (void)control.observe(20 * kGiB, 12.0);
+    require(control.decide(20 * kGiB, 21.0).grow == 0 && control.decide(20 * kGiB, 22.5).grow != 0,
+            "growth is due once fresh readings stay above the floor for the hold");
+
+    std::atomic<int> reads{0};
+    std::atomic<bool> fail{false};
+    RamMonitor monitor(8 * kGiB, -1,
+                       [&]() -> std::uint64_t {
+                           ++reads;
+                           if (fail.load()) { throw std::runtime_error("refused"); }
+                           return 20 * kGiB;
+                       },
+                       std::chrono::milliseconds(1));
+    monitor.set_room(0, 4 * kGiB);
+    fail = true;
+    require(monitor.decide(0, 4 * kGiB).grow == 0 && !monitor.resized(false, 0, 4 * kGiB),
+            "a failed reading starts no growth and asks for no further piece");
+}
+
+// DR-059, RX-529-style ordering: a reading delayed on the monitor thread must not overwrite the newer reading the
+// engine thread took meanwhile.
+void test_ram_monitor_readings_publish_in_order() {
+    std::atomic<int> calls{0};
+    std::atomic<bool> blocked{false}, release{false};
+    RamMonitor monitor(8 * kGiB, -1,
+                       [&]() -> std::uint64_t {
+                           const int call = ++calls;
+                           if (call == 2) { // the monitor thread's first reading: delayed, and stale by the time it ends
+                               blocked = true;
+                               while (!release.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+                               return 20 * kGiB;
+                           }
+                           return call == 1 ? 20 * kGiB : 3 * kGiB;
+                       },
+                       std::chrono::milliseconds(60000));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!blocked.load() && std::chrono::steady_clock::now() < until) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    require(blocked.load(), "ordering: the monitor thread's reading is in flight");
+    std::future<std::uint64_t> engine = std::async(std::launch::async, [&] { return monitor.measure(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    release = true;
+    require(engine.get() == 3 * kGiB, "ordering: the engine thread's reading is the newer one");
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    require(monitor.available() == 3 * kGiB, "ordering: the delayed older reading does not overwrite the newer one");
+}
+
 // The monitor wakes the engine when a reading finds a resize due, which due() reports until decide() takes it, and
 // every period while a resize is in flight (set_busy), within the band too; its worker runs jobs one at a time in the
 // order posted, a job's exception lands in its future, and the destructor runs what is still queued.
@@ -1241,6 +1295,8 @@ int main() {
         test_ram_control();
         test_ram_monitor();
         test_ram_monitor_reader_failure();
+        test_ram_growth_needs_fresh_readings();
+        test_ram_monitor_readings_publish_in_order();
         test_full_mode_boundary();
         test_reserve_applied_once();
         test_planned_terms();

@@ -196,7 +196,11 @@ void DrafterExpertPool::step(cudaStream_t stream) {
         float low           = std::numeric_limits<float>::infinity();
         for (std::int32_t s = 0; s < slots_; ++s) {
             const std::int32_t e = slot_expert_[static_cast<std::size_t>(s)];
-            if (e >= 0 && expert_slot_[static_cast<std::size_t>(e)] == s && score_[static_cast<std::size_t>(e)] < low) {
+            // An expert that this batch already publishes keeps its slot until the next step: two edits of one
+            // expert in a batch have no defined order (one thread per edit, DR-544).
+            bool edited = false;
+            for (std::int32_t w = 0; w < writes.count; ++w) { edited = edited || writes.expert[w] == e; }
+            if (e >= 0 && !edited && expert_slot_[static_cast<std::size_t>(e)] == s && score_[static_cast<std::size_t>(e)] < low) {
                 low    = score_[static_cast<std::size_t>(e)];
                 victim = s;
             }

@@ -182,12 +182,31 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
     loop.stored_layers   = text.num_hidden_layers;
     loop.core_begin      = member(c, "core_start", out.source);
     loop.core_end        = member(c, "core_end", out.source);
-    loop.coda_end        = loop.core_end + (c.contains("coda_lora_layers") ? member(c, "coda_lora_layers", out.source) : 0);
+    {
+        // The sum is taken wide: a wrapped end would pass for a valid layer.
+        const std::uint64_t coda_end =
+            std::uint64_t{loop.core_end} + (c.contains("coda_lora_layers") ? member(c, "coda_lora_layers", out.source) : 0);
+        if (coda_end > std::numeric_limits<std::uint32_t>::max()) {
+            refuse(out.source, "its core_end and coda_lora_layers lie past 4294967295");
+        }
+        loop.coda_end = static_cast<std::uint32_t>(coda_end);
+    }
     loop.entry_rank      = member(c, "entry_rank", out.source);
     loop.mixer_rank      = member(c, "mixer_rank", out.source);
     loop.max_passes      = c.contains("max_passes") ? member(c, "max_passes", out.source) : 8;
     loop.gate_slots      = loop.max_passes - 1;
-    loop.entry_rms_match = c.value("s_hat_mode", std::string(loop.version1 ? "rms_match" : "mul_ref_rms")) == "rms_match";
+    {
+        // An unknown spelling would silently select the other form of the entry arithmetic (DR-810).
+        std::string s_hat = loop.version1 ? "rms_match" : "mul_ref_rms";
+        if (c.contains("s_hat_mode")) {
+            if (!c.at("s_hat_mode").is_string()) { refuse(out.source, "its s_hat_mode is not a string"); }
+            s_hat = c.at("s_hat_mode").get<std::string>();
+        }
+        if (s_hat != "rms_match" && s_hat != "mul_ref_rms") {
+            refuse(out.source, "its s_hat_mode is '" + s_hat + "'; Infernix implements rms_match and mul_ref_rms");
+        }
+        loop.entry_rms_match = s_hat == "rms_match";
+    }
     loop.delta_rms_match = c.value("delta_rms_match", false);
     // The trained depth as the reference reads it: max_trained_passes, else T_max, else max_passes + 1 (version 3).
     if (c.contains("max_trained_passes") && c.at("max_trained_passes").is_number_integer()) {
@@ -239,11 +258,17 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
     if (std::none_of(loop.mixers.begin(), loop.mixers.end(), [](bool m) { return m; })) {
         refuse(out.source, "it has no cross-pass mixer in its core");
     }
-    if (c.contains("mixer_layers") && c.at("mixer_layers").is_array()) {
+    if (c.contains("mixer_layers")) {
+        if (!c.at("mixer_layers").is_array()) { refuse(out.source, "its mixer_layers are not a list of layer numbers"); }
         std::set<std::uint32_t> listed;
         for (const auto& value : c.at("mixer_layers")) {
-            if (!value.is_number_integer()) { refuse(out.source, "its mixer_layers are not layer numbers"); }
-            listed.insert(static_cast<std::uint32_t>(value.get<std::int64_t>()));
+            // Each a distinct layer of the core: a duplicate or a layer outside it is a declaration the stored
+            // mixers cannot match (DR-813).
+            if (!value.is_number_integer() || value.get<std::int64_t>() < loop.core_begin ||
+                value.get<std::int64_t>() >= loop.core_end ||
+                !listed.insert(static_cast<std::uint32_t>(value.get<std::int64_t>())).second) {
+                refuse(out.source, "its mixer_layers must list distinct layers of its core");
+            }
         }
         for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
             if (listed.contains(layer) != loop.has_mixer(layer)) {

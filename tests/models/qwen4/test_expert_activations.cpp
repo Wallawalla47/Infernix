@@ -129,6 +129,37 @@ int main() {
             }
         }
     }
+    // RX-520: every character of the n-gram table's volume_id must be a hexadecimal digit, in both positions of a byte
+    // (a pair such as "0z" was read as 0), and a valid id decodes to its bytes.
+    for (const char* id : {"0z0102030405060708090a0b0c0d0e0f", "00010203040506070809a_0b0c0d0e0f", "000102030405060708090a0b0c0d0e0g",
+                           "-1000000000000000000000000000000", " 1000000000000000000000000000000"}) {
+        artifact::Directory directory;
+        artifact::Json config            = text_config();
+        config["ngram_table"]["volume_id"] = id;
+        directory.components["text"].config = std::move(config);
+        bool refused = false;
+        try {
+            (void)parse_config(directory, {});
+        } catch (const std::exception& error) {
+            refused = std::string(error.what()).find("volume_id") != std::string::npos;
+        }
+        if (!refused) {
+            std::fprintf(stderr, "FAIL a malformed volume_id (%s) was not refused with its name\n", id);
+            ++failures;
+        }
+    }
+    {
+        artifact::Directory directory;
+        artifact::Json config               = text_config();
+        config["ngram_table"]["volume_id"]  = "00A102030405060708090a0b0c0d0eFf";
+        directory.components["text"].config = std::move(config);
+        const auto parsed = parse_config(directory, {});
+        const auto& id    = parsed.text.ple.table.volume_id;
+        if (id[1] != 0xA1 || id[15] != 0xFF) {
+            std::fprintf(stderr, "FAIL a valid volume_id decoded to other bytes\n");
+            ++failures;
+        }
+    }
     std::printf("%s routed-expert activation resolution (%zu cases%s)\n", failures ? "FAIL" : "PASS",
                 sizeof(cases) / sizeof(cases[0]), a16_decode_switch ? ", INFERNIX_TMP_A16_DECODE=1" : "");
     return failures ? 1 : 0;

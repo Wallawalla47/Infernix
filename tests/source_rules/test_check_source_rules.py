@@ -91,6 +91,22 @@ dup = tree({}, registry='{"INFERNIX_TMP_KNOWN", Scope::All, Kind::Flag, "2026-12
                         '{"INFERNIX_TMP_KNOWN", Scope::Qwen4, Kind::Value, "2026-12-02"},\n')
 expect("duplicate registration names both lines", dup, "lines 1 and 2")
 
+# DR-491: an include inside a comment is not a dependency; a real one next to it still is.
+expect("include in a block comment", tree({"src/ops/a.cu": '/* old:\n#include "runtime/x/y.h"\n*/\n'
+                                                           '#include "core/device.h"\n'}), None)
+expect("include in a line comment", tree({"src/ops/a.cu": '// #include "runtime/x/y.h"\n'}), None)
+expect("comment marker inside a string", tree({"src/ops/a.cu": 'const char* s = "/*";\n#include "runtime/x/y.h"\n'
+                                                               '// */\n'}), "may not include runtime")
+expect("include after a closed comment", tree({"src/ops/a.cu": '/* c */\n#include "runtime/x/y.h"\n'}),
+       "may not include runtime")
+
+# DR-824: the same dependency written with angle brackets is judged like the quoted one; external headers are not.
+expect("angle include of a forbidden layer", tree({"src/ops/a.cu": '#include <runtime/x/y.h>\n'}),
+       "may not include runtime")
+expect("angle include of the public headers", tree({"src/ops/a.cu": '#include <infernix/types.h>\n'
+                                                                    '#include <vector>\n#include <cuda_runtime.h>\n'
+                                                                    '#include <nlohmann/json.hpp>\n'}), None)
+
 if failures:
     sys.exit(1)
 print("PASS check_source_rules")

@@ -36,6 +36,11 @@ ExpertStream::ExpertStream(std::uint32_t layers, std::uint32_t experts, std::uin
         throw std::invalid_argument("expert stream: a bank's record stride exceeds the ring's slots");
     }
     tables_host_ = PinnedHostBuffer(static_cast<std::size_t>(layers_) * experts_ * sizeof(std::int32_t));
+    // Host bookkeeping first: its allocations cannot then fail between creating CUDA handles and the cleanup scope.
+    streams_.assign(layers_, 0);
+    complete_.assign(layers_, 0);
+    guessed_.assign(layers_, 0);
+    ahead_.assign(layers_, 0);
     try {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&start_, cudaEventDisableTiming));
@@ -51,10 +56,6 @@ ExpertStream::ExpertStream(std::uint32_t layers, std::uint32_t experts, std::uin
         release();
         throw;
     }
-    streams_.assign(layers_, 0);
-    complete_.assign(layers_, 0);
-    guessed_.assign(layers_, 0);
-    ahead_.assign(layers_, 0);
 }
 
 ExpertStream::~ExpertStream() { release(); }

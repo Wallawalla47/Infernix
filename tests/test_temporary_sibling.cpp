@@ -68,6 +68,8 @@ int main() {
         // A name outside the ANSI code page (a narrow conversion throws on Windows): skipped, kept.
         const std::filesystem::path wide = directory / std::filesystem::path(u8"state.\u4e2d\u6587-0.tmp");
         write(wide, "wide");
+        // A folder of a dead process's name is not a leftover of this helper, which creates files only (DR-586).
+        std::filesystem::create_directories(directory / "state.2147483600-4.tmp");
 #ifdef _WIN32
         // An unpaired surrogate (NTFS takes it): no code page converts it, UTF-8 included.
         const std::filesystem::path odd = directory / std::filesystem::path(std::wstring(L"state.") + wchar_t{0xD800} + L"-0.tmp");
@@ -86,6 +88,7 @@ int main() {
         check(read(directory / "state.12x-0.tmp") == "resembles", "a name off the pattern is kept");
         check(read(directory / "other.2147483600-0.tmp") == "other", "another target's file is kept");
         check(read(wide) == "wide", "a name outside the ANSI code page is kept (and does not fail the save)");
+        check(std::filesystem::is_directory(directory / "state.2147483600-4.tmp"), "a folder of a dead process's name is kept");
 #ifdef _WIN32
         check(read(odd) == "odd", "a name no code page converts is kept (and does not fail the save)");
 #endif

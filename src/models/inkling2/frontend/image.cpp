@@ -52,8 +52,10 @@ ImageCells image_cells(std::int32_t width, std::int32_t height, const VisionConf
     ImageCells out{static_cast<std::int32_t>((height + f - 1) / f), static_cast<std::int32_t>((width + f - 1) / f)};
     // The long-side cap (detail 'low'): the whole cells whose longer side is at most the cap, the aspect kept.
     double h = height, w = width;
+    // The cap bounds the aligned canvas, not the source: a 512-pixel source of 40-pixel cells is a 520-pixel canvas (DR-007).
     if (const std::int32_t long_side = std::max(width, height);
-        max_long_side != 0 && static_cast<std::uint32_t>(long_side) > max_long_side) {
+        max_long_side != 0 &&
+        static_cast<std::uint64_t>(std::max(out.rows, out.cols)) * static_cast<std::uint64_t>(f) > max_long_side) {
         const double scale = static_cast<double>(max_long_side) / long_side;
         h *= scale;
         w *= scale;
@@ -102,6 +104,7 @@ ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config
     // A transparent picture over the checkerboard (Inkling2ImageProcessor.convert_to_rgb).
     if (!image.alpha.empty()) {
         for (int y = 0; y < image.height; ++y) {
+            if (checkpoint && (y & 15) == 0) { checkpoint(); }
             for (int x = 0; x < image.width; ++x) {
                 const std::size_t at = static_cast<std::size_t>(y) * image.width + x;
                 const int a          = image.alpha[at];

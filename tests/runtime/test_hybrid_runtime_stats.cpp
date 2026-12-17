@@ -21,9 +21,50 @@ struct StubModel {
     using ResumeState     = int;
 };
 
+// A program that records the prefetch calls it is given and copies nothing (room stays 4).
+struct PrefetchProgram {
+    struct Call {
+        int base;
+        bool spare_only;
+    };
+    std::vector<Call> calls;
+    [[nodiscard]] bool has_context_transaction() const { return false; }
+    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const { return 4; }
+    std::optional<std::uint32_t> hybrid_prefetch(int base, bool spare_only) {
+        calls.push_back({base, spare_only});
+        return 0U;
+    }
+};
+
+struct PrefetchModel {
+    using Program         = PrefetchProgram;
+    using RequestBasePlan = int;
+    using SourceCandidate = int;
+    using ResumeState     = int;
+};
+
+// DR-953: a waiting request that was tried for spare room only, then became the queue head, is tried again with the
+// head's broader eligibility although the room did not change.
+bool promoted_target_retries() {
+    PrefetchProgram program;
+    infernix::runtime::HybridResourceManager<PrefetchModel> manager;
+    const int first = 1, second = 2;
+    using Target    = infernix::runtime::HybridResourceManager<PrefetchModel>::PrefetchTarget;
+    const std::vector<Target> both{{.id = 1, .base = &first}, {.id = 2, .base = &second}};
+    manager.prefetch_waiting(program, both);
+    if (program.calls.size() != 2 || program.calls[1].base != 2 || !program.calls[1].spare_only) { return false; }
+    const std::vector<Target> promoted{{.id = 2, .base = &second}}; // the head left: the second is the head now
+    manager.prefetch_waiting(program, promoted);
+    return program.calls.size() == 3 && program.calls[2].base == 2 && !program.calls[2].spare_only;
+}
+
 } // namespace
 
 int main() {
+    if (!promoted_target_retries()) {
+        std::cerr << "FAIL: a request promoted to the queue head was not tried again for prefetch\n";
+        return 1;
+    }
     StubProgram program;
     program.stats.taps_created = 5;
     program.stats.taps_skipped = 3;

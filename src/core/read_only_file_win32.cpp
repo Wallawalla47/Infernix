@@ -128,13 +128,25 @@ struct ReadOnlyFile::Impl {
                                     "CreateFileW direct " + path.string());
         }
         // The two handles open the path separately: both must be the one file.
-        if (mapping_file != nullptr && mapping_file != INVALID_HANDLE_VALUE &&
-            file_identity_of(mapping_file, path) != file_identity_of(direct_file, path)) {
+        // A constructor that throws never runs ~Impl: everything opened above is released here, also when the identity
+        // query itself fails.
+        const auto release = [this] {
             if (data != nullptr) { ::UnmapViewOfFile(data); }
             data = nullptr;
             close_handle(mapping);
             close_handle(direct_file);
             close_handle(mapping_file);
+        };
+        bool replaced = false;
+        try {
+            replaced = mapping_file != nullptr && mapping_file != INVALID_HANDLE_VALUE &&
+                       file_identity_of(mapping_file, path) != file_identity_of(direct_file, path);
+        } catch (...) {
+            release();
+            throw;
+        }
+        if (replaced) {
+            release();
             throw std::runtime_error(path.string() + ": the file was replaced while it was opened");
         }
     }

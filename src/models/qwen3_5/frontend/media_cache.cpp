@@ -74,6 +74,17 @@ std::uint32_t resolve_threads(std::uint32_t requested) {
     return requested != 0 ? requested : cpu_share(1, 1, 16);
 }
 
+// The thread count, after the limits are judged: a rejected configuration starts no worker (DR-257).
+std::uint32_t validated_threads(std::uint32_t requested, std::size_t live_capacity_bytes, std::size_t maximum_request_bytes) {
+    const std::uint32_t threads = resolve_threads(requested);
+    if (live_capacity_bytes == 0) { throw std::invalid_argument("media live-byte capacity must be nonzero"); }
+    if (threads == 0 || threads > 64) { throw std::invalid_argument("media preprocessing threads must be in [1,64]"); }
+    if (maximum_request_bytes > live_capacity_bytes) {
+        throw std::invalid_argument("maximum request media payload exceeds media live-byte capacity");
+    }
+    return threads;
+}
+
 } // namespace
 
 struct MediaCacheFlight {
@@ -224,7 +235,7 @@ struct MediaPreprocessCache::Impl {
 
     Impl(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
          std::uint32_t requested_threads, std::size_t maximum_request_bytes)
-        : threads(resolve_threads(requested_threads)),
+        : threads(validated_threads(requested_threads, live_capacity_bytes, maximum_request_bytes)),
           state(std::make_shared<State>(capacity_bytes, live_capacity_bytes)),
           request_gate(std::make_shared<MediaPreparationGate>(
               maximum_request_bytes == 0
@@ -232,16 +243,6 @@ struct MediaPreprocessCache::Impl {
                   : std::max<std::size_t>(1, live_capacity_bytes / maximum_request_bytes))),
           workers(std::make_shared<HostWorkerPool>(threads,
                                                    std::max<std::size_t>(64, threads * 8ULL))) {
-        if (live_capacity_bytes == 0) {
-            throw std::invalid_argument("media live-byte capacity must be nonzero");
-        }
-        if (threads == 0 || threads > 64) {
-            throw std::invalid_argument("media preprocessing threads must be in [1,64]");
-        }
-        if (maximum_request_bytes > live_capacity_bytes) {
-            throw std::invalid_argument(
-                "maximum request media payload exceeds media live-byte capacity");
-        }
     }
 
     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
@@ -467,6 +468,8 @@ PreparedMedia MediaPreprocessCache::await(const PendingMedia& pending,
         }
         std::rethrow_exception(pending.flight->error);
     }
+    // A success signal can race the caller's deadline or cancellation: judged again before success is reported (DR-256).
+    check_preparation_control(control);
     if (pending.disposition == MediaCacheDisposition::Producer) {
         ++request_stats.misses;
         request_stats.built_patch_bytes += pending.flight->bytes;

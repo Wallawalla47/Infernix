@@ -102,6 +102,16 @@ int main() {
     check(rates.busy_share < 0.0, "a busy reading after a quiet one does not warn");
     rates = settle({{5'000.0, 1.0, 0.40, ""}, {9'000.0, 1.0, 0.50, ""}, {9'500.0, 1.0, 0.45, ""}}, &pauses);
     check(rates.busy_share == 0.45, "every reading busy: the warning gives the last one's share");
+    // RX-549: a reading whose CPU load could not be measured is not a quiet one.
+    rates = settle({CpuRateReading{.experts = 9'000.0, .columns = 1.0, .busy_share = 0.0, .unverified = true}}, &pauses);
+    check(rates.unverified && rates.busy_share >= 0.0, "an unmeasured load is not quiet");
+    rates = settle({CpuRateReading{.experts = 9'000.0, .columns = 1.0, .busy_share = 0.0, .unverified = true},
+                    CpuRateReading{.experts = 10'000.0, .columns = 1.0, .busy_share = -1.0}},
+                   &pauses);
+    check(!rates.unverified && rates.busy_share < 0.0, "a quiet reading after an unmeasured one settles it");
+    // DR-262: a rising columns/s rate is still recovery even when experts/s no longer rises.
+    rates = settle({{10'000.0, 40'000.0, -1.0, ""}, {10'100.0, 80'000.0, -1.0, ""}, {10'100.0, 80'500.0, -1.0, ""}}, &pauses);
+    check(rates.readings.size() == 3 && rates.columns == 80'500.0, "the columns rate settles as well as the experts rate");
 
     // With an earlier start's settled reading as the reference: two readings back to back; their best within 10 % of
     // the reference either way ends the readings without a pause, else they settle as without one, the pause first.
@@ -135,6 +145,10 @@ int main() {
           "readings above the reference's band settle in full");
     rates = settle_ref({}, &pauses, reference);
     check(rates.readings.empty() && pauses == 0, "a reference without expert records: no reading");
+    // DR-262: experts/s agreeing with the reference does not confirm a columns/s rate that differs from it.
+    rates = settle_ref({{19'800.0, 25'000.0, -1.0, ""}, {20'100.0, 25'200.0, -1.0, ""}, {20'200.0, 25'100.0, -1.0, ""}}, &pauses,
+                       reference);
+    check(!rates.confirmed && pauses >= 1, "readings whose columns rate differs from the reference's are not confirmed");
 
     // The reference file: a full quiet settle is recorded under its key, other keys' lines kept; a confirmed start, a
     // busy one and a reading-less one record nothing (a confirmed start rewriting its reference would ratchet it

@@ -820,6 +820,9 @@ void ExpertResidency::publish_promotions() {
 
 void ExpertResidency::publish_landed() {
     auto* table = static_cast<std::int32_t*>(table_host_.data());
+    // Room for every event that may retire below, so no batch is published and then, on a failed recycle, published
+    // again (DR-202).
+    spare_events_.reserve(spare_events_.size() + in_flight_.size());
     for (auto it = in_flight_.begin(); it != in_flight_.end();) {
         const cudaError_t status = cudaEventQuery(it->done);
         if (status == cudaErrorNotReady) {

@@ -216,6 +216,7 @@ struct DirectReadQueue::Impl {
     // ---- platform
     std::uint32_t open_file(const std::filesystem::path& path, const std::optional<FileIdentity>& expected) {
         File f;
+        files.reserve(files.size() + 1); // before a handle is opened: the push_back below cannot then throw and leak it
 #ifdef _WIN32
         // No write sharing: an in-place rewrite of the artifact fails while it is read. Delete
         // sharing keeps a rename-replace possible (this handle keeps the old file).

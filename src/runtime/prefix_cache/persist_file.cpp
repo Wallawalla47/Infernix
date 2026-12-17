@@ -773,10 +773,9 @@ PersistResult load_prefix_cache(PrefixCacheIndex& index, const PersistBinding& b
                           (damaged_entries == 1 ? " entry's" : " entries'") +
                           " Host bytes did not match their saved hash; dropped with what resumed through them";
         }
-        phase->complete(bytes_read);
         if (binding.take_extra) { binding.take_extra(extra); }
+        phase->complete(bytes_read); // after the last fallible step: a failure leaves the scope to report Failed
     } catch (const std::exception& error) {
-        if (phase) { phase->complete(bytes_read); }
         // Partially restored entries may hold unread slab bytes: the caller drops them all.
         out         = PersistResult{};
         out.message = error.what();
