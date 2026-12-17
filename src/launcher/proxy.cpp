@@ -310,10 +310,10 @@ bool pump_stream(const std::shared_ptr<Bridge>& bridge, httplib::DataSink& sink,
             bridge->delivered(event);
             sink.write(event.data(), event.size());
         } else if (!bridge->held.empty()) {
-            // The upstream ended cleanly: what it sent last is relayed as it is.
+            // The upstream ended cleanly: what it sent last is relayed as it is. It is an unfinished record (no blank
+            // line ends it), which an SSE client discards, so a final event in it does not complete the stream (RX-715).
             const std::string rest = std::move(bridge->held);
             bridge->held.clear();
-            if (!bridge->terminal_seen && stream_terminal(rest)) { bridge->terminal_seen = true; }
             if (!sink.write(rest.data(), rest.size())) {
                 bridge->abandon_stream();
                 return false;

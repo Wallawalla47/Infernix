@@ -392,6 +392,15 @@ std::optional<StoredModelConfig> Store::model_config(const std::string& key) con
     return it->second;
 }
 
+std::map<std::string, std::string> Store::explicit_aliases() const {
+    std::map<std::string, std::string> out;
+    std::lock_guard lock(mutex_);
+    for (const auto& [key, config] : models_) {
+        if (config.alias && !config.alias->empty()) { out.emplace(lower(*config.alias), key.substr(0, key.find('@'))); }
+    }
+    return out;
+}
+
 void Store::put_model_config(const std::string& key, const StoredModelConfig& config) {
     std::unique_lock lock(mutex_);
     models_[key] = config;

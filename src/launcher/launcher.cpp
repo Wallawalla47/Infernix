@@ -622,7 +622,7 @@ std::vector<std::string> Launcher::config_ids(const ScannedModel& model) const {
 
 std::string Launcher::config_default_alias(const std::string& config_id, const ScannedModel& model,
                                            const LibraryScan& scan) const {
-    const std::string base = default_alias(scan, model);
+    const std::string base = default_alias(scan, model, store_.explicit_aliases());
     if (!is_named_config(config_id)) { return base; }
     // "<artifact id>-<name>": the name lowered, its spaces and symbols as single dashes.
     std::string slug;
@@ -782,10 +782,11 @@ std::optional<std::string> Launcher::resolve_model(const std::string& name) cons
             if (iequals(effective_alias(id, model, library_), name) || iequals(id, name)) { return id; }
         }
     }
+    const std::map<std::string, std::string> reserved = store_.explicit_aliases();
     for (const ScannedModel& model : library_.models) {
         std::string stem = path_utf8(model.path.stem());
         if (iequals(model.name, name) || iequals(model.file_name, name) || iequals(stem, name) ||
-            iequals(default_alias(library_, model), name)) {
+            iequals(default_alias(library_, model, reserved), name)) {
             return model.key;
         }
     }

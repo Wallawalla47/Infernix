@@ -467,6 +467,13 @@ Json Downloads::plan(const Json& request, bool estimate_only) {
         const std::filesystem::path final_path = job->target_dir / utf8_path(path);
         std::error_code error;
         const bool present = std::filesystem::file_size(final_path, error) == it->size && !error;
+        // A download that is not a replacement never overwrites a file of another size already there (RX-713): only
+        // a Replace job's transaction may change installed files.
+        std::error_code exists_error;
+        if (!job->replace && !present && std::filesystem::exists(final_path, exists_error)) {
+            throw std::invalid_argument(path_utf8(final_path) + " already exists with other content: download into "
+                                        "another folder, or update the model to replace it");
+        }
         if (job->replace && present) {
             // An update of a file that is already what the revision lists (a previewed update that has since been
             // installed): not fetched again.
@@ -787,6 +794,14 @@ void Downloads::run_job(DownloadJob& job) {
                 continue;
             }
         }
+        // A file of this name that is not this revision's (another size, or the same size and another checksum) is not
+        // replaced (RX-713): only a Replace job's transaction may change installed files.
+        std::error_code present_error;
+        if (!job.replace && !resumed_staged && std::filesystem::exists(final_path, present_error)) {
+            fail(&file, "a different file of this name is already there: download into another folder, or update the "
+                        "model to replace it");
+            return;
+        }
         bool complete = true;
         if (!resumed_staged) {
             {
@@ -829,6 +844,13 @@ void Downloads::run_job(DownloadJob& job) {
             }
             notify();
             continue;
+        }
+        // A file that appeared at the destination meanwhile is not overwritten either (RX-713).
+        std::error_code appeared_error;
+        if (std::filesystem::exists(final_path, appeared_error)) {
+            fail(&file, path_utf8(final_path) + " appeared during the download and is not replaced; the download is "
+                        "kept at " + path_utf8(part));
+            return;
         }
         std::filesystem::rename(part, final_path, error);
         if (error) {
