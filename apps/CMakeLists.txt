@@ -66,7 +66,7 @@ target_include_directories(infernix-perplexity PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/perplexity
   ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(infernix-perplexity PRIVATE
-  infernix_engine infernix_product_logging infernix::json)
+  infernix_engine infernix_artifact infernix_product_logging infernix::json)
 add_dependencies(infernix-perplexity infernix_build_id_stamp)
 target_sources(infernix-perplexity PRIVATE ${INFERNIX_BUILD_ID_HEADER})
 infernix_stage_runtime_dlls(infernix-perplexity)

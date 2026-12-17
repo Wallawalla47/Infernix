@@ -4,6 +4,7 @@
 #include "evaluation.h"
 #include "output_paths.h"
 
+#include "artifact/reader.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/loop_options.h"
@@ -397,12 +398,25 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                 outputs.push_back(std::move(file));
             }
         }
-        const infernix::perplexity::NamedPath inputs[] = {
+        std::vector<infernix::perplexity::NamedPath> inputs = {
             {"the artifact", options.artifact},       given("--corpus", options.corpus),
             given("--text", options.text),            given("--kl-reference", options.kl_reference),
             given("--ngram-volume", options.ngram_volume), {"--lora", options.lora},
             {"--loop-adapter", options.loop_adapter}, {"--ablate", options.ablate},
             {"--expert-stripe", options.expert_stripe}};
+        // What the load reads without naming it (RX-1254): the n-gram sidecar beside the artifact (Qwen4's default
+        // --ngram-volume, models::qwen4::default_ngram_volume) and the artifact's continuation files.
+        {
+            std::filesystem::path sidecar = options.artifact;
+            sidecar += ".ngram";
+            inputs.push_back({"the artifact's n-gram sidecar", sidecar});
+            try {
+                const infernix::artifact::Reader artifact(options.artifact);
+                for (std::size_t file = 1; file < artifact.directory().files.size(); ++file) {
+                    inputs.push_back({"a continuation file of the artifact", artifact.file_path(file)});
+                }
+            } catch (const std::exception&) {} // an artifact that cannot be read is refused by the load
+        }
         infernix::perplexity::refuse_output_collisions(outputs, inputs);
     }
     infernix::EngineOptions engine_options;
