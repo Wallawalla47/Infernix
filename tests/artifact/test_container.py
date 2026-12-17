@@ -197,6 +197,70 @@ def test_directory_rejects_invalid_structure(tmp_path, change):
         parse_directory(directory)
 
 
+def _load_forms(path: Path) -> dict:
+    """A 2 x 64 BF16 weight whose Use permits both load forms, its scale plane one BF16 word a 32 weights."""
+    specs = [
+        TensorSpec("w", (2, 64), "bf16", "contiguous_le_v1"),
+        TensorSpec("w_scale", (2, 2), "bf16", "contiguous_le_v1"),
+        TensorSpec("f", (2, 64), "fp32", "contiguous_le_v1"),
+    ]
+    components = {"text": {"config": {"architectures": ["Mistral5ForCausalLM"], "hidden_size": 64}}}
+    bindings = {"text/weight": {"object": "w"}, "text/float": {"object": "f"},
+                "text/half": {"parts": [{"object": "w", "range": [64, 128]}]}}
+    uses = [{"parameter": "text/weight", "input": "text/input", "activation_policy": "A16Only",
+             "load_forms": ["q8_g32_canonical_v1", "mxfp8_stored_v1"],
+             "auxiliaries": {"weight_scale": {"object": "w_scale"}}}]
+    with ArtifactWriter(path, specs, components=components, bindings=bindings, uses=uses) as writer:
+        writer.write_object("w", bytes(256))
+        writer.write_object("w_scale", struct.pack("<4H", 0x3F80, 0x3F80, 0x4000, 0x3F00))
+        writer.write_object("f", bytes(512))
+        return writer.directory.to_json()
+
+
+def test_load_forms_are_declared_per_use(tmp_path):
+    directory = _load_forms(tmp_path / "forms.infernix")
+    parsed = parse_directory(directory)
+    assert parsed.uses[0]["load_forms"] == ["q8_g32_canonical_v1", "mxfp8_stored_v1"]
+    # Q8 alone needs no scale plane, and a binding of whole 32-element groups inside an object may take it.
+    directory["uses"].append({"parameter": "text/half", "input": "text/input", "load_forms": ["q8_g32_canonical_v1"]})
+    parse_directory(directory)
+    # A second Use of a parameter (a head read by two inputs) must declare the same forms: they convert its words.
+    second = {"parameter": "text/half", "input": "mtp/input", "load_forms": ["q8_g32_canonical_v1"]}
+    directory["uses"].append(second)
+    parse_directory(directory)
+    for forms in (None, ["mxfp8_stored_v1"]):
+        if forms is None:
+            second.pop("load_forms")
+        else:  # valid on its own (its 64 weights' two scale words), but not the first Use's forms
+            second["load_forms"] = forms
+            second["auxiliaries"] = {"weight_scale": {"parts": [{"object": "w_scale", "range": [2, 4]}]}}
+        with pytest.raises(ArtifactError, match="different load forms"):
+            parse_directory(directory)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda u: u.update(load_forms=["q4_g64"]), id="unknown-form"),
+        pytest.param(lambda u: u.update(load_forms=[]), id="empty"),
+        pytest.param(lambda u: u.update(load_forms=["q8_g32_canonical_v1"] * 2), id="duplicate"),
+        pytest.param(lambda u: u.pop("auxiliaries"), id="mxfp8-without-scales"),
+        pytest.param(lambda u: u["auxiliaries"].update(weight_scale={"parts": [{"object": "w_scale", "range": [0, 3]}]}),
+                     id="scale-count"),
+        pytest.param(lambda u: u.update(parameter="text/float"), id="fp32-weight"),
+        pytest.param(lambda u: u.update(parameter="text/half", load_forms=["q8_g32_canonical_v1"]), id="half-ok"),
+    ],
+)
+def test_load_forms_refuse_what_the_loader_cannot_convert(tmp_path, change):
+    directory = _load_forms(tmp_path / "forms.infernix")
+    change(directory["uses"][0])
+    if directory["uses"][0]["parameter"] == "text/half":
+        parse_directory(directory)  # the control: whole groups of a BF16 object
+        directory["bindings"]["text/half"] = {"parts": [{"object": "w", "range": [48, 112]}]}
+    with pytest.raises(ArtifactError):
+        parse_directory(directory)
+
+
 def test_unknown_codec_is_deferred_until_object_is_consumed(tmp_path):
     path = tmp_path / "future.ninfer"
     directory = _small(path)
@@ -338,6 +402,19 @@ def test_compare_uses_without_activation_policy(tmp_path):
     with Artifact(tmp_path / "bare.infernix") as bare, Artifact(tmp_path / "policy.infernix") as policy:
         assert compare_artifacts(bare, policy)["differing_uses"] == ["text/a@text/input"]
         assert compare_artifacts(policy, bare)["differing_uses"] == ["text/a@text/input"]
+
+
+def test_compare_names_a_use_whose_load_forms_differ(tmp_path):
+    from tools.artifact.inspect import compare_artifacts
+
+    directory = _load_forms(tmp_path / "both.infernix")
+    _load_forms(tmp_path / "same.infernix")
+    with Artifact(tmp_path / "both.infernix") as both, Artifact(tmp_path / "same.infernix") as same:
+        assert compare_artifacts(both, same)["differing_uses"] == []
+    directory["uses"][0]["load_forms"] = ["mxfp8_stored_v1"]
+    _rewrite(tmp_path / "same.infernix", directory)
+    with Artifact(tmp_path / "both.infernix") as both, Artifact(tmp_path / "same.infernix") as one:
+        assert compare_artifacts(both, one)["differing_uses"] == ["text/weight@text/input"]
 
 
 def _sharded_writer(path: Path) -> ArtifactWriter:

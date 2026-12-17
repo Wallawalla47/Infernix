@@ -65,11 +65,19 @@ struct Binding {
 
 enum class ActivationPolicy { A16Only, AllowA8, AllowA4 };
 
+// A recipe-declared load-time form of a BF16 parameter (docs/maintainer/mistral5_nano-design.md §6.3): the loader may
+// convert the stored words to it and to nothing else. Q8G32Canonical is the converter's grouped_absmax q8_g32_fp16;
+// Mxfp8Stored is fp8_e4m3fn_g32_e8m0 with the stored power-of-two scales, bound as the Use's kLoadFormScaleRole
+// auxiliary (one BF16 word a 32 weights). The parameter's parts are BF16 words in whole 32-element groups.
+enum class LoadForm { Q8G32Canonical, Mxfp8Stored };
+inline constexpr std::string_view kLoadFormScaleRole = "weight_scale";
+
 struct Use {
     std::string parameter;
     std::string input;
     std::optional<ActivationPolicy> activation_policy;
     std::map<std::string, Binding, std::less<>> auxiliaries;
+    std::vector<LoadForm> load_forms;
 };
 
 struct Proposal {

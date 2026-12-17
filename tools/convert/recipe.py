@@ -22,7 +22,7 @@ from tools.artifact.formats import (
     QuantFormat,
     get_format,
 )
-from tools.artifact.schema import ACTIVATION_POLICIES, TensorSpec
+from tools.artifact.schema import ACTIVATION_POLICIES, LOAD_FORMS, TensorSpec
 from .methods import (
     AUXILIARY_ROLES,
     AuxiliaryValue,
@@ -120,6 +120,8 @@ class Recipe:
         self.selections: dict[str, list[Selection]] = {}
         self.policies = {}
         self.auxiliary_overrides = {}
+        # (parameter, input) -> the load-time forms its Use declares (schema LOAD_FORMS; validated when written).
+        self.load_forms: dict[tuple[str, str], tuple[str, ...]] = {}
         self.aliases: dict[str, str] = {}
         self.separate_parameters: set[str] = set()
         self.explicit_groups: list[tuple[tuple[str, ...], tuple[int, ...] | None]] = []
@@ -287,6 +289,7 @@ class Recipe:
         *,
         activation_policy=None,
         auxiliaries=None,
+        load_forms=None,
     ):
         key = (parameter, input_name)
         if key not in self.policies:
@@ -295,6 +298,11 @@ class Recipe:
             if activation_policy not in ACTIVATION_POLICIES:
                 raise ValueError(f"unknown activation policy {activation_policy!r}")
             self.policies[key] = activation_policy
+        if load_forms is not None:
+            forms = tuple(load_forms)
+            if not forms or len(set(forms)) != len(forms) or set(forms) - LOAD_FORMS:
+                raise ValueError(f"{parameter}@{input_name}: load forms must be distinct members of {sorted(LOAD_FORMS)}")
+            self.load_forms[key] = forms
         if auxiliaries is not None:
             for role, value in auxiliaries.items():
                 if not isinstance(value, AuxiliaryValue):
@@ -575,6 +583,8 @@ class Recipe:
                 referenced[role] = {"object": spec.id}
             if referenced:
                 use["auxiliaries"] = referenced
+            if (name, input_name) in self.load_forms:
+                use["load_forms"] = list(self.load_forms[(name, input_name)])
             uses.append(use)
         known_uses = set(self.policies)
         if any((key[0], key[1]) not in known_uses for key in auxiliary_values):

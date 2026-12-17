@@ -513,6 +513,7 @@ representation and each provides the permission and auxiliary values at its own 
 | input | ID, required | A complete mathematical input position defined by architecture code |
 | activation_policy | Enum, optional | Required for uses that have this permission contract |
 | auxiliaries | Object, optional | Mapping from auxiliary input roles to Bindings; omitted means empty |
+| load_forms | Array of Enum, optional | The forms the loader may convert this BF16 parameter to (below); omitted means none |
 
 The exact spellings of the permissions and their allowed sets are:
 
@@ -542,6 +543,20 @@ The auxiliary object in this example is `format=fp32, layout=contiguous_le_v1, s
 checked to be positive and finite as the consumer requires. A Part can also reference a single element of
 an FP32 vector, keeping the same scalar meaning.
 The expected shape, type and role of an auxiliary Binding are defined by the corresponding use contract.
+
+**Load-time forms.** A Use's `load_forms` lists distinct forms the loader may convert the parameter's stored words to
+when a weight set selects them ([Mistral 5 design §6.3](mistral5_nano-design.md#63-the-load-time-8-bit-codec-contract-change));
+the loader applies nothing else, and the lossless route always binds the stored words. The parameter must be bound in
+this artifact, every Part of it BF16 words in whole 32-element groups.
+
+| load_forms entry | Converts to | Requires |
+|---|---|---|
+| `q8_g32_canonical_v1` | `q8_g32_fp16` by the converter's `grouped_absmax` (tensor formats §7.2) | – |
+| `mxfp8_stored_v1` | `fp8_e4m3fn_g32_e8m0` with the stored scales | auxiliary `weight_scale`: BF16 powers of two, one a 32 weights, in the weight's element order |
+
+`tools/artifact/schema.py` (`load_forms`) and `src/artifact/schema.cpp` (`parse_load_forms`) refuse an unknown or
+repeated form, a non-BF16 or partial-group Part, and an `mxfp8_stored_v1` Use without a scale plane of exactly one
+word a group.
 
 DFlash/DFlash2 query K/V use `attention/key` and `attention/value`, and context K/V use
 `attention/context_key` and `attention/context_value`, each with its own Binding and Use.

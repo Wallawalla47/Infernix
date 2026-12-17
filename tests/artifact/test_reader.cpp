@@ -304,6 +304,63 @@ void invalid_directories() {
 #endif
 }
 
+// Load-time forms (Mistral 5 design §6.3), as tools/artifact/schema.py's load_forms reads them: distinct known
+// forms of a parameter bound here to BF16 words in whole 32-element groups; mxfp8_stored_v1 binds one BF16 scale word
+// a 32 weights as its weight_scale auxiliary.
+void load_forms() {
+    const auto tensor = [](const char* id, Json shape, const char* format, std::uint64_t offset, std::uint64_t bytes) {
+        return Json{{"id", id},         {"kind", "tensor"}, {"shape", std::move(shape)}, {"format", format},
+                    {"layout", "contiguous_le_v1"}, {"offset", offset}, {"bytes", bytes}};
+    };
+    const Json base = {
+        {"components", {{"text", {{"config", Json::object()}}}}},
+        {"objects", Json::array({tensor("w", {2, 64}, "bf16", 0, 256), tensor("w_scale", {2, 2}, "bf16", 256, 8),
+                                 tensor("f", {2, 64}, "fp32", 512, 512)})},
+        {"bindings",
+         {{"weight", {{"object", "w"}}},
+          {"float", {{"object", "f"}}},
+          {"half", {{"parts", Json::array({{{"object", "w"}, {"range", {64, 128}}}})}}}}},
+        {"uses", Json::array({{{"parameter", "weight"},
+                               {"input", "input"},
+                               {"load_forms", {"q8_g32_canonical_v1", "mxfp8_stored_v1"}},
+                               {"auxiliaries", {{"weight_scale", {{"object", "w_scale"}}}}}}})},
+        {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 1024}}})}};
+    const auto directory = parse_directory(base, "model.infernix");
+    const auto& use      = directory.uses.at({"weight", "input"});
+    require(use.load_forms == std::vector{LoadForm::Q8G32Canonical, LoadForm::Mxfp8Stored},
+            "load forms were not read in order");
+    {
+        Json root = base;
+        root["uses"].push_back({{"parameter", "half"}, {"input", "input"}, {"load_forms", {"q8_g32_canonical_v1"}}});
+        require(parse_directory(root, "model.infernix").uses.at({"half", "input"}).load_forms ==
+                    std::vector{LoadForm::Q8G32Canonical},
+                "whole groups inside a BF16 object were refused");
+        // A second Use of the parameter (a head read by two inputs) must declare the same forms.
+        root["uses"].push_back({{"parameter", "half"}, {"input", "mtp"}, {"load_forms", {"q8_g32_canonical_v1"}}});
+        (void)parse_directory(root, "model.infernix");
+        root["uses"].back().erase("load_forms");
+        rejects([&] { (void)parse_directory(root, "model.infernix"); }, "Uses of one parameter with different forms");
+    }
+    const auto bad = [&](const char* what, auto mutate) {
+        Json root = base;
+        mutate(root["uses"][0], root);
+        rejects([&] { (void)parse_directory(root, "model.infernix"); }, what);
+    };
+    bad("an unknown load form", [](Json& u, Json&) { u["load_forms"] = {"q4_g64"}; });
+    bad("empty load forms", [](Json& u, Json&) { u["load_forms"] = Json::array(); });
+    bad("a duplicate load form", [](Json& u, Json&) { u["load_forms"] = {"mxfp8_stored_v1", "mxfp8_stored_v1"}; });
+    bad("mxfp8_stored_v1 without scales", [](Json& u, Json&) { u.erase("auxiliaries"); });
+    bad("a scale plane of the wrong size", [](Json& u, Json&) {
+        u["auxiliaries"]["weight_scale"] = {{"parts", Json::array({{{"object", "w_scale"}, {"range", {0, 3}}}})}};
+    });
+    bad("load forms on FP32 words", [](Json& u, Json&) { u["parameter"] = "float"; });
+    bad("a part that splits a group", [](Json& u, Json& root) {
+        u["parameter"]   = "half";
+        u["load_forms"]  = {"q8_g32_canonical_v1"};
+        root["bindings"]["half"]["parts"][0]["range"] = {48, 112};
+    });
+}
+
 // RX-385: the identity a Reader records for each file comes from the handle it validated, and it is what the streamed
 // expert tier compares when it opens the same path again: unchanged files open, a continuation replaced after the
 // Reader validated it (a new file renamed over the path) is refused naming the file.
@@ -360,6 +417,7 @@ int main(int argc, char** argv) {
         file_set_and_bindings();
         geometry_and_views();
         invalid_directories();
+        load_forms();
         replaced_continuation_is_detected();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
