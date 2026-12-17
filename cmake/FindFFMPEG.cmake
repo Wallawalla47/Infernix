@@ -21,7 +21,9 @@ if(NOT DEFINED ENV{VCPKG_ROOT} OR NOT DEFINED ENV{VCPKG_TARGET_TRIPLET})
   return()
 endif()
 
-set(FFMPEG_VCPKG_TREE "$ENV{VCPKG_ROOT}/installed/$ENV{VCPKG_TARGET_TRIPLET}")
+# Forward slashes: VCPKG_ROOT is a Windows path (C:\vcpkg), and the DLL globs (InfernixTargets.cmake, CONFIGURE_DEPENDS)
+# write it into VerifyGlobs.cmake, where a backslash reads as an escape ("\v") and stops every build at its glob check.
+file(TO_CMAKE_PATH "$ENV{VCPKG_ROOT}/installed/$ENV{VCPKG_TARGET_TRIPLET}" FFMPEG_VCPKG_TREE)
 
 set(_ffmpeg_needed avformat avcodec avutil swscale)
 set(_ffmpeg_libs_found TRUE)
