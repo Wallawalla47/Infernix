@@ -2052,13 +2052,7 @@ shared-expert fork and the QSA decode attention's 256-thread launch, §9.2).
 | QSA decode and verification attention on tensor cores (§9.2's M64N8 mapping) | not built. The SIMT kernel is latency-bound, not issue-bound (ncu: 12.7 µs at one column, 66 CTAs, SM 19 %, occupancy 33 %; 23.2 µs at four, 1.55 waves). The 256-thread launch took the occupancy instead; the estimated remaining gain was ≤ ~1.5 %, drafted at long contexts only |
 | GDN gated RMSNorm folded into the output projection's operand load | not built: the norm's own time is absorbed by the projection's wait (the row above), leaving ≤ ~1 % from one fewer boundary |
 | The router's narrow calls split by column (one or two columns a CTA, the same sums a column) | the op won (1.4-1.6× at 2-8 columns on [257, 2,048], the same bits), but DFlash2 decode moved −0.17 to +0.03 % (2026-12-12): the MoE layer is at its DRAM floor from the router's start, so an earlier expert gate/up start (−1 to −1.7 µs) did not move the layer's end, and the dispatch lost its co-residency beside the router's CTAs. Router + dispatch fusion, aimed at the same earlier start, was dropped on the same evidence |
-
-Open, not built: the GDN verification recurrence as chunk-8 products on tensor cores (the prompt route's chunk math).
-- **Cost:** `record_conv` takes 208 µs of a 4.8 ms short-context DFlash2 round, at occupancy 12.8 % and FMA 9.5 % (ncu).
-- **Estimate:** about 2-3 % for drafted decode only.
-- **Bits:** it changes verification bits. It could therefore only be a default-route fast path, qualified under the
-  numerical acceptance policy; the reproducible route keeps the sequential kernel, so that its verification columns
-  equal decode columns.
+| The GDN verification recurrence as masked 16-column chunk products (a `gdn-verify-chunked` fast path; bit-changing, so never on the reproducible route) | built and measured on the Dense8 artifact, DFlash2 7, 128-token prompts (2026-12-17). The first version was slower than `record_conv` (47.1 ms / 7,650 calls against 37.4 ms / 4,770, about +57 % a round). Its best variant (conv fused, two columns a lane) ran 7.33 µs a layer-round against `record_conv`'s 7.82 (−6.3 %, an op bench removed with it), but a round took the same time end to end (159 against 128 rounds for the same 256 tokens, tok/s ratio 1.2425 = 159/128: per round 0.9998). Its +24 % decode was the changed token stream's acceptance, not speed; not kept |
 
 ## 22. Qwen4-27B: deferred
 
