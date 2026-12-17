@@ -469,6 +469,13 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (!models::qwen4::is_qwen4(reader)) {
         throw std::invalid_argument("artifact is not Qwen4ExpForCausalLM or Qwen4MoeForCausalLM");
     }
+    // The Qwen4 family places its embedding itself (pinned beside offloaded experts, packed on the device when it
+    // fits): the switch would change nothing but the kept Model's key, starting cold for no effect (RX-1141). It is
+    // refused here, before any kept Model is let go.
+    if (options.embedding_host) {
+        throw std::invalid_argument("--embedding-host is for the Qwen3.5 family and Inkling 2; the Qwen4 family "
+                                    "(Qwen3.8-Flash-Next, Qwen4-35B-A3B) places its token embedding itself");
+    }
     // Refusals and memory checks name the model the artifact holds; the options are checked before any weight is read.
     const std::string label = model_label(reader);
     validate(options, label);
@@ -603,7 +610,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (shelf && !plan_only) {
         if (plan.loop() == nullptr) {
             const models::qwen4::LoraBinding* lora = plan.lora();
-            const LoraFiles lora_files = lora != nullptr ? LoraFiles{lora->adapter->weights_path(), lora->adapter->config_path()}
+            const LoraFiles lora_files = lora != nullptr ? LoraFiles{lora->adapter->weights_path(), lora->adapter->config_path(),
+                                                                     lora->adapter->config_text()}
                                                          : LoraFiles{};
             shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader, lora_files);
             shelf_lease = shelf->lease_qwen4(*shelf_key);
@@ -679,9 +687,22 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    : format == models::qwen4::NgramRowFormat::Bf16P12 ? std::string("BF16_P12")
                                                                         : std::string("FP8");
         };
+        // Another volume's rows are taken as the same logical table in another encoding: the file carries its own
+        // id and geometry, nothing that ties it to this checkpoint's table, so that is said, not checked (RX-1142).
+        const auto hex = [](const auto& id) {
+            std::string text;
+            for (const auto byte : id) {
+                char pair[3];
+                std::snprintf(pair, sizeof(pair), "%02x", static_cast<unsigned>(byte));
+                text += pair;
+            }
+            return text;
+        };
         report(options, DiagnosticLevel::Info,
-               "n-gram table: " + name(table.format) + " rows from " + volume.string() + " in place of the artifact's " +
-                   name(own.format) + " table");
+               "n-gram table: " + name(table.format) + " rows of volume " + hex(table.volume_id) + " from " +
+                   volume.string() + " in place of the artifact's " + name(own.format) + " table (volume " +
+                   hex(own.volume_id) + "); taken as the same table in another encoding, which the file cannot prove: "
+                   "a table of another checkpoint changes the output");
     }
     // The n-gram row cache (a table read from its volume) grows after planning, beside the frontend's caches.
     demand.pageable += models::qwen4::NgramVolume::cache_bytes(table);
@@ -797,7 +818,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // MTP's automatic length cuts by its drafts' cumulative acceptance (MtpCumulative) and DFlash2's
     // calibrated length needs no cut.
     program_options.draft_min_p = options.speculative.draft_min_p.value_or(0.0F);
-    if (!options.expert_state_path.empty()) {
+    // Off is no file at all: a path the options also carry is neither read nor written (RX-1290).
+    if (!options.expert_state_path.empty() && !options.expert_state_off) {
         // The state belongs to the artifact: its experts and their records, not the build or KV format.
         std::error_code error;
         const auto size = std::filesystem::file_size(options.artifact_path, error);
@@ -963,6 +985,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // experts need. Auto takes it only while the experts keep their planned RAM beside it (every expert in full mode)
     // and --ram-free-mib stays free beyond the Host tier's floor; Ram takes it whatever the experts' placement.
     bool ngram_in_ram = false;
+    std::string ngram_refusal; // a forced table that cannot fit (plan: refused below)
     if (options.ngram_residency != NgramResidency::Volume) {
         auto with_table           = demand;
         with_table.pageable       = models::qwen4::NgramVolume::resident_bytes(table) + // in place of the row cache
@@ -976,6 +999,21 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             (experts_kept && !trial.cap_too_large && ledger_left_bytes(trial) >= tier_floor)) {
             demand       = with_table;
             ngram_in_ram = true;
+        }
+        // A table forced into RAM is fixed demand: the experts' budget only saturates at zero beside it, so a table the
+        // RAM or the commit limit cannot hold beside the reserve is refused here, before the weights load (RX-1309);
+        // auto falls back to the volume instead.
+        if (options.ngram_residency == NgramResidency::Ram) {
+            const std::uint64_t fixed = with_table.reserve + trial.planned;
+            const bool physical_short = fixed > snapshot.available_physical;
+            if (physical_short || fixed > snapshot.available_commit) {
+                ngram_refusal = "--ngram-residency ram needs " + std::to_string(fixed >> 20U) +
+                                " MiB of RAM with the table, the planned memory and --ram-free-mib, and only " +
+                                std::to_string((physical_short ? snapshot.available_physical : snapshot.available_commit) >> 20U) +
+                                " MiB of " + (physical_short ? "physical memory" : "the commit limit (RAM and page file)") +
+                                " is available; use --ngram-residency auto or volume";
+                if (!plan_only) { throw std::runtime_error(ngram_refusal); }
+            }
         }
     }
     report(options, DiagnosticLevel::Debug,
@@ -1032,6 +1070,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // The SSD tier (design §19.3.7): the banks stay in the artifact; the Program pins RAM slots for
     // the experts the ledger leaves room for (less their lock overhead) and reads the rest on use.
     if (plan_only) {
+        if (!ngram_refusal.empty()) { plan_refuse(*planned, ngram_refusal); }
         // A start refuses an --expert-ram-mib the ledger cannot give (plan_expert_ram).
         const auto ledger = expert_offload::plan_host_memory(snapshot, demand);
         if (std::string refusal = expert_ram_refusal(options, ledger); !refusal.empty()) {
@@ -1245,7 +1284,12 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     std::unique_ptr<models::qwen4::Model> model;
     if (shelf_key) {
         shelf_key->load.stream_experts = tier;
-        model                          = shelf->take_qwen4(shelf_lease, *shelf_key);
+        // The plan may have been made again since the key (the placement's), reading the adapter's configuration
+        // again: the key names the binding this start loads, as a kept Model's names its own (RX-1234).
+        if (const models::qwen4::LoraBinding* lora = plan.lora(); lora != nullptr) {
+            shelf_key->lora_config_sha256 = text_sha256(lora->adapter->config_text());
+        }
+        model = shelf->take_qwen4(shelf_lease, *shelf_key);
     }
     credit.clear();
     const bool reused = model != nullptr;
@@ -1634,8 +1678,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     summary.expert_ram_records_read = fill.read;
     summary.expert_ram_records_kept = fill.kept;
 
-    ModelMetadata metadata  = base_metadata(instance->model->info().name, text.vocab_size, text.hidden_size,
-                                            text.max_position_embeddings);
+    // n_vocab is the tokenizer's public domain, not the head's padded rows: the SDK and Serve guards read it (RX-1115).
+    ModelMetadata metadata  = base_metadata(instance->model->info().name, instance->model->resources().public_token_count,
+                                            text.hidden_size, text.max_position_embeddings);
     metadata.weights_id     = "nvfp4_mul";
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 

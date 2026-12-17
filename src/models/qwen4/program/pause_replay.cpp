@@ -73,7 +73,8 @@ void ProgramImpl::restore_request(Lane& lane, const ResumeStateImpl& r) {
     lane.splits_epoch            = lane.epoch;
 }
 
-BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t index, ResumeStateImpl& r) {
+BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t index, ResumeStateImpl& r,
+                                            const QuoteImpl& quote) {
     Lane& lane = lanes_[index];
     kv_busy();
     refit_chunk_for_binding(0U);
@@ -88,7 +89,11 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
         // stream queued before it). Draining both streams here also waited for every other lane's write-through
         // and the queue head's prefetch, on each attempt, with the residents' rounds held meanwhile.
         (void)prefix_->await_capture(r.capture);
-        selection = b.reuse ? prefix_select(ledger, b, index, &r) : prefix_root(ledger, b);
+        // The Engine's choice holds: a root it chose (the deepest state's copy-on-write tail unaffordable in a full pool
+        // while a root replay fits) is not traded back for the deepest state here (RX-1016). A cached source is chosen
+        // again over the ledger, which revalidates it.
+        const bool root_quoted = quote.prefix && !quote.prefix->snapshot;
+        selection = b.reuse && !root_quoted ? prefix_select(ledger, b, index, &r) : prefix_root(ledger, b);
         if (!selection) {
             BindingReservation out;
             out.shortage.main_kv_pages = pages > pool_->available_pages() ? pages - pool_->available_pages() : 1U;
@@ -126,6 +131,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     vision_make_room(vision.get());
     if (selection) {
         lane.prefix.reuse          = b.reuse;
+        lane.prefix.publish_endpoint = b.summary.publish_endpoint;
         lane.prefix.hashes         = ledger.block_hashes;
         lane.prefix.extras         = prompt.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(prompt, r.ablation.cut());

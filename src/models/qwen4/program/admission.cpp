@@ -29,6 +29,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
                                                 : FinishReason::ContextCapacity;
     base->reuse                           = prefix_ != nullptr && options.allow_prefix_reuse && data.identity.reusable;
     base->summary.publish_continuation    = base->reuse;
+    base->summary.publish_endpoint        = options.publish_endpoint;
     base->vision   = std::move(vision);
     base->sampling            = translate(options.sampling);
     base->sampling.gumbel_max = options_.gumbel_sampling;
@@ -107,7 +108,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     // A request paused after its first token binds its ledger; one paused inside its prompt binds
     // the prompt again, from the deepest cached state (its pause published the frontier, but the
     // publication may have been refused or evicted since, so the state can lie below it).
-    if (resume != nullptr && resume->impl_->generated) { return bind_replay(*base.impl_, index, *resume->impl_); }
+    if (resume != nullptr && resume->impl_->generated) { return bind_replay(*base.impl_, index, *resume->impl_, q); }
     Lane& lane = lanes_[index];
     kv_busy();
     refit_chunk_for_binding(q.vision ? q.vision->window.lease_bytes : 0U);
@@ -166,6 +167,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     vision_make_room(q.vision.get());
     if (selection) {
         lane.prefix.reuse  = q.summary.publish_continuation;
+        lane.prefix.publish_endpoint = q.summary.publish_endpoint;
         lane.prefix.hashes = data.block_hashes;
         lane.prefix.extras = data.block_extras;
         lane.prefix.trailing_extra = ablation_trailing_extra(data, cut);

@@ -217,6 +217,8 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
     pool_key += "|narrow " + std::to_string(static_cast<int>(cpu_narrow_a16())) + "|ggml-a8 " +
                 std::to_string(cpu_ggml_a8() ? 1 : 0) + "|stride " + std::to_string(record_stride) +
                 (tier_ ? "|tier" : "|banks") + (decode_class ? "|decode" : "");
+    // --expert-csf: the CPU walks compressed records, at another cost than the plain ones of the same stride (RX-1331).
+    if (parameters_.model.options().expert_csf) { pool_key += "|csf"; }
     std::optional<runtime::expert_offload::HostSlotPool::CpuRates> carried;
     // --cpu-rates measure measures again: the pool's kept rates stand only where saved rates do.
     if (options_.expert_slot_pool && options_.cpu_rates_saved) { carried = options_.expert_slot_pool->cpu_rates(pool_key); }

@@ -269,9 +269,12 @@ void ProgramImpl::shrink_kv(bool evict) {
     const std::size_t freed   = before - kv_vmm_->mapped_bytes();
     const std::uint64_t stride = residency_->frame_bytes();
     const std::uint32_t frames = residency_->frames();
+    // The release is accounted before the experts grow into it: growth_limit's reserve compares this process's
+    // usage with the sizing's, and read before the rebase it took the freed bytes for reserve already given back,
+    // leaving the grow no room (RX-1363).
+    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(freed)); }
     (void)residency_->resize(frames + static_cast<std::uint32_t>(freed / stride), device_.stream, *vram_,
                              growth_limit());
-    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(freed)); }
     frames_now_ = residency_->frames();
     pool_now_   = residency_->pool_bytes();
     diagnostic("KV pool shrank to " + std::to_string(target) + " pages; expert cache " + std::to_string(frames) +

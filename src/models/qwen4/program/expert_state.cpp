@@ -289,6 +289,7 @@ void ProgramImpl::check_device_error() {
 
 void ProgramImpl::save_expert_state() noexcept {
     if (options_.expert_state.empty() || !residency_ || residency_->frames() == 0) { return; }
+    if (expert_state_.unchanged(residency_->stats().routed)) { return; }
     expert_state_.attempted = std::chrono::steady_clock::now(); // a failed save is retried after the interval
     try {
         const std::uint64_t routed = residency_->stats().routed;
