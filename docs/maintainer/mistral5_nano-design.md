@@ -7,8 +7,8 @@ Nothing is implemented yet; the owner authorized implementation on 2026-12-17, p
 - The owner adopted every recommended decision (§19) on 2026-12-17.
 - The reference spike on this machine passed (§14.4).
 - An independent review's ten findings are folded in (§23).
-- Phase 0 still needs the D2 coupling review and the checkpoint download. The download is held while a peer session
-  uses the machine.
+- The D2 coupling review chose option (c), a new Program (§5.1).
+- The checkpoint is downloaded (revision `9cd610c3`, 2026-12-17). **Phase 0 is complete.**
 - Status per feature: §16.
 
 - **Scope.** `mistralai/NemoChonk-Nano-95B-A7B-Preview`, released 2026-12-17, as Mistral's consolidated
@@ -52,8 +52,8 @@ are collected in §19.
 | # | Decision | Why (short) | Alternatives rejected (§21) |
 |---|---|---|---|
 | D1 | **A new model family, `mistral5`.** It stores the reference's architecture name `MistralLarge5ForCausalLM` (text model type `mistral_large5`), with the vision tower `pixtral` and the drafter `MistralLarge5MTP`. The names are fixed before any artifact is written (owner decision O1) | New mathematics in every block (GDP, per-token sparse MQA, static wide residual, latent ReLU² MoE), a new config format and a new frontend. The reference resolves this checkpoint to `MistralLarge5ForCausalLM` (`vllm/transformers_utils/configs/mistral.py`, `adapt_config_dict`) [P] | a mode of the `qwen4` family (other mathematics, config and frontend) |
-| D2 | **Share the `qwen4` Program's orchestration, provisionally; decided by a coupling review that opens Phase 0.** Three options are on the table (§5.1): (a) the `qwen4` Program compiled once per family as an explicit instantiation over each family's Forward, Parameters, state geometry and fast-path rows, with no virtual dispatch or registry; (b) a duplicate of it; (c) a new `mistral5` Program on the shared offload component, as the 122B runs its own Program in the `qwen3_5` family (`qwen3_5/program/offload.{h,cpp}`, 625 lines of offload integration). D10's routing before the mixer reorders the per-layer residency protocol, so (a) is more than a Forward swap. Owner decision O2, because (a) changes the one-Program-per-family convention | (a) reuses lanes, rounds, prefill walk, offloaded-expert residency, graphs, pause/Replay, MTP chains and rows, n-gram trees, dynamic ablation and the vision window, which this model needs point for point. (b) duplicates ~15-20K of `src/models/qwen4/program`'s 25K lines. (c) costs ~10-14K new lines on Inkling 2's 9K-line Program structure plus the offload integration [E]. The playbook prefers a mode in an existing Program to a duplicate (§4.2) | (b); a family base class (AGENTS.md) |
-| D3 | **One artifact; the weights' precision chosen at load** (R4-R6). The artifact keeps the checkpoint's bytes: BF16 dense weights, their 1×32 power-of-two scales as UE8M0 words, MXFP4 experts unchanged, BF16 head, embedding and vision. `--weights default\|served\|exact` (name: O2b) selects one of three weight sets (§6.1). `default` is Infernix's 8-bit set (D4). `served` is what Mistral's reference serves: MXFP8 for the 1.22B checkpoint-scaled parameters, BF16 for the rest. `exact` is every weight as stored. The 8-bit conversion runs on the GPU at load and frees the BF16 copies before any KV or expert frame is sized, so steady-state VRAM and RAM equal a stored 8-bit artifact's. The load log discloses the conversion at Info level (§6.4). `--lossless` always binds `exact` (§6.3) | The 8-bit bytes are an exact function of stored data: 1.22B parameters take the checkpoint's own scales, and 2.10B take the canonical `grouped_absmax` encoder. Deferring them to load loses nothing. One 63 GB download serves every precision. The cost is < 1 s of a ~30 s start [E], plus ~4 GB of disk over a stored Dense8. Infernix already converts at load (`--q8-weights` on Inkling 2, the Qwen4 parent Q8 copies) | two artifacts, Dense8 and bit-exact (§21: double the conversion, certification and publication; 16-bit becomes a second 63 GB download) |
+| D2 | **A new `mistral5` Program on the shared offload component (option (c)), decided by the Phase 0 coupling review on 2026-12-17 under O2's rule** (§5.1). It is built on Inkling 2's Program structure and drives the shared residency engine (`src/runtime/expert_offload/`) as the 122B's `qwen3_5` Program does (`qwen3_5/program/offload.{h,cpp}`, 625 lines of offload integration). The review found no seam between Qwen4's Forward and its Program: the Program owns the concrete Forward and handles GDN, QSA and hyper-connection state geometry throughout, so sharing it (a) would spread family hooks through it. The D10 reorder lives in the new Forward alone, on ops that already split issue from wait | (a) reuses lanes, rounds, prefill walk, offloaded-expert residency, graphs, pause/Replay, MTP chains and rows, n-gram trees, dynamic ablation and the vision window, which this model needs point for point. (b) duplicates ~15-20K of `src/models/qwen4/program`'s 25K lines. (c) costs ~10-14K new lines on Inkling 2's 9K-line Program structure plus the offload integration [E]. The playbook prefers a mode in an existing Program to a duplicate (§4.2) | (b); a family base class (AGENTS.md) |
+| D3 | **One artifact; the weights' precision chosen at load** (R4-R6). The artifact keeps the checkpoint's bytes: BF16 dense weights, their 1×32 power-of-two scales as exact BF16 words (each Use's `weight_scale`), MXFP4 experts unchanged, BF16 head, embedding and vision. `--weights default\|served\|exact` (name: O2b) selects one of three weight sets (§6.1). `default` is Infernix's 8-bit set (D4). `served` is what Mistral's reference serves: MXFP8 for the 1.22B checkpoint-scaled parameters, BF16 for the rest. `exact` is every weight as stored. The 8-bit conversion runs on the GPU at load and frees the BF16 copies before any KV or expert frame is sized, so steady-state VRAM and RAM equal a stored 8-bit artifact's. The load log discloses the conversion at Info level (§6.4). `--lossless` always binds `exact` (§6.3) | The 8-bit bytes are an exact function of stored data: 1.22B parameters take the checkpoint's own scales, and 2.10B take the canonical `grouped_absmax` encoder. Deferring them to load loses nothing. One 63 GB download serves every precision. The cost is < 1 s of a ~30 s start [E], plus ~4 GB of disk over a stored Dense8. Infernix already converts at load (`--q8-weights` on Inkling 2, the Qwen4 parent Q8 copies) | two artifacts, Dense8 and bit-exact (§21: double the conversion, certification and publication; 16-bit becomes a second 63 GB download) |
 | D4 | **The `default` weight set.** (a) The 1.23B trunk parameters the checkpoint scales become `fp8_e4m3fn_g32_e8m0` (MXFP8) with the checkpoint's scales: attention q/k/v/o, indexer `wq_b`, shared experts, dense FFNs. These are exactly the bytes the reference serves. The MTP block's matrices are not part of any weight set: they are stored in their drafting forms (§6.1, D11). (b) The BF16-only matrices become `q8_g32_fp16`: GDP q/k/v/z/o, latent down/up and the head. (c) These stay BF16: the router, GDP β/decay rows, indexer `wk` and `weights_proj`, norms, conv taps, `A_log`/`dt_bias`, the embedding (host-resident) and the vision tower. Provisional: the probe (§9.0) re-checks Q8 against MXFP8 for (a). Part (b) gets its own KLD row, because the reference keeps those tensors BF16 and `fp8_scales.py` says earlier conversions had scaled the GDP mixers. If (b) fails its gate, `served` is the fallback default | (a) reproduces the reference's own quantization of these weights (§3.3: the stored scales equal 2^⌈log₂(amax/448)⌉ in every sampled block). (b) Flash-Next chose Q8 G32 over E4M3 for its BF16 tensors because an int8 code with an FP16 scale per 32 is far finer, and the Q8 kernels are the most complete. (c) follows Flash-Next's Dense8 and the reference | E4M3 for every tensor; BF16 GDP by default (+2.1 GB read a token) |
 | D5 | **Activation arithmetic per route class; provisional, decided by the probe (§9.0) and the owner (O4).** "Run the dense layers at 8 bits" (owner, 2026-12-17) has two readings. One is 8-bit weights with 16-bit activations (W8A16). The other is 8-bit arithmetic (W8A8), which is how the reference serves the scaled tensors, and how the card says the model was trained ("MXFP8 precision"). The probe measures both on every route class, decode included. L24 (8-bit dense decode lost 15-27 %) was measured on models not trained at A8. Provisional until then: decode and verify at A16; prompts take the faster of the 16-bit-class routes (`q8-dual-int8`, BF16 tensor cores on exactly widened codes) and the checkpoint's own MXFP8 A8 (with MXFP4×MXFP8 experts). The opt-ins: `--a16-activations` gives 16 bits wherever the default would quantize; `--a8-activations` the 8-bit routes; `--expert-a4-activations` W4A4 experts on MXFP4 activations (prompt calls only) | The owner's rule so far: 8-bit activations only where appreciably faster. The reference's arithmetic is a quality anchor, not a default by itself | a fixed default before measurement (bin B of the 35B record) |
 | D6 | **MXFP4 experts as a new bank kind on the offloaded-MoE runtime.** It covers the format `mxfp4_g32_e8m0`, the record layout `mxfp4_expert_rg16_v1` (3,342,336 B = 816 × 4 KiB an expert), the narrow, wide and CPU kernels, and the router's sigmoid-plus-bias score mode at 512/top-10. The record is bound unchanged in cache frames, RAM tier and SSD tier | `runtime/expert_offload` is record-size generic (`record_bytes`, `record_stride`). The block-FP8 bank is the precedent for a new bank kind. Transcoding to NVFP4 is not exact (§3.3) | an NVFP4 transcode; fully resident ~1.9-bit experts |
@@ -156,6 +156,12 @@ unless named.
   - Per-row exact accumulation fits int64 on the sample: the row spread is ≤ 5 binades. The block-FP8 route's int128
     is not needed. A sample is no guarantee, so the converter enforces the bound the accumulator relies on and refuses
     a tensor outside it (§6.2).
+  - **The full census (2026-12-17, every expert of the downloaded checkpoint) contradicts the sample's spread.**
+    Every scale word in all 28 trunk layers and the MTP layer lies in 61-126, inside `3 ≤ e ≤ 246`. The per-row spread
+    of live scale words (blocks with a nonzero code) is 0-2 for 99.7 % of the 72.2M rows. But `w2` reaches 13 in layer
+    7 (expert 240), 8 in layer 12, and **32 in layer 5**: expert 74's 768 `w2` rows all span 24-32, 279 of them above
+    26. Every `w1` stays at 3. The int64 row sums of §9.8 hold 26, so the exact route needs int128 sums for those
+    rows. Census: `.local/nemochonk/scripts/mxfp4_spread_full.py`, histogram in `phase1/mxfp4_spread_full.json`.
   - The near-dead rows vary by layer: up to ~12 % of `w1` rows in layer 5 experts, a few in layers 30 and 57.
 - **Dense weights.** BF16 with genuine BF16 values (only 6 % of w/s values lie on the E4M3 grid). `qscale_weight` holds
   positive F32 powers of two, one per 1×32 block. The reference quantises `clamp(w/s, ±448)` to E4M3 with round to
@@ -207,7 +213,7 @@ Every component. The fork's own path refuses SM120. A working, optimised 5090 im
 | L3 a partial second wave costs 25-30 % | grids fixed per (B, T) at startup; router + latent down in one launch is 1,280 rows = one wave at 8 warps a CTA (§9.7) |
 | L4 `bf16_p12` 1.26× at T = 1-4 | the BF16 tensors of the `served` and `exact` sets (GDP parent, latent, head) bind as `bf16_p12` where the op bench wins |
 | L5 a norm in a GEMV prologue was 2-4× slower | norms live in the boundary kernel (D9), never in a GEMV prologue |
-| L6 epilogues writing consumers' layouts | GDP parent epilogue writes q/k/v/z in the recurrence's layouts plus the conv (§9.1); the attention parent writes q, k/v and the indexer q in theirs |
+| L6 epilogues writing consumers' layouts | GDP parent epilogue writes q/k/v/z in the recurrence's layouts plus the conv (§9.1); the attention parent writes q and k/v in theirs (the indexer query is its own GEMV: `wq_b` reads the LayerNorm of the normed input) |
 | L7-L8 PDL chains; `LDG.E.CONSTANT` hoisting | every decode chain is PDL; every new kernel passes `infernix_pdl_wait_check` and the skew build |
 | L9-L12 narrow expert structures (doubled codes, encode once a column, weights before the wait, padding routes nothing) | MXFP4 narrow kernels keep them; a 32-element MXFP4 block fills k32 natively (simpler than NVFP4's doubled block) |
 | L13 grouped prompt pipeline (1 producer + 8 consumers, 3 stages, 2 CTAs/SM) | the wide MXFP4 expert route re-tiles it (§9.8) |
@@ -240,36 +246,81 @@ Every component. The fork's own path refuses SM120. A working, optimised 5090 im
     parsers.
   - `vision` holds the Pixtral tower.
   - `lora` holds the adapter sites.
-- **Program: three options (D2).**
+- **Program (D2): decided (c), a new `mistral5` Program on the shared offload component** (coupling review,
+  2026-12-17; the rule adopted in O2).
 
-  | Option | What it is | Size [M + E] | Risk |
+  | Option | What it is | Size [M + E] | Outcome |
   |---|---|---|---|
-  | (a) Shared | The `qwen4` Program compiled once per family as an explicit instantiation over the family's Forward, Parameters, StateImage geometry, MTP call, vision call and fast-path rows | a seam of ~1-3K changed lines [E], plus the D10 reorder of the per-layer residency protocol (routes published before the mixer, misses started there) | regressions on Flash-Next and the 35B, guarded by their real tests |
-  | (b) Duplicate | A copy of `src/models/qwen4/program` (25K lines) edited for this model | ~15-20K duplicated lines | two copies to maintain |
-  | (c) Own Program on the shared offload component | A new Program on Inkling 2's Program structure (9K lines, resident only), with offloaded experts integrated as the 122B did inside `qwen3_5` (`qwen3_5/program/offload.{h,cpp}`: 625 lines) | ~10-14K new lines [E] | rebuilding lanes, rounds, MTP rows, trees and the prefill walk with offload that `qwen4` already has |
+  | (a) Shared | The `qwen4` Program compiled once per family as an explicit instantiation over the family's Forward, Parameters, StateImage geometry, MTP call, vision call and fast-path rows | no seam exists to extend (below): every geometry, drafter and fast-path touchpoint would become a family hook | rejected: not a small seam (O2) |
+  | (b) Duplicate | A copy of `src/models/qwen4/program` (25K lines) edited for this model | ~15-20K duplicated lines | rejected (O2: never) |
+  | (c) Own Program on the shared offload component | A new Program on Inkling 2's Program structure (9K lines, resident only), with offloaded experts driven through the shared residency engine as the 122B's `qwen3_5` Program does (`qwen3_5/program/offload.{h,cpp}`: 625 lines) | ~10-14K new lines [E] | **chosen** |
 
-  - **Phase 0 runs the coupling review first**, before Phase 1, because the schedule and M1 depend on it. It decides
-    on an **ownership and dependency trace**, not on a line count. The counts (`program_impl.h` 4,165 lines with 293
-    model mentions, `fast_paths.cpp` 1,412/276, `mtp_program.cpp` 594/141) only size the work.
-    - **The trace.** The review maps the actual dependencies of one MoE layer in the target schedule:
+  - **The coupling review** traced one MoE layer, decided on the ownership and dependency trace rather than line
+    counts. The target schedule is:
 
-      route ready → request/lease expert frames → run the independent mixer → join the routed work → combine with
-      the shared branch → publish the layer result.
+    route ready → request/lease expert frames → run the independent mixer → join the routed work → combine with the
+    shared branch → publish the layer result.
 
-      Two requirements:
-      - starting the mixer must not wait on the expert-transfer fence;
-      - the shared branch needs only the mixer's publish, not the routed work's completion.
-    - **What Qwen4 does today.** It couples route delivery with CPU fences and expert issuance
-      (`src/models/qwen4/execution/forward.cpp:3036-3136, 3239-3276`).
-    - **Commit points.** The trace defines what is committed and what is reversible at cancellation, partial Replay and
-      a failed graph capture. That includes resident-slot generations and the visibility of GDP state, KV and
-      index-key appends.
-    - **Gate.** An event-trace fixture covers held, cold and already-ready frames, capture and replay, and injected
-      failure. True overlap is traced on one representative cold round, not inferred from asynchronous API calls.
-  - **Choosing.**
-    - Option (a) is chosen only if the seam keeps Qwen4's exact outputs, its graph shape and its timing, and allows
-      this model's schedule without family branches spread through the Program. Otherwise (c) (O2).
-    - The shared offload component is reused either way.
+    It has two requirements:
+    - starting the mixer must not wait on the expert-transfer fence;
+    - the shared branch needs only the mixer's publish, not the routed work's completion.
+  - **What Qwen4 does today.**
+    - **Decode, verify and tree rounds are one CUDA graph per round shape** (`program_impl.h:2265-2272`). Inside it,
+      the miss service is device-driven:
+      - one kernel does top-k, dispatch, the miss plan and the request publish to mapped host memory
+        (`forward.cpp:3240`);
+      - a CPU service thread polls that memory;
+      - the stage kernels copy misses on side streams;
+      - `moe_experts_cpu_wait` spins on the device for the host's answer (`forward.cpp:3253, 3272`).
+
+      There is no host fence per layer in decode.
+    - **Eager prefill chunks with a gated expert stream** do block the host per layer: the dispatch offsets are copied
+      to the host and `split_ready_` is synchronized (`forward.cpp:3104-3140`). The `ahead` guess predicts the next
+      layer's routes from its own norm weights.
+    - **The order "router after the mixer" is fixed in Forward alone.** `layer_impl` runs mixer, inject, then MoE
+      (`forward.cpp:1347-1379`), and the router reads the post-mixer `xm`. The ops already split issue from wait
+      (`moe_experts(..., wait_for_cpu=false)` plus `moe_experts_cpu_wait`, used by Qwen4 and Qwen3.5). The residency
+      engine (`src/runtime/expert_offload/`, `before_round`, `after_round`, landing reservations) is round-scoped and
+      indifferent to layer order.
+  - **Why (a) fails the rule.**
+    - There is no seam between Qwen4's Forward and its Program. The Program owns a concrete
+      `std::unique_ptr<execution::Forward>` (`program_impl.h:3675-3677`) and includes the Qwen4 and Qwen3.5 headers
+      directly.
+    - It manipulates Qwen4's state geometry throughout: the GDN replay fold in `commit_body` (`graph_set.cpp:276-320`,
+      `GdnReplayFoldRow`), QSA tails and keys, PLE conv, hyper-connection streams. Its MTP, DFlash2 and n-gram-tree
+      programs call Qwen4 forward functions.
+    - This model's mixer state differs in every one of those places: GDP with two Householder steps, sparse MQA at
+      ratio 1 with an FP8 index key, a static wide residual. So a shared Program would need a family hook at each
+      point, the "family branches spread through the Program" O2 excludes.
+  - **What (c) reuses.**
+    - The residency engine, host tiers, drafter pool, memory plan and route tracing (`src/runtime/expert_offload/`,
+      10.6K lines);
+    - the offload ops and their issue/wait split;
+    - Inkling 2's Program structure (lanes, rounds, pause and Replay, prefix cache, rows, trees, DSpark-style drafter
+      rows);
+    - the 122B's Program-side offload integration (`qwen3_5/program/offload.{h,cpp}`) as the pattern for driving
+      `before_round` and `after_round`.
+
+    Qwen4's outputs, graphs and timing are untouched by construction.
+  - **The D10 reorder in (c).**
+    - It lives in the new Forward's block function: in decode, route, dispatch and stage forks are issued from the
+      block input; then the mixer runs; then `moe_experts_cpu_wait`; then the combine. In prefill the per-layer host
+      decision runs while the mixer computes, so the host wait overlaps the mixer.
+    - **Workspace.** The experts' workspace stays reserved until the wait, so the mixer's workspace is planned past it
+      (Qwen4's shared-expert scoped workspace already sits "past every buffer", `forward.cpp:2978-2982`).
+    - **Events.** The fork and join events are audited against the mixer's own side-stream work.
+  - **Commit points** (traced on Qwen4; the new Program keeps the same contracts):
+    - The expert cache changes only between rounds, and stale placement changes no bits.
+    - A dropped round returns its landing reservations (`before_round`).
+    - Cancellation abandons the lane's KV and GDP state with the lane.
+    - Replay re-prefills from the prefix cache; pause refuses mid-transaction.
+    - A capture records without executing.
+    - A verify round reads the live recurrent state and commits only the accepted columns through the fold.
+
+    A pre-mixer route writes only staging and landing frames, never KV, index keys or GDP state.
+  - **Gate.** An event-trace fixture covers held, cold and already-ready frames, capture and replay, and injected
+    failure, checking that every fork join is consumed before the round ends. True overlap is traced on one
+    representative cold round with Nsight Systems, not inferred from asynchronous API calls.
 - **Engine glue.** `src/runtime/engine/mistral5_instance.{h,cpp}`, plus `model_instance`, `model_shelf`, the registry
   entry, the option table rows, `serve_options`, CLI and the launcher's family classification.
   - Startup goes through `instance_common.h`.
@@ -294,7 +345,7 @@ block b (GDP, MoE):
                   shared expert(x_ffn) ──┐                                                         │
                   experts w1→ReLU²→w2 (latent) → Σ → RMSNorm(768) → latent-up ┘ (joins here) ◄─────┘
                   boundary: write(shared + routed) → next block's reads → RMSNorm
-block b (sparse MQA, MoE): parent(x_att) → q, k, v, index q (LayerNorm) ; index k|w
+block b (sparse MQA, MoE): parent(x_att) → q, k, v ; LayerNorm(x_att) → wq_b → index q ; index k|w(x_att)
                   → KV + index-key write → index score + exact top-2048 → attention (≤ 2,048 keys) → wo → U_mix
 block b (GDP, dense FFN): … → x_ffn → w1 → ReLU² → w2 → write
 final boundary: readout Σσ(r̂)X → RMSNorm → head (FP32 logits) → sampler; MTP drafts from the final hidden
@@ -309,7 +360,7 @@ final boundary: readout Σσ(r̂)X → RMSNorm → head (FP32 logits) → sample
 | Object | Stored | `--weights default` (8-bit) | `--weights served` (Mistral's serving set) | `--weights exact` (as stored; `--lossless` always) |
 |---|---|---|---|---|
 | Routed experts (trunk) | MXFP4 records, byte for byte (47.9 GB) | unchanged | unchanged | unchanged |
-| Scaled dense matrices of the trunk (1.23B: attention q/k/v/o, indexer `wq_b`, shared experts, dense FFNs; the MTP's are in its drafting rows below) | BF16 + UE8M0 words (the F32 powers of two converted exactly) | `fp8_e4m3fn_g32_e8m0` with the stored scales (the reference's bytes) | the same MXFP8 | BF16 (`bf16_p12` where the op bench wins) |
+| Scaled dense matrices of the trunk (1.23B: attention q/k/v/o, indexer `wq_b`, shared experts, dense FFNs; the MTP's are in its drafting rows below) | BF16 + BF16 scale words (the F32 powers of two converted exactly; each Use's `weight_scale` auxiliary) | `fp8_e4m3fn_g32_e8m0` with the stored scales (the reference's bytes) | the same MXFP8 | BF16 (`bf16_p12` where the op bench wins) |
 | Unscaled dense matrices (2.10B: GDP q/k/v/z/o, latent down/up) | BF16 | `q8_g32_fp16` (`grouped_absmax`, the canonical encoder, tensor-formats §7) | BF16 (`bf16_p12` where it wins) | BF16 (`bf16_p12` where it wins) |
 | Head [262,144, 3,072] | BF16 | `q8_g32_fp16` (Flash-Next Dense8's 8-bit head cost ΔNLL +0.0004 ± 0.0002) | BF16 (the reference's FP32-accumulated BF16 head) | BF16 (`bf16_p12`) |
 | Router, GDP β/decay rows, indexer `wk`/`weights_proj`, norms, conv taps, `A_log`, `dt_bias` | BF16 / F32 | unchanged | unchanged | unchanged |
@@ -349,13 +400,19 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when
   it exists.
-- **MXFP4 import** (`tools/artifact/codecs/mxfp4.py`, new). It is an exact decoder and validator: the even element
-  sits in the low nibble. The converter enforces `3 ≤ e ≤ 246` per scale, and a per-row exponent spread within the
-  bound the exact int64 row accumulators rely on (§9.8). It refuses a tensor outside either bound rather than
-  trusting the 48-matrix sample.
-- **Expert records.** `mxfp4_expert_rg16_v1`: 16-row groups, one 272 B unit per 32-K block (256 B codes + 16 scale
-  bytes) in NVFP4's quad order, 8 quads a unit. A record is 3,342,336 B, 4 KiB-aligned.
-- **Scales.** `qscale_weight` F32 powers of two become UE8M0 words exactly. A non-power-of-two or an out-of-range scale
+- **MXFP4 import** (`tools/artifact/codecs/mxfp4_expert.py`, **built 2026-12-17**): format `mxfp4_e2m1_g32_e8m0`
+  ([tensor formats §3.9](tensor-formats.md#39-mxfp4_e2m1_g32_e8m0)). It holds an exact decoder (the FP64 oracle)
+  and a validator: the even element sits in the low nibble, and scale words outside `[3, 246]` are refused. The
+  converter refuses a row whose live scales span more than the exact A16 route's int128 bound (90, §9.8), rather
+  than trusting a sample. Recording each matrix's spread in the `.conversion.json` report needs a report hook for
+  conversion methods, which the pipeline does not have yet.
+- **Expert records.** `mxfp4_expert_rg16_v1` ([storage layouts §9.2](storage-layouts.md#92-mxfp4_expert_rg16_v1),
+  **built 2026-12-17**, Python and C++): the up matrix then the down matrix of an ungated expert, as 16-row groups of
+  272 B units per 32-K block (256 B codes in NVFP4's quad order, 8 quads a unit, then 16 scale bytes). A record is
+  3,342,336 B, already a 4 KiB multiple. Layer 5's 512 experts (1.71 GB) round-trip exactly.
+- **Scales.** `qscale_weight` F32 powers of two become BF16 words exactly, bound as each Use's `weight_scale`
+  auxiliary ([artifact container §8](artifact-container.md#8-use-permissions-and-auxiliary-inputs)). A byte form would
+  save ~38 MB of disk but needs a new numeric format, and the words are read only at load. A non-power-of-two or an out-of-range scale
   is refused.
 - **Load-time permissions.** Each 8-bit-at-load tensor gets a Use (§6.3). A tensor without one never quantizes at
   load.
@@ -398,7 +455,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   the loader no conversion role. The code already converts in seven places (`--q8-weights`, parent Q8 copies, HC Q8
   repack, `bf16_p12` packing and others). This design makes the conversion a declared, exact contract:
   - **The recipe declares it.** Each tensor's Use may carry load-time permissions: `LoadQ8` (`q8_g32_fp16`,
-    `grouped_absmax`) and/or `LoadMxfp8Stored` (`fp8_e4m3fn_g32_e8m0` with the stored UE8M0 words). The weight set
+    `grouped_absmax`) and/or `LoadMxfp8Stored` (`fp8_e4m3fn_g32_e8m0` with the stored scales as its UE8M0 words). In the artifact these are a
+    Use's `load_forms` entries `q8_g32_canonical_v1` and `mxfp8_stored_v1` (artifact container §8, built 2026-12-17). The weight set
     (§6.1) picks among the declared permissions; the loader may apply nothing else.
   - **The codecs are exact, canonical and versioned.**
     - **`LoadQ8`** is the converter's canonical `grouped_absmax` (`tools/convert/quantization/groupwise.py:47-67`,
@@ -496,7 +554,7 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 | Input | Size | Destination | State |
 |---|---|---|---|
-| Checkpoint (4 shards, `params.json`, `tekken.json`, card, licence) | 63.3 GB | `E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview` (E: has 1.2 TB free; D: is 99 % full) | **approved** (O6); held while a peer session's timed runs use the machine |
+| Checkpoint (4 shards, `params.json`, `tekken.json`, card, licence) | 63.3 GB | `E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview` (E: has 1.2 TB free; D: is 99 % full) | **downloaded** 2026-12-17 at revision `9cd610c3f4de49ebdaed5ca745acee74757713d6`; the shard sizes match the repository's, and the spike slices rebuilt from it reproduce their SHA-256 (`tools/mistral5/reference/README.md`) |
 | Converted artifact | ≈ 62.8 GB | `E:\Infernix\out\` | after conversion |
 | mistral-common ≥ 2.0.0rc1 for goldens | small | installed with the fork in WSL; the Python 3.11 test environment (`.local/venv311-cuda`) when a Windows test needs it | installed in WSL; the version is recorded with the goldens |
 | The fork in WSL Ubuntu (precompiled wheel `5443de9e…`, no build) with its Python dependencies, for R1 and its spike (§14.4) | 8.4 GB | the WSL Ubuntu disk (`~/nemochonk/venv`) | **installed** 2026-12-17; the spike ran on range-read weights (§14.4) |
@@ -755,8 +813,10 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
      - **Fixtures.** Cancellation (dots of mixed-sign partials), signed zero, scale edges (the largest and smallest
        key scales), and lower-id ties. Each compares the **ordered selected ids** with the exact selector, not only
        score tolerances.
-  3. **LayerNorm with bias.** For the index query, in the parent's epilogue or the prepare warp. For the key at write
-     time: one warp a 128-wide row.
+  3. **LayerNorm with bias.** For the index query, on `wq_b`'s **input**: the 3,072-wide normed hidden state, before
+     the GEMV (its prologue, or one small kernel a token). `wq_b` therefore is not in the q/k/v parent
+     (`mistral_large5/nvidia/indexer.py:658`, `sparse_mqa.py:801-810`). For the key, after `wk`, at write time: one
+     warp a 128-wide row.
   4. **FP8 keys and queries** per the reference (SQ2): q per head and k per token rounded to E4M3 with power-of-two
      scales.
      - The screen widens FP8 keys exactly to FP16 in registers (bytes halved against BF16).
@@ -820,6 +880,16 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
   - 1,280 rows at 8 warps a CTA = 160 CTAs, one wave. Router weights are in registers before the PDL wait.
   - This is the only router fusion not already rejected (Flash-Next §19.3.33, 35B §21); if its op bench loses, the
     two GEMVs stay separate.
+  - **Inputs checked in the fork (2026-12-17).** The router and the latent down read the same normed shortcut
+    (`moe.py:383-402`), GDP q|k|v|`wo_gate` one input (`gdp.py:732`, `wqkv_gate`) and decay|beta the mixer input in
+    that order (`w_decay_beta`); the indexer's `wq_b` alone reads its own LayerNorm (§9.5). **Open (served set,
+    §14.3):** the block boundary can hand the latent down its input as an MXFP8 `QuantizedActivation`
+    (`model.py:508-513`), although the checkpoint stores no scale for that matrix. R1's captures record whatever the
+    reference does; the served set's definition waits for that reading.
+  - **The fusion and D4(b) conflict.** The fused launch reads BF16 weights, so it keeps the latent down-projection in
+    BF16 (4.72 MB a layer read against Q8's 2.51 MB: +2.2 MB, 62 MB a token over 28 layers). D4(b) instead stores that projection in Q8
+    for a separate Q8 GEMV. The Phase 1 op bench compares fused BF16 against a BF16 router plus a Q8 down GEMV, and
+    the faster one decides; D4(b)'s Q8 latent down holds only if the separate form wins.
 - **Selection.**
   - Flash-Next's `route_column` (512 experts, top-10, `redux.sync` lower-id ties) gains a score mode: key σ(l) + b,
     weights σ(l) / Σ × 3.16 with a fixed 10-term sum order.
@@ -846,9 +916,24 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
 - **(a) Narrow decode/verify, exact A16.**
   - Mainly the register-resident row kernel (`narrow_rows_a16.cuh`) re-derived for 24 K32-units per row group
     (gate/up) and 128 (down). Its warp ratios change, and down uses 1-2 row groups a CTA to fill 170 SMs.
-  - From 5 columns, the int8-limb tensor-core form (`narrow_a16_mma.cuh`). A 32-element MXFP4 block fills k32
-    natively, two MMAs a block, `P = 2048·H + L` exact in int32.
-  - Accumulation in int64 relative to the row's smallest exponent: the row spread is ≤ 5 binades (§3.3).
+  - From 5 columns, the int8-limb tensor-core form (`narrow_a16_mma.cuh`). Its A operand `[8c | c]` against
+    `[H1 | H0]` spends a k32 MMA's K on one 16-element run twice, so a 32-element MXFP4 block takes **four** MMAs
+    (two for the high limbs, two for the low), and `P = 2048·hi + lo` is exact in int32.
+  - Accumulation relative to the row's smallest live exponent. **Bound (provisional until WS3 fixes the limb form):**
+    - The x limbs are the shared ones (`a16_limbs.cuh`): X = 2¹⁴·H1 + 2¹¹·H0 + 8·L1 + L0, with H1 a signed byte, so
+      |X| ≤ 2²¹. With doubled codes |c| ≤ 12, a 32-element block's P_b = Σ c·X has |P_b| ≤ 32 · 12 · 2²¹ = 3·2²⁸,
+      exact in int32.
+    - A row of B blocks, each shifted left by its exponent minus the row's smallest live one (at most the spread S),
+      sums to at most B · 3·2²⁸ · 2^S. For `w2` (B = 128) that stays below 2⁶³ for S ≤ 26; for `w1` (B = 24), for
+      S ≤ 28.
+    - In int128 the same arithmetic holds S ≤ 90. The checkpoint reaches **32** (§3.3: layer 5, expert 74's `w2`), so
+      int64 alone does not suffice. `MXFP4_INT64_ROW_SPREAD = 26` and `MXFP4_MAX_ROW_SPREAD = 90`
+      (`tools/artifact/codecs/mxfp4_expert.py`); the converter refuses only spreads above 90. A kernel with other x
+      limbs must re-derive both.
+    - **WS3 decision (open):** how rows above 26 reach int128 sums, exactly and fast. Options: (1) int128 for every
+      row, as the block-FP8 route accumulates; (2) per row, chosen in the kernel from the row's scale words (the
+      all-blocks range is a safe selector, but it may flag more rows than the live range does); (3) per expert,
+      flagged at conversion. The op bench measures (1) against (2) on layer 5, whose expert 74 is the test case.
 - **(b) Wide prompt.**
   - BF16 tensor cores on exactly widened weights: the `wide_expert_b16.cu` shapes; UE8M0 widening is an exponent-field
     splat with no table. This is the reproducible and `--a16-activations` route.
@@ -1009,7 +1094,8 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | GDP β\|decay | [96, 3072] BF16 | 32 | `gdn_gating_proj` → new profile | ~1.8 | register |
 | GDP recurrence (3 steps) | 24 heads, 128 × 64 | 32 | `recurrent_batch_update` → template K/V/steps | ~3-4 | template |
 | GDP gate-norm + wo | 1536 → [3072, 1536] Q8 | 32 | rmsnorm GateFirst + Q8 GEMV | 4.3 + ~1.5 | new epilogue + register |
-| Sparse-MQA parent q\|k\|v + index q | [4608 + 512, 3072] MXFP8 | 8 | MXFP8 W8A16 GEMV → new shapes (generic first) | ~11.0 | register |
+| Sparse-MQA parent q\|k\|v | [4608, 3072] MXFP8 | 8 | MXFP8 W8A16 GEMV → new shape | ~9.9 | register (**done**, exact route) |
+| Index query: LayerNorm(+bias) of the normed input, then `wq_b` | 3,072 → [512, 3072] MXFP8 | 8 | LayerNorm + MXFP8 W8A16 GEMV → new shape | ~1.1 + LayerNorm | register (**done**, exact route) + LayerNorm prologue |
 | Index k\|w | [132, 3072] BF16 | 8 | BF16 GEMV | 1.7 | reuse |
 | Index score + top-2048 | n keys × 4 heads | 8 | QSA screen + radix select → ratio 1, weighted, FP8 | 2.5 + n × 132 B / 1.67 TB/s | new on same structure |
 | Sparse-MQA attention | 16 heads, ≤ 2,048 keys | 8 | `attention_kernel` Group 16 Exact | ~12 (BF16 KV) | instantiate |
@@ -1026,6 +1112,64 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | MTP stem | [3072, 6144] Q8 (starting form) | per draft | Q8 GEMV | ~13 | register |
 | Vision attention | 16 × d128 | per image | packed dense D128 | – | instantiate |
 | Prompt rows (4K / 16K) | every Op above at T = 4,096 / 16,384 | – | tensor-core routes per §9.0 | per §8.3 | per probe |
+
+**Phase 1 nearest-kernel benches (2026-12-17, RTX 5090, worktree build).**
+- **Method.** `infernix_linear_bench --execution graph`, one call a sample after a 256 MiB L2 flush (median of 20).
+  Commands are in `.local/nemochonk/phase1/run_phase1_linear.sh`, results in `phase1/linear-summary.txt`.
+  - A single cold graph launch reads in steps of ~2.05 µs, and no call measured under 6.75 µs. Matrices under ~5 MB
+    therefore show launch latency, not their in-graph cost.
+  - A first run with `--graph-calls 16` was void: it replays one matrix 16 times, so matrices up to the 5090's L2 stay
+    resident. The GDP parent read 2,653 GB/s, above DRAM.
+- **MXFP8 needed registration.** The route serves registered shapes only, and none of Mistral 5's was registered.
+  Six shapes are now registered. The first registration had a [5120, 3072] parent of q|k|v and the indexer's `wq_b`,
+  copied from §10's earlier row; the fork applies the indexer's LayerNorm to `wq_b`'s input, so that parent does not
+  exist. Its first benched row was void; the table gives the two real shapes, timed at 21:13 with a peer's CPU tests
+  running (GPU-bound single calls). They are now registered on Flash-Next's measured selections: wide outputs take [16384, 2560]'s and
+  N 3,072 takes [2560, 6144]'s (`src/ops/linear/mxfp8/shapes/mistral5_schedules.cuh`). The Phase 4 sweep replaces
+  these selections. `infernix_linear_mxfp8_a16_test` now covers all five shapes and passes: the FP64 oracle at decode,
+  verify and prefill widths, column invariance across every schedule seam, repeatability, back-to-back graphs and
+  dirty shared memory. The other MXFP8 dispatch tests (f16-accumulate, block32 pair, MoE overlap) still pass. The
+  first pass ran with the void [5120, 3072]; the rerun on the six shapes ([4608, 3072] and [512, 3072] in its place)
+  passes too.
+  - The `f16` and `block32` prompt routes refuse K 3,072 / 4,096 / 12,288: their activation encoders list their K
+    values. The five shapes therefore register the exact route only, so either route's flag falls back to it rather
+    than failing. Registering those K values is WS4 work, and the prompt-route comparison of §9.0 is still open.
+
+| Op (nearest kernel) | Shape | T = 1 (µs) | T = 16 (µs) | T = 4,096 (µs) | Floor (µs) |
+|---|---|---:|---:|---:|---:|
+| GDP parent, Q8 generic | [18432, 3072] | 39.5 (85 % DRAM) | 58.0 | 2,619 | 36.5 |
+| GDP wo, Q8 | [3072, 1536] | 8.8 | 17.0 | 248 | 4.3 + ~1.5 with the gate-norm (§10) |
+| Sparse-MQA q\|k\|v, MXFP8 W8A16 | [4608, 3072] | 12.9 (63 % DRAM) | 15.5 | 521 | ~9.9 |
+| Indexer query `wq_b`, MXFP8 W8A16 (without its LayerNorm) | [512, 3072] | 8.8 | 8.9 | 78.5 | ~1.1 |
+| Attention wo / shared w2, MXFP8 | [3072, 4096] | 12.9 | 12.9 | 490 | 9.2 |
+| Shared w1, MXFP8 | [4096, 3072] | 12.9 | 14.9 | 511 | 9.2 |
+| Dense FFN w1, MXFP8 | [12288, 3072] | 27.2 | 27.2 | 1,365 | 24.7 |
+| Dense FFN w2, MXFP8 | [3072, 12288] | 31.4 | 31.3 | 1,424 | 24.7 |
+| Router + latent down fused, BF16 | [1280, 3072] | 8.8 | 74.3 | 1,324 | ~5.3 |
+| Router alone, BF16 / latent down alone, Q8 | [512, 3072] / [768, 3072] | 6.75 / 6.75 | 74.3 / 31.3 | 689 / 134 | – |
+| Latent up, Q8 | [3072, 768] | 6.75 | 10.9 | 124 | 2.9 |
+| MTP stem, Q8 | [3072, 6144] | 21.1 | 60.0 | 939 | ~13 |
+| Head, Q8 / BF16 | [262144, 3072] | 478 / 889 | 716 / 3,852 | – | 498.7 |
+| Index selection (QSA screen + radix, 16 heads), 128K / 512K / 1M keys | – | 27.2 / 62.1 / 105.1 | – | – | 12.9 / 43.9 / 85.4 |
+| GDN batch update, 24 heads, 128 × 128, one step | – | 5.5 | – | – | ~3-4 for GDP's 3 steps on 128 × 64 |
+| GDN chunked prefill, 24 heads, one step | 4,096 tokens | – | – | 191 | – |
+
+- **Read-outs.**
+  - The large matrices sit within 8-27 % of their floors at one column. MXFP8's W8A16 route stays flat to 16 columns,
+    so verify widths cost no more than decode.
+  - **§9.7's conflict is undecided.** A fused BF16 launch (8.8 µs) against a BF16 router plus a Q8 latent down
+    (6.75 + 6.75 µs) compares launches: all three sit at the cold-launch floor, the timer moves in 2.05 µs steps, and
+    the bench ran generic BF16 Linear, not the two-segment `projection_fp32`. In-graph timing in Phase 4 decides. The
+    artifact stores the latent down in BF16 either way and the recipe keeps its Q8-at-load permission, so nothing
+    ships committed to either form.
+  - The BF16 small-matrix route jumps from ~11 µs at 8 columns to ~74 µs at 16 (router, gating, indexer `wk`). That
+    is a fallback cliff for verify widths, a WS4 item.
+  - Q8 `a8` and `fast` time the same as `a16` at every shape: the one-limb A8 route (O4's second reading) is not
+    registered at these shapes, so it is not yet measured.
+  - Head: Q8 at one column is at the floor. Q8 at 8 columns (767 µs) is slower than at 16 (716 µs), which points to a
+    tile-selection gap. The BF16 head's 3.85 ms at 16 columns is the generic route.
+  - The selection's measured time is 1.2-2.1 times the floor computed from 132 B a key. QSA's screen reads its own
+    key form, not the FP8 indexer rows, so this only bounds the new kernel.
 
 **Grep list for Phase 3** (literals keyed on another model's geometry):
 - `kStateDim`, `kKeyDim` and `value_tile` thresholds; `replay.cpp:107-108`;
@@ -1103,7 +1247,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
   token of context decide (O5).
 - **Context.** `--max-context` explicit up to 1,048,576. `--max-context auto` and `--kv-capacity auto` follow the
   offloaded family's rule (KV vs expert frames, elastic KV growing into frames, as on Flash-Next); a refusal is kept
-  only if the qwen4 offloaded rule still applies after D2.
+  only if the offloaded rule still applies to the new Program (D2).
 - **Persisted state is keyed by its effective execution identity.**
   - One artifact runs several modes, and these can produce different GDP recurrences, KV rows and index keys. The
     prefix cache (device, host and SSD tiers, persistence files, `--prefix-cache-file`) therefore keys every
@@ -1323,15 +1467,34 @@ Tests taken from bugs other engines found on related Ops:
     - The converter imports each piece's decoded `token_bytes` as authoritative. `token_str` is null for some ordinary
       pieces, including single bytes that are invalid UTF-8 on their own.
     - It validates the 1,000 reserved ids, and the ordinary ranks 0-261,143 shifted by 1,000.
-  - **Merge rule: direct joined-byte ranks, as Tekken does.**
-    - The existing BPE loader consumes ordered left/right merge pairs (`src/text/tokenizer.cpp:416-457`). Turning ranked
-      byte strings into such a table would need a proof of equal merge priority and tie handling, including whole
-      pieces.
-    - So the tokenizer gains a rank-based mode instead: at each step it merges the adjacent pair whose joined bytes
-      have the lowest rank, with ties going to the leftmost position, as tiktoken's byte-pair merge does.
-    - The rank table is keyed by the joined bytes.
-  - **Split pattern.** A new `Tekken` pre-tokenizer pipeline in `text/tokenizer` hand-codes the split pattern from
-    `tekken.json` (v15), checked against the file.
+  - **Merge rule: tiktoken's, read from mistral-common 2.0.0rc1.**
+    - Tekken is a tiktoken `Encoding` whose `mergeable_ranks` are the joined bytes (ranks 0-255 the single bytes).
+      Ordinary encoding never produces a special token. A regex piece that is itself a token is emitted whole before
+      any merging.
+    - Otherwise the adjacent parts whose joined bytes have the lowest rank merge, the leftmost on equal ranks.
+  - **Implemented (2026-12-17): the `Tekken` pipeline of `text/tokenizer`.** It loads `tekken.json` itself
+    (`Tokenizer::load_tekken`).
+    - **Why the existing merge loop is exact.** Every part is always a token: parts start as bytes and merge only into
+      tokens. So the candidates are exactly the adjacent token pairs whose joined bytes are a token. The pair table
+      holds every split of each token into two tokens, and each split carries the joined token's own rank (shared
+      ranks, not list positions). With the encoder's (rank, leftmost) order this is tiktoken's merge.
+    - Whole pieces go through the existing whole-word table.
+    - No added-token recognition is registered, so `[INST]` in text encodes as text.
+  - **Split pattern.** The `Tekken` split is hand-coded and must equal `tekken.json`'s `config.pattern` verbatim. It
+    is Inkling's split without the contraction suffix, with numbers grouped in threes from the right. A run of n
+    numbers opens with ((n − 1) mod 3) + 1 of them. Later groups take three without rescanning, so long digit runs
+    stay linear.
+  - **Results.** `infernix_mistral5_tokenizer_golden_real_test`, on `tekken.json` from revision `9cd610c3`:
+    - The committed golden of 3,554 strings and the `--sweep` of 345,556 strings: 0 differences from
+      mistral-common, round trips included. The sweep re-encodes every ordinary token whose bytes are valid UTF-8 and
+      every codepoint in blocks.
+    - Every one of the 262,144 tokens decodes to its bytes, checked by an independent base64 decode. The special
+      tokens decode to their names and are skipped on request, and EOS is the default stop.
+    - Loading takes 0.50 s.
+    - The golden caught a left-aligned digit grouping (134 cases). It cannot catch splits given distinct ranks in
+      place of shared ones: a search of 800,000 random and periodic words found no word where the two differ for
+      this vocabulary. The shared rank is kept because it is tiktoken's rule.
+    - Qwen3.5's, Qwen4's and Inkling's tokenizer goldens still pass.
   - **Gates:**
     - every single byte;
     - decoding every rank;
@@ -1397,7 +1560,7 @@ Tests taken from bugs other engines found on related Ops:
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Recipe `mistral5_nano` | one artifact (D3) | converter writes the checkpoint's bytes, UE8M0 scales, MXFP4 records, Uses | Build | conversion + artifact contract tests; real conversion | Pending |
-| MXFP4 import and record codec | yes | exact; refuses out-of-range exponents and row spreads | Build | exact decode oracle over every expert | Pending |
+| MXFP4 import and record codec | yes | exact; refuses out-of-range exponents and row spreads | Built 2026-12-17: `mxfp4_e2m1_g32_e8m0` + `mxfp4_expert_rg16_v1` (Python codec, C++ geometry and registry, docs) | `tests/artifact/test_mxfp4_expert.py`, `test_reader.cpp`; the checkpoint census (every expert's scales; layer 5 round trip) | Codec **passed**; the converter's spread refusal awaits §9.8's bound |
 | Load-time codec, `--weights default` | yes (default) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Build on `q8_weights` (new canonical kernel; the existing encoder unchanged) | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Pending |
 | `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Pending |
 | `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Pending |
@@ -1436,7 +1599,7 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| Lanes 1-8 | yes | as `qwen4` | Reuse via D2 | lanes real test | Pending |
+| Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Pending |
 | Decision lanes (`/v1/decide` priority) | yes | as `qwen4` | Reuse | `decide` | Pending |
 | FIFO with bypass | yes | as `qwen4` | Reuse | scheduler tests | Pending |
 | Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Pending |
@@ -1453,7 +1616,7 @@ Tests taken from bugs other engines found on related Ops:
 | RAM plan, `--ram-free-mib`, `--ram-resize` | yes | as Flash-Next | Instantiate | RAM plan test | Pending |
 | Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | as `qwen4`, keyed by effective execution identity (§13) | Reuse; StateImage geometry and identity key Build | `prefix_cache`, `fork_route`; A→A restore, A→B refusal, refresh/rebuild refusal, boundary resume, cold fallback | Pending |
 | `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Pending |
-| `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused unless D2's review moves them | N/A | refusal | Pending |
+| `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused (the new Program follows Inkling 2's prefix cache, D2) | N/A | refusal | Pending |
 | `--embedding-host` | always on for offloaded experts | – | Reuse | – | Pending |
 | EngineHost model shelf | yes, keyed by weight set | as other families | Instantiate | `engine_host` | Pending |
 
@@ -1474,6 +1637,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--reproducible` | yes, every weight set | deterministic, request-invariant | Build invariant schedules (§9.11) | `invariance`, `reproducible`, verify-equals-decode | Pending |
 | `--lossless` | yes (`exact` only) | correctly rounded; bits fixed | Build exact kernels | `lossless`, `lossless_generation` | Pending |
 | `--reference` | yes, every weight set | lossless plus declared steps | Build | `lossless` | Pending |
+| `--reference-experts mxfp8\|bf16` | with `--reference` | `mxfp8`: the Blackwell expert arithmetic (default); `bf16`: the Hopper arithmetic R1 runs (§14.3) | Build | the R1-SB and R1-S8 rows (`bf16`); the R1-BW oracle (`mxfp8`) | Pending |
 | `--a16-activations` | yes | 16 bits wherever the default quantizes | Build per §9.0 | KLD; real test | Pending |
 | `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Pending |
 | `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Pending |
@@ -1505,7 +1669,7 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | Chat, responses, messages endpoints | yes | schema-conformant | Reuse | schema tests + real requests | Pending |
 | `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families | Reuse | schema tests | Pending |
-| Tekken tokenizer (rank-based BPE, `token_bytes` authoritative) | yes | identical ids to mistral-common | Build | every byte, every rank decode/encode, split-boundary differential, control markers separate (§15) | Pending |
+| Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool-id mapping, parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Pending |
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Pending |
 | `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
@@ -1549,20 +1713,20 @@ figure, which is unvalidated for new mathematics. Independent workstreams run in
 through the GPU lock and are batched.
 
 **Confidence: low.** The total is the feasibility note's, made before this design added the third weight set, the
-`fp8-blocked` KV candidate, the expanded parity rows and the D2 options. Two unknowns can move it by days: the D2
-coupling review (option (c) adds ~3-5 days) and the reference spike (R2 instead of R1 adds ~1-2 days). The estimate is
-re-quoted after both, at the end of Phase 0.
+`fp8-blocked` KV candidate, the expanded parity rows and the D2 options. Both unknowns that could move it by days are
+now settled: the reference spike passed (R1, no R2), and the coupling review chose option (c), which adds ~3-5 days
+(Phase 5 below). SQ3 also added the `fp8-blocked` KV storage to scope.
 
 | Phase | Deliverable | Estimate |
 |---|---|---|
-| 0 | This design and the owner decisions (**done 2026-12-17**); the reference installed and the spike passed (**done 2026-12-17**, §14.4); still to do: the D2 coupling review and the checkpoint download | 1-2 days (about half done) |
+| 0 | This design and the owner decisions (**done 2026-12-17**); the reference installed and the spike passed (**done 2026-12-17**, §14.4); the D2 coupling review (**done 2026-12-17**, option (c)); the checkpoint download (**done 2026-12-17**) | **done** |
 | 1-2 | Floors and nearest-kernel benches at these shapes (§10); probe matrix (§9.0); register | 1 day |
 | 3 | Census final, literal grep list, plan inputs (§4.3) | 0.5 day (beside 1-2) |
 | 4 | Ops at target in workstreams. **WS1** GDP (§9.1-9.3). **WS2** indexer + sparse MQA (§9.5-9.6). **WS3** MXFP4 experts (§9.8). **WS4** dense, router, latent, ReLU², head, load codec (§9.7, §9.9, §6.3). **WS5** wide residual (§9.4). **WS6** frontend (§15). **WS7** vision (§9.10). **WS8** converter, reference tooling. WS3 is the critical path | 4-6 days |
-| 5 | Integration through the public Engine: first scored tokens against R1 (milestone M1), then routes, plan, state and recovery, first whole-model profiles | 2-3 days |
+| 5 | The `mistral5` Program (D2 option (c): Inkling 2's structure plus the shared residency engine) and integration through the public Engine: first scored tokens against R1 (milestone M1), then routes, plan, state and recovery, first whole-model profiles | 5-8 days |
 | 6 | Parity rows (§16), speculation shapes, fast-path qualification, whole-model gate (playbook §7.3), and the **pre-upload MTP format trial** (§9.12: about ten `--rebuild-component mtp=` conversions and ~3 GPU hours in one window) | 3.5-4.5 days |
 | 7 | Quality runs, docs, card, deploy `.bat`, publication on approval. The uploaded artifact carries the trial's MTP forms; it is not produced before the trial ends | 1-2 days |
-| **Total** | release-ready with full parity | **~12-18 working days (low confidence)**, then a speed tail as on every family |
+| **Total** | release-ready with full parity | **~15-23 working days (low confidence)**, then a speed tail as on every family |
 
 **M1 (first correct scored tokens).** Text only, on row R1-SB of the coverage matrix (§14.4): `served` weights, BF16
 KV, BF16 expert activations. Plain decode and teacher-forced scoring of `--reference --weights served` match R1 at
@@ -1581,7 +1745,7 @@ after M1.
 | FP8 KV is a model property (SQ3) | a ninth storage and a different `--reference` KV | `fp8-blocked` storage on the `fp8` loader (§13); O14 |
 | MXFP4 `scale_vec::2X` form rejected by ptxas on sm_120a | no W4A4 opt-in | A8 (`mxf8f6f4`) and A16 routes do not depend on it; the probe runs first |
 | Preview re-publication (weights, config, names) | rework | names fixed late enough; `--refresh`; converter keyed on `params.json` checks |
-| D2 seam larger than expected | schedule | coupling review decides early; owner decision O2 |
+| D2 option (c) costs more than estimated | schedule | decided in Phase 0 (§5.1); the Program follows Inkling 2's structure, so its cost is bounded by that Program's 9K lines plus the 625-line offload integration |
 | GPU windows behind Qwen4 work (standing priority, 2026-12-04) | elapsed time | batch windows; CPU work and builds proceed meanwhile |
 | Link-bound speed (PCIe x8, fixed) | B1-B3 bounded by misses | shortcut overlap (D10), CPU assist, calibrated order, KV/frames balance |
 | Indexer cost at 1M | long-context prefill and decode | tensor-core screen at any width; fused histogram; measured in B4 |
@@ -1599,7 +1763,7 @@ measurement then picks the value.
 | # | Decision | Adopted (2026-12-17) | Still open |
 |---|---|---|---|
 | O1 | Stored names | Architecture `MistralLarge5ForCausalLM`, model type `mistral_large5`, vision `pixtral`, drafter `MistralLarge5MTP`, internal family `mistral5`, artifact `Mistral-5-Nano-NemoChonk-95B-A7B-Preview-Infernix` (the reference's own names) | – |
-| O2 | Program (§5.1) | (a): share the `qwen4` Program by explicit instantiation, if the coupling review shows a small seam and Flash-Next's and the 35B's real-test outputs stay identical; otherwise (c): a new Program on the shared offload component. Never (b), a duplicate | the coupling review (Phase 0) |
+| O2 | Program (§5.1) | (a): share the `qwen4` Program by explicit instantiation, if the coupling review shows a small seam and Flash-Next's and the 35B's real-test outputs stay identical; otherwise (c): a new Program on the shared offload component. Never (b), a duplicate. **The review (2026-12-17) found no seam, so (c)** | – |
 | O2b | Artifact form | One artifact. The weight set is chosen at load: `--weights default\|served\|exact`, with `default` = 8 bits at load, disclosed at Info level (§6) | – |
 | O3 | Formats of the `default` set | MXFP8 with the checkpoint's own scales where it has them; Q8 for the GDP and latent projections and the head; small tensors BF16. If D4(b)'s own KLD row fails, `served` becomes the default | the probe and D4(b)'s KLD row |
 | O4 | What "dense layers at 8 bits" means | 8-bit weights with 16-bit activations for decode and verify; 8-bit arithmetic (W8A8, the checkpoint's MXFP8) only where measured appreciably faster, prompts included | the probe's speed and KLD (§9.0) |
