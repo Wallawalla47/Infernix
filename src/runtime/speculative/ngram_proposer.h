@@ -4,8 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -30,14 +35,24 @@ public:
         return match.matched == history_size && match.tokens.size() == maximum;
     }
 
+    // lazy_storage (a caller whose proposers are many and short-lived says so: Qwen3.5's per-request index, built
+    // before admission): the ring and the buckets are not written at construction. They are zero pages the OS commits
+    // on first touch, taken from a process-wide pool of the blocks earlier lazy proposers released (BlockPool), so a
+    // short history pays only for the pages it reaches and a later request reuses pages an earlier one already
+    // touched. A recycled block still holds its earlier owners' bucket entries; every entry carries the generation of
+    // the proposer that wrote it, and a lookup of another generation treats it as empty, exactly as it treats a zeroed
+    // entry (width 0). Every ring read is of a live position, which a store of this proposer wrote first, so the ring
+    // needs no -1 fill. Not lazy, both are written in full at construction and every generation is 0. Bucket indices,
+    // replacement order and rollover are the same either way, so the proposals are.
     explicit NgramProposer(std::size_t token_capacity = 1U << 20,
-                           std::size_t bucket_count   = 1U << 19)
-        : tokens_(power_of_two(token_capacity) && token_capacity >= 64 ? token_capacity : 0, -1),
-          buckets_(power_of_two(bucket_count) ? bucket_count : 0),
+                           std::size_t bucket_count   = 1U << 19, bool lazy_storage = false)
+        : tokens_(power_of_two(token_capacity) && token_capacity >= 64 ? token_capacity : 0, lazy_storage, Token{-1}),
+          buckets_(power_of_two(bucket_count) ? bucket_count : 0, lazy_storage, std::array<Entry, 4>{}),
           token_mask_(token_capacity - 1U) {
-        if (tokens_.empty() || buckets_.empty()) {
+        if (tokens_.size() == 0 || buckets_.size() == 0) {
             throw std::invalid_argument("invalid ngram corpus capacity");
         }
+        gen_ = buckets_.stamp();
     }
 
     void boundary() { append(-1); }
@@ -50,6 +65,10 @@ public:
         floor_         = end_;
         segment_start_ = end_;
     }
+
+    // The bucket generation this proposer writes (0 unless lazy; a lazy one's is 1 for the first owner of a block,
+    // and an earlier owner's plus one for a recycled one): tests.
+    [[nodiscard]] std::uint32_t generation() const noexcept { return gen_; }
 
     void set_boundaries(std::vector<Token> tokens) {
         boundaries_ = std::move(tokens);
@@ -136,7 +155,8 @@ public:
             }
             const auto& bucket = buckets_[hash(tail, n) & (buckets_.size() - 1)];
             for (const auto entry : bucket) {
-                if (entry.width != n || entry.end < n || entry.end - n < live_begin() || entry.end >= end_) {
+                if (entry.width != n || entry.gen != gen_ || entry.end < n || entry.end - n < live_begin() ||
+                    entry.end >= end_) {
                     continue;
                 }
                 if (std::find(ends.begin(), ends.begin() + static_cast<std::ptrdiff_t>(seen), entry.end) !=
@@ -190,7 +210,7 @@ public:
             }
             const auto& bucket = buckets_[hash(tail, n) & (buckets_.size() - 1)];
             for (const auto entry : bucket) {
-                if (entry.width != n || entry.end < n || entry.end - n < live_begin() ||
+                if (entry.width != n || entry.gen != gen_ || entry.end < n || entry.end - n < live_begin() ||
                     entry.end >= end_) {
                     continue;
                 }
@@ -225,19 +245,133 @@ public:
     }
 
 private:
+    // `gen` (the entry's former padding) is the generation of the proposer that wrote it: see the constructor.
     struct Entry {
         std::uint64_t end   = 0;
         std::uint32_t width = 0;
+        std::uint32_t gen   = 0;
+    };
+    static_assert(sizeof(Entry) == 16, "the generation stamp takes the entry's padding: a bucket stays four entries of 16 bytes");
+
+    // Process-wide blocks released by lazy proposers: a block keeps the pages its earlier owners touched, so the next
+    // owner pays neither a fill nor first-touch page faults. The bound: at most kPoolBlocks blocks are kept per block
+    // size and the rest are freed. The only lazy caller, Qwen3.5's per-request index, takes a 4 MiB ring (2^20 tokens of
+    // 4 bytes) and a 32 MiB bucket array (2^19 buckets of 64 bytes), so the pool holds at most 8 x (4 + 32) = 288 MiB
+    // of host memory, of the pages the released owners touched (a short request touches a small part of a block).
+    // Another lazy size would add its own 8 blocks. The pool is never emptied while the process runs.
+    class BlockPool {
+    public:
+        struct Block {
+            void* data               = nullptr;
+            std::size_t bytes        = 0;
+            std::size_t element      = 0; // sizeof of its element type: a ring block is never taken for buckets, nor the reverse
+            std::uint32_t generation = 0; // the last owner's stamp
+        };
+        static constexpr std::size_t kPoolBlocks = 8;
+        // Never destroyed: a proposer that outlives static destruction (a late Engine teardown) can still give its block back.
+        [[nodiscard]] static BlockPool& instance() {
+            static BlockPool* const pool = new BlockPool;
+            return *pool;
+        }
+        [[nodiscard]] bool take(std::size_t bytes, std::size_t element, Block& out) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            for (std::size_t i = free_.size(); i-- > 0;) {
+                if (free_[i].bytes == bytes && free_[i].element == element) {
+                    out = free_[i];
+                    free_.erase(free_.begin() + static_cast<std::ptrdiff_t>(i));
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Whether the pool kept the block (otherwise the caller frees it).
+        [[nodiscard]] bool give(const Block& block) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            std::size_t same = 0;
+            for (const Block& held : free_) { same += held.bytes == block.bytes && held.element == block.element ? 1U : 0U; }
+            if (same >= kPoolBlocks) { return false; }
+            free_.push_back(block);
+            return true;
+        }
+
+    private:
+        std::mutex mutex_;
+        std::vector<Block> free_;
+    };
+
+    // Fixed-size storage. Not lazy, it is written in full with `value`. Lazy, the block comes from the BlockPool when it
+    // holds one of this size, stale content and all (else it is zeroed by calloc, committed on first touch), and goes
+    // back to the pool at destruction; stamp() is then the generation this owner writes: an earlier owner's plus one,
+    // and 1 for a fresh block, so its zero entries (generation 0) are stale too. A block whose stamp would wrap is freed.
+    template <class T>
+    class Storage {
+    public:
+        Storage() = default;
+        Storage(std::size_t count, bool lazy, const T& value) : count_(count) {
+            if (count_ == 0) { return; }
+            if (lazy) {
+                BlockPool::Block block;
+                if (BlockPool::instance().take(count_ * sizeof(T), sizeof(T), block)) {
+                    data_  = static_cast<T*>(block.data);
+                    stamp_ = block.generation + 1U;
+                } else {
+                    data_ = static_cast<T*>(std::calloc(count_, sizeof(T)));
+                    if (data_ == nullptr) { throw std::bad_alloc(); }
+                    stamp_ = 1U;
+                }
+                pooled_ = true;
+            } else {
+                data_ = static_cast<T*>(std::malloc(count_ * sizeof(T)));
+                if (data_ == nullptr) { throw std::bad_alloc(); }
+                std::fill(data_, data_ + count_, value);
+            }
+        }
+        Storage(const Storage& other) : count_(other.count_), stamp_(other.stamp_) {
+            if (count_ == 0) { return; }
+            data_ = static_cast<T*>(std::malloc(count_ * sizeof(T)));
+            if (data_ == nullptr) { throw std::bad_alloc(); }
+            std::memcpy(data_, other.data_, count_ * sizeof(T));
+        }
+        Storage(Storage&& other) noexcept
+            : data_(std::exchange(other.data_, nullptr)), count_(std::exchange(other.count_, 0)),
+              stamp_(other.stamp_), pooled_(std::exchange(other.pooled_, false)) {}
+        Storage& operator=(Storage other) noexcept {
+            std::swap(data_, other.data_);
+            std::swap(count_, other.count_);
+            std::swap(stamp_, other.stamp_);
+            std::swap(pooled_, other.pooled_);
+            return *this;
+        }
+        ~Storage() {
+            if (data_ == nullptr) { return; }
+            if (pooled_ && stamp_ != std::numeric_limits<std::uint32_t>::max() &&
+                BlockPool::instance().give({data_, count_ * sizeof(T), sizeof(T), stamp_})) {
+                return;
+            }
+            std::free(data_);
+        }
+        [[nodiscard]] std::size_t size() const noexcept { return count_; }
+        // The generation a proposer owning this block writes and accepts (0 unless lazy).
+        [[nodiscard]] std::uint32_t stamp() const noexcept { return stamp_; }
+        [[nodiscard]] T& operator[](std::size_t i) noexcept { return data_[i]; }
+        [[nodiscard]] const T& operator[](std::size_t i) const noexcept { return data_[i]; }
+
+    private:
+        T* data_             = nullptr;
+        std::size_t count_   = 0;
+        std::uint32_t stamp_ = 0;
+        bool pooled_         = false;
     };
 
     static constexpr std::array<std::uint32_t, 3> widths_{16, 8, 4};
-    std::vector<Token> tokens_;
+    Storage<Token> tokens_;
     std::vector<Token> boundaries_;
-    std::vector<std::array<Entry, 4>> buckets_;
+    Storage<std::array<Entry, 4>> buckets_;
     std::uint64_t token_mask_    = 0;
     std::uint64_t end_           = 0;
     std::uint64_t segment_start_ = 0;
     std::uint64_t floor_         = 0; // the first live position (clear)
+    std::uint32_t gen_           = 0; // the bucket generation this proposer writes and accepts
 
     [[nodiscard]] static bool power_of_two(std::size_t value) {
         return value != 0 && (value & (value - 1)) == 0;
@@ -273,7 +407,7 @@ private:
     void insert(std::uint64_t window_hash, std::uint32_t n) {
         auto& bucket = buckets_[window_hash & (buckets_.size() - 1)];
         for (std::size_t i = bucket.size() - 1; i > 0; --i) { bucket[i] = bucket[i - 1]; }
-        bucket[0] = {end_, n};
+        bucket[0] = {end_, n, gen_};
     }
 
     [[nodiscard]] std::uint64_t live_begin() const {

@@ -389,7 +389,7 @@ std::uint32_t checked_token_count(std::size_t count) {
 // The request's live ngram index over its final prompt tokens and tool sources, built on the
 // preparing thread so the Engine worker only moves it into the admitted request.
 void build_ngram_index(PreparedPromptData& prompt) {
-    auto index = std::make_unique<runtime::speculative::NgramProposer>();
+    auto index = std::make_unique<runtime::speculative::NgramProposer>(1U << 20, 1U << 19, /*lazy_storage=*/true);
     index->set_boundaries(prompt.ngram_boundaries);
     index->ingest(prompt.token_ids);
     for (const auto& source : prompt.ngram_sources) { index->ingest(source); }

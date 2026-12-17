@@ -1,6 +1,10 @@
 infernix_add_test(infernix_ngram_proposer_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp")
 
+# The per-request index's lazy, recycled storage (Qwen3.5) proposes exactly what eagerly written storage does.
+infernix_add_test(infernix_ngram_storage_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_storage.cpp")
+
 # N-gram trees on the host: the proposer's candidates and the tree rows they build.
 infernix_add_test(infernix_ngram_tree_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_tree.cpp"
