@@ -457,10 +457,14 @@ std::vector<std::uint8_t> read_path(const Source& source, const Policy& policy) 
     }
     stream.seekg(0, std::ios::beg);
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
-    if (!bytes.empty()) {
-        stream.read(reinterpret_cast<char*>(bytes.data()),
-                    static_cast<std::streamsize>(bytes.size()));
+    // In pieces, each followed by the cancellation and deadline check: a large video on a slow disk no longer holds
+    // the worker and its buffer past a cancellation for the whole read (RX-1316). One piece may still block.
+    constexpr std::size_t kPiece = std::size_t{8} << 20U;
+    for (std::size_t at = 0; at < bytes.size(); at += kPiece) {
+        const std::size_t piece = std::min(kPiece, bytes.size() - at);
+        stream.read(reinterpret_cast<char*>(bytes.data() + at), static_cast<std::streamsize>(piece));
         if (!stream) { throw std::invalid_argument("failed to read media path: " + path.string()); }
+        check_control(policy);
     }
     check_control(policy);
     return bytes;

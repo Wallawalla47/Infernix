@@ -5,6 +5,7 @@
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -102,6 +103,32 @@ void test_paths() {
     check(acquired(source, policy) == "dots", "a file named ..preview.png under the media root was refused");
     source.value = (root / "inside" / ".." / "outside.png").string();
     check(acquired(source, policy).starts_with("<error"), "a path out of the media root was read");
+    // RX-1316: a file of several read pieces is checked for cancellation between them, and still read whole.
+    {
+        std::string large(20U << 20U, '\0');
+        for (std::size_t i = 0; i < large.size(); ++i) { large[i] = static_cast<char>(i * 131U); }
+        { std::ofstream(root / "inside" / "large.bin", std::ios::binary) << large; }
+        int checks = 0;
+        media::Policy counted;
+        counted.is_cancelled = [&checks] {
+            ++checks;
+            return false;
+        };
+        source.value = (root / "inside" / "large.bin").string();
+        const auto bytes = media::acquire_bytes(source, counted);
+        check(bytes.size() == large.size() && std::equal(bytes.begin(), bytes.end(), large.begin(),
+                                                         [](std::uint8_t b, char c) { return b == static_cast<std::uint8_t>(c); }),
+              "a large local file was not read whole");
+        check(checks >= 5, "a large local file's read was not checked for cancellation between its pieces");
+        int calls = 0;
+        media::Policy cancelled;
+        cancelled.is_cancelled = [&calls] { return ++calls >= 3; }; // after the size check: during the read
+        bool stopped = false;
+        try {
+            (void)media::acquire_bytes(source, cancelled);
+        } catch (const media::Error& error) { stopped = error.kind() == media::ErrorKind::Cancelled; }
+        check(stopped && calls == 3, "a cancellation during the read did not stop it at the next piece");
+    }
     std::error_code ignored;
     fs::remove_all(root, ignored);
 }

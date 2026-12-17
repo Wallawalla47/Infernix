@@ -367,7 +367,12 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
                 std::uint8_t r = 0, g = 0, b = 0;
                 switch (color_type) {
                     case 0: {
-                        const std::uint8_t v = to8(raw_value(row, x, 0), bit_depth);
+                        // Pillow opens 16-bit grayscale as mode I;16 and its RGB conversion saturates each sample at
+                        // 255 (128 stays 128, 4096 becomes 255), where every other mode takes the high byte: the
+                        // reference processors' pixels are those (RX-1321).
+                        const std::uint32_t raw = raw_value(row, x, 0);
+                        const std::uint8_t v    = bit_depth == 16 ? static_cast<std::uint8_t>(std::min<std::uint32_t>(raw, 255U))
+                                                                  : to8(raw, bit_depth);
                         r = g = b = v;
                         break;
                     }
