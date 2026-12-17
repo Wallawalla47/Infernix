@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace infernix::models::qwen4 {
 namespace {
@@ -17,6 +20,14 @@ std::uint64_t splitmix64(std::uint64_t x) {
     return x ^ (x >> 31);
 }
 
+std::uint64_t mul_high(std::uint64_t a, std::uint64_t b) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    return __umulh(a, b);
+#else
+    return static_cast<std::uint64_t>((static_cast<unsigned __int128>(a) * b) >> 64U);
+#endif
+}
+
 bool is_prime(std::uint64_t v) {
     if (v < 2) { return false; }
     if (v % 2 == 0) { return v == 2; }
@@ -27,6 +38,14 @@ bool is_prime(std::uint64_t v) {
 }
 
 } // namespace
+
+std::uint64_t reciprocal_remainder(std::uint64_t x, std::uint64_t d, std::uint64_t m) {
+    if (d == 2) { return x & 1U; }
+    const std::uint64_t q = mul_high(x, m);
+    std::uint64_t r       = x - q * d;
+    if (r >= d) { r -= d; }
+    return r;
+}
 
 NgramHash::NgramHash(const NgramConfig& config, std::uint32_t layer) : config_(config) {
     if (config.ngram_size < 2 || config.heads_per_ngram == 0 || config.vocab_size == 0 ||
@@ -45,6 +64,7 @@ NgramHash::NgramHash(const NgramConfig& config, std::uint32_t layer) : config_(c
         do { ++prime; } while (!is_prime(prime));
         if (i >= static_cast<std::uint64_t>(layer) * heads) {
             sizes_.push_back(prime);
+            reciprocals_.push_back(prime == 2 ? 0 : std::numeric_limits<std::uint64_t>::max() / prime);
             offsets_.push_back(total);
             total += prime;
         }
@@ -76,7 +96,7 @@ void NgramHash::row_ids(std::span<const std::int32_t> history, std::size_t count
             mixed ^= context[n - 1] * multipliers_[n - 1];
             const std::size_t base = (n - 2) * config_.heads_per_ngram;
             for (std::size_t j = base; j < base + config_.heads_per_ngram; ++j) {
-                *out++ = static_cast<std::uint32_t>(mixed % sizes_[j] + offsets_[j]);
+                *out++ = static_cast<std::uint32_t>(reciprocal_remainder(mixed, sizes_[j], reciprocals_[j]) + offsets_[j]);
             }
         }
     }

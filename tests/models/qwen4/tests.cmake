@@ -78,6 +78,10 @@ infernix_add_test(infernix_qwen4_ngram_hash_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES infernix_model_loading
   NEEDS_SOURCE_DIR)
+# The n-gram hash's reciprocal remainders against the 64-bit division: boundaries, extremes, EOS everywhere.
+infernix_add_test(infernix_qwen4_ngram_hash_remainder_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash_remainder.cpp"
+  LIBRARIES infernix_model_loading)
 
 # The routed experts' activation precision as the config resolves it, with --expert-a4-activations
 # (host only, a synthetic directory).
@@ -88,6 +92,10 @@ infernix_add_test(infernix_qwen4_expert_activations_test CPU
 add_test(NAME infernix_qwen4_expert_activations_a16_decode_test COMMAND infernix_qwen4_expert_activations_test)
 set_property(TEST infernix_qwen4_expert_activations_a16_decode_test APPEND PROPERTY LABELS cpu)
 set_tests_properties(infernix_qwen4_expert_activations_a16_decode_test PROPERTIES ENVIRONMENT "INFERNIX_TMP_A16_DECODE=1")
+
+# The radix order of the n-gram volume's misses equals sorting the full key.
+infernix_add_test(infernix_qwen4_miss_order_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_miss_order.cpp")
 
 # The n-gram volume reader on a synthetic volume (CPU and disk only).
 infernix_add_test(infernix_qwen4_ngram_volume_test CPU

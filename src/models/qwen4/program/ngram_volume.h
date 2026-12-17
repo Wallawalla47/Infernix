@@ -13,6 +13,7 @@
 #include "core/host_memory.h"
 #include "core/read_only_file.h"
 #include "models/qwen4/config.h"
+#include "models/qwen4/program/miss_order.h"
 
 #include <atomic>
 #include <cstddef>
@@ -119,6 +120,7 @@ private:
     // One call's misses as (block << 32 | output index), sorted so each block's rows are adjacent;
     // the distinct blocks' offsets and where each block's misses begin.
     mutable std::vector<std::uint64_t> misses_;
+    mutable MissOrder miss_order_; // the large-list sort of misses_ (radix passes on the block; bounded reusable scratch)
     mutable std::vector<std::uint64_t> offsets_;
     mutable std::vector<std::size_t> first_miss_;
     mutable Counters counters_;

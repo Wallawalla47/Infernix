@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -436,6 +437,53 @@ int main() {
         check(rows_match(large, read(volume, large)), "a prefill-sized call equals the oracle");
         check(volume.counters().reads - before.reads == large_blocks, "one read per distinct uncached block");
         check(rows_match(large, read(volume, large)), "the large call's rows again equal the oracle");
+
+        // The row cache's state after a large cold call: each slot holds
+        // the last row, in (block, index) order, that maps to it, so a second call hits exactly the rows still in their slot.
+        {
+            const q4::NgramVolume fresh(path, table);
+            std::vector<std::uint32_t> big(40000);
+            for (auto& r : big) { r = static_cast<std::uint32_t>(rng() % kRows); }
+            for (std::size_t i = 0; i < 6000; ++i) { big[rng() % big.size()] = big[rng() % big.size()]; }
+            std::vector<std::uint64_t> order;
+            for (std::size_t i = 0; i < big.size(); ++i) { order.push_back((std::uint64_t{big[i] / kRowsPerBlock} << 32U) | i); }
+            std::sort(order.begin(), order.end());
+            std::map<std::uint32_t, std::uint32_t> slot_row; // slot -> the row the call leaves in it
+            for (const std::uint64_t m : order) {
+                const auto i = static_cast<std::size_t>(m & 0xFFFFFFFFULL);
+                slot_row[slot_of(big[i])] = big[i];
+            }
+            std::uint64_t expected_hits = 0;
+            for (const auto r : big) { expected_hits += slot_row[slot_of(r)] == r ? 1U : 0U; }
+            check(expected_hits < big.size() && expected_hits > big.size() / 2, "the large cold call has slot collisions to order");
+            check(rows_match(big, read(fresh, big)), "a large cold call equals the oracle");
+            const auto cold_counters = fresh.counters();
+            check(rows_match(big, read(fresh, big)), "and again");
+            check(fresh.counters().hits - cold_counters.hits == expected_hits,
+                  "the second call hits exactly the rows the first left in their slots (hits " +
+                      std::to_string(fresh.counters().hits - cold_counters.hits) + ", expected " + std::to_string(expected_hits) + ")");
+            check(fresh.rows_in_ram() == slot_row.size(), "the cache counts the slots the call filled");
+        }
+
+        // Calls of thousands of cold misses over few distinct blocks, either side of the 512-block parallel dispatch
+        // (the miss list is long enough for the radix order whatever the block count): every row
+        // equals the oracle, one read per distinct block, and the first row of each block found where the order puts it.
+        for (const std::uint32_t distinct : {1U, 2U, 300U, 511U, 512U, 513U, 2000U}) {
+            const q4::NgramVolume cold(path, table);
+            std::vector<std::uint32_t> rows_in_blocks(4000);
+            for (std::size_t i = 0; i < rows_in_blocks.size(); ++i) {
+                const std::uint32_t block = static_cast<std::uint32_t>((i * 7919U) % distinct) * 3U + 3U;
+                rows_in_blocks[i]          = block * kRowsPerBlock + static_cast<std::uint32_t>((i * 13U) % kRowsPerBlock);
+            }
+            std::shuffle(rows_in_blocks.begin(), rows_in_blocks.end(), rng);
+            const std::uint64_t expected_reads = distinct_blocks(rows_in_blocks);
+            check(expected_reads == std::min<std::uint64_t>(distinct, rows_in_blocks.size()),
+                  "the call spans the intended number of blocks");
+            check(rows_match(rows_in_blocks, read(cold, rows_in_blocks)), "a long miss list over few blocks equals the oracle");
+            check(cold.counters().reads == expected_reads,
+                  "one read per distinct block: " + std::to_string(expected_reads) + " blocks");
+            check(rows_match(rows_in_blocks, read(cold, rows_in_blocks)), "and again from the cache");
+        }
 
         bool threw = false;
         try {

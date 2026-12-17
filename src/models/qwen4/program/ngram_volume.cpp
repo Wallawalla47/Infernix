@@ -146,7 +146,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
     const auto start = std::chrono::steady_clock::now();
     // One read per distinct block: a block serves every missing row it holds, however often each
     // appears in the call.
-    std::sort(misses_.begin(), misses_.end());
+    miss_order_.sort(misses_);
     offsets_.clear();
     first_miss_.clear();
     for (std::size_t m = 0; m < misses_.size(); ++m) {
