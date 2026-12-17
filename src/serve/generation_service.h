@@ -42,6 +42,9 @@ struct GenerationOutcome {
     infernix::ThinkingBudgetStats thinking;
     std::optional<infernix::ConstraintObservation> constraint;
     infernix::FinishReason finish_reason = infernix::FinishReason::OutputLimit;
+    // A hosted-tool response a limit of the server's loop ended (settled_outcome): its last generation's own finish
+    // reason, finish_reason being the response's (RX-706). Unset otherwise.
+    std::optional<infernix::FinishReason> model_finish_reason;
     std::optional<std::string> matched_stop_string;
     std::optional<infernix::PromptReadout> readout;
     std::vector<infernix::ConstrainedDraw> constrained_draws;

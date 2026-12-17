@@ -7,6 +7,14 @@
 
 namespace infernix::serve {
 
+GenerationOutcome settled_outcome(GenerationOutcome outcome, std::optional<infernix::FinishReason> settled) {
+    if (settled && *settled != outcome.finish_reason) {
+        outcome.model_finish_reason = outcome.finish_reason;
+        outcome.finish_reason       = *settled;
+    }
+    return outcome;
+}
+
 GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds,
                                          GenerationOutcome final_round) {
     if (rounds.empty()) { return final_round; }

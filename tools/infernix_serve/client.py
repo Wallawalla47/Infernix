@@ -146,22 +146,34 @@ class PreparedServeExchange:
                         f"{media_type or '<missing>'}"
                     )
 
+        # Where the stream stands (RX-716: kept per exchange, not rescanned per frame): "open", "failed" after an
+        # error event (only the protocol's closing terminal may follow, as Chat's [DONE] does), "ended" after the
+        # terminal (nothing may follow).
+        stage = "open"
+
         def consume_frame(frame: SseEvent) -> None:
-            nonlocal protocol_error
+            nonlocal protocol_error, stage
             if protocol_error is not None:
                 return
             try:
                 produced = adapter.consume(frame)
-                ended = any(event.kind == "terminal" for event in events)
+                next_stage = stage
                 for normalized in produced:
-                    if ended:
+                    if next_stage == "ended":
                         # One terminal ends the response: later output or a second terminal is not part of
                         # a valid stream (and must not extend the sample after its reported completion).
                         raise ServeProtocolError("SSE event after the protocol terminal")
-                    ended = normalized.kind == "terminal"
+                    if next_stage == "failed" and normalized.kind != "terminal":
+                        # RX-730: a failed response delivers nothing more, so no output reaches the observer.
+                        raise ServeProtocolError("SSE event after the protocol error")
+                    if normalized.kind == "terminal":
+                        next_stage = "ended"
+                    elif normalized.kind == "error":
+                        next_stage = "failed"
             except (ServeProtocolError, ValueError, KeyError, TypeError) as error:
                 protocol_error = f"{type(error).__name__}: {error}"
                 return
+            stage = next_stage
             # Only the wire's own failures are protocol errors: an exception from the caller's on_event observer
             # is the caller's, and leaves the exchange (its connection is closed by execute()'s own cleanup).
             for normalized in produced:

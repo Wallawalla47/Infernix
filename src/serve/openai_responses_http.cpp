@@ -489,7 +489,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             return;
         }
         const GenerationOutcome outcome = rounds.totals();
-        lifecycle->done(outcome);
+        lifecycle->done(settled_outcome(outcome, rounds.finish));
 
         std::optional<BuiltOpenAIResponse> response;
         try {
@@ -634,7 +634,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 }
 
                 const GenerationOutcome outcome = stream->rounds.totals();
-                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled, stop_requested_.load())) { return false; }
+                if (!record_stream_generation(*lifecycle, settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
+                                              stop_requested_.load())) {
+                    return false;
+                }
                 std::optional<OpenAIResponsesStreamFinish> finished;
                 try {
                     const std::vector<OpenAIResponsesRound> all = stream->rounds.all();

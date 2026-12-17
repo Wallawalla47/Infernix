@@ -1951,8 +1951,9 @@ private:
   std::list<std::function<void()>> jobs_;
   std::vector<std::thread> threads_;       // base threads
   std::list<std::thread> dynamic_threads_; // dynamic threads
-  std::vector<std::thread>
-      finished_threads_; // exited dynamic threads awaiting join
+  // Exited dynamic threads awaiting join: a list, so a retiring worker moves its node there without allocating
+  // (Infernix RX-1014: an allocation failure in a worker would terminate the process).
+  std::list<std::thread> finished_threads_;
 
   std::condition_variable cond_;
   std::mutex mutex_;
@@ -11713,13 +11714,32 @@ inline bool ThreadPool::enqueue(std::function<void()> fn) {
     if (max_queued_requests_ > 0 && jobs_.size() >= max_queued_requests_) {
       return false;
     }
-    jobs_.push_back(std::move(fn));
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+    // Infernix RX-1014: a job that cannot be queued is refused (the caller
+    // closes its connection), not an exception out of the accept loop.
+    try {
+#endif
+      jobs_.push_back(std::move(fn));
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+    } catch (const std::bad_alloc &) { return false; }
+#endif
 
     // Spawn a dynamic thread if no idle threads and under max
     if (idle_thread_count_ == 0 &&
         threads_.size() + dynamic_threads_.size() < max_thread_count_) {
       cleanup_finished_threads();
-      dynamic_threads_.emplace_back(std::thread([this]() { worker(true); }));
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+      try {
+#endif
+        // The thread is constructed in its node (Infernix RX-1014): a failed
+        // allocation starts no thread, and a failed start leaves no node.
+        dynamic_threads_.emplace_back([this]() { worker(true); });
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+      } catch (...) {
+        // No worker could be added: the queued job waits for the next free
+        // worker instead of ending the listener.
+      }
+#endif
     }
   }
 
@@ -11755,11 +11775,10 @@ inline void ThreadPool::shutdown() {
 }
 
 inline void ThreadPool::move_to_finished(std::thread::id id) {
-  // Must be called with mutex_ held
+  // Must be called with mutex_ held. Moves the node, allocating nothing.
   for (auto it = dynamic_threads_.begin(); it != dynamic_threads_.end(); ++it) {
     if (it->get_id() == id) {
-      finished_threads_.push_back(std::move(*it));
-      dynamic_threads_.erase(it);
+      finished_threads_.splice(finished_threads_.end(), dynamic_threads_, it);
       return;
     }
   }
@@ -13677,6 +13696,12 @@ inline bool Server::listen_internal() {
 
   {
     std::unique_ptr<TaskQueue> task_queue(new_task_queue());
+    // Infernix RX-1014: the workers are joined however the loop ends; the
+    // pool's destructor would otherwise find joinable threads and terminate.
+    auto queue_shut = false;
+    auto queue_guard = detail::scope_exit([&]() {
+      if (!queue_shut) { task_queue->shutdown(); }
+    });
 
     while (svr_sock_ != INVALID_SOCKET) {
 #ifndef _WIN32
@@ -13747,6 +13772,7 @@ inline bool Server::listen_internal() {
     }
 
     task_queue->shutdown();
+    queue_shut = true;
   }
 
   is_decommissioned = !ret;

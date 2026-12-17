@@ -689,6 +689,18 @@ int main() {
     }
     failures += check(done.at("result").at("prefix_reuse_path") == "hybrid_snapshot",
                       "prefix reuse path missing");
+    // RX-703: whether the published content held anything but whitespace, beside ids that may hold a hidden stop string.
+    {
+        auto visible = outcome;
+        visible.text = "hi";
+        auto blank = outcome;
+        blank.text = " \n\t";
+        const Json shown = Json::parse(format_request_done_json("serve-test", 3001, context, visible));
+        const Json empty = Json::parse(format_request_done_json("serve-test", 3002, context, blank));
+        failures += check(shown.at("result").at("published_content") == true &&
+                              empty.at("result").at("published_content") == false,
+                          "RX-703: the request log lacks or misreports published_content");
+    }
     // Cached blocks past the reused prefix with no state to resume from (issue #59: a restored
     // file whose snapshots did not cover the prompt) show in the record and the log line.
     auto stateless                 = outcome;

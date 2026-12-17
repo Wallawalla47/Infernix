@@ -243,8 +243,9 @@ What is exact and what is estimated (`estimated` is always `true`):
 
 Anthropic SDKs append `/v1/messages` to their base URL, so their base URL is
 `http://127.0.0.1:8080`, while OpenAI SDKs take `http://127.0.0.1:8080/v1`. A client given the
-OpenAI-style base URL requests `/v1/v1/...`; every path above except `/health` also answers under
-that doubled prefix, with the same behavior, errors, and request IDs.
+OpenAI-style base URL requests `/v1/v1/...`; every `/v1/...` path above also answers under that
+doubled prefix, with the same behavior, errors, and request IDs. `/health`, `/metrics`, `/monitor` and
+`/slots` have no `/v1` prefix to double and answer only at the paths shown.
 
 `GET /health` returns HTTP 200 with `{"status":"ok"}` while the Engine can accept work. After an
 Engine-wide failure it returns HTTP 503 with `{"status":"unavailable"}`. Temporary queue
@@ -1540,7 +1541,10 @@ Ordinary model/string stops produce `completed`. Output-token or context-capacit
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`, the protocol's only
 reason for running out of room: a hosted `tool_search` continuation whose prompt no longer fits the
 context reports it too, and there a larger `max_output_tokens` does not help (shorten the history or
-serve a longer `--max-context`). Errors accepted after
+serve a longer `--max-context`). The request log and `/metrics` record such a Response's
+`finish_reason` as the limit that ended it (`output_limit` or `context_capacity`), with the last
+generation's own reason in the log's `model_finish_reason` (null when they agree); Anthropic's tool
+search loop logs its `max_tokens` and `model_context_window_exceeded` ends the same way. Errors accepted after
 an SSE response has started produce `response.failed`; validation and preparation errors remain
 normal HTTP error responses, except a streamed request's prompt over the context limit, which
 fails inside its stream after `response.created` and `response.in_progress`, as described with

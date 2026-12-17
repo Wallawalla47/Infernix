@@ -42,6 +42,12 @@ struct ServerToolRound {
 [[nodiscard]] GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds,
                                                        GenerationOutcome final_round);
 
+// What a hosted-tool response's telemetry records (RX-706): the combined outcome with the finish reason the response
+// settled on when a limit of the loop ended it (`settled`: the output limit or the context window the continuation
+// could not fit), the last generation's own reason kept in model_finish_reason.
+[[nodiscard]] GenerationOutcome settled_outcome(GenerationOutcome outcome,
+                                                std::optional<infernix::FinishReason> settled);
+
 // Extends `request` with `round` — the assistant turn (reasoning, text and calls) followed by the
 // result turns — so the next generation continues after them. The round's output tokens leave the
 // response's budget, and a tool choice that forced a call was satisfied by it: the continuation's

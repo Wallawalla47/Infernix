@@ -102,6 +102,10 @@ class ResponsesStreamAdapter:
                 )
             ]
         if event_type in self._OUTPUT_TYPES:
+            # RX-744: output belongs to an accepted response; a delta before response.created is not its first
+            # output (an early error, handled above and below, stays permitted).
+            if self._created_id is None:
+                raise ServeProtocolError("Responses output event before response.created")
             delta = payload.get("delta")
             if isinstance(delta, str) and delta:
                 return [

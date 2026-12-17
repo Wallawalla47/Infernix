@@ -50,6 +50,7 @@ struct AnthropicResponseState {
     std::vector<ToolCall> final_calls;
     std::vector<std::optional<RequestJson>> final_results;
     std::optional<std::string_view> stop_reason;
+    std::optional<infernix::FinishReason> settled_finish; // the limit that ended the server's loop, if one did
 
     [[nodiscard]] AnthropicResponseSegment round_segment(std::size_t index) const {
         return AnthropicResponseSegment{.outcome        = &rounds[index].outcome,
@@ -74,6 +75,9 @@ struct AnthropicResponseState {
     [[nodiscard]] GenerationOutcome totals() const {
         return combine_round_outcomes(rounds, final_outcome);
     }
+
+    // What telemetry records: the totals with the limit that ended the loop, if one did (RX-706).
+    [[nodiscard]] GenerationOutcome settled_totals() const { return settled_outcome(totals(), settled_finish); }
 };
 
 using ContinuationPreparer = std::function<PreparedRequest(const GenerationRequest&)>;
@@ -127,8 +131,14 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
             switch (end) {
             case ServerRoundsEnd::Finished: state.stop_reason = std::nullopt; break;
             case ServerRoundsEnd::RoundLimit: state.stop_reason = "pause_turn"; break;
-            case ServerRoundsEnd::OutputLimit: state.stop_reason = "max_tokens"; break;
-            case ServerRoundsEnd::ContextWindow: state.stop_reason = "model_context_window_exceeded"; break;
+            case ServerRoundsEnd::OutputLimit:
+                state.stop_reason    = "max_tokens";
+                state.settled_finish = infernix::FinishReason::OutputLimit;
+                break;
+            case ServerRoundsEnd::ContextWindow:
+                state.stop_reason    = "model_context_window_exceeded";
+                state.settled_finish = infernix::FinishReason::ContextCapacity;
+                break;
             }
         }
     } protocol{.state = state, .on_segment = on_segment, .identify = identify};
@@ -264,7 +274,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             return;
         }
         const GenerationOutcome totals = state->totals();
-        lifecycle->done(totals);
+        lifecycle->done(state->settled_totals());
         if (totals.finish_reason == infernix::FinishReason::Cancelled) {
             // A message cannot carry a cancelled generation (the client left, or the server is stopping): the
             // cancellation error the server gives elsewhere, not a render failure counted as internal. A cancellation
@@ -385,7 +395,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 }
 
                 const GenerationOutcome totals = state->totals();
-                if (!record_stream_generation(*lifecycle, totals, stream->cancelled, stop_requested_.load())) { return false; }
+                if (!record_stream_generation(*lifecycle, state->settled_totals(), stream->cancelled,
+                                              stop_requested_.load())) {
+                    return false;
+                }
                 std::vector<std::string> terminal;
                 try {
                     terminal = encoder->finish(state->final_segment(), totals, state->stop_reason);

@@ -49,6 +49,17 @@ int check(bool condition, const std::string& message) {
 // How each continuation is answered.
 enum class Continuation { Prepare, ContextFull, Refuse };
 
+// The finish reason the server's telemetry recorded for its latest request (the /metrics JSON's last row): RX-706
+// requires the response's settled reason, not the last generation's own.
+std::string last_logged_finish(const test::LoopbackServer& server) {
+    httplib::Client client("127.0.0.1", server.port());
+    const httplib::Result metrics = client.Get("/metrics?format=json");
+    const Json body = metrics ? Json::parse(metrics->body, nullptr, false) : Json();
+    if (!body.is_object() || !body.contains("requests") || body["requests"].empty()) { return "<none>"; }
+    return body["requests"].back().value("finish", "<missing>");
+}
+
+
 class ScriptedBackend final : public test::LoopbackBackend {
 public:
     ScriptedBackend() : LoopbackBackend(kModel) {}
@@ -334,6 +345,9 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
     answer = request("no_tokens_left", anthropic_body(20));
     failures += check(answer["stop_reason"] == "max_tokens" && backend.runs() == 1 && backend.continuations() == 0,
                       "anthropic: no output tokens left " + answer.dump());
+    failures += check(last_logged_finish(server) == "output_limit",
+                      "RX-706: anthropic: telemetry records the output limit the response ended on, got " +
+                          last_logged_finish(server));
 
     // The continuation is over the context.
     backend.script([](int) { return generation({kAnthropicSearch}); }, Continuation::ContextFull);
@@ -341,6 +355,9 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
     failures += check(answer["stop_reason"] == "model_context_window_exceeded" && backend.runs() == 1 &&
                           backend.continuations() == 1,
                       "anthropic: a continuation over the context " + answer.dump());
+    failures += check(last_logged_finish(server) == "context_capacity",
+                      "RX-706: anthropic: telemetry records the context window the response ended on, got " +
+                          last_logged_finish(server));
 
     // Any other refusal of the continuation fails the request.
     backend.script([](int) { return generation({kAnthropicSearch}); }, Continuation::Refuse);
@@ -452,11 +469,15 @@ int test_responses(ScriptedBackend& backend, const test::LoopbackServer& server)
     answer = request("no_tokens_left", responses_body(20));
     failures += check(answer["status"] == "incomplete" && backend.runs() == 1 && backend.continuations() == 0,
                       "responses: no output tokens left " + answer.dump());
+    failures += check(last_logged_finish(server) == "output_limit",
+                      "RX-706: responses: telemetry records the output limit, got " + last_logged_finish(server));
 
     backend.script([](int) { return generation({kResponsesSearch}); }, Continuation::ContextFull);
     answer = request("context_full", responses_body());
     failures += check(answer["status"] == "incomplete" && backend.runs() == 1 && backend.continuations() == 1,
                       "responses: a continuation over the context " + answer.dump());
+    failures += check(last_logged_finish(server) == "context_capacity",
+                      "RX-706: responses: telemetry records the context window, got " + last_logged_finish(server));
 
     backend.script([](int) { return generation({kResponsesSearch}); }, Continuation::Refuse);
     answer = request("continuation_refused", responses_body(), 400);
