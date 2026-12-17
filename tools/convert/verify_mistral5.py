@@ -77,6 +77,15 @@ _BLOCK = {
     "moe/shared/up": (_FFN, "shared_experts.w1.weight"), "moe/shared/down": (_FFN, "shared_experts.w2.weight"),
 }
 _Q8_AT_LOAD = re.compile(r"text/output_head|text/blocks/\d+/(gdp/(query|key|value|gate|output)|moe/latent_(down|up))")
+# The MTP drafter: its own stem and norms, and one layer stored as mtp_layers.0 with a trunk block's names.
+_MTP_TOP = {"mtp/embedding_norm": "mtp_norm_e.weight", "mtp/hidden_norm": "mtp_norm_h.weight",
+            "mtp/stem": "mtp_linear.weight", "mtp/final_norm": "mtp_norm.weight"}
+_MTP_LAYER = {name for name in _BLOCK if name.startswith(("attention/", "moe/")) and name != "moe/reader"} | {
+    "attention_norm", "ffn_norm"}
+# Drafting forms (design §6.1): the router and the indexer's head weights stay BF16; the other projections Q8; the
+# routed experts Q2.
+_MTP_BF16 = {"mtp/moe/router", "mtp/attention/indexer/weights"}
+_MTP_PROJECTIONS, _MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
 
 
 class _Checkpoint:
@@ -126,6 +135,15 @@ def _layers(pattern: str) -> list[tuple[int, int | None, str | None]]:
 def _source(name: str, layers) -> str:
     if name in _TOP:
         return _TOP[name]
+    if name in _MTP_TOP:
+        return _MTP_TOP[name]
+    if name.startswith("mtp/"):
+        match = re.fullmatch(r"mtp/moe/experts/(\d+)/(up|down)", name)
+        if match:
+            return f"mtp_layers.0.experts.{match.group(1)}.{'w1' if match.group(2) == 'up' else 'w2'}."
+        if name.removeprefix("mtp/") not in _MTP_LAYER:
+            raise AssertionError(f"{name}: no checkpoint source is known")
+        return "mtp_layers.0." + _BLOCK[name.removeprefix("mtp/")][1]
     match = re.fullmatch(r"text/blocks/(\d+)/(.+)", name)
     if not match or match.group(2) not in _BLOCK:
         raise AssertionError(f"{name}: no checkpoint source is known")
@@ -176,10 +194,32 @@ def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, 
             raise AssertionError(f"{name}: {key} differs from the checkpoint's {x}*.{matrix}.{leaf}")
 
 
+def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, source: str) -> None:
+    """An MTP matrix stored in its drafting form: the format the design gives it and the matrix's logical shape. Its
+    values come from the grouped encoders, which their own tests qualify; their checkpoint words are consumed here."""
+    expected = _MTP_EXPERTS if name.startswith("mtp/moe/experts/") else _MTP_PROJECTIONS
+    formats = {artifact.object(p["object"]).format for p in binding.get("parts", [binding])}
+    if formats != {expected}:
+        raise AssertionError(f"{name}: stored as {sorted(formats)}; its drafting form is {expected}")
+    if source.endswith("."):  # an expert matrix: [N, K/2] codes
+        rows, half = ck.info(source + "weight")["shape"]
+        shape, words = [rows, 2 * half], (source + "weight", source + "weight_scale")
+    else:
+        shape, words = ck.info(source)["shape"], (source, source.removesuffix(".weight") + ".qscale_weight")
+    if "object" in binding and list(artifact.object(binding["object"]).shape) != list(shape):
+        raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {shape}")
+    ck.used.update(word for word in words if word in ck.header)
+
+
 def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
-    counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0}
+    counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0, "mtp_a16": 0}
     for use in artifact.directory.uses:
         name = use["parameter"]
+        if name.startswith("mtp/"):  # a drafter reads 16-bit activations and declares no load form
+            if use.get("activation_policy", "A16Only") != "A16Only" or "load_forms" in use or "auxiliaries" in use:
+                raise AssertionError(f"{name}: an MTP Use is A16Only with no load form")
+            counts["mtp_a16"] += 1
+            continue
         if name.endswith("/moe/experts"):
             if use.get("activation_policy") != "AllowA8" or "load_forms" in use:
                 raise AssertionError(f"{name}: an expert bank's Use permits A8 and declares no load form")
@@ -232,6 +272,12 @@ def verify(model: Path, artifact_path: Path) -> dict:
                 counts["mxfp4_banks"] += 1
                 continue
             source = _source(name, layers)
+            # Every MTP matrix (rank 2: the projections, all but the BF16 two) and expert is stored in a drafting form.
+            if name.startswith("mtp/") and name not in _MTP_BF16 and (
+                    name.startswith("mtp/moe/experts/") or len(ck.info(source)["shape"]) == 2):
+                _verify_drafting_form(artifact, name, binding, ck, source)
+                counts["mtp_drafting"] = counts.get("mtp_drafting", 0) + 1
+                continue
             info = ck.info(source)
             _check_geometry(artifact, name, binding, info)
             if _bound(artifact, binding) != _bytes(ck.get(source)):

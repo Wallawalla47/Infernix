@@ -18,17 +18,21 @@ from typing import Mapping
 import torch
 
 from tools.artifact.codecs.mxfp4_expert import (
+    GROUP,
+    decode_mxfp4,
     encode_mxfp4_expert_records,
     require_row_spread,
     validate_mxfp4_words,
 )
 from tools.artifact.layouts import mxfp4_expert_geometry
 
-from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod
+from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod, grouped_absmax, grouped_mse
 from .model import Model, Parameter
+from .sources.logical import LogicalSource
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 ARCHITECTURE = "Mistral5ForCausalLM"
+MTP_ARCHITECTURE = "Mistral5MTP"
 PARAMS = "params.json"
 TOKENIZER = "tekken.json"
 MIXERS = {"M": "gdp", "*": "sparse_mqa"}
@@ -198,6 +202,56 @@ class Entry:
     qscale: str | None = None
 
 
+class _Entries:
+    """Collects entries and packing groups. A group is best effort: members the recipe gives different formats are
+    stored apart (recipe.py)."""
+
+    def __init__(self):
+        self.entries: list[Entry] = []
+        self.groups: list[tuple[str, ...]] = []
+
+    def add(self, name, tensor, shape, *, dtype="BF16", inputs=(), scaled=False) -> str:
+        self.entries.append(Entry(name, tensor, tuple(shape), dtype, tuple(inputs),
+                                  tensor.replace(".weight", ".qscale_weight") if scaled else None))
+        return name
+
+    def sparse_mqa(self, a: str, sa: str, x: str, params: Mapping, dsa: Mapping) -> None:
+        """A sparse-MQA mixer ``a`` (``attention/`` with ``indexer/``) stored under ``sa``, reading input ``x``."""
+        add, h, heads, head_dim = self.add, params["dim"], params["n_heads"], params["head_dim"]
+        self.groups.append((add(a + "query", sa + "wq.weight", (heads * head_dim, h), inputs=(x,), scaled=True),
+                            add(a + "key", sa + "wk.weight", (head_dim, h), inputs=(x,), scaled=True),
+                            add(a + "value", sa + "wv.weight", (head_dim, h), inputs=(x,), scaled=True)))
+        add(a + "output", sa + "wo.weight", (h, heads * head_dim), inputs=(a + "attended",), scaled=True)
+        i, si = a + "indexer/", sa + "indexer."
+        add(i + "query_norm", si + "q_input_norm.weight", (h,))
+        add(i + "query_norm_bias", si + "q_input_norm.bias", (h,))
+        add(i + "query", si + "wq_b.weight", (dsa["n_heads"] * dsa["head_dim"], h), inputs=(i + "query_input",),
+            scaled=True)
+        self.groups.append((add(i + "key", si + "wk.weight", (dsa["head_dim"], h), inputs=(x,)),
+                            add(i + "weights", si + "weights_proj.weight", (dsa["n_heads"], h), inputs=(x,))))
+        add(i + "key_norm", si + "k_norm.weight", (dsa["head_dim"],))
+        add(i + "key_norm_bias", si + "k_norm.bias", (dsa["head_dim"],))
+
+    def moe(self, p: str, f: str, params: Mapping, *, streams: int | None) -> None:
+        """A shortcut MoE ``p + "moe/"`` stored under ``f`` (its routed experts excepted); ``streams`` gives the trunk's
+        shortcut reader logits (the MTP layer has none)."""
+        add, h, moe = self.add, params["dim"], params["moe"]
+        m, xs, latent = p + "moe/", p + "moe/input", moe["expert_latent_dim"]
+        add(m + "pre_norm", f + "shortcut_moe_pre_norm.weight", (h,))
+        if streams is not None:
+            add(m + "reader", f + "shortcut_moe_reader.read_logit", (streams,))
+        self.groups.append((add(m + "router", f + "gate.weight", (moe["num_experts"], h), inputs=(xs,)),
+                            add(m + "latent_down", f + "routed_expert_down_proj.weight", (latent, h), inputs=(xs,))))
+        add(m + "router_bias", f + "router_biases", (moe["num_experts"],), dtype="F32")
+        add(m + "latent_norm", f + "routed_expert_norm.weight", (latent,))
+        add(m + "latent_up", f + "routed_expert_up_proj.weight", (h, latent), inputs=(m + "combined",))
+        sh = m + "shared/"
+        add(sh + "up", f + "shared_experts.w1.weight", (moe["expert_hidden_dim"], h), inputs=(p + "ffn_input",),
+            scaled=True)
+        add(sh + "down", f + "shared_experts.w2.weight", (h, moe["expert_hidden_dim"]), inputs=(sh + "activated",),
+            scaled=True)
+
+
 def text_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
     """The text component's logical parameters and packing groups (design §3.1, §5.2, §9.3-§9.7): per block b,
     ``text/blocks/{b}/`` then the mixer (``gdp/`` or ``attention/`` with ``indexer/``) and the FFN (``moe/`` with
@@ -205,16 +259,10 @@ def text_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
     The routed experts are not entries: build_model adds their bank."""
 
     h, vocab = params["dim"], params["vocab_size"]
-    heads, head_dim = params["n_heads"], params["head_dim"]
-    dsa, moe, gdp = params["dsa"], params["moe"], params["gdp"]
+    gdp = params["gdp"]
     streams = params["residual"]["wide_residual"]["num_residuals"]
-    entries: list[Entry] = []
-    groups: list[tuple[str, ...]] = []
-
-    def add(name, tensor, shape, *, dtype="BF16", inputs=(), scaled=False):
-        entries.append(Entry(name, tensor, tuple(shape), dtype, tuple(inputs),
-                             tensor.replace(".weight", ".qscale_weight") if scaled else None))
-        return name
+    collected = _Entries()
+    add, groups = collected.add, collected.groups
 
     def connection(prefix, source, write: bool):
         add(prefix + "read", source + "reader.read_logit", (streams,))
@@ -251,20 +299,7 @@ def text_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
             add(g + "dt_bias", sa + "decay.dt_bias", (gdp["n_v_heads"],))
             add(g + "output_norm", sa + "o_norm.weight", (gate_rows,))
         else:
-            a, sa = p + "attention/", s + "attention."
-            groups.append((add(a + "query", sa + "wq.weight", (heads * head_dim, h), inputs=(x,), scaled=True),
-                           add(a + "key", sa + "wk.weight", (head_dim, h), inputs=(x,), scaled=True),
-                           add(a + "value", sa + "wv.weight", (head_dim, h), inputs=(x,), scaled=True)))
-            add(a + "output", sa + "wo.weight", (h, heads * head_dim), inputs=(a + "attended",), scaled=True)
-            i, si = a + "indexer/", sa + "indexer."
-            add(i + "query_norm", si + "q_input_norm.weight", (h,))
-            add(i + "query_norm_bias", si + "q_input_norm.bias", (h,))
-            add(i + "query", si + "wq_b.weight", (dsa["n_heads"] * dsa["head_dim"], h), inputs=(i + "query_input",),
-                scaled=True)
-            groups.append((add(i + "key", si + "wk.weight", (dsa["head_dim"], h), inputs=(x,)),
-                           add(i + "weights", si + "weights_proj.weight", (dsa["n_heads"], h), inputs=(x,))))
-            add(i + "key_norm", si + "k_norm.weight", (dsa["head_dim"],))
-            add(i + "key_norm_bias", si + "k_norm.bias", (dsa["head_dim"],))
+            collected.sparse_mqa(p + "attention/", s + "attention.", x, params, params["dsa"])
         if block.ffn is None:
             continue
         f = f"layers.{block.ffn_position}."
@@ -275,20 +310,28 @@ def text_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
             add(d + "up", f + "ffn.ffn.w1.weight", (params["hidden_dim"], h), inputs=(y,), scaled=True)
             add(d + "down", f + "ffn.ffn.w2.weight", (h, params["hidden_dim"]), inputs=(d + "activated",), scaled=True)
             continue
-        m, xs, latent = p + "moe/", p + "moe/input", moe["expert_latent_dim"]
-        add(m + "pre_norm", f + "shortcut_moe_pre_norm.weight", (h,))
-        add(m + "reader", f + "shortcut_moe_reader.read_logit", (streams,))
-        groups.append((add(m + "router", f + "gate.weight", (moe["num_experts"], h), inputs=(xs,)),
-                       add(m + "latent_down", f + "routed_expert_down_proj.weight", (latent, h), inputs=(xs,))))
-        add(m + "router_bias", f + "router_biases", (moe["num_experts"],), dtype="F32")
-        add(m + "latent_norm", f + "routed_expert_norm.weight", (latent,))
-        add(m + "latent_up", f + "routed_expert_up_proj.weight", (h, latent), inputs=(m + "combined",))
-        sh = m + "shared/"
-        add(sh + "up", f + "shared_experts.w1.weight", (moe["expert_hidden_dim"], h), inputs=(p + "ffn_input",),
-            scaled=True)
-        add(sh + "down", f + "shared_experts.w2.weight", (h, moe["expert_hidden_dim"]), inputs=(sh + "activated",),
-            scaled=True)
-    return entries, groups
+        collected.moe(p, f, params, streams=streams)
+    return collected.entries, collected.groups
+
+
+def mtp_entries(params: Mapping) -> tuple[list[Entry], list[tuple[str, ...]]]:
+    """The MTP drafter's logical parameters (design §9.12): the stem ``mtp/stem`` [dim, 2 dim] reads the normed
+    embedding then the normed hidden state (``embedding_norm``, ``hidden_norm``), one sparse-MQA layer with its own
+    indexer and a shortcut MoE (as a trunk block, without residual connections), and ``final_norm``. Its routed
+    experts are per-expert entries added by build_model; the head is the trunk's."""
+
+    h = params["dim"]
+    collected = _Entries()
+    add, p, s = collected.add, "mtp/", "mtp_layers.0."
+    add(p + "embedding_norm", "mtp_norm_e.weight", (h,))
+    add(p + "hidden_norm", "mtp_norm_h.weight", (h,))
+    add(p + "stem", "mtp_linear.weight", (h, 2 * h), inputs=(p + "stem_input",), scaled=True)
+    add(p + "attention_norm", s + "attention_norm.weight", (h,))
+    collected.sparse_mqa(p + "attention/", s + "attention.", p + "mixer_input", params, params["mtp"]["dsa"])
+    add(p + "ffn_norm", s + "ffn_norm.weight", (h,))
+    collected.moe(p, s, params, streams=None)
+    add(p + "final_norm", "mtp_norm.weight", (h,))
+    return collected.entries, collected.groups
 
 
 # ---------------------------------------------------------------------------- routed expert banks
@@ -382,11 +425,11 @@ def expert_shape(params: Mapping) -> tuple[int, int, int]:
 
 
 def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",)) -> Model:
-    """The logical text model of a consolidated Mistral 5 checkpoint (``params.json``, ``tekken.json``, shards).
-    The MTP drafter and the vision tower are later components (design §6.1)."""
+    """The logical model of a consolidated Mistral 5 checkpoint (``params.json``, ``tekken.json``, shards): the text
+    component and, with ``mtp``, the MTP drafter. The vision tower is a later component (design §6.1)."""
 
-    if tuple(components) != ("text",):
-        raise ValueError("Mistral 5: only the text component converts so far (mtp and vision are not built yet)")
+    if tuple(components) not in (("text",), ("text", "mtp")):
+        raise ValueError("Mistral 5 converts --components text or text,mtp so far (the vision tower is not built yet)")
     root = Path(base.root)
     params = read_params(root)
     config = text_config(params)
@@ -413,7 +456,59 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
         model.add(Parameter(name, shape, bank, None, (f"text/blocks/{block.index}/moe/latent_input",),
                             "mxfp4_e2m1_g32_e8m0", residency="text"))
     model.packing_groups = groups
+    if "mtp" in components:
+        _add_mtp(model, base, params)
     return model
+
+
+def mxfp4_matrix_values(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> LogicalSource:
+    """The exact values (binary64) of one MXFP4 matrix, ``{prefix}weight`` U8 [N, K/2] with ``{prefix}weight_scale``
+    U8 [N, K/32]: the MTP experts, which the drafter recipe re-quantizes from them. A read decodes only its rows."""
+
+    n, k = shape
+    for leaf, columns in (("weight", k // 2), ("weight_scale", k // GROUP)):
+        info = store.describe(prefix + leaf)
+        if info.dtype != "U8" or tuple(info.shape) != (n, columns):
+            raise ValueError(f"{prefix}{leaf}: expected U8 [{n}, {columns}], got {info.dtype} {list(info.shape)}")
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return torch.empty(0, dtype=torch.float64)
+        first, last = begin // k, -(-end // k)
+        codes = store.read_flat(prefix + "weight", first * (k // 2), last * (k // 2)).reshape(last - first, k // 2)
+        scales = store.read_flat(prefix + "weight_scale", first * (k // GROUP), last * (k // GROUP)).reshape(
+            last - first, k // GROUP)
+        validate_mxfp4_words(codes, scales, prefix)
+        flat = decode_mxfp4(codes, scales).reshape(-1)
+        start = begin - first * k
+        return flat[start:start + end - begin]
+
+    return LogicalSource((n, k), f"{store.path}:{prefix}*", read)
+
+
+def _add_mtp(model: Model, base: SafetensorsSource, params: Mapping) -> None:
+    """The MTP drafter (design §6.1, §9.12): its dense parameters as stored, and its routed experts per expert as the
+    row ranges of two parents (every up, then every down), read through their exact values."""
+
+    model.components["mtp"] = {"config": {"architectures": [MTP_ARCHITECTURE]}, "target": "text"}
+    entries, groups = mtp_entries(params)
+    for entry in entries:
+        info = base.describe(entry.tensor)
+        if tuple(info.shape) != entry.shape or info.dtype != entry.dtype:
+            raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(entry.shape)}, got {info.dtype} "
+                             f"{list(info.shape)}")
+        model.add(Parameter(entry.name, entry.shape, tensor_source(base, entry.tensor, entry.shape), None,
+                            entry.inputs, "fp32" if entry.dtype == "F32" else "bf16", residency="mtp"))
+    e, h, i = expert_shape(params)
+    ups, downs = [], []
+    for expert in range(e):
+        ep, leaf = f"mtp/moe/experts/{expert}/", f"mtp_layers.0.experts.{expert}."
+        for role, matrix, shape, source_input in (("up", "w1", (i, h), "mtp/moe/latent_input"),
+                                                  ("down", "w2", (h, i), f"mtp/moe/experts/{expert}/activated")):
+            model.add(Parameter(ep + role, shape, mxfp4_matrix_values(base, f"{leaf}{matrix}.", shape), None,
+                                (source_input,), "bf16", residency="mtp"))
+            (ups if role == "up" else downs).append(ep + role)
+    model.packing_groups.extend(groups + [tuple(ups), tuple(downs)])
 
 
 # ---------------------------------------------------------------------------- recipe helpers
@@ -459,3 +554,24 @@ def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
             recipe.assign(name, format="mxfp4_e2m1_g32_e8m0", layout="mxfp4_expert_rg16_v1",
                           method=import_mxfp4_bank, activation_policy="AllowA8")
             recipe.group(name, shape=parameter.shape)
+
+
+# The MTP projections kept BF16 for drafting: the router (as every Infernix drafter keeps it) and the indexer's 4-row
+# head weights (design §6.1).
+_MTP_BF16 = ("mtp/moe/router", "mtp/attention/indexer/weights")
+MTP_PROJECTIONS, MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
+
+
+def assign_mtp(model: Model, recipe, *, projections: str = MTP_PROJECTIONS, experts: str = MTP_EXPERTS) -> None:
+    """The MTP drafter's drafting forms (design §6.1, §9.12; the owner's starting forms of 2026-12-17): its projections
+    ``projections`` (``grouped_absmax``) and its routed experts ``experts`` with MSE-chosen group scales
+    (``grouped_mse``) over their exact MXFP4 values, so the block is stored only in these forms. The drafter only
+    proposes tokens the main model verifies, so these forms change acceptance, never output; the pre-upload trial
+    (§9.12) chooses the published ones."""
+    for name, parameter in model.parameters.items():
+        if not name.startswith("mtp/") or not parameter.inputs or name in _MTP_BF16:
+            continue
+        if name.startswith("mtp/moe/experts/"):
+            recipe.assign(name, format=experts, method=grouped_mse)
+        else:
+            recipe.assign(name, format=projections, method=grouped_absmax)

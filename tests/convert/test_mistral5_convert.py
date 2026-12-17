@@ -17,7 +17,9 @@ from safetensors.torch import save_file
 from tools.artifact.codecs.mxfp4_expert import decode_mxfp4_expert_bank_words
 from tools.artifact.reader import Artifact
 from tools.convert.__main__ import main
-from tools.convert.mistral5 import expert_shape, text_entries, validate_params
+from tools.artifact.codecs.mxfp4_expert import decode_mxfp4
+from tools.convert.mistral5 import expert_shape, mtp_entries, mxfp4_matrix_values, text_entries, validate_params
+from tools.convert.sources.safetensors import SafetensorsSource
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "mistral5" / "params.json"
 PATTERN = "M-*EME"  # GDP + dense FFN, sparse MQA + MoE, GDP + MoE
@@ -28,8 +30,10 @@ def _params() -> dict:
     p.update(dim=64, head_dim=32, hidden_dim=128, n_heads=2, vocab_size=64, hybrid_layer_pattern=PATTERN,
              n_layers=len(PATTERN))
     p["dsa"].update(n_heads=2, head_dim=32, sharing=",".join("full" if c == "*" else "off" for c in PATTERN))
-    p["moe"].update(num_experts=4, num_experts_per_tok=2, expert_hidden_dim=64, expert_latent_dim=32)
+    # The latent width is a whole q2_g64_fp16 group: the MTP experts' drafting form needs K in groups of 64.
+    p["moe"].update(num_experts=4, num_experts_per_tok=2, expert_hidden_dim=64, expert_latent_dim=64)
     p["gdp"].update(n_qk_heads=2, n_v_heads=2, qk_head_dim=32, v_head_dim=32)
+    p["mtp"]["dsa"].update(n_heads=2, head_dim=32)
     validate_params(p)
     return p
 
@@ -38,7 +42,7 @@ def _checkpoint(root: Path, *, scale=None) -> dict:
     params = _params()
     g = torch.Generator().manual_seed(11)
     tensors = {}
-    entries, _ = text_entries(params)
+    entries = text_entries(params)[0] + mtp_entries(params)[0]
     for entry in entries:
         dtype = torch.float32 if entry.dtype == "F32" else torch.bfloat16
         tensors[entry.tensor] = torch.randn(entry.shape, generator=g).to(dtype)
@@ -46,16 +50,15 @@ def _checkpoint(root: Path, *, scale=None) -> dict:
             exponents = torch.randint(-9, -5, (entry.shape[0], entry.shape[1] // 32), generator=g)
             tensors[entry.qscale] = torch.ldexp(torch.ones(exponents.shape), exponents).to(torch.float32)
     e, h, i = expert_shape(params)
-    for block in validate_params(params):
-        if block.ffn == "moe":
-            for expert in range(e):
-                for matrix, rows, k in (("w1", i, h), ("w2", h, i)):
-                    prefix = f"layers.{block.ffn_position}.experts.{expert}.{matrix}."
-                    tensors[prefix + "weight"] = torch.randint(0, 256, (rows, k // 2), generator=g, dtype=torch.uint8)
-                    tensors[prefix + "weight_scale"] = torch.randint(110, 125, (rows, k // 32), generator=g,
-                                                                     dtype=torch.uint8)
-    # Tensors of components not converted yet (the MTP drafter, the vision tower).
-    tensors["mtp_norm.weight"] = torch.ones(64, dtype=torch.bfloat16)
+    banks = [f"layers.{b.ffn_position}.experts." for b in validate_params(params) if b.ffn == "moe"]
+    for bank in banks + ["mtp_layers.0.experts."]:
+        for expert in range(e):
+            for matrix, rows, k in (("w1", i, h), ("w2", h, i)):
+                prefix = f"{bank}{expert}.{matrix}."
+                tensors[prefix + "weight"] = torch.randint(0, 256, (rows, k // 2), generator=g, dtype=torch.uint8)
+                tensors[prefix + "weight_scale"] = torch.randint(110, 125, (rows, k // 32), generator=g,
+                                                                 dtype=torch.uint8)
+    # A tensor of a component not converted yet (the vision tower).
     tensors["vision_encoder.ln_pre.weight"] = torch.ones(16, dtype=torch.bfloat16)
     if scale is not None:
         scale(tensors)
@@ -87,10 +90,11 @@ def _words(tensor: torch.Tensor) -> bytes:
     return tensor.contiguous().view(torch.uint8).numpy().tobytes()
 
 
-def _convert(tmp_path, **kwargs):
+def _convert(tmp_path, components="text", **kwargs):
     tensors = _checkpoint(tmp_path / "source", **kwargs)
     out = tmp_path / "tiny.infernix"
-    main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--out", str(out), "--device", "cpu"])
+    main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", components, "--out",
+          str(out), "--device", "cpu"])
     return tensors, out
 
 
@@ -170,7 +174,46 @@ def test_the_independent_verifier_accepts_the_artifact(tmp_path):
     result = verify(tmp_path / "source", out)
     # Two MoEs; scaled: the dense FFN's up|down, q|k|v|o and wq_b, and the two shared experts' up|down.
     assert (result["mxfp4_banks"], result["mxfp8_stored"]) == (2, 2 + 5 + 4)
-    assert result["unconverted"] == {"mtp": 1, "vision": 1}
+    # The MTP's 25 tensors, its 8 scales and 4 experts' codes and scales; the vision tower's one.
+    assert result["unconverted"] == {"mtp": 25 + 8 + 4 * 4, "vision": 1}
+
+
+def test_the_mtp_converts_to_its_drafting_forms(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    tensors, out = _convert(tmp_path, components="text,mtp")
+    result = verify(tmp_path / "source", out)
+    # Q8: stem, q|k|v|o, wq_b, indexer key, latent down|up, shared up|down; Q2: 4 experts' up and down. The router,
+    # the indexer's head weights and the norms are bound as stored.
+    assert result["mtp_drafting"] == 11 + 8 and "mtp" not in result["unconverted"]
+    with Artifact(out) as artifact:
+        directory = artifact.directory
+        assert directory.components["mtp"]["config"] == {"architectures": ["Mistral5MTP"]}
+        formats = {name: {artifact.object(p["object"]).format for p in b.get("parts", [b])}
+                   for name, b in directory.bindings.items() if name.startswith("mtp/")}
+        assert formats["mtp/stem"] == {"q8_g32_fp16"} and formats["mtp/moe/experts/3/down"] == {"q2_g64_fp16"}
+        assert formats["mtp/moe/router"] == {"bf16"} and formats["mtp/attention/indexer/weights"] == {"bf16"}
+        assert _bound(artifact, directory.bindings["mtp/moe/router"]) == _words(tensors["mtp_layers.0.gate.weight"])
+
+
+def test_an_mtp_expert_reads_as_its_exact_values(tmp_path):
+    # Any element range, row-aligned or not, is the FP64 decode of the stored words.
+    tensors = _checkpoint(tmp_path / "source")
+    prefix = "mtp_layers.0.experts.2.w2."
+    with SafetensorsSource(tmp_path / "source") as store:
+        source = mxfp4_matrix_values(store, prefix, (64, 64))
+        whole = decode_mxfp4(tensors[prefix + "weight"], tensors[prefix + "weight_scale"]).reshape(-1)
+        for begin, end in ((0, 4096), (37, 1000), (64, 128), (4000, 4096), (5, 5)):
+            assert torch.equal(source.read_values(begin, end), whole[begin:end])
+
+
+def test_the_verifier_refuses_a_changed_mtp_router(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path, components="text,mtp")
+    _rewrite(tmp_path / "source", lambda t: _bump(t, "mtp_layers.0.gate.weight"))
+    with pytest.raises(AssertionError, match="differ"):
+        verify(tmp_path / "source", out)
 
 
 def _rewrite(source, change):
