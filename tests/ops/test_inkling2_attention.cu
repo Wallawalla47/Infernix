@@ -16,7 +16,8 @@
 //     final q and r and the rings bit for bit; FP64 stage by stage (k and v within half a BF16 ulp plus the inner conv
 //     rounding's ulp, q and r likewise);
 //   - attention: FP64 scores over the kernel's stored q, r and represented K/V with the bias table at its BF16
-//     boundary (the pinned FP32 fold, itself checked within one BF16 ulp of FP64), FP64 softmax with the sink, the
+//     boundary (the pinned FP32 fold, itself checked against FP64 within one BF16 ulp plus the fold's own error
+//     bound, RD x 2^-24 of the sum of |terms|, which dominates under cancellation), FP64 softmax with the sink, the
 //     output within half a BF16 ulp of FP64 plus sigmoid(gate) times one ulp of the inner BF16 a plus 2^-16 of the
 //     row's largest |v|; ex2.approx makes the bits the kernel's own, so they are pinned by the next check;
 //   - decode against verify: the columns run one at a time, in call order, from the same initial state give the call's
@@ -1121,14 +1122,19 @@ void attention_check(const Problem& p, const Call& call, const Outputs& got, con
                 double bias = 0;
                 if (dist < ik::kRelativeExtent) {
                     float acc = 0;
-                    double b64 = 0;
+                    double b64 = 0, mag = 0;
                     for (int i = 0; i < RD; ++i) {
                         const float pv = f(p.table[std::size_t(i) * ik::kRelativeExtent + dist]);
                         acc            = canon::fma_rn(f(r[i]), pv, acc);
                         b64 += double{f(r[i])} * pv;
+                        mag += std::fabs(double{f(r[i])} * pv);
                     }
                     bias = bf(acc);
-                    bias_tally.ratio(std::fabs(bias - b64) / (ulp_bf16(b64) + 1e-30));
+                    // One BF16 ulp for the final rounding, plus the FP32 fold's own error bound (RD fma roundings of
+                    // at most 2^-24 of the running magnitude): under cancellation the sum is far below its terms and
+                    // one ulp of the result alone is not a bound of the pinned fold.
+                    const double fold = RD * std::ldexp(1.0, -24) * mag;
+                    bias_tally.ratio(std::fabs(bias - b64) / (ulp_bf16(b64) + fold + 1e-30));
                 }
                 score.push_back(dot / std::sqrt(128.0) + bias);
                 vrows.push_back(values.data() + at);
