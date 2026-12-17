@@ -24,14 +24,17 @@ PendingBatch ProgramImpl::decode_dspark(SequenceHandle sequence, std::uint32_t r
         } else {
             drafter_->stage(round);
         }
+        // The full layer's launch width for this anchor's context (0: the whole launch; DFlash2 launches whole).
+        const std::int32_t launch =
+            dflash2_ ? 0 : drafter_->full_launch_splits(std::span<const std::int32_t>(&F, 1));
         CUDA_CHECK(cudaEventRecord(round_events_[0], device_.stream));
         if (o_.use_cuda_graph) {
-            draft_graph(steps).launch(device_.stream);
+            draft_graph(steps, launch).launch(device_.stream);
         } else if (dflash2_) {
             dflash2_->draft(device_.stream);
             dflash2_->download(device_.stream);
         } else {
-            drafter_->draft(steps, device_.stream);
+            drafter_->draft(steps, device_.stream, 1, launch);
             drafter_->download(steps, device_.stream);
         }
         CUDA_CHECK(cudaEventRecord(round_events_[1], device_.stream));

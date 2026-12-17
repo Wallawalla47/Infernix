@@ -216,3 +216,9 @@ set_tests_properties(infernix_inkling2_load_plan_real_test PROPERTIES SKIP_RETUR
 infernix_add_test(infernix_inkling2_constraints_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_constraints_schema.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json)
+
+# DSpark's full-layer launch-width buckets (host only; the default, no switch)
+# against the kernels' own split loop.
+infernix_add_test(infernix_inkling2_draft_buckets_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_buckets.cpp"
+  LIBRARIES infernix_model_loading)

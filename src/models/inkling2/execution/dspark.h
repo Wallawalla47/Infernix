@@ -90,7 +90,11 @@ public:
     void stage(const ops::inkling2::DSparkRound& round) noexcept { host_round_[0] = round; }
     void stage(std::span<const ops::inkling2::DSparkRound> rounds);
     // A round's drafts for the staged rows 0 .. rows: row r's tokens and probabilities [0 .. steps) in its slot.
-    void draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows = 1);
+    // `full_launch_splits`: the full layer's physical split launch width, 0 the whole (draft_buckets.h full_launch_splits of
+    // the staged rows' anchor positions); same bits.
+    void draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows = 1, std::int32_t full_launch_splits = 0);
+    // The full layer's launch width for rounds whose blocks start at `firsts` (0: the whole launch).
+    [[nodiscard]] std::int32_t full_launch_splits(std::span<const std::int32_t> firsts) const noexcept;
     // The drafts copied to pinned memory (after draft, on the same stream): host_tokens(r) / host_probabilities(r).
     void download(std::int32_t steps, cudaStream_t stream, std::int32_t rows = 1);
     [[nodiscard]] const std::int32_t* host_tokens(std::int32_t row = 0) const noexcept {
@@ -103,7 +107,7 @@ public:
 private:
     void project(ops::inkling2::ProjectionArgs& args, cudaStream_t stream) const;
     // The blocks of rows 0 .. blocks - 1 (consecutive rows' workspace slices: one [blocks x 8] buffer each).
-    void draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t stream);
+    void draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t stream, std::int32_t full_launch_splits);
 
     const Parameters& p_;
     const DSparkOperands& d_;

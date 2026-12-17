@@ -171,7 +171,15 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
             drafter_->stage(std::span<const ik::DSparkRound>(rounds.data(), n));
         }
         // The graph first (a first use captures it), so the events time the launch alone; copies alone draft nothing.
-        DecodeGraphExecutable* draft = drafted ? &rows_draft_graph(static_cast<std::int32_t>(n), draft_steps) : nullptr;
+        // DSpark's full layer launches the widest row's active splits (a bucket of them), a graph each.
+        std::int32_t launch = 0;
+        if (drafted && drafter_) {
+            std::array<std::int32_t, kMaximumConcurrency> firsts{};
+            for (std::size_t b = 0; b < n; ++b) { firsts[b] = rounds[b].first; }
+            launch = drafter_->full_launch_splits(std::span<const std::int32_t>(firsts.data(), n));
+        }
+        DecodeGraphExecutable* draft =
+            drafted ? &rows_draft_graph(static_cast<std::int32_t>(n), draft_steps, launch) : nullptr;
         CUDA_CHECK(cudaEventRecord(round_events_[0], device_.stream));
         if (draft != nullptr) { draft->launch(device_.stream); }
         CUDA_CHECK(cudaEventRecord(round_events_[1], device_.stream));
@@ -503,24 +511,27 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                                      timing_since(start), {failures_.data(), n}, {row_counts_.data(), n}, kRowStride);
     }
 
-DecodeGraphExecutable& ProgramImpl::rows_draft_graph(std::int32_t rows, std::int32_t steps) {
+DecodeGraphExecutable& ProgramImpl::rows_draft_graph(std::int32_t rows, std::int32_t steps, std::int32_t launch) {
     if (dflash2_) { steps = DFlash2Drafter::kDrafts; } // its whole block, whatever the round verifies
-    const std::uint64_t key = (1ULL << 63) | (1ULL << 60) | static_cast<std::uint64_t>(rows) << 8 |
-                              static_cast<std::uint32_t>(steps);
+    if (dflash2_) { launch = 0; }                      // the launch width is DSpark's attention
+    const std::uint64_t key = (1ULL << 63) | (1ULL << 60) | static_cast<std::uint64_t>(launch) << 16 |
+                              static_cast<std::uint64_t>(rows) << 8 | static_cast<std::uint32_t>(steps);
     return rows_graph(key, [&] {
         if (dflash2_) {
             dflash2_->draft(device_.stream, rows);
             dflash2_->download(device_.stream, rows);
         } else {
-            drafter_->draft(steps, device_.stream, rows);
+            drafter_->draft(steps, device_.stream, rows, launch);
             drafter_->download(steps, device_.stream, rows);
         }
     });
 }
 
-DecodeGraphExecutable& ProgramImpl::draft_graph(std::int32_t steps) {
+DecodeGraphExecutable& ProgramImpl::draft_graph(std::int32_t steps, std::int32_t launch) {
     if (dflash2_) { steps = DFlash2Drafter::kDrafts; } // its whole block, whatever the round verifies
-    auto found = draft_graphs_.find(steps);
+    if (dflash2_) { launch = 0; }                      // the launch width is DSpark's attention
+    const std::int32_t slot = steps | launch << 8;
+    auto found = draft_graphs_.find(slot);
     if (found == draft_graphs_.end()) {
         DecodeGraphDefinition definition;
         definition.capture(device_.stream, [&] {
@@ -528,13 +539,13 @@ DecodeGraphExecutable& ProgramImpl::draft_graph(std::int32_t steps) {
                 dflash2_->draft(device_.stream);
                 dflash2_->download(device_.stream);
             } else {
-                drafter_->draft(steps, device_.stream);
+                drafter_->draft(steps, device_.stream, 1, launch);
                 drafter_->download(steps, device_.stream);
             }
         });
         DecodeGraphExecutable exec;
-        instantiate_graph(exec, definition, 1ULL << 59 | static_cast<std::uint32_t>(steps));
-        found = draft_graphs_.emplace(steps, std::move(exec)).first;
+        instantiate_graph(exec, definition, 1ULL << 59 | static_cast<std::uint32_t>(slot));
+        found = draft_graphs_.emplace(slot, std::move(exec)).first;
     }
     return found->second;
 }

@@ -12,6 +12,7 @@
 //     within 2^-6 of the oracle's.
 
 #include "infernix/ops/inkling2_dspark.h"
+#include "models/inkling2/execution/draft_buckets.h"
 #include "ops/common/canonical_math.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
@@ -26,6 +27,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <set>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -654,6 +657,82 @@ void attention_bench(bool int8) {
     }
 }
 
+// INFERNIX_DSPARK_BENCH=launch-bf16 | launch-int8: the full layer's attention at 1, 4 and 8 blocks (every block at the same
+// context) in a CUDA graph of 50 launches, whole against the Program's bucket width: the op level of
+// the launch-width buckets. Each row prints the bucket (launch, active splits).
+void launch_width_bench(bool int8) {
+    constexpr int kMaxContext = 8192, kLanes = 8, kGraphLaunches = 50, kRuns = 20;
+    const int splits = ik::dspark_attention_splits(false, kMaxContext);
+    const int stride = (kMaxContext + 8 + 63) / 64;
+    std::vector<std::int32_t> table(static_cast<std::size_t>(kLanes) * stride);
+    for (std::size_t i = 0; i < table.size(); ++i) { table[i] = static_cast<std::int32_t>(i % stride); }
+    std::mt19937 rng(23);
+    const std::size_t words = static_cast<std::size_t>(stride) * 8 * 64 * D;
+    ik::DSparkAttentionArgs a;
+    if (int8) {
+        std::vector<std::uint8_t> codes(words), side(words / D * 4);
+        for (auto& c : codes) { c = static_cast<std::uint8_t>(rng() % 255U); }
+        for (std::size_t i = 0; i < side.size(); i += 2) {
+            const std::uint16_t s = static_cast<__half_raw>(__float2half_rn(0.01F)).x;
+            std::memcpy(side.data() + i, &s, 2);
+        }
+        a.int8 = {upload(codes), upload(codes), upload(side), upload(side)};
+    } else {
+        a.cache_k = upload(random_bf16(words, rng, 1.0));
+        a.cache_v = upload(random_bf16(words, rng, 1.0));
+    }
+    a.q            = upload(random_bf16(static_cast<std::size_t>(kLanes) * 8 * 24 * D, rng, 0.35));
+    a.table        = upload(table);
+    a.table_stride = stride;
+    a.splits       = splits;
+    a.q_stride = a.out_stride = 8LL * 24 * D;
+    a.scratch_stride          = static_cast<std::int64_t>(ik::dspark_attention_scratch_bytes(splits) / 4);
+    a.scratch = zeros<float>(static_cast<std::size_t>(a.scratch_stride) * kLanes);
+    a.out     = zeros<std::uint16_t>(static_cast<std::size_t>(kLanes) * 8 * 24 * D);
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "stream");
+    cudaEvent_t start = nullptr, stop = nullptr;
+    cuda_check(cudaEventCreate(&start), "event");
+    cuda_check(cudaEventCreate(&stop), "event");
+    for (const int blocks : {1, 4, 8}) {
+        a.blocks = blocks;
+        for (const int first : {1000, 1500, 2000, 2500, 3000, 3500, 4000, 5000}) {
+            std::vector<ik::DSparkRound> round;
+            for (int b = 0; b < blocks; ++b) { round.push_back({first, 0, b}); }
+            ik::DSparkRound* d_round = upload(round);
+            a.round                  = d_round;
+            const std::vector<std::int32_t> anchors(static_cast<std::size_t>(blocks), first);
+            const int bucket = infernix::models::inkling2::full_launch_splits(
+                std::span<const std::int32_t>(anchors.data(), anchors.size()), splits);
+            const std::set<int> widths{0, bucket};
+            std::printf("bench: launch width (%s) %d blocks at F = %d, %d active splits of %d, bucket %d:", int8 ? "INT8" : "BF16",
+                        blocks, first, ik::dspark_active_splits(first + 8, splits), splits, bucket == 0 ? splits : bucket);
+            for (const int width : widths) {
+                cudaGraph_t graph       = nullptr;
+                cudaGraphExec_t exec    = nullptr;
+                cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "capture");
+                for (int i = 0; i < kGraphLaunches; ++i) { ik::dspark_attention(a, stream, width); }
+                cuda_check(cudaStreamEndCapture(stream, &graph), "capture end");
+                cuda_check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+                for (int i = 0; i < 3; ++i) { cuda_check(cudaGraphLaunch(exec, stream), "launch"); }
+                cuda_check(cudaStreamSynchronize(stream), "sync");
+                cuda_check(cudaEventRecord(start, stream), "event");
+                for (int i = 0; i < kRuns; ++i) { cuda_check(cudaGraphLaunch(exec, stream), "launch"); }
+                cuda_check(cudaEventRecord(stop, stream), "event");
+                cuda_check(cudaEventSynchronize(stop), "event");
+                float ms = 0;
+                cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
+                std::printf(" %s%d %.2f us", width == 0 ? "whole " : "w", width == 0 ? splits : width,
+                            ms * 1e3F / (kRuns * kGraphLaunches));
+                cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
+            }
+            std::printf("\n");
+            cudaFree(d_round);
+        }
+    }
+    cudaStreamDestroy(stream);
+}
+
 // ---------------------------------------------------------------------------- add_norm, swiglu
 
 void add_norm_case() {
@@ -1111,11 +1190,103 @@ void gather_case() {
     cudaFree(d_features), cudaFree(d_positions), cudaFree(d_words), cudaFree(d_out), cudaFree(d_out_position);
 }
 
+// The full layer's physical launch width (dspark_attention's launch_splits; the Program's buckets): a launch of
+// the active splits' count (or a bucket above it) gives the whole launch's output bit for bit, BF16 and INT8, at anchors
+// around each bucket's edge and the non-monotonic step (5,376 keys: 42 active splits, 5,377: 34). A launch that drops an
+// active split must differ (the check cannot pass vacuously). Two blocks in one launch (the rounds of several rows)
+// take the width of the block with the most active splits.
+void launch_width_case(bool int8, std::vector<int> firsts) {
+    constexpr int kMaxContext = 8192;
+    std::mt19937 rng(static_cast<unsigned>(90 + firsts[0]));
+    const int splits = ik::dspark_attention_splits(false, kMaxContext);
+    const int blocks = static_cast<int>(firsts.size());
+    const int stride = (kMaxContext + 8 + 63) / 64, pages = stride + 3;
+    std::vector<std::int32_t> table(static_cast<std::size_t>(stride));
+    for (std::size_t i = 0; i < table.size(); ++i) { table[i] = static_cast<std::int32_t>(i); }
+    std::shuffle(table.begin(), table.end(), rng);
+    const std::size_t rows = static_cast<std::size_t>(pages) * 8 * 64;
+    ik::DSparkAttentionArgs a;
+    std::vector<std::uint16_t> k, v;
+    std::vector<std::uint8_t> codes_k, codes_v, side_k, side_v;
+    if (int8) {
+        codes_k.resize(rows * D), codes_v.resize(rows * D), side_k.resize(rows * 4), side_v.resize(rows * 4);
+        for (auto& c : codes_k) { c = static_cast<std::uint8_t>(rng() % 255 - 127); }
+        for (auto& c : codes_v) { c = static_cast<std::uint8_t>(rng() % 255 - 127); }
+        for (std::size_t i = 0; i < rows * 2; ++i) {
+            const std::uint16_t s = 0x1C00 + static_cast<std::uint16_t>(rng() % 64); // FP16 scales near 2^-8
+            std::memcpy(side_k.data() + i * 2, &s, 2);
+            std::memcpy(side_v.data() + i * 2, &s, 2);
+        }
+        a.int8.codes_k = upload(codes_k);
+        a.int8.codes_v = upload(codes_v);
+        a.int8.side_k  = upload(side_k);
+        a.int8.side_v  = upload(side_v);
+    } else {
+        k = random_bf16(rows * D, rng, 1.0);
+        v = random_bf16(rows * D, rng, 1.0);
+        a.cache_k = upload(k);
+        a.cache_v = upload(v);
+    }
+    const auto q = random_bf16(static_cast<std::size_t>(blocks) * 8 * 24 * D, rng, 0.35);
+    a.q            = upload(q);
+    a.table        = upload(table);
+    a.table_stride = stride;
+    a.splits       = splits;
+    std::vector<ik::DSparkRound> round;
+    for (const int f : firsts) { round.push_back({f, 0, 0}); }
+    a.round           = upload(round);
+    a.blocks          = blocks;
+    a.q_stride        = 8LL * 24 * D;
+    a.out_stride      = 8LL * 24 * D;
+    a.scratch_stride  = static_cast<std::int64_t>(ik::dspark_attention_scratch_bytes(splits) / 4);
+    const std::size_t out_words = static_cast<std::size_t>(blocks) * 8 * 24 * D;
+    float* scratch_full = zeros<float>(static_cast<std::size_t>(a.scratch_stride) * blocks);
+    float* scratch_part = zeros<float>(static_cast<std::size_t>(a.scratch_stride) * blocks);
+    std::uint16_t* out_full = zeros<std::uint16_t>(out_words);
+    std::uint16_t* out_part = zeros<std::uint16_t>(out_words);
+    int active = 0;
+    for (const int f : firsts) { active = std::max(active, ik::dspark_active_splits(f + 8, splits)); }
+    a.scratch = scratch_full;
+    a.out     = out_full;
+    ik::dspark_attention(a, nullptr);
+    // The width the Program's bucket rule takes for these blocks; a whole launch (0 from the rule) is the full launch itself.
+    std::vector<std::int32_t> anchors(firsts.begin(), firsts.end());
+    {
+        const int width = infernix::models::inkling2::full_launch_splits(
+            std::span<const std::int32_t>(anchors.data(), anchors.size()), splits);
+        const int rung_launch = width == 0 ? splits : width;
+        a.scratch = scratch_part;
+        a.out     = out_part;
+        ik::dspark_attention(a, nullptr, rung_launch);
+        cuda_check(cudaDeviceSynchronize(), "launch width");
+        const bool same = download(out_full, out_words) == download(out_part, out_words);
+        std::printf("dspark_attention launch width (%s, %d blocks, first %d..: %d active splits, launch %d of %d): %s\n",
+                    int8 ? "INT8" : "BF16", blocks, firsts[0], active, rung_launch, splits, same ? "bit for bit" : "DIFFERS");
+        check(same, "dspark_attention: a narrower launch changed the output");
+    }
+    if (active > 1) { // a launch one short of the active splits drops one: its keys are missing, the output differs
+        float* scratch_short = zeros<float>(static_cast<std::size_t>(a.scratch_stride) * blocks);
+        std::uint16_t* out_short = zeros<std::uint16_t>(out_words);
+        a.scratch = scratch_short;
+        a.out     = out_short;
+        ik::dspark_attention(a, nullptr, active - 1);
+        cuda_check(cudaDeviceSynchronize(), "launch width (short)");
+        check(download(out_full, out_words) != download(out_short, out_words),
+              "dspark_attention: dropping an active split left the output unchanged (the check is vacuous)");
+        cudaFree(scratch_short), cudaFree(out_short);
+    }
+    cudaFree(scratch_full), cudaFree(scratch_part), cudaFree(out_full), cudaFree(out_part);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(inkling2_dspark) {
     if (const char* bench = std::getenv("INFERNIX_DSPARK_BENCH"); bench != nullptr) {
-        attention_bench(std::string(bench) == "int8");
+        if (std::string(bench).rfind("launch-", 0) == 0) {
+            launch_width_bench(std::string(bench) == "launch-int8");
+        } else {
+            attention_bench(std::string(bench) == "int8");
+        }
         return 0;
     }
     mix_case();
@@ -1138,6 +1309,11 @@ INFERNIX_OP_TEST(inkling2_dspark) {
     markov_case(true, true);
     blocks_case();
     gather_case();
+    for (const bool int8 : {false, true}) {
+        for (const int first : {1000, 1272, 1280, 2040, 2296, 4090, 4344, 5368, 5369, 5380, 7000}) { launch_width_case(int8, {first}); }
+        launch_width_case(int8, {5369, 4400}); // 34 and 35 active splits: the wider block, not the further one
+        launch_width_case(int8, {900, 2040, 4090, 5369});
+    }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

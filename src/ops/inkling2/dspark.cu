@@ -229,8 +229,8 @@ __global__ void __launch_bounds__(32) rotate_kernel(const DSparkRotateArgs a) {
 // A KV head's keys [lo, hi) go to at most a.splits splits of whole 32-key tiles, at least kMinSplitKeys each: a long
 // context takes few long CTAs (two an SM for the full layer, so its partials are few to merge) and a short one many
 // short ones. The tiles stream through a two-stage cp.async ring as BF16 (attention_split_kernel).
-constexpr int kMinSplitKeys = 128;
-constexpr int kTileKeys     = 32;
+constexpr int kMinSplitKeys = kDSparkMinSplitKeys; // 128; the host's launch width (dspark_active_splits) follows the same
+constexpr int kTileKeys     = kDSparkTileKeys;     // 32
 constexpr int kGroupRows    = kDSparkBlock * (kDSparkHeads / kDSparkKvHeads); // 24 query rows a KV head
 constexpr int kAttnThreads  = 256;
 constexpr int kPartialWords = kD + 2;     // m, l, acc[128]
@@ -1014,7 +1014,7 @@ std::size_t dspark_attention_scratch_bytes(std::int32_t splits) {
     return static_cast<std::size_t>(kDSparkKvHeads) * splits * kGroupRows * kPartialWords * sizeof(float);
 }
 
-void dspark_attention(const DSparkAttentionArgs& a, cudaStream_t stream) {
+void dspark_attention(const DSparkAttentionArgs& a, cudaStream_t stream, std::int32_t launch_splits) {
     const bool int8 = a.ring <= 0 && a.int8.active();
     if (a.q == nullptr || (!int8 && (a.cache_k == nullptr || a.cache_v == nullptr)) || a.round == nullptr ||
         a.scratch == nullptr || a.out == nullptr || a.splits <= 0 || (a.ring <= 0 && (a.table == nullptr || a.table_stride <= 0))) {
@@ -1045,7 +1045,12 @@ void dspark_attention(const DSparkAttentionArgs& a, cudaStream_t stream) {
         throw std::invalid_argument("inkling2 dspark_attention: blocks need their strides");
     }
     const auto blocks = static_cast<unsigned>(a.blocks);
-    const auto split_config = config(dim3(a.splits, kDSparkKvHeads, blocks), dim3(kAttnThreads), sizeof(AttnSmem), stream);
+    if (launch_splits < 0 || launch_splits > a.splits) {
+        throw std::invalid_argument("inkling2 dspark_attention: a launch width of 1 .. splits");
+    }
+    // The kernels' splits, key ranges and scratch strides stay a.splits's; only the grid narrows (launch_splits 0: whole).
+    const auto launched = static_cast<unsigned>(launch_splits > 0 ? launch_splits : a.splits);
+    const auto split_config = config(dim3(launched, kDSparkKvHeads, blocks), dim3(kAttnThreads), sizeof(AttnSmem), stream);
     check(int8 ? pdl::launch_consumer(split_config, attention_split_kernel<true>, a)
                : pdl::launch_consumer(split_config, attention_split_kernel<false>, a),
           "attention");

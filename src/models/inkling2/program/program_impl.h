@@ -22,6 +22,7 @@
 #include "infernix/ops/readout_logits.h"
 #include "infernix/ops/token_constraint.h"
 #include "models/inkling2/execution/dflash2.h"
+#include "models/inkling2/execution/draft_buckets.h"
 #include "models/inkling2/execution/dspark.h"
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/lossless.h"
@@ -1683,7 +1684,7 @@ private:
 
     // The captured drafts of `rows` rows and `steps` steps (a round of several rows), the most recently used
     // kRowsGraphs of them kept.
-    DecodeGraphExecutable& rows_draft_graph(std::int32_t rows, std::int32_t steps);
+    DecodeGraphExecutable& rows_draft_graph(std::int32_t rows, std::int32_t steps, std::int32_t launch = 0);
 
     // The captured forward of a verify call of `rows` rows of `width` columns each (its call plan uploaded before the
     // launch; the sample follows it, eagerly, so a constrained row's masks can be filled meanwhile). Its topology
@@ -1729,7 +1730,8 @@ private:
     }
 
     // The captured draft of `steps` drafts (its round words copied in from pinned memory, the drafts copied out).
-    DecodeGraphExecutable& draft_graph(std::int32_t steps);
+    // `launch`: the full-layer launch width (0: the whole launch, the startup graphs); another width another graph.
+    DecodeGraphExecutable& draft_graph(std::int32_t steps, std::int32_t launch = 0);
 
     // DFlash2's captured commit context of `rows` rows (DFlash2Drafter::commit_rows: its words staged in pinned memory
     // before the launch), one per row count.

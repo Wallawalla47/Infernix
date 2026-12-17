@@ -132,8 +132,25 @@ struct DSparkAttentionArgs {
     std::int32_t blocks = 1;
     std::int64_t q_stride = 0, out_stride = 0, scratch_stride = 0;
 };
-void dspark_attention(const DSparkAttentionArgs& args, cudaStream_t stream);
+// `launch_splits` (0: `args.splits`; else 1 .. args.splits): the physical width of the split launch. The logical splits,
+// their key ranges, the scratch strides and the merge order stay args.splits's, so every output is the same bits as the
+// full launch's provided launch_splits covers every active split of every block (dspark_active_splits of the largest
+// block's key count); the CTAs it drops past the active ones would return at once.
+void dspark_attention(const DSparkAttentionArgs& args, cudaStream_t stream, std::int32_t launch_splits = 0);
 [[nodiscard]] std::size_t dspark_attention_scratch_bytes(std::int32_t splits);
+// The split rule of dspark_attention (one source for the kernels and the Program's launch width): splits are whole
+// 32-key tiles of at least 128 keys, so `splits` logical splits over `keys` keys have this many non-empty ones.
+inline constexpr std::int32_t kDSparkMinSplitKeys = 128;
+inline constexpr std::int32_t kDSparkTileKeys     = 32;
+[[nodiscard]] constexpr std::int32_t dspark_split_keys(std::int32_t keys, std::int32_t splits) noexcept {
+    const std::int32_t per   = (keys + splits - 1) / splits;
+    const std::int32_t tiles = (per + kDSparkTileKeys - 1) / kDSparkTileKeys * kDSparkTileKeys;
+    return tiles > kDSparkMinSplitKeys ? tiles : kDSparkMinSplitKeys;
+}
+[[nodiscard]] constexpr std::int32_t dspark_active_splits(std::int32_t keys, std::int32_t splits) noexcept {
+    const std::int32_t each = dspark_split_keys(keys, splits);
+    return (keys + each - 1) / each;
+}
 // The `splits` a layer's launch takes (and its scratch is sized for): a sliding layer's, or the full layer's at
 // `max_context`.
 [[nodiscard]] std::int32_t dspark_attention_splits(bool sliding, std::uint32_t max_context);

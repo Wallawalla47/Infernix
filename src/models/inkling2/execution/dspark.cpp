@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "infernix/ops/inkling2_visit.h"
+#include "models/inkling2/execution/draft_buckets.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -298,12 +299,19 @@ void Drafter::append(std::int32_t first, std::int32_t count, cudaStream_t stream
     }
 }
 
-void Drafter::draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows) {
+void Drafter::draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows, std::int32_t full_launch_splits) {
     if (steps < 1 || steps > ik::kMarkovSteps) { throw std::invalid_argument("inkling2 dspark: 1-7 drafts a round"); }
     if (rows < 1 || rows > lanes_) { throw std::invalid_argument("inkling2 dspark: a round drafts 1 .. lanes rows"); }
+    if (full_launch_splits < 0 || full_launch_splits > full_splits_) {
+        throw std::invalid_argument("inkling2 dspark: the full layer's launch width is 1 .. its splits");
+    }
     CUDA_CHECK(cudaMemcpyAsync(round_, host_round_, static_cast<std::size_t>(rows) * sizeof(ik::DSparkRound),
                                cudaMemcpyHostToDevice, stream));
-    draft_blocks(rows, steps, stream);
+    draft_blocks(rows, steps, stream, full_launch_splits);
+}
+
+std::int32_t Drafter::full_launch_splits(std::span<const std::int32_t> firsts) const noexcept {
+    return models::inkling2::full_launch_splits(firsts, full_splits_);
 }
 
 // The blocks of rows 0 .. blocks - 1 (their round words at round_; their lanes' caches; their drafts into their rows'
@@ -312,7 +320,7 @@ void Drafter::draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows) 
 // at every width (launches of 16 columns, split K), so a row's drafts are its single-row drafts bit for bit:
 // projections_mma, which never splits K, launched too few CTAs at 24-32 columns (a four-row round's draft 1.54-1.59
 // -> 2.12-2.19 ms at 2K, against 1.04-1.13 on this route; 2026-11-26).
-void Drafter::draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t stream) {
+void Drafter::draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t stream, std::int32_t full_launch_splits) {
     ik::DSparkRound* const round = round_;
     const Workspace& w           = rows_[0];
     const std::int32_t n         = blocks * kB; // the blocks' rows
@@ -391,7 +399,7 @@ void Drafter::draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t
         at.q_stride       = static_cast<std::int64_t>(kB) * kQ;
         at.out_stride     = static_cast<std::int64_t>(kB) * kQ;
         at.scratch_stride = stride(&Workspace::attention_scratch);
-        ik::dspark_attention(at, stream);
+        ik::dspark_attention(at, stream, o.sliding ? 0 : full_launch_splits);
         ik::ProjectionArgs wo{};
         wo.columns = n;
         wo.k       = kQ;
