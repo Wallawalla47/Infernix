@@ -1,5 +1,7 @@
 #include "media/decode/decode.h"
+#include "media/decode/resize.h"
 #include "fixtures/media/jpeg.h"
+#include "fixtures/media/video_extra.h"
 #include "fixtures/media/video_png.h"
 #include "fixtures/media/webp_gif.h"
 
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -407,6 +410,177 @@ void test_jpeg_marker_fill_bytes() {
     }
 }
 
+void expect_throws_invalid_argument(std::function<void()> fn, const char* what);
+
+// DR-976: the Exif APP1 behind more than 1 MiB of other APP segments still orients the image (segments are skipped by
+// their lengths), in the probe and the decode.
+void test_jpeg_orientation_after_large_app_segments() {
+    const auto& fixture = jpeg_fixtures::cases[2];
+    const auto encoded  = decode_base64(fixture.encoded);
+    constexpr int orientation         = 6;
+    std::array<std::uint8_t, 36> exif = {
+        0xff, 0xe1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
+        1,    0,    0x12, 0x01, 3,   0,   1,   0,   0, 0, orientation, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<std::uint8_t> insert;
+    for (int segment = 0; segment < 17; ++segment) { // 17 x 65,535 bytes of APP2 payload: past 1 MiB
+        insert.insert(insert.end(), {0xff, 0xe2, 0xff, 0xff});
+        insert.insert(insert.end(), 65'533U, std::uint8_t{0});
+    }
+    insert.insert(insert.end(), exif.begin(), exif.end());
+    auto padded = encoded;
+    padded.insert(padded.begin() + 2, insert.begin(), insert.end());
+    expect_image(padded, fixture.height, fixture.width, decode_base64(jpeg_fixtures::orientation_rgb[orientation - 1]),
+                 "EXIF behind 17 large APP segments");
+}
+
+// RX-624: the raw RGB writer refuses what the reader refuses (a side above 65,536), and round-trips the limit.
+void test_raw_rgb_side_limit() {
+    namespace md = infernix::media::decode;
+    const std::vector<std::uint8_t> row(65'536U * 3U, 7);
+    const auto encoded = md::encode_raw_rgb(65'536, 1, row);
+    if (md::inspect_image(encoded, {}).width != 65'536) { throw std::runtime_error("raw RGB at the side limit did not round-trip"); }
+    expect_throws_invalid_argument([&] { (void)md::encode_raw_rgb(65'537, 1, std::vector<std::uint8_t>(65'537U * 3U)); },
+                                   "raw RGB wider than the reader's limit");
+    expect_throws_invalid_argument([&] { (void)md::encode_raw_rgb(1, 65'537, std::vector<std::uint8_t>(65'537U * 3U)); },
+                                   "raw RGB taller than the reader's limit");
+}
+
+// RX-566: the resize result does not depend on the caller's floating-point rounding mode.
+void test_resize_rounding_mode() {
+    namespace md = infernix::media::decode;
+    md::Image input;
+    input.width  = 2;
+    input.height = 1;
+    input.rgb    = {0, 0, 0, 1, 1, 1}; // the two pixels average to exactly 0.5: a tie
+    const int saved = std::fegetround();
+    std::vector<std::vector<std::uint8_t>> results;
+    for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        std::fesetround(mode);
+        results.push_back(md::resize_bicubic(input, 1, 1).rgb);
+        const int after = std::fegetround();
+        std::fesetround(saved);
+        if (after != mode) { throw std::runtime_error("resize_bicubic changed the caller's rounding mode"); }
+    }
+    for (const auto& result : results) {
+        if (result != results.front() || result != std::vector<std::uint8_t>{0, 0, 0}) {
+            throw std::runtime_error("a resize tie rounded differently under another floating-point mode");
+        }
+    }
+}
+
+// DR-393: eight frames sampled to four pick the same indices under any floating-point rounding mode ([0, 2, 5, 7]:
+// 7 i / 3 is 2.33 and 4.67 and an upward mode used to give 3 for the first).
+void test_frame_sampling_rounding_mode() {
+    namespace md = infernix::media::decode;
+    const auto clip = decode_base64(video_extra_fixtures::eight_frame_mkv);
+    const int saved = std::fegetround();
+    for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        std::fesetround(mode);
+        std::vector<int> indices;
+        try {
+            indices = md::inspect_video(clip, {}, 4.0, 4, 768).indices;
+        } catch (...) {
+            std::fesetround(saved);
+            throw;
+        }
+        std::fesetround(saved);
+        if (indices != std::vector<int>{0, 2, 5, 7}) {
+            throw std::runtime_error("frame sampling changed with the rounding mode " + std::to_string(mode));
+        }
+    }
+}
+
+// RX-588: an estimated frame count below the real one (the container says 0.2 s, the stream holds ten frames at
+// 25 fps) is replanned too, so the sampled frames span the whole clip.
+void test_underestimated_frame_count() {
+    namespace md = infernix::media::decode;
+    const auto clip = decode_base64(video_extra_fixtures::underestimated_mkv);
+    const md::VideoInfo info = md::inspect_video(clip, {}, 10.0, 4, 768);
+    if (info.total_frames != 10 || info.indices != std::vector<int>{0, 3, 6, 9}) {
+        throw std::runtime_error("an underestimated frame count was kept: " + std::to_string(info.total_frames) +
+                                 " frames, last sampled " + std::to_string(info.indices.empty() ? -1 : info.indices.back()));
+    }
+    if (md::decode_video(clip, {}, 10.0, 4, 768).indices != info.indices) {
+        throw std::runtime_error("decode and inspect disagree on an underestimated clip");
+    }
+}
+
+// DR-473: five seconds of audio beside one second of video do not exceed a two-second video limit.
+void test_audio_does_not_extend_video_duration() {
+    namespace md = infernix::media::decode;
+    const auto clip = decode_base64(video_extra_fixtures::audio_long_mkv);
+    md::Policy policy;
+    policy.max_video_duration_seconds = 2.0;
+    const md::VideoInfo info = md::inspect_video(clip, policy, 4.0, 4, 768);
+    if (info.total_frames != 4 || !(info.duration > 0.9 && info.duration < 1.6)) {
+        throw std::runtime_error("the audio track's duration was used for the video: " + std::to_string(info.duration) +
+                                 " s");
+    }
+}
+
+// DR-598: one 64x64 and one 16x16 picture retain 4,352 pixels: a 5,000-pixel allowance admits them.
+void test_changing_resolution_budget() {
+    namespace md = infernix::media::decode;
+    const auto clip = decode_base64(video_extra_fixtures::mixed_resolution_mp4);
+    md::Policy policy;
+    policy.max_decoded_video_pixels = 5000;
+    const md::Video video = md::decode_video(clip, policy, 1.0, 2, 2);
+    if (video.frames.size() != 2 || video.frames[0].width != 64 || video.frames[1].width != 16) {
+        throw std::runtime_error("the mixed-resolution clip did not give its two pictures");
+    }
+    policy.max_decoded_video_pixels = 4351;
+    try {
+        (void)md::decode_video(clip, policy, 1.0, 2, 2);
+        throw std::runtime_error("4,352 retained pixels passed a 4,351-pixel limit");
+    } catch (const md::Error& error) {
+        if (error.kind() != md::ErrorKind::BudgetExceeded) { throw; }
+    }
+}
+
+// DR-193: a WebP's EXIF orientation is read from its RIFF container, for the probe and the decode.
+void test_webp_exif_orientation() {
+    namespace md = infernix::media::decode;
+    const auto plain = decode_base64(webp_gif_fixtures::cases[0].encoded); // lossless, 21 x 14
+    const auto put32 = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) { out.push_back(static_cast<std::uint8_t>(value >> (8 * i))); }
+    };
+    const auto put24 = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
+        for (int i = 0; i < 3; ++i) { out.push_back(static_cast<std::uint8_t>(value >> (8 * i))); }
+    };
+    // VP8X (EXIF flag, canvas 21 x 14), the original image chunk, then an EXIF chunk with Orientation 6.
+    std::vector<std::uint8_t> body{'W', 'E', 'B', 'P', 'V', 'P', '8', 'X'};
+    put32(body, 10);
+    body.push_back(0x08);
+    body.insert(body.end(), {0, 0, 0});
+    put24(body, 20);
+    put24(body, 13);
+    body.insert(body.end(), plain.begin() + 12, plain.end());
+    const std::array<std::uint8_t, 26> tiff = {'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0,
+                                               6,   0,   0,  0, 0, 0, 0, 0};
+    body.insert(body.end(), {'E', 'X', 'I', 'F'});
+    put32(body, static_cast<std::uint32_t>(tiff.size()));
+    body.insert(body.end(), tiff.begin(), tiff.end());
+    std::vector<std::uint8_t> wrapped{'R', 'I', 'F', 'F'};
+    put32(wrapped, static_cast<std::uint32_t>(body.size()));
+    wrapped.insert(wrapped.end(), body.begin(), body.end());
+
+    const md::Image upright = md::decode_image(plain, {});
+    const md::ImageInfo info = md::inspect_image(wrapped, {});
+    const md::Image turned   = md::decode_image(wrapped, {});
+    if (info.width != 14 || info.height != 21 || turned.width != 14 || turned.height != 21) {
+        throw std::runtime_error("a WebP's EXIF orientation 6 did not turn the geometry");
+    }
+    for (int y = 0; y < upright.height; ++y) {
+        for (int x = 0; x < upright.width; ++x) { // orientation 6: (x, y) lands at (height - 1 - y, x)
+            const std::size_t from = (static_cast<std::size_t>(y) * upright.width + x) * 3;
+            const std::size_t to   = (static_cast<std::size_t>(x) * turned.width + (upright.height - 1 - y)) * 3;
+            if (!std::equal(upright.rgb.begin() + from, upright.rgb.begin() + from + 3, turned.rgb.begin() + to)) {
+                throw std::runtime_error("a WebP's EXIF orientation 6 did not turn the pixels");
+            }
+        }
+    }
+}
+
 // FFmpeg (the video path) interpolates chroma to every column, so the last column of an odd-width
 // 4:2:0 frame keeps its colour.
 void test_ffmpeg_odd_width() {
@@ -521,6 +695,28 @@ void test_library_log_routing() {
     if (!deprecated_format) {
         throw std::runtime_error(
             "the swscaler deprecated-format warning did not reach the handler");
+    }
+}
+
+extern "C" void av_log(void* avcl, int level, const char* fmt, ...);
+
+// RX-611: a warning fragment completed by the start of a later info callback keeps the warning's level for that one
+// line; the independent lines that follow in the same callback take the callback's own level.
+void test_library_log_fragment_metadata() {
+    namespace decode = infernix::media::decode;
+    constexpr int kWarning = 24, kInfo = 32;
+    std::vector<std::pair<decode::LibraryLogSeverity, std::string>> lines;
+    (void)decode::set_library_log_handler([&](const decode::LibraryLogLine& line) {
+        lines.emplace_back(line.severity, std::string(line.message));
+    });
+    av_log(nullptr, kWarning, "partial ");
+    av_log(nullptr, kInfo, "done\nsecond\nthird\n");
+    (void)decode::set_library_log_handler({});
+    if (lines.size() != 3 || lines[0].second != "partial done" ||
+        lines[0].first != decode::LibraryLogSeverity::Warning || lines[1].second != "second" ||
+        lines[1].first != decode::LibraryLogSeverity::Info || lines[2].second != "third" ||
+        lines[2].first != decode::LibraryLogSeverity::Info) {
+        throw std::runtime_error("an FFmpeg log fragment's severity leaked into the independent lines after it");
     }
 }
 
@@ -754,14 +950,26 @@ void expect_exact(const infernix::media::decode::Image& image, int x, int y,
     expect_pixel(image, x, y, expected, 0);
 }
 
+void expect_throws_invalid_argument(std::function<void()> fn, const char* what) {
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error(std::string("expected invalid_argument, got success: ") + what);
+}
+
 void expect_throws_invalid(std::function<void()> fn, const char* what) {
     try {
         fn();
-        throw std::runtime_error(std::string("expected invalid_argument, got success: ") + what);
-    } catch (const std::invalid_argument&) {
+        throw std::runtime_error(std::string("expected InvalidInput Error, got success: ") + what);
+    } catch (const infernix::media::decode::Error& e) {
+        if (e.kind() != infernix::media::decode::ErrorKind::InvalidInput) {
+            throw std::runtime_error(std::string("expected InvalidInput Error, got another kind: ") + e.what());
+        }
         // expected
     } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("expected invalid_argument, got: ") + e.what());
+        throw std::runtime_error(std::string("expected InvalidInput Error, got: ") + e.what());
     }
 }
 
@@ -925,27 +1133,46 @@ void test_png_decoders() {
 // rejected with a BudgetExceeded Error, not a wrapped-negative allocation. A
 // 33,554,432 x 2 RGBA-16 image has pixels = 67,108,864 (within a generous pixel
 // budget) but row_bits = 2^31, which would wrap `row_bytes` negative before the
-// 64-bit guard. CRCs are not validated by parse_chunks and the guard fires before
-// inflate, so the IDAT payload is irrelevant.
+// 64-bit guard. The guard fires before inflate, so the IDAT payload is irrelevant.
+std::uint32_t png_crc32(const std::vector<std::uint8_t>& bytes) {
+    std::uint32_t crc = 0xffffffffU;
+    for (const std::uint8_t byte : bytes) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) { crc = (crc >> 1U) ^ ((crc & 1U) != 0 ? 0xedb88320U : 0U); }
+    }
+    return ~crc;
+}
+
+// One PNG chunk with a correct CRC, appended to `png`.
+void append_png_chunk(std::vector<std::uint8_t>& png, std::string_view type, const std::vector<std::uint8_t>& data) {
+    const auto put32 = [&](std::uint32_t value) {
+        for (int shift = 24; shift >= 0; shift -= 8) { png.push_back(static_cast<std::uint8_t>(value >> shift)); }
+    };
+    put32(static_cast<std::uint32_t>(data.size()));
+    std::vector<std::uint8_t> covered(type.begin(), type.end());
+    covered.insert(covered.end(), data.begin(), data.end());
+    png.insert(png.end(), covered.begin(), covered.end());
+    put32(png_crc32(covered));
+}
+
+// signature, IHDR (13 bytes), one IDAT, IEND, every CRC correct.
+std::vector<std::uint8_t> build_png(const std::vector<std::uint8_t>& ihdr, const std::vector<std::uint8_t>& idat) {
+    std::vector<std::uint8_t> png{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    append_png_chunk(png, "IHDR", ihdr);
+    append_png_chunk(png, "IDAT", idat);
+    append_png_chunk(png, "IEND", {});
+    return png;
+}
+
 void test_png_row_width_guard() {
     using namespace infernix::media::decode;
-    std::vector<std::uint8_t> png = {
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
-        0x00, 0x00, 0x00, 0x0d, // IHDR length = 13
-        0x49, 0x48, 0x44, 0x52, // "IHDR"
-        0x02, 0x00, 0x00, 0x00, // width  = 33,554,432 (2^25)
-        0x00, 0x00, 0x00, 0x02, // height = 2
-        0x10, // bit depth = 16
-        0x06, // color type = 6 (RGBA)
-        0x00, 0x00, 0x00, // compression, filter, interlace
-        0x00, 0x00, 0x00, 0x00, // IHDR CRC (not validated)
-        0x00, 0x00, 0x00, 0x00, // IDAT length = 0
-        0x49, 0x44, 0x41, 0x54, // "IDAT"
-        0x00, 0x00, 0x00, 0x00, // IDAT CRC (not validated)
-        0x00, 0x00, 0x00, 0x00, // IEND length = 0
-        0x49, 0x45, 0x4e, 0x44, // "IEND"
-        0x00, 0x00, 0x00, 0x00, // IEND CRC (not validated)
-    };
+    const std::vector<std::uint8_t> png = build_png(
+        {0x02, 0x00, 0x00, 0x00,  // width  = 33,554,432 (2^25)
+         0x00, 0x00, 0x00, 0x02,  // height = 2
+         0x10,                    // bit depth = 16
+         0x06,                    // color type = 6 (RGBA)
+         0x00, 0x00, 0x00},       // compression, filter, interlace
+        {0x00});
     const std::uint64_t generous_pixel_budget = 128ULL * 1024ULL * 1024ULL;
     try {
         decode_png(png, generous_pixel_budget);
@@ -966,17 +1193,9 @@ void test_png_illegal_bit_depth() {
     using namespace infernix::media::decode;
     const auto image = [](std::uint8_t depth, std::uint8_t colour) {
         // zlib stream of the two raw bytes {filter 0, sample 0} (stored block), enough for a 1x1 8-bit gray image.
-        return std::vector<std::uint8_t>{
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
-            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR, 13 bytes
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1 x 1
-            depth, colour, 0x00, 0x00, 0x00,                // depth, colour type, methods
-            0x00, 0x00, 0x00, 0x00,                         // CRC (not validated)
-            0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, // IDAT, 13 bytes
-            0x78, 0x01, 0x01, 0x02, 0x00, 0xfd, 0xff, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01,
-            0x00, 0x00, 0x00, 0x00,                         // CRC
-            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0x00, 0x00, 0x00, 0x00, // IEND
-        };
+        return build_png({0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1 x 1
+                          depth, colour, 0x00, 0x00, 0x00},               // depth, colour type, methods
+                         {0x78, 0x01, 0x01, 0x02, 0x00, 0xfd, 0xff, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01});
     };
     struct Pair {
         std::uint8_t depth, colour;
@@ -993,6 +1212,68 @@ void test_png_illegal_bit_depth() {
     const Image gray = decode_png(image(8, 0), 64);
     if (gray.width != 1 || gray.height != 1 || gray.rgb.size() != 3) {
         throw std::runtime_error("png legal 1x1 gray8 did not decode");
+    }
+}
+
+// RX-597, RX-610, DR-009, DR-010, RX-648: chunk-stream integrity of the native decoder. Every refusal is a typed
+// InvalidInput Error, for the probe and for the decode.
+void test_png_integrity() {
+    using namespace infernix::media::decode;
+    const std::vector<std::uint8_t> ihdr_palette = {0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0}; // 1x1, 8-bit palette
+    const std::vector<std::uint8_t> idat = {0x78, 0x01, 0x01, 0x02, 0x00, 0xfd, 0xff, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01};
+    const std::vector<std::uint8_t> signature{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    const auto assemble = [&](const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& chunks) {
+        std::vector<std::uint8_t> png = signature;
+        for (const auto& [type, data] : chunks) { append_png_chunk(png, type, data); }
+        return png;
+    };
+    const std::vector<std::uint8_t> plte = {10, 20, 30};
+    const auto good = assemble({{"IHDR", ihdr_palette}, {"PLTE", plte}, {"IDAT", idat}, {"IEND", {}}});
+    Policy keep;
+    keep.keep_alpha = true;
+    expect_exact(decode_image(good, {}), 0, 0, {10, 20, 30});
+    const auto refuses = [&](const std::vector<std::uint8_t>& png, const char* what) {
+        expect_throws_invalid([&] { (void)decode_image(png, {}); }, (std::string(what) + " decode").c_str());
+    };
+    // RX-597: a stream that ends after a complete IDAT without IEND decodes as Pillow decodes it; one cut inside
+    // its image data is still refused.
+    {
+        auto cut = good;
+        cut.resize(cut.size() - 12);
+        (void)inspect_image(cut, {});
+        (void)decode_image(cut, {});
+        auto short_data = good;
+        short_data.resize(short_data.size() - 12 - 4 - 3);  // IEND, the IDAT CRC and three bytes of its data
+        refuses(short_data, "png cut inside its image data");
+    }
+    // RX-610: IHDR and IEND but no image data.
+    {
+        const auto empty = assemble({{"IHDR", ihdr_palette}, {"PLTE", plte}, {"IEND", {}}});
+        refuses(empty, "png without IDAT");
+        expect_throws_invalid([&] { (void)inspect_image(empty, {}); }, "png without IDAT inspect");
+    }
+    // DR-009: a flipped palette byte (the zlib checksum does not cover it) fails the chunk CRC; a failing ancillary
+    // chunk is ignored, not applied.
+    {
+        auto corrupt = good;
+        corrupt[8 + 12 + 13 + 8] ^= 0x01U; // the first PLTE data byte
+        refuses(corrupt, "png with a corrupt PLTE");
+        const auto trns_ok  = assemble({{"IHDR", ihdr_palette}, {"PLTE", plte}, {"tRNS", {0}}, {"IDAT", idat}, {"IEND", {}}});
+        if (decode_image(trns_ok, keep).alpha.empty() || decode_image(trns_ok, keep).alpha[0] != 0) {
+            throw std::runtime_error("a valid tRNS chunk was not applied");
+        }
+        auto trns_bad = trns_ok;
+        trns_bad[8 + 12 + 13 + 12 + 3 + 8] ^= 0x01U; // the tRNS data byte
+        if (!decode_image(trns_bad, keep).alpha.empty()) { throw std::runtime_error("a corrupt tRNS chunk was applied"); }
+    }
+    // DR-010: an unknown critical chunk is refused, an unknown ancillary one skipped.
+    {
+        refuses(assemble({{"IHDR", ihdr_palette}, {"PLTE", plte}, {"XYZW", {1, 2}}, {"IDAT", idat}, {"IEND", {}}}),
+                "png with an unknown critical chunk");
+        expect_exact(decode_image(assemble({{"IHDR", ihdr_palette}, {"PLTE", plte}, {"xyZw", {1, 2}}, {"IDAT", idat},
+                                            {"IEND", {}}}),
+                                  {}),
+                     0, 0, {10, 20, 30});
     }
 }
 
@@ -1069,8 +1350,17 @@ void test_png_cancellation() {
     using namespace infernix::media::decode;
     struct Cancelled {};
     const auto adam7 = decode_base64(video_png_fixtures::png_cases[0].adam7);
-    const std::array<std::vector<std::uint8_t>, 2> inputs = {
-        std::vector<std::uint8_t>(std::begin(png_exif_fixtures::rgb_1), std::end(png_exif_fixtures::rgb_1)), adam7};
+    // rgb_6 is rotated after decoding (RX-587): the cancellation checkpoint after the last decode step is observed.
+    const std::array<std::vector<std::uint8_t>, 3> inputs = {
+        std::vector<std::uint8_t>(std::begin(png_exif_fixtures::rgb_1), std::end(png_exif_fixtures::rgb_1)), adam7,
+        std::vector<std::uint8_t>(std::begin(png_exif_fixtures::rgb_6), std::end(png_exif_fixtures::rgb_6))};
+    {
+        // RX-587: the orientation pass observes the checkpoint (orientation 6 polls more often than orientation 1).
+        int upright = 0, rotated = 0;
+        (void)decode_image(inputs[0], {.checkpoint = [&] { ++upright; }});
+        (void)decode_image(inputs[2], {.checkpoint = [&] { ++rotated; }});
+        if (rotated <= upright) { throw std::runtime_error("png orientation did not observe the checkpoint"); }
+    }
     for (const auto& input : inputs) {
         int total = 0;
         const Image reference = decode_image(input, {});
@@ -1106,11 +1396,6 @@ int main() {
         test_ffmpeg_odd_width();
         test_jpeg_errors();
         test_library_log_routing();
-#ifdef INFERNIX_MEDIA_NATIVE_PNG
-        test_png_decoders();
-        test_png_row_width_guard();
-        test_png_illegal_bit_depth();
-#endif
         // Independent defects: each runs and reports on its own.
         int failures = 0;
         const auto attempt = [&](const char* name, void (*test)()) {
@@ -1121,6 +1406,7 @@ int main() {
                 ++failures;
             }
         };
+        attempt("library_log_fragment_metadata", test_library_log_fragment_metadata);
         attempt("vfr_presentation_times", test_vfr_presentation_times);
         attempt("estimated_frame_count", test_estimated_frame_count);
         attempt("estimated_video_pixel_budget", test_estimated_video_pixel_budget);
@@ -1128,11 +1414,23 @@ int main() {
         attempt("yuv_matrix_tags", test_yuv_matrix_tags);
         attempt("display_matrix_orientations", test_display_matrix_orientations);
 #ifdef INFERNIX_MEDIA_NATIVE_PNG
+        attempt("png_decoders", test_png_decoders);
+        attempt("png_row_width_guard", test_png_row_width_guard);
+        attempt("png_illegal_bit_depth", test_png_illegal_bit_depth);
         attempt("png_adam7", test_png_adam7);
+        attempt("png_integrity", test_png_integrity);
         attempt("png_cancellation", test_png_cancellation);
 #endif
         attempt("png_exif_orientation", test_png_exif_orientation);
         attempt("jpeg_marker_fill_bytes", test_jpeg_marker_fill_bytes);
+        attempt("jpeg_orientation_after_large_app_segments", test_jpeg_orientation_after_large_app_segments);
+        attempt("raw_rgb_side_limit", test_raw_rgb_side_limit);
+        attempt("resize_rounding_mode", test_resize_rounding_mode);
+        attempt("webp_exif_orientation", test_webp_exif_orientation);
+        attempt("frame_sampling_rounding_mode", test_frame_sampling_rounding_mode);
+        attempt("underestimated_frame_count", test_underestimated_frame_count);
+        attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
+        attempt("changing_resolution_budget", test_changing_resolution_budget);
         if (failures != 0) { return 1; }
         std::cout << "ok\n";
         return 0;

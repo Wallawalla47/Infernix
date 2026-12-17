@@ -21,6 +21,9 @@ namespace {
 
 constexpr const std::array<std::uint8_t, 8>& kSignature = kPngSignature;
 
+// Malformed media is a typed decode error, so a frontend reports invalid media, not an invalid prompt.
+[[noreturn]] void invalid(const std::string& message) { throw Error(ErrorKind::InvalidInput, message); }
+
 [[nodiscard]] std::uint32_t be32(const std::uint8_t* p) noexcept {
     return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
            (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
@@ -82,15 +85,31 @@ void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out, const std::fu
         const std::uint32_t length = be32(bytes.data() + offset);
         offset += 4;
         if (offset + 4 + static_cast<std::size_t>(length) + 4 > bytes.size()) {
-            throw std::invalid_argument("png chunk extends past end of stream");
+            invalid("png chunk extends past end of stream");
         }
         const std::uint8_t* tag  = bytes.data() + offset;
         offset                  += 4;
         const std::uint8_t* data = bytes.data() + offset;
+        // The CRC covers the type and the data. A critical chunk that fails it is corrupt; an ancillary chunk that
+        // fails it is ignored (PNG specification, 11.3.1).
+        const bool critical = (tag[0] & 0x20U) == 0;
+        const uLong crc     = crc32(crc32(0L, Z_NULL, 0), tag, static_cast<uInt>(4 + length));
+        const bool crc_ok   = static_cast<std::uint32_t>(crc) == be32(data + length);
         offset += length + 4; // payload + CRC
+        if (!crc_ok) {
+            if (critical) { invalid("png has a corrupt critical chunk (CRC mismatch)"); }
+            continue;
+        }
+        const bool known_critical = std::memcmp(tag, "IHDR", 4) == 0 || std::memcmp(tag, "PLTE", 4) == 0 ||
+                                    std::memcmp(tag, "IDAT", 4) == 0 || std::memcmp(tag, "IEND", 4) == 0;
+        if (critical && !known_critical) { invalid("png has an unsupported critical chunk"); }
+        if (std::memcmp(tag, "IEND", 4) == 0) {
+            if (length != 0) { invalid("png has a malformed IEND chunk"); }
+            break;
+        }
         if (std::memcmp(tag, "IHDR", 4) == 0) {
             if (out.have_ihdr || length < 13) {
-                throw std::invalid_argument("png has a malformed IHDR chunk");
+                invalid("png has a malformed IHDR chunk");
             }
             out.have_ihdr         = true;
             out.header.width      = static_cast<int>(be32(data));
@@ -99,12 +118,12 @@ void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out, const std::fu
             out.header.color_type = data[9];
             // compression=0 and filter=0 are the only methods; interlace is none (0) or Adam7 (1).
             if (data[10] != 0 || data[11] != 0 || data[12] > 1) {
-                throw std::invalid_argument(
+                invalid(
                     "png uses an unsupported compression, filter, or interlace method");
             }
             out.header.interlaced = data[12] == 1;
             if (out.header.width <= 0 || out.header.height <= 0) {
-                throw std::invalid_argument("png dimensions are invalid");
+                invalid("png dimensions are invalid");
             }
             // The legal (colour type, bit depth) pairs (PNG specification, 11.2.2): every other depth would
             // reach the sample reader's shifts and to8's divisor outside their domain.
@@ -120,13 +139,13 @@ void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out, const std::fu
                 }
             }();
             if (!legal) {
-                throw std::invalid_argument("png has an invalid colour type and bit depth (" +
+                invalid("png has an invalid colour type and bit depth (" +
                                             std::to_string(out.header.color_type) + ", " + std::to_string(depth) +
                                             ")");
             }
         } else if (std::memcmp(tag, "PLTE", 4) == 0) {
             if (length % 3 != 0 || length == 0) {
-                throw std::invalid_argument("png has a malformed PLTE chunk");
+                invalid("png has a malformed PLTE chunk");
             }
             const std::size_t entries = length / 3;
             out.palette.rgb.resize(entries);
@@ -150,7 +169,10 @@ void parse_chunks(std::span<const std::uint8_t> bytes, Parse& out, const std::fu
             }
         }
     }
-    if (!out.have_ihdr) { throw std::invalid_argument("png is missing its IHDR chunk"); }
+    if (!out.have_ihdr) { invalid("png is missing its IHDR chunk"); }
+    // A stream that ends after its image data without IEND is decoded, as Pillow (the processors' reference) and
+    // browsers do: the IDAT stream itself must still be complete, which the decode checks (RX-597: not refused).
+    if (out.idat.empty()) { invalid("png has no image data"); }
 }
 
 // The IDAT stream inflated a scanline at a time: the decode holds the compressed stream, two scanlines and the RGB
@@ -161,10 +183,10 @@ class ScanlineInflater {
 public:
     explicit ScanlineInflater(std::span<const std::uint8_t> data) {
         if (data.size() > std::numeric_limits<uInt>::max()) {
-            throw std::invalid_argument("png IDAT stream exceeds the zlib input limit");
+            invalid("png IDAT stream exceeds the zlib input limit");
         }
         if (inflateInit2(&strm_, 15 + 32) != Z_OK) {
-            throw std::invalid_argument("png: failed to initialize decompressor");
+            invalid("png: failed to initialize decompressor");
         }
         strm_.next_in  = const_cast<std::uint8_t*>(data.data());
         strm_.avail_in = static_cast<uInt>(data.size());
@@ -181,10 +203,10 @@ public:
             const int status = inflate(&strm_, Z_NO_FLUSH);
             if (status == Z_STREAM_END) {
                 ended_ = true;
-                if (strm_.avail_out > 0) { throw std::invalid_argument("png: IDAT stream length does not match the image"); }
+                if (strm_.avail_out > 0) { invalid("png: IDAT stream length does not match the image"); }
                 return;
             }
-            if (status != Z_OK) { throw std::invalid_argument("png: IDAT stream failed to decompress"); }
+            if (status != Z_OK) { invalid("png: IDAT stream failed to decompress"); }
         }
     }
 
@@ -196,9 +218,9 @@ public:
             strm_.next_out     = &extra;
             strm_.avail_out    = 1;
             const int status   = inflate(&strm_, Z_NO_FLUSH);
-            if (strm_.avail_out == 0) { throw std::invalid_argument("png: IDAT stream is longer than the image"); }
+            if (strm_.avail_out == 0) { invalid("png: IDAT stream is longer than the image"); }
             if (status == Z_STREAM_END) { return; }
-            if (status != Z_OK) { throw std::invalid_argument("png: IDAT stream failed to decompress"); }
+            if (status != Z_OK) { invalid("png: IDAT stream failed to decompress"); }
         }
     }
 
@@ -231,7 +253,7 @@ void unfilter_row(std::uint8_t filter, const std::uint8_t* filtered, const std::
                 v = static_cast<std::uint8_t>(v + c);
                 break;
             }
-            default: throw std::invalid_argument("png: unknown scanline filter type");
+            default: invalid("png: unknown scanline filter type");
         }
         cur[x] = v;
     }
@@ -249,7 +271,7 @@ void unfilter_row(std::uint8_t filter, const std::uint8_t* filtered, const std::
 
 ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels,
                          const std::function<void()>& checkpoint) {
-    if (!is_png(bytes)) { throw std::invalid_argument("not a png image"); }
+    if (!is_png(bytes)) { invalid("not a png image"); }
     Parse parse;
     parse_chunks(bytes, parse, checkpoint);
     const std::uint64_t pixels =
@@ -262,7 +284,7 @@ ImageInfo png_image_info(std::span<const std::uint8_t> bytes, std::uint64_t max_
 
 Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_pixels, bool keep_alpha,
                  const std::function<void()>& checkpoint) {
-    if (!is_png(bytes)) { throw std::invalid_argument("not a png image"); }
+    if (!is_png(bytes)) { invalid("not a png image"); }
     Parse parse;
     parse_chunks(bytes, parse, checkpoint);
     const int width      = parse.header.width;
@@ -270,9 +292,9 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
     const int bit_depth  = parse.header.bit_depth;
     const int color_type = parse.header.color_type;
     const int samples    = samples_per_pixel(color_type);
-    if (samples == 0) { throw std::invalid_argument("png has an unsupported color type"); }
+    if (samples == 0) { invalid("png has an unsupported color type"); }
     if (color_type == 3 && parse.palette.rgb.empty()) {
-        throw std::invalid_argument("png palette image is missing its PLTE chunk");
+        invalid("png palette image is missing its PLTE chunk");
     }
     const std::uint64_t pixels = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
     if (pixels > max_decoded_pixels) {
@@ -284,7 +306,7 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
     // product at 2^31 bits and would otherwise wrap `row_bytes` negative.
     const std::uint64_t row_bits = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(samples) *
                                    static_cast<std::uint64_t>(bit_depth);
-    if (row_bits == 0) { throw std::invalid_argument("png row width is invalid"); }
+    if (row_bits == 0) { invalid("png row width is invalid"); }
     if (row_bits > 32ULL * 1024ULL * 1024ULL) {
         throw Error(ErrorKind::BudgetExceeded, "png row width exceeds the decode buffer limit");
     }
@@ -357,7 +379,7 @@ Image decode_png(std::span<const std::uint8_t> bytes, std::uint64_t max_decoded_
                     case 3: {
                         const std::uint32_t idx = raw_value(row, x, 0);
                         if (idx >= parse.palette.rgb.size()) {
-                            throw std::invalid_argument("png palette index is out of range");
+                            invalid("png palette index is out of range");
                         }
                         r = parse.palette.rgb[idx][0];
                         g = parse.palette.rgb[idx][1];

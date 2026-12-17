@@ -1,7 +1,9 @@
 #include "media/decode/resize.h"
+#include "media/decode/round_even.h"
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +13,7 @@
 namespace infernix::media::decode {
 namespace {
 
-int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
+int round_even(double value) { return static_cast<int>(round_half_even(value)); }
 
 double cubic(double x) {
     // Torchvision's antialiased bicubic path uses the Keys/Pillow coefficient.
@@ -57,12 +59,22 @@ Coefficients coefficients(int input, int output) {
     return out;
 }
 
+// The resampling is defined for round-to-nearest-even; a caller that changed the thread's mode must not change pixels.
+struct NearestRoundingScope {
+    int saved = std::fegetround();
+    NearestRoundingScope() { std::fesetround(FE_TONEAREST); }
+    ~NearestRoundingScope() { std::fesetround(saved); }
+    NearestRoundingScope(const NearestRoundingScope&) = delete;
+    NearestRoundingScope& operator=(const NearestRoundingScope&) = delete;
+};
+
 } // namespace
 
 Image resize_bicubic(const Image& input, int width, int height, const std::function<void()>& checkpoint) {
     if (width <= 0 || height <= 0 || input.width <= 0 || input.height <= 0) {
         throw std::invalid_argument("bicubic resize needs positive sizes");
     }
+    const NearestRoundingScope rounding;
     const auto check = [&] {
         if (checkpoint) { checkpoint(); }
     };

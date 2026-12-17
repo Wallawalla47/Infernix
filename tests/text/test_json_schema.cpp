@@ -76,6 +76,52 @@ void length_boundaries(infernix::text::GrammarCompiler& compiler) {
           "shared JSON scalar rules confused field length bounds");
 }
 
+// DR-120 (a percent-encoded local reference), DR-188 (whole-number bounds written 2.0) and DR-943 (a bare oneOf of
+// provably disjoint arms).
+void reference_bound_and_oneof_fixes(infernix::text::GrammarCompiler& compiler) {
+    const auto schema = [](const std::string& text) { return Constraint::json_schema(text); };
+    // A definition whose name holds a space, a literal percent sign and a non-ASCII letter.
+    const auto encoded = schema(
+        std::string(R"({"$defs":{"a b":{"type":"integer"},"50%":{"type":"boolean"},")") + "\xC3\xA9" + R"(":{"type":"string","maxLength":2}},)"
+        R"("type":"object","properties":{"x":{"$ref":"#/$defs/a%20b"},"y":{"$ref":"#/$defs/50%25"},)"
+        R"("z":{"$ref":"#/$defs/%C3%A9"}},"required":["x","y","z"],"additionalProperties":false})");
+    check(accepts(compiler, encoded, R"({"x":1,"y":true,"z":"ab"})"),
+          "a percent-encoded local reference did not resolve");
+    check(!accepts(compiler, encoded, R"({"x":"1","y":true,"z":"ab"})"),
+          "a percent-encoded local reference lost its target's type");
+    check(!accepts(compiler, encoded, R"({"x":1,"y":true,"z":"abc"})"),
+          "a percent-encoded non-ASCII reference lost its target's bound");
+    try {
+        (void)compiler.compile(schema(R"({"$defs":{"a":true},"$ref":"#/$defs/a%2"})"), {}, {});
+        check(false, "a malformed percent-escape in a reference was accepted");
+    } catch (const infernix::RequestError&) {}
+
+    const auto whole = schema(R"({"type":"array","items":{"type":"string","minLength":1.0,"maxLength":2.0},"minItems":0.0,"maxItems":2.0})");
+    check(accepts(compiler, whole, R"(["a","bc"])") && !accepts(compiler, whole, R"(["a","b","c"])") &&
+              !accepts(compiler, whole, R"([""])") && !accepts(compiler, whole, R"(["abc"])"),
+          "whole-number length bounds written with a fraction were not honoured");
+    for (const char* bad : {R"({"type":"string","maxLength":2.5})", R"({"type":"string","maxLength":-1.0})"}) {
+        try {
+            (void)compiler.compile(schema(bad), {}, {});
+            check(false, "a fractional or negative length bound was accepted");
+        } catch (const infernix::RequestError&) {}
+    }
+
+    // DR-696: a checked key within the budget is remembered; one larger than the whole budget never is.
+    int runs = 0;
+    const std::string small(1024, 'k'), huge(5u << 20, 'h');
+    for (int i = 0; i < 2; ++i) compiler.checked(small, [&] { ++runs; });
+    check(runs == 1, "a checked key was not remembered");
+    runs = 0;
+    for (int i = 0; i < 2; ++i) compiler.checked(huge, [&] { ++runs; });
+    check(runs == 2, "a checked key larger than the byte budget was retained");
+
+    const auto disjoint = schema(R"({"oneOf":[{"type":"string","maxLength":3},{"type":"null"}]})");
+    check(accepts(compiler, disjoint, R"("abc")") && accepts(compiler, disjoint, "null") &&
+              !accepts(compiler, disjoint, R"("abcd")") && !accepts(compiler, disjoint, "1"),
+          "a oneOf of a bounded string and null was refused or mis-bounded");
+}
+
 void dense_length_masks() {
     std::vector<std::string> vocabulary{"\"", "a\"", "aa\"", "aaaa\"", "\"a"};
     for (char a = 'a'; a <= 'z'; ++a)
@@ -224,6 +270,7 @@ int main(int argc, char** argv) {
         } else {
             contracts(compiler);
             length_boundaries(compiler);
+            reference_bound_and_oneof_fixes(compiler);
             dense_length_masks();
             std::cout << "JSON/schema CPU contracts passed\n";
         }

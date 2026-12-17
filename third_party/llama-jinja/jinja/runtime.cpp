@@ -225,8 +225,25 @@ value binary_expression::execute_impl(context& ctx) {
         return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
     }
 
-    // Equality operators
     value right_val = right->execute(ctx);
+    return combine(kind, op.value, std::move(left_val), std::move(right_val), ctx);
+}
+
+value comparison_chain_expression::execute_impl(context& ctx) {
+    value left_val = operands[0]->execute(ctx);
+    value result   = mk_val<value_bool>(true);
+    for (size_t i = 0; i < ops.size(); ++i) {
+        value right_val = operands[i + 1]->execute(ctx);
+        result = binary_expression::combine(kinds[i], ops[i].value, left_val, right_val, ctx);
+        if (!result->as_bool()) return result;
+        left_val = std::move(right_val);
+    }
+    return result;
+}
+
+value binary_expression::combine(operation kind, const std::string& op_text, value left_val,
+                                 value right_val, context& ctx) {
+    // Equality operators
     if (kind == operation::equal) {
         return mk_val<value_bool>(*left_val == *right_val);
     } else if (kind == operation::not_equal) {
@@ -254,7 +271,7 @@ value binary_expression::execute_impl(context& ctx) {
             // `true`
             return mk_val<value_bool>(kind == operation::not_in);
         }
-        throw std::runtime_error("Cannot perform operation " + op.value + " on undefined values");
+        throw std::runtime_error("Cannot perform operation " + op_text + " on undefined values");
     } else if (is_val<value_none>(left_val) || is_val<value_none>(right_val)) {
         if (!is_val<value_none>(right_val) && (kind == operation::in || kind == operation::not_in)) {
             // case: none in {'low': 1}
@@ -263,6 +280,25 @@ value binary_expression::execute_impl(context& ctx) {
             return mk_val<value_bool>(kind == operation::in ? member : !member);
         }
         throw std::runtime_error("Cannot perform operation on null values");
+    }
+
+    // A boolean is the integer 0 or 1 in arithmetic and ordering, as in Python.
+    if (kind != operation::in && kind != operation::not_in) {
+        if (is_val<value_bool>(left_val) && right_val->is_numeric()) {
+            left_val = mk_val<value_int>(left_val->val_int);
+        }
+        if (is_val<value_bool>(right_val) && left_val->is_numeric()) {
+            right_val = mk_val<value_int>(right_val->val_int);
+        }
+        // a boolean beside a repeated string or list is the count
+        if (is_val<value_bool>(right_val) &&
+            (is_val<value_string>(left_val) || is_val<value_array>(left_val))) {
+            right_val = mk_val<value_int>(right_val->val_int);
+        }
+        if (is_val<value_bool>(left_val) &&
+            (is_val<value_string>(right_val) || is_val<value_array>(right_val))) {
+            left_val = mk_val<value_int>(left_val->val_int);
+        }
     }
 
     // Float operations
@@ -281,7 +317,8 @@ value binary_expression::execute_impl(context& ctx) {
             }
         } else if (!is_float &&
                    (kind == operation::add || kind == operation::subtract ||
-                    kind == operation::multiply || kind == operation::modulo)) {
+                    kind == operation::multiply || kind == operation::modulo ||
+                    kind == operation::floor_divide)) {
             // integer arithmetic is exact over int64; a result outside it is an error
             const int64_t a = left_val->val_int;
             const int64_t b = right_val->val_int;
@@ -300,6 +337,15 @@ value binary_expression::execute_impl(context& ctx) {
                     overflow = b > 0 ? a < INT64_MIN / b : a != 0 && b < INT64_MAX / a;
                 }
                 res = overflow ? 0 : a * b;
+            } else if (kind == operation::floor_divide) {
+                // Python's floor division rounds toward negative infinity
+                if (b == 0) throw std::runtime_error("integer division by zero");
+                if (a == INT64_MIN && b == -1) {
+                    overflow = true;
+                } else {
+                    res = a / b;
+                    if (a % b != 0 && (a < 0) != (b < 0)) --res;
+                }
             } else {
                 // Python's modulo: the result takes the divisor's sign
                 if (b == 0) throw std::runtime_error("integer modulo by zero");
@@ -307,7 +353,7 @@ value binary_expression::execute_impl(context& ctx) {
                 if (res != 0 && (res < 0) != (b < 0)) res += b;
             }
             if (overflow) {
-                throw std::runtime_error("Integer overflow in operation " + op.value);
+                throw std::runtime_error("Integer overflow in operation " + op_text);
             }
             return mk_val<value_int>(res);
         } else {
@@ -316,7 +362,28 @@ value binary_expression::execute_impl(context& ctx) {
             if (kind == operation::add) return mk_val<value_float>(a + b);
             if (kind == operation::subtract) return mk_val<value_float>(a - b);
             if (kind == operation::multiply) return mk_val<value_float>(a * b);
-            if (kind == operation::divide) return mk_val<value_float>(a / b);
+            if (kind == operation::divide) {
+                // a zero divisor (0.0 and -0.0) is a template error, as in Python
+                if (b == 0.0) throw std::runtime_error("division by zero");
+                return mk_val<value_float>(a / b);
+            }
+            if (kind == operation::floor_divide) {
+                if (b == 0.0) throw std::runtime_error("float floor division by zero");
+                // Python's float floor division (float_floor_div)
+                double mod = std::fmod(a, b);
+                double div = (a - mod) / b;
+                if (mod != 0.0) {
+                    if ((b < 0.0) != (mod < 0.0)) div -= 1.0;
+                }
+                double floored;
+                if (div != 0.0) {
+                    floored = std::floor(div);
+                    if (div - floored > 0.5) floored += 1.0;
+                } else {
+                    floored = std::copysign(0.0, a / b);
+                }
+                return mk_val<value_float>(floored);
+            }
             if (kind == operation::modulo) {
                 if (b == 0.0) throw std::runtime_error("float modulo by zero");
                 double rem = std::fmod(a, b);
@@ -329,6 +396,45 @@ value binary_expression::execute_impl(context& ctx) {
                 return mk_val<value_float>(rem);
             }
         }
+    }
+
+    // Ordering of two lists or two tuples compares element by element
+    if (is_val<value_array>(left_val) && is_val<value_array>(right_val) &&
+        (kind == operation::less || kind == operation::greater ||
+         kind == operation::greater_equal || kind == operation::less_equal)) {
+        switch (kind) {
+        case operation::less: return mk_val<value_bool>(value_compare(left_val, right_val, lt));
+        case operation::greater: return mk_val<value_bool>(value_compare(left_val, right_val, gt));
+        case operation::greater_equal:
+            return mk_val<value_bool>(value_compare(left_val, right_val, ge));
+        default:
+            return mk_val<value_bool>(value_compare(left_val, right_val, lt) ||
+                                      *left_val == *right_val);
+        }
+    }
+
+    // Python-style list and tuple repetition
+    if (kind == operation::multiply &&
+        ((is_val<value_array>(left_val) && is_val<value_int>(right_val)) ||
+         (is_val<value_int>(left_val) && is_val<value_array>(right_val)))) {
+        const value& seq     = is_val<value_array>(left_val) ? left_val : right_val;
+        const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int()
+                                                             : left_val->as_int();
+        const auto& items    = seq->as_array();
+        std::vector<value> repeated;
+        if (repeat > 0 && !items.empty()) {
+            constexpr uint64_t kMaxItems = uint64_t{1} << 26;
+            if (static_cast<uint64_t>(repeat) > kMaxItems / items.size()) {
+                throw std::runtime_error("sequence repetition is too large");
+            }
+            repeated.reserve(items.size() * static_cast<size_t>(repeat));
+            for (int64_t i = 0; i < repeat; ++i) {
+                ctx.checkpoint();
+                repeated.insert(repeated.end(), items.begin(), items.end());
+            }
+        }
+        if (is_val<value_tuple>(seq)) return mk_val<value_tuple>(std::move(repeated));
+        return mk_val<value_array>(std::move(repeated));
     }
 
     // Array operations
@@ -397,7 +503,7 @@ value binary_expression::execute_impl(context& ctx) {
         }
     }
 
-    throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() +
+    throw std::runtime_error("Unknown operator \"" + op_text + "\" between " + left_val->type() +
                              " and " + right_val->type());
 }
 
@@ -423,46 +529,54 @@ static const func_handler& filter_builtin(const std::string& name, const value& 
     return it->second;
 }
 
+static const std::string& filter_alias(const std::string& filter_id) {
+    static const std::string length = "length", default_value = "default", escape = "escape",
+                             strip = "strip";
+    if (filter_id == "count") return length;
+    if (filter_id == "d") return default_value;
+    if (filter_id == "e") return escape;
+    if (filter_id == "trim") return strip;
+    return filter_id;
+}
+
+// A filter by name: `extra_args` are its arguments after the input (named ones as kwargs).
+value apply_named_filter(const std::string& name, const value& input_in,
+                         const std::vector<value>& extra_args, context& ctx) {
+    const std::string& filter_id = filter_alias(name);
+    value input                  = input_in;
+
+    // TODO: Refactor filters so this coercion can be done automatically
+    if (!input->is_undefined() && !is_val<value_string>(input) &&
+        (filter_id == "capitalize" || filter_id == "lower" || filter_id == "replace" ||
+         filter_id == "strip" || filter_id == "title" || filter_id == "upper" ||
+         filter_id == "wordcount")) {
+        input = mk_val<value_string>(input->as_string());
+    }
+    func_args args(ctx);
+    args.func_name = filter_id;
+    args.push_back(input);
+    for (const auto& extra : extra_args) args.push_back(extra);
+
+    // default and format are filters of every value, not methods of one type
+    if (filter_id == "default" || filter_id == "format") {
+        return global_builtins().at("filter_" + filter_id)(args);
+    }
+    return filter_builtin(filter_id, input)(args);
+}
+
 static value apply_filter(value input, const statement_ptr& filter, context& ctx) {
-    const auto filter_alias = [](const std::string& filter_id) -> const std::string& {
-        static const std::string length = "length", default_value = "default",
-                                 escape = "escape", strip = "strip";
-        if (filter_id == "count") return length;
-        if (filter_id == "d") return default_value;
-        if (filter_id == "e") return escape;
-        if (filter_id == "trim") return strip;
-        return filter_id;
-    };
-
     if (is_stmt<identifier>(filter)) {
-        const std::string& filter_id = filter_alias(cast_stmt<identifier>(filter)->val);
-
-        // TODO: Refactor filters so this coercion can be done automatically
-        if (!input->is_undefined() && !is_val<value_string>(input) &&
-            (filter_id == "capitalize" || filter_id == "lower" || filter_id == "replace" ||
-             filter_id == "strip" || filter_id == "title" || filter_id == "upper" ||
-             filter_id == "wordcount")) {
-            input = mk_val<value_string>(input->as_string());
-        }
-        const func_handler& handler = filter_builtin(filter_id, input);
-        func_args args(ctx);
-        args.func_name = filter_id;
-        args.push_back(input);
-        return handler(args);
+        return apply_named_filter(cast_stmt<identifier>(filter)->val, input, {}, ctx);
 
     } else if (is_stmt<call_expression>(filter)) {
         auto call = cast_stmt<call_expression>(filter);
         if (!is_stmt<identifier>(call->callee)) {
             throw std::runtime_error("Filter callee must be an identifier");
         }
-        const std::string& filter_id = filter_alias(cast_stmt<identifier>(call->callee)->val);
-
-        func_args args(ctx);
-        args.func_name = filter_id;
-        args.push_back(input);
-        for (const auto& arg_expr : call->args) { args.push_back(arg_expr->execute(ctx)); }
-
-        return filter_builtin(filter_id, input)(args);
+        std::vector<value> extra_args;
+        for (const auto& arg_expr : call->args) { extra_args.push_back(arg_expr->execute(ctx)); }
+        return apply_named_filter(cast_stmt<identifier>(call->callee)->val, input, extra_args,
+                                  ctx);
 
     } else {
         throw std::runtime_error("Invalid filter expression");
@@ -475,11 +589,18 @@ value filter_expression::execute_impl(context& ctx) {
 
 flow filter_statement::render_impl(context& ctx, string& out) {
     auto block = mk_val<value_string>();
-    // As in Jinja2, loop control inside the block leaves the loop without the filtered output.
-    if (const flow result = render_list(body, ctx, block->val_str); result != flow::next) {
-        return result;
+    // As in Jinja2, the block has a scope of its own, and loop control inside it leaves the
+    // loop without the filtered output.
+    {
+        context block_scope(ctx);
+        if (const flow result = render_list(body, block_scope, block->val_str);
+            result != flow::next) {
+            return result;
+        }
     }
-    append_output(out, apply_filter(std::move(block), filter, ctx));
+    value filtered = std::move(block);
+    for (const auto& filter : filters) filtered = apply_filter(std::move(filtered), filter, ctx);
+    append_output(out, filtered);
     return flow::next;
 }
 
@@ -558,6 +679,21 @@ flow if_statement::render_impl(context& ctx, string& out) {
 
 namespace {
 
+// The items iterating a value gives: a list's items, a string's characters, a mapping's keys.
+std::vector<value> iterate_values(const value& item) {
+    if (is_val<value_array>(item)) return item->as_array();
+    std::vector<value> items;
+    if (is_val<value_string>(item)) {
+        const string text = item->as_string();
+        for (const auto& ch : unicode::characters(text.str())) {
+            items.push_back(mk_val<value_string>(text.cut_bytes(ch.begin, ch.end)));
+        }
+    } else {
+        for (const auto& pair : item->as_ordered_object()) items.push_back(pair.first);
+    }
+    return items;
+}
+
 // Binds one element to a loop's target: a name, or a tuple of names unpacked from the element.
 void bind_target(context& scope, const statement_ptr& target, const value& item) {
     if (const auto* name = cast_stmt<identifier>(target)) {
@@ -566,22 +702,23 @@ void bind_target(context& scope, const statement_ptr& target, const value& item)
     }
     const auto* tuple = cast_stmt<tuple_literal>(target);
     if (!tuple) throw std::runtime_error("Invalid loop variable(s): " + target->type());
-    if (!is_val<value_array>(item)) {
+    // Any iterable unpacks: a list or tuple by item, a string by character, a mapping by key.
+    if (!is_val<value_array>(item) && !is_val<value_string>(item) && !is_val<value_object>(item)) {
         throw std::runtime_error("Cannot unpack non-iterable type: " + item->type());
     }
-    const auto& items = item->as_array();
+    const std::vector<value> items = iterate_values(item);
     if (tuple->val.size() != items.size()) {
         throw std::runtime_error(std::string("Too ") +
                                  (tuple->val.size() > items.size() ? "few" : "many") +
                                  " items to unpack");
     }
     for (size_t j = 0; j < tuple->val.size(); ++j) {
-        const auto* element = cast_stmt<identifier>(tuple->val[j]);
-        if (!element) {
+        // a nested group (a, (b, c)) unpacks the same way
+        if (!is_stmt<identifier>(tuple->val[j]) && !is_stmt<tuple_literal>(tuple->val[j])) {
             throw std::runtime_error("Cannot unpack non-identifier type: " +
                                      tuple->val[j]->type());
         }
-        scope.set_val(element->val, items[j]);
+        bind_target(scope, tuple->val[j], items[j]);
     }
 }
 
@@ -592,13 +729,14 @@ void bind_target(context& scope, const statement_ptr& target, const value& item)
 class value_loop_t final : public value_object_t {
 public:
     value_loop_t(value iterable, const statement_ptr& target, statement* condition,
-                 context* condition_scope)
+                 context* condition_scope, for_statement* recursive_loop,
+                 std::weak_ptr<scope_frame> definition_scope, std::int64_t depth)
         : iterable_(std::move(iterable)), target_(target), condition_(condition),
-          condition_scope_(condition_scope) {
+          condition_scope_(condition_scope), recursive_loop_(recursive_loop),
+          definition_scope_(std::move(definition_scope)), depth_(depth) {
         has_builtins = false; // loop object has no builtins
         if (is_val<value_object>(iterable_)) {
-            kind_ = source::mapping;
-            keys_ = is_stmt<identifier>(target);
+            kind_ = source::mapping; // a mapping iterates its keys
         } else if (is_val<value_string>(iterable_)) {
             kind_  = source::characters;
             text_  = iterable_->as_string();
@@ -627,6 +765,16 @@ public:
 
     // The loop has ended: its condition scope is gone, so a later look-ahead finds no element.
     void finish() noexcept { condition_scope_ = nullptr; }
+
+    // loop(children) of a recursive loop: the loop over `children`, one level deeper, as text.
+    value call(const func_args& args) const {
+        if (!recursive_loop_) throw std::runtime_error("loop is not recursive");
+        args.ensure_count(1, 1);
+        context scope(args.ctx, definition_scope_);
+        auto out = mk_val<value_string>();
+        recursive_loop_->run(scope, args.get_pos(0), out->val_str, depth_ + 1);
+        return out;
+    }
 
     value& at(const value& key, value& default_val) override {
         ensure_hashable_key(key);
@@ -699,18 +847,23 @@ private:
         length,
         previtem,
         nextitem,
+        // members the object form does not list
+        depth,
+        depth0,
+        changed,
     };
-    static constexpr std::size_t kFields = 9;
-    static constexpr std::array<std::string_view, kFields> kNames{
-        "index", "index0", "revindex", "revindex0", "first",
-        "last",  "length", "previtem", "nextitem"};
+    static constexpr std::size_t kFields    = 9;
+    static constexpr std::size_t kAllFields = 12;
+    static constexpr std::array<std::string_view, kAllFields> kNames{
+        "index", "index0",   "revindex", "revindex0", "first",  "last",
+        "length", "previtem", "nextitem", "depth",    "depth0", "changed"};
 
     static std::optional<field> field_of(const value& key) {
         if (!is_val<value_string>(key)) return std::nullopt;
         const auto& parts = key->val_str.parts;
         const std::string joined = parts.size() == 1 ? std::string() : key->val_str.str();
         const std::string_view name = parts.size() == 1 ? std::string_view(parts[0].val) : joined;
-        for (std::size_t i = 0; i < kFields; ++i) {
+        for (std::size_t i = 0; i < kAllFields; ++i) {
             if (kNames[i] == name) return static_cast<field>(i);
         }
         return std::nullopt;
@@ -744,16 +897,7 @@ private:
         }
         const std::size_t i = cursor_++;
         switch (kind_) {
-        case source::mapping: {
-            const auto& pair = iterable_->as_ordered_object()[i];
-            // `for key in mapping` iterates keys; a tuple target unpacks (key, value) pairs.
-            if (keys_) {
-                item = pair.first;
-            } else {
-                item = mk_val<value_tuple>(pair);
-            }
-            break;
-        }
+        case source::mapping: item = iterable_->as_ordered_object()[i].first; break;
         case source::characters:
             item = mk_val<value_string>(text_.cut_bytes(chars_[i].begin, chars_[i].end));
             break;
@@ -814,6 +958,21 @@ private:
             const value* next = peek();
             return next ? *next : mk_val<value_undefined>("nextitem");
         }
+        case field::depth: return mk_val<value_int>(depth_);
+        case field::depth0: return mk_val<value_int>(depth_ - 1);
+        case field::changed: {
+            // loop.changed(*values): true when the values differ from the previous call's
+            auto last = changed_;
+            return mk_val<value_func>("changed", [last](const func_args& args) -> value {
+                const auto& now = args.get_args();
+                const bool same =
+                    *last && (*last)->size() == now.size() &&
+                    std::equal(now.begin(), now.end(), (*last)->begin(),
+                               [](const value& a, const value& b) { return *a == *b; });
+                if (!same) *last = std::make_shared<std::vector<value>>(now);
+                return mk_val<value_bool>(!same);
+            });
+        }
         }
         throw std::logic_error("invalid loop member");
     }
@@ -831,8 +990,13 @@ private:
     const statement_ptr& target_;
     statement* condition_;
     context* condition_scope_;
+    for_statement* recursive_loop_; // set for {% for ... recursive %}
+    std::weak_ptr<scope_frame> definition_scope_;
+    std::int64_t depth_;
+    // The arguments of the last loop.changed() call (null before the first).
+    std::shared_ptr<std::shared_ptr<std::vector<value>>> changed_ =
+        std::make_shared<std::shared_ptr<std::vector<value>>>();
     source kind_ = source::sequence;
-    bool keys_   = false;
     string text_;
     std::vector<unicode::Character> chars_;
     std::size_t cursor_ = 0;
@@ -842,17 +1006,19 @@ private:
     value previous_;
     std::int64_t index0_ = -1;
     std::optional<std::int64_t> length_;
-    std::array<value, kFields> slots_;
+    std::array<value, kAllFields> slots_;
 };
 
 } // namespace
 
 flow for_statement::render_impl(context& ctx, string& out) {
-    context scope(ctx); // new scope for loop variables
-
     const auto* select           = cast_stmt<select_expression>(iterable);
     const statement_ptr& subject = select ? select->lhs : iterable;
-    value iterable_val           = subject->execute(scope);
+    return run(ctx, subject->execute(ctx), out, 1);
+}
+
+flow for_statement::run(context& ctx, value iterable_val, string& out, std::int64_t depth) {
+    const auto* select = cast_stmt<select_expression>(iterable);
 
     if (iterable_val->is_undefined()) { iterable_val = mk_val<value_array>(); }
 
@@ -867,16 +1033,19 @@ flow for_statement::render_impl(context& ctx, string& out) {
     if (select && select->test) condition_scope.emplace(ctx);
     const auto loop = std::make_shared<value_loop_t>(
         std::move(iterable_val), loopvar, select ? select->test.get() : nullptr,
-        condition_scope ? &*condition_scope : nullptr);
+        condition_scope ? &*condition_scope : nullptr, recursive ? this : nullptr,
+        recursive ? ctx.capture_scope() : std::weak_ptr<scope_frame>(), depth);
     struct finish_guard {
         value_loop_t& loop;
         ~finish_guard() { loop.finish(); }
     } finished{*loop};
 
-    // As in Jinja2, the else block runs when no iteration completed its body.
+    // As in Jinja2, the else block runs when no iteration completed its body. Every iteration
+    // has a scope of its own: what the body assigns does not reach the next iteration.
     bool iterated = false;
     while (loop->advance()) {
         ctx.checkpoint();
+        context scope(ctx);
         scope.set_val("loop", loop);
         bind_target(scope, loopvar, loop->current());
         const flow result = render_list(body, scope, out);
@@ -884,10 +1053,19 @@ flow for_statement::render_impl(context& ctx, string& out) {
         if (result == flow::continue_loop) continue;
         iterated = true;
     }
-    // The else block belongs to the enclosing scope, and loop control there is the enclosing
-    // loop's.
-    if (!iterated) return render_list(default_block, ctx, out);
+    // The else block has a scope of its own, and loop control there is the enclosing loop's.
+    if (!iterated) {
+        context else_scope(ctx);
+        return render_list(default_block, else_scope, out);
+    }
     return flow::next;
+}
+
+flow with_statement::render_impl(context& ctx, string& out) {
+    // the values see the enclosing scope only; the block then has the names and a scope of its own
+    context scope(ctx);
+    for (size_t i = 0; i < names.size(); ++i) scope.set_val(names[i], values[i]->execute(ctx));
+    return render_list(body, scope, out);
 }
 
 set_statement::set_statement(statement_ptr&& assignee, statement_ptr&& value, statements&& body)
@@ -903,11 +1081,17 @@ flow set_statement::render_impl(context& ctx, string&) {
         rhs = val->execute(ctx);
     } else {
         auto block = mk_val<value_string>();
-        // As in Jinja2, loop control inside the block leaves the variable unassigned.
-        if (const flow result = render_list(body, ctx, block->val_str); result != flow::next) {
-            return result;
+        // As in Jinja2, the block renders in a scope of its own (what it assigns stays inside),
+        // and loop control inside it leaves the variable unassigned.
+        {
+            context block_scope(ctx);
+            if (const flow result = render_list(body, block_scope, block->val_str);
+                result != flow::next) {
+                return result;
+            }
         }
         rhs = std::move(block);
+        for (const auto& filter : filters) rhs = apply_filter(std::move(rhs), filter, ctx);
     }
 
     if (assignee_name) {
@@ -915,25 +1099,8 @@ flow set_statement::render_impl(context& ctx, string&) {
         ctx.set_val(assignee_name->val, rhs);
 
     } else if (is_stmt<tuple_literal>(assignee)) {
-        // case: {% set a, b = value %}
-        auto tuple = cast_stmt<tuple_literal>(assignee);
-        if (!is_val<value_array>(rhs)) {
-            throw std::runtime_error("Cannot unpack non-iterable type in set: " + rhs->type());
-        }
-        auto& arr = rhs->as_array();
-        if (arr.size() != tuple->val.size()) {
-            throw std::runtime_error(std::string("Too ") +
-                                     (tuple->val.size() > arr.size() ? "few" : "many") +
-                                     " items to unpack in set");
-        }
-        for (size_t i = 0; i < tuple->val.size(); ++i) {
-            auto& elem = tuple->val[i];
-            if (!is_stmt<identifier>(elem)) {
-                throw std::runtime_error("Cannot unpack to non-identifier in set: " + elem->type());
-            }
-            auto var_name = cast_stmt<identifier>(elem)->val;
-            ctx.set_val(var_name, arr[i]);
-        }
+        // case: {% set a, (b, c) = value %}: any iterable of the right length unpacks
+        bind_target(ctx, assignee, rhs);
 
     } else if (is_stmt<member_expression>(assignee)) {
         // case: {% set ns.my_var = value %}
@@ -949,6 +1116,10 @@ flow set_statement::render_impl(context& ctx, string&) {
             throw std::runtime_error("Cannot assign to member of non-object");
         }
         auto obj_ptr = cast_val<value_object>(object);
+        // As in Jinja2, only a namespace takes attribute assignment (not a mapping or the loop)
+        if (!obj_ptr->is_namespace) {
+            throw std::runtime_error("cannot assign attribute on non-namespace object");
+        }
         obj_ptr->insert(prop_name, rhs);
 
     } else {
@@ -958,7 +1129,8 @@ flow set_statement::render_impl(context& ctx, string&) {
 }
 
 static void bind_parameters(const std::string& name, const statements& parameters,
-                            const func_args& args, context& ctx) {
+                            const func_args& args, context& ctx, bool uses_varargs,
+                            bool uses_kwargs) {
     std::vector<value> positional;
     std::map<std::string, value> named;
     for (const auto& input : args.get_args()) {
@@ -969,8 +1141,28 @@ static void bind_parameters(const std::string& name, const statements& parameter
         } else
             positional.push_back(input);
     }
-    if (positional.size() > parameters.size())
+    // The call block's caller is an argument of the macro it calls: a declared parameter takes
+    // it like any other, otherwise it is the macro's own implicit `caller`.
+    if (const auto it = named.find("caller"); it != named.end()) {
+        const bool declared =
+            std::any_of(parameters.begin(), parameters.end(), [](const statement_ptr& parameter) {
+                const auto* plain = cast_stmt<identifier>(parameter);
+                const auto* with_default = cast_stmt<keyword_argument_expression>(parameter);
+                const auto* key = plain ? plain : cast_stmt<identifier>(with_default->key);
+                return key && key->val == "caller";
+            });
+        if (!declared) {
+            ctx.set_val("caller", it->second);
+            named.erase(it);
+        }
+    }
+    if (positional.size() > parameters.size() && !uses_varargs)
         throw std::runtime_error("too many arguments to macro " + name);
+    if (uses_varargs) {
+        std::vector<value> extra;
+        for (size_t i = parameters.size(); i < positional.size(); ++i) extra.push_back(positional[i]);
+        ctx.set_val("varargs", mk_val<value_tuple>(std::move(extra)));
+    }
     for (size_t i = 0; i < parameters.size(); ++i) {
         const auto* plain        = cast_stmt<identifier>(parameters[i]);
         const auto* with_default = cast_stmt<keyword_argument_expression>(parameters[i]);
@@ -991,7 +1183,13 @@ static void bind_parameters(const std::string& name, const statements& parameter
             input = mk_val<value_undefined>(key);
         ctx.set_val(key, input);
     }
-    if (!named.empty()) throw std::runtime_error("unknown macro argument: " + named.begin()->first);
+    if (uses_kwargs) {
+        auto extra = mk_val<value_object>();
+        for (const auto& [key, val] : named) extra->insert(key, val);
+        ctx.set_val("kwargs", extra);
+    } else if (!named.empty()) {
+        throw std::runtime_error("unknown macro argument: " + named.begin()->first);
+    }
 }
 
 value macro_statement::execute_impl(context& ctx) {
@@ -1003,12 +1201,7 @@ value macro_statement::execute_impl(context& ctx) {
     const func_handler func = [this, name,
                                scope = ctx.capture_scope()](const func_args& args) -> value {
         context macro_ctx(args.ctx, scope);
-        if (const value* caller = args.ctx.find("caller");
-            caller && *caller && !(*caller)->is_undefined()) {
-            macro_ctx.set_val("caller", *caller);
-        }
-
-        bind_parameters(name, this->args, args, macro_ctx);
+        bind_parameters(name, this->args, args, macro_ctx, uses_varargs, uses_kwargs);
 
         // execute macro body
         return render_body(this->body, macro_ctx);
@@ -1031,20 +1224,19 @@ value call_statement::execute_impl(context& ctx) {
     const func_handler func = [this, scope = ctx.current_scope()](const func_args& args) -> value {
         context block_ctx(args.ctx, scope);
 
-        bind_parameters("caller", this->caller_args, args, block_ctx);
+        bind_parameters("caller", this->caller_args, args, block_ctx, uses_varargs, uses_kwargs);
 
         return render_body(this->body, block_ctx);
     };
 
-    context call_ctx(ctx);
-    call_ctx.set_val("caller", mk_val<value_func>("caller", func));
-
-    func_args args(call_ctx);
+    func_args args(ctx);
 
     for (const auto& arg_expr : call_expr->args) {
         auto arg_val = arg_expr->execute(ctx);
         args.push_back(arg_val);
     }
+    // the block reaches the macro as its `caller` argument, not as ambient scope
+    args.push_back(mk_val<value_kwarg>("caller", mk_val<value_func>("caller", func)));
 
     return callee_func->invoke(args);
 }
@@ -1086,7 +1278,7 @@ value member_expression::execute_impl(context& ctx) {
             value stop_val = s->stop_expr ? s->stop_expr->execute(ctx) : mk_val<value_undefined>();
 
             // translate to function call: obj.slice(start, stop, step)
-            auto slice_func = try_builtin_func(ctx, "slice", object);
+            auto slice_func = try_builtin_func(ctx, "__getslice", object);
             func_args args(ctx);
             args.push_back(start_val);
             args.push_back(stop_val);
@@ -1114,7 +1306,11 @@ value member_expression::execute_impl(context& ctx) {
         // example: {"obj": {"items": 123}} -> obj.items is the built-in function, obj['items'] is
         // 123
 
-        if (const func_handler* builtin = find_builtin(object, prop)) {
+        // Only the real methods of a mapping are attributes; a filter-only name (length, string,
+        // tojson, ...) leaves the key of that name readable.
+        const bool filter_only_name = is_val<value_object>(object) && prop != "get" &&
+                                      prop != "keys" && prop != "values" && prop != "items";
+        if (const func_handler* builtin = filter_only_name ? nullptr : find_builtin(object, prop)) {
             return mk_val<value_func>(prop, *builtin, object);
         }
         // else, fallthrough to normal property access below
@@ -1132,7 +1328,10 @@ value member_expression::execute_impl(context& ctx) {
         value missing;
         const value& found = object->at(*property, missing);
         if (&found != &missing && !is_val<value_undefined>(found)) return found;
-        return try_builtin_func(ctx, (*property)->as_string().str(), object, true);
+        if (is_val<value_string>(*property) && !is_val<value_object>(object)) {
+            return try_builtin_func(ctx, (*property)->as_string().str(), object, true);
+        }
+        return mk_val<value_undefined>("object_property"); // a missing key
 
     } else if (is_val<value_array>(object) || is_val<value_string>(object)) {
         if (is_val<value_int>(*property)) {
@@ -1176,6 +1375,9 @@ value call_expression::execute_impl(context& ctx) {
     }
     // execute callee
     value callee_val = callee->execute(ctx);
+    if (const auto* loop = dynamic_cast<const value_loop_t*>(callee_val.get())) {
+        return loop->call(args); // loop(children) of a recursive loop
+    }
     if (!is_val<value_func>(callee_val)) {
         throw std::runtime_error("Callee is not a function: got " + callee_val->type());
     }

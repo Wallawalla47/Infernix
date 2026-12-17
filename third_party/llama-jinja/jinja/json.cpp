@@ -20,7 +20,7 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
     else if (is_val<value_bool>(input))
         out << (input->as_bool() ? "true" : "false");
     else if (is_val<value_int>(input))
-        out << input->as_int();
+        out << std::to_string(input->as_int());
     else if (is_val<value_float>(input)) {
         const auto number = input->as_float();
         if (std::isnan(number))

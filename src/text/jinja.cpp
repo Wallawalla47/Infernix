@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <functional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -35,7 +36,8 @@ using Tags = std::unordered_map<std::string, std::uint32_t>;
 // `pointer` holds the input's JSON Pointer while it is converted; it is only maintained when the
 // render tags input regions.
 jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, const Tags& tags,
-                     bool literal) {
+                     bool literal, const std::function<void()>& poll) {
+    if (poll) poll(); // a large unused context is copied element by element: stay cancellable
     using namespace jinja;
     value result;
     if (input.is_null())
@@ -58,7 +60,7 @@ jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, 
         array->val_arr.reserve(input.size());
         for (std::size_t i = 0; i < input.size(); ++i) {
             if (!tags.empty()) append_pointer_component(pointer, std::to_string(i));
-            array->push_back(convert(input[i], pointer, tags, literal));
+            array->push_back(convert(input[i], pointer, tags, literal, poll));
             pointer.resize(prefix);
         }
         result = std::move(array);
@@ -69,7 +71,7 @@ jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, 
         for (const auto& item : input.items()) {
             if (!tags.empty()) append_pointer_component(pointer, item.key());
             object->insert(mk_val<value_string>(string(item.key(), 0, literal)),
-                           convert(item.value(), pointer, tags, literal));
+                           convert(item.value(), pointer, tags, literal, poll));
             pointer.resize(prefix);
         }
         result = std::move(object);
@@ -133,12 +135,13 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                           item.key()) == options.control_variables.end();
             pointer.clear();
             if (!tags.empty()) append_pointer_component(pointer, item.key());
-            context.set_val(item.key(), convert(item.value(), pointer, tags, literal));
+            context.set_val(item.key(), convert(item.value(), pointer, tags, literal, state.checkpoint));
         }
         const jinja::string rendered = jinja::runtime(context).render(impl_->program);
         TemplateOutput result;
         result.text.reserve(rendered.byte_size());
         for (const auto& part : rendered.parts) {
+            if (state.checkpoint) state.checkpoint(); // output assembly of a large render
             const auto begin = result.text.size();
             if (part.collapsed_source_end) {
                 result.boundary_mappings.push_back(

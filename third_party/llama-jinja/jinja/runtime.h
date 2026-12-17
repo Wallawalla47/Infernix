@@ -134,6 +134,10 @@ private:
     std::shared_ptr<scope_frame> frame_;
 };
 
+// A filter applied by name to `input` (extra arguments after it); used by filters taking filters.
+value apply_named_filter(const std::string& name, const value& input,
+                         const std::vector<value>& extra_args, context& ctx);
+
 // utils for visiting AST nodes
 static std::vector<statement*> stmts_to_ptr(const statements& stmts) {
     std::vector<statement*> children;
@@ -261,6 +265,7 @@ struct for_statement : public statement {
     statement_ptr iterable;
     statements body;
     statements default_block; // if no iteration took place
+    bool recursive = false;   // {% for ... recursive %}: the body may call loop(children)
 
     for_statement(statement_ptr&& loopvar, statement_ptr&& iterable, statements&& body,
                   statements&& default_block)
@@ -273,6 +278,10 @@ struct for_statement : public statement {
     std::string type() const override { return "For"; }
 
     flow render_impl(context& ctx, string& out) override;
+
+    // Runs the loop over `iterable_val` (at `depth` 1 for the loop itself, one deeper for each
+    // loop(children) call), appending its output.
+    flow run(context& ctx, value iterable_val, string& out, std::int64_t depth);
 
     void visit(context& ctx) override {
         ctx.visitor(false, this,
@@ -308,6 +317,7 @@ struct set_statement : public statement {
     statement_ptr assignee;
     statement_ptr val;
     statements body;
+    statements filters; // {% set name | filter %}...{% endset %}: applied to the captured text
 
     // {% set name = ... %}: the name, resolved once with the program.
     const identifier* assignee_name = nullptr;
@@ -329,6 +339,9 @@ struct macro_statement : public statement {
     statement_ptr name;
     statements args;
     statements body;
+    // The body reads the implicit `varargs` / `kwargs`: extra arguments are collected, not refused.
+    bool uses_varargs = false;
+    bool uses_kwargs  = false;
 
     macro_statement(statement_ptr&& name, statements&& args, statements&& body)
         : name(std::move(name)), args(std::move(args)), body(std::move(body)) {
@@ -349,6 +362,25 @@ struct macro_statement : public statement {
         ctx.visitor(
             false, this,
             {{"name", {name.get()}}, {"args", stmts_to_ptr(args)}, {"body", stmts_to_ptr(body)}});
+    }
+};
+
+// {% with a = 1, b = 2 %}...{% endwith %}: the values are evaluated outside the block, the names
+// and anything the body assigns live in a scope of their own.
+struct with_statement : public statement {
+    std::vector<std::string> names;
+    statements values;
+    statements body;
+
+    with_statement(std::vector<std::string>&& names, statements&& values, statements&& body)
+        : names(std::move(names)), values(std::move(values)), body(std::move(body)) {}
+
+    std::string type() const override { return "With"; }
+
+    flow render_impl(context& ctx, string& out) override;
+
+    void visit(context& ctx) override {
+        ctx.visitor(false, this, {{"values", stmts_to_ptr(values)}, {"body", stmts_to_ptr(body)}});
     }
 };
 
@@ -534,6 +566,7 @@ struct binary_expression : public expression {
         subtract,
         multiply,
         divide,
+        floor_divide,
         modulo,
         less,
         greater,
@@ -561,7 +594,8 @@ struct binary_expression : public expression {
             {"~", operation::concat},        {"in", operation::in},
             {"not in", operation::not_in},   {"+", operation::add},
             {"-", operation::subtract},      {"*", operation::multiply},
-            {"/", operation::divide},        {"%", operation::modulo},
+            {"/", operation::divide},        {"//", operation::floor_divide},
+            {"%", operation::modulo},
             {"<", operation::less},          {">", operation::greater},
             {">=", operation::greater_equal}, {"<=", operation::less_equal}};
         for (const auto& [text, which] : names) {
@@ -574,8 +608,35 @@ struct binary_expression : public expression {
 
     value execute_impl(context& ctx) override;
 
+    // The operator applied to two evaluated operands (not for and/or).
+    static value combine(operation kind, const std::string& op_text, value left_val,
+                         value right_val, context& ctx);
+
     void visit(context& ctx) override {
         ctx.visitor(false, this, {{"left", {left.get()}}, {"right", {right.get()}}});
+    }
+};
+
+/**
+ * a < b < c: comparisons between neighbouring operands, each operand evaluated once, ending at
+ * the first false comparison (as Python and Jinja2).
+ */
+struct comparison_chain_expression : public expression {
+    statements operands; // one more than the operators
+    std::vector<token> ops;
+    std::vector<binary_expression::operation> kinds;
+
+    comparison_chain_expression(statements&& operands, std::vector<token>&& ops)
+        : operands(std::move(operands)), ops(std::move(ops)) {
+        for (const auto& op : this->ops) kinds.push_back(binary_expression::classify(op.value));
+    }
+
+    std::string type() const override { return "ComparisonChain"; }
+
+    value execute_impl(context& ctx) override;
+
+    void visit(context& ctx) override {
+        ctx.visitor(false, this, {{"operands", stmts_to_ptr(operands)}});
     }
 };
 
@@ -611,12 +672,12 @@ struct filter_expression : public expression {
 };
 
 struct filter_statement : public statement {
-    statement_ptr filter;
+    statements filters; // applied in order to the rendered body
     statements body;
 
-    filter_statement(statement_ptr&& filter, statements&& body)
-        : filter(std::move(filter)), body(std::move(body)) {
-        chk_type<identifier, call_expression>(this->filter);
+    filter_statement(statements&& filters, statements&& body)
+        : filters(std::move(filters)), body(std::move(body)) {
+        for (const auto& filter : this->filters) chk_type<identifier, call_expression>(filter);
     }
 
     std::string type() const override { return "FilterStatement"; }
@@ -624,7 +685,7 @@ struct filter_statement : public statement {
     flow render_impl(context& ctx, string& out) override;
 
     void visit(context& ctx) override {
-        ctx.visitor(false, this, {{"filter", {filter.get()}}, {"body", stmts_to_ptr(body)}});
+        ctx.visitor(false, this, {{"filters", stmts_to_ptr(filters)}, {"body", stmts_to_ptr(body)}});
     }
 };
 
@@ -768,6 +829,8 @@ struct call_statement : public statement {
     statement_ptr call;
     statements caller_args;
     statements body;
+    bool uses_varargs = false; // the block reads the implicit varargs / kwargs
+    bool uses_kwargs  = false;
 
     call_statement(statement_ptr&& call, statements&& caller_args, statements&& body)
         : call(std::move(call)), caller_args(std::move(caller_args)), body(std::move(body)) {

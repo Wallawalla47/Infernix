@@ -895,28 +895,40 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
-    if (!append_normalized_bpe_ids(encoded.input_ids, normalized, bpe, max_tokens, scratch,
-                                   has_internal_boundary ? &token_ends : nullptr,
-                                   has_internal_boundary ? &word_ends : nullptr)) {
-        return false;
-    }
+    const bool complete =
+        append_normalized_bpe_ids(encoded.input_ids, normalized, bpe, max_tokens, scratch,
+                                  has_internal_boundary ? &token_ends : nullptr,
+                                  has_internal_boundary ? &word_ends : nullptr);
     const std::size_t token_end = encoded.input_ids.size();
     if (!has_internal_boundary) {
         for (const IndexedByteBoundary boundary : boundaries) {
+            // A capped text maps only its start; its end lies in the omitted part (DR-321).
+            if (!complete && boundary.offset != text_offset) { continue; }
             const std::size_t frontier = boundary.offset == text_offset ? token_base : token_end;
             encoded.boundaries[boundary.index] =
                 TokenBoundaryResult{.exact_frontier = frontier, .stable_frontier = frontier};
         }
-        return true;
+        return complete;
     }
+    // A capped text maps the markers inside the retained tokens and claims nothing beyond them.
+    const std::size_t retained_end = token_ends.empty() ? 0 : token_ends.back();
 
     const auto normalize = [nfc](std::string_view part) { return nfc ? uni::normalize_nfc(part) : std::string(part); };
     std::vector<std::size_t> normalized_boundaries(boundaries.size());
+    // A marker inside a multibyte character cannot be normalized as a slice (RX-646): it resolves to
+    // the character's start and claims no exact frontier.
+    const auto char_start = [&](std::size_t local) {
+        while (local > 0 && local < text.size() &&
+               (static_cast<unsigned char>(text[local]) & 0xC0U) == 0x80U) {
+            --local;
+        }
+        return local;
+    };
     std::string independently_normalized;
     independently_normalized.reserve(normalized.size());
     std::size_t raw_begin = 0;
     for (std::size_t request = 0; request < boundaries.size(); ++request) {
-        const std::size_t raw_end = boundaries[request].offset - text_offset;
+        const std::size_t raw_end = char_start(boundaries[request].offset - text_offset);
         if (raw_end != raw_begin) {
             independently_normalized += normalize(text.substr(raw_begin, raw_end - raw_begin));
             raw_begin = raw_end;
@@ -939,7 +951,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         std::size_t base_raw  = 0;
         std::size_t base_norm = 0;
         for (std::size_t request = 0; request < boundaries.size(); ++request) {
-            const std::size_t raw = boundaries[request].offset - text_offset;
+            const std::size_t raw = char_start(boundaries[request].offset - text_offset);
             const bool hard       = raw == 0 || raw == text.size() || ascii_at(raw);
             std::size_t window_begin = raw;
             if (!hard) {
@@ -970,11 +982,17 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         }
     }
 
+    for (std::size_t request = 0; request < boundaries.size(); ++request) {
+        const std::size_t local = boundaries[request].offset - text_offset;
+        if (char_start(local) != local) { split_seam[request] = true; }
+    }
+
     std::size_t token_cursor    = 0;
     std::size_t word_cursor     = 0;
     std::size_t stable_frontier = token_base;
     for (std::size_t request = 0; request < boundaries.size(); ++request) {
         const std::size_t normalized_boundary = normalized_boundaries[request];
+        if (!complete && normalized_boundary > retained_end) { continue; }
         while (token_cursor < token_ends.size() &&
                token_ends[token_cursor] <= normalized_boundary) {
             ++token_cursor;
@@ -993,7 +1011,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
             .exact_frontier  = exact ? std::optional<std::size_t>(frontier) : std::nullopt,
             .stable_frontier = stable_frontier};
     }
-    return true;
+    return complete;
 }
 
 } // namespace
@@ -1044,8 +1062,9 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     special_token_ids_.resize(decoded_token_bytes_.size());
     for (const AddedToken& token : added_tokens_) {
         const auto index             = static_cast<std::size_t>(token.id);
+        // An overlay marks a vocabulary entry: it keeps the entry's byte-level decoding and lookup (DR-596).
+        added_token_ids.at(index)    = !vocab_metadata.occupied_ids.contains(token.id);
         valid_token_ids_.at(index)   = true;
-        added_token_ids.at(index)    = true;
         special_token_ids_.at(index) = token.special;
     }
     for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
@@ -1158,9 +1177,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             ++boundary_cursor;
         }
         encoded.input_ids.push_back(match_token->id);
-        // At the cap with input left, a later token is omitted; at the input's end nothing is, and the
-        // boundaries below are mapped.
-        if (encoded.input_ids.size() == options.max_tokens && token_end != text.size()) { return encoded; }
+        // The retained token's end is mapped even at the cap; boundaries inside omitted text stay unset.
         while (boundary_cursor < boundaries.size() &&
                boundaries[boundary_cursor].offset == token_end) {
             encoded.boundaries[boundaries[boundary_cursor].index] =
@@ -1168,6 +1185,8 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                     .stable_frontier = encoded.input_ids.size()};
             ++boundary_cursor;
         }
+        // At the cap with input left, a later token is omitted.
+        if (encoded.input_ids.size() == options.max_tokens && token_end != text.size()) { return encoded; }
         pos            = token_end;
         ordinary_begin = pos;
     }

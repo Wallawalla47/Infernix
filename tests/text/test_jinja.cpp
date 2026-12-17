@@ -452,6 +452,170 @@ int jinja2_parity() {
     return failures;
 }
 
+// Jinja2 3.1.6 parity of the language and filter set (DR-030..DR-997): every expected text is
+// Python Jinja2's output (trim_blocks, lstrip_blocks, loopcontrols) for the same template.
+int jinja2_language_parity() {
+    struct Example {
+        const char* id;
+        std::string source;
+        std::string context; // JSON
+        std::string expected;
+    };
+    struct Refusal {
+        const char* id;
+        std::string source;
+        std::string context;
+    };
+    const Example cases[]{
+        {"DR-053", "a{% if true %}x{% endif %}", "{}", "ax"},
+        {"DR-053b", "a{% if true %}x{% endif %}b", "{}", "axb"},
+        {"DR-053c", "\n  {% if true %}x{% endif %}", "{}", "\nx"},
+        {"DR-053d", " {% if true %}x{% endif %}", "{}", "x"},
+        {"DR-054cr", "a{{ 1 }}\r", "{}", "a1"},
+        {"DR-054lf", "a{{ 1 }}\n", "{}", "a1"},
+        {"DR-054crlf", "a{{ 1 }}\r\n", "{}", "a1"},
+        {"DR-394a", "x\n   {%+ if true %}y{% endif %}", "{}", "x\n   y"},
+        {"DR-394b", "{% if true +%}\nx{% endif %}", "{}", "\nx"},
+        {"DR-394c", "{% if true %}\nx{% endif %}", "{}", "x"},
+        {"DR-394d", "a  {#+ c #}\n b", "{}", "a   b"},
+        {"DR-394e", "{# c +#}\n b", "{}", "\n b"},
+        {"DR-971a", "{{ 7 // 2 }}|{{ -7 // 2 }}|{{ 7 // -2 }}|{{ 7.5 // 2 }}|{{ 7 // 2.0 }}", "{}", "3|-4|-4|3.0|3.0"},
+        {"DR-078d", "{{ 7 / 2 }}|{{ 6 / 3 }}", "{}", "3.5|2.0"},
+        {"DR-079a", "{{ 1 < 2 < 3 }}|{{ 3 < 2 < 1 }}|{{ 1 < 2 > 3 }}|{{ 1 == 1 == 1 }}", "{}", "True|False|False|True"},
+        {"DR-079b", "{{ 3 < 2 < (1 / 0) }}", "{}", "False"},
+        {"DR-079c", "{{ 1 < 2 in [True, 3] }}", "{}", "False"},
+        {"DR-079d", "{% macro f() %}{{ 'once' }}{% endmacro %}{{ 0 < f()|length < 10 }}", "{}", "True"},
+        {"DR-378a", "{{ 3 is eq 3 }}|{{ 3 is ne 3 }}|{{ 5 is gt 3 }}|{{ 'a' is in ['a'] }}", "{}", "True|False|True|True"},
+        {"DR-378b", "{{ 'a' if 3 is eq 3 else 'b' }}", "{}", "a"},
+        {"DR-378c", "{{ 4 is divisibleby 2 and 3 is odd }}|{{ 3 is eq 3 or false }}", "{}", "True|True"},
+        {"DR-378d", "{{ 3 is not eq 4 }}|{{ [1,2] is eq [1,2] }}", "{}", "True|True"},
+        {"DR-378e", "{% for x in [1,2,3] if x is gt 1 %}{{ x }}{% endfor %}", "{}", "23"},
+        {"DR-968a", "{% raw %}{{ a }} {% b %}{% endraw %}", "{}", "{{ a }} {% b %}"},
+        {"DR-968b", "x {%- raw -%} {{ a }} {%- endraw %} y", "{}", "x{{ a }} y"},
+        {"DR-968c", "a\n{% raw %}\n  {{ q }}\n{% endraw %}\nb", "{}", "a\n\n  {{ q }}\nb"},
+        {"DR-968d", "{% raw %}{% endraw %}|{% raw %}x{% endraw %}", "{}", "|x"},
+        {"DR-969a", "{% set a = 'out' %}{% with a = 'in', b = 2 %}{{ a }}{{ b }}{% set c = 1 %}{% endwith %}{{ a }}{{ c }}", "{}", "in2out"},
+        {"DR-969b", "{% set a = 1 %}{% with b = a + 1 %}{{ b }}{% endwith %}", "{}", "2"},
+        {"DR-970a", "{% filter trim|upper %}  bath {% endfilter %}", "{}", "BATH"},
+        {"DR-970b", "{% filter replace('a', 'b')|upper %}banana{% endfilter %}", "{}", "BBNBNB"},
+        {"DR-941a", "{% for i in [1,[2,[3]]] recursive %}{% if i is iterable %}({{ loop(i) }}){% else %}{{ i }}{% endif %}{% endfor %}", "{}", "1(2(3))"},
+        {"DR-941b", "{% for n in tree recursive %}{{ loop.depth }}{{ n.n }}{% if n.c %}[{{ loop(n.c) }}]{% endif %}{% endfor %}", "{\"tree\": [{\"n\": \"a\", \"c\": [{\"n\": \"b\", \"c\": []}, {\"n\": \"c\"}]}, {\"n\": \"d\"}]}", "1a[2b2c]1d"},
+        {"DR-941c", "{% for n in tree recursive %}{{ loop.depth0 }}{% if n.c %}{{ loop(n.c) }}{% endif %}{% endfor %}", "{\"tree\": [{\"c\": [{}]}]}", "01"},
+        {"DR-995a", "{% macro m() %}{{ kwargs.get('a') }}{{ kwargs|length }}{% endmacro %}{{ m(a=1, b=2) }}", "{}", "12"},
+        {"DR-995b", "{% macro m(x) %}{{ x }}{{ varargs|join('-') }}{% endmacro %}{{ m(1, 2, 3) }}", "{}", "12-3"},
+        {"DR-505a", "{% macro m(caller=None) %}[{{ caller() if caller else 'none' }}]{% endmacro %}{% call m() %}X{% endcall %}", "{}", "[X]"},
+        {"DR-505b", "{% macro h() %}{{ caller is defined }}{% endmacro %}{% macro m() %}{{ h() }}{{ caller() }}{% endmacro %}{% call m() %}X{% endcall %}", "{}", "FalseX"},
+        {"DR-505c", "{% macro m() %}[{{ caller() }}]{% endmacro %}{% call m() %}X{% endcall %}", "{}", "[X]"},
+        {"DR-375a", "{% set x='O' %}{% for i in [1,2] %}{{ x }}{% set x='I' %}{{ x }}{% endfor %}{{ x }}", "{}", "OIOIO"},
+        {"DR-375b", "{% set x='O' %}{% for i in [] %}{% else %}{% set x='I' %}{{ x }}{% endfor %}{{ x }}", "{}", "IO"},
+        {"DR-375c", "{% set ns = namespace(n=0) %}{% for i in [1,2] %}{% set ns.n = ns.n + i %}{% endfor %}{{ ns.n }}", "{}", "3"},
+        {"DR-376", "{% set x='O' %}{% set cap %}{% set x='I' %}{{ x }}{% endset %}{{ cap }}-{{ x }}", "{}", "I-O"},
+        {"DR-377a", "{% set prompt | trim %}  hi  {% endset %}[{{ prompt }}]", "{}", "[hi]"},
+        {"DR-377b", "{% set p | upper | trim %} hi {% endset %}[{{ p }}]", "{}", "[HI]"},
+        {"DR-796a", "{% for title, (lang, src) in [['t', ['en', 'm']]] %}{{ title }}-{{ lang }}-{{ src }}{% endfor %}", "{}", "t-en-m"},
+        {"DR-796b", "{% set (title, (lang, src)) = ['t', ['en', 'm']] %}{{ title }}-{{ lang }}-{{ src }}", "{}", "t-en-m"},
+        {"DR-796c", "{% set a, (b, c) = [1, [2, 3]] %}{{ a }}{{ b }}{{ c }}", "{}", "123"},
+        {"DR-055a", "{% for k in {'ab': 1} %}{{ k }}{% endfor %}", "{}", "ab"},
+        {"DR-055b", "{% for a, b in {'ab': 1} %}{{ a }}-{{ b }}{% endfor %}", "{}", "a-b"},
+        {"DR-055c", "{% for k, v in {'ab': 1}.items() %}{{ k }}={{ v }}{% endfor %}", "{}", "ab=1"},
+        {"DR-056a", "{% set a, b = 'xy' %}{{ a }}{{ b }}", "{}", "xy"},
+        {"DR-056c", "{% for a, b in ['xy', 'zw'] %}{{ b }}{{ a }}{% endfor %}", "{}", "yxwz"},
+        {"DR-056d", "{% set a, b = {'k': 1, 'j': 2} %}{{ a }}{{ b }}", "{}", "kj"},
+        {"DR-180b", "{% set d = namespace(x=0) %}{% set d.x = 1 %}{{ d.x }}", "{}", "1"},
+        {"DR-768a", "{% set ns = namespace({'seen': false}) %}{{ ns.seen }}", "{}", "False"},
+        {"DR-768b", "{% set ns = namespace({'a': 1, 'b': 2}, b=3) %}{{ ns.a }}{{ ns.b }}", "{}", "13"},
+        {"DR-942a", "{{ dict(city='Bath').get('unknown') is none }}|{{ dict(a=1, b=2)|tojson }}", "{}", "True|{\"a\": 1, \"b\": 2}"},
+        {"DR-942b", "{{ dict({'a': 1}, b=2)|tojson }}|{{ dict([('x', 1), ('y', 2)])|tojson }}|{{ dict()|tojson }}", "{}", "{\"a\": 1, \"b\": 2}|{\"x\": 1, \"y\": 2}|{}"},
+        {"DR-081a", "{{ d.length }}|{{ d.string }}|{{ d['items'] }}", "{\"d\": {\"length\": 5, \"string\": \"s\", \"items\": 7}}", "5|s|7"},
+        {"DR-081b", "{{ d.items()|list|length }}|{{ d.keys()|list }}|{{ d.get('a') }}", "{\"d\": {\"a\": 1}}", "1|['a']|1"},
+        {"DR-190a", "{{ d|default('f') }}|{{ e|default('f') }}|{{ d|d('x') }}", "{\"d\": {\"a\": 1}, \"e\": {}}", "{'a': 1}|{}|{'a': 1}"},
+        {"DR-190b", "{{ e|default('f', true) }}|{{ e|default('f') }}", "{\"e\": {}}", "f|{}"},
+        {"DR-266a", "{{ d is iterable }}|{{ d is sequence }}|{{ [1] is iterable }}|{{ 'a' is sequence }}|{{ none is iterable }}|{{ 1 is iterable }}", "{\"d\": {\"a\": 1}}", "True|True|True|True|False|False"},
+        {"DR-600a", "{{ true + 1 }}|{{ false < 1 }}|{{ true * 3 }}|{{ true + true }}|{{ true / 2 }}|{{ 2.5 + true }}", "{}", "2|True|3|2|0.5|3.5"},
+        {"DR-997a", "{{ [1, 2] * 2 }}|{{ 2 * [1] }}|{{ [1] * 0 }}|{{ [1] * -1 }}|{{ (1, 2) * 2 }}", "{}", "[1, 2, 1, 2]|[1, 1]|[]|[]|(1, 2, 1, 2)"},
+        {"DR-894a", "{{ [[2, 'b'], [1, 'z'], [2, 'a']]|sort }}|{{ [[2, 'b'], [1, 'z']]|min }}|{{ [[2, 'b'], [1, 'z']]|max }}", "{}", "[[1, 'z'], [2, 'a'], [2, 'b']]|[1, 'z']|[2, 'b']"},
+        {"DR-894b", "{{ [[1, 2], [1]]|sort }}|{{ [(1, 2), (1, 1)]|sort }}|{{ [1, 2] < [1, 3] }}", "{}", "[[1], [1, 2]]|[(1, 1), (1, 2)]|True"},
+        {"DR-996a", "{{ x is sameas false }}|{{ y is sameas false }}|{{ n is sameas none }}|{{ t is sameas true }}", "{\"x\": false, \"n\": null, \"t\": true}", "True|False|True|True"},
+        {"DR-996b", "{% set a = [1] %}{% set b = a %}{{ a is sameas b }}|{{ a is sameas [1] }}", "{}", "True|False"},
+        {"DR-900a", "{{ 'tojson' is filter }}|{{ 'nonexistent_filter' is filter }}|{{ 'upper' is filter }}|{{ 'trim' is filter }}", "{}", "True|False|True|True"},
+        {"DR-900b", "{% if 'unique' is filter %}Y{% else %}N{% endif %}", "{}", "Y"},
+        {"DR-030a", "{{ items|join(',', attribute='item.name') }}", "{\"items\": [{\"item\": {\"name\": \"A\"}}, {\"item\": {\"name\": \"B\"}}]}", "A,B"},
+        {"DR-030b", "{{ items|join(',', 'a.1') }}", "{\"items\": [{\"a\": [0, 5]}, {\"a\": [1, 6]}]}", "5,6"},
+        {"DR-030c", "{{ items|join('|', attribute=0) }}", "{\"items\": [[1, 2], [3, 4]]}", "1|3"},
+        {"DR-506", "{{ ['ab', 'cd']|map(attribute=0)|join(',') }}|{{ ['ab', 'cd']|map(attribute=-1)|join(',') }}|{{ ['ab']|map(attribute=5, default='z')|join(',') }}", "{}", "a,c|b,d|z"},
+        {"DR-507", "{{ ['x', true, none, 1, 2.5]|join(',') }}|{{ [[1], {'a': 1}]|join('/') }}", "{}", "x,True,None,1,2.5|[1]/{'a': 1}"},
+        {"DR-916a", "{{ [true, none, false]|join('-') }}", "{}", "True-None-False"},
+        {"DR-916b", "{{ {'a': 1, 'b': 2}|join(',') }}|{{ 'abc'|join('-') }}", "{}", "a,b|a-b-c"},
+        {"DR-031a", "{{ 'x'|int('d') }}|{{ 'x'|int(default='dd') }}|{{ 'x'|float('f') }}|{{ 'x'|int }}|{{ 'x'|float }}|{{ 'x'|int(7) }}", "{}", "d|dd|f|0|0.0|7"},
+        {"DR-773a", "{{ '٣'|int }}|{{ '١٢٣'|int }}|{{ '٣.٥'|float }}|{{ '१२'|int }}|{{ ' ٣ '|int }}", "{}", "3|123|3.5|12|3"},
+        {"DR-773b", "{{ '٣x'|int('f') }}|{{ 'x'|float('f') }}", "{}", "f|f"},
+        {"DR-797", "{{ '1.25e1000'|float }}|{{ '-1.25e1000'|float }}|{{ '1e-400'|float }}|{{ '12.5e1'|float }}", "{}", "inf|-inf|0.0|125.0"},
+        {"DR-772a", "{{ x|default(default_value='dv') }}|{{ x|default(boolean=true, default_value='bv') }}|{{ ''|default('e', boolean=true) }}", "{}", "dv|bv|e"},
+        {"DR-772b", "{{ 'banana'|replace(old='a', new='o') }}|{{ 'banana'|replace('a', 'o', count=2) }}|{{ 'banana'|replace(old='a', new='o', count=1) }}", "{}", "bonono|bonona|bonana"},
+        {"DR-896", "{{ 'NoneA'|trim(none) }}|{{ ' a '|trim(chars=none) }}|{{ 'xax'|trim('x') }}|{{ ' a '|trim() }}", "{}", "NoneA|a|a|a"},
+        {"DR-895a", "{{ 'abcdef'.startswith(('x', 'ab')) }}|{{ 'abcdef'.endswith(('x', 'ef')) }}|{{ 'abcdef'.startswith('cd', 2) }}|{{ 'abcdef'.startswith('cd', 3) }}|{{ 'abcdef'.endswith('cd', 0, 4) }}|{{ 'abcdef'.endswith('cd', 0, 3) }}", "{}", "True|True|True|False|True|False"},
+        {"DR-895b", "{{ 'abcdef'.startswith('', 10) }}|{{ 'abcdef'.startswith('f', -1) }}|{{ 'abcdef'.endswith('de', -2, -1) }}", "{}", "False|True|False"},
+        {"DR-940a", "{{ 'a\nb'|indent(-2) }}|{{ 'a\nb'|indent(2) }}|{{ ''|indent(2, true) }}|{{ 'a\rb'|indent(2) }}|{{ 'a\r\nb'|indent(2) }}", "{}", "a\nb|a\n  b|  |a\n  b|a\n  b"},
+        {"DR-940b", "{{ 'a\n\nb\n'|indent(2) }}|{{ 'a\n\nb'|indent(2, blank=true) }}|{{ 'a'|indent('>>') }}|{{ ''|indent(2) }}", "{}", "a\n\n  b\n|a\n  \n  b|a|"},
+        {"DR-987", "{{ 'a\r\nb\rc\nd'.splitlines()|tojson }}|{{ 'a\r\nb\n'.splitlines(true)|tojson }}|{{ ''.splitlines()|tojson }}|{{ 'a\n\nb'.splitlines()|tojson }}", "{}", "[\"a\", \"b\", \"c\", \"d\"]|[\"a\\n\", \"b\\n\"]|[]|[\"a\", \"\", \"b\"]"},
+        {"DR-912", "{{ 'abca'|list|tojson }}|{{ {'a': 1, 'b': 2}|list|tojson }}|{{ [1, 2]|list|tojson }}|{{ '北京'|list|tojson }}", "{}", "[\"a\", \"b\", \"c\", \"a\"]|[\"a\", \"b\"]|[1, 2]|[\"北\", \"京\"]"},
+        {"DR-913a", "{{ ['read', 'Read', 'write']|unique|list|tojson }}|{{ ['read', 'Read', 'write']|unique(case_sensitive=true)|list|tojson }}", "{}", "[\"read\", \"write\"]|[\"read\", \"Read\", \"write\"]"},
+        {"DR-913b", "{{ [{'n': 'a'}, {'n': 'A'}, {'n': 'b'}]|unique(attribute='n')|map(attribute='n')|list|tojson }}|{{ [1, 1.0, 2, 1]|unique|list|tojson }}", "{}", "[\"a\", \"b\"]|[1, 2]"},
+        {"DR-914a", "{{ ['read', 'WRITE']|map('lower')|list|tojson }}|{{ ['a', 'b']|map('upper')|join }}|{{ [' a ', 'b ']|map('trim')|list|tojson }}", "{}", "[\"read\", \"write\"]|AB|[\"a\", \"b\"]"},
+        {"DR-914b", "{{ [1, 2]|map('string')|list|tojson }}|{{ [['a', 'b'], ['c']]|map('join', '+')|list|tojson }}|{{ [1.5, 2.5]|map('int')|list|tojson }}", "{}", "[\"1\", \"2\"]|[\"a+b\", \"c\"]|[1, 2]"},
+        {"DR-914c", "{{ ['a b', 'c']|map('replace', ' ', '_')|list|tojson }}|{{ [1, none]|map('default', 'z')|list|tojson }}", "{}", "[\"a_b\", \"c\"]|[1, null]"},
+        {"DR-986a", "{{ [1, 2, 3, 4]|batch(2)|list|tojson }}|{{ [1, 2, 3]|batch(2)|list|tojson }}|{{ [1, 2, 3]|batch(2, 'x')|list|tojson }}|{{ []|batch(2)|list|tojson }}", "{}", "[[1, 2], [3, 4]]|[[1, 2], [3]]|[[1, 2], [3, \"x\"]]|[]"},
+        {"DR-676a", "{{ [1, 2, 3, 4]|slice(2)|list|tojson }}|{{ [1, 2, 3, 4, 5]|slice(3)|list|tojson }}|{{ [1, 2, 3, 4, 5]|slice(3, 'x')|list|tojson }}|{{ [1, 2, 3]|slice(3)|list|tojson }}", "{}", "[[1, 2], [3, 4]]|[[1, 2], [3, 4], [5]]|[[1, 2], [3, 4], [5, \"x\"]]|[[1], [2], [3]]"},
+        {"DR-399", "{% set t = ('a', 'b') %}{{ t[:1] }}|{{ t[1:] }}|{{ t[5:] }}|{{ [1, 2][:1] }}|{{ t[0] }}", "{}", "('a',)|('b',)|()|[1]|a"},
+        {"DR-080", "{{ {'b': 1, 'a': 2}|dictsort }}|{{ {'b': 1, 'a': 2}|dictsort|first }}|{{ {'b': 1, 'a': 2}|dictsort|map(attribute=0)|list }}", "{}", "[('a', 2), ('b', 1)]|('a', 2)|['a', 'b']"},
+        {"DR-080b", "{% for k, v in {'b': 1, 'a': 2}|dictsort(reverse=true) %}{{ k }}{{ v }}{% endfor %}|{{ {'b': 1, 'a': 2}|dictsort(by='value')|tojson }}", "{}", "b1a2|[[\"b\", 1], [\"a\", 2]]"},
+        {"DR-148a", "{% set l = [1] %}{{ l.append(2) }}|{{ l }}", "{}", "None|[1, 2]"},
+        {"DR-148b", "{% set l = [1] %}{% set _ = l.append(2) %}{{ l }}|{{ _ }}", "{}", "[1, 2]|None"},
+        {"DR-189a", "{{ 'count=%s'|format(3) }}|{{ '%s-%s'|format(1, 'a') }}|{{ '%d%%'|format(50) }}|{{ '%s'|format(none) }}|{{ '%5s|%-3s|'|format('a', 'b') }}", "{}", "count=3|1-a|50%|None|    a|b  |"},
+        {"DR-189b", "{{ '{}-{}'.format(1, 'a') }}|{{ '{}'.format(3) }}", "{}", "1-a|3"},
+        {"DR-189c", "{{ '%(a)s'|format(a=1) }}|{{ '%d'|format(3.7) }}|{{ '%i'|format(true) }}|{{ '%r'|format('x') }}|{{ '%.2f'|format(3.14159) }}", "{}", "1|3|1|'x'|3.14"},
+        {"DR-147", "{{ ['a\nb', 'c\td', 'e\\\\f', \"it's\", 'q\"r', \"it's \\\"x\\\"\"] }}", "{}", "['a\\nb', 'c\\td', 'e\\\\f', \"it's\", 'q\"r', 'it\\'s \"x\"']"},
+        {"DR-856", "{{ {'k\n': 'v\n'} }}|{{ ['é', '北京', '\001'] }}|{{ 'x'|string }}|{{ ['a'] | string }}", "{}", "{'k\\n': 'v\\n'}|['é', '北京', '\\x01']|x|['a']"},
+        {"DR-146", "{{ {'n': 1000000}|tojson }}", "{}", "{\"n\": 1000000}"},
+        {"DR-266b", "{% macro m(x) %}{{ x is mapping }}{{ x is iterable }}{% endmacro %}{{ m({}) }}{{ m('s') }}", "{}", "TrueTrueFalseTrue"},
+    };
+    // Python Jinja2 raises on these (a zero divisor, assignment into a plain mapping).
+    const Refusal refusals[]{
+        {"DR-971b", "{{ 7 // 0 }}", "{}"},
+        {"DR-078a", "{{ 1 / 0 }}", "{}"},
+        {"DR-078b", "{{ 1.0 / 0.0 }}", "{}"},
+        {"DR-078c", "{{ 1 / -0.0 }}", "{}"},
+        {"DR-995c", "{% macro m(x) %}{{ x }}{% endmacro %}{{ m(1, 2) }}", "{}"},
+        {"DR-056b", "{% set a, b = 'xyz' %}{{ a }}", "{}"},
+        {"DR-180a", "{% set d = {} %}{% set d.x = 1 %}{{ d.x }}", "{}"},
+    };
+    int failures = 0;
+    for (const auto& item : cases) {
+        try {
+            const auto actual =
+                JinjaTemplate(item.source, "language-parity").render(Json::parse(item.context)).text;
+            if (actual == item.expected) continue;
+            std::cerr << item.id << " mismatch in " << item.source
+                      << "\nexpected: " << Json(item.expected).dump()
+                      << "\nactual: " << Json(actual).dump() << '\n';
+        } catch (const std::exception& error) {
+            std::cerr << item.id << " failed: " << item.source << '\n' << error.what() << '\n';
+        }
+        ++failures;
+    }
+    for (const auto& item : refusals) {
+        try {
+            (void)JinjaTemplate(item.source, "language-parity").render(Json::parse(item.context));
+            std::cerr << item.id << " rendered: " << item.source << '\n';
+            ++failures;
+        } catch (const std::invalid_argument& error) {
+            failures += check(std::string(error.what()).starts_with("language-parity:"),
+                              "template error omitted its source name");
+        }
+    }
+    return failures;
+}
+
 // Python's integers are unbounded; the renderer's are int64. A result outside int64 is an error
 // for arithmetic and the default for int(); an exact int64 value is never altered.
 int numeric_range_cases() {
@@ -538,6 +702,35 @@ int origins_and_requests() {
     failures += check(clock.render(Json::object(), options).text ==
                           clock.render(Json::object(), options).text,
                       "time snapshot was not reused");
+    return failures;
+}
+
+// DR-647: copying a large unused context and assembling a large output poll the cancellation
+// checkpoint, not only the interpreter.
+int context_and_output_cancellation() {
+    struct Cancelled : std::runtime_error {
+        Cancelled() : std::runtime_error("cancelled") {}
+    };
+    Json big = Json::array();
+    for (int i = 0; i < 20000; ++i) big.push_back(i);
+    int failures = 0;
+    int calls    = 0;
+    infernix::text::TemplateRenderOptions options;
+    options.checkpoint = [&] {
+        if (++calls > 3) throw Cancelled();
+    };
+    try {
+        (void)JinjaTemplate("hello", "cancel-context").render({{"unused", big}}, options);
+        failures += check(false, "context conversion ignored cancellation");
+    } catch (const Cancelled&) {}
+    // a render with many output parts (one per loop item) stays cancellable while assembled
+    calls = 0;
+    options.checkpoint = [&] {
+        if (++calls > 1000000) throw Cancelled();
+    };
+    const auto rendered = JinjaTemplate("{% for i in range(3000) %}a{{ i }}{% endfor %}", "cancel-output")
+                              .render(Json::object(), options);
+    failures += check(rendered.text.size() > 3000 && calls > 2, "output assembly did not poll");
     return failures;
 }
 
@@ -717,7 +910,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        const int failures = language_semantics() + loops_and_scopes() + jinja2_parity() + numeric_range_cases() +
+        const int failures = language_semantics() + loops_and_scopes() + jinja2_parity() +
+                             jinja2_language_parity() + context_and_output_cancellation() + numeric_range_cases() +
                              origins_and_requests() +
                              literal_content();
         return failures == 0 ? 0 : 1;

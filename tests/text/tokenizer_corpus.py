@@ -30,8 +30,10 @@ WORDS = [
 ]
 
 
-def corpus(extra: list[str] = (), *, size: int = 2200) -> list[str]:
-    """The unique nonempty strings: the fixed families, then ``extra``, then random mixtures up to ``size``."""
+def corpus(extra: list[str] = (), *, size: int = 2200, random_cases: int = 400) -> list[str]:
+    """The unique nonempty strings: the fixed families, then ``extra``, then ``random_cases`` seeded random mixtures,
+    more of them if the total is below ``size``. The random quota is counted after the fixed strings are
+    deduplicated, so the deterministic cross-products can never crowd it out (DR-898)."""
 
     rng = random.Random(20261026)
     out: list[str] = []
@@ -50,13 +52,19 @@ def corpus(extra: list[str] = (), *, size: int = 2200) -> list[str]:
         out.append(("a" + "\u0301") * count)
     out.extend([" " * 100, "x" + " " * 100 + "y", "\n" * 50 + "z", "é" * 64, "😀" * 33, "a" * 300, "ab" * 150])
     out.extend(extra)
-    alphabet = WORDS + WHITESPACE + list(extra)
-    while len(out) < size:
-        out.append("".join(rng.choice(alphabet) for _ in range(rng.randint(2, 7))))
     seen: set[str] = set()
     unique: list[str] = []
     for text in out:
         if text not in seen and text:
             seen.add(text)
             unique.append(text)
+    alphabet = WORDS + WHITESPACE + list(extra)
+    quota = max(random_cases, size - len(unique))
+    added = 0
+    while added < quota:
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(2, 7)))
+        if text and text not in seen:
+            seen.add(text)
+            unique.append(text)
+            added += 1
     return unique

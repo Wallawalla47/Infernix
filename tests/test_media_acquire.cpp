@@ -1,0 +1,159 @@
+// Media acquisition (product/media_acquire/acquire.h) over data URIs, files under a media root and a loopback HTTP
+// server: the encodings of a data URI, a file name that starts with two dots, a redirect with a long body, and a
+// gzip-encoded response. CPU only; the server listens on a loopback port.
+#include "product/media_acquire/acquire.h"
+
+#include <httplib.h>
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+namespace {
+
+namespace media = infernix::product::media_acquire;
+namespace fs    = std::filesystem;
+
+int failures = 0;
+
+void check(bool condition, const char* message) {
+    if (condition) { return; }
+    std::cerr << "FAIL: " << message << '\n';
+    ++failures;
+}
+
+std::string to_text(const std::vector<std::uint8_t>& bytes) { return {bytes.begin(), bytes.end()}; }
+
+// The bytes the source gives, or "<error: ...>".
+std::string acquired(media::Source source, const media::Policy& policy) {
+    try {
+        return to_text(media::acquire_bytes(source, policy));
+    } catch (const std::exception& error) { return std::string("<error: ") + error.what() + ">"; }
+}
+
+media::Source data(std::string value) {
+    media::Source source;
+    source.kind  = media::SourceKind::Data;
+    source.value = std::move(value);
+    return source;
+}
+
+std::uint32_t crc32(const std::string& text) {
+    std::uint32_t crc = 0xFFFFFFFFU;
+    for (const unsigned char byte : text) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) { crc = (crc >> 1U) ^ (0xEDB88320U & (0U - (crc & 1U))); }
+    }
+    return ~crc;
+}
+
+// A gzip stream holding `text` in one stored deflate block.
+std::string gzip_stored(const std::string& text) {
+    std::string out = {'\x1f', '\x8b', '\x08', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\xff'};
+    const auto size = static_cast<std::uint16_t>(text.size());
+    out += '\x01';
+    out += static_cast<char>(size & 0xFFU);
+    out += static_cast<char>(size >> 8U);
+    out += static_cast<char>(~size & 0xFFU);
+    out += static_cast<char>((~size >> 8U) & 0xFFU);
+    out += text;
+    const std::uint32_t crc = crc32(text);
+    for (int shift = 0; shift < 32; shift += 8) { out += static_cast<char>((crc >> shift) & 0xFFU); }
+    for (int shift = 0; shift < 32; shift += 8) { out += static_cast<char>((text.size() >> shift) & 0xFFU); }
+    return out;
+}
+
+void test_data_uris() {
+    media::Policy policy;
+    check(acquired(data("data:image/png;base64,QUJD"), policy) == "ABC", "a plain data URI was not read");
+    // DR-982: the scheme and the base64 marker are case-insensitive.
+    check(acquired(data("DATA:image/png;BASE64,QUJD"), policy) == "ABC", "an upper-case data URI was refused");
+    // DR-388: a URI-encoded payload is decoded once (a literal '+' is not a space).
+    check(acquired(data("data:image/png;base64,QQ%3D%3D"), policy) == "A", "a percent-encoded payload was refused");
+    check(acquired(data("data:image/png;base64,Pz8%2B"), policy) == "??>", "an encoded plus was not decoded");
+    check(acquired(data("data:image/png;base64,Pz8+"), policy) == "??>", "a literal plus was not kept");
+    check(acquired(data("data:image/png;base64,QU%JD"), policy).starts_with("<error"), "a bad percent escape was accepted");
+    // DR-770: a wrapped payload is judged by its decoded size, not by its line breaks.
+    policy.max_bytes = 3;
+    check(acquired(data("data:image/png;base64,QU\r\n  \r\nJD\r\n\r\n\r\n\r\n"), policy) == "ABC",
+          "a wrapped data URI whose decoded bytes fit the limit was refused");
+    check(acquired(data("data:image/png;base64,QUJDREVG"), policy).starts_with("<error"),
+          "a data URI past the decoded byte limit was accepted");
+}
+
+void test_paths() {
+    const fs::path root = fs::temp_directory_path() /
+                          ("infernix-media-acquire-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root / "inside");
+    { std::ofstream(root / "inside" / "..preview.png", std::ios::binary) << "dots"; }
+    { std::ofstream(root / "outside.png", std::ios::binary) << "out"; }
+    media::Policy policy;
+    policy.media_root = root / "inside";
+    media::Source source;
+    source.kind  = media::SourceKind::Path;
+    source.value = (root / "inside" / "..preview.png").string();
+    // DR-537: a file name that begins with two dots is a name, not a way out of the root.
+    check(acquired(source, policy) == "dots", "a file named ..preview.png under the media root was refused");
+    source.value = (root / "inside" / ".." / "outside.png").string();
+    check(acquired(source, policy).starts_with("<error"), "a path out of the media root was read");
+    std::error_code ignored;
+    fs::remove_all(root, ignored);
+}
+
+void test_http() {
+    httplib::Server server;
+    int port = 0;
+    server.Get("/ok", [](const httplib::Request&, httplib::Response& res) { res.set_content("hello", "application/octet-stream"); });
+    server.Get("/redirect", [&port](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", "http://127.0.0.1:" + std::to_string(port) + "/ok");
+        res.set_content(std::string(64U << 10U, 'x'), "text/html");
+    });
+    server.Get("/gzip", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Content-Encoding", "gzip");
+        res.set_content(gzip_stored("PNGDATA"), "application/octet-stream");
+    });
+    port = server.bind_to_any_port("127.0.0.1");
+    check(port > 0, "the loopback server did not bind");
+    if (port <= 0) { return; }
+    std::thread listener([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    media::Policy policy;
+    policy.max_bytes             = 16;
+    policy.allow_private_network = true;
+    media::Source source;
+    source.kind = media::SourceKind::Url;
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    source.value           = base + "/ok";
+    check(acquired(source, policy) == "hello", "a small response was not read");
+    // DR-614: a redirect's own body is not the attachment and does not spend its byte limit.
+    source.value = base + "/redirect";
+    { const std::string got = acquired(source, policy); check(got == "hello", "a long redirect body used up the byte limit"); if (got != "hello") { std::cerr << got << "\n"; } }
+    // DR-742: a content-encoded response is decoded.
+    source.value = base + "/gzip";
+    { const std::string got = acquired(source, policy); check(got == "PNGDATA", "a gzip-encoded response was returned encoded"); if (got != "PNGDATA") { std::cerr << got.substr(0, 80) << "\n"; } }
+    // An upper-case URL scheme is the same URL.
+    source.value = "HTTP://127.0.0.1:" + std::to_string(port) + "/ok";
+    check(acquired(source, policy) == "hello", "an upper-case URL scheme was refused");
+
+    server.stop();
+    listener.join();
+}
+
+} // namespace
+
+int main() {
+    test_data_uris();
+    test_paths();
+    test_http();
+    if (failures != 0) { return 1; }
+    std::cout << "ok\n";
+    return 0;
+}

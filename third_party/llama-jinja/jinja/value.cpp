@@ -2,6 +2,8 @@
 #include "unicode.h"
 #include "value.h"
 
+#include <utf8proc/utf8proc.h>
+
 #include <sstream>
 #include <string>
 #include <cctype>
@@ -10,6 +12,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <array>
+#include <cstdio>
+#include <sstream>
 #include <cstdlib>
 #include <string_view>
 
@@ -81,14 +86,40 @@ static value slice_value(const func_args& args) {
     }
     const auto& array = input->as_array();
     const auto bounds = unicode::slice_indices(array.size(), start, stop, step);
-    auto result       = mk_val<value_array>();
+    std::vector<value> picked;
     for (int64_t i = bounds.start; step > 0 ? i < bounds.stop : i > bounds.stop;) {
         args.ctx.checkpoint();
-        result->push_back(array[static_cast<size_t>(i)]);
+        picked.push_back(array[static_cast<size_t>(i)]);
         if ((step > 0 && i > INT64_MAX - step) || (step < 0 && i < INT64_MIN - step)) break;
         i += step;
     }
-    return result;
+    // a tuple slices to a tuple, a list to a list
+    if (is_val<value_tuple>(input)) return mk_val<value_tuple>(std::move(picked));
+    return mk_val<value_array>(std::move(picked));
+}
+
+// The slice filter: seq|slice(n[, fill_with]) deals the items into n columns (Jinja2's do_slice).
+static value slice_filter(const func_args& args) {
+    args.ensure_count(2, 3);
+    const int64_t slices = args.get_kwarg_or_pos("slices", 1)->as_int();
+    if (slices < 1) throw raised_exception("slice: slices must be positive");
+    const value fill = args.get_kwarg_or_pos("fill_with", 2);
+    const auto& items = args.get_pos(0)->as_array();
+    const int64_t length          = static_cast<int64_t>(items.size());
+    const int64_t per_slice       = length / slices;
+    const int64_t slices_with_extra = length % slices;
+    int64_t offset = 0;
+    std::vector<value> columns;
+    for (int64_t number = 0; number < slices; ++number) {
+        args.ctx.checkpoint();
+        const int64_t start = offset + number * per_slice;
+        if (number < slices_with_extra) ++offset;
+        const int64_t end = offset + (number + 1) * per_slice;
+        std::vector<value> column(items.begin() + start, items.begin() + end);
+        if (!fill->is_undefined() && number >= slices_with_extra) column.push_back(fill);
+        columns.push_back(mk_val<value_array>(std::move(column)));
+    }
+    return mk_val<value_array>(std::move(columns));
 }
 
 static value split_string(const func_args& args, bool reverse) {
@@ -132,6 +163,13 @@ static value test_type_fn(const func_args& args) {
     args.ensure_count(1);
     bool is_type = is_val<T>(args.get_pos(0)) || is_val<U>(args.get_pos(0));
     return mk_val<value_bool>(is_type);
+}
+
+template <typename T, typename U, typename V, typename W>
+static value test_type_fn(const func_args& args) {
+    args.ensure_count(1);
+    const auto& v = args.get_pos(0);
+    return mk_val<value_bool>(is_val<T>(v) || is_val<U>(v) || is_val<V>(v) || is_val<W>(v));
 }
 
 template <typename T, typename U, typename V>
@@ -237,9 +275,18 @@ static std::vector<attr_path> parse_attr_paths(const value& attribute, bool allo
     return paths;
 }
 
-// One step of Jinja2's Environment.getitem: an object's key or an array's index, else undefined.
+// One step of Jinja2's Environment.getitem: an object's key, an array's or string's index, else
+// undefined.
 static value attr_step(const value& current, const value& part, value& undef) {
     if (is_val<value_object>(current)) return current->at(part, undef);
+    if (is_val<value_string>(current) && is_val<value_int>(part)) {
+        const string text = current->as_string();
+        const int64_t size = static_cast<int64_t>(text.length());
+        int64_t index      = part->val_int;
+        if (index < 0) index += size;
+        if (index < 0 || index >= size) return undef;
+        return mk_val<value_string>(text.slice(index, index + 1));
+    }
     if (is_val<value_array>(current) && is_val<value_int>(part)) {
         const auto& arr = current->as_array();
         int64_t index   = part->val_int;
@@ -301,6 +348,7 @@ static value select_items(const func_args& args) {
     value undef = mk_val<value_undefined>();
     auto out    = mk_val<value_array>();
     for (const auto& item : args.get_pos(0)->as_array()) {
+        args.ctx.checkpoint();
         const value subject = lookup_attr ? attr_lookup(path, item, undef, nullptr) : item;
         bool is_selected    = false;
         if (test_fn) {
@@ -398,6 +446,26 @@ static int digit_of(char c) {
     if (c >= 'a' && c <= 'z') return c - 'a' + 10;
     if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
     return 36;
+}
+
+// The text with Unicode decimal digits (category Nd, such as Arabic-Indic) as ASCII digits, which
+// is how Python's int() and float() read them.
+static std::string ascii_digits(const std::string& text) {
+    if (std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; })) {
+        return text;
+    }
+    std::string out;
+    for (const auto& ch : unicode::characters(text)) {
+        const auto* property = ch.value >= 0x80 ? utf8proc_get_property(ch.value) : nullptr;
+        if (property && property->category == UTF8PROC_CATEGORY_ND) {
+            std::int32_t run = ch.value;
+            while (run > 0 && utf8proc_get_property(run - 1)->category == UTF8PROC_CATEGORY_ND) --run;
+            out.push_back(static_cast<char>('0' + (ch.value - run) % 10));
+        } else {
+            out.append(text, ch.begin, ch.end - ch.begin);
+        }
+    }
+    return out;
 }
 
 // int(text, base) for base 0 or 2..36; false when the text is no integer or leaves int64.
@@ -507,7 +575,27 @@ static bool parse_float_text(std::string_view text, double& out) {
     double magnitude = 0;
     const auto result = std::from_chars(clean.data(), clean.data() + clean.size(), magnitude);
     if (result.ec == std::errc::result_out_of_range) {
-        magnitude = std::strtod(clean.c_str(), nullptr); // inf on overflow, 0 or denormal below
+        // inf on overflow, 0 or denormal below; read in the classic locale (strtod would stop at
+        // the '.' under a decimal-comma locale) and told apart by the decimal exponent
+        std::istringstream stream(clean);
+        stream.imbue(std::locale::classic());
+        double parsed = 0;
+        stream >> parsed;
+        if (stream.fail() || std::isinf(parsed)) {
+            // the decimal exponent of the first significant digit decides overflow or underflow
+            const size_t e        = std::min(clean.find('e'), clean.size());
+            const int exponent    = e == clean.size() ? 0 : std::atoi(clean.c_str() + e + 1);
+            const std::string mantissa = clean.substr(0, e);
+            const size_t first    = mantissa.find_first_of("123456789");
+            const size_t point    = std::min(mantissa.find('.'), mantissa.size());
+            bool large            = false;
+            if (first != std::string::npos) {
+                const long position = static_cast<long>(point) - static_cast<long>(first);
+                large = exponent + position > 0;
+            }
+            parsed = large ? HUGE_VAL : 0.0;
+        }
+        magnitude = parsed;
     } else if (result.ec != std::errc() || result.ptr != clean.data() + clean.size()) {
         return false;
     }
@@ -522,12 +610,139 @@ static bool float_to_int_exact(double v, int64_t& out) {
     return true;
 }
 
+// join: every item (or its attribute path) as text, as Python's str(); strings keep their parts.
+static value array_join(const func_args& args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("join() first argument must be an array");
+    }
+    const value val_delim = args.get_kwarg_or_pos("d", 1);
+    const auto paths      = parse_attr_paths(args.get_kwarg_or_pos("attribute", 2), false, "join");
+    const auto& arr       = args.get_pos(0)->as_array();
+    const auto delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+    value undef      = mk_val<value_undefined>();
+    string result;
+    for (size_t i = 0; i < arr.size(); ++i) {
+        args.ctx.checkpoint();
+        const value item = paths.empty() ? arr[i] : attr_lookup(paths.front(), arr[i], undef, nullptr);
+        if (i > 0) result.append(delim);
+        if (is_val<value_string>(item)) {
+            result.append(item->val_str);
+        } else {
+            result.append(item->as_string());
+        }
+    }
+    return mk_val<value_string>(result);
+}
+
 static value default_value(const func_args& args) {
     args.ensure_count(1, 3);
     const auto input       = args.get_pos(0);
     const bool use_default = input->is_undefined() ||
                              (args.get_kwarg_or_pos("boolean", 2)->as_bool() && !input->as_bool());
-    return use_default ? args.get_pos(1, mk_val<value_string>("")) : input;
+    if (!use_default) return input;
+    const value given = args.get_kwarg_or_pos("default_value", 1);
+    return given->is_undefined() ? mk_val<value_string>("") : given;
+}
+
+// Python's "%" formatting as Jinja2's format filter applies it: %s %r %d %i %f and %%, with
+// flags, width and precision, and %(name)s from keyword arguments.
+static value percent_format(const func_args& args) {
+    args.ensure_count(1, 999);
+    const value input = args.get_pos(0);
+    if (!is_val<value_string>(input)) throw raised_exception("format() first argument must be a string");
+    const string& fmt = input->as_string();
+    const std::string text = fmt.str();
+    std::vector<value> positional;
+    for (size_t i = 1; i < args.count(); ++i) {
+        if (!is_val<value_kwarg>(args.get_pos(i))) positional.push_back(args.get_pos(i));
+    }
+    size_t next = 0, begin = 0;
+    string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '%') continue;
+        result.append(fmt.cut_bytes(begin, i));
+        size_t j = i + 1;
+        value subject;
+        if (j < text.size() && text[j] == '(') {
+            const size_t close = text.find(')', j);
+            if (close == std::string::npos) throw raised_exception("format: unterminated %(");
+            subject = args.get_kwarg(text.substr(j + 1, close - j - 1), nullptr);
+            if (!subject) throw raised_exception("format: missing named argument");
+            j = close + 1;
+        }
+        std::string flags;
+        while (j < text.size() && std::string("-+ 0#").find(text[j]) != std::string::npos) {
+            flags += text[j++];
+        }
+        std::string width, precision;
+        while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) width += text[j++];
+        if (j < text.size() && text[j] == '.') {
+            ++j;
+            precision = ".";
+            while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) {
+                precision += text[j++];
+            }
+        }
+        if (j >= text.size()) throw raised_exception("format: incomplete format");
+        const char conv = text[j];
+        begin           = j + 1;
+        i               = j;
+        if (conv == '%') {
+            result.append_plain("%");
+            continue;
+        }
+        if (!subject) {
+            if (next >= positional.size()) throw raised_exception("format: not enough arguments");
+            subject = positional[next++];
+        }
+        std::string piece;
+        string piece_parts;
+        bool parts = false;
+        if (conv == 's' || conv == 'r') {
+            if (conv == 's' && is_val<value_string>(subject) && width.empty() &&
+                precision.empty()) {
+                result.append(subject->as_string());
+                continue;
+            }
+            piece = conv == 's' ? subject->as_string().str() : value_to_string_repr(subject);
+            if (!precision.empty()) {
+                const auto chars = unicode::characters(piece);
+                const size_t keep = std::stoul(precision.substr(1).empty() ? "0" : precision.substr(1));
+                if (keep < chars.size()) piece.resize(chars[keep].begin);
+            }
+            const size_t shown = unicode::length(piece);
+            const size_t w = width.empty() ? 0 : std::stoul(width);
+            if (shown < w) {
+                const std::string pad(w - shown, ' ');
+                piece = flags.find('-') != std::string::npos ? piece + pad : pad + piece;
+            }
+        } else if (conv == 'd' || conv == 'i' || conv == 'f' || conv == 'x') {
+            if (!subject->is_numeric()) throw raised_exception("format: a number is required");
+            std::string spec = "%" + flags + width;
+            char buffer[512];
+            if (conv == 'f') {
+                spec += (precision.empty() ? ".6" : precision) + "f";
+                std::snprintf(buffer, sizeof(buffer), spec.c_str(), subject->as_float());
+            } else {
+                spec += "ll";
+                spec += conv == 'x' ? 'x' : 'd';
+                const long long number = is_val<value_float>(subject)
+                                             ? static_cast<long long>(subject->as_float())
+                                             : static_cast<long long>(subject->as_int());
+                std::snprintf(buffer, sizeof(buffer), spec.c_str(), number);
+            }
+            piece = buffer;
+        } else {
+            throw not_implemented_exception(std::string("format: unsupported conversion %") + conv);
+        }
+        (void)piece_parts;
+        (void)parts;
+        result.append_plain(piece);
+    }
+    if (next < positional.size()) throw raised_exception("format: too many arguments");
+    result.append(fmt.cut_bytes(begin, text.size()));
+    return mk_val<value_string>(result);
 }
 
 const func_builtins& global_builtins() {
@@ -540,16 +755,50 @@ const func_builtins& global_builtins() {
          }},
         {"namespace",
          [](const func_args& args) -> value {
-             auto out = mk_val<value_object>();
+             auto out          = mk_val<value_object>();
+             out->is_namespace = true;
+             // namespace(mapping, **overrides): an optional first mapping, then keywords
+             bool first = true;
              for (const auto& arg : args.get_args()) {
                  if (!is_val<value_kwarg>(arg)) {
-                     throw raised_exception("namespace() arguments must be kwargs");
+                     if (first && is_val<value_object>(arg)) {
+                         for (const auto& [key, val] : arg->as_ordered_object()) {
+                             out->insert(key, val);
+                         }
+                         first = false;
+                         continue;
+                     }
+                     throw raised_exception("namespace() arguments must be a mapping or kwargs");
                  }
+                 first      = false;
                  auto kwarg = cast_val<value_kwarg>(arg);
                  out->insert(kwarg->key, kwarg->val);
              }
              return out;
          }},
+        {"dict",
+         [](const func_args& args) -> value {
+             auto out = mk_val<value_object>();
+             for (const auto& arg : args.get_args()) {
+                 if (is_val<value_kwarg>(arg)) {
+                     out->insert(cast_val<value_kwarg>(arg)->key, cast_val<value_kwarg>(arg)->val);
+                 } else if (is_val<value_object>(arg)) {
+                     for (const auto& [key, val] : arg->as_ordered_object()) out->insert(key, val);
+                 } else if (is_val<value_array>(arg)) {
+                     for (const auto& pair : arg->as_array()) {
+                         if (!is_val<value_array>(pair) || pair->as_array().size() != 2) {
+                             throw raised_exception("dict() expects pairs");
+                         }
+                         out->insert(pair->as_array()[0], pair->as_array()[1]);
+                     }
+                 } else {
+                     throw raised_exception("dict() argument must be a mapping or pairs");
+                 }
+             }
+             return out;
+         }},
+        {"filter_default", default_value},
+        {"filter_format", percent_format},
         {"strftime_now",
          [](const func_args& args) -> value {
              args.ensure_vals<value_string>();
@@ -648,8 +897,8 @@ const func_builtins& global_builtins() {
         {"test_is_integer", test_type_fn<value_int>},
         {"test_is_float", test_type_fn<value_float>},
         {"test_is_number", test_type_fn<value_int, value_float>},
-        {"test_is_iterable", test_type_fn<value_array, value_string, value_undefined>},
-        {"test_is_sequence", test_type_fn<value_array, value_string, value_undefined>},
+        {"test_is_iterable", test_type_fn<value_array, value_string, value_object, value_undefined>},
+        {"test_is_sequence", test_type_fn<value_array, value_string, value_object, value_undefined>},
         {"test_is_mapping", test_type_fn<value_object>},
         {"test_is_lower",
          [](const func_args& args) -> value {
@@ -715,9 +964,15 @@ const func_builtins& global_builtins() {
          }},
         {"test_is_sameas",
          [](const func_args& args) -> value {
-             // Check if an object points to the same memory address as another object
-             (void)args;
-             throw not_implemented_exception("sameas test not implemented");
+             args.ensure_count(2, 2);
+             const auto& a = args.get_pos(0);
+             const auto& b = args.get_pos(1);
+             // identity: the singletons (none, booleans, undefined) by value, anything else by object
+             bool same = a.get() == b.get();
+             if (!same && is_val<value_none>(a)) same = is_val<value_none>(b);
+             if (!same && is_val<value_bool>(a)) same = is_val<value_bool>(b) && a->val_int == b->val_int;
+             if (!same && is_val<value_undefined>(a)) same = is_val<value_undefined>(b);
+             return mk_val<value_bool>(same);
          }},
         {"test_is_escaped",
          [](const func_args& args) -> value {
@@ -726,8 +981,19 @@ const func_builtins& global_builtins() {
          }},
         {"test_is_filter",
          [](const func_args& args) -> value {
-             (void)args;
-             throw not_implemented_exception("filter test not implemented");
+             args.ensure_vals<value_string>();
+             const std::string name = args.get_pos(0)->val_str.str();
+             static const std::vector<value> samples = {
+                 mk_val<value_int>(0),    mk_val<value_float>(0.0), mk_val<value_string>(),
+                 mk_val<value_bool>(false), mk_val<value_array>(),  mk_val<value_object>(),
+                 mk_val<value_none>(),    mk_val<value_undefined>()};
+             static const char* const aliases[] = {"d", "e", "count", "trim", "default", "format"};
+             bool found = std::find(std::begin(aliases), std::end(aliases), name) != std::end(aliases);
+             for (const auto& sample : samples) {
+                 const auto& builtins = sample->get_builtins();
+                 found = found || builtins.find(name) != builtins.end();
+             }
+             return mk_val<value_bool>(found && name.rfind("__", 0) != 0);
          }},
     };
     return builtins;
@@ -779,7 +1045,7 @@ const func_builtins& value_float_t::get_builtins() const {
                  return mk_val<value_int>(val);
              }
              const value val_default = args.get_kwarg_or_pos("default", 1);
-             return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+             return val_default->is_undefined() ? mk_val<value_int>(0) : val_default;
          }},
         {"float",
          [](const func_args& args) -> value {
@@ -793,18 +1059,66 @@ const func_builtins& value_float_t::get_builtins() const {
     return builtins;
 }
 
-static bool string_startswith(const std::string& str, const std::string& prefix) {
-    if (str.length() < prefix.length()) return false;
-    return str.compare(0, prefix.length(), prefix) == 0;
+// str.startswith / str.endswith(affix or tuple of affixes[, start[, end]]) with Python's
+// character indexes (CPython's tailmatch).
+static value tail_match(const func_args& args, bool at_start) {
+    args.ensure_count(2, 4);
+    if (!is_val<value_string>(args.get_pos(0))) throw raised_exception("a string is required");
+    const std::string text = args.get_pos(0)->as_string().str();
+    const auto chars       = unicode::characters(text);
+    const int64_t length   = static_cast<int64_t>(chars.size());
+    const auto bound = [&](size_t pos, int64_t fallback) {
+        const value v = args.get_pos(pos, mk_val<value_none>());
+        return v->is_none() || v->is_undefined() ? fallback : v->as_int();
+    };
+    int64_t start = bound(2, 0), end = bound(3, length);
+    if (end > length) end = length;
+    if (end < 0 && (end += length) < 0) end = 0;
+    if (start < 0 && (start += length) < 0) start = 0;
+    const auto byte_at = [&](int64_t index) {
+        return index >= length ? text.size() : chars[static_cast<size_t>(index)].begin;
+    };
+    const auto matches = [&](const std::string& affix) {
+        const int64_t affix_length = static_cast<int64_t>(unicode::length(affix));
+        if (at_start ? start > length - affix_length : false) return false;
+        if (end - start < affix_length) return false;
+        const size_t from = byte_at(at_start ? start : end - affix_length);
+        return text.compare(from, affix.size(), affix) == 0;
+    };
+    const value affix = args.get_pos(1);
+    if (is_val<value_string>(affix)) return mk_val<value_bool>(matches(affix->as_string().str()));
+    if (is_val<value_tuple>(affix)) {
+        for (const auto& item : affix->as_array()) {
+            if (!is_val<value_string>(item)) throw raised_exception("tuple elements must be strings");
+            if (matches(item->as_string().str())) return mk_val<value_bool>(true);
+        }
+        return mk_val<value_bool>(false);
+    }
+    throw raised_exception("startswith/endswith first argument must be a string or tuple");
 }
 
-static bool string_endswith(const std::string& str, const std::string& suffix) {
-    if (str.length() < suffix.length()) return false;
-    return str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0;
-}
-
-[[noreturn]] static value string_join_not_implemented(const func_args&) {
-    throw not_implemented_exception("String join builtin not implemented");
+// The lines of a text as Python's str.splitlines splits it: [begin, end of the text, next begin).
+// Line boundaries: \n \r \r\n \v \f \x1c-\x1e \x85 U+2028 U+2029.
+static std::vector<std::array<size_t, 3>> line_ranges(const std::string& text) {
+    std::vector<std::array<size_t, 3>> lines;
+    size_t begin = 0;
+    const auto characters = unicode::characters(text);
+    for (size_t i = 0; i < characters.size(); ++i) {
+        const auto cp = characters[i].value;
+        const bool boundary = cp == '\n' || cp == '\r' || cp == 0x0b || cp == 0x0c ||
+                              (cp >= 0x1c && cp <= 0x1e) || cp == 0x85 || cp == 0x2028 ||
+                              cp == 0x2029;
+        if (!boundary) continue;
+        const size_t line_end = characters[i].begin;
+        size_t next           = characters[i].end;
+        if (cp == '\r' && i + 1 < characters.size() && characters[i + 1].value == '\n') {
+            next = characters[++i].end;
+        }
+        lines.push_back({begin, line_end, next});
+        begin = next;
+    }
+    if (begin < text.size()) lines.push_back({begin, text.size(), text.size()});
+    return lines;
 }
 
 const func_builtins& value_string_t::get_builtins() const {
@@ -829,7 +1143,7 @@ const func_builtins& value_string_t::get_builtins() const {
                  throw raised_exception("strip() first argument must be a string");
              }
              value val_chars = args.get_kwarg_or_pos("chars", 1);
-             if (val_chars->is_undefined()) {
+             if (val_chars->is_undefined() || val_chars->is_none()) {
                  return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true));
              } else {
                  return mk_val<value_string>(
@@ -840,7 +1154,7 @@ const func_builtins& value_string_t::get_builtins() const {
          [](const func_args& args) -> value {
              args.ensure_vals<value_string>();
              value val_chars = args.get_kwarg_or_pos("chars", 1);
-             if (val_chars->is_undefined()) {
+             if (val_chars->is_undefined() || val_chars->is_none()) {
                  return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true));
              } else {
                  return mk_val<value_string>(
@@ -851,7 +1165,7 @@ const func_builtins& value_string_t::get_builtins() const {
          [](const func_args& args) -> value {
              args.ensure_vals<value_string>();
              value val_chars = args.get_kwarg_or_pos("chars", 1);
-             if (val_chars->is_undefined()) {
+             if (val_chars->is_undefined() || val_chars->is_none()) {
                  return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false));
              } else {
                  return mk_val<value_string>(
@@ -876,28 +1190,21 @@ const func_builtins& value_string_t::get_builtins() const {
              jinja::string str = args.get_pos(0)->as_string();
              return mk_val<value_int>(str.length());
          }},
-        {"startswith",
-         [](const func_args& args) -> value {
-             args.ensure_vals<value_string, value_string>();
-             std::string str    = args.get_pos(0)->as_string().str();
-             std::string prefix = args.get_pos(1)->as_string().str();
-             return mk_val<value_bool>(string_startswith(str, prefix));
-         }},
-        {"endswith",
-         [](const func_args& args) -> value {
-             args.ensure_vals<value_string, value_string>();
-             std::string str    = args.get_pos(0)->as_string().str();
-             std::string suffix = args.get_pos(1)->as_string().str();
-             return mk_val<value_bool>(string_endswith(str, suffix));
-         }},
+        {"startswith", [](const func_args& args) { return tail_match(args, true); }},
+        {"endswith", [](const func_args& args) { return tail_match(args, false); }},
         {"split", [](const func_args& args) { return split_string(args, false); }},
         {"rsplit", [](const func_args& args) { return split_string(args, true); }},
         {"replace",
          [](const func_args& args) -> value {
-             args.ensure_count(3, 4);
+             args.ensure_count(2, 4);
+             const auto old_arg = args.get_kwarg_or_pos("old", 1);
+             const auto new_arg = args.get_kwarg_or_pos("new", 2);
+             if (old_arg->is_undefined() || new_arg->is_undefined()) {
+                 throw raised_exception("replace() needs old and new");
+             }
              const auto source  = args.get_pos(0)->as_string();
-             const auto old_str = args.get_pos(1)->as_string().str();
-             const auto new_str = args.get_pos(2)->as_string();
+             const auto old_str = old_arg->as_string().str();
+             const auto new_str = new_arg->as_string();
              const auto limit   = args.get_kwarg_or_pos("count", 3);
              int64_t remaining  = limit->is_undefined() || limit->is_none() ? -1 : limit->as_int();
              if (!remaining) return mk_val<value_string>(source);
@@ -968,24 +1275,24 @@ const func_builtins& value_string_t::get_builtins() const {
              }
              // Jinja2: int(text, base), else int(float(text)); the renderer's integers are int64,
              // so a number outside it takes the default
-             const std::string str = val_input->as_string().str();
+             const std::string str = ascii_digits(val_input->as_string().str());
              int64_t number        = 0;
              double as_float       = 0;
              if (parse_int_text(str, base, number)) return mk_val<value_int>(number);
              if (parse_float_text(str, as_float) && float_to_int_exact(as_float, number)) {
                  return mk_val<value_int>(number);
              }
-             return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+             // the default is returned as given, whatever its type
+             return val_default->is_undefined() ? mk_val<value_int>(0) : val_default;
          }},
         {"float",
          [](const func_args& args) -> value {
              args.ensure_vals<value_string>();
              value val_default = args.get_kwarg_or_pos("default", 1);
-             const std::string str = args.get_pos(0)->as_string().str();
+             const std::string str = ascii_digits(args.get_pos(0)->as_string().str());
              double number         = 0;
              if (parse_float_text(str, number)) return mk_val<value_float>(number);
-             return mk_val<value_float>(val_default->is_undefined() ? 0.0
-                                                                    : val_default->as_float());
+             return val_default->is_undefined() ? mk_val<value_float>(0.0) : val_default;
          }},
         {"string",
          [](const func_args& args) -> value {
@@ -994,7 +1301,7 @@ const func_builtins& value_string_t::get_builtins() const {
              return mk_val<value_string>(args.get_pos(0)->as_string());
          }},
         {"default", default_value},
-        {"slice", slice_value},
+        {"__getslice", slice_value},
         {"safe",
          [](const func_args& args) -> value {
              // no-op for now
@@ -1014,27 +1321,69 @@ const func_builtins& value_string_t::get_builtins() const {
              }
              jinja::string indent;
              if (is_val<value_int>(val_width)) {
-                 indent = string(std::string(val_width->as_int(), ' '));
+                 const int64_t width = val_width->as_int();
+                 if (width > (int64_t{1} << 20)) throw raised_exception("indent: width too large");
+                 indent = string(std::string(width > 0 ? static_cast<size_t>(width) : 0, ' '));
              } else if (is_val<value_string>(val_width)) {
                  indent = val_width->as_string();
              } else {
                  indent = string("    ");
              }
+             // Jinja2's do_indent: the text is cut into Python lines (every line boundary), the
+             // lines are joined with \n, and every line after the first (or every line, with
+             // blank) is indented unless it is empty
              jinja::string result;
              const auto source = val_input->as_string();
              const auto input  = source.str();
-             for (size_t begin = 0; begin < input.size();) {
-                 const auto newline = input.find('\n', begin);
-                 const auto end     = newline == std::string::npos ? input.size() : newline;
-                 if (begin == 0 ? first : (begin != end || blank)) result.append(indent);
-                 const auto next = newline == std::string::npos ? end : end + 1;
-                 result.append(source.cut_bytes(begin, next));
-                 begin = next;
+             const auto lines  = line_ranges(input + "\n");
+             for (size_t i = 0; i < lines.size(); ++i) {
+                 args.ctx.checkpoint();
+                 const bool empty = lines[i][0] == lines[i][1];
+                 if (i > 0) result.append_plain("\n");
+                 if (i > 0 ? (blank || !empty) : false) result.append(indent);
+                 result.append(source.cut_bytes(lines[i][0], lines[i][1]));
              }
-             if (!input.empty() && input.back() == '\n' && blank) result.append(indent);
+             if (first) {
+                 jinja::string with_first = indent;
+                 with_first.append(result);
+                 result = std::move(with_first);
+             }
              return mk_val<value_string>(result);
          }},
-        {"join", string_join_not_implemented},
+        {"join",
+         [](const func_args& args) -> value {
+             // join over the characters of the string
+             func_args forward(args.ctx);
+             forward.func_name = "join";
+             std::vector<value> chars;
+             const string text = args.get_pos(0)->as_string();
+             for (const auto& ch : unicode::characters(text.str())) {
+                 chars.push_back(mk_val<value_string>(text.cut_bytes(ch.begin, ch.end)));
+             }
+             forward.push_back(mk_val<value_array>(std::move(chars)));
+             for (size_t i = 1; i < args.count(); ++i) forward.push_back(args.get_pos(i));
+             return array_join(forward);
+         }},
+        {"list",
+         [](const func_args& args) -> value {
+             std::vector<value> chars;
+             const string text = args.get_pos(0)->as_string();
+             for (const auto& ch : unicode::characters(text.str())) {
+                 chars.push_back(mk_val<value_string>(text.cut_bytes(ch.begin, ch.end)));
+             }
+             return mk_val<value_array>(std::move(chars));
+         }},
+        {"splitlines",
+         [](const func_args& args) -> value {
+             args.ensure_count(1, 2);
+             const bool keepends = args.get_kwarg_or_pos("keepends", 1)->as_bool();
+             const string text   = args.get_pos(0)->as_string();
+             auto result         = mk_val<value_array>();
+             for (const auto& [begin, end, next] : line_ranges(text.str())) {
+                 result->push_back(mk_val<value_string>(text.cut_bytes(begin, keepends ? next : end)));
+             }
+             return result;
+         }},
     };
     return builtins;
 }
@@ -1064,10 +1413,6 @@ const func_builtins& value_bool_t::get_builtins() const {
         {"tojson", tojson},
     };
     return builtins;
-}
-
-[[noreturn]] static value array_unique_not_implemented(const func_args&) {
-    throw not_implemented_exception("Array unique builtin not implemented");
 }
 
 const func_builtins& value_array_t::get_builtins() const {
@@ -1101,45 +1446,56 @@ const func_builtins& value_array_t::get_builtins() const {
              const auto& arr = args.get_pos(0)->as_array();
              return mk_val<value_int>(static_cast<int64_t>(arr.size()));
          }},
-        {"slice", slice_value},
+        {"slice", slice_filter},
         {"selectattr", select_items<false, true>},
         {"select", select_items<false, false>},
         {"rejectattr", select_items<true, true>},
         {"reject", select_items<true, false>},
-        {"join",
+        {"join", array_join},
+        {"unique",
          [](const func_args& args) -> value {
              args.ensure_count(1, 3);
-             if (!is_val<value_array>(args.get_pos(0))) {
-                 throw raised_exception("join() first argument must be an array");
+             const bool case_sensitive = args.get_kwarg_or_pos("case_sensitive", 1)->as_bool();
+             const auto paths = parse_attr_paths(args.get_kwarg_or_pos("attribute", 2), false, "unique");
+             const auto& items = args.get_pos(0)->as_array();
+             size_t width      = 0;
+             const auto keys   = key_rows(items, paths, case_sensitive, width);
+             std::vector<value> kept_keys, kept;
+             for (size_t i = 0; i < items.size(); ++i) {
+                 args.ctx.checkpoint();
+                 const bool seen = std::any_of(kept_keys.begin(), kept_keys.end(),
+                                               [&](const value& k) { return *k == *keys[i]; });
+                 if (seen) continue;
+                 kept_keys.push_back(keys[i]);
+                 kept.push_back(items[i]);
              }
-             value val_delim        = args.get_kwarg_or_pos("d", 1);
-             value attribute        = args.get_kwarg_or_pos("attribute", 2);
-             const auto& arr        = args.get_pos(0)->as_array();
-             const bool attr_is_int = is_val<value_int>(attribute);
-             if (!attribute->is_undefined() && !is_val<value_string>(attribute) && !attr_is_int) {
-                 throw raised_exception("join() attribute must be string or integer");
-             }
-             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-             const auto delim       = val_delim->is_undefined() ? string() : val_delim->as_string();
-             jinja::string result;
-             for (size_t i = 0; i < arr.size(); ++i) {
-                 value val_arr = arr[i];
-                 if (!attribute->is_undefined()) {
-                     if (attr_is_int && is_val<value_array>(val_arr)) {
-                         val_arr = val_arr->at(attr_int);
-                     } else if (!attr_is_int && is_val<value_object>(val_arr)) {
-                         val_arr = val_arr->at(attribute);
-                     }
-                 }
-                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) &&
-                     !is_val<value_float>(val_arr)) {
-                     throw raised_exception("join() can only join arrays of strings or numerics");
-                 }
-                 result.append(val_arr->as_string());
-                 if (i < arr.size() - 1) result.append(delim);
-             }
-             return mk_val<value_string>(result);
+             return mk_val<value_array>(std::move(kept));
          }},
+        {"batch",
+         [](const func_args& args) -> value {
+             args.ensure_count(2, 3);
+             const int64_t size = args.get_kwarg_or_pos("linecount", 1)->as_int();
+             if (size < 1) throw raised_exception("batch: size must be positive");
+             const value fill = args.get_kwarg_or_pos("fill_with", 2);
+             std::vector<value> groups;
+             std::vector<value> current;
+             for (const auto& item : args.get_pos(0)->as_array()) {
+                 args.ctx.checkpoint();
+                 if (static_cast<int64_t>(current.size()) == size) {
+                     groups.push_back(mk_val<value_array>(std::move(current)));
+                     current.clear();
+                 }
+                 current.push_back(item);
+             }
+             if (!current.empty()) {
+                 if (!fill->is_undefined()) {
+                     while (static_cast<int64_t>(current.size()) < size) current.push_back(fill);
+                 }
+                 groups.push_back(mk_val<value_array>(std::move(current)));
+             }
+             return mk_val<value_array>(std::move(groups));
+         }},
+        {"__getslice", slice_value},
         {"string",
          [](const func_args& args) -> value {
              args.ensure_vals<value_array>();
@@ -1154,7 +1510,20 @@ const func_builtins& value_array_t::get_builtins() const {
                  throw raised_exception("map: first argument must be an array");
              }
              if (!is_val<value_kwarg>(args.get_args().at(1))) {
-                 throw not_implemented_exception("map: filter-mapping not implemented");
+                 // map('filter', args...): the named filter applied to every item
+                 const auto& all = args.get_args();
+                 if (!is_val<value_string>(all[1])) {
+                     throw raised_exception("map: the filter name must be a string");
+                 }
+                 const std::string name = all[1]->as_string().str();
+                 std::vector<value> extra(all.begin() + 2, all.end());
+                 std::vector<value> mapped;
+                 mapped.reserve(args.get_pos(0)->as_array().size());
+                 for (const auto& item : args.get_pos(0)->as_array()) {
+                     args.ctx.checkpoint();
+                     mapped.push_back(apply_named_filter(name, item, extra, args.ctx));
+                 }
+                 return mk_val<value_array>(std::move(mapped));
              }
              value val       = args.get_pos(0);
              value attribute = args.get_kwarg_or_pos("attribute", 1);
@@ -1168,6 +1537,7 @@ const func_builtins& value_array_t::get_builtins() const {
              value undef = mk_val<value_undefined>();
              auto out    = mk_val<value_array>();
              for (const auto& item : val->as_array()) {
+                 args.ctx.checkpoint();
                  out->push_back(attr_lookup(paths.front(), item, undef, fallback));
              }
              return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(out->as_array()))
@@ -1183,7 +1553,7 @@ const func_builtins& value_array_t::get_builtins() const {
              // need to use const_cast here to modify the array
              value_array_t* arr_editable = const_cast<value_array_t*>(arr);
              arr_editable->push_back(args.get_pos(1));
-             return args.get_pos(0);
+             return mk_val<value_none>(); // as Python's list.append
          }},
         {"pop",
          [](const func_args& args) -> value {
@@ -1230,13 +1600,8 @@ const func_builtins& value_array_t::get_builtins() const {
          }},
         {"min", extremum<false>},
         {"max", extremum<true>},
-        {"unique", array_unique_not_implemented},
     };
     return builtins;
-}
-
-[[noreturn]] static value object_join_not_implemented(const func_args&) {
-    throw not_implemented_exception("object join not implemented");
 }
 
 const func_builtins& value_object_t::get_builtins() const {
@@ -1319,20 +1684,40 @@ const func_builtins& value_object_t::get_builtins() const {
              const bool by_value =
                  is_val<value_string>(val_by) && val_by->as_string().str() == "value" ? true
                                                                                       : false;
-             auto result = mk_val<value_object>(val_input); // copy
+             // Jinja2 returns a list of (key, value) tuples
+             const auto& pairs = val_input->as_ordered_object();
              std::vector<value> keys;
-             keys.reserve(result->val_obj.size());
-             for (const auto& pair : result->val_obj) {
+             keys.reserve(pairs.size());
+             for (const auto& pair : pairs) {
                  keys.push_back(fold_case(by_value ? pair.second : pair.first, case_sensitive));
              }
              const auto order = order_by_keys(keys, 1, keys.size(), reverse);
-             std::vector<std::pair<value, value>> sorted;
+             std::vector<value> sorted;
              sorted.reserve(order.size());
-             for (const size_t i : order) sorted.push_back(result->val_obj[i]);
-             result->val_obj = std::move(sorted);
+             for (const size_t i : order) sorted.push_back(mk_val<value_tuple>(pairs[i]));
+             return mk_val<value_array>(std::move(sorted));
+         }},
+        {"join",
+         [](const func_args& args) -> value {
+             args.ensure_count(1, 3);
+             std::vector<value> keys;
+             for (const auto& pair : args.get_pos(0)->as_ordered_object()) {
+                 keys.push_back(pair.first);
+             }
+             func_args forward(args.ctx);
+             forward.func_name = "join";
+             forward.push_back(mk_val<value_array>(std::move(keys)));
+             for (size_t i = 1; i < args.count(); ++i) forward.push_back(args.get_pos(i));
+             return array_join(forward);
+         }},
+        {"list",
+         [](const func_args& args) -> value {
+             auto result = mk_val<value_array>();
+             for (const auto& pair : args.get_pos(0)->as_ordered_object()) {
+                 result->push_back(pair.first);
+             }
              return result;
          }},
-        {"join", object_join_not_implemented},
     };
     return builtins;
 }
@@ -1410,6 +1795,17 @@ bool value_compare(const value& a, const value& b, value_compare_op op) {
     }
     if (is_val<value_string>(a) && is_val<value_string>(b))
         return compare(a->as_string().str(), b->as_string().str());
+    if (is_val<value_array>(a) && is_val<value_array>(b) && is_val<value_tuple>(a) == is_val<value_tuple>(b)) {
+        // lists and tuples order lexicographically, as in Python: the first differing pair decides
+        const auto& left  = a->as_array();
+        const auto& right = b->as_array();
+        const size_t common = std::min(left.size(), right.size());
+        for (size_t i = 0; i < common; ++i) {
+            if (*left[i] == *right[i]) continue;
+            return value_compare(left[i], right[i], op);
+        }
+        return compare(left.size(), right.size());
+    }
     throw raised_exception("Cannot order " + a->type() + " and " + b->type());
 }
 
@@ -1418,11 +1814,32 @@ std::string value_to_string_repr(const value& val) {
     if (is_val<value_string>(val)) {
         const std::string val_str = val->as_string().str();
 
-        if (val_str.find('\'') != std::string::npos) {
-            return value_to_json(val);
-        } else {
-            return "'" + val_str + "'";
+        // Python's repr(str): single quotes unless the text has ' and no ", escapes for the
+        // quote, the backslash, line breaks, tabs and control characters
+        const bool double_quotes = val_str.find('\'') != std::string::npos &&
+                                   val_str.find('"') == std::string::npos;
+        const char quote = double_quotes ? '"' : '\'';
+        std::string out(1, quote);
+        for (const unsigned char c : val_str) {
+            if (c == static_cast<unsigned char>(quote) || c == '\\') {
+                out += '\\';
+                out += static_cast<char>(c);
+            } else if (c == '\n') {
+                out += "\\n";
+            } else if (c == '\r') {
+                out += "\\r";
+            } else if (c == '\t') {
+                out += "\\t";
+            } else if (c < 0x20 || c == 0x7f) {
+                char buffer[8];
+                std::snprintf(buffer, sizeof(buffer), "\\x%02x", c);
+                out += buffer;
+            } else {
+                out += static_cast<char>(c);
+            }
         }
+        out += quote;
+        return out;
     } else {
         return val->as_repr();
     }

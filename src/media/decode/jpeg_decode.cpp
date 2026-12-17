@@ -11,12 +11,15 @@ extern "C" {
 
 #include <array>
 #include <csetjmp>
+#include <exception>
+#include <functional>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <new>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace infernix::media::decode {
@@ -26,6 +29,10 @@ struct JpegError {
     jpeg_error_mgr manager{};
     std::jmp_buf jump;
     std::array<char, JMSG_LENGTH_MAX> message{};
+    // The request checkpoint, polled by libjpeg's progress monitor while it consumes the scans of a progressive image
+    // (DR-265); what it threw, kept until the longjmp has returned to the C++ frame that rethrows it.
+    const std::function<void()>* checkpoint = nullptr;
+    std::exception_ptr cancelled;
 };
 
 void jpeg_failure(j_common_ptr decoder) {
@@ -41,8 +48,24 @@ void jpeg_message(j_common_ptr decoder, int level) {
     if (level < 0 && decoder->err->msg_code == JWRN_JPEG_EOF) { jpeg_failure(decoder); }
 }
 
+// Called by libjpeg between the input rows of a multi-scan (progressive) image, inside jpeg_start_decompress. An
+// exception must not unwind through libjpeg's C frames: it is kept and the call is abandoned the way an error is.
+void jpeg_progress(j_common_ptr decoder) {
+    auto& error = *reinterpret_cast<JpegError*>(decoder->err);
+    if (error.checkpoint == nullptr || !*error.checkpoint) { return; }
+    bool cancelled = false;
+    try {
+        (*error.checkpoint)();
+    } catch (...) {
+        error.cancelled = std::current_exception();
+        cancelled       = true;
+    }
+    if (cancelled) { std::longjmp(error.jump, 1); }
+}
+
 struct JpegState {
     jpeg_decompress_struct decoder{};
+    jpeg_progress_mgr progress{};
     JpegError error;
 
     ~JpegState() { jpeg_destroy_decompress(&decoder); }
@@ -56,11 +79,14 @@ public:
         decoder.err               = jpeg_std_error(&state_->error.manager);
         decoder.err->error_exit   = jpeg_failure;
         decoder.err->emit_message = jpeg_message;
+        state_->error.checkpoint     = &policy.checkpoint;
+        state_->progress.progress_monitor = jpeg_progress;
         // libjpeg takes the size as unsigned long, 32 bits on Windows.
         if (bytes.size() > std::numeric_limits<unsigned long>::max()) {
             throw Error(ErrorKind::BudgetExceeded, "media bytes exceed byte limit");
         }
         call([&] { jpeg_create_decompress(&decoder); });
+        decoder.progress = &state_->progress; // set after creation: jpeg_create_decompress clears the structure
         call([&] { jpeg_mem_src(&decoder, bytes.data(), static_cast<unsigned long>(bytes.size())); });
         if (call([&] { return jpeg_read_header(&decoder, TRUE); }) != JPEG_HEADER_OK) {
             throw Error(ErrorKind::InvalidInput, "JPEG contains no image");
@@ -142,6 +168,7 @@ private:
     template <typename Function>
     std::invoke_result_t<Function> call(Function&& function) {
         if (setjmp(state_->error.jump) != 0) {
+            if (state_->error.cancelled) { std::rethrow_exception(std::exchange(state_->error.cancelled, nullptr)); }
             if (state_->error.manager.msg_code == JERR_OUT_OF_MEMORY) { throw std::bad_alloc(); }
             throw Error(ErrorKind::InvalidInput,
                         std::string("failed to decode JPEG: ") + state_->error.message.data());

@@ -1,5 +1,6 @@
 #include "text/json_schema.h"
 #include "text/schema_composition.h"
+#include "text/schema_reference.h"
 #include "text/json_input.h"
 #include "infernix/types.h"
 #include "json_string_grammar.h"
@@ -155,7 +156,10 @@ public:
                 if (ref != "#" && !ref.starts_with("#/"))
                     fail(Kind::UnsupportedJsonSchema, child(path, key),
                          "only local JSON Pointer references are supported");
-                references.emplace_back(ref.substr(1), child(path, key));
+                const auto pointer = decode_reference_pointer(std::string_view(ref).substr(1));
+                if (!pointer)
+                    fail(Kind::InvalidJsonSchema, child(path, key), "$ref has a malformed percent-escape");
+                references.emplace_back(*pointer, child(path, key));
             } else {
                 if (!node[key].is_array() || node[key].empty())
                     fail(Kind::InvalidJsonSchema, child(path, key),
@@ -254,6 +258,13 @@ public:
         }
         for (const char* key : {"minItems", "maxItems", "minLength", "maxLength"}) {
             if (!node.contains(key)) continue;
+            // A whole number written with a fraction or exponent (2.0, 1e2) is an integer to JSON Schema (DR-188).
+            if (node[key].is_number_float()) {
+                const double number = node[key].get<double>();
+                if (number >= 0.0 && number <= static_cast<double>(std::numeric_limits<std::int32_t>::max()) &&
+                    number == std::floor(number))
+                    node[key] = static_cast<std::int64_t>(number);
+            }
             const auto& value = node[key];
             if (!value.is_number_integer() || value < 0)
                 fail(Kind::InvalidJsonSchema, child(path, key),

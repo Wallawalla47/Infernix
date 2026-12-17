@@ -662,9 +662,12 @@ void GrammarCompiler::checked(std::string_view key, const std::function<void()>&
     }
     check(); // outside the lock: a request error leaves nothing behind
     const std::lock_guard lock(impl_->checked_mutex);
-    if (!impl_->checked.emplace(key).second) { return; }
+    // A key that alone exceeds the byte budget is never retained (DR-696); the eviction record is made before the key is
+    // visible, so a failure cannot leave a visible key outside the bookkeeping.
+    if (key.size() > Impl::kCheckedBytes || impl_->checked.contains(std::string(key))) { return; }
     impl_->checked_order.emplace_back(key);
     impl_->checked_bytes += key.size();
+    impl_->checked.emplace(key);
     while (impl_->checked_bytes > Impl::kCheckedBytes && impl_->checked_order.size() > 1) {
         impl_->checked_bytes -= impl_->checked_order.front().size();
         impl_->checked.erase(impl_->checked_order.front());

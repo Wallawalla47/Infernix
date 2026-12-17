@@ -186,11 +186,45 @@ void test_cap_at_input_end() {
            "a capped encode with a later added token exceeded its cap");
 }
 
+// DR-2026-12-16 (RX-548, DR-321, RX-646, DR-596): boundaries at a cap, inside a multibyte character, and an overlay.
+void test_cap_and_interior_boundaries() {
+    const Tokenizer tokenizer = make(byte_vocab(), Json::array({added(256, "<m>")}));
+    // RX-548: the end of the retained added token is mapped; a marker in the omitted text is not.
+    const BoundaryEncodedText retained = tokenizer.encode_with_boundaries("<m>x", std::vector<std::size_t>{3}, {.max_tokens = 1});
+    expect(retained.input_ids == std::vector<int>{256} && retained.boundaries[0].exact_frontier == 1 &&
+               retained.boundaries[0].stable_frontier == 1,
+           "a capped encode lost the boundary at the end of its last added token");
+    const BoundaryEncodedText omitted = tokenizer.encode_with_boundaries("<m>x", std::vector<std::size_t>{3, 4}, {.max_tokens = 1});
+    expect(omitted.boundaries[0].exact_frontier == 1 && !omitted.boundaries[1].exact_frontier &&
+               omitted.boundaries[1].stable_frontier == 0,
+           "a capped encode mapped a marker in omitted text");
+    // DR-321: markers inside the retained prefix of a capped ordinary text keep their frontiers.
+    const BoundaryEncodedText prefix = tokenizer.encode_with_boundaries("x y", std::vector<std::size_t>{0, 1, 3}, {.max_tokens = 1});
+    expect(prefix.input_ids == std::vector<int>{'x'} && prefix.boundaries[0].exact_frontier == 0 &&
+               prefix.boundaries[1].exact_frontier == 1 && !prefix.boundaries[2].exact_frontier &&
+               prefix.boundaries[2].stable_frontier == 0,
+           "a capped ordinary text lost the markers of its retained prefix");
+    // RX-646: a marker inside a valid multibyte character is resolved without an exact frontier.
+    const BoundaryEncodedText inside = tokenizer.encode_with_boundaries("a\xC3\xA9z", std::vector<std::size_t>{2});
+    expect(!inside.boundaries[0].exact_frontier, "a marker inside a multibyte character claimed an exact frontier");
+    const BoundaryEncodedText edges = tokenizer.encode_with_boundaries("\xC3\xA9", std::vector<std::size_t>{0, 1, 2});
+    expect(edges.boundaries[0].exact_frontier == 0 && !edges.boundaries[1].exact_frontier &&
+               edges.boundaries[2].exact_frontier == edges.input_ids.size(),
+           "markers around a multibyte character were mishandled");
+}
+
+// DR-596: an overlay of the byte-level space entry still decodes as a space.
+void test_overlay_decoding() {
+    const Tokenizer overlay = make(byte_vocab(), Json::array({added(32, utf8(0x120), false)}));
+    const std::array<int, 1> space{32};
+    expect(overlay.decode_bytes(space) == " ", "an overlay changed the decoding of its vocabulary entry");
+}
+
 } // namespace
 
 int main() {
     for (void (*test)() : {test_longest_added_token, test_vocabulary_overlay, test_seam_keeps_unrelated_boundaries,
-                           test_cap_at_input_end}) {
+                           test_cap_at_input_end, test_cap_and_interior_boundaries, test_overlay_decoding}) {
         try {
             test();
         } catch (const std::exception& error) {

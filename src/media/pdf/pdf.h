@@ -44,6 +44,11 @@ struct PageText {
     double height_points = 0.0;
 };
 
+// PDFium's UTF-16 page text as the text of a PageText (UTF-8): CR LF and lone CR become LF; every control character
+// other than LF and tab (C0, DEL and C1), the noncharacters (U+FDD0..U+FDEF and U+xFFFE, U+xFFFF of every plane) and
+// the byte order mark are removed; an unpaired surrogate becomes U+FFFD. Pure; public so the policy is testable.
+[[nodiscard]] std::string page_text_from_utf16(std::span<const std::uint16_t> units);
+
 // Every page's text and size. Throws Error; `checkpoint` runs between pages and throws to stop.
 [[nodiscard]] std::vector<PageText> read_text(std::span<const std::uint8_t> bytes, std::uint32_t max_pages,
                                               const std::function<void()>& checkpoint = {});

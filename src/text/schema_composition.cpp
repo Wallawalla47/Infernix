@@ -1,4 +1,5 @@
 #include "text/schema_composition.h"
+#include "text/schema_reference.h"
 #include "infernix/types.h"
 #include "text/unicode.h"
 
@@ -16,6 +17,8 @@ namespace {
 using Json              = nlohmann::ordered_json;
 using Kind              = RequestErrorKind;
 constexpr unsigned kAll = 127, kInteger = 8, kNumber = 16, kObject = 64;
+// The JSON Pointer of a validated local "$ref" ("#/a%20b" is "/a b"); the source validation refused malformed escapes.
+std::string reference_pointer(const std::string& ref) { return decode_reference_pointer(std::string_view(ref).substr(1)).value_or(ref.substr(1)); }
 constexpr const char* kTypeNames[] = {"null",   "boolean", "string", "integer",
                                       "number", "array",   "object"};
 
@@ -96,6 +99,13 @@ bool needs_composition(const Json& node) {
     if (!node.is_object()) return false;
     for (const char* key : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"})
         if (node.contains(key)) return true;
+    // A bare oneOf is judged by the same disjointness proof as a composed one; the grammar converter alone rejects, for
+    // example, a bounded string beside null (DR-943).
+    if (node.contains("oneOf")) return true;
+    // The grammar converter reads a reference as a raw JSON Pointer: a percent-encoded one is resolved here (DR-120).
+    if (node.contains("$ref") && node["$ref"].is_string() &&
+        node["$ref"].get<std::string>().find('%') != std::string::npos)
+        return true;
     for (const char* op : {"$ref", "const", "enum", "anyOf", "oneOf", "allOf"}) {
         if (!node.contains(op)) continue;
         if (std::string_view(op) == "allOf" && node[op].size() > 1) return true;
@@ -175,7 +185,7 @@ private:
             if (expanded.insert(ref).second) {
                 std::set<std::string> target_refs = refs;
                 target_refs.insert(ref);
-                expand({source_.at(Json::json_pointer(ref.substr(1))), ref.substr(1)}, output, expanded,
+                expand({source_.at(Json::json_pointer(reference_pointer(ref))), reference_pointer(ref)}, output, expanded,
                        target_refs);
             }
             own.erase("$ref");
@@ -215,7 +225,7 @@ private:
         if (depth > 256) fail({}, "finite-value validation exceeds schema depth limit");
         if (schema.is_boolean()) return schema.get<bool>();
         if (schema.contains("$ref") &&
-            !matches(source_.at(Json::json_pointer(schema["$ref"].get<std::string>().substr(1))),
+            !matches(source_.at(Json::json_pointer(reference_pointer(schema["$ref"].get<std::string>()))),
                      value, depth + 1))
             return false;
         if (!(types(schema) & value_type(value))) return false;

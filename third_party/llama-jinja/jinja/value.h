@@ -588,6 +588,7 @@ struct value_object_t : public value_t {
     static constexpr std::size_t kLinearKeys = 8;
     std::unique_ptr<key_index> index;
     bool has_builtins = true; // context and loop objects do not have builtins
+    bool is_namespace = false; // created by namespace(): the only object taking attribute assignment
     value_object_t()  = default;
 
     static constexpr std::uint32_t kind = kind_object;
@@ -926,6 +927,8 @@ struct value_func_t : public value_t {
     }
 
     virtual std::string type() const override { return "Function"; }
+
+    virtual bool as_bool() const override { return true; } // a callable is truthy
 
     virtual std::string as_repr() const override {
         return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr() : "") + ")";

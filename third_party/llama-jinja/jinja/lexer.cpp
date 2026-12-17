@@ -49,7 +49,8 @@ lexer_result lexer::tokenize(const std::string& source) {
     // In the default configuration:
     //  - a single trailing newline is stripped if present
     //  - other whitespace (spaces, tabs, newlines etc.) is returned unchanged
-    if (source.back() == '\n') { src.pop_back(); }
+    // (the end check follows the newline normalization: a lone CR ends the source like LF)
+    if (!src.empty() && src.back() == '\n') { src.pop_back(); }
 
     size_t pos                 = 0;
     size_t start_pos           = 0;
@@ -118,6 +119,48 @@ lexer_result lexer::tokenize(const std::string& source) {
     bool is_lstrip_block = false; // example: {%-
     bool is_rstrip_block = false; // example: -%}
 
+    // The body of {% raw %} (the opening tag has just been consumed; `close` is how it closed):
+    // everything up to the {% endraw %} is one text token, trimmed like any other text between
+    // blocks. The endraw tag itself is lexed by the main loop.
+    const auto lex_raw_body = [&](const std::string& close) {
+        const size_t body_begin = pos;
+        size_t found            = std::string::npos;
+        size_t sign_at          = 0;
+        for (size_t i = body_begin; i + 1 < src.size(); ++i) {
+            if (src[i] != '{' || src[i + 1] != '%') continue;
+            size_t j = i + 2;
+            sign_at  = j;
+            if (j < src.size() && (src[j] == '-' || src[j] == '+')) ++j;
+            while (j < src.size() && std::isspace(static_cast<unsigned char>(src[j]))) ++j;
+            if (src.compare(j, 6, "endraw") != 0) continue;
+            j += 6;
+            if (j < src.size() && is_word(src[j])) continue;
+            while (j < src.size() && std::isspace(static_cast<unsigned char>(src[j]))) ++j;
+            if (j < src.size() && (src[j] == '-' || src[j] == '+')) ++j;
+            if (j + 1 < src.size() && src[j] == '%' && src[j + 1] == '}') {
+                found = i;
+                break;
+            }
+        }
+        if (found == std::string::npos) {
+            throw lexer_exception("missing end of raw block", source, body_begin);
+        }
+        std::string body = src.substr(body_begin, found - body_begin);
+        if (close == "-%}") string_lstrip(body, " \t\r\n");
+        const char sign = sign_at < src.size() ? src[sign_at] : '\0';
+        if (sign == '-') {
+            string_rstrip(body, " \t\r\n");
+        } else if (sign != '+' && opt_lstrip_blocks) {
+            const size_t newline = body.rfind('\n');
+            const size_t line    = newline == std::string::npos ? 0 : newline + 1;
+            if (line > 0 && body.find_first_not_of(" \t\r\n", line) == std::string::npos) {
+                body.erase(line);
+            }
+        }
+        if (!body.empty()) tokens.push_back({token::text, body, body_begin});
+        pos = found;
+    };
+
     while (pos < src.size()) {
         start_pos = pos;
 
@@ -137,6 +180,10 @@ lexer_result lexer::tokenize(const std::string& source) {
                 is_rstrip_block = c0 == '-' && (c1 == '%' || c1 == '}' || c1 == '#') && c2 == '}';
                 // match behavior of hf.js: exclude {{ and }} cases, regex: ([#%-]})
                 last_block_can_rm_newline = (c1 == '#' || c1 == '%' || c1 == '-') && c2 == '}';
+                // +%} and +#} keep the newline that follows the tag
+                if (c0 == '+' && (c1 == '%' || c1 == '#') && c2 == '}') {
+                    last_block_can_rm_newline = false;
+                }
             }
 
             size_t start = pos;
@@ -148,20 +195,22 @@ lexer_result lexer::tokenize(const std::string& source) {
             }
 
             // equivalent to hf.js code: template.replace(/^[ \t]*({[#%-])/gm, "$1");
-            if (opt_lstrip_blocks && src[pos] == '{' && next_pos_is({'%', '#', '-'})) {
+            // ({%+ and {#+ keep the whitespace before the tag)
+            if (opt_lstrip_blocks && src[pos] == '{' && next_pos_is({'%', '#', '-'}) &&
+                !next_pos_is({'+'}, 2)) {
                 size_t current = end;
                 while (current > start) {
                     char c = src[current - 1];
-                    if (current == 1) {
-                        end = 0; // Trim from the start of the string
-                        break;
-                    }
                     if (c == '\n') {
                         end = current; // Trim from the start of the line
                         break;
                     }
                     if (!std::isspace(static_cast<unsigned char>(c))) {
                         break; // Found non-whitespace before newline, keep
+                    }
+                    if (current == 1) {
+                        end = 0; // Only whitespace back to the start of the string: trim it
+                        break;
                     }
                     --current;
                 }
@@ -224,7 +273,8 @@ lexer_result lexer::tokenize(const std::string& source) {
 
         char ch = src[pos];
 
-        bool is_closing_block = ch == '-' && next_pos_is({'%', '}'});
+        bool is_closing_block = (ch == '-' && next_pos_is({'%', '}'})) ||
+                                (ch == '+' && next_pos_is({'%'}) && next_pos_is({'}'}, 2));
 
         // Check for unary operators
         if (!is_closing_block && (ch == '-' || ch == '+')) {
@@ -276,6 +326,12 @@ lexer_result lexer::tokenize(const std::string& source) {
 
                 pos += seq.size();
                 matched = true;
+                if (typ == token::close_statement && tokens.size() >= 3 &&
+                    tokens[tokens.size() - 2].t == token::identifier &&
+                    tokens[tokens.size() - 2].value == "raw" &&
+                    tokens[tokens.size() - 3].t == token::open_statement) {
+                    lex_raw_body(seq);
+                }
                 break; // continue main loop
             }
         }
