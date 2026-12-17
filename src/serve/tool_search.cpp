@@ -65,6 +65,34 @@ bool python_space(std::int32_t value) {
     return unicode::is_whitespace(value) || (value >= 0x1c && value <= 0x1f);
 }
 
+// Unicode ID_Start (letters, Nl, Other_ID_Start) and ID_Continue (adds marks, Nd, Pc, Other_ID_Continue),
+// the characters str.isidentifier() accepts in a group name. Nl is listed by range: no predicate exists.
+bool identifier_start(std::int32_t value) {
+    if (value == '_' || unicode::is_letter(value)) { return true; }
+    constexpr std::pair<std::int32_t, std::int32_t> kStartRanges[] = {
+        {0x1885, 0x1886}, {0x2118, 0x2118}, {0x212e, 0x212e}, {0x309b, 0x309c}, {0x16ee, 0x16f0},
+        {0x2160, 0x2182}, {0x2185, 0x2188}, {0x3007, 0x3007}, {0x3021, 0x3029}, {0x3038, 0x303a},
+        {0xa6e6, 0xa6ef}, {0x10140, 0x10174}, {0x10341, 0x10341}, {0x1034a, 0x1034a},
+        {0x103d1, 0x103d5}, {0x12400, 0x1246e},
+    };
+    for (const auto& [low, high] : kStartRanges) {
+        if (value >= low && value <= high) { return true; }
+    }
+    return false;
+}
+
+bool identifier_continue(std::int32_t value) {
+    if (identifier_start(value) || unicode::is_decimal_digit(value) || unicode::is_mark(value)) { return true; }
+    constexpr std::pair<std::int32_t, std::int32_t> kContinueRanges[] = {
+        {0xb7, 0xb7},     {0x387, 0x387},   {0x1369, 0x1371}, {0x19da, 0x19da}, {0x203f, 0x2040},
+        {0x2054, 0x2054}, {0xfe33, 0xfe34}, {0xfe4d, 0xfe4f}, {0xff3f, 0xff3f},
+    };
+    for (const auto& [low, high] : kContinueRanges) {
+        if (value >= low && value <= high) { return true; }
+    }
+    return false;
+}
+
 bool python_word(std::int32_t value, bool ascii) {
     if (ascii || value < 0x80) {
         return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
@@ -308,10 +336,12 @@ private:
         if (!flags_.verbose) { return; }
         while (!at_end()) {
             const std::int32_t value = peek();
-            if (python_space(value)) {
+            // Python skips only its ASCII whitespace set here, and a backslash pair (an escaped
+            // newline included) is one token of a comment.
+            if (value == ' ' || (value >= '\t' && value <= '\r')) {
                 ++position_;
             } else if (value == '#') {
-                while (!at_end() && peek() != '\n') { ++position_; }
+                while (!at_end() && peek() != '\n') { position_ += peek() == '\\' && position_ + 1U < pattern_.size() ? 2U : 1U; }
             } else {
                 return;
             }
@@ -326,7 +356,7 @@ private:
             if (peek() != '(' || peek(1) != '?' || peek(2) != '#') { return; }
             const std::size_t start = position_;
             position_ += 3U;
-            while (!at_end() && peek() != ')') { ++position_; }
+            while (!at_end() && peek() != ')') { position_ += peek() == '\\' && position_ + 1U < pattern_.size() ? 2U : 1U; }
             if (at_end()) { invalid_pattern("missing ), unterminated comment", start); }
             ++position_;
         }
@@ -368,7 +398,12 @@ private:
 
     // Python accepts global flags `(?aiLmsux)` only at the start of the expression.
     void parse_global_flags() {
-        while (peek() == '(' && peek(1) == '?' && flag_letter(peek(2))) {
+        // Comments are no item, so global flags may follow them; the a/u conflict spans every group.
+        bool seen_ascii   = false;
+        bool seen_unicode = false;
+        for (;;) {
+            skip_ignored();
+            if (peek() != '(' || peek(1) != '?' || !flag_letter(peek(2))) { return; }
             std::size_t scan = position_ + 2U;
             while (scan < pattern_.size() && flag_letter(pattern_[scan])) { ++scan; }
             if (scan >= pattern_.size() || pattern_[scan] != ')') { return; }
@@ -377,7 +412,9 @@ private:
                                  pattern_.begin() + static_cast<std::ptrdiff_t>(scan), letter) !=
                        pattern_.begin() + static_cast<std::ptrdiff_t>(scan);
             };
-            if (holds('a') && holds('u')) {
+            seen_ascii   = seen_ascii || holds('a');
+            seen_unicode = seen_unicode || holds('u');
+            if (seen_ascii && seen_unicode) {
                 invalid_pattern("bad inline flags: flags 'a', 'u' and 'L' are incompatible", scan);
             }
             for (std::size_t index = position_ + 2U; index < scan; ++index) {
@@ -421,8 +458,11 @@ private:
         while (!at_end() && peek() >= '0' && peek() <= '9') {
             const std::int64_t next =
                 static_cast<std::int64_t>(count.value_or(0)) * 10 + (peek() - '0');
+            // An oversized count is an error only once the brace proves to be a real repeat.
             if (next > std::numeric_limits<std::int32_t>::max()) {
-                invalid_pattern("the repetition number is too large", position_);
+                count_overflow_ = true;
+                ++position_;
+                continue;
             }
             count = static_cast<std::int32_t>(next);
             ++position_;
@@ -434,6 +474,7 @@ private:
     bool parse_braces(std::int32_t& minimum, std::int32_t& maximum) {
         const std::size_t start = position_;
         ++position_;
+        count_overflow_ = false;
         const std::optional<std::int32_t> low = parse_count();
         std::optional<std::int32_t> high      = low;
         bool comma                             = false;
@@ -447,6 +488,7 @@ private:
             return false;
         }
         ++position_;
+        if (count_overflow_) { invalid_pattern("the repetition number is too large", start + 1U); }
         minimum = low.value_or(0);
         maximum = comma && !high ? kInfiniteRepeat : *high;
         if (maximum != kInfiniteRepeat && maximum < minimum) {
@@ -604,6 +646,13 @@ private:
         if (peek() != ')') { invalid_pattern("missing ), unterminated subpattern", start); }
         ++position_;
         flags_ = saved;
+        if (nodes[inner].kind == NodeKind::Assert) {
+            // A group around one assertion can be repeated (Python: (?:^)?); a bare assertion cannot.
+            Node group;
+            group.kind     = NodeKind::Concat;
+            group.children = {inner};
+            return add(std::move(group));
+        }
         return inner;
     }
 
@@ -612,12 +661,12 @@ private:
         while (!at_end() && peek() != '>') { ++position_; }
         if (at_end()) { invalid_pattern("missing >, unterminated name", name_start); }
         if (position_ == name_start) { invalid_pattern("missing group name", name_start); }
-        // A Python identifier: a letter or '_', then letters, digits, marks and '_'.
+        // A Python identifier: XID_Start, then XID_Continue.
         for (std::size_t index = name_start; index < position_; ++index) {
             const std::int32_t value = pattern_[index];
-            const bool allowed       = value == '_' || unicode::is_letter(value) ||
-                                 (index != name_start && (unicode::is_decimal_digit(value) || unicode::is_mark(value)));
-            if (!allowed) { invalid_pattern("bad character in group name", name_start); }
+            if (!(index == name_start ? identifier_start(value) : identifier_continue(value))) {
+                invalid_pattern("bad character in group name", name_start);
+            }
         }
         std::vector<std::int32_t> name(pattern_.begin() + static_cast<std::ptrdiff_t>(name_start),
                                        pattern_.begin() + static_cast<std::ptrdiff_t>(position_));
@@ -725,6 +774,14 @@ private:
                 result = result * 8 + (peek() - '0');
                 ++position_;
             }
+            if (result > 0377) { invalid_pattern("octal escape value outside of range 0-0o377", start); }
+            return result;
+        }
+        if (!in_class && value >= '1' && value <= '7' && peek() >= '0' && peek() <= '7' && peek(1) >= '0' &&
+            peek(1) <= '7') {
+            // Three octal digits are an octal escape, not a group reference (Python's rule).
+            const std::int32_t result = (value - '0') * 64 + (peek() - '0') * 8 + (peek(1) - '0');
+            position_ += 2U;
             if (result > 0377) { invalid_pattern("octal escape value outside of range 0-0o377", start); }
             return result;
         }
@@ -842,6 +899,7 @@ private:
     std::vector<std::int32_t> pattern_;
     std::vector<std::vector<std::int32_t>> group_names_;
     std::size_t position_ = 0;
+    bool count_overflow_  = false;
     Flags flags_;
 };
 
@@ -1255,11 +1313,14 @@ std::vector<std::size_t> ToolSearchIndex::regex(std::string_view pattern, std::s
 std::vector<std::size_t> ToolSearchIndex::bm25(std::string_view query, std::size_t limit) const {
     std::vector<std::string> terms;
     try {
-        if (code_points(query).size() > kToolSearchMaximumQuery) {
+        // The limit counts the characters of the NFC form the search reads, so a decomposed spelling is as long as
+        // its composed one (and the request body's own byte limit bounds the raw text).
+        const std::string normalized = unicode::normalize_nfc(query);
+        if (code_points(normalized).size() > kToolSearchMaximumQuery) {
             throw ToolSearchInputError("the query has more than " +
                                        std::to_string(kToolSearchMaximumQuery) + " characters");
         }
-        terms = tokenize(query);
+        terms = tokenize(normalized);
     } catch (const ToolSearchInputError&) { throw; } catch (const std::invalid_argument& error) {
         throw ToolSearchInputError(error.what());
     }

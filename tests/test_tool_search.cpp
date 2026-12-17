@@ -247,6 +247,61 @@ int test_regex_group_and_flag_validation() {
     return failures;
 }
 
+// Python 3.11 `re.search(pattern, text, re.I)` gave each expected result below (RX-502, 503, 504, 538, 539,
+// 540, 552, 553, 559).
+int test_regex_python_syntax_edges() {
+    const std::string nbsp = utf8(0xa0);
+    const std::vector<ToolDefinition> tools{tool("", "weather", "{}")};
+    const ToolSearchIndex index(tools);
+    int failures = 0;
+    const auto accepted = [&](const std::string& pattern) {
+        return input_error([&] { (void)index.regex(pattern, 1); }).empty();
+    };
+    const auto refused = [&](const std::string& pattern) {
+        return input_error([&] { (void)index.regex(pattern, 1); }).find("Invalid regular expression pattern") == 0;
+    };
+    // A group name is an XID identifier: U+2118 is no letter but starts one.
+    failures += check(accepted("(?P<" + utf8(0x2118) + ">weather)") && accepted("(?P<a" + utf8(0xb7) + ">weather)") &&
+                          refused("(?P<" + utf8(0xb7) + ">weather)"),
+                      "a group name did not follow the XID identifier rules");
+    // Three octal digits are a character, not a group reference.
+    failures += check(finds(R"(\167eather)", "weather") && !finds(R"(\167eather)", "xeather") && refused(R"(\400)"),
+                      "a three-digit octal escape was read as a backreference");
+    // Verbose mode skips ASCII whitespace only, and an escaped newline does not end a comment.
+    failures += check(finds("(?x)a" + nbsp + "b", "a" + nbsp + "b") && !finds("(?x)a" + nbsp + "b", "ab"),
+                      "verbose mode dropped a nonbreaking space");
+    failures += check(finds("(?x)wea # note \\\nzzz\nther", "weather") && !finds("(?x)wea # note\nzzz\nther", "weather"),
+                      "an escaped newline ended a verbose comment");
+    failures += check(refused("(?a)(?u)weather") && refused("(?u)(?a)weather") && accepted("(?a)(?i)weather"),
+                      "separate global flag groups mixed a and u");
+    failures += check(finds(R"((?#note\)more)weather)", "weather") && refused("(?#note"),
+                      "an escaped parenthesis ended a comment");
+    failures += check(finds("(?#special)(?a)weather", "weather") && finds("(?#a)(?i)(?#b)(?s)weather", "weather") &&
+                          refused("w(?#c)(?a)eather"),
+                      "a comment hid the global flags");
+    failures += check(finds("(?:^)?weather", "weather") && finds("(?:^)*weather", "weather") && refused("^?weather"),
+                      "a repeated group around an assertion was refused or a bare assertion repeated");
+    failures += check(finds("w{2147483648x", "w{2147483648x") && refused("w{2147483648}"),
+                      "a literal brace tail was read as an oversized repeat");
+    return failures;
+}
+
+// DR-561: the 500-character query limit counts the NFC form: 300 decomposed e-acute (600 code points) are 300.
+int test_bm25_query_limit_is_normalized() {
+    int failures = 0;
+    const std::vector<ToolDefinition> tools{tool("lookup", "Find a caf\xC3\xA9", "{}")};
+    const ToolSearchIndex index(tools);
+    std::string decomposed;
+    for (int i = 0; i < 300; ++i) { decomposed += "e\xCC\x81"; }
+    failures += check(input_error([&] { (void)index.bm25(decomposed, 5); }).empty(),
+                      "a decomposed query under 500 normalized characters was refused");
+    std::string composed;
+    for (int i = 0; i < 501; ++i) { composed += "\xC3\xA9"; }
+    failures += check(!input_error([&] { (void)index.bm25(composed, 5); }).empty(),
+                      "a query over 500 normalized characters was accepted");
+    return failures;
+}
+
 int test_bm25_unicode_normalization() {
     const std::string composed   = "caf" + utf8(0xe9);
     const std::string decomposed = "cafe" + utf8(0x301);
@@ -289,8 +344,10 @@ int main() {
     failures += test_regex_refusals();
     failures += test_regex_case_rules();
     failures += test_regex_group_and_flag_validation();
+    failures += test_regex_python_syntax_edges();
     failures += test_bm25();
     failures += test_bm25_unicode_normalization();
+    failures += test_bm25_query_limit_is_normalized();
     if (failures != 0) {
         std::cerr << failures << " tool search check(s) failed\n";
         return 1;

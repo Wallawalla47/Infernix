@@ -122,6 +122,12 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get(const std:
     return found->second.response;
 }
 
+std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::peek(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = records_.find(id);
+    return found == records_.end() ? std::shared_ptr<const StoredOpenAIResponse>{} : found->second.response;
+}
+
 void OpenAIResponsesStore::check_input_capacity(const OpenAIResponseContext& previous,
                                                 const std::vector<ChatTurn>& input_turns,
                                                 const std::vector<nlohmann::json>& input_items) const {

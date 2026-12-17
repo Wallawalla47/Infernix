@@ -131,17 +131,24 @@ private:
 
 // A sink that throws on the completion record, with an error handler that lets it out of the logger.
 class ThrowingDoneSink final : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    explicit ThrowingDoneSink(std::string token) : token_(std::move(token)) {}
+
 protected:
     void sink_it_(const spdlog::details::log_msg& message) override {
         const std::string text(message.payload.data(), message.payload.size());
-        if (text.find(" done") != std::string::npos) { throw std::runtime_error("log sink failed"); }
+        if (text.find(token_) != std::string::npos) { throw std::runtime_error("log sink failed"); }
     }
     void flush_() override {}
+
+private:
+    std::string token_;
 };
 
 class TestServer {
 public:
-    TestServer(GenerationBackend& backend, bool throwing_sink, std::uint32_t stats_interval_ms) {
+    TestServer(GenerationBackend& backend, bool throwing_sink, std::uint32_t stats_interval_ms,
+               std::string throwing_token = " done") {
         ServeOptions options;
         options.host                  = "127.0.0.1";
         options.port                  = free_loopback_port();
@@ -149,7 +156,7 @@ public:
         options.log_stats_panel       = false;
         std::shared_ptr<spdlog::logger> logger;
         if (throwing_sink) {
-            logger = std::make_shared<spdlog::logger>("http-reporting", std::make_shared<ThrowingDoneSink>());
+            logger = std::make_shared<spdlog::logger>("http-reporting", std::make_shared<ThrowingDoneSink>(std::move(throwing_token)));
             logger->set_error_handler([](const std::string& what) { throw std::runtime_error(what); });
         } else {
             logger = std::make_shared<spdlog::logger>("http-reporting", std::make_shared<spdlog::sinks::null_sink_mt>());
@@ -178,6 +185,8 @@ public:
         if (stream) { body["stream"] = true; }
         return client_->Post("/v1/chat/completions", body.dump(), "application/json");
     }
+
+    [[nodiscard]] httplib::Client& client() const { return *client_; }
 
     [[nodiscard]] Json metrics_json() const {
         const httplib::Result result = client_->Get("/metrics?format=json");
@@ -215,6 +224,57 @@ int completion_log_failure() {
                           metrics["session_stats"]["completed"] == 2 && metrics["requests"].size() == 2,
                       "a completion record's sink failure left the summaries without the request");
     failures += check(metrics["live"]["active"].empty(), "a completed request stayed in live.active");
+    return failures;
+}
+
+// DR-395: an operational log whose request-start record throws must not abort a prepared request.
+int start_log_failure() {
+    int failures = 0;
+    ReportingBackend backend;
+    TestServer server(backend, true, 0, " started");
+    for (const bool stream : {false, true}) {
+        const httplib::Result result = server.chat(stream);
+        failures += check(result && result->status == 200 && result->body.find("ok") != std::string::npos,
+                          std::string(stream ? "streamed" : "aggregate") +
+                              " answer replaced by an error when the request-start record threw");
+    }
+    const Json metrics = server.metrics_json();
+    failures += check(metrics.contains("totals") && metrics["totals"]["completed"] == 2,
+                      "a request-start sink failure kept the request out of the counters");
+    return failures;
+}
+
+// DR-908: a query parameter of the stored-Response routes repeated is refused, not answered from its first value.
+int repeated_query_parameters() {
+    int failures = 0;
+    ReportingBackend backend;
+    TestServer server(backend, false, 0);
+    const httplib::Result created = server.client().Post(
+        "/v1/responses", Json{{"model", kModel}, {"input", "hi"}}.dump(), "application/json");
+    failures += check(created && created->status == 200, "the stored Response was not created");
+    if (!created || created->status != 200) { return failures; }
+    const std::string id = Json::parse(created->body).at("id").get<std::string>();
+    const auto status    = [&](const std::string& target) {
+        const httplib::Result result = server.client().Get(target);
+        return result ? result->status : -1;
+    };
+    failures += check(status("/v1/responses/" + id + "/input_items?limit=1") == 200, "a single limit was refused");
+    failures += check(status("/v1/responses/" + id + "/input_items?limit=1&limit=2") == 400,
+                      "a repeated limit was answered from its first value");
+    failures += check(status("/v1/responses/" + id + "?stream=false&stream=true") == 400,
+                      "a repeated stream flag was answered from its first value");
+    return failures;
+}
+
+// RX-612: separate Accept field lines are one list.
+int accept_field_lines() {
+    int failures = 0;
+    ReportingBackend backend;
+    TestServer server(backend, false, 0);
+    const httplib::Headers lines{{"Accept", "text/plain;q=0.2"}, {"Accept", "application/json;q=0.9"}};
+    const httplib::Result result = server.client().Get("/metrics", lines);
+    failures += check(result && result->status == 200 && result->get_header_value("Content-Type").find("application/json") == 0,
+                      "a later Accept line preferring JSON was ignored");
     return failures;
 }
 
@@ -277,6 +337,9 @@ int main() {
     int failures = 0;
     try {
         failures += completion_log_failure();
+        failures += start_log_failure();
+        failures += repeated_query_parameters();
+        failures += accept_field_lines();
         failures += failure_duration_and_state();
         failures += idle_rates();
     } catch (const std::exception& error) {

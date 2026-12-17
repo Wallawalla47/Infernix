@@ -33,13 +33,40 @@ def _closed_by_cancel(error: BaseException) -> bool:
 
 
 class _StreamingResponse(http.client.HTTPResponse):
+    def _read_status(self):
+        # Interim responses other than 100 (which HTTPResponse.begin skips) precede the final one:
+        # consume their headers and read on, so Early Hints (103) are not taken for the completion.
+        while True:
+            version, status, reason = super()._read_status()
+            if not (102 <= status < 200 and status != 101):
+                return version, status, reason
+            while True:
+                line = self.fp.readline(http.client._MAXLINE + 1)
+                if len(line) > http.client._MAXLINE:
+                    raise http.client.LineTooLong("header line")
+                if line in (b"\r\n", b"\n", b""):
+                    break
+
+    def _read_and_discard_trailer(self) -> None:
+        # The last chunk must be followed by the blank line that ends the trailer; EOF before it is a
+        # cut transfer, not a complete one.
+        while True:
+            line = self.fp.readline(http.client._MAXLINE + 1)
+            if len(line) > http.client._MAXLINE:
+                raise http.client.LineTooLong("trailer line")
+            if not line or not line.endswith(b"\n"):
+                self._close_conn()
+                raise http.client.IncompleteRead(b"")
+            if line in (b"\r\n", b"\n"):
+                break
+
     def _read_next_chunk_size(self) -> int:
         # HTTPResponse conflates EOF with a malformed chunk-size line as IncompleteRead.
         # Keep EOF distinct so a local shutdown cannot hide a protocol error.
         line = self.fp.readline(http.client._MAXLINE + 1)
         if len(line) > http.client._MAXLINE:
             raise http.client.LineTooLong("chunk size")
-        if not line:
+        if not line or not line.endswith(b"\n"):  # EOF, or a size line cut before its terminator
             self._close_conn()
             raise http.client.IncompleteRead(b"")
         size = line.split(b";", 1)[0]
@@ -120,6 +147,10 @@ class PreparedExchange:
             if self._cancel_ns is None:
                 self._cancel_ns = now
             self._cancel_requested = True
+            if not self._started:
+                # Nothing will ever send on this exchange (execute() returns the cancelled result without
+                # touching the connection): release it now rather than at an execute() that may never come.
+                self._connection.close()
             transport = None if self._finished else self._transport
             if transport is not None:
                 # HTTPConnection drops its `sock` reference for a will-close response after
@@ -200,6 +231,8 @@ class PreparedExchange:
                 chunks.append(block)
                 if on_chunk is not None:
                     on_chunk(block, received_ns)
+            if response.length:  # a fixed-length body that ended early
+                raise http.client.IncompleteRead(b"".join(chunks), response.length)
             result.ended_ns = time.perf_counter_ns()
         except (OSError, http.client.HTTPException, TimeoutError, ssl.SSLError) as error:
             result.ended_ns = time.perf_counter_ns()
@@ -282,10 +315,14 @@ class StreamingHttpClient:
         if "connection" not in lower:
             request_headers["Connection"] = "close"
         connection = self._new_connection()
-        return PreparedExchange(
-            connection,
-            method.upper(),
-            self._prefix + path,
-            body,
-            request_headers,
-        )
+        try:
+            return PreparedExchange(
+                connection,
+                method.upper(),
+                self._prefix + path,
+                body,
+                request_headers,
+            )
+        except BaseException:
+            connection.close()  # a failed construction owns no exchange: do not leave the socket connected
+            raise

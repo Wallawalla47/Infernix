@@ -46,11 +46,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     const bool new_answer = request.generation.continuation == infernix::PromptContinuationMode::NewAssistantTurn;
     const auto remember_reasoning = [this, conversation, new_answer](const GenerationOutcome& outcome,
                                                                      const std::vector<std::string>& ids) {
-        if (!outcome.tool_calls.empty()) {
-            reasoning_store_.remember_tool_calls(ids, outcome.reasoning);
-        } else if (new_answer) {
-            reasoning_store_.remember_answer(conversation, outcome.text, outcome.reasoning);
-        }
+        // The cache is optional: a write that fails (an allocation) costs the next turn its restored reasoning, not
+        // the answer that is already built.
+        try {
+            if (!outcome.tool_calls.empty()) {
+                reasoning_store_.remember_tool_calls(ids, outcome.reasoning);
+            } else if (new_answer) {
+                reasoning_store_.remember_answer(conversation, outcome.text, outcome.reasoning);
+            }
+        } catch (...) {}
     };
 
     const std::uint64_t req_id = ++request_seq_;

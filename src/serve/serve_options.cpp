@@ -205,6 +205,12 @@ float parse_float_in(const char* text, const char* label, float lo, float hi) {
     if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
+    // A positive value FP32 cannot hold would narrow to 0, which is another setting (greedy decoding for a
+    // temperature): exact 0 is written as 0.
+    if (value > 0.0 && static_cast<float>(value) == 0.0F) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text +
+                                    " is below the smallest positive FP32 value; use 0");
+    }
     return static_cast<float>(value);
 }
 
@@ -1742,22 +1748,69 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (error) { path = value; }
             return path.lexically_normal();
         };
+        // The same file: an existing one by identity (a link, another spelling of the path), one yet to be created by
+        // its normalized name, which on Windows ignores case as its storage does.
+        const auto same_file = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+            std::error_code error;
+            if (std::filesystem::exists(a, error) && std::filesystem::exists(b, error)) {
+                const bool same = std::filesystem::equivalent(a, b, error);
+                if (!error) { return same; }
+            }
+#ifdef _WIN32
+            std::string left  = a.generic_string();
+            std::string right = b.generic_string();
+            const auto fold   = [](std::string& text) {
+                for (char& c : text) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+            };
+            fold(left);
+            fold(right);
+            return left == right;
+#else
+            return a == b;
+#endif
+        };
         const std::pair<const char*, std::filesystem::path> outputs[] = {
             {"--prefix-cache-file", options.context_cache.hybrid.persistent_file},
             {"--route-trace", options.route_trace},
             {"--log-file", std::filesystem::path(options.log_file)},
             {"--request-log-jsonl", std::filesystem::path(options.request_log_jsonl)},
+            {"--plan", options.plan_path},
+            {"--expert-state", options.expert_state.value_or(std::filesystem::path())},
         };
         const std::filesystem::path artifact = normalized(std::filesystem::path(options.artifact_path));
+        const std::filesystem::path config   = options.config_path ? normalized(std::filesystem::path(*options.config_path))
+                                                                   : std::filesystem::path();
+        // The request log's rotation names its own files beside it: `NAME.1`, `NAME.2` ... and `NAME.rotating`.
+        const std::filesystem::path request_log = normalized(std::filesystem::path(options.request_log_jsonl));
+        const auto in_rotation_namespace = [&](const std::filesystem::path& path) {
+            if (options.request_log_rotation.max_bytes == 0 || options.request_log_jsonl.empty() ||
+                path.parent_path() != request_log.parent_path()) {
+                return false;
+            }
+            const std::string name = path.filename().string();
+            const std::string base = request_log.filename().string();
+            if (name.size() <= base.size() + 1U || name.compare(0, base.size(), base) != 0 || name[base.size()] != '.') {
+                return false;
+            }
+            const std::string suffix = name.substr(base.size() + 1U);
+            return suffix == "rotating" ||
+                   std::all_of(suffix.begin(), suffix.end(), [](char c) { return c >= '0' && c <= '9'; });
+        };
         for (std::size_t i = 0; i < std::size(outputs); ++i) {
             const auto& [flag, value] = outputs[i];
             if (value.empty()) { continue; }
             const std::filesystem::path path = normalized(value);
-            if (!options.artifact_path.empty() && path == artifact) {
+            if (!options.artifact_path.empty() && same_file(path, artifact)) {
                 throw std::invalid_argument(std::string(flag) + " names the model artifact");
             }
+            if (!config.empty() && same_file(path, config)) {
+                throw std::invalid_argument(std::string(flag) + " names the launch configuration file");
+            }
+            if (std::string_view(flag) != "--request-log-jsonl" && in_rotation_namespace(path)) {
+                throw std::invalid_argument(std::string(flag) + " names a file the request log's rotation writes");
+            }
             for (std::size_t j = 0; j < i; ++j) {
-                if (!outputs[j].second.empty() && normalized(outputs[j].second) == path) {
+                if (!outputs[j].second.empty() && same_file(normalized(outputs[j].second), path)) {
                     throw std::invalid_argument(std::string(flag) + " names the same file as " + outputs[j].first);
                 }
             }

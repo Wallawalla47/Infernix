@@ -717,6 +717,20 @@ int test_messages_and_media() {
 
     failures += check(media.messages[0].content[0].image_max_long_side == 0,
                       "image detail 'auto' takes the native geometry");
+    // DR-982: an upper-case scheme is the same scheme; the payload and path keep their case.
+    {
+        Json cased                     = base_request();
+        cased["messages"][0]["content"] = Json::array(
+            {Json{{"type", "image_url"}, {"image_url", Json{{"url", "DATA:image/png;base64,AAAA"}}}},
+             Json{{"type", "image_url"}, {"image_url", Json{{"url", "HTTPS://example.test/A.png"}}}}});
+        const GenerationRequest parsed = parse(cased).generation;
+        const auto& first  = parsed.messages[0].content[0].source;
+        const auto& second = parsed.messages[0].content[1].source;
+        failures += check(first.kind == infernix::product::media_acquire::SourceKind::Data &&
+                              second.kind == infernix::product::media_acquire::SourceKind::Url &&
+                              second.value == "HTTPS://example.test/A.png",
+                          "a mixed-case URL scheme was refused or its path folded");
+    }
     // Frigate's camera descriptions send 'low': the picture's longest side is capped at 512 px.
     // 'high' takes the native geometry; a profile Infernix does not know is refused.
     for (const auto& [detail, long_side] :
@@ -907,6 +921,12 @@ int test_messages_and_media() {
                           legacy.messages[1].tool_calls[0].name == "legacy" &&
                           legacy.messages[2].role == infernix::ChatRole::Tool,
                       "legacy function-call history lowers to Engine tool history");
+    // DR-070 (reviewed): the result keeps its function name; a trimmed or edited history that no longer matches the
+    // call is still accepted, as it was.
+    body["messages"][2]["name"] = "other";
+    failures += check(api_error([&] { (void)parse(body); }).status == 0 &&
+                          parse(body).generation.messages[2].tool_result_name == std::optional<std::string>("other"),
+                      "a legacy function result with another name was refused or lost its name");
 
     body["messages"] = Json::array(
         {Json{{"role", "assistant"},

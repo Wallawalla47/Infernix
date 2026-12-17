@@ -1,6 +1,7 @@
 #include "serve/openai_responses.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "serve/citations.h"
 
 #include <algorithm>
 #include <deque>
@@ -122,9 +123,9 @@ std::string item_id(const Json& item, const char* prefix) {
 infernix::product::media_acquire::Source media_source(std::string value, const char* field) {
     infernix::product::media_acquire::Source source;
     source.value = std::move(value);
-    if (source.value.starts_with("data:")) {
+    if (has_uri_scheme(source.value, "data:")) {
         source.kind = infernix::product::media_acquire::SourceKind::Data;
-    } else if (source.value.starts_with("http://") || source.value.starts_with("https://")) {
+    } else if (has_uri_scheme(source.value, "http://") || has_uri_scheme(source.value, "https://")) {
         source.kind = infernix::product::media_acquire::SourceKind::Url;
     } else {
         bad_request(std::string(field) + " must use HTTP(S) or a data URI", "input");
@@ -1581,8 +1582,8 @@ void validate_metadata(const Json& body, nlohmann::json& metadata) {
     }
     for (auto iterator = body.at("metadata").begin(); iterator != body.at("metadata").end();
          ++iterator) {
-        if (iterator.key().size() > 64 || !iterator.value().is_string() ||
-            iterator.value().get_ref<const std::string&>().size() > 512) {
+        if (code_point_count(iterator.key()) > 64 || !iterator.value().is_string() ||
+            code_point_count(iterator.value().get_ref<const std::string&>()) > 512) {
             bad_request("metadata keys must be at most 64 characters and string values at most "
                         "512 characters",
                         "metadata");
@@ -1791,15 +1792,22 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
         out.requested_max_output_tokens  = *max_output;
         out.prompt.generation.max_tokens = *max_output;
     }
-    parse_structured_outputs(body, out.prompt.generation);
+    parse_structured_outputs(body, out.prompt.generation, false);
     return out;
 }
 
+// The same declaration: what a constraint enforces, not how it is spelled. A schema compares as JSON (its members in
+// any order) and an omitted `strict` is `strict:false`, so a definition a hosted search listed (which writes the
+// default and sorts the members) is the one the client declared (DR-184, DR-200).
 bool same_loaded_tool_definition(const ToolDefinition& a, const ToolDefinition& b) {
-    return a.name == b.name && a.description == b.description &&
-           a.input_schema_json == b.input_schema_json && a.strict == b.strict &&
-           a.strict_given == b.strict_given && a.prompt_json == b.prompt_json &&
-           a.input_examples_json == b.input_examples_json;
+    if (a.name != b.name || a.description != b.description || a.strict != b.strict ||
+        a.prompt_json != b.prompt_json || a.input_examples_json != b.input_examples_json) {
+        return false;
+    }
+    if (a.input_schema_json == b.input_schema_json) { return true; }
+    const nlohmann::json left  = nlohmann::json::parse(a.input_schema_json, nullptr, false);
+    const nlohmann::json right = nlohmann::json::parse(b.input_schema_json, nullptr, false);
+    return !left.is_discarded() && !right.is_discarded() && left == right;
 }
 
 ChatTurn lower_openai_tool_search_output(
@@ -1868,8 +1876,8 @@ parse_openai_responses_input_tokens_request(const Json& body, const RequestLimit
     }
     auto parsed                          = parse_prompt_fields(body, limits);
     parsed.prompt.cache_policy.automatic = OpenAIPromptCacheAutomatic::Disabled;
-    // As create refuses it (audit 2026-11-18 F-20): a count for a request create would refuse is no count.
-    validate_declared_tool_choice(parsed.prompt.generation);
+    // The tool choice is checked where create checks it, once the history's loaded tools are known
+    // (resolve_openai_responses_prompt): a count for a request create would refuse is no count.
     return std::move(parsed.prompt);
 }
 

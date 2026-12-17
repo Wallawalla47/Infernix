@@ -321,6 +321,16 @@ int test_schema_number_precision() {
          "tools/0/tools/0/parameters/properties/x/minimum"},
         {R"({"tools":[{"name":"x","strict":true,"input_schema":{"type":"object","properties":{"x":{"minimum":0.10000000000000001}}}}]})",
          "tools/0/input_schema/properties/x/minimum"},
+        // DR-203: an Anthropic tool_addition's inline definition is checked as the tools array is.
+        {R"({"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"x","strict":true,"input_schema":{"type":"object","properties":{"x":{"minimum":0.10000000000000001}}}}}}]}]})",
+         "messages/0/content/0/tool/definition/input_schema/properties/x/minimum"},
+        {R"({"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"x","strict":true,"input_schema":{"type":"object","properties":{"x":{"minimum":0.1}}}}}}]}]})",
+         ""},
+        // DR-204: Chat executes `parameters`; an `input_schema` member beside it is not the schema that counts.
+        {R"({"tools":[{"type":"function","function":{"name":"x","strict":true,"input_schema":{"minimum":0.10000000000000001},"parameters":{"type":"object","properties":{"x":{"minimum":0.1}}}}}]})",
+         ""},
+        {R"({"tools":[{"type":"function","function":{"name":"x","strict":true,"input_schema":{"minimum":0.1},"parameters":{"type":"object","properties":{"x":{"minimum":0.10000000000000001}}}}}]})",
+         "tools/0/function/parameters/properties/x/minimum"},
         // Definitions a Responses Item loads are checked as the tools array is.
         {R"({"input":[{"type":"tool_search_output","tools":[{"type":"function","name":"x","strict":true,"parameters":{"type":"object","properties":{"x":{"maximum":0.1234567890123456789}}}}]}]})",
          "input/0/tools/0/parameters/properties/x/maximum"},

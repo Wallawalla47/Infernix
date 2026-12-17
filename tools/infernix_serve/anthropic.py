@@ -48,7 +48,47 @@ def anthropic_request(
 
 
 class AnthropicStreamAdapter:
+    """Classifies a Messages stream and enforces its lifecycle: message_start, then content blocks
+    (start, deltas, stop), then message_delta with a stop reason, then message_stop."""
+
+    def __init__(self) -> None:
+        self._started = False
+        self._open_blocks: set[int] = set()
+        self._stop_reason = False
+
     def consume(self, event: SseEvent) -> list[ProtocolEvent]:
+        events = self._classify(event)
+        kind = events[0].event_type
+        payload = events[0].payload or {}
+        index = payload.get("index")
+        if kind == "message_start":
+            if self._started:
+                raise ServeProtocolError("Anthropic stream repeats message_start")
+            self._started = True
+        elif kind in {"content_block_start", "content_block_delta", "content_block_stop", "message_delta",
+                      "message_stop"} and not self._started:
+            raise ServeProtocolError(f"Anthropic {kind} before message_start")
+        elif kind == "content_block_start":
+            if not isinstance(index, int) or index in self._open_blocks:
+                raise ServeProtocolError("Anthropic content_block_start has no fresh index")
+            self._open_blocks.add(index)
+        elif kind == "content_block_delta":
+            if index not in self._open_blocks:
+                raise ServeProtocolError("Anthropic content_block_delta outside an open content block")
+        elif kind == "content_block_stop":
+            if index not in self._open_blocks:
+                raise ServeProtocolError("Anthropic content_block_stop for a block that is not open")
+            self._open_blocks.discard(index)
+        elif kind == "message_delta":
+            delta = payload.get("delta")
+            if isinstance(delta, dict) and delta.get("stop_reason") is not None:
+                self._stop_reason = True
+        elif kind == "message_stop":
+            if self._open_blocks or not self._stop_reason:
+                raise ServeProtocolError("Anthropic message_stop before its blocks closed or a stop reason")
+        return events
+
+    def _classify(self, event: SseEvent) -> list[ProtocolEvent]:
         try:
             payload = json.loads(event.data)
         except json.JSONDecodeError as error:
@@ -72,6 +112,22 @@ class AnthropicStreamAdapter:
                     response_id=response_id if isinstance(response_id, str) else None,
                 )
             ]
+        if event_type == "content_block_start":
+            block = payload.get("content_block")
+            name = block.get("name") if isinstance(block, dict) else None
+            # A tool call the model emitted (tool_use, or the server-run server_tool_use) is visible output at
+            # its header; results of hosted tools and empty text/thinking blocks are metadata.
+            if (isinstance(block, dict) and block.get("type") in {"tool_use", "server_tool_use"}
+                    and isinstance(name, str) and name):
+                return [
+                    ProtocolEvent(
+                        "model_output",
+                        event_type,
+                        event.received_ns,
+                        payload=payload,
+                        output=name,
+                    )
+                ]
         if event_type == "content_block_delta":
             delta = payload.get("delta")
             output = ""

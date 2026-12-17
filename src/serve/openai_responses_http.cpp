@@ -234,12 +234,17 @@ void write_failed_response_stream(httplib::Response& res, const std::string& id,
     bad_request(std::move(message), std::move(param), std::move(code));
 }
 
+// Every query parameter of these routes takes one value: a repeated one would otherwise answer from whichever
+// arrived first.
 void reject_unknown_query(const httplib::Request& request,
                           const std::vector<std::string_view>& allowed) {
     for (const auto& [key, value] : request.params) {
         (void)value;
         if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
             invalid_query("unknown query parameter: " + key, key, "unknown_parameter");
+        }
+        if (request.params.count(key) > 1) {
+            invalid_query("query parameter " + key + " must be given once", key, "repeated_parameter");
         }
     }
 }
@@ -446,6 +451,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                                          http_request_id](const std::function<bool()>& cancelled) {
         return ContinuationPreparer([this, consumer_mode, req_id, http_request_id,
                                      cancelled](const GenerationRequest& next) {
+            live_requests_.requeue(req_id); // the previous round is over: queued, until the next one is admitted
             return service_->prepare_continuation(
                 next, consumer_mode,
                 {.phase_timings = true,
@@ -500,6 +506,18 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             return;
         }
 
+        // The reply is serialized before the record is stored: a failure to prepare it must not leave a successful
+        // record (and the evictions that made room for it) behind an error answer.
+        try {
+            set_ngram_generation_header(res, outcome.ngram_archive);
+            set_owned_json_content(res, response->body.dump(), prepared.lifetime);
+        } catch (const std::exception& exception) {
+            lifecycle->response_failure(make_internal_request_failure(
+                RequestFailurePhase::ResponseRender, exception.what()));
+            write_openai_error(res, internal_server_error(exception, "server_error"));
+            return;
+        }
+
         PendingResponseStorage storage;
         storage.input_turns      = std::move(request.prompt.input_turns);
         storage.input_items      = std::move(request.prompt.input_items);
@@ -521,15 +539,6 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 RequestFailurePhase::ResponseStore, exception.what()));
             write_openai_error(res, internal_server_error(exception, "server_error"));
             return;
-        }
-
-        try {
-            set_ngram_generation_header(res, outcome.ngram_archive);
-            set_owned_json_content(res, response->body.dump(), prepared.lifetime);
-        } catch (const std::exception& exception) {
-            lifecycle->response_failure(make_internal_request_failure(
-                RequestFailurePhase::ResponseRender, exception.what()));
-            write_openai_error(res, internal_server_error(exception, "server_error"));
         }
         return;
     }
@@ -727,19 +736,20 @@ void HttpServer::handle_response_delete(const httplib::Request& req, httplib::Re
 
 void HttpServer::handle_response_input_items(const httplib::Request& req, httplib::Response& res) {
     const std::string id                                     = path_response_id(req);
-    const std::shared_ptr<const StoredOpenAIResponse> stored = openai_responses_store_.get(id);
+    const std::shared_ptr<const StoredOpenAIResponse> stored = openai_responses_store_.peek(id);
     if (!stored) {
         write_openai_error(res, response_not_found(id));
         return;
     }
     try {
         res.set_content(paginated_input_items(req, stored->input_items).dump(), "application/json");
+        (void)openai_responses_store_.get(id); // a served page refreshes recency; a refused query does not
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 
 void HttpServer::handle_response_cancel(const httplib::Request& req, httplib::Response& res) {
     const std::string id = path_response_id(req);
-    if (!openai_responses_store_.get(id)) {
+    if (!openai_responses_store_.peek(id)) {
         write_openai_error(res, response_not_found(id));
         return;
     }

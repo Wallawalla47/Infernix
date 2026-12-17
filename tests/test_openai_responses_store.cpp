@@ -95,6 +95,27 @@ int test_lru_and_delete() {
     return failures;
 }
 
+// RX-518: a lookup that may be refused (peek) leaves the eviction order alone; a served one (get) refreshes it.
+int test_peek_keeps_recency() {
+    int failures = 0;
+    for (const bool touch : {false, true}) {
+        OpenAIResponsesStore store(2, 1ULL << 20);
+        store.put(record("resp_a", {}));
+        store.put(record("resp_b", {}));
+        if (touch) {
+            (void)store.get("resp_a");
+        } else {
+            failures += check(store.peek("resp_a") != nullptr && store.peek("resp_missing") == nullptr, "peek finds a record");
+        }
+        store.put(record("resp_c", {}));
+        // Without a refresh resp_a is the oldest and is evicted; refreshed, resp_b is.
+        failures += check((store.peek("resp_a") == nullptr) == !touch && (store.peek("resp_b") == nullptr) == touch,
+                          touch ? "a refreshed response was evicted before an older one"
+                                : "a peek changed which response is evicted");
+    }
+    return failures;
+}
+
 // A previous_response_id chain far deeper than a thread's stack could release one node per frame is released
 // without overflowing it, and an ancestor another context still holds survives with its own history.
 int test_deep_chain_release() {
@@ -184,6 +205,7 @@ int main() {
     int failures = 0;
     failures += test_context_dag();
     failures += test_lru_and_delete();
+    failures += test_peek_keeps_recency();
     failures += test_deep_chain_release();
     failures += test_oversized_record();
     failures += test_input_preflight_boundary();

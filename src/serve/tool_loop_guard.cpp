@@ -28,6 +28,12 @@ std::optional<std::string> result_key(const ChatTurn& turn) {
         key += ':';
         key += part.text;
     }
+    // The definitions a search result loads are what the model reads of it.
+    for (const ToolDefinition& tool : turn.loaded_tools) {
+        for (const std::string* field : {&tool.name, &tool.description, &tool.input_schema_json}) {
+            key += 'T' + std::to_string(field->size()) + ':' + *field;
+        }
+    }
     return key;
 }
 
@@ -133,8 +139,25 @@ std::optional<ToolLoop> trailing_tool_loop(const GenerationRequest& request) {
         std::size_t run = period; // steps[i] == steps[i - period] for every i in the run past its first cycle
         while (run < steps.size() && steps[steps.size() - 1 - run] == steps[steps.size() - 1 - run + period]) { ++run; }
         const auto repeats = static_cast<std::uint32_t>(run / period);
-        if (repeats >= 2 && (!best || repeats > best->repeats)) {
-            best = ToolLoop{.period = period, .repeats = repeats, .steps = static_cast<std::uint32_t>(run)};
+        if (repeats < 2) { continue; }
+        // A cycle that is itself a shorter cycle repeated (AAA of A) is that shorter loop, already a candidate.
+        bool primitive = true;
+        for (std::uint32_t divisor = 1; divisor < period && primitive; ++divisor) {
+            if (period % divisor != 0) { continue; }
+            bool periodic = true;
+            for (std::uint32_t i = 0; i + divisor < period && periodic; ++i) {
+                periodic = steps[steps.size() - period + i] == steps[steps.size() - period + i + divisor];
+            }
+            primitive = !periodic;
+        }
+        if (!primitive) { continue; }
+        const ToolLoop candidate{.period = period, .repeats = repeats, .steps = static_cast<std::uint32_t>(run)};
+        // A cycle the guard fires on outranks one it does not, so a long ineligible cycle cannot mask a short loop;
+        // among equals the most repeats win, and the shortest period a tie.
+        const bool fires = tool_loop_guard_fires(candidate);
+        if (!best || (fires && !tool_loop_guard_fires(*best)) ||
+            (fires == tool_loop_guard_fires(*best) && repeats > best->repeats)) {
+            best = candidate;
         }
     }
     return best;
@@ -161,7 +184,8 @@ std::string tool_loop_note(const ToolLoop& loop) {
            "what is blocking you.]";
 }
 
-std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& request) {
+std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& request,
+                                                    std::optional<float> server_presence_penalty) {
     const std::optional<ToolLoop> loop = trailing_tool_loop(request);
     if (!loop || !tool_loop_guard_fires(*loop)) { return std::nullopt; }
     GenerationRequest out = request;
@@ -174,8 +198,9 @@ std::optional<GuardedRequest> apply_tool_loop_guard(const GenerationRequest& req
     // Thinking on where the request left it to the server: an explicit choice (the field, an effort, or either as a
     // template kwarg) stands, and resolve_prompt_semantics would refuse a conflicting pair.
     if (!chose_thinking(request)) { out.enable_thinking = true; }
-    out.sampling.presence_penalty =
-        std::max(request.sampling.presence_penalty.value_or(0.0), kToolLoopPresencePenalty);
+    // Raised from the penalty the request would run with: its own, else the server's preset, else none.
+    const double inherited = request.sampling.presence_penalty.value_or(server_presence_penalty.value_or(0.0F));
+    out.sampling.presence_penalty = std::max(inherited, kToolLoopPresencePenalty);
     return GuardedRequest{.request = std::move(out), .loop = *loop};
 }
 

@@ -41,8 +41,15 @@ def chat_request(
 
 
 class ChatStreamAdapter:
+    def __init__(self) -> None:
+        self._finished = False  # a choice carried its finish_reason, or the stream reported an error
+
     def consume(self, event: SseEvent) -> list[ProtocolEvent]:
         if event.data == "[DONE]":
+            # [DONE] closes a response that finished (even one with no output: its finish chunk still arrives); a
+            # lone [DONE] is no completion.
+            if not self._finished:
+                raise ServeProtocolError("OpenAI Chat [DONE] without a finish_reason or an error before it")
             return [ProtocolEvent("terminal", "done", event.received_ns)]
         try:
             payload = json.loads(event.data)
@@ -51,6 +58,7 @@ class ChatStreamAdapter:
         if not isinstance(payload, dict):
             raise ServeProtocolError("OpenAI Chat SSE payload is not an object")
         if isinstance(payload.get("error"), dict):
+            self._finished = True
             error = payload["error"]
             return [
                 ProtocolEvent(
@@ -75,6 +83,8 @@ class ChatStreamAdapter:
             delta = choice.get("delta")
             if not isinstance(delta, dict):
                 raise ServeProtocolError("OpenAI Chat choice has no delta object")
+            if choice.get("finish_reason") is not None:
+                self._finished = True
             if delta.get("role") == "assistant":
                 normalized.append(
                     ProtocolEvent(
@@ -86,8 +96,12 @@ class ChatStreamAdapter:
                     )
                 )
             outputs: list[str] = []
-            for key in ("content", "reasoning_content"):
-                value = delta.get(key)
+            # Servers spell reasoning `reasoning_content` or `reasoning` (infernix-serve sends both with the
+            # same text): count it once.
+            reasoning = delta.get("reasoning_content")
+            if not (isinstance(reasoning, str) and reasoning):
+                reasoning = delta.get("reasoning")
+            for value in (delta.get("content"), reasoning):
                 if isinstance(value, str) and value:
                     outputs.append(value)
             tool_calls = delta.get("tool_calls")

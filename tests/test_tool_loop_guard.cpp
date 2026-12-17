@@ -208,6 +208,49 @@ int test_guarded_request() {
     return failures;
 }
 
+// RX-619: an ineligible long cycle does not mask an eligible short loop. RX-623: the guard raises the penalty a
+// request inherits from the server, and never lowers it.
+int test_masking_and_inherited_penalty() {
+    int failures = 0;
+    const Call other{"run", R"({"command": "ls"})", "file list", false};
+    GenerationRequest request = conversation();
+    for (int round = 0; round < 4; ++round) {
+        add_step(request, {other});
+        for (int i = 0; i < 3; ++i) { add_step(request, {kBuild}); }
+    }
+    const auto loop = trailing_tool_loop(request);
+    failures += check(loop && loop->period == 1 && loop->repeats == 3 && tool_loop_guard_fires(*loop),
+                      "a 4-step cycle repeated 4 times masked the 3 equal trailing steps");
+    failures += check(apply_tool_loop_guard(request).has_value(), "the guard did not fire on the short loop");
+
+    GenerationRequest plain = conversation();
+    for (int i = 0; i < 3; ++i) { add_step(plain, {kBuild}); }
+    const auto inherited = apply_tool_loop_guard(plain, 1.8F);
+    failures += check(inherited && inherited->request.sampling.presence_penalty &&
+                          *inherited->request.sampling.presence_penalty > 1.79,
+                      "the guard lowered the server's presence penalty of 1.8");
+    const auto low = apply_tool_loop_guard(plain, 0.5F);
+    failures += check(low && low->request.sampling.presence_penalty == kToolLoopPresencePenalty,
+                      "the guard did not raise a lower server penalty to the floor");
+
+    // DR-556: one search returning another tool's definition each time is no repeated result.
+    const Call search{"tool_search", R"({"query": "weather"})", "loaded", false};
+    for (const bool same : {false, true}) {
+        GenerationRequest searches = conversation();
+        for (int i = 0; i < 3; ++i) {
+            add_step(searches, {search});
+            ToolDefinition tool;
+            tool.name              = same ? "lookup" : "lookup" + std::to_string(i);
+            tool.input_schema_json = "{}";
+            searches.messages.back().loaded_tools.push_back(std::move(tool));
+        }
+        failures += check(trailing_tool_loop(searches).has_value() == same,
+                          same ? "equal search results with equal loaded tools were not a loop"
+                               : "searches loading different tools counted as a repeated result");
+    }
+    return failures;
+}
+
 // Text turns that came with a step's results (Claude Code's reminders beside a tool result, mid-conversation system
 // messages) belong to the step.
 int test_annotations() {
@@ -307,7 +350,7 @@ int test_option() {
 } // namespace
 
 int main() {
-    int failures = test_counts() + test_not_loops() + test_cycles_and_parallel() + test_guarded_request() + test_annotations() +
+    int failures = test_counts() + test_not_loops() + test_cycles_and_parallel() + test_guarded_request() + test_masking_and_inherited_penalty() + test_annotations() +
                    test_anthropic_shape() + test_option();
     if (failures == 0) { std::cout << "tool loop guard tests passed\n"; }
     return failures == 0 ? 0 : 1;

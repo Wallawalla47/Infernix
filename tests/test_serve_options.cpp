@@ -1322,6 +1322,35 @@ int main() {
                           "--log-file and --request-log-jsonl accepted one file");
         failures += check(!refused({"--log-file", "a.log", "--request-log-jsonl", "b.jsonl"}),
                           "distinct output files were refused");
+        // DR-238: the plan report is written over its file, so it may not be the model.
+        failures += check(refused({"--plan", model}), "--plan accepted the model artifact");
+        // DR-697: the expert state file is replaced on save, so it may be neither the model nor another output.
+        failures += check(refused({"--expert-state", model}), "--expert-state accepted the model artifact");
+        failures += check(refused({"--expert-state", "state.bin", "--log-file", "state.bin"}),
+                          "--expert-state and --log-file accepted one file");
+        failures += check(refused({"--plan", "same.json", "--log-file", "same.json"}), "--plan and --log-file accepted one file");
+        // DR-165: Windows storage ignores case, so two spellings of one path are one file.
+#ifdef _WIN32
+        {
+            std::string upper = model;
+            for (char& c : upper) { c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; }
+            failures += check(refused({"--prefix-cache-file", upper}), "a case-variant spelling of the model artifact was accepted");
+            failures += check(refused({"--log-file", "Same.log", "--request-log-jsonl", "same.LOG"}),
+                              "case-variant spellings of one output file were accepted");
+        }
+#endif
+        // DR-225: the request log's rotation writes NAME.N and NAME.rotating beside NAME.
+        failures += check(refused({"--request-log-jsonl", "req.jsonl", "--request-log-max-mib", "1", "--log-file", "req.jsonl.1"}),
+                          "a log file named like a rotated request log was accepted");
+        failures += check(refused({"--request-log-jsonl", "req.jsonl", "--request-log-max-mib", "1", "--log-file", "req.jsonl.rotating"}),
+                          "a log file named like the rotation's staging file was accepted");
+        failures += check(!refused({"--request-log-jsonl", "req.jsonl", "--log-file", "req.jsonl.1"}),
+                          "a name beside an unrotated request log was refused");
+        failures += check(!refused({"--request-log-jsonl", "req.jsonl", "--request-log-max-mib", "1", "--log-file", "req.jsonl.txt"}),
+                          "a non-rotation name beside the request log was refused");
+        // DR-522: a positive value FP32 cannot hold is refused, not narrowed to the greedy setting 0.
+        failures += check(refused({"--temperature", "1e-50"}), "--temperature 1e-50 narrowed to 0 (greedy)");
+        failures += check(!refused({"--temperature", "0"}) && !refused({"--temperature", "1e-30"}), "a representable temperature was refused");
     }
     // Past a year the Engine's next-save time would overflow steady_clock (audit 2026-11-17 SS-04).
     failures += check(rejected_cache_file({"--prefix-cache-file", "file.cache", "--prefix-cache-save-mins", "200000000"}),
@@ -1990,6 +2019,11 @@ int main() {
                                                  "preserve-thinking = false\n"
                                                  "claude-code-prompt = \"local\"\n"
                                                  "claude-code-usage-compat = true\n");
+        // DR-529: an output may not be the configuration file the server read its options from.
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--config", config, "--log-file", config}).empty(),
+                          "--log-file was accepted over the launch configuration");
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--config", config, "--plan", config}).empty(),
+                          "--plan was accepted over the launch configuration");
         const ServeOptions from_file = parse({"infernix-serve", "model.ninfer", "--config", config});
         failures += check(from_file.port == 9000 && from_file.max_context == 4096 &&
                               from_file.kv_cache == infernix::KvCacheStorage::Int8Group64 &&

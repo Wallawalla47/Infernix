@@ -592,10 +592,10 @@ std::string AnthropicMessagesStream::start_with_cache(std::optional<int> cache_r
 std::vector<std::string> AnthropicMessagesStream::reasoning_delta(const std::string& text) {
     if (!started_ || finished_) { throw std::logic_error("invalid Anthropic reasoning delta state"); }
     std::vector<std::string> events;
-    if (text_open_) {
-        append(events, flush_citations());
-        append(events, close_text());
-    }
+    // Pending undecided citation text is flushed even when no text block is open yet (it opens one), so it is not
+    // emitted later inside the thinking block or spanning it.
+    append(events, flush_citations());
+    if (text_open_) { append(events, close_text()); }
     if (!thinking_open_) {
         thinking_index_ = next_index_++;
         thinking_open_  = true;

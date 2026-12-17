@@ -22,7 +22,8 @@ def responses_request(
         raise ValueError("Responses max_output_tokens must be non-negative")
     payload: dict[str, Any] = {
         "model": model,
-        "input": input_value,
+        # Any non-string sequence becomes a list: the JSON encoder takes only list and tuple.
+        "input": input_value if isinstance(input_value, str) else list(input_value),
         "max_output_tokens": max_output_tokens,
         "temperature": 0,
         "reasoning": {"effort": "none"},
@@ -44,12 +45,23 @@ class ResponsesStreamAdapter:
         "response.output_text.delta",
         "response.reasoning_text.delta",
         "response.function_call_arguments.delta",
+        "response.reasoning_summary_text.delta",
+        "response.custom_tool_call_input.delta",
     }
     _TERMINAL_TYPES = {
         "response.completed",
         "response.incomplete",
         "response.failed",
     }
+
+    _TERMINAL_STATUS = {
+        "response.completed": "completed",
+        "response.incomplete": "incomplete",
+        "response.failed": "failed",
+    }
+
+    def __init__(self) -> None:
+        self._created_id: str | None = None
 
     def consume(self, event: SseEvent) -> list[ProtocolEvent]:
         try:
@@ -67,7 +79,19 @@ class ResponsesStreamAdapter:
         response_id = response.get("id") if isinstance(response, dict) else None
         if not isinstance(response_id, str):
             response_id = None
+        if event_type in self._TERMINAL_TYPES and (self._created_id is not None or event_type != "response.failed"):
+            # The terminal belongs to the response that was accepted: same id, and the status its type names.
+            # (A failure may come before any response.created.)
+            if self._created_id is None:
+                raise ServeProtocolError("Responses terminal event before response.created")
+            if not isinstance(response, dict) or response_id != self._created_id:
+                raise ServeProtocolError("Responses terminal event does not belong to the accepted response")
+            if response.get("status") != self._TERMINAL_STATUS[event_type]:
+                raise ServeProtocolError(f"{event_type} carries status {response.get('status')!r}")
         if event_type == "response.created":
+            if response_id is None or self._created_id is not None:
+                raise ServeProtocolError("Responses response.created has no id, or repeats")
+            self._created_id = response_id
             return [
                 ProtocolEvent(
                     "accepted",

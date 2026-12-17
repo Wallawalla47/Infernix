@@ -113,6 +113,18 @@ std::string strict_decode(std::span<const TokenId> ids) {
 } // namespace
 
 int main() {
+    // RX-512: a prefill cut after 128 of 8192 tokens cached only those; the next identical prompt lost nothing.
+    {
+        PrefixMissTracker partial(decode, 8, 100, 4);
+        const std::vector<TokenId> prompt = run(1, 8192);
+        check(!partial.settle(1, prompt, {}, 0, 128, true).miss.has_value(), "the cut prefill was explained");
+        check(!partial.settle(2, prompt, run(90000, 4), 128, 8064, true).miss.has_value(),
+              "an incomplete prefill was reported as a lost 8191-token reuse");
+        // A completed one still is evicted when its reuse is lost.
+        PrefixMissTracker complete(decode, 8, 100, 4);
+        check(!complete.settle(1, prompt, {}, 0, 8192, true).miss.has_value(), "the first completed request was explained");
+        check(complete.settle(2, prompt, {}, 0, 8192, true).miss.has_value(), "a lost full reuse was not reported");
+    }
     // min_tokens 100, windows of 4 tokens on each side.
     PrefixMissTracker tracker(decode, 3, 100, 4);
     const std::vector<TokenId> system = run(1000, 300);

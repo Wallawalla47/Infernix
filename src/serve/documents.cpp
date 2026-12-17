@@ -2,6 +2,7 @@
 
 #include "core/content_hash.h"
 #include "media/decode/decode.h"
+#include "text/unicode.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -43,10 +44,26 @@ std::uint64_t hash_bytes(std::span<const std::uint8_t> bytes) noexcept {
     return content_hash(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
 }
 
+// Whether `text` holds nothing but whitespace, Unicode whitespace (a no-break or ideographic space) included: an
+// OCR layer of such spaces reads as no text.
 bool is_blank(std::string_view text) noexcept {
-    return std::all_of(text.begin(), text.end(), [](char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-    });
+    for (std::size_t offset = 0; offset < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[offset]);
+        if (lead < 0x80U) {
+            if (!(lead == ' ' || (lead >= '\t' && lead <= '\r'))) { return false; }
+            ++offset;
+            continue;
+        }
+        std::size_t length = lead >= 0xF0U ? 4U : lead >= 0xE0U ? 3U : lead >= 0xC0U ? 2U : 0U;
+        if (length == 0 || offset + length > text.size()) { return false; }
+        std::int32_t value = lead & (0xFFU >> (length + 1U));
+        for (std::size_t i = 1; i < length; ++i) {
+            value = (value << 6) | (static_cast<unsigned char>(text[offset + i]) & 0x3F);
+        }
+        if (!infernix::text::unicode_internal::is_whitespace(value)) { return false; }
+        offset += length;
+    }
+    return true;
 }
 
 bool same_request(const media::pdf::RenderRequest& a, const media::pdf::RenderRequest& b) noexcept {
@@ -154,6 +171,7 @@ public:
         if (token_pixels_ == 0 || pages.empty()) { return sizes; }
         std::vector<std::size_t> chosen(pages.size());
         for (std::size_t page = 0; page < pages.size(); ++page) { chosen[page] = page; }
+        std::size_t page_quota = chosen.size(); // pages that may be rendered, counted as they are accepted
         std::uint64_t tokens = std::min(kPdfPageVisionTokens, remaining_ / pages.size());
         if (tokens < min_tokens_) {
             // Too little for every page: the pages without a text layer first, the others none.
@@ -163,8 +181,10 @@ public:
             if (chosen.empty()) { return sizes; }
             tokens = std::min(kPdfPageVisionTokens, remaining_ / chosen.size());
             if (tokens < min_tokens_) {
-                chosen.resize(std::min<std::size_t>(chosen.size(), remaining_ / min_tokens_));
-                tokens = min_tokens_;
+                // Only so many pages fit at the least size; they are the first that can be rendered at all, so
+                // a page whose geometry gives no size does not spend a place.
+                page_quota = remaining_ / min_tokens_;
+                tokens     = min_tokens_;
             }
         }
         if (vision_.max_pixels != 0) { tokens = std::min(tokens, vision_.max_pixels / token_pixels_); }
@@ -173,7 +193,9 @@ public:
                                               .min_pixels       = vision_.min_pixels,
                                               .edge_multiple    = vision_.token_edge,
                                               .max_points_scale = 2.0};
+        std::size_t accepted = 0;
         for (const std::size_t page : chosen) {
+            if (accepted >= page_quota) { break; }
             const media::pdf::RenderSize size =
                 media::pdf::render_size(pages[page].width_points, pages[page].height_points, policy);
             const std::uint64_t used =
@@ -181,6 +203,7 @@ public:
             if (size.width == 0 || used > remaining_) { continue; }
             sizes[page] = size;
             remaining_ -= used;
+            ++accepted;
         }
         return sizes;
     }
@@ -288,6 +311,8 @@ std::vector<PdfPageImage> PdfCache::images(std::span<const std::uint8_t> bytes,
         kept += out[missing_positions[index]]->size();
     }
     if (fresh.empty() || entry->cost + kept > capacity_bytes_ / 2U) { return out; }
+    // Room first, so no insertion below can fail part-way and leave pages cached that the cost never counted.
+    entry->images.reserve(entry->images.size() + fresh.size());
     for (const std::size_t index : fresh) { entry->images.emplace_back(missing[index], out[missing_positions[index]]); }
     entry->cost += kept;
     bytes_ += kept;

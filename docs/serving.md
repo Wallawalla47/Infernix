@@ -143,6 +143,7 @@ chunks and its RAM layout and n-gram residency options.
 | `vram.minimum_reservation_bytes` | the least the Program needs beside the weights at these options: persistent state, the smallest KV a start accepts, workspace and CUDA Graph allowance (Qwen3.8-Flash-Next: its fixed allocations) |
 | `vram.bytes_per_page_group`, `page_group_tokens` | Qwen3.5 family: each further 64-token KV page group's bytes, the capacity curve's slope |
 | `vram.workspace_bytes`, `graph_allowance_bytes` | the Program workspace and the CUDA Graph allowance (Qwen3.8-Flash-Next: the expert cache's reserve for graph executables) |
+| `vram.dspine_head_write_bytes` | beside the weights' arena: `--spec dspine`'s head-write table (the drafter's rank x the vocabulary in BF16), counted in `planned_bytes`; `null` without it |
 | `vram.expert_frames`, `expert_cache_bytes` | offloaded experts: the VRAM expert cache's frames and bytes |
 | `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense, Qwen4-35B-A3B and Inkling 2), a loop adapter's factors, entry and mixers (`--loop-adapter`) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
 | `vram.shortfall` | when the KV reservation beside the weights does not fit (the Qwen3.5 family's sizing), its figures: `required_bytes` (the smallest reservation of an automatic capacity, the requested one of an explicit capacity), `headroom_bytes` (the automatic headroom) and `available_bytes` (free VRAM after the weights); `null` otherwise. The launcher's suggestions read them |
@@ -561,7 +562,8 @@ A string `name` on a message of any role is accepted and ignored, as llama.cpp d
 frameworks stamp names onto system, assistant and tool messages, and the Qwen chat templates have no
 place for a participant name. It does not participate in tool identity, prompt rendering, or output,
 so two participants that share a role are not told apart. Non-string values are malformed. The
-legacy `function` role keeps `name` as the function name.
+legacy `function` role keeps `name` as the function name; it is kept with the result and does not have to match
+the call it follows, so trimmed or edited histories are accepted.
 
 For commonly generated OpenAI-compatible payloads, `repetition_penalty` is accepted only at its
 neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values. String-form
@@ -782,7 +784,8 @@ Inkling 2 applies the same choices to its own call blocks (JSON in `<|content_in
 [its guide](inkling2-mini.md#constrained-output-and-tool-calls)); the `<tool_call>`, parameter and streaming rules below
 are the Qwen models', and an Inkling 2 call arrives whole when its block closes.
 
-OpenAI `allowed_tools` supports `auto` and `required`; an entry naming a tool as the other kind (a
+OpenAI `allowed_tools` supports `auto` and `required`; on Chat Completions an entry resolves by tool name whatever kind
+it was declared as; on Responses an entry naming a tool as the other kind (a
 declared function as `custom`, or the reverse) is a 400 `invalid_tool_choice`. Selection changes generation permissions,
 while all declarations retain their original order in the prompt. Requests with tools enable
 **basic structural constraints by default**, including ordinary `auto` calls without `strict`.
@@ -1636,6 +1639,10 @@ Resource behavior:
 | `POST /v1/responses/{id}/cancel` | explicitly fails because background execution is unsupported |
 | `POST /v1/responses/compact` | explicitly fails with `compaction_not_supported` |
 
+Each query parameter of these routes takes one value: a repeated one fails with `repeated_parameter`.
+A request the route refuses (cancel, an invalid page query) does not refresh the Response's place in the
+store's LRU order.
+
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
 explicit deletion also make an ID unavailable. A stored request whose input alone (the context it
 extends, its input Items and their files and images, and the record's own bookkeeping) exceeds the configured store capacity is refused
@@ -1978,7 +1985,7 @@ limit, a tool call) closes there, and one the end cut part-way is dropped. A tag
 inside its thinking. An assistant text block with citations sent back as history is rendered as the
 cite tag it came from (a `char_location` or `content_block_location` range cites every chunk it overlaps,
 not counting the whitespace between sentences, so a range that stops at a full stop and one that takes the
-space after it agree; a range over whitespace alone, or naming no chunk, leaves the block plain text without
+space after it agree; a range that is empty or reversed, over whitespace alone (Unicode whitespace, a no-break space included), naming no chunk, or whose `cited_text` is not in the chunks it names (the document was replaced or revised: a quotation is never widened to a whole page), leaves the block plain text without
 its citations), so the next turn's prompt repeats what the model wrote and keeps the prefix
 cache (a punctuation tag's block comes back as one tag around the whole block, which differs from
 the generated text from that block on). `output_tokens`
@@ -2187,7 +2194,7 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   is kept: the model reads the evidence in the order it was written.
 - **`questions`** maps ids of your choosing to questions, answered under the same ids in the same
   order. A question has `type`, `instructions` (alias `question`: a string, object or array) and
-  `criteria` (alias `options`):
+  `criteria` (alias `options`; giving both an alias and its field requires equal values):
   - `noul`: optional `{"true": description, "false": description}` (defaults `Yes`, `No`); answers
     `noul`, the true option's probability.
   - `choice`: an object of option name to description, `null` meaning the name describes itself;
@@ -2216,7 +2223,7 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   - `point` and `box`: a position (`x`, `y`) or bounding box (`x0`, `y0`, `x1`, `y1`) on a
     0-`10^digits - 1` scale over the state's one image (`digits` 1-6, default 3), answered in that
     image's own `pixels` (each axis rescaled by its own side) beside the `normalized` reading, with
-    `method: "chain"`. A state without exactly one image is refused (`spatial_needs_one_image`).
+    `method: "chain"`. A state without exactly one image, or with a video beside it, is refused (`spatial_needs_one_image`). A `box` whose top-left corner lies past its bottom-right answers the per-question error `inverted_box`.
   Their prompts are ignis's texts (`point` at three digits is the one its pointing measurements
   used); `answer_mass` is the lowest share of the distribution any chosen step's tokens held.
   The primitives spell a number one digit a step. A model whose tokenizer writes digits in groups
@@ -2232,7 +2239,9 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   its authored set (every answer above 0.9 correct).
 - **Validation is all-or-nothing** before any prefill: a malformed question, more than 256 options
   (the width ignis measured without decay) or more than the tokenizer can label, an empty
-  instruction, an unknown question field, `digits` on a readout or `criteria` on a generated type,
+  instruction, an unknown question field, a key other than `true` and `false` in a `noul`'s criteria
+  (`malformed_criteria`), a question that gives both a field and its alias with different values
+  (`conflicting_fields`), `digits` on a readout or `criteria` on a generated type,
   digits out of range, or a type not listed here (`question_type_unsupported`; ignis's
   attention-read `locate` and head-based `point`/`box` are not served) refuses the whole request with
   HTTP 400. Thinking is refused (`thinking_unsupported`): the answer
@@ -2255,7 +2264,10 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   `usage.output_tokens` counts the generated primitives' output steps; readout questions add none.
 - **Failures after validation are per question**: a question that fails during execution answers
   `{"type": "error", "code", "message"}` beside its siblings' answers. A request whose every
-  question failed returns the first question's error status instead.
+  question failed by an error raised during the run returns the first question's error status instead; a
+  question whose answer could not be read from a completed run (`malformed_scalar`, `too_many_digits`,
+  `run_cut_short`, `off_schedule`, `inverted_box`, `undefined_distribution`: the readout gave the labels no
+  finite probability) stays a per-question error answer in a `200` response.
 - Each question is one engine request in the request log and metrics (`protocol: "decide"`): a
   readout with one staged output token that is never returned, a generated primitive with its run.
 - **Scheduling.** Every question is a decision to the Engine. It is queued ahead of the waiting
@@ -2423,7 +2435,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--max-pending-requests N` | additional requests allowed to wait for admission, 1 to 1024 (the HTTP pool starts a worker for each admitted or waiting request) | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
 | `--keep-alive-timeout-sec N` | how long an HTTP connection stays open after its response finishes, for the client's next request on the same connection (valid range `1..3600`). The server advertises it as `Keep-Alive: timeout=N` and closes an idle connection 10 s later. Client pools reuse connections between turns; when the server closes a connection first, a client can write its next request onto it (even one that checks a pooled socket before reusing it, if the close is in flight between the check and the write) and loses that request: Bun's `fetch` and the AI SDK do not retry a POST. The timeout close is graceful (a FIN first, then a short drain of anything the client sent), and a request that does arrive re-arms the window on both sides. Two kinds of client pool meet it: one that reads `Keep-Alive: timeout` retires the connection by the advertised deadline, before the server's close; one that ignores the header keeps its own idle timeout, which the window must exceed. Bun's `fetch` (opencode's client) is of the second kind, with a 5-minute idle timeout that fires 4-5 minutes after the last response, so the default outlasts it. Set the window above the longest idle timeout of the header-blind client pools you serve. Each open connection holds a request worker (an idle one wakes every 10 ms) for its whole idle window; the pool ceiling (`--max-http-clients`) bounds how many | `360` |
-| `--max-http-clients N` | ceiling on simultaneous open HTTP connections. cpp-httplib runs each connection's keep-alive loop as a request-worker task, so an open connection — idle or not — holds a worker; the pool spawns on demand from the admission-sized base up to this ceiling, and connections beyond it queue (`--max-pending-requests` deep) before the accept loop refuses them. Values below the admission requirement are raised to it at startup | `64` |
+| `--max-http-clients N` | ceiling on simultaneous open HTTP connections. cpp-httplib runs each connection's keep-alive loop as a request-worker task, so an open connection — idle or not — holds a worker; the pool spawns on demand from the admission-sized base up to this ceiling, and connections beyond it queue (`--max-concurrency` plus `--decision-lanes` plus `--max-pending-requests` deep) before the accept loop refuses them. Values below the admission requirement are raised to it at startup | `64` |
 | `--prefill-chunk N` | text-prefill chunk; with INT8, NVFP4, FP8, K8V4, VQ2 or K4V2 KV (unless an original INT8 or NVFP4 prompt kernel is selected) it is rounded down to whole prompt-attention waves, 896 tokens for the 24-head model on RTX 5090 (`4096` runs as `3584`). With offloaded experts it is fitted down to the widest chunk whose prefill workspace the expert cache can lend (Qwen3.5-122B-A10B: with every lane's context full, at startup, with a warning naming both chunks) | `16384` with offloaded experts: Qwen3.8-Flash-Next (its reproducible route measured identical across chunks, and wide chunks prefill long prompts faster), Qwen3.5-122B-A10B (narrow chunks are bound by the PCIe link) and the Qwen4-35B-A3B FP8 artifact; `4096` on Inkling 2 and on Qwen4-35B-A3B with its experts resident (as fast as 16,384, with a quarter of its workspace and a finer resume grid); `1024` otherwise |
 | `--use-original-int8-prefill-kernel` | prefill INT8-KV prompt attention with the original kernel at the requested `--prefill-chunk`. Without it INT8 KV uses the fast kernel (FP16 per-tile PV accumulation; a chunk whose row blocks alone would leave SMs idle splits its keys across CTAs within `--prefill-split-workspace-mib`) and rounds `--prefill-chunk` down to whole prompt-attention waves (896 tokens for the 24-head model on RTX 5090: `4096` runs as `3584`); requires `--kv-dtype int8` (startup rejects it with any other KV format) | off |
 | `--use-original-nvfp4-prefill-kernel` | prefill NVFP4-KV prompt attention with the tiled kernel. Without it a chunk that sees more than 768 keys uses the fast kernel (the MX-FP8 tiled kernel with NVFP4 keys), which runs QK on block-scaled FP4 Tensor Cores directly over the stored K codes (Q as two NVFP4 terms), decodes each V tile once per CTA with FP16 per-tile PV accumulation, and splits the chunk's keys across CTAs when that is cheaper than leaving SMs idle (within `--prefill-split-workspace-mib`); shorter chunks keep the tiled kernel. Requires `--kv-dtype nvfp4` (startup rejects it with any other KV format) | off |

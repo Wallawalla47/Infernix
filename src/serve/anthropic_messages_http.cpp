@@ -233,6 +233,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                          http_request_id](const std::function<bool()>& cancelled) {
         return ContinuationPreparer([this, consumer_mode, req_id, http_request_id,
                                      cancelled](const GenerationRequest& next) {
+            live_requests_.requeue(req_id); // the previous round is over: queued, until the next one is admitted
             return service_->prepare_continuation(
                 next, consumer_mode,
                 {.phase_timings = true,

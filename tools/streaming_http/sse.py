@@ -32,17 +32,24 @@ class SseDecoder:
     def __init__(self) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self._buffer = ""
-        self._pending_cr = False
+        self._skip_lf = False  # the previous text ended in a CR terminator: a leading LF is part of it
+        self._at_start = True  # no character decoded yet: one leading BOM is stripped
         self._event_id: str | None = None
         self._retry_ms: int | None = None
 
-    def _normalize(self, text: str, *, final: bool) -> str:
-        if self._pending_cr:
-            text = "\r" + text
-            self._pending_cr = False
-        if not final and text.endswith("\r"):
-            self._pending_cr = True
-            text = text[:-1]
+    def _normalize(self, text: str) -> str:
+        # A CR terminates its line at once (no waiting for the next chunk); a following LF is swallowed,
+        # also when it arrives in the next chunk.
+        if text and self._at_start:
+            self._at_start = False
+            if text[0] == "﻿":
+                text = text[1:]
+        if self._skip_lf and text:
+            self._skip_lf = False
+            if text[0] == "\n":
+                text = text[1:]
+        if text.endswith("\r"):
+            self._skip_lf = True
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
     def _parse(self, block: str, received_ns: int) -> SseEvent | None:
@@ -60,12 +67,12 @@ class SseDecoder:
                 data.append(value)
             elif field == "id" and "\x00" not in value:
                 self._event_id = value
-            elif field == "retry" and value.isdigit():
+            elif field == "retry" and value.isascii() and value.isdigit():
                 self._retry_ms = int(value)
         if not data:
             return None
         return SseEvent(
-            event=event_type,
+            event=event_type or "message",  # an empty event name dispatches as the default type
             data="\n".join(data),
             received_ns=received_ns,
             event_id=self._event_id,
@@ -89,17 +96,16 @@ class SseDecoder:
             text = self._decoder.decode(data, final=False)
         except UnicodeDecodeError as error:
             raise SseDecodeError(f"SSE stream is not valid UTF-8: {error}") from error
-        self._buffer += self._normalize(text, final=False)
+        self._buffer += self._normalize(text)
         return self._dispatch_complete(received_ns)
 
     def finish(self, received_ns: int) -> list[SseEvent]:
-        """End of stream: a trailing carriage return completes its line, and whatever is still
-        incomplete after that is discarded, never dispatched."""
+        """End of stream: whatever is still incomplete is discarded, never dispatched."""
         try:
             tail = self._decoder.decode(b"", final=True)
         except UnicodeDecodeError as error:
             raise SseDecodeError(f"SSE stream ends in invalid UTF-8: {error}") from error
-        self._buffer += self._normalize(tail, final=True)
+        self._buffer += self._normalize(tail)
         events = self._dispatch_complete(received_ns)
         self._buffer = ""
         return events

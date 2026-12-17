@@ -297,9 +297,10 @@ infernix::product::media_acquire::Source parse_media_url(const Json& part, const
 
     infernix::product::media_acquire::Source source;
     source.value = std::move(url);
-    if (source.value.starts_with("data:")) {
+    // A URI scheme is case-insensitive (RFC 3986); only the scheme is folded, never the payload or path.
+    if (has_uri_scheme(source.value, "data:")) {
         source.kind = infernix::product::media_acquire::SourceKind::Data;
-    } else if (source.value.starts_with("http://") || source.value.starts_with("https://")) {
+    } else if (has_uri_scheme(source.value, "http://") || has_uri_scheme(source.value, "https://")) {
         source.kind = infernix::product::media_acquire::SourceKind::Url;
     } else {
         bad_request(std::string(field) + " must use HTTP(S) or a data URI", "messages");
@@ -583,12 +584,19 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     const ChatRole role         = legacy_function ? ChatRole::Tool : parse_message_role(role_name);
 
     validate_message_name(item);
+    std::string legacy_name;
     if (legacy_function) {
-        (void)require_function_name(item, "messages[" + std::to_string(index) + "].name");
+        legacy_name = require_function_name(item, "messages[" + std::to_string(index) + "].name");
     }
     validate_non_assistant_fields(item, role);
 
-    if (role == ChatRole::Tool) { return parse_tool_message(item, index, legacy_function); }
+    if (role == ChatRole::Tool) {
+        ChatTurn turn = parse_tool_message(item, index, legacy_function);
+        // A legacy function result has no call id: its name is what says which call it answers (checked against
+        // the preceding calls once the whole conversation is parsed).
+        if (legacy_function) { turn.tool_result_name = std::move(legacy_name); }
+        return turn;
+    }
     validate_non_tool_call_id(item);
     if (role == ChatRole::Assistant) { return parse_assistant_message(item, index); }
     return parse_regular_message(item, index, role);

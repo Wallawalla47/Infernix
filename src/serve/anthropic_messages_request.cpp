@@ -118,7 +118,7 @@ infernix::product::media_acquire::Source parse_image_source(const Json& block) {
     }
     if (type == "url") {
         result.value = require_string(source, "url", "messages", "URL image source");
-        if (!result.value.starts_with("http://") && !result.value.starts_with("https://")) {
+        if (!has_uri_scheme(result.value, "http://") && !has_uri_scheme(result.value, "https://")) {
             bad_request("image URL must use HTTP(S)", "messages");
         }
         result.kind = infernix::product::media_acquire::SourceKind::Url;
@@ -389,7 +389,7 @@ ContentPart parse_document_block(const Json& block, const std::string& type) {
             document->pdf.value        = "data:application/pdf;base64," + data;
         } else if (kind == "url") {
             std::string url = require_string(source, "url", "messages", "URL document source");
-            if (!url.starts_with("http://") && !url.starts_with("https://")) {
+            if (!has_uri_scheme(url, "http://") && !has_uri_scheme(url, "https://")) {
                 bad_request("document URL must use HTTP(S)", "messages");
             }
             document->format         = DocumentSource::Format::Pdf;
@@ -763,8 +763,11 @@ std::string_view trim(std::string_view text) noexcept {
 
 // The first line of `text` that starts with `prefix`, or npos.
 std::size_t find_line(std::string_view text, std::string_view prefix) noexcept {
+    bool fenced = false; // a heading quoted inside a code fence is not the section's
     for (std::size_t line = 0; line < text.size();) {
-        if (text.substr(line).starts_with(prefix)) { return line; }
+        const std::string_view rest = text.substr(line);
+        if (!fenced && rest.starts_with(prefix)) { return line; }
+        if (rest.starts_with("```")) { fenced = !fenced; }
         const std::size_t newline = text.find('\n', line);
         if (newline == std::string_view::npos) { break; }
         line = newline + 1U;

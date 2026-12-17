@@ -1205,6 +1205,26 @@ int test_explicit_rejections() {
                       }).param == "text.format.name",
                       "malformed output schema is rejected");
 
+    // RX-501: metadata limits count characters (code points), not UTF-8 bytes.
+    const std::string e_acute = "\xC3\xA9";
+    const auto metadata_code  = [&](const std::string& key, const std::string& text) {
+        Json with_metadata        = base;
+        with_metadata["metadata"] = Json::object({{key, text}});
+        const ApiError error = api_error([&] { (void)parse_openai_responses_create_request(with_metadata, limits()); });
+        return error.status == 0 ? std::string() : error.message; // a refusal here carries no code
+    };
+    const auto repeat = [](const std::string& unit, int count) {
+        std::string out;
+        for (int i = 0; i < count; ++i) { out += unit; }
+        return out;
+    };
+    failures += check(metadata_code(repeat(e_acute, 64), repeat(e_acute, 512)).empty(),
+                      "a 64-character key and 512-character value of two-byte characters was refused");
+    failures += check(!metadata_code(repeat(e_acute, 65), "v").empty(), "a 65-character multibyte metadata key was accepted");
+    failures += check(!metadata_code("k", repeat(e_acute, 513)).empty(), "a 513-character multibyte metadata value was accepted");
+    failures += check(!metadata_code(repeat("a", 65), "v").empty(), "a 65-character ASCII metadata key was accepted");
+    failures += check(!metadata_code("k", repeat("a", 513)).empty(), "a 513-character ASCII metadata value was accepted");
+
     value               = base;
     value["background"] = true;
     failures += check(api_code([&] {
@@ -1810,6 +1830,21 @@ int test_streamed_function_calls() {
                           cut_finish.response.output_history.empty() &&
                           parse_event(cut_finish.events_before_terminal.back()).at("item").at("status") == "incomplete",
                       "a cut streamed call was dropped, completed or stored");
+
+    // DR-108: a message a cut call follows was closed completed when the call began; the final output keeps that.
+    OpenAIResponsesEventStream text_then_cut("resp_text_then_cut", 1, request, {});
+    (void)text_then_cut.start();
+    (void)text_then_cut.content_delta("Let me check.");
+    (void)text_then_cut.tool_call_delta({.index = 0, .name = "weather", .arguments = R"({"city":"Pa)"});
+    GenerationOutcome text_then_cut_outcome;
+    text_then_cut_outcome.text          = "Let me check.";
+    text_then_cut_outcome.finish_reason = infernix::FinishReason::OutputLimit;
+    const OpenAIResponsesStreamFinish text_then_cut_finish = text_then_cut.finish(text_then_cut_outcome);
+    const Json& text_then_cut_output                       = text_then_cut_finish.response.body.at("output");
+    failures += check(text_then_cut_output.size() == 2 && text_then_cut_output[0].at("type") == "message" &&
+                          text_then_cut_output[0].at("status") == "completed" &&
+                          text_then_cut_output[1].at("status") == "incomplete",
+                      "a message closed before a cut call was reported incomplete");
     return failures;
 }
 
@@ -2299,12 +2334,65 @@ int test_input_tokens_validates_tool_choice() {
     Json undeclared           = base;
     undeclared["tool_choice"] = {{"type", "function"}, {"name", "missing"}};
     Json required             = Json{{"model", "m"}, {"input", "next"}, {"tool_choice", "required"}};
-    const ApiError named      = api_error([&] { (void)parse_openai_responses_input_tokens_request(undeclared, limits()); });
-    const ApiError empty      = api_error([&] { (void)parse_openai_responses_input_tokens_request(required, limits()); });
+    // The choice is checked once the history's loaded tools are known, which is where create checks it too.
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    const auto counted = [&](const Json& body) {
+        return api_error([&] {
+            (void)resolve_openai_responses_prompt(parse_openai_responses_input_tokens_request(body, limits()), store);
+        });
+    };
+    const ApiError named = counted(undeclared);
+    const ApiError empty = counted(required);
     int failures = check(named.status == 400 && named.param == "tool_choice",
                          "input_tokens counted a tool choice naming an undeclared tool");
     failures += check(empty.status == 400 && empty.param == "tool_choice",
                       "input_tokens counted a required tool choice with no callable tools");
+
+    // RX-568: a tool declared only by an additional_tools Item of the input can be named.
+    const Json additional = {
+        {"type", "additional_tools"},
+        {"role", "developer"},
+        {"tools", Json::array({{{"type", "function"}, {"name", "history_tool"}, {"parameters", {{"type", "object"}}}}})}};
+    Json named_history = {{"model", "m"},
+                          {"input", Json::array({additional,
+                                                 Json{{"type", "message"}, {"role", "user"}, {"content", "x"}}})},
+                          {"tool_choice", {{"type", "function"}, {"name", "history_tool"}}}};
+    failures += check(counted(named_history).status == 0, "a tool declared only in the input's history could not be named");
+    named_history["tool_choice"] = {{"type", "function"}, {"name", "still_missing"}};
+    failures += check(counted(named_history).param == "tool_choice", "an undeclared name passed beside loaded history");
+    const ApiError created = api_error([&] {
+        Json body = named_history;
+        body["tool_choice"] = {{"type", "function"}, {"name", "history_tool"}};
+        (void)resolve_openai_responses_prompt(parse_openai_responses_create_request(body, limits()).prompt, store);
+    });
+    failures += check(created.status == 0, "create refused a tool named from its input's loaded history");
+
+    // RX-530: two different loaded definitions of one name conflict whether or not `tools` also declares it; a
+    // definition equal up to member order and a written default `strict:false` is the same one (DR-184, DR-200).
+    const auto loaded_lookup = [](Json parameters, std::optional<bool> strict = std::nullopt) {
+        Json tool = {{"type", "function"}, {"name", "lookup"}, {"parameters", std::move(parameters)}};
+        if (strict) { tool["strict"] = *strict; }
+        return Json{{"type", "additional_tools"}, {"role", "developer"}, {"tools", Json::array({tool})}};
+    };
+    const Json one = Json::parse(R"({"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}})");
+    const Json two = Json::parse(R"({"type":"object","properties":{"a":{"type":"string"},"z":{"type":"string"}}})");
+    const Json other = Json::parse(R"({"type":"object","properties":{"q":{"type":"string"}}})");
+    for (const bool declared : {false, true}) {
+        const auto history = [&](const Json& second, std::optional<bool> second_strict) {
+            Json body = {{"model", "m"},
+                         {"input", Json::array({loaded_lookup(one), loaded_lookup(second, second_strict),
+                                                Json{{"type", "message"}, {"role", "user"}, {"content", "x"}}})}};
+            if (declared) {
+                body["tools"] = Json::array({Json{{"type", "function"}, {"name", "lookup"}, {"parameters", one}}});
+            }
+            return counted(body);
+        };
+        const std::string where = declared ? " (declared in tools)" : " (not declared in tools)";
+        failures += check(history(other, std::nullopt).code == "invalid_tool_history",
+                          "two different loaded definitions did not conflict" + where);
+        failures += check(history(two, std::nullopt).status == 0, "a reordered schema was a different definition" + where);
+        failures += check(history(two, false).status == 0, "an explicit strict:false was a different definition" + where);
+    }
     return failures;
 }
 

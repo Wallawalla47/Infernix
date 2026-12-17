@@ -144,10 +144,12 @@ GpuInterval gpu_interval(const ThroughputReport& report) {
             out.joules_per_decode_token = joules / static_cast<double>(report.committed_decode_tokens);
         }
     }
-    if (a.has_violations && b.has_violations && b.power_violation_ns >= a.power_violation_ns &&
-        b.thermal_violation_ns >= a.thermal_violation_ns) {
-        const double interval_ns       = report.interval_seconds * 1e9;
-        out.power_violation_fraction   = static_cast<double>(b.power_violation_ns - a.power_violation_ns) / interval_ns;
+    // Each policy on its own: a device that reports one, or one whose other counter went backwards, keeps it.
+    const double interval_ns = report.interval_seconds * 1e9;
+    if (a.has_power_violation && b.has_power_violation && b.power_violation_ns >= a.power_violation_ns) {
+        out.power_violation_fraction = static_cast<double>(b.power_violation_ns - a.power_violation_ns) / interval_ns;
+    }
+    if (a.has_thermal_violation && b.has_thermal_violation && b.thermal_violation_ns >= a.thermal_violation_ns) {
         out.thermal_violation_fraction = static_cast<double>(b.thermal_violation_ns - a.thermal_violation_ns) / interval_ns;
     }
     return out;

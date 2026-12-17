@@ -324,10 +324,14 @@ void append_round(BuiltOpenAIResponse& built, const OpenAIResponsesCreateRequest
 
     if (final_round ? needs_message_item(outcome, status) : !outcome.text.empty()) {
         if (ids.message.empty()) { ids.message = new_openai_response_item_id("msg"); }
+        // A message a tool call follows was closed (completed) when that call began; only the end of the output
+        // can leave an Item incomplete, and that is the call's, not the message's.
+        const char* message_status =
+            (!outcome.tool_calls.empty() || ids.cut_call) ? "completed" : item_status.c_str();
         built.output_items.push_back(
             Json{{"id", ids.message},
                  {"type", "message"},
-                 {"status", item_status},
+                 {"status", message_status},
                  {"role", "assistant"},
                  {"content", Json::array({Json{{"type", "output_text"},
                                                {"annotations", Json::array()},
@@ -697,7 +701,8 @@ public:
                                                     {"logprobs", Json::array()}})));
                 }
             }
-            append(close_message(outcome.text, item_status));
+            // As the aggregate output reports it: a message a call follows was closed completed.
+            append(close_message(outcome.text, (!outcome.tool_calls.empty() || ids.cut_call) ? "completed" : item_status));
         }
         return events;
     }

@@ -58,7 +58,7 @@ ContentPart parse_openai_file_input(const RequestJson& file, std::string_view pa
     document->filename = string_field("filename").value_or(std::string());
     if (const std::optional<std::string> data = string_field("file_data")) {
         std::string value = *data;
-        if (value.starts_with("data:")) {
+        if (has_uri_scheme(value, "data:")) {
             const std::size_t comma = value.find(',');
             const std::string_view header =
                 comma == std::string::npos ? std::string_view{} : std::string_view(value).substr(5, comma - 5);
@@ -76,7 +76,7 @@ ContentPart parse_openai_file_input(const RequestJson& file, std::string_view pa
         document->pdf.media_type = "application/pdf";
         document->pdf.value      = std::move(value);
     } else if (std::optional<std::string> url = allow_url ? string_field("file_url") : std::nullopt) {
-        if (!url->starts_with("http://") && !url->starts_with("https://")) {
+        if (!has_uri_scheme(*url, "http://") && !has_uri_scheme(*url, "https://")) {
             bad_request("file_url must use HTTP(S)", where);
         }
         document->pdf.kind       = product::media_acquire::SourceKind::Url;

@@ -69,14 +69,19 @@ std::optional<StopControl::Clock::time_point> StopControl::expire(Clock::time_po
 void StopControl::begin_stop_locked(bool interrupt) {
     phase_ = Phase::Stopping;
     confirm_until_.reset();
-    actions_.record(
-        {.severity = OperationalSeverity::Info,
-         .message =
-             std::string(interrupt ? "Ctrl+C: " : "") +
-             "stopping | running and queued requests are cancelled" +
-             (saves_prefix_cache_ ? " | Press Ctrl+C again to exit without saving the prefix cache"
-                                  : "")});
-    actions_.show(resting_line_locked());
+    // The notice and the console line are best effort (a log sink can fail to allocate): the stop itself is not.
+    try {
+        actions_.record(
+            {.severity = OperationalSeverity::Info,
+             .message =
+                 std::string(interrupt ? "Ctrl+C: " : "") +
+                 "stopping | running and queued requests are cancelled" +
+                 (saves_prefix_cache_ ? " | Press Ctrl+C again to exit without saving the prefix cache"
+                                      : "")});
+    } catch (...) {}
+    try {
+        actions_.show(resting_line_locked());
+    } catch (...) {}
     // Only closes a socket and signals the Engine's worker; it does not wait.
     if (stop_server_) { stop_server_(); }
 }
@@ -100,7 +105,9 @@ void StopControl::exit_locked() {
             break;
         }
     }
-    actions_.record({.severity = OperationalSeverity::Warning, .message = std::move(message)});
+    try {
+        actions_.record({.severity = OperationalSeverity::Warning, .message = std::move(message)});
+    } catch (...) {} // the exit does not wait on its notice
     actions_.exit_now();
 }
 

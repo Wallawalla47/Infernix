@@ -181,22 +181,25 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     // A tool that a tool_search_output or additional_tools Item loaded stays callable in later
     // turns: it is declared for parsing and constraints without a place in the tool list.
     std::vector<ToolDefinition>& tools = resolved.generation.tools;
-    std::unordered_set<std::string> loaded_names;
+    // The first definition each name was loaded with, whether or not the request also declares the name.
+    std::unordered_map<std::string, const ToolDefinition*> first_loaded;
     for (const ChatTurn& turn : resolved.generation.messages) {
         for (const ToolDefinition& loaded : turn.loaded_tools) {
-            const auto declared = std::find_if(
-                tools.begin(), tools.end(),
-                [&](const ToolDefinition& tool) { return tool.name == loaded.name; });
-            if (declared != tools.end()) {
+            const auto earlier = first_loaded.find(loaded.name);
+            if (earlier != first_loaded.end()) {
                 // Every loaded block stays in the prompt, so a later different declaration of
                 // the name would show the model a schema the constraint does not enforce.
-                if (loaded_names.contains(loaded.name) &&
-                    !same_loaded_tool_definition(*declared, loaded)) {
+                if (!same_loaded_tool_definition(*earlier->second, loaded)) {
                     invalid_tool_history("tool '" + loaded.name +
                                          "' is loaded with different definitions in the input");
                 }
-            } else {
-                loaded_names.insert(loaded.name);
+                continue;
+            }
+            first_loaded.emplace(loaded.name, &loaded);
+            const auto declared = std::find_if(
+                tools.begin(), tools.end(),
+                [&](const ToolDefinition& tool) { return tool.name == loaded.name; });
+            if (declared == tools.end()) {
                 ToolDefinition declaration = loaded;
                 declaration.deferred       = true;
                 declaration.cache_boundary_after.reset();
@@ -204,6 +207,8 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
             }
         }
     }
+    // The named or required tool choice, now that the history has loaded its tools (RX-568).
+    validate_declared_tool_choice(resolved.generation);
     apply_openai_prompt_cache_policy(resolved.generation, request.cache_policy);
     return resolved;
 }

@@ -345,6 +345,32 @@ void test_generated_validation() {
     point["state"] = Json::array(
         {Json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}});
     check(api_code(point).empty(), "a point over one image is served");
+    // DR-140: a video beside the image would be read as the image's size.
+    point["state"] = Json::array(
+        {Json{{"type", "video_url"}, {"video_url", {{"url", "data:video/mp4;base64,AAAA"}}}},
+         Json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}});
+    check(api_code(point) == "spatial_needs_one_image", "a point over a video and an image is refused");
+}
+
+// RX-589 and RX-590: a misspelt noul criteria key and conflicting aliases are refused, not silently dropped.
+void test_criteria_and_aliases() {
+    Json body;
+    body["state"]                          = "s";
+    body["questions"]["q"]["type"]         = "noul";
+    body["questions"]["q"]["instructions"] = "Is it?";
+    check(api_code(body).empty(), "a noul without criteria is served");
+    body["questions"]["q"]["criteria"] = Json::object({{"true", "Yes it is"}, {"false", nullptr}});
+    check(api_code(body).empty(), "a noul with true and a null false is served");
+    body["questions"]["q"]["criteria"] = Json::object({{"true", "Yes it is"}, {"flase", "No it is not"}});
+    check(api_code(body) == "malformed_criteria", "a misspelt noul criteria key was accepted");
+    body["questions"]["q"].erase("criteria");
+    body["questions"]["q"]["question"] = "Is it something else?";
+    check(api_code(body) == "conflicting_fields", "instructions and a different question alias were both accepted");
+    body["questions"]["q"]["question"] = "Is it?";
+    check(api_code(body).empty(), "an alias equal to the canonical field was refused");
+    Json choice                        = choice_body(2);
+    choice["questions"]["q"]["options"] = Json::object({{"other", nullptr}, {"second", nullptr}});
+    check(api_code(choice) == "conflicting_fields", "criteria and a different options alias were both accepted");
 }
 
 void test_generated_prompts() {
@@ -391,6 +417,14 @@ void test_schedules_and_answers() {
     check(located.at("type") == "point" && located.at("normalized").at("x") == 500 &&
               located.at("pixels").at("x") == 801 && located.at("pixels").at("y") == 900,
           "a point is rescaled per axis onto the image's own pixels");
+    // RX-591: a box whose top-left corner lies past its bottom-right is an error, not a crop.
+    const DecideSchedule box = decide_schedule(generated(DecideKind::Box, 3), encode);
+    const Json straight = decide_generated_answer(
+        generated(DecideKind::Box, 3), box, run_of(box, "{\"x0\":100,\"y0\":200,\"x1\":300,\"y1\":400"), media);
+    check(straight.at("type") == "box" && straight.at("normalized").at("x1") == 300, "an ordered box is answered");
+    const Json inverted = decide_generated_answer(
+        generated(DecideKind::Box, 3), box, run_of(box, "{\"x0\":500,\"y0\":200,\"x1\":300,\"y1\":400"), media);
+    check(inverted.at("type") == "error" && inverted.at("code") == "inverted_box", "an inverted box was answered");
 
     const DecideSchedule scalar = decide_schedule(generated(DecideKind::Scalar, 4), encode);
     // {"value is seven forced tokens; then the colon (positive or merged with the sign), a first
@@ -468,6 +502,7 @@ void test_schedules_and_answers() {
 
 int main() {
     test_generated_validation();
+    test_criteria_and_aliases();
     test_generated_prompts();
     test_schedules_and_answers();
     test_alphabet();

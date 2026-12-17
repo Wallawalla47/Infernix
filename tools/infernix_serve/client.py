@@ -151,10 +151,21 @@ class PreparedServeExchange:
             if protocol_error is not None:
                 return
             try:
-                for normalized in adapter.consume(frame):
-                    emit(normalized)
+                produced = adapter.consume(frame)
+                ended = any(event.kind == "terminal" for event in events)
+                for normalized in produced:
+                    if ended:
+                        # One terminal ends the response: later output or a second terminal is not part of
+                        # a valid stream (and must not extend the sample after its reported completion).
+                        raise ServeProtocolError("SSE event after the protocol terminal")
+                    ended = normalized.kind == "terminal"
             except (ServeProtocolError, ValueError, KeyError, TypeError) as error:
                 protocol_error = f"{type(error).__name__}: {error}"
+                return
+            # Only the wire's own failures are protocol errors: an exception from the caller's on_event observer
+            # is the caller's, and leaves the exchange (its connection is closed by execute()'s own cleanup).
+            for normalized in produced:
+                emit(normalized)
 
         def chunk(data: bytes, received_ns: int) -> None:
             nonlocal protocol_error

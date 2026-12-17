@@ -95,8 +95,9 @@ def response_payload(model: str, input_text: str, preserve: bool | None) -> dict
 
 def read_events(path: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line:
+    # Records end at LF only: splitlines() would also cut a JSON string at a raw U+2028/U+2029 or NEL.
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        if line.strip():
             value = json.loads(line)
             if isinstance(value, dict):
                 events.append(value)
@@ -114,6 +115,15 @@ def protocol_events(events: list[dict[str, Any]], event: str, protocol: str) -> 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise TestFailure(message)
+
+
+def check_response(response: dict[str, Any], previous_id: str | None) -> None:
+    """A Responses request succeeded, whatever the server's telemetry says: a Response object that is completed or
+    incomplete (not failed), and a child that names its parent."""
+    require(response.get("object") == "response" and response.get("status") in ("completed", "incomplete"),
+            f"Responses request did not succeed (status {response.get('status')!r})")
+    require(response.get("previous_response_id") == previous_id,
+            "Responses request is not linked to the expected previous response")
 
 
 def exercise(base_url: str, fixture: dict[str, Any], log_path: Path, backend: str) -> dict[str, Any]:
@@ -171,16 +181,17 @@ def exercise(base_url: str, fixture: dict[str, Any], log_path: Path, backend: st
     )
     parent_id = parent.get("id")
     require(isinstance(parent_id, str) and parent_id, "Responses parent id is invalid")
+    check_response(parent, None)
 
     inherited_payload = response_payload(
         model, responses_fixture["inherited_child_input"], None
     )
     inherited_payload["previous_response_id"] = parent_id
-    request_json(base_url, "POST", "/v1/responses", inherited_payload)
+    check_response(request_json(base_url, "POST", "/v1/responses", inherited_payload), parent_id)
 
     changed_payload = response_payload(model, responses_fixture["changed_child_input"], False)
     changed_payload["previous_response_id"] = parent_id
-    request_json(base_url, "POST", "/v1/responses", changed_payload)
+    check_response(request_json(base_url, "POST", "/v1/responses", changed_payload), parent_id)
 
     events = read_events(log_path)
     chat_done = protocol_events(events, "request_done", "openai_chat_completions")

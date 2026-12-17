@@ -112,6 +112,17 @@ int main() {
         }
         const httplib::Result plain = client.Get("/v1/responses");
         failures += check(plain && plain->status == 404, "a plain GET on /v1/responses did not answer 404");
+        // DR-594: Upgrade is a list of protocol tokens over every field line; a protocol that merely contains
+        // "websocket" is not one.
+        const httplib::Result other_protocol =
+            client.Get("/v1/responses", httplib::Headers{{"Connection", "Upgrade"}, {"Upgrade", "x-websocket-like/1"}});
+        failures += check(other_protocol && other_protocol->status == 404,
+                          "an unrelated protocol containing 'websocket' selected the WebSocket refusal");
+        const httplib::Result second_line = client.Get(
+            "/v1/responses",
+            httplib::Headers{{"Connection", "Upgrade"}, {"Upgrade", "h2c"}, {"Upgrade", "foo, WebSocket/13"}});
+        failures += check(second_line && second_line->status == 426,
+                          "a WebSocket token on a later Upgrade line or in a list was missed");
         server.stop();
         listener.join();
     }
@@ -278,6 +289,10 @@ int main() {
         failures += check(answer && answer->status == 204 && allowed.find(", *,") != std::string::npos &&
                               allowed.find(", Authorization,") != std::string::npos,
                           "a --cors preflight must allow a page's other headers by \"*\" and name Authorization");
+        // DR-396: a page can read the retry delay of a refused request.
+        failures += check(answer && answer->get_header_value("Access-Control-Expose-Headers").find("retry-after") !=
+                                        std::string::npos,
+                          "--cors did not expose Retry-After to a page");
     }
 
     if (failures == 0) { std::cout << "http routes tests passed\n"; }

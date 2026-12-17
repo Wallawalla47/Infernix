@@ -54,6 +54,8 @@ public:
     // get() refreshes LRU recency. Returned immutable records remain valid if
     // another request evicts or deletes their public store entry.
     std::shared_ptr<const StoredOpenAIResponse> get(const std::string& id);
+    // The record without refreshing its recency: for a request that may still be refused (RX-518).
+    [[nodiscard]] std::shared_ptr<const StoredOpenAIResponse> peek(const std::string& id) const;
     void put(StoredOpenAIResponse response);
     // Before a stored request runs: throws the capacity error (400 response_store_capacity_exceeded) when its
     // input alone (the context it extends, its input turns and items) exceeds the store's byte budget, so a

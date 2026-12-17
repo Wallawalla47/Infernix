@@ -45,8 +45,11 @@ void validate_schema_number_input(const text::ParsedJsonNumbers& parsed) {
             const bool nested      = tool.contains("function") && tool["function"].is_object();
             const auto& definition = nested ? tool["function"] : tool;
             if (!definition.contains("strict") || definition["strict"] != true) continue;
-            const std::string key =
-                definition.contains("input_schema") ? "input_schema" : "parameters";
+            // The member the protocol executes: Chat (nested) and Responses (type function) read `parameters`,
+            // Anthropic `input_schema`; another member beside it is ignored, so it is not the one that counts.
+            const bool parameters = nested || (definition.contains("type") && definition["type"] == "function") ||
+                                    !definition.contains("input_schema");
+            const std::string key = parameters ? "parameters" : "input_schema";
             const auto schema = pointer + (nested ? "/function/" : "/") + key;
             check(schema, schema.substr(1));
         }
@@ -63,6 +66,27 @@ void validate_schema_number_input(const text::ParsedJsonNumbers& parsed) {
             if ((type == "tool_search_output" || type == "additional_tools") &&
                 item.contains("tools"))
                 tools(tools, item["tools"], "/input/" + std::to_string(i) + "/tools");
+        }
+    }
+    // An Anthropic tool_addition that defines a tool inline (messages[i].content[j].tool.definition) is a strict
+    // schema the same way a tools entry is.
+    if (body.contains("messages") && body["messages"].is_array()) {
+        const auto& messages = body["messages"];
+        for (std::size_t i = 0; i < messages.size(); ++i) {
+            if (!messages[i].is_object() || !messages[i].contains("content") || !messages[i]["content"].is_array()) continue;
+            const auto& content = messages[i]["content"];
+            for (std::size_t j = 0; j < content.size(); ++j) {
+                const auto& block = content[j];
+                if (!block.is_object() || block.value("type", std::string()) != "tool_addition" || !block.contains("tool") ||
+                    !block["tool"].is_object() || block["tool"].value("type", std::string()) != "tool_definition" ||
+                    !block["tool"].contains("definition") || !block["tool"]["definition"].is_object())
+                    continue;
+                const auto& definition = block["tool"]["definition"];
+                if (!definition.contains("strict") || definition["strict"] != true || !definition.contains("input_schema")) continue;
+                const auto schema = "/messages/" + std::to_string(i) + "/content/" + std::to_string(j) +
+                                    "/tool/definition/input_schema";
+                check(schema, schema.substr(1));
+            }
         }
     }
 }
@@ -132,7 +156,7 @@ void validate_declared_tool_choice(const GenerationRequest& request) {
         bad_request("required tool choice has no callable tools", "tool_choice");
 }
 
-void parse_structured_outputs(const RequestJson& body, GenerationRequest& request) {
+void parse_structured_outputs(const RequestJson& body, GenerationRequest& request, bool check_tool_choice) {
     if (body.contains("tool_constraints") && !body["tool_constraints"].is_null()) {
         if (!body["tool_constraints"].is_string())
             bad_request("tool_constraints must be auto or basic", "tool_constraints");
@@ -144,7 +168,7 @@ void parse_structured_outputs(const RequestJson& body, GenerationRequest& reques
         else
             bad_request("tool_constraints must be auto or basic", "tool_constraints");
     }
-    validate_declared_tool_choice(request);
+    if (check_tool_choice) { validate_declared_tool_choice(request); }
     for (const char* alias :
          {"grammar", "guided_json", "guided_regex", "guided_choice", "guided_grammar"}) {
         if (body.contains(alias) && !body[alias].is_null())
@@ -283,6 +307,15 @@ bool optional_bool(const RequestJson& object, const char* key, bool fallback) {
     if (!object.contains(key) || object.at(key).is_null()) { return fallback; }
     if (!object.at(key).is_boolean()) { bad_request(std::string(key) + " must be a boolean", key); }
     return object.at(key).get<bool>();
+}
+
+bool has_uri_scheme(std::string_view value, std::string_view lowercase_prefix) noexcept {
+    if (value.size() < lowercase_prefix.size()) { return false; }
+    for (std::size_t i = 0; i < lowercase_prefix.size(); ++i) {
+        const char c = value[i];
+        if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) != lowercase_prefix[i]) { return false; }
+    }
+    return true;
 }
 
 bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept {

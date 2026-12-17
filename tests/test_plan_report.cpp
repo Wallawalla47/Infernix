@@ -49,6 +49,7 @@ int main() {
     resident.vram.graph_allowance_bytes     = 300000000ULL;
     resident.vram.draft_screen_bytes        = 357600000ULL;
     resident.vram.adapter_bytes             = 318767104ULL;
+    resident.vram.dspine_head_write_bytes   = 254803968ULL;
     resident.vram.headroom_bytes            = 1073741824ULL;
     resident.vram.planned_bytes             = 29000000000ULL;
     resident.vram.left_bytes                = 1900000000ULL;
@@ -72,7 +73,7 @@ int main() {
                       "gpu: name, sizes as integers, no OS budget");
     const Json& vram = root["vram"];
     failures += check(keys(vram) == std::vector<std::string>{"adapter_bytes", "bytes_per_page_group",
-                                                              "draft_screen_bytes", "expert_cache_bytes",
+                                                              "draft_screen_bytes", "dspine_head_write_bytes", "expert_cache_bytes",
                                                               "expert_frames", "graph_allowance_bytes",
                                                               "headroom_bytes", "kv_bytes", "kv_tokens", "kv_tokens_max", "left_bytes",
                                                               "minimum_reservation_bytes", "page_group_tokens",
@@ -86,6 +87,7 @@ int main() {
                       "vram: the curve's slope, no expert cache");
     failures += check(vram["draft_screen_bytes"] == 357600000ULL && vram["adapter_bytes"] == 318767104ULL,
                       "vram: the draft screen and the LoRA adapter beside the weights");
+    failures += check(vram["dspine_head_write_bytes"] == 254803968ULL, "vram: the DSpine head-write table is reported (DR-581)");
     const Json& ram = root["ram"];
     failures += check(keys(ram) == std::vector<std::string>{"available_bytes", "expert_ram_layout", "experts_bytes",
                                                              "host_context_bytes", "left_bytes", "ngram_bytes",

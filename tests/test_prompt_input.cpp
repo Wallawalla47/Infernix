@@ -144,6 +144,92 @@ int main() {
     check(rejects(input_file, R"([{"role":"user","content":"go"},)" + result("A", "x") + "]"),
           "a tool result with no preceding call was accepted");
 
+    // DR-538: two calls of one assistant turn with the same id cannot be told apart by their result.
+    check(rejects(input_file, R"([{"role":"user","content":"go"},{"role":"assistant","content":null,"tool_calls":[)" +
+                                  call("A") + "," + call("A") + "]}," + result("A", "x") + "]"),
+          "two calls sharing an id were accepted");
+
+    // DR-982, DR-880 and DR-767: a scheme is case-insensitive, a file URI is parsed, and a UTF-8 path is a native path.
+    check(accepts(input_file, user_part(R"({"type":"image","image":"DATA:image/png;BASE64,AAAA"})"), true)
+                  .messages[0].parts[0].kind == infernix::MessagePartKind::Media,
+          "a data URI with an upper-case scheme was not read as data");
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() /
+                             ("infernix-prompt-input-media-" +
+                              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir);
+        const std::u8string name = u8"café pic.png";
+        const fs::path file      = dir / name;
+        { std::ofstream(file, std::ios::binary) << "media"; }
+        const std::u8string generic = file.generic_u8string();
+        const std::string utf8_path(generic.begin(), generic.end());
+        std::string json_path;
+        for (const char c : utf8_path) { json_path += c == '"' || c == '\\' ? std::string("\\") + c : std::string(1, c); }
+        std::string uri = "file:///";
+        const bool rooted = !utf8_path.empty() && utf8_path[0] == '/';
+        if (rooted) { uri = "file://"; }
+        for (const char c : utf8_path) {
+            const auto byte = static_cast<unsigned char>(c);
+            if (byte >= 0x80 || c == ' ' || c == '%') {
+                static const char digits[] = "0123456789ABCDEF";
+                uri += '%';
+                uri += digits[byte >> 4];
+                uri += digits[byte & 15];
+            } else {
+                uri += c;
+            }
+        }
+        for (const std::string& source : {json_path, uri, "FILE" + uri.substr(4)}) {
+            bool read = false;
+            try {
+                const infernix::PromptInput media =
+                    accepts(input_file, user_part(R"({"type":"image","image":")" + source + R"("})"), true);
+                read = media.messages[0].parts[0].media.bytes.size() == 5;
+            } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
+            check(read, "a UTF-8 path or a file URI naming an existing image was not read");
+        }
+        check(rejects(input_file, user_part(R"({"type":"image","image":"file://other-host/share/a.png"})"), true),
+              "a file URI naming another host was read as a local path");
+        std::error_code ignored;
+        // A percent sign that starts no escape is part of the file name (file:///tmp/100%.png).
+        { std::ofstream(dir / "100%.png", std::ios::binary) << "media"; }
+        std::string literal_uri = uri.substr(0, uri.rfind('/') + 1) + "100%.png";
+        {
+            bool read = false;
+            try {
+                read = accepts(input_file, user_part(R"({"type":"image","image":")" + literal_uri + R"("})"), true)
+                           .messages[0].parts[0].media.bytes.size() == 5;
+            } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
+            check(read, "a file URI with a literal percent sign was refused");
+        }
+        fs::remove_all(dir, ignored);
+    }
+
+    // DR-727: the prompt's media share one byte budget (256 MiB): two files that fit alone do not fit together.
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() /
+                             ("infernix-prompt-input-budget-" +
+                              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir);
+        const std::string chunk(1U << 20, 'x');
+        std::string parts;
+        for (int index = 0; index < 2; ++index) {
+            const fs::path file = dir / ("m" + std::to_string(index) + ".bin");
+            std::ofstream out(file, std::ios::binary);
+            for (int block = 0; block < 129; ++block) { out << chunk; }
+            out.close();
+            const std::u8string generic = file.generic_u8string();
+            parts += std::string(index == 0 ? "" : ",") + R"({"type":"image","image":")" +
+                     std::string(generic.begin(), generic.end()) + R"("})";
+        }
+        check(rejects(input_file, user_part(parts), true), "two media files past the prompt's byte budget were both read");
+        std::error_code ignored;
+        fs::remove_all(dir, ignored);
+    }
+
+
     if (failures != 0) { return 1; }
     std::cout << "ok\n";
     return 0;

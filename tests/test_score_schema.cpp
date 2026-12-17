@@ -177,6 +177,13 @@ void test_refusals() {
         {"content", Json::array({Json{{"type", "image_url"},
                                       {"image_url", Json{{"url", "data:image/png;base64,AA=="}}}}})}}});
     check(api_code(body) == "score_text_only", "media is refused");
+    // DR-575: a PDF document is refused with the same error, not left to fail in translation as a server error.
+    body["messages"] = Json::array({Json{
+        {"role", "user"},
+        {"content", Json::array({Json{{"type", "file"},
+                                      {"file", Json{{"filename", "a.pdf"},
+                                                    {"file_data", "data:application/pdf;base64,JVBERi0="}}}}})}}});
+    check(api_code(body) == "score_text_only", "a PDF document is refused");
 }
 
 struct Alternative {

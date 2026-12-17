@@ -243,10 +243,29 @@ int run_plan(const infernix::serve::ServeOptions& options, const std::shared_ptr
         body = render_plan_error_json(error.what());
         logger->error("plan: no plan could be made: {}", error.what());
     }
-    std::ofstream file(options.plan_path, std::ios::binary | std::ios::trunc);
-    file << body;
-    file.flush();
-    if (!file) {
+    // A regular file (or one not yet there) is written whole beside the report and renamed over it, so a failed write
+    // leaves the previous report in place; a pipe, device or /dev/stdout is written directly.
+    std::error_code status_error;
+    const std::filesystem::file_status target = std::filesystem::status(options.plan_path, status_error);
+    const bool replace_file = std::filesystem::is_regular_file(target) || std::filesystem::status_known(target) == false ||
+                              target.type() == std::filesystem::file_type::not_found;
+    std::filesystem::path staging = options.plan_path;
+    if (replace_file) { staging += ".tmp"; }
+    bool written = false;
+    {
+        std::ofstream file(replace_file ? staging : options.plan_path, std::ios::binary | std::ios::trunc);
+        file << body;
+        file.flush();
+        file.close();
+        written = static_cast<bool>(file) && !file.fail();
+    }
+    std::error_code rename_error;
+    if (written && replace_file) { std::filesystem::rename(staging, options.plan_path, rename_error); }
+    if (!written || rename_error) {
+        if (replace_file) {
+            std::error_code ignored;
+            std::filesystem::remove(staging, ignored);
+        }
         logger->error("plan: cannot write {}", options.plan_path.string());
         return kPlanFailedExitStatus;
     }

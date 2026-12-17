@@ -1022,10 +1022,10 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                 reasons.push_back(gpu_clock_event_reason_names(1ULL << bit));
             }
         }
-        record["gpu"] = Json{{"sm_clock_mhz", gpu.sm_clock_mhz},
-                             {"memory_clock_mhz", gpu.memory_clock_mhz},
-                             {"temperature_c", gpu.temperature_c},
-                             {"power_watts", gpu.power_watts},
+        record["gpu"] = Json{{"sm_clock_mhz", gpu.has_sm_clock ? Json(gpu.sm_clock_mhz) : Json(nullptr)},
+                             {"memory_clock_mhz", gpu.has_memory_clock ? Json(gpu.memory_clock_mhz) : Json(nullptr)},
+                             {"temperature_c", gpu.has_temperature ? Json(gpu.temperature_c) : Json(nullptr)},
+                             {"power_watts", gpu.has_power ? Json(gpu.power_watts) : Json(nullptr)},
                              {"clock_event_reasons", std::move(reasons)},
                              {"energy_joules", optional(interval.energy_joules)},
                              {"average_power_watts", optional(interval.average_power_watts)},
@@ -1095,6 +1095,18 @@ JsonlRequestLog::JsonlRequestLog(const std::string& path,
     std::error_code error;
     const std::uintmax_t existing = std::filesystem::file_size(path_, error);
     written_bytes_                = error ? 0 : static_cast<std::uint64_t>(existing);
+    // A last line a crash cut short has no terminator: the first record appended here would join it. The
+    // boundary is restored; the torn line itself is kept.
+    if (written_bytes_ != 0) {
+        std::ifstream tail(path_, std::ios::binary);
+        tail.seekg(-1, std::ios::end);
+        char last = '\n';
+        if (tail.get(last) && last != '\n') {
+            output_ << '\n';
+            output_.flush();
+            written_bytes_ += kLineTerminatorBytes;
+        }
+    }
     // An existing file already at the limit is rotated before this server writes to it.
     if (rotation_.max_bytes != 0 && written_bytes_ >= rotation_.max_bytes) {
         const std::string warning = rotate_locked();

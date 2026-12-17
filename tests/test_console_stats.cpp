@@ -259,6 +259,16 @@ int main() {
                       "session totals must keep every request");
     failures += check(rolled.recent.requests == 10 && rolled.recent.sum.ttft_seconds == 5.0,
                       "recent totals must hold only the last requests");
+    // DR-261: requests that produced no first token are no sample of the mean time to it.
+    {
+        infernix::serve::ConsoleStatsTotals totals;
+        totals.add(infernix::serve::make_console_request_sample(outcome(100, 0, 2, 1.0, 0.1, 0.1)));
+        for (int index = 0; index < 9; ++index) {
+            totals.add(infernix::serve::make_console_request_sample(outcome(100, 0, 0, 0.0, 0.1, 0.0)));
+        }
+        failures += check(totals.requests == 10 && totals.ttft_samples == 1 && totals.sum.ttft_seconds == 1.0,
+                          "zero-output requests were counted as first-token samples");
+    }
     failures += check(rolled.cancelled == 1 && rolled.rejected == 1 && rolled.failed == 0,
                       "disconnects count as cancelled and admission refusals as rejected");
     const std::vector<std::string> rolled_lines = render_console_stats_panel(rolled);
@@ -286,6 +296,12 @@ int main() {
                       "a UTF-8 code point must occupy one column");
     failures += check(fit_terminal_line("a\xe2\x94\x80z", 2) == "a\xe2\x94\x80",
                       "fitting must not split a UTF-8 code point");
+    // DR-925: fullwidth CJK characters take two columns and a combining mark none.
+    failures += check(terminal_display_width("a\xe4\xb8\xad\xe6\x96\x87") == 5 && terminal_display_width("e\xcc\x81") == 1,
+                      "wide characters or combining marks were measured one column each");
+    failures += check(fit_terminal_line("\xe4\xb8\xad\xe6\x96\x87\xe5\xad\x97", 5) == "\xe4\xb8\xad\xe6\x96\x87" &&
+                          fit_terminal_line("ab\xe4\xb8\xad", 3) == "ab",
+                      "a wide character was fitted past the last column");
 
     if (failures == 0) { std::cout << "console stats tests passed\n"; }
     return failures == 0 ? 0 : 1;

@@ -607,7 +607,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     // A conversation that ends in a repeated tool step (tool_loop_guard.h): the guarded request instead, which does not
     // fire again. A token constraint owns every output step, so it is left alone.
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
-        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request)) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty)) {
             PreparedRequest out = prepare_impl(guarded->request, consumer_mode, std::move(observation),
                                                std::move(is_cancelled), cache_participation, deadline_policy, admitted);
             out.tool_loop = guarded->loop;
@@ -753,7 +753,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
     // The prompt Messages would run: the guard's note counts (tool_loop_guard.h).
     if (options_.tool_loop_guard && request.token_constraint.empty()) {
-        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request)) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request, options_.sampling_overrides.presence_penalty)) {
             return count_prompt_tokens(guarded->request, std::move(is_cancelled));
         }
     }
@@ -956,12 +956,19 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
         if (request.apply_chat_template) {
             // The prompt /v1/chat/completions would prefill for the same turns, generation prompt
             // included: the same semantics, translation and Engine::prepare.
-            const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request.chat, options_);
+            // The turns as chat would send them: a conversation ending in a repeated tool step gets the guard's note and
+            // thinking there, so the same history scores the same prompt (docs/serving.md, Teacher-forced scoring).
+            std::optional<GuardedRequest> guarded;
+            if (options_.tool_loop_guard && request.chat.token_constraint.empty()) {
+                guarded = apply_tool_loop_guard(request.chat, options_.sampling_overrides.presence_penalty);
+            }
+            const GenerationRequest& chat_turns = guarded ? guarded->request : request.chat;
+            const ResolvedPromptSemantics semantics = resolve_prompt_semantics(chat_turns, options_);
             outcome.enable_thinking                 = semantics.enable_thinking;
             // --dynamic-ablation's form, as the frontend renders it: off for effort none, or thinking off without one.
             prompt_thinking = semantics.reasoning_effort ? *semantics.reasoning_effort != infernix::ReasoningEffort::None
                                                          : semantics.enable_thinking != false;
-            infernix::PromptInput input = to_prompt_input(request.chat, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
+            infernix::PromptInput input = to_prompt_input(chat_turns, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
                 throw std::invalid_argument("scoring takes text only");
             });
             const PreparationControl control{

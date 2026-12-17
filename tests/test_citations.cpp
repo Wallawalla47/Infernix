@@ -441,6 +441,18 @@ int test_response_blocks() {
             break;
         }
     }
+    // DR-032: undecided cite text with no text block open yet is flushed before reasoning opens its block.
+    {
+        AnthropicMessagesStream stream(identity, 0, false, {}, false, registry);
+        (void)stream.start();
+        (void)stream.content_delta("<cite ids=\"0.1\">.");
+        std::string joined;
+        for (const std::string& event : stream.reasoning_delta("thinking")) { joined += event; }
+        const std::size_t dot      = joined.find("\"text\":\".\"");
+        const std::size_t thinking = joined.find("\"type\":\"thinking\"");
+        failures += check(thinking != std::string::npos && dot != std::string::npos && dot < thinking,
+                          "pending cite text was held across the start of a thinking block: " + joined);
+    }
     // Without citations the text stays one block, cite tags and all.
     const Json plain = Json::parse(make_anthropic_messages_response(identity, outcome, false, nullptr));
     failures += check(plain["content"].size() == 1 && plain["content"][0]["text"] == raw,
@@ -811,11 +823,80 @@ int test_pdf() {
     return failures;
 }
 
+// DR-057, 144, 145, 220, 221, 264, 281, 677 and 936: empty and reversed ranges, Unicode whitespace, blank-line and
+// CR-only paragraph breaks, a quotation the document no longer holds, and CJK punctuation inside a cite tag.
+int test_citation_boundaries() {
+    int failures = 0;
+    const std::string nbsp = "\xC2\xA0", narrow_nbsp = "\xE2\x80\xAF";
+    // DR-221: a no-break space after a full stop separates sentences like any other space.
+    for (const std::string& space : {nbsp, narrow_nbsp}) {
+        failures += check(pieces("First one." + space + "Second one.").size() == 2,
+                          "a Unicode space did not end a sentence");
+    }
+    // DR-264 and DR-677: a blank line ends a sentence before a lowercase word, and CR alone makes line breaks.
+    failures += check(pieces("First ends.\n\nsecond paragraph").size() == 2, "a blank line before lowercase text did not break");
+    failures += check(pieces("First ends.\r\n\r\nsecond paragraph").size() == 2, "a CRLF blank line did not break");
+    failures += check(pieces("alpha beta\r\rgamma delta").size() == 2, "a CR-only blank line did not break");
+    failures += check(pieces("alpha beta\r\ngamma delta").size() == 1, "one CRLF made a paragraph break");
+
+    CitationRegistry registry = sample_registry();
+    CitableSource blank;
+    blank.index  = 2;
+    blank.chunks = {CitationChunk{.text = "   ", .start = 0, .end = 3, .page = 0}};
+    registry.add(blank);
+    CitableSource trailing;
+    trailing.index  = 3;
+    trailing.chunks = {CitationChunk{.text = "Water is wet." + nbsp, .start = 0, .end = 14, .page = 0}};
+    registry.add(trailing);
+    const auto ids = [&](std::size_t source, std::uint64_t start, std::uint64_t end, std::string cited = "") {
+        return registry.ids_for({.kind = CitationLocation::Kind::Char, .source_index = source, .start = start, .end = end, .cited_text = std::move(cited)});
+    };
+    // DR-057: empty or reversed ranges inside a chunk cite nothing; the adjacent nonempty one does.
+    failures += check(ids(0, 25, 25).empty() && ids(0, 30, 22).empty() && ids(0, 25, 26) == std::vector<CitationId>{CitationId{0, 1}},
+                      "an empty or reversed char range cited a chunk");
+    // DR-220: a blank document has no citable text; DR-144: nor does a trailing no-break space.
+    failures += check(ids(2, 0, 3).empty(), "a whitespace-only document gave a citation");
+    failures += check(ids(3, 13, 14).empty() && ids(3, 0, 14) == std::vector<CitationId>{CitationId{3, 0}},
+                      "a trailing no-break space was cited as text");
+    // DR-281: the coordinates name a different text than the one the answer cited.
+    failures += check(ids(0, 20, 36, "Something the document never said.").empty() &&
+                          ids(0, 20, 36, "The sky is blue.") == std::vector<CitationId>{CitationId{0, 1}},
+                      "a citation of text the source does not hold was bound to it");
+
+    // DR-936: a PDF quotation no longer on the page is not widened to the page.
+    CitationRegistry pdf;
+    CitableSource page;
+    page.format = DocumentSource::Format::Pdf;
+    page.chunks = {CitationChunk{.text = "One. ", .start = 0, .end = 0, .page = 1},
+                   CitationChunk{.text = "Two. ", .start = 0, .end = 0, .page = 1},
+                   CitationChunk{.text = "Three.", .start = 0, .end = 0, .page = 1}};
+    pdf.add(page);
+    const auto page_ids = [&](std::string cited) {
+        return pdf.ids_for({.kind = CitationLocation::Kind::Page, .source_index = 0, .start = 1, .end = 2, .cited_text = std::move(cited)});
+    };
+    failures += check(page_ids("Two. ") == std::vector<CitationId>{CitationId{0, 1}} && page_ids("A stale quote.").empty() &&
+                          page_ids("").size() == 3,
+                      "a stale PDF quotation was widened to its whole page");
+
+    // DR-145: a tag around CJK punctuation attaches to the text before it, however the stream is cut.
+    const std::string input = "Sales rose <cite ids=\"0.1\">\xE3\x80\x82</cite> Next";
+    const Parsed whole      = run_parser(sample_registry(), {input});
+    failures += check(whole.text == "Sales rose {^0:1-1|\xE3\x80\x82} Next", "CJK punctuation opened a cited span: " + whole.text);
+    std::vector<std::string_view> bytes;
+    for (std::size_t i = 0; i < input.size(); ++i) { bytes.push_back(std::string_view(input).substr(i, 1)); }
+    failures += check(run_parser(sample_registry(), bytes).text == whole.text, "a split CJK character changed the spans");
+    failures += check(run_parser(sample_registry(), {"<cite ids=\"0.1\">\xE4\xB8\xAD\xE6\x96\x87</cite>"}).text ==
+                          "{0:1-1|\xE4\xB8\xAD\xE6\x96\x87}",
+                      "CJK letters did not open a cited span");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
     failures += test_sentences();
+    failures += test_citation_boundaries();
     failures += test_registry();
     failures += test_cite_parser();
     failures += test_document_rendering();

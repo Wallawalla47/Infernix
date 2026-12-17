@@ -136,9 +136,9 @@ Json stats_row(const ConsoleStatsTotals& totals) {
     const ConsoleRequestSample& s = totals.sum;
     return Json{
         {"requests", totals.requests},
-        {"ttft_s", totals.requests == 0
+        {"ttft_s", totals.ttft_samples == 0
                        ? Json(nullptr)
-                       : Json(s.ttft_seconds / static_cast<double>(totals.requests))},
+                       : Json(s.ttft_seconds / static_cast<double>(totals.ttft_samples))},
         {"prompt_tokens", s.prompt_tokens},
         {"cached_tokens", s.cache_hit_tokens},
         {"cache_hit_rate", ratio(s.cache_hit_tokens, s.prompt_tokens)},
@@ -273,20 +273,36 @@ MetricsFormat metrics_format_from_accept(std::string_view accept_header) noexcep
         const std::string_view range = trim_ows(item.substr(0, semicolon));
         int quality                  = 1000;
         bool malformed               = false;
+        bool seen_quality            = false;
+        bool json_parameters_match   = true;
+        bool text_parameters_match   = true;
         std::string_view parameters  = semicolon == std::string_view::npos ? std::string_view{} : item.substr(semicolon + 1);
         while (!parameters.empty()) {
             const std::size_t next      = parameters.find(';');
             const std::string_view part = trim_ows(parameters.substr(0, next));
             parameters = next == std::string_view::npos ? std::string_view{} : parameters.substr(next + 1);
             const std::size_t equals = part.find('=');
-            if (equals != std::string_view::npos && equals_ignore_case(trim_ows(part.substr(0, equals)), "q")) {
-                quality   = parse_qvalue(part.substr(equals + 1));
-                malformed = quality < 0;
+            if (seen_quality || part.empty()) { continue; } // after q: accept-ext, not a media parameter
+            const std::string_view name  = equals == std::string_view::npos ? part : trim_ows(part.substr(0, equals));
+            std::string_view value       = equals == std::string_view::npos ? std::string_view{} : trim_ows(part.substr(equals + 1));
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"') { value = value.substr(1, value.size() - 2); }
+            if (equals_ignore_case(name, "q")) {
+                quality      = parse_qvalue(value);
+                malformed    = quality < 0;
+                seen_quality = true;
+            } else if (equals_ignore_case(name, "charset") && equals_ignore_case(value, "utf-8")) {
+                // Both representations are emitted as UTF-8.
+            } else if (equals_ignore_case(name, "version") && value == "0.0.4") {
+                json_parameters_match = false; // only the Prometheus text exposition is version 0.0.4
+            } else {
+                // A media parameter the server's representations do not carry matches neither.
+                json_parameters_match = false;
+                text_parameters_match = false;
             }
         }
         if (malformed) { continue; }
-        match_media_range("application", "json", range, quality, position, json);
-        match_media_range("text", "plain", range, quality, position, text);
+        if (json_parameters_match) { match_media_range("application", "json", range, quality, position, json); }
+        if (text_parameters_match) { match_media_range("text", "plain", range, quality, position, text); }
     }
     if (json.quality > text.quality) { return MetricsFormat::Json; }
     // Equal quality: both named exactly, the one listed first; otherwise the text default.
@@ -688,6 +704,18 @@ void LiveRequests::progress(std::uint64_t id,
         std::find(fed.begin(), fed.end(), observation.engine_request_id) == fed.end()) {
         fed.push_back(observation.engine_request_id);
     }
+}
+
+void LiveRequests::requeue(std::uint64_t id) noexcept {
+    try {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(id);
+        if (found == entries_.end()) { return; }
+        found->second.admitted = false;
+        const std::uint32_t prompt_tokens = found->second.position.prompt_tokens;
+        found->second.position            = {};
+        found->second.position.prompt_tokens = prompt_tokens;
+    } catch (...) {}
 }
 
 void LiveRequests::end(std::uint64_t id) noexcept {

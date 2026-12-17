@@ -130,6 +130,9 @@ public:
     // The request's newest position; ignored once it has ended.
     void progress(std::uint64_t id, const infernix::GenerationProgressObservation& observation);
     void end(std::uint64_t id) noexcept;
+    // A hosted-tool request whose round ended and whose next one is not yet admitted: queued again, with the
+    // finished round's decode position and engine id retired (the ids it fed stay listed).
+    void requeue(std::uint64_t id) noexcept;
     // Oldest first (by server request id).
     [[nodiscard]] std::vector<MetricsJsonActiveRequest> rows(Clock::time_point now) const;
 

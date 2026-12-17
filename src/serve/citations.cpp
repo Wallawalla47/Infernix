@@ -1,5 +1,7 @@
 #include "serve/citations.h"
 
+#include "text/unicode.h"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -7,6 +9,8 @@
 
 namespace infernix::serve {
 namespace {
+
+namespace unicode = infernix::text::unicode_internal;
 
 bool is_continuation(unsigned char byte) noexcept { return (byte & 0xC0U) == 0x80U; }
 
@@ -36,7 +40,6 @@ constexpr std::array<std::string_view, 3> kWideTerminals{"\xE3\x80\x82", "\xEF\x
 // Closing quotes and brackets that may follow a terminal: ” ’ » 」 』 ）
 constexpr std::array<std::string_view, 6> kWideClosers{"\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB",
                                                        "\xE3\x80\x8D", "\xE3\x80\x8F", "\xEF\xBC\x89"};
-constexpr std::string_view kIdeographicSpace = "\xE3\x80\x80";
 
 // The byte length of a terminal at `position`, 0 when there is none; `wide` reports a full-width mark.
 std::size_t terminal_at(std::string_view text, std::size_t position, bool& wide) noexcept {
@@ -60,10 +63,41 @@ std::size_t closer_at(std::string_view text, std::size_t position) noexcept {
     return 0;
 }
 
+// The code point at `position` and its byte length; length 0 for a byte that starts no complete sequence.
+std::pair<std::int32_t, std::size_t> decode_at(std::string_view text, std::size_t position) noexcept {
+    const auto lead = static_cast<unsigned char>(text[position]);
+    if (lead < 0x80U) { return {lead, 1}; }
+    const std::size_t length = sequence_length(text, position);
+    std::int32_t value;
+    if (length == 2 && (lead & 0xE0U) == 0xC0U) {
+        value = lead & 0x1F;
+    } else if (length == 3 && (lead & 0xF0U) == 0xE0U) {
+        value = lead & 0x0F;
+    } else if (length == 4 && (lead & 0xF8U) == 0xF0U) {
+        value = lead & 0x07;
+    } else {
+        return {0, 0};
+    }
+    for (std::size_t i = 1; i < length; ++i) {
+        value = (value << 6) | (static_cast<unsigned char>(text[position + i]) & 0x3F);
+    }
+    return {value, length};
+}
+
+// Whitespace is the Unicode White_Space property (a no-break or narrow no-break space and the ideographic space
+// among it), as the documents' whitespace rules say.
 std::size_t space_at(std::string_view text, std::size_t position) noexcept {
-    const char c = text[position];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') { return 1; }
-    return at(text, position, kIdeographicSpace) ? kIdeographicSpace.size() : 0;
+    const auto [value, length] = decode_at(text, position);
+    return length != 0 && unicode::is_whitespace(value) ? length : 0;
+}
+
+// The line breaks in text[from, to): LF, CRLF and a lone CR each count once.
+std::size_t line_breaks(std::string_view text, std::size_t from, std::size_t to) noexcept {
+    std::size_t count = 0;
+    for (std::size_t index = from; index < to; ++index) {
+        if (text[index] == '\n' || (text[index] == '\r' && (index + 1U >= text.size() || text[index + 1U] != '\n'))) { ++count; }
+    }
+    return count;
 }
 
 struct Cursor {
@@ -131,7 +165,7 @@ bool no_sentence_end(std::string_view text, std::size_t mark, bool full_stop, ch
     return line == 0 || text[line - 1] == '\n';
 }
 
-// A text chunk's code-point range without the whitespace around it; the whole range for a chunk of whitespace.
+// A text chunk's code-point range without the whitespace around it; empty for a chunk of whitespace alone.
 std::pair<std::uint64_t, std::uint64_t> significant_range(const CitationChunk& chunk) noexcept {
     const std::string_view text = chunk.text;
     std::uint64_t point         = chunk.start;
@@ -149,7 +183,7 @@ std::pair<std::uint64_t, std::uint64_t> significant_range(const CitationChunk& c
         byte += sequence_length(text, byte);
         last = point + 1U;
     }
-    return seen ? std::pair{first, last} : std::pair{chunk.start, chunk.end};
+    return seen ? std::pair{first, last} : std::pair{chunk.start, chunk.start};
 }
 
 } // namespace
@@ -193,7 +227,9 @@ std::vector<SentenceSpan> split_sentences(std::string_view text) {
             const Cursor next = skip_spaces(text, after);
             content           = true;
             bool boundary     = wide || next.byte == text.size() || next.byte > after.byte;
-            if (boundary && !wide && next.byte < text.size() &&
+            // A blank line ends the sentence whatever follows it (a lowercase paragraph start, an enumerator).
+            const bool paragraph = line_breaks(text, after.byte, next.byte) >= 2;
+            if (boundary && !wide && !paragraph && next.byte < text.size() &&
                 no_sentence_end(text, cursor.byte, full_stop, text[next.byte])) {
                 boundary = false;
             }
@@ -208,8 +244,7 @@ std::vector<SentenceSpan> split_sentences(std::string_view text) {
         if (space != 0) {
             const Cursor next = skip_spaces(text, cursor);
             if (content) {
-                const auto newlines = std::count(text.begin() + static_cast<std::ptrdiff_t>(cursor.byte),
-                                                 text.begin() + static_cast<std::ptrdiff_t>(next.byte), '\n');
+                const std::size_t newlines = line_breaks(text, cursor.byte, next.byte);
                 if (newlines >= 2 || cursor.point - begin.point >= kMaximumSentenceCodePoints) {
                     close_at(next);
                     continue;
@@ -305,21 +340,49 @@ std::vector<CitationId> CitationRegistry::ids_for(const CitationLocation& locati
                 }
             }
         }
+        // A quotation that is none of the pages' sentences is not this document's text any more (the page was
+        // revised): it is left uncited rather than widened to the whole page.
+        if (!location.cited_text.empty()) { return {}; }
         add_range(pages.front(), pages.back());
         return ids;
     }
     const DocumentSource::Format format =
         location.kind == CitationLocation::Kind::Char ? DocumentSource::Format::Text : DocumentSource::Format::Content;
     if (source->format != format) { return {}; }
+    // An empty or reversed range holds nothing to cite.
+    if (location.end <= location.start) { return {}; }
     // A chunk is cited when the range overlaps its text: for characters the chunk's own text, not the whitespace
     // that separates it from the next sentence, so a range that ends at the full stop and one that takes the space
     // after it cite the same chunk. A range over whitespace alone cites none; block indices are whole.
     for (std::size_t chunk = 0; chunk < source->chunks.size(); ++chunk) {
         const CitationChunk& item = source->chunks[chunk];
         const auto [start, end]   = format == DocumentSource::Format::Text ? significant_range(item) : std::pair{item.start, item.end};
-        if (start < location.end && end > location.start) {
+        if (start < end && start < location.end && end > location.start) {
             ids.push_back(CitationId{.source = source_position, .chunk = static_cast<std::uint32_t>(chunk)});
         }
+    }
+    // The coordinates are only a claim about the document in force when the answer was made: if that document
+    // was removed or replaced, the same coordinates name other text. The cited text must be in the chunks found.
+    if (!location.cited_text.empty() && !ids.empty()) {
+        const auto collapsed = [](std::string_view text) {
+            std::string out;
+            bool space = false;
+            for (std::size_t index = 0; index < text.size();) {
+                const std::size_t length = space_at(text, index);
+                if (length != 0) {
+                    space = !out.empty();
+                    index += length;
+                    continue;
+                }
+                if (space) { out += ' '; }
+                space = false;
+                out += text[index++];
+            }
+            return out;
+        };
+        std::string joined;
+        for (const CitationId id : ids) { joined += source->chunks[id.chunk].text; }
+        if (collapsed(joined).find(collapsed(location.cited_text)) == std::string::npos) { return {}; }
     }
     return ids;
 }
@@ -363,13 +426,23 @@ void CiteParser::emit_text(std::vector<Event>& events, std::string_view text) {
     if (text.empty()) { return; }
     std::string opened;
     if (state_ == State::Cited && !span_open_) {
-        // The span opens at its first letter or digit (any non-ASCII character counts as one); until then its
+        // The span opens at its first letter or digit (of any script); until then its
         // text waits, so a tag around punctuation alone can give its citations to the text before it.
-        const auto word = std::find_if(text.begin(), text.end(), [](char c) {
-            const auto byte = static_cast<unsigned char>(c);
-            return byte >= 0x80U || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-        });
-        if (word == text.end()) {
+        // Letters and digits of any script count; CJK or other punctuation does not. A byte that starts no complete
+        // sequence (a character a feed split) counts as a letter, as every non-ASCII byte once did.
+        bool has_word = false;
+        for (std::size_t index = 0; index < text.size() && !has_word;) {
+            const auto [value, length] = decode_at(text, index);
+            if (length == 0) {
+                has_word = true;
+            } else if (value < 0x80) {
+                has_word = (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
+            } else {
+                has_word = unicode::is_letter(value) || unicode::is_number(value) || unicode::is_mark(value);
+            }
+            index += std::max<std::size_t>(length, 1);
+        }
+        if (!has_word) {
             pending_text_ += text;
             return;
         }
@@ -441,7 +514,17 @@ std::vector<CiteParser::Event> CiteParser::feed(std::string_view text) {
     held_ += text;
     std::vector<Event> events;
     std::size_t position = 0;
-    const std::string_view buffer(held_);
+    // A character a feed split is held with the rest until its bytes arrive, so a span opens on the same text
+    // however the stream is cut.
+    std::size_t complete = held_.size();
+    for (std::size_t back = 1; back <= 3 && back <= held_.size(); ++back) {
+        const auto byte = static_cast<unsigned char>(held_[held_.size() - back]);
+        if (is_continuation(byte)) { continue; }
+        const std::size_t need = byte >= 0xF0U ? 4U : byte >= 0xE0U ? 3U : byte >= 0xC0U ? 2U : 1U;
+        if (need > back) { complete = held_.size() - back; }
+        break;
+    }
+    const std::string_view buffer(held_.data(), complete);
     while (position < buffer.size()) {
         const std::size_t open = buffer.find('<', position);
         if (open == std::string_view::npos) {

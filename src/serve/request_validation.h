@@ -33,7 +33,9 @@ enum class JsonFormatProtocol { Chat, Responses, Anthropic };
 void parse_json_output_format(const RequestJson& format, GenerationRequest& request,
                               const std::string& param, JsonFormatProtocol protocol);
 
-void parse_structured_outputs(const RequestJson& body, GenerationRequest& request);
+// `check_tool_choice` false leaves the tool-choice check (validate_declared_tool_choice) to the caller, which runs it once
+// the request's whole tool list is known (Responses: after its history has loaded its tools).
+void parse_structured_outputs(const RequestJson& body, GenerationRequest& request, bool check_tool_choice = true);
 // The tool choice names only declared tools, and `required` has a callable tool (parse_structured_outputs runs it;
 // a route that counts a prompt without generating runs it alone).
 void validate_declared_tool_choice(const GenerationRequest& request);
@@ -47,6 +49,10 @@ void validate_declared_tool_choice(const GenerationRequest& request);
 void parse_openai_thinking_budget(const RequestJson& body, GenerationRequest& request);
 
 [[nodiscard]] bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept;
+
+// Whether `value` begins with the URI scheme prefix `lowercase_prefix` ("data:", "https://"): schemes are
+// case-insensitive (RFC 3986 3.1), so only that prefix is folded, never the payload or path after it.
+[[nodiscard]] bool has_uri_scheme(std::string_view value, std::string_view lowercase_prefix) noexcept;
 
 // Name of a JSON value's type for error messages ("string", "array", ...).
 [[nodiscard]] const char* request_json_type_name(const RequestJson& value) noexcept;

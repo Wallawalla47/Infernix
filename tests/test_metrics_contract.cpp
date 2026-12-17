@@ -61,6 +61,15 @@ int metrics_negotiation_and_state() {
     failures += check(negotiated("text/plain, application/json") == MetricsFormat::Prometheus,
                       "equal exact ranges, text first");
     failures += check(negotiated("application/json;q=abc") == MetricsFormat::Prometheus, "a malformed quality");
+    // RX-514: only the representations the server emits can match: text is version 0.0.4, JSON has no version.
+    failures += check(negotiated("text/plain;version=1.0.0, application/json;q=0.5") == MetricsFormat::Json,
+                      "a text range for another version selected the 0.0.4 text");
+    failures += check(negotiated("text/plain;version=0.0.4;q=0.5, application/json;q=0.4") == MetricsFormat::Prometheus,
+                      "the Prometheus text version range did not match");
+    failures += check(negotiated("application/json;version=0.0.4") == MetricsFormat::Prometheus,
+                      "a JSON range with a version parameter matched");
+    failures += check(negotiated("text/plain;charset=utf-8;q=0.2, application/json;charset=UTF-8;q=0.9") == MetricsFormat::Json,
+                      "the charset parameter must not block a match");
     failures += check(select_metrics_format("prometheus", "application/json") == MetricsFormat::Prometheus,
                       "the format query overrides Accept");
     failures += check(select_metrics_format("json", "text/plain") == MetricsFormat::Json, "format=json");
@@ -618,6 +627,23 @@ int main() {
         live.end(12);
         live.end(15);
         failures += check(live.rows(t0).empty(), "every request ended");
+    }
+
+    // DR-187: a hosted-tool request between rounds is queued, not still decoding the finished round.
+    {
+        using Clock = LiveRequests::Clock;
+        const Clock::time_point t0 = Clock::now();
+        LiveRequests live;
+        live.begin(31, {"agent", "openai_responses"}, 900, t0);
+        live.progress(31, {.engine_request_id = 7, .prompt_tokens = 900, .generated_tokens = 40});
+        failures += check(live.rows(t0)[0].phase == ActiveRequestPhase::Decode, "an admitted round was not decoding");
+        live.requeue(31);
+        const auto rows = live.rows(t0);
+        failures += check(rows.size() == 1 && rows[0].phase == ActiveRequestPhase::Queued && rows[0].output_tokens == 0 &&
+                              rows[0].engine_request_id == 0U && rows[0].engine_request_ids == std::vector<std::uint64_t>{7},
+                          "a request between hosted-tool rounds showed the finished round's decode state");
+        live.progress(31, {.engine_request_id = 8, .prompt_tokens = 1200});
+        failures += check(live.rows(t0)[0].phase == ActiveRequestPhase::Prefill, "the next round was not admitted as prefill");
     }
 
     // GET /monitor: the Engine's view of each request it holds, joined with the server's request by

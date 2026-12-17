@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -224,6 +225,23 @@ int main() {
             original; // NOLINT(performance-unnecessary-copy-initialization)
         (void)copy.abandon(std::chrono::milliseconds(0));
         failures += check(original.abandoned(), "copies of a save control must share its state");
+    }
+
+    {
+        // DR-186: a notice or console line that fails does not keep the stop (or the exit) from happening.
+        Observed seen;
+        StopControlActions actions = seen.actions();
+        actions.record             = [](const OperationalRecord&) { throw std::runtime_error("log sink failed"); };
+        actions.show               = [](const StopConsoleLine&) { throw std::runtime_error("console failed"); };
+        StopControl control(false, actions);
+        control.serve([&] { ++seen.stops; });
+        bool escaped = false;
+        try {
+            (void)control.handle(StopEvent::Terminate, t0);
+            (void)control.handle(StopEvent::Interrupt, t0 + kTick);
+        } catch (...) { escaped = true; }
+        failures += check(!escaped && seen.stops == 1, "a failing log or console line kept the server from stopping");
+        failures += check(seen.exits == 1, "a failing log or console line kept the process from exiting");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

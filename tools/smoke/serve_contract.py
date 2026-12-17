@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -96,6 +97,41 @@ def wait_for_health(base_url: str, timeout: float) -> None:
     )
 
 
+def sse_frames(body: bytes) -> list[list[str]]:
+    """The frames of an SSE body as their non-comment lines. Lines end at LF, CRLF or a lone CR only (never at
+    Unicode separators such as U+2028 inside a JSON string); every frame, the last included, must be ended by a
+    blank line; a frame holding only comments (a keep-alive heartbeat) is dropped."""
+    text = body.decode("utf-8")
+    if text.startswith("﻿"):
+        text = text[1:]
+    lines = re.split(r"\r\n|\r|\n", text)
+    frames: list[list[str]] = []
+    current: list[str] = []
+    for line in lines[:-1]:
+        if line == "":
+            if current:
+                frames.append(current)
+            current = []
+        elif not line.startswith(":"):
+            current.append(line)
+    if lines[-1] != "" or current:
+        raise ContractError("SSE stream ends in an unterminated event")
+    return frames
+
+
+def sse_field(frame: list[str], name: str) -> list[str]:
+    values = []
+    for line in frame:
+        field, sep, value = line.partition(":")
+        if field == name:
+            values.append(value[1:] if sep and value.startswith(" ") else value)
+    return values
+
+
+def non_negative_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
 def require_usage(usage: Any, prompt_key: str, completion_key: str) -> tuple[int, int]:
     if not isinstance(usage, dict):
         raise ContractError("response usage is not an object")
@@ -106,6 +142,32 @@ def require_usage(usage: Any, prompt_key: str, completion_key: str) -> tuple[int
     if not isinstance(completion, int) or completion < 0:
         raise ContractError(f"invalid {completion_key}: {completion!r}")
     return prompt, completion
+
+
+def anthropic_usage_prompt_tokens(usage: Any) -> int:
+    """The prompt's whole token count from Messages usage: uncached input plus cache creation and cache reads
+    (the counters are separate; creation is null when the prefix cache is off)."""
+    if not isinstance(usage, dict):
+        raise ContractError("response usage is not an object")
+    counters = [usage.get("input_tokens"), usage.get("cache_read_input_tokens", 0)]
+    creation = usage.get("cache_creation_input_tokens")
+    counters.append(0 if creation is None else creation)
+    if not all(non_negative_int(value) for value in counters):
+        raise ContractError(f"invalid Anthropic prompt token counters: {counters!r}")
+    if not non_negative_int(usage.get("output_tokens")):
+        raise ContractError(f"invalid output_tokens: {usage.get('output_tokens')!r}")
+    return sum(counters)
+
+
+def expect_unavailable(base_url: str, method: str, path: str, payload: Any | None = None) -> None:
+    """The request must be refused with a client error (the record is not retained)."""
+    try:
+        request(base_url, method, path, payload)
+    except ContractError as error:
+        if "returned HTTP 4" in str(error):
+            return
+        raise
+    raise ContractError(f"{method} {path} succeeded for a Response that must be unavailable")
 
 
 def openai_nonstream(
@@ -158,12 +220,11 @@ def parse_openai_stream(response: Response) -> tuple[str, str, str, dict[str, An
     usage: dict[str, Any] | None = None
     saw_role = False
     saw_done = False
-    for block in response.body.decode("utf-8").replace("\r\n", "\n").split("\n\n"):
-        if not block:
-            continue
-        lines = [line[6:] for line in block.splitlines() if line.startswith("data: ")]
-        if len(lines) != 1:
-            raise ContractError(f"malformed OpenAI SSE block: {block!r}")
+    response_id: str | None = None
+    for frame in sse_frames(response.body):
+        lines = sse_field(frame, "data")
+        if len(lines) != 1 or len(frame) != 1:
+            raise ContractError(f"malformed OpenAI SSE block: {frame!r}")
         if lines[0] == "[DONE]":
             if saw_done:
                 raise ContractError("OpenAI stream emitted [DONE] more than once")
@@ -175,13 +236,25 @@ def parse_openai_stream(response: Response) -> tuple[str, str, str, dict[str, An
             event = json.loads(lines[0])
         except json.JSONDecodeError as error:
             raise ContractError("OpenAI stream contained invalid JSON") from error
+        if not isinstance(event, dict):
+            raise ContractError("OpenAI stream event is not an object")
+        # One response: every chunk, the usage chunk included, carries the same id.
+        if not isinstance(event.get("id"), str) or response_id not in (None, event["id"]):
+            raise ContractError("OpenAI stream chunks do not share one response id")
+        response_id = event["id"]
         choices = event.get("choices")
         if not isinstance(choices, list):
             raise ContractError("OpenAI stream event is missing choices")
         event_usage = event.get("usage")
         if event_usage is not None:
-            if choices:
-                raise ContractError("OpenAI usage event unexpectedly contains choices")
+            # The usage chunk has no choices, or (compatibility mode) one empty choice: no delta content, no finish.
+            if choices and not (
+                len(choices) == 1
+                and isinstance(choices[0], dict)
+                and choices[0].get("delta") == {}
+                and choices[0].get("finish_reason") is None
+            ):
+                raise ContractError("OpenAI usage event contains real output in its choice")
             if usage is not None:
                 raise ContractError("OpenAI stream emitted usage more than once")
             if finish_reason is None:
@@ -268,14 +341,16 @@ def require_responses_usage(usage: Any) -> tuple[int, int]:
         raise ContractError("Responses total_tokens does not equal input + output")
     input_details = usage.get("input_tokens_details")
     output_details = usage.get("output_tokens_details")
-    if not isinstance(input_details, dict) or not isinstance(
-        input_details.get("cached_tokens"), int
+    if not isinstance(input_details, dict) or not non_negative_int(
+        input_details.get("cached_tokens")
     ):
-        raise ContractError("Responses cached-token usage is missing")
-    if not isinstance(output_details, dict) or not isinstance(
-        output_details.get("reasoning_tokens"), int
+        raise ContractError("Responses cached-token usage is missing or negative")
+    if not isinstance(output_details, dict) or not non_negative_int(
+        output_details.get("reasoning_tokens")
     ):
-        raise ContractError("Responses reasoning-token usage is missing")
+        raise ContractError("Responses reasoning-token usage is missing or negative")
+    if input_details["cached_tokens"] > prompt or output_details["reasoning_tokens"] > completion:
+        raise ContractError("Responses cached or reasoning tokens exceed their totals")
     return prompt, completion
 
 
@@ -325,31 +400,48 @@ def parse_responses_stream(response: Response) -> tuple[str, str, dict[str, Any]
     reasoning: list[str] = []
     terminal: dict[str, Any] | None = None
     expected_sequence = 0
-    for block in response.body.decode("utf-8").replace("\r\n", "\n").split("\n\n"):
-        if not block:
-            continue
-        event_lines = [
-            line[7:] for line in block.splitlines() if line.startswith("event: ")
-        ]
-        data_lines = [
-            line[6:] for line in block.splitlines() if line.startswith("data: ")
-        ]
-        if len(event_lines) != 1 or len(data_lines) != 1 or data_lines[0] == "[DONE]":
-            raise ContractError(f"malformed Responses SSE block: {block!r}")
+    created_id: str | None = None
+    open_items: set[int] = set()
+    for frame in sse_frames(response.body):
+        event_lines = sse_field(frame, "event")
+        data_lines = sse_field(frame, "data")
+        if len(event_lines) != 1 or len(data_lines) != 1 or len(frame) != 2 or data_lines[0] == "[DONE]":
+            raise ContractError(f"malformed Responses SSE block: {frame!r}")
         try:
             event = json.loads(data_lines[0])
         except json.JSONDecodeError as error:
             raise ContractError("Responses stream contained invalid JSON") from error
+        if not isinstance(event, dict):
+            raise ContractError("Responses stream event is not an object")
         event_type = event.get("type")
         if event_type != event_lines[0]:
             raise ContractError("Responses SSE event name differs from JSON type")
         if event.get("sequence_number") != expected_sequence:
             raise ContractError("Responses sequence_number is not contiguous")
-        expected_sequence += 1
         if terminal is not None:
             raise ContractError(
                 "Responses stream emitted data after its terminal event"
             )
+        # Lifecycle: response.created opens the stream and names the response; items open before their deltas
+        # and close before the terminal event, which belongs to the same response.
+        if expected_sequence == 0 and event_type != "response.created":
+            raise ContractError("Responses stream did not begin with response.created")
+        expected_sequence += 1
+        envelope = event.get("response")
+        if event_type == "response.created":
+            if not isinstance(envelope, dict) or not isinstance(envelope.get("id"), str):
+                raise ContractError("response.created has no Response id")
+            created_id = envelope["id"]
+        elif event_type == "response.output_item.added":
+            if not non_negative_int(event.get("output_index")) or event["output_index"] in open_items:
+                raise ContractError("Responses output item opened twice or without an index")
+            open_items.add(event["output_index"])
+        elif event_type == "response.output_item.done":
+            if event.get("output_index") not in open_items:
+                raise ContractError("Responses output item closed without being opened")
+            open_items.discard(event["output_index"])
+        elif "output_index" in event and event["output_index"] not in open_items:
+            raise ContractError(f"{event_type} outside an open output item")
         if event_type == "response.output_text.delta":
             if not isinstance(event.get("delta"), str):
                 raise ContractError("Responses output_text delta is not a string")
@@ -366,6 +458,8 @@ def parse_responses_stream(response: Response) -> tuple[str, str, dict[str, Any]
             value = event.get("response")
             if not isinstance(value, dict):
                 raise ContractError("Responses terminal event is missing its Response")
+            if value.get("id") != created_id or open_items:
+                raise ContractError("Responses terminal event is for another Response or leaves Items open")
             terminal = value
     if terminal is None or terminal.get("status") not in {"completed", "incomplete"}:
         raise ContractError("Responses stream did not terminate successfully")
@@ -452,6 +546,14 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
     )
     if response_prompt_tokens != response_count["input_tokens"]:
         raise ContractError("Responses input_tokens differs from generation usage")
+    # store:false: the Response is not retained for retrieval or as a continuation anchor.
+    unstored_id = response_sync.get("id")
+    expect_unavailable(base_url, "GET", f"/v1/responses/{unstored_id}")
+    expect_unavailable(
+        base_url, "POST", "/v1/responses",
+        {"model": model, "input": "Continue.", "max_output_tokens": 4, "store": False,
+         "previous_response_id": unstored_id},
+    )
     response_stream_payload = {
         "model": model,
         "input": responses_input,
@@ -514,6 +616,12 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
             "deleted": True,
         }:
             raise ContractError("Responses delete returned the wrong object")
+        expect_unavailable(base_url, "GET", f"/v1/responses/{response_id}")
+        expect_unavailable(
+            base_url, "POST", "/v1/responses",
+            {"model": model, "input": "Continue.", "max_output_tokens": 4, "store": False,
+             "previous_response_id": response_id},
+        )
 
     image_messages = [
         {
@@ -528,7 +636,14 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
     image_prompt_tokens, _ = require_usage(
         image_response.get("usage"), "prompt_tokens", "completion_tokens"
     )
-    if image_prompt_tokens <= input_tokens:
+    # The same adapter, model and text with the image left out: only the image can account for the difference.
+    text_only = openai_nonstream(
+        base_url, model, [{"role": "user", "content": image_messages[0]["content"][1]["text"]}], max_tokens=2
+    )
+    text_prompt_tokens, _ = require_usage(
+        text_only.get("usage"), "prompt_tokens", "completion_tokens"
+    )
+    if image_prompt_tokens <= text_prompt_tokens:
         raise ContractError(
             "image request did not expand the prompt through the Vision frontend"
         )
@@ -543,11 +658,9 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
     blocks = anthropic.get("content")
     if not isinstance(blocks, list) or not blocks:
         raise ContractError("Anthropic response content is empty")
-    anthropic_input_tokens, _ = require_usage(
-        anthropic.get("usage"), "input_tokens", "output_tokens"
-    )
-    if anthropic_input_tokens != input_tokens:
-        raise ContractError("Anthropic usage input_tokens differs from count_tokens")
+    anthropic_prompt_tokens = anthropic_usage_prompt_tokens(anthropic.get("usage"))
+    if anthropic_prompt_tokens != input_tokens:
+        raise ContractError("Anthropic usage prompt tokens differ from count_tokens")
 
     return {
         "format": "infernix_serve_contract_v2",

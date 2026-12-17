@@ -10,7 +10,12 @@
 //    inverted score order, a negative id and a bad row late in a later window are refused naming the window and
 //    position; a target more probable than the recorded winner is refused (RX-413), and the divergence refuses an
 //    invalid target on either side (RX-412).
+// 4. DR-484/485/486/488/479/159/476: ReferenceWriter refuses the rows the reader refuses and publishes only a finished
+//    file (an unfinished one leaves an earlier reference as it was); stored target log-probabilities are checked
+//    against their top tokens; a token dump is written through a staged file; one physical document is one corpus
+//    stream; the report's files and the corpus documents are outputs' collisions.
 
+#include "corpus.h"
 #include "output_paths.h"
 
 #include <array>
@@ -22,6 +27,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -136,12 +142,54 @@ void reference_files() {
 
 // A reference of `windows` windows of `positions` rows each, three top tokens a row (ids 10, 11, 12 at -1.25, -1.25,
 // -2: a tie kept in its stored order), with `spoil` applied to the window it names.
+template <class T>
+void put(std::ofstream& out, const T& value) {
+    out.write(reinterpret_cast<const char*>(&value), sizeof(T));
+}
+
+template <class T>
+void put_all(std::ofstream& out, const std::vector<T>& values) {
+    out.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(T)));
+}
+
+void put_text(std::ofstream& out, const std::string& text) {
+    put(out, static_cast<std::uint32_t>(text.size()));
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+// A reference file as the format lays it out (apps/perplexity/distribution.cpp), whatever its rows hold.
+struct RawReference {
+    std::ofstream out;
+    RawReference(const fs::path& path, const ReferenceHeader& header) : out(path, std::ios::binary | std::ios::trunc) {
+        out.write("NINFTOPK", 8);
+        put(out, std::uint32_t{1});
+        put(out, header.top_k);
+        put(out, header.context);
+        put(out, header.stride);
+        put_text(out, header.corpus_id);
+        put_text(out, header.mode);
+    }
+    void write(const ReferenceWindow& window) {
+        put(out, window.stream_index);
+        put(out, window.target_begin);
+        put(out, window.target_end);
+        put(out, window.input_hash);
+        put_all(out, window.target_logprobs);
+        put_all(out, window.top_ids);
+        put_all(out, window.top_logprobs);
+    }
+    void finish() {
+        put(out, std::numeric_limits<std::uint32_t>::max());
+        out.close();
+    }
+};
+
 fs::path rows_reference(const fs::path& dir, const std::string& name, std::uint32_t windows, std::uint64_t positions,
                         std::uint32_t spoiled, const std::function<void(ReferenceWindow&)>& spoil) {
     ReferenceHeader header = kHeader;
     header.top_k           = 3;
     const fs::path path    = dir / name;
-    ReferenceWriter writer(path, header);
+    RawReference writer(path, header);
     for (std::uint32_t w = 0; w < windows; ++w) {
         ReferenceWindow row{.stream_index = w, .target_begin = 1, .target_end = 1 + positions, .input_hash = 7};
         for (std::uint64_t p = 0; p < positions; ++p) {
@@ -324,6 +372,123 @@ void collisions() {
     require(bytes_of(part).size() > 40, "the part is intact");
 }
 
+// DR-484/488: the writer refuses what the reader refuses, and publishes a finished file only.
+void writer_publication() {
+    TempDir dir;
+    const fs::path path = dir.path / "out.ref";
+    const fs::path staging = dir.path / "out.ref.tmp";
+    write_reference(path);
+    const std::vector<char> earlier = bytes_of(path);
+    {
+        // A run that stops (a refused comparison, a failed window) before finish() leaves the earlier reference.
+        ReferenceWriter writer(path, kHeader);
+        writer.write(window());
+        require(fs::exists(staging), "the new reference is written beside its name");
+        require(bytes_of(path) == earlier, "the earlier reference is untouched while the new one is written");
+    }
+    require(!fs::exists(staging), "an unfinished reference leaves no staging file");
+    require(bytes_of(path) == earlier, "an unfinished reference leaves the earlier one as it was");
+    {
+        ReferenceWriter writer(path, kHeader);
+        ReferenceWindow other = window();
+        other.input_hash      = 99;
+        writer.write(other);
+        writer.finish();
+    }
+    require(!fs::exists(staging) && bytes_of(path) != earlier, "a finished reference replaces the earlier one");
+    ReferenceReader reader(path);
+    require(reader.next().input_hash == 99, "the published reference reads back");
+    reader.finish();
+    // A writer moved into an optional (open_reference_files) keeps its staging file.
+    {
+        std::optional<ReferenceWriter> held;
+        held.emplace(dir.path / "held.ref", kHeader);
+        ReferenceWriter moved(std::move(*held));
+        moved.write(window());
+        moved.finish();
+    }
+    require(fs::exists(dir.path / "held.ref") && !fs::exists(dir.path / "held.ref.tmp"), "a moved writer publishes");
+
+    // Rows the reader refuses are refused when written.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::function<void(ReferenceWindow&)> spoilers[] = {
+        [&](ReferenceWindow& w) { w.target_logprobs[0] = nan; },
+        [](ReferenceWindow& w) { w.top_ids = {4, 4}; },
+        [](ReferenceWindow& w) { w.top_logprobs = {-2.0F, -0.3F}; },
+        [](ReferenceWindow& w) { w.top_ids[1] = -1; }};
+    for (const auto& spoil : spoilers) {
+        ReferenceWriter writer(dir.path / "bad.ref", kHeader);
+        ReferenceWindow bad = window();
+        spoil(bad);
+        refused([&] { writer.write(bad); }, "invalid top-token reference row", "a row the reader would refuse");
+    }
+    require(!fs::exists(dir.path / "bad.ref") && !fs::exists(dir.path / "bad.ref.tmp"), "refused rows publish nothing");
+}
+
+// DR-485: a stored target log-probability must agree with the row's top tokens for the token the run scores.
+void reference_targets() {
+    const fs::path path = "ref";
+    const auto with_target = [](float stored) {
+        ReferenceWindow row = window(); // top tokens 11 (-0.3) and 12 (-1.5)
+        row.target_logprobs = {stored};
+        return row;
+    };
+    const auto check = [&](float stored, infernix::TokenId target) {
+        check_reference_targets(with_target(stored), std::vector<infernix::TokenId>{target}, 2, path);
+    };
+    check(-0.3F, 11);
+    check(-1.5F, 12);
+    check(-2.0F, 99); // outside the listed tokens, below the last one
+    check(-1.5F, 99); // tied with the last listed token
+    refused([&] { check(-0.5F, 11); }, "is listed with log-probability", "a target stored away from its listed entry");
+    refused([&] { check(-0.5F, 12); }, "is listed with log-probability", "a second listed target");
+    refused([&] { check(-0.5F, 99); }, "is outside the top tokens", "an unlisted target more probable than the cutoff");
+    refused([&] { check_reference_targets(with_target(-0.3F), std::vector<infernix::TokenId>{11, 12}, 2, path); },
+            "target tokens", "a different number of targets");
+}
+
+// DR-479/159/476/486: one physical document is one stream; the report's files and the corpus documents are not
+// available to an output; a token dump is written through a staged file.
+void documents_reports_and_dumps() {
+    TempDir dir;
+    std::ofstream(dir.path / "a.txt") << "alpha text";
+    std::ofstream(dir.path / "b.txt") << "beta text";
+    const auto manifest = [&](const std::string& first, const std::string& second) {
+        const fs::path path = dir.path / "manifest.json";
+        std::ofstream(path) << R"({"corpus_id": "c", "streams": [{"id": "s1", "domain": "d", "path": ")" << first
+                            << R"("}, {"id": "s2", "domain": "d", "path": ")" << second
+                            << R"("}], "modes": {"quick": ["s1", "s2"], "full": ["s1", "s2"]}})";
+        return path;
+    };
+    refused([&] { (void)load_corpus(manifest("a.txt", "a.txt"), false); }, "are the same document", "one file under two ids");
+    refused([&] { (void)load_corpus(manifest("a.txt", "./a.txt"), false); }, "are the same document",
+            "one file under two spellings");
+    const CorpusSelection corpus = load_corpus(manifest("a.txt", "b.txt"), false);
+    require(corpus.streams.size() == 2 && corpus.streams[1].text == "beta text", "two documents load");
+    const std::vector<NamedPath> documents = corpus_documents(corpus);
+    const std::vector<NamedPath> over_document{{"--save-tokens", dir.path / "a.txt"}};
+    refused([&] { refuse_output_collisions(over_document, documents); }, "is the same file as the corpus document s1",
+            "a token dump over a document");
+    const std::vector<NamedPath> elsewhere{{"--save-tokens", dir.path / "tokens.json"}};
+    refuse_output_collisions(elsewhere, documents);
+    // The report's files in an output directory.
+    std::vector<NamedPath> outputs{{"--save-tokens", dir.path / "out" / "report.json"}};
+    for (NamedPath& file : report_files(dir.path / "out")) { outputs.push_back(std::move(file)); }
+    refused([&] { refuse_output_collisions(outputs, {}); }, "are the same file", "a token dump named like the report");
+    outputs[0].path = dir.path / "out" / "report.json.tmp";
+    refused([&] { refuse_output_collisions(outputs, {}); }, "are the same file", "a token dump named like the report's staging");
+
+    // A staged text file replaces what is there and leaves no staging file; an unwritable place gives an error.
+    const fs::path dump = dir.path / "dump.json";
+    std::ofstream(dump) << "earlier";
+    write_file_staged(dump, R"({"windows": []})");
+    const std::vector<char> data = bytes_of(dump);
+    const std::string written(data.begin(), data.end());
+    require(written == R"({"windows": []})","the dump replaces the earlier file");
+    require(!fs::exists(dir.path / "dump.json.tmp"), "the staging file is gone");
+    refused([&] { write_file_staged(dir.path / "missing" / "dump.json", "x"); }, "cannot create", "an unwritable place");
+}
+
 } // namespace
 
 int main() {
@@ -331,6 +496,9 @@ int main() {
         reference_files();
         collisions();
         reference_rows();
+        writer_publication();
+        reference_targets();
+        documents_reports_and_dumps();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "quality outputs test: %s\n", error.what());
         return 1;

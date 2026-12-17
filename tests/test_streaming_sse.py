@@ -8,12 +8,16 @@ import pytest
 
 from tools.infernix_serve.client import InfernixServeClient, ProtocolRequest, ServeProtocolError
 from tools.streaming_http.client import HttpExchangeResult
-from tools.streaming_http.sse import SseDecoder
+from tools.streaming_http.sse import SseDecoder, SseEvent
 
 
 def chunk_frame(text: str = "hi", **extra: object) -> str:
     payload = {"id": "chatcmpl_a", "choices": [{"index": 0, "delta": {"content": text}}], **extra}
     return "data: " + json.dumps(payload) + "\n\n"
+
+
+def finish_frame(reason: str = "stop") -> str:
+    return "data: " + json.dumps({"id": "chatcmpl_a", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}) + "\n\n"
 
 
 def test_an_unfinished_event_at_eof_is_discarded() -> None:
@@ -29,8 +33,8 @@ def test_an_unfinished_event_at_eof_is_discarded() -> None:
 
 def test_a_final_blank_line_made_of_a_lone_carriage_return_still_completes_the_event() -> None:
     decoder = SseDecoder()
-    assert decoder.feed(b"data: x\r\n\r", 1) == []
-    assert [e.data for e in decoder.finish(2)] == ["x"]
+    assert [e.data for e in decoder.feed(b"data: x\r\n\r", 1)] == ["x"]  # RX-522: no wait for the next chunk
+    assert decoder.finish(2) == []
 
 
 def test_id_and_retry_only_blocks_are_state_not_events() -> None:
@@ -87,7 +91,7 @@ def test_a_terminal_frame_missing_its_blank_line_is_not_a_complete_stream() -> N
 
 
 def test_metadata_only_frames_do_not_abort_the_following_output() -> None:
-    result = run_stream("id: 1\n\n" + chunk_frame("x") + "data: [DONE]\n\n")
+    result = run_stream("id: 1\n\n" + chunk_frame("x") + finish_frame() + "data: [DONE]\n\n")
     assert result.protocol_error is None
     kinds = [e.kind for e in result.events]
     assert "model_output" in kinds and kinds[-1] == "terminal"
@@ -113,3 +117,223 @@ def test_discovery_refuses_a_listing_whose_exchange_reported_a_transport_error(f
     with pytest.raises(ServeProtocolError, match="connection reset|cancel"):
         client.discover_model()
     assert GetClient(FakeExchange([], body=body)).discover_model() == "m"
+
+
+def test_sse_bom_cr_terminators_empty_event_names_and_ascii_retry() -> None:
+    # RX-521: one leading BOM is stripped, also split across chunks; a later BOM stays in its value.
+    for parts in ([b"\xef\xbb\xbfdata: hello\n\n"], [b"\xef", b"\xbb\xbfdata: hello\n\n"], [b"\xef\xbb", b"\xbf", b"data: hello\n\n"]):
+        decoder = SseDecoder()
+        events = [e for part in parts for e in decoder.feed(part, 1)]
+        assert [e.data for e in events] == ["hello"]
+    assert [e.data for e in SseDecoder().feed(b"data: a\n\ndata: \xef\xbb\xbfb\n\n", 1)] == ["a", "﻿b"]
+    # RX-522: a CR-terminated frame is dispatched on the chunk that completed it, not the next one.
+    decoder = SseDecoder()
+    events = decoder.feed(b"data: hello\r\r", 10)
+    assert [(e.data, e.received_ns) for e in events] == [("hello", 10)]
+    assert [(e.data, e.received_ns) for e in decoder.feed(b"data: two\r\n\r\n", 99)] == [("two", 99)]
+    # A CRLF split across chunks is one terminator: the LF at the head of the next chunk must not end a line again.
+    decoder = SseDecoder()
+    assert decoder.feed(b"data: a\r", 1) == []
+    assert [e.data for e in decoder.feed(b"\n\r\n", 2)] == ["a"]
+    decoder = SseDecoder()
+    assert [e.data for e in decoder.feed(b"data: a\r\n\r", 1)] == ["a"]
+    assert [e.data for e in decoder.feed(b"\ndata: b\n\n", 2)] == ["b"]  # the split LF is not a second blank line
+    # RX-524: absent, empty and custom-then-empty event names dispatch as "message" unless one is set.
+    decoder = SseDecoder()
+    got = decoder.feed(b"data: 1\n\nevent:\ndata: 2\n\nevent: x\nevent:\ndata: 3\n\nevent: y\ndata: 4\n\n", 1)
+    assert [(e.event, e.data) for e in got] == [("message", "1"), ("message", "2"), ("message", "3"), ("y", "4")]
+    # RX-525: retry takes ASCII digits only; others leave the previous value.
+    decoder = SseDecoder()
+    decoder.feed(b"retry: 250\n\n", 1)
+    events = decoder.feed("retry: ٣٢\ndata: a\n\nretry: ²\ndata: b\n\nretry: 7\ndata: c\n\n".encode(), 2)
+    assert [(e.data, e.retry_ms) for e in events] == [("a", 250), ("b", 250), ("c", 7)]
+
+
+class _FakeSocket:
+    def __init__(self, response: bytes) -> None:
+        import io
+        self._io = io.BytesIO(response)
+        self.closed = False
+
+    def makefile(self, mode="rb", buffering=None):
+        return self._io
+
+    def sendall(self, data) -> None:
+        pass
+
+    def settimeout(self, value) -> None:
+        pass
+
+    def shutdown(self, how) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+    _real_close = close
+
+
+def _execute(response: bytes):
+    import http.client
+    from tools.streaming_http.client import PreparedExchange
+
+    connection = http.client.HTTPConnection("localhost")
+    connection.sock = _FakeSocket(response)
+    return PreparedExchange(connection, "GET", "/", b"", {}).execute()
+
+
+def test_http_client_reports_cut_transfers_and_skips_interim_responses() -> None:
+    head = b"HTTP/1.1 200 OK\r\n"
+    # RX-523: a fixed-length body that ends early is a transport error; the complete one and a close-delimited one pass.
+    cut = _execute(head + b"Content-Length: 10\r\n\r\nabc")
+    assert cut.error is not None and "IncompleteRead" in cut.error
+    ok = _execute(head + b"Content-Length: 3\r\n\r\nabc")
+    assert ok.error is None and ok.body == b"abc"
+    closed = _execute(head + b"Connection: close\r\n\r\nabc")
+    assert closed.error is None and closed.body == b"abc"
+    # DR-423: the terminating chunk needs its whole size line and the blank line that ends the trailer.
+    chunked = head + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+    assert _execute(chunked + b"0\r\n\r\n").error is None
+    assert _execute(chunked + b"0\r\n\r\n").body == b"abc"
+    assert "IncompleteRead" in (_execute(chunked + b"0").error or "")
+    assert "IncompleteRead" in (_execute(chunked + b"0\r\n").error or "")
+    # DR-422: Early Hints precede the final response and are not it.
+    hinted = _execute(b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n" + head + b"Content-Length: 2\r\n\r\nok")
+    assert (hinted.status, hinted.body, hinted.error) == (200, b"ok", None)
+    assert _execute(b"HTTP/1.1 100 Continue\r\n\r\n" + head + b"Content-Length: 2\r\n\r\nok").status == 200
+
+
+def _sse(adapter, *items):
+    """Feeds (event, payload) pairs to an adapter; returns every ProtocolEvent."""
+    out = []
+    for name, payload in items:
+        out += adapter.consume(SseEvent(name, json.dumps(payload), 1))
+    return out
+
+
+def test_responses_terminal_must_belong_to_the_accepted_response() -> None:
+    from tools.infernix_serve.openai_responses import ResponsesStreamAdapter
+
+    def created(i):
+        return ("message", {"type": "response.created", "response": {"id": i}})
+
+    done = ("message", {"type": "response.completed", "response": {"id": "r1", "status": "completed"}})
+    assert [e.kind for e in _sse(ResponsesStreamAdapter(), created("r1"), done)] == ["accepted", "terminal"]
+    for terminal in (
+        ("message", {"type": "response.completed", "response": {"id": "r2", "status": "completed"}}),
+        ("message", {"type": "response.completed"}),
+        ("message", {"type": "response.completed", "response": {"id": "r1", "status": "failed"}}),
+    ):
+        with pytest.raises(ServeProtocolError):
+            _sse(ResponsesStreamAdapter(), created("r1"), terminal)
+    with pytest.raises(ServeProtocolError):  # a terminal with no accepted response
+        _sse(ResponsesStreamAdapter(), done)
+
+
+def test_chat_reasoning_spellings_count_once() -> None:
+    from tools.infernix_serve.openai_chat import ChatStreamAdapter
+
+    def chunk(delta):
+        return ("message", {"id": "c", "choices": [{"index": 0, "delta": delta}]})
+
+    only = _sse(ChatStreamAdapter(), chunk({"reasoning": "think"}))
+    assert [(e.kind, e.output) for e in only] == [("model_output", "think")]
+    both = _sse(ChatStreamAdapter(), chunk({"reasoning_content": "think", "reasoning": "think"}))
+    assert [(e.kind, e.output) for e in both] == [("model_output", "think")]
+
+
+def test_anthropic_tool_header_is_output_and_the_lifecycle_is_required() -> None:
+    from tools.infernix_serve.anthropic import AnthropicStreamAdapter
+
+    start = ("message_start", {"type": "message_start", "message": {"id": "m"}})
+    block = ("content_block_start", {"type": "content_block_start", "index": 0,
+                                     "content_block": {"type": "tool_use", "id": "t", "name": "lookup", "input": {}}})
+    stop_block = ("content_block_stop", {"type": "content_block_stop", "index": 0})
+    delta = ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
+    stop = ("message_stop", {"type": "message_stop"})
+    events = _sse(AnthropicStreamAdapter(), start, block, stop_block, delta, stop)
+    assert [(e.kind, e.output) for e in events] == [
+        ("accepted", ""), ("model_output", "lookup"), ("metadata", ""), ("metadata", ""), ("terminal", "")]
+    text = ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                    "delta": {"type": "text_delta", "text": "x"}})
+    for bad in ((text, stop),  # no message or block start, no stop reason
+                (start, text),  # a delta outside an open block
+                (start, block, stop),  # message_stop with a block open and no stop reason
+                (start, start)):
+        with pytest.raises(ServeProtocolError):
+            _sse(AnthropicStreamAdapter(), *bad)
+
+
+def test_output_after_the_terminal_is_a_protocol_error() -> None:
+    wire = chunk_frame("a") + finish_frame() + "data: [DONE]\n\n" + chunk_frame("late")
+    result = run_stream(wire)
+    assert result.protocol_error is not None and "after the protocol terminal" in result.protocol_error
+    assert run_stream(chunk_frame("a") + finish_frame() + "data: [DONE]\n\n").protocol_error is None
+
+
+def test_a_lone_done_is_no_completion_but_a_finished_empty_reply_is() -> None:
+    # DR-817
+    assert "done" not in {e.event_type for e in run_stream("data: [DONE]\n\n").events}
+    lone = run_stream("data: [DONE]\n\n")
+    assert lone.protocol_error is not None and "finish_reason" in lone.protocol_error
+    empty = run_stream(finish_frame() + "data: [DONE]\n\n")  # a reply with no output still has its finish chunk
+    assert empty.protocol_error is None and empty.events[-1].kind == "terminal"
+
+
+def test_an_observer_failure_is_not_a_malformed_stream_and_a_sequence_input_is_a_list() -> None:
+    # DR-816, DR-889
+    from collections import UserList
+
+    from tools.infernix_serve.client import PreparedServeExchange
+    from tools.infernix_serve.openai_responses import responses_request
+
+    def broken(_event) -> None:
+        raise ValueError("observer bug")
+
+    request = ProtocolRequest("openai_chat", "/v1/chat/completions", {})
+    exchange = PreparedServeExchange(request, b"{}", FakeExchange([(chunk_frame("a") + finish_frame()).encode()]))
+    with pytest.raises(ValueError, match="observer bug"):
+        exchange.execute(on_event=broken)
+    items = UserList([{"role": "user", "content": "hi"}])
+    payload = responses_request("m", items, 4, store=False).payload
+    assert type(payload["input"]) is list and json.dumps(payload)
+
+
+def test_prepared_exchange_releases_its_connection_when_cancelled_or_never_built() -> None:
+    import http.client
+    from tools.streaming_http.client import PreparedExchange, StreamingHttpClient, HttpClientError
+
+    # DR-382: cancelled before start, the connection is closed without any execute().
+    connection = http.client.HTTPConnection("localhost")
+    sock = connection.sock = _FakeSocket(b"")
+    exchange = PreparedExchange(connection, "GET", "/", b"", {})
+    exchange.cancel()
+    assert sock.closed and connection.sock is None
+    assert exchange.execute().cancelled
+    # DR-383: a header the connection refuses closes the connection it was handed.
+    client = StreamingHttpClient("http://localhost:1", 1.0)
+    built = []
+
+    def connect():
+        c = http.client.HTTPConnection("localhost")
+        c.sock = _FakeSocket(b"")
+        built.append(c.sock)
+        return c
+
+    client._new_connection = connect
+    with pytest.raises(Exception):
+        client.prepare("GET", "/", b"", {"Bad\nName": "x"})
+    assert built and built[0].closed
+    assert HttpClientError
+
+
+def test_responses_summary_and_custom_tool_deltas_are_model_output() -> None:
+    # RX-531, DR-295
+    from tools.infernix_serve.openai_responses import ResponsesStreamAdapter
+
+    adapter = ResponsesStreamAdapter()
+    _sse(adapter, ("message", {"type": "response.created", "response": {"id": "r1"}}))
+    for name in ("response.reasoning_summary_text.delta", "response.custom_tool_call_input.delta"):
+        events = _sse(adapter, ("message", {"type": name, "delta": "x"}))
+        assert [(e.kind, e.output) for e in events] == [("model_output", "x")]
+        assert _sse(adapter, ("message", {"type": name, "delta": ""}))[0].kind == "metadata"

@@ -93,9 +93,9 @@ std::string render_row(std::string_view label, const ConsoleStatsTotals& totals,
                        bool show_archive, bool show_experts) {
     const ConsoleRequestSample& sum       = totals.sum;
     const std::string cells[kColumnCount] = {
-        totals.requests == 0 ? std::string(kNone)
+        totals.ttft_samples == 0 ? std::string(kNone)
                              : product::format_pretty_duration(
-                                   sum.ttft_seconds / static_cast<double>(totals.requests)),
+                                   sum.ttft_seconds / static_cast<double>(totals.ttft_samples)),
         ratio_cell(sum.cache_hit_tokens, sum.prompt_tokens),
         rate_cell(sum.computed_prefill_tokens, sum.prefill_seconds),
         rate_cell(sum.decode_tokens, sum.decode_seconds),
@@ -166,7 +166,11 @@ ConsoleRequestSample make_console_request_sample(const GenerationOutcome& outcom
 
 void ConsoleStatsTotals::add(const ConsoleRequestSample& sample) noexcept {
     ++requests;
-    sum.ttft_seconds += sample.ttft_seconds;
+    // Only a request that produced a first token has a time to it: a zero-output one is no sample of the mean.
+    if (sample.ttft_seconds > 0.0) {
+        sum.ttft_seconds += sample.ttft_seconds;
+        ++ttft_samples;
+    }
     sum.prompt_tokens += sample.prompt_tokens;
     sum.cache_hit_tokens += sample.cache_hit_tokens;
     // Rates pair tokens with time only where the phase ran, so a request that reused its whole

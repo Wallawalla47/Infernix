@@ -38,10 +38,25 @@ bool is_anthropic_path(std::string_view path) {
 
 // A WebSocket upgrade: `websocket` among the Upgrade field's protocols, matched case-insensitively (RFC 9110 7.8).
 bool requests_websocket(const httplib::Request& request) {
-    std::string upgrade = request.get_header_value("Upgrade");
-    std::transform(upgrade.begin(), upgrade.end(), upgrade.begin(),
-                   [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
-    return upgrade.find("websocket") != std::string::npos;
+    // Every Upgrade line is one comma-separated list of protocol tokens, each `name` or `name/version`.
+    for (std::size_t line = 0; line < request.get_header_value_count("Upgrade"); ++line) {
+        const std::string joined = request.get_header_value("Upgrade", "", line);
+        std::size_t begin = 0;
+        while (begin <= joined.size()) {
+            std::size_t end = joined.find(',', begin);
+            if (end == std::string::npos) { end = joined.size(); }
+            std::string token = joined.substr(begin, end - begin);
+            begin             = end + 1U;
+            const std::size_t first = token.find_first_not_of(" \t");
+            if (first == std::string::npos) { continue; }
+            token = token.substr(first, token.find_last_not_of(" \t") - first + 1U);
+            token = token.substr(0, token.find('/'));
+            std::transform(token.begin(), token.end(), token.begin(),
+                           [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
+            if (token == "websocket") { return true; }
+        }
+    }
+    return false;
 }
 
 bool is_openai_path(std::string_view path) {
@@ -270,8 +285,9 @@ void HttpServer::run_recorder(const char* recorder, const std::function<void()>&
 }
 
 void HttpServer::record_request_start(const RequestLogContext& context) {
-    request_jsonl_.write_request_start(context);
-    operational_log_.request_start(context);
+    // Each optional recorder alone: a failing log sink must not abort a prepared request.
+    run_recorder("request log", [&] { request_jsonl_.write_request_start(context); });
+    run_recorder("operational log", [&] { operational_log_.request_start(context); });
 }
 
 void HttpServer::record_request_rejected(const RequestRejectionLogContext& context) {
@@ -285,14 +301,15 @@ void HttpServer::record_request_rejected(const RequestRejectionLogContext& conte
 }
 
 infernix::GenerationFirstTokenObserver HttpServer::first_token_observer() {
+    // Telemetry observers run on the Engine's consumer thread, where an exception cancels the turn: contained here.
     return [this](const infernix::GenerationFirstTokenObservation& observation) {
-        metrics_.first_token(observation);
+        run_recorder("metrics", [&] { metrics_.first_token(observation); });
     };
 }
 
 infernix::GenerationProgressObserver HttpServer::progress_observer(std::uint64_t request_id) {
     return [this, request_id](const infernix::GenerationProgressObservation& observation) {
-        live_requests_.progress(request_id, observation);
+        run_recorder("live metrics", [&] { live_requests_.progress(request_id, observation); });
     };
 }
 
@@ -301,7 +318,7 @@ infernix::GenerationSchedulingObserver HttpServer::scheduling_observer(std::uint
     if (!request_jsonl_.enabled()) { return {}; }
     return [this, request_id, http_request_id = std::move(http_request_id)](
                const infernix::GenerationSchedulingObservation& observation) {
-        request_jsonl_.write_request_scheduling(request_id, http_request_id, observation);
+        run_recorder("request log", [&] { request_jsonl_.write_request_scheduling(request_id, http_request_id, observation); });
     };
 }
 
@@ -331,8 +348,9 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
 }
 
 void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
-    metrics_.response_failed();
-    operational_log_.response_failure(request_id, failure);
+    // Optional recorders alone, so a failing sink cannot replace the response the caller is sending.
+    run_recorder("metrics", [&] { metrics_.response_failed(); });
+    run_recorder("operational log", [&] { operational_log_.response_failure(request_id, failure); });
 }
 
 std::string HttpServer::metrics_json_body() const {
@@ -420,7 +438,10 @@ void HttpServer::run_stats_reporter() {
             const infernix::GpuTelemetrySample gpu = gpu_sample();
             // The baseline moves here, before anything is written.
             const std::optional<ThroughputReport> report = sampler.take(current, gpu, Clock::now());
-            if (console_stats_) { console_stats_->runtime(current); }
+            // A console that cannot draw must not cost the interval's sample its publication.
+            run_recorder("console statistics", [&] {
+                if (console_stats_) { console_stats_->runtime(current); }
+            });
             // The live rates follow every interval (an idle one is zero); only the log lines skip it.
             if (report && publish_throughput_rates(metrics_json_history_, *report)) {
                 record_throughput(*report);
@@ -484,7 +505,7 @@ void HttpServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id"},
+             {"Access-Control-Expose-Headers", "x-request-id, request-id, retry-after"},
              {"Access-Control-Allow-Headers", std::string(kCorsAllowHeaders)},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
@@ -579,8 +600,13 @@ void HttpServer::register_routes() {
                     handle_models(req, res);
                 });
     server_.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
-        const MetricsFormat format =
-            select_metrics_format(req.get_param_value("format"), req.get_header_value("Accept"));
+        // Separate Accept field lines are one list, in wire order (RFC 9110 5.3).
+        std::string accept;
+        for (std::size_t line = 0; line < req.get_header_value_count("Accept"); ++line) {
+            if (!accept.empty()) { accept += ','; }
+            accept += req.get_header_value("Accept", "", line);
+        }
+        const MetricsFormat format = select_metrics_format(req.get_param_value("format"), accept);
         res.set_header("Cache-Control", "no-store");
         if (format == MetricsFormat::Invalid) {
             res.status = 400;

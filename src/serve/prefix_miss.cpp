@@ -128,10 +128,18 @@ PrefixMissSettlement PrefixMissTracker::settle(std::uint64_t engine_request_id,
         settled.diagnostic_failed = true;
     }
     try {
-        Context context{.engine_request_id = engine_request_id, .tokens = {}, .media = {media.begin(), media.end()}};
-        context.tokens.reserve(prompt.size() + output.size());
-        context.tokens.insert(context.tokens.end(), prompt.begin(), prompt.end());
-        context.tokens.insert(context.tokens.end(), output.begin(), output.end());
+        // A prefill that stopped part-way (a cancelled request) materialized only the prompt up to its frontier: the
+        // rest was never cached, so a later identical prompt losing it is no eviction.
+        const std::size_t frontier = std::min<std::size_t>(prompt.size(), std::size_t{reused_tokens} + computed_prefill_tokens);
+        const bool complete        = frontier >= prompt.size();
+        const std::size_t kept     = complete ? prompt.size() : frontier;
+        Context context{.engine_request_id = engine_request_id, .tokens = {}, .media = {}};
+        for (const infernix::PromptMediaItem& item : media) {
+            if (complete || item.first_token < kept) { context.media.push_back(item); }
+        }
+        context.tokens.reserve(kept + (complete ? output.size() : 0U));
+        context.tokens.insert(context.tokens.end(), prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(kept));
+        if (complete) { context.tokens.insert(context.tokens.end(), output.begin(), output.end()); }
         contexts_.push_back(std::move(context));
         while (contexts_.size() > capacity_) { contexts_.pop_front(); }
     } catch (const std::exception&) {

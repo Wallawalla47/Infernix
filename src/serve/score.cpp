@@ -117,7 +117,12 @@ ScoreRequest parse_score_request(const Json& body) {
         }
         if (present(body, "tools")) { chat["tools"] = body.at("tools"); } // declared tools render as on chat
         request.chat = parse_chat_completion_request(chat, RequestLimits{}).generation;
-        if (request.chat.media_item_count() != 0) {
+        // A PDF document is no text either: scoring resolves no documents, and translation would throw on one.
+        const bool has_document = std::any_of(request.chat.messages.begin(), request.chat.messages.end(), [](const ChatTurn& turn) {
+            return std::any_of(turn.content.begin(), turn.content.end(),
+                               [](const ContentPart& part) { return part.kind == ContentKind::Document; });
+        });
+        if (request.chat.media_item_count() != 0 || has_document) {
             bad_request("scoring takes text only", "messages", "score_text_only");
         }
     }

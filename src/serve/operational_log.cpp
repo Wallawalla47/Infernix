@@ -545,8 +545,11 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
     // The device at the interval's end and its energy over it; the clock reasons other than idle.
     if (const auto& gpu = report.gpu_current; gpu.valid) {
         const GpuInterval interval = gpu_interval(report);
-        out << " | gpu " << gpu.sm_clock_mhz << '/' << gpu.memory_clock_mhz << " MHz " << std::fixed
-            << std::setprecision(0) << gpu.power_watts << " W " << gpu.temperature_c << " C";
+        const auto reading = [](bool read, auto value) { return read ? std::to_string(value) : std::string("n/a"); };
+        out << " | gpu " << reading(gpu.has_sm_clock, gpu.sm_clock_mhz) << '/' << reading(gpu.has_memory_clock, gpu.memory_clock_mhz) << " MHz " << std::fixed
+            << std::setprecision(0);
+        if (gpu.has_power) { out << gpu.power_watts; } else { out << "n/a"; }
+        out << " W " << reading(gpu.has_temperature, gpu.temperature_c) << " C";
         if (interval.average_power_watts) { out << " avg " << *interval.average_power_watts << " W"; }
         if (interval.joules_per_decode_token) {
             out << ' ' << std::setprecision(2) << *interval.joules_per_decode_token << " J/tok";

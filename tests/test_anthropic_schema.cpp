@@ -429,6 +429,22 @@ int test_claude_code_prompt() {
                           prompt(again).context_cache.markers == prompt(local).context_cache.markers,
                       "the local rewrite is not deterministic or Count Tokens counted another prompt");
 
+    // DR-226: a "# Memory" quoted inside a code fence is not the Memory section; the real one and the section after
+    // it survive.
+    {
+        const GenerationRequest quoted =
+            parse_with(claude_code_request({identity + "\n\n# Notes\nExample:\n```\n# Memory\nmemory at `X`\n```\n\n"
+                                                       "# Memory\nYou have a persistent file-based memory at `C:\\m\\`.\n\n"
+                                                       "# Plan mode\nPlan before you edit."}),
+                       ClaudeCodePrompt::Local)
+                .generation;
+        const std::string quoted_text = system_text(quoted);
+        failures += check(quoted_text.find("# Plan mode\nPlan before you edit.") != std::string::npos &&
+                              quoted_text.find("memory at `X`") != std::string::npos &&
+                              quoted_text.find("Persistent memory lives in `C:\\m\\`") != std::string::npos,
+                          "a Memory heading inside a code fence took the real section or the one after it");
+    }
+
     // Interactive shape, identity and body in one block: Environment keeps its other lines, and a
     // section the rewrite does not know passes unchanged.
     const GenerationRequest interactive =

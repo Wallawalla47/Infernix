@@ -57,6 +57,7 @@ struct ConsoleRequestSample {
 // weighs by its tokens and time rather than counting as one equal vote.
 struct ConsoleStatsTotals {
     std::uint64_t requests = 0;
+    std::uint64_t ttft_samples = 0; // requests that reached a first token; the mean is over these
     ConsoleRequestSample sum;
 
     void add(const ConsoleRequestSample& sample) noexcept;

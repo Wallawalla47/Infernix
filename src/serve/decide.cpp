@@ -69,17 +69,30 @@ bool content_parts_shaped(const Json& state) {
     });
 }
 
-const Json* field(const Json& object, const char* name, const char* alias) {
-    if (object.contains(name) && !object.at(name).is_null()) { return &object.at(name); }
-    if (alias != nullptr && object.contains(alias) && !object.at(alias).is_null()) {
-        return &object.at(alias);
+// The member `name`, or its alias; both given must agree, since one would otherwise silently replace the other.
+const Json* field(const std::string& id, const Json& object, const char* name, const char* alias) {
+    const bool named   = object.contains(name) && !object.at(name).is_null();
+    const bool aliased = alias != nullptr && object.contains(alias) && !object.at(alias).is_null();
+    if (named && aliased && object.at(name) != object.at(alias)) {
+        refuse(id, std::string("\"") + name + "\" and its alias \"" + alias + "\" differ; send one of them",
+               "conflicting_fields");
     }
+    if (named) { return &object.at(name); }
+    if (aliased) { return &object.at(alias); }
     return nullptr;
 }
 
 std::vector<DecideOption> noul_options(const std::string& id, const Json* criteria) {
     if (criteria != nullptr && !criteria->is_object()) {
         refuse(id, "a noul's criteria must be an object of true and false", "malformed_criteria");
+    }
+    if (criteria != nullptr) {
+        // A misspelt key ("flase") would silently leave the default label in force.
+        for (const auto& [key, ignored] : criteria->items()) {
+            if (key != "true" && key != "false") {
+                refuse(id, "criteria key \"" + ascii_preview(key) + "\" is not true or false", "malformed_criteria");
+            }
+        }
     }
     std::vector<DecideOption> options;
     for (const auto& [name, fallback] : {std::pair<const char*, const char*>{"true", "Yes"},
@@ -188,14 +201,14 @@ DecideQuestion parse_question(const std::string& id, const Json& item,
                    "point and box",
                "question_type_unsupported");
     }
-    const Json* instructions = field(item, "instructions", "question");
+    const Json* instructions = field(id, item, "instructions", "question");
     if (instructions == nullptr || instructions_empty(*instructions)) {
         refuse(id, "instructions must be a non-empty string, object or array",
                "empty_instructions");
     }
     question.instructions = *instructions;
-    const Json* criteria  = field(item, "criteria", "options");
-    const Json* digits    = field(item, "digits", nullptr);
+    const Json* criteria  = field(id, item, "criteria", "options");
+    const Json* digits    = field(id, item, "digits", nullptr);
     if (decide_generates(question.kind)) {
         // A field a caller wrote is never ignored: a generated answer has no options.
         if (criteria != nullptr) {
@@ -363,12 +376,16 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
     const auto images = static_cast<std::size_t>(
         std::count_if(request.parts.begin(), request.parts.end(),
                       [](const ContentPart& part) { return part.kind == ContentKind::Image; }));
+    const auto videos = static_cast<std::size_t>(
+        std::count_if(request.parts.begin(), request.parts.end(),
+                      [](const ContentPart& part) { return part.kind == ContentKind::Video; }));
     for (const DecideQuestion& question : request.questions) {
         const bool spatial =
             question.kind == DecideKind::Point || question.kind == DecideKind::Box;
-        if (spatial && images != 1) {
-            // The answer is in the submitted image's pixels, so there must be exactly one.
-            refuse(question.id, "a point or box is answered over a state carrying exactly one image",
+        if (spatial && (images != 1 || videos != 0)) {
+            // The answer is in the submitted image's pixels, so there must be exactly one, and no video whose
+            // size the media list could be read as.
+            refuse(question.id, "a point or box is answered over a state carrying exactly one image and no video",
                    "spatial_needs_one_image");
         }
     }
@@ -426,6 +443,17 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
 RequestJson decide_answer(const DecideQuestion& question, std::span<const float> logprobs) {
     if (logprobs.size() != question.options.size()) {
         throw std::logic_error("decide readout does not match the question's options");
+    }
+    // A readout with a NaN or +infinite logprob, or none finite (every label at -infinity), has no distribution
+    // to restrict: an item error, not a prediction of zeros reported with full confidence.
+    if (std::any_of(logprobs.begin(), logprobs.end(),
+                    [](float value) { return std::isnan(value) || value == std::numeric_limits<float>::infinity(); }) ||
+        !std::isfinite(log_sum_exp(logprobs))) {
+        Json undefined;
+        undefined["type"]    = "error";
+        undefined["code"]    = "undefined_distribution";
+        undefined["message"] = "the readout gives the question's labels no finite probability";
+        return undefined;
     }
     const std::vector<double> probabilities = restricted_probabilities(logprobs);
     Json answer;
@@ -791,6 +819,17 @@ RequestJson decide_generated_answer(const DecideQuestion& question, const Decide
     }
     if (media.empty() || media.front().width <= 0 || media.front().height <= 0) {
         return run_error("image_size_unknown", "the submitted image's size is unknown");
+    }
+    if (question.kind == DecideKind::Box) {
+        // x0,y0 is the top-left corner and x1,y1 the bottom-right: a box the other way round is no crop.
+        std::uint64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        for (std::size_t index = 0; index < schedule.axes.size(); ++index) {
+            const std::string& name = schedule.axes[index].name;
+            (name == "x0" ? x0 : name == "y0" ? y0 : name == "x1" ? x1 : y1) = readings[index].value;
+        }
+        if (x0 > x1 || y0 > y1) {
+            return run_error("inverted_box", "the run's box has its top-left corner past its bottom-right");
+        }
     }
     // The model answers 0-scale on both axes; each axis is rescaled by its own side, the top of
     // the range mapping to the side length (ignis's arithmetic).
