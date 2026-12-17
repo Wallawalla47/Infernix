@@ -346,6 +346,17 @@ def test_the_bpe_merges_must_be_the_tokenizers_in_rank_order(tmp_path):
         _vocabulary_build(tmp_path, "reordered", merges=["0 1"])
 
 
+def test_pair_merges_compare_as_llama_cpp_writes_them():
+    # transformers 4.45 stores merges as [a, b] pairs whose parts may hold spaces; llama.cpp's gguf-py joins them
+    # with a space and writes each inner space as U+0120. A GGUF written that way must not be refused.
+    from tools.convert.gguf_vocabulary import _check_merges
+
+    tokenizer = {"model": {"merges": [["a b", "c"], ["Ġx", "y"]]}}
+    _check_merges({"tokenizer.ggml.merges": ["aĠb c", "Ġx y"]}, tokenizer, "t")
+    with pytest.raises(ValueError, match="first difference at rank 0"):
+        _check_merges({"tokenizer.ggml.merges": ["a b c", "Ġx y"]}, tokenizer, "t")
+
+
 def test_special_token_ids_must_name_the_tokenizers_tokens(tmp_path):
     with pytest.raises(ValueError, match=r"eos_token_id = 0 \('0'\).*eos_token is '1' \(ID 1\)"):
         _vocabulary_build(tmp_path, "eos", tokenizer_config={"eos_token": "1"}, token_ids={"eos": 0})

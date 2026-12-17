@@ -36,7 +36,10 @@ def _check_merges(metadata: Mapping[str, object], tokenizer: Mapping[str, object
     merges = model.get("merges", []) if isinstance(model, Mapping) else []
     if not isinstance(merges, list):
         raise ValueError(f"{where}: the --model tokenizer.json's BPE merges are not a list")
-    expected = [m if isinstance(m, str) else " ".join(m) for m in merges]
+    # As llama.cpp's gguf-py writes them: a "a b" string as is; a [a, b] pair (transformers 4.45's form, whose parts
+    # may hold spaces) joined by a space, each space inside a part written as U+0120 (chr(ord(" ") + 256)).
+    expected = [m if isinstance(m, str) else " ".join(part.replace(" ", chr(ord(" ") + 256)) for part in m)
+                for m in merges]
     stored = metadata.get("tokenizer.ggml.merges")
     if stored is None and not expected:
         return

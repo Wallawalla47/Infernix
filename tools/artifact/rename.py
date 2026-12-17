@@ -150,18 +150,19 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
 def _publish(old: Path, new: Path) -> bool:
     """Give `old`'s file the name `new` without replacing a file another publisher put there since the plan
     checked it (RX-1390): a hard link, which fails on an existing name, keeping `old` (True), or where the file
-    system has no hard links, a rename that refuses an existing name (Windows) (False: `old` is gone)."""
+    system has no hard links, a rename after checking the name is free (False: `old` is gone). Windows' rename
+    refuses an existing destination itself; a POSIX rename would replace one that appeared after the check, the
+    only window left on such a file system."""
     try:
         os.link(old, new)
         return True
     except FileExistsError:
         raise ArtifactError(f"{new} already exists") from None
     except OSError:
-        if os.name != "nt":
-            raise
+        pass  # no hard links here (FAT, exFAT, some network shares): rename instead
     if new.exists():
         raise ArtifactError(f"{new} already exists")
-    os.rename(old, new)  # Windows refuses an existing destination
+    os.rename(old, new)
     return False
 
 
