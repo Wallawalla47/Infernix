@@ -616,7 +616,7 @@ starts `infernix-serve --reproducible` twice with launch arguments of your choic
 argument per use, so a path with spaces stays whole; fewer expert frames through `--vram-headroom-mib`, another
 `--ram-free-mib`, `--max-concurrency`), sends process B other requests first
 (`--b-warmup`) and, with `--b-concurrent`, the compared requests at once, and compares the SHA-256 digests of each
-compared request's committed token ids from the request log. Each process starts from its own copy of
+compared request's committed token ids from the request log. It prints how many prompt tokens each of B's compared requests restored from the prefix cache, says which restored none after a warm-up (those checked no warm prefix), and with `--b-require-warm-prefix` fails the run then. Each process starts from its own copy of
 `--expert-state` (or `off`; `--b-cold`: B without it), and the ports default to 18431-18432. It exits 1 when a
 digest differs. The route resumes from the prefix cache only on the prefill chunk grid, so a request meant to resume
 in B needs a shared prefix longer than the chunk, and both processes the same `--prefill-chunk` (a narrower

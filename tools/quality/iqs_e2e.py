@@ -15,7 +15,7 @@ and writes a JSON result {"passed": bool, "detail": str, ...} that tools/quality
   longgen    G5: free-running thinking outputs on the default route against --reproducible: mean output length
              within 90-110 %, no more looping outputs, no fewer natural stops (MLPerf TEST06/TEST09 style)
   specdist   G5: with speculation the default route's sampled continuations follow the same distribution as
-             without it (chi-square homogeneity, Bonferroni over prompts, alpha 0.001)
+             without it (permutation chi-square homogeneity, Bonferroni over prompts, alpha 0.001)
   tasks      a coarse check: GSM8K and MMLU accuracy of the default route against --reproducible; fails when
              the one-sided 97.5 % bound on the paired accuracy loss exceeds 5 points (GSM8K) or 3 (MMLU)
 
@@ -29,6 +29,7 @@ import concurrent.futures as futures
 import hashlib
 import json
 import math
+import random
 import re
 import socket
 import subprocess
@@ -279,42 +280,64 @@ def chi2_sf(x: float, k: int) -> float:
     return min(1.0, math.exp(-y + a * math.log(y) - math.lgamma(a)) * h)
 
 
-def homogeneity(a: list[str], b: list[str]) -> tuple[float, int]:
-    """Chi-square homogeneity of two samples of categories (categories expected below 5 merged)."""
-    na, nb = len(a), len(b)
-    counts: dict[str, list[int]] = {}
-    for value in a:
-        counts.setdefault(value, [0, 0])[0] += 1
-    for value in b:
-        counts.setdefault(value, [0, 0])[1] += 1
-    merged: list[list[int]] = []
-    rest = [0, 0]
-    for pair in counts.values():
-        if (pair[0] + pair[1]) * min(na, nb) / (na + nb) < 5:
-            rest[0] += pair[0]
-            rest[1] += pair[1]
-        else:
-            merged.append(pair)
-    if sum(rest):
-        merged.append(rest)
-    if len(merged) < 2:
-        return 1.0, 0
+HOMOGENEITY_PERMUTATIONS = 10000  # its smallest p, 1 / 10001, is below specdist's per-prompt alpha (2.5e-4)
+
+
+def _chi_square(first: list[int], categories: int, rows: list[int], na: int, nb: int) -> float:
+    counts = [0] * categories
+    for category in first:
+        counts[category] += 1
     total = na + nb
     stat = 0.0
-    for pair in merged:
-        row = pair[0] + pair[1]
-        for column, n in ((0, na), (1, nb)):
+    for category, row in enumerate(rows):
+        for observed, n in ((counts[category], na), (row - counts[category], nb)):
             expected = row * n / total
-            stat += (pair[column] - expected) ** 2 / expected
-    dof = len(merged) - 1
-    return chi2_sf(stat, dof), dof
+            stat += (observed - expected) ** 2 / expected
+    return stat
 
 
-def sample(client: Client, prompts: list[str], samples: int) -> list[list[str]]:
+def homogeneity(a: list[str], b: list[str], permutations: int = HOMOGENEITY_PERMUTATIONS,
+                seed: int = 0) -> tuple[float, int]:
+    """Homogeneity of two samples of categories: the chi-square statistic over every category, its p-value from
+    `permutations` random relabellings of the pooled samples (exact under the hypothesis whatever the counts). The
+    chi-square distribution with rare categories merged across both samples (its approximation's rule) hid samples
+    whose rare categories did not overlap at all (RX-1341). Returns (p, categories - 1)."""
+    na, nb = len(a), len(b)
+    index: dict[str, int] = {}
+    pooled = [index.setdefault(value, len(index)) for value in [*a, *b]]
+    categories = len(index)
+    if categories < 2 or na == 0 or nb == 0:
+        return 1.0, 0
+    rows = [0] * categories
+    for category in pooled:
+        rows[category] += 1
+    if max(rows) < 2:
+        # every category seen once: each relabelling gives the same statistic, so the samples say nothing either way
+        # (inconclusive, as fewer than two categories are)
+        return 1.0, 0
+    observed = _chi_square(pooled[:na], categories, rows, na, nb)
+    rng = random.Random(seed)
+    at_least = 0
+    shuffled = list(pooled)
+    for _ in range(permutations):
+        rng.shuffle(shuffled)
+        if _chi_square(shuffled[:na], categories, rows, na, nb) >= observed - 1e-9:
+            at_least += 1
+    return (at_least + 1) / (permutations + 1), categories - 1
+
+
+def specdist_seed(prompt: int, sample_index: int, arm: int) -> int:
+    """The seed of one specdist request: each arm draws from its own stream (even for the speculative arm, odd for the
+    plain one), so the two samples are independent, as the homogeneity test assumes. Paired by seed, an arm could
+    be the other's complement at every seed and double the variance of their difference (RX-1423)."""
+    return 1_000_000 * (prompt + 1) + 2 * sample_index + arm
+
+
+def sample(client: Client, prompts: list[str], samples: int, arm: int) -> list[list[str]]:
     out = []
     for p, prompt in enumerate(prompts):
         requests = [{"messages": [{"role": "user", "content": prompt}], "max_tokens": 4, "temperature": 1.0,
-                     "seed": 100000 * (p + 1) + s} for s in range(samples)]
+                     "seed": specdist_seed(p, s, arm)} for s in range(samples)]
         out.append([r["content"] for r in client.many(requests, workers=8)])
     return out
 
@@ -326,11 +349,13 @@ def check_specdist(args) -> dict:
         raise ValueError("specdist needs the speculation arguments (--spec-arg)")
     if args.samples <= 0:
         raise ValueError(f"specdist needs a positive --samples count, got {args.samples}")
+    if args.samples >= 500_000:
+        raise ValueError(f"specdist takes fewer than 500,000 --samples (each prompt's seed block), got {args.samples}")
     # serve speculates by default (--spec auto), so the plain arm says --spec off
     with server(args.serve, args.artifact, args.server_args + args.spec_args, args.log, concurrency=8) as client:
-        with_spec = sample(client, prompts, args.samples)
+        with_spec = sample(client, prompts, args.samples, arm=0)
     with server(args.serve, args.artifact, args.server_args + ["--spec", "off"], args.log, concurrency=8) as client:
-        without = sample(client, prompts, args.samples)
+        without = sample(client, prompts, args.samples, arm=1)
     for arm in (with_spec, without):
         if len(arm) != len(prompts) or any(len(s) != args.samples for s in arm):
             raise RuntimeError(f"specdist expected {args.samples} samples for each of {len(prompts)} prompts per arm")
@@ -347,12 +372,19 @@ def check_specdist(args) -> dict:
             "dof": [d for _, d in tests], "detail": detail}
 
 
+GSM_NUMBER = r"-?\d[\d,]*(?:\.\d+)?"
+
+
 def gsm_answer(text: str) -> str | None:
     text = text.replace("$", "")
-    # the marker the prompt asks for decides; the last number is only the fallback when the model did not write one
-    marked = re.findall(r"answer\s*:\s*\**\s*(-?\d[\d,]*\.?\d*)", text, flags=re.IGNORECASE)
-    found = marked or re.findall(r"-?\d[\d,]*\.?\d*", text)
-    return found[-1].replace(",", "").rstrip(".") if found else None
+    # the marker the prompt asks for decides; the last number is only the fallback when the model did not write one.
+    # A marked value must be a whole number: 3/2 or 3e2 is that answer, not its leading 3 (RX-1336).
+    marked = re.findall(r"answer\s*:\s*\**\s*([^\s*]+)", text, flags=re.IGNORECASE)
+    if marked:
+        value = marked[-1].rstrip(".,;:)")
+        return value.replace(",", "") if re.fullmatch(GSM_NUMBER, value) else value
+    found = re.findall(rf"(?<![\w/^.]){GSM_NUMBER}(?![\w/^]|\.\d)", text)
+    return found[-1].replace(",", "") if found else None
 
 
 def run_tasks(client: Client, gsm_count: int, mmlu_count: int) -> tuple[list[bool], list[bool]]:
@@ -392,16 +424,36 @@ def check_tasks(args) -> dict:
 TASK_MARGINS = {"gsm8k": 0.05, "mmlu": 0.03}
 
 
+def _wilson(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    p = successes / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n)) / denom
+    return centre - half, centre + half
+
+
 def paired_loss(base: list[bool], fast: list[bool], margin: float) -> dict:
     """Paired non-inferiority on the items the two routes answer differently: the default route's accuracy loss
     (b - c) / n, b the items only the reproducible route answers, c those only the default route answers, with
-    the normal bound of a paired difference of proportions."""
+    Newcombe's hybrid score bound of a paired difference of proportions (1998, method 10).
+
+    The normal bound this replaced passed 6-7 % of routes whose true loss equals the margin when the discordance runs
+    one way (n 250 at 0.05, n 500 at 0.03; RX-1339). By simulation this bound passes 2.9-3.6 % of those, near its
+    nominal 2.5 % (the discreteness of small counts keeps it a little above), and good routes as often as before."""
     n = len(base)
     only_base = sum(1 for x, y in zip(base, fast) if x and not y)
     only_fast = sum(1 for x, y in zip(base, fast) if y and not x)
+    both = sum(1 for x, y in zip(base, fast) if x and y)
+    neither = n - both - only_base - only_fast
     loss = (only_base - only_fast) / n
-    se = math.sqrt(max(only_base + only_fast - n * loss * loss, 0.0)) / n
-    bound = loss + 1.96 * se
+    p_base, p_fast = (both + only_base) / n, (both + only_fast) / n
+    _, upper_base = _wilson(both + only_base, n)
+    lower_fast, _ = _wilson(both + only_fast, n)
+    product = (both + only_base) * (neither + only_fast) * (both + only_fast) * (neither + only_base)
+    phi = 0.0 if product == 0 else (both * neither - only_base * only_fast) / math.sqrt(product)
+    spread = ((upper_base - p_base) ** 2 - 2.0 * phi * (upper_base - p_base) * (p_fast - lower_fast)
+              + (p_fast - lower_fast) ** 2)
+    bound = loss + math.sqrt(max(spread, 0.0))
     if only_base + only_fast == 0:
         # no discordant item makes the normal bound collapse to zero whatever n is: bound the loss by the exact
         # one-sided 97.5 % limit on the discordance rate (0.025 ** (1/n)), which a small sample cannot meet

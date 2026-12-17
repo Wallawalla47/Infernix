@@ -161,6 +161,24 @@ def test_a_child_that_ignores_quit_is_killed_and_reaped(tmp_path):
         child.stop()
 
 
+def test_a_child_that_closes_its_input_and_exits_cleanly_finishes(tmp_path):
+    # RX-1383: QUIT cannot be written to a child that closed its input after its last answer; its clean exit within
+    # the grace is a finished run, not a failure (and nothing waits past the grace).
+    import time
+
+    child = Child([sys.executable, FAKE], tmp_path / "c.txt", "fake",
+                  env=dict(os.environ, FAKE_MODE="closer", FAKE_VOCAB="3", FAKE_POSITIONS="3",
+                           STRATA_LOGPOS_ROWS=str(tmp_path / "r.bin")))
+    try:
+        child.read_until(("READY",), "startup", 30)
+        time.sleep(0.3)  # its input is closed by now
+        started = time.monotonic()
+        child.finish(grace=20)
+        assert child.process.returncode == 0 and time.monotonic() - started < 15
+    finally:
+        child.stop()
+
+
 def test_base_headers_that_cannot_be_scored_are_refused(tmp_path):
     for context, vocab, chunks in ((8, 0, 2), (2, 5, 2), (8, 5, 0)):
         path = _base(tmp_path / f"{context}-{vocab}-{chunks}.kld", context, vocab, max(chunks, 1))

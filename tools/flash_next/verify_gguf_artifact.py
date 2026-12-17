@@ -125,8 +125,12 @@ def verify_q8(artifact: Artifact, binding: dict, parameter) -> bool:
     codes, scales = [], []
     for part in _parts(binding):
         obj = artifact.object(part["object"])
-        s, c = decode_row_split_codes(artifact.read_object(obj.id), obj.format, obj.shape)
         begin, end = part.get("range", (0, obj.shape[0] * obj.shape[1]))
+        # Whole rows of this parameter's width, as the engine binds them (weight_view: row-aligned parts only): a
+        # range off the row grid would be rounded down onto other rows and could compare equal (RX-1421).
+        if obj.shape[1] != k or begin % k or end % k or not 0 <= begin < end <= obj.shape[0] * k:
+            raise ValueError("a Q8 binding must cover whole rows of the parameter's width")
+        s, c = decode_row_split_codes(artifact.read_object(obj.id), obj.format, obj.shape)
         codes.append(c[begin // k : end // k])
         scales.append(s[begin // k : end // k])
     # The GGUF's own blocks are the first K / 32 groups; a K that is not whole 128-element units (the

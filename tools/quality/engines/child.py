@@ -108,14 +108,17 @@ class Child:
         deadline = time.monotonic() + grace
         try:
             self._write("QUIT", "QUIT", grace, deadline)
+        except ChildFailed:
+            # A write that used the whole grace has had the child killed: that is the failure. Otherwise its input
+            # closed (it may close it after its last answer, as it exits): its exit within the same grace says whether
+            # it finished, not the failed write, and one that does not exit is killed below (RX-1383).
+            if time.monotonic() >= deadline:
+                raise
+        try:
             self.process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             self.stop()
             raise ChildFailed(f"{self.name} did not exit {grace:g} s after QUIT (killed)") from None
-        except ChildFailed:
-            if self.process.poll() is None:
-                raise  # it took no QUIT
-            # the pipe is gone: the exit status below says why
         code = self.process.wait()
         self._err.close()
         if code != 0:

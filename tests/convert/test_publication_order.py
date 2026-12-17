@@ -36,6 +36,22 @@ def test_the_volume_hook_runs_before_the_model_is_published(tmp_path):
     assert out.is_file() and (tmp_path / "model.infernix.conversion.json").is_file()
 
 
+def test_the_report_times_the_volume_too(tmp_path):
+    # RX-1326: the volume is written inside the conversion; its time is reported apart and counted in the whole.
+    import json
+    import time
+
+    def volume():
+        time.sleep(0.3)
+        (tmp_path / "model.infernix.ngram").write_bytes(b"volume")
+
+    model, recipe = _model()
+    report = convert(model, recipe, tmp_path / "model.infernix", device="cpu", before_publish=volume)
+    stored = json.loads((tmp_path / "model.infernix.conversion.json").read_text(encoding="utf-8"))
+    assert stored["before_publish_seconds"] >= 0.3 and stored["seconds"] >= stored["before_publish_seconds"]
+    assert report["seconds"] == stored["seconds"]
+
+
 def test_a_failed_volume_leaves_no_model_report_or_staging(tmp_path):
     def volume():
         raise OSError("disk full")

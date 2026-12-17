@@ -79,6 +79,46 @@ def test_per_domain_values_and_perplexity_are_disclosed_not_gated(tmp_path: Path
     assert decision["perplexity"]["ratio_bound"] >= decision["perplexity"]["ratio"] > 1.0
 
 
+def test_an_arm_keeps_the_windows_it_scored(tmp_path: Path) -> None:
+    # RX-1333: the arm's own record of its windows stands when the reference moves, a rebuilt reference holding other
+    # windows is refused, and an older arm whose reference has gone says so
+    rng = np.random.default_rng(7)
+    arm = write_arm(tmp_path, "arm", *synthetic(rng, 8, 50, 1e-3, 0.002), windows=8)
+    meta_path = Path(str(arm) + ".json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    reference_meta = Path(meta["reference"] + ".json")
+    recorded = json.loads(reference_meta.read_text(encoding="utf-8"))["windows"]
+    meta["window_identity"] = recorded
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    assert iqs.load_arm(arm).meta["window_source"] == "arm"
+    rebuilt = [dict(w, id=f"other{w['index']}") for w in recorded]
+    reference_meta.write_text(json.dumps({"windows": rebuilt}), encoding="utf-8")
+    with pytest.raises(iqs.Unusable, match="the arm scored"):
+        iqs.load_arm(arm)
+    reference_meta.unlink()  # moved away: the arm's record still gives every window's domain
+    moved = iqs.load_arm(arm)
+    assert moved.meta["window_source"] == "arm" and sorted(moved.domains) == list(range(8))
+    del meta["window_identity"]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    legacy = iqs.load_arm(arm)
+    assert legacy.meta["window_source"] == "missing" and not legacy.domains
+    assert iqs.decide(legacy, FAST)["window_source"] == "missing"
+
+
+def test_a_twin_of_another_artifact_sets_no_floor(tmp_path: Path) -> None:
+    # RX-1335: the decided arm's artifact must be the twin's own (its noise floor is that model's)
+    rng = np.random.default_rng(6)
+    twin = write_arm(tmp_path, "twin", *synthetic(rng, 8, 200, 2.5e-3, 0.004), windows=8, route="noise_twin")
+    meta_path = Path(str(twin) + ".json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["artifact"] = "D:/models/a.infernix"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    assert iqs.floor_of(twin, artifact="D:/models/a.infernix") is not None
+    assert iqs.floor_of(twin) is not None  # a single arm decided by hand names no artifact to hold it to
+    with pytest.raises(iqs.Unusable, match="not on the arm's artifact"):
+        iqs.floor_of(twin, artifact="D:/models/b.infernix")
+
+
 def test_noise_floor_raises_a_budget_by_kappa(tmp_path: Path) -> None:
     rng = np.random.default_rng(4)
     path = write_arm(tmp_path, "moe", *synthetic(rng, 32, 200, 3e-3, 0.004), windows=32)

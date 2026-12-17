@@ -247,26 +247,42 @@ void check_unscorable_rows() {
 }
 
 // The positions CSV (RX-131): close() leaves the header and every counted row on disk, and a row the stream cannot
-// take throws instead of being counted (here one written after close()).
+// take throws instead of being counted (here one written after close()). RX-1299: the rows are staged in PATH.partial
+// and appear at PATH only when the run publishes them; a writer let go unpublished (a failed run) leaves neither.
 void check_position_writer(const std::filesystem::path& path) {
-    {
-        llama::PositionWriter rows(path);
-        const llama::Position value{.kld = 0.25, .p_diff = 0.0F, .same_top = true, .nll = 1.0F, .nll_base = 1.0F, .kld_top = 0.0};
-        for (std::uint32_t k = 0; k < 3; ++k) { rows.add(0, k, value); }
-        rows.close();
-        require(rows.rows() == 3, "three rows counted");
-        std::ifstream in(path);
+    const std::filesystem::path staged = path.string() + ".partial";
+    const llama::Position value{.kld = 0.25, .p_diff = 0.0F, .same_top = true, .nll = 1.0F, .nll_base = 1.0F, .kld_top = 0.0};
+    const auto lines_in = [](const std::filesystem::path& file) {
+        std::ifstream in(file);
         std::string line;
         int lines = 0;
         while (std::getline(in, line)) { ++lines; }
-        require(lines == 4, "close() leaves the header and the three rows on disk");
+        return lines;
+    };
+    {
+        llama::PositionWriter rows(path);
+        for (std::uint32_t k = 0; k < 3; ++k) { rows.add(0, k, value); }
+        rows.close();
+        require(rows.rows() == 3, "three rows counted");
+        require(lines_in(staged) == 4 && !std::filesystem::exists(path),
+                "close() leaves the header and the three rows in the staging file, not at the published path");
         bool refused = false;
         try {
             rows.add(0, 3, value);
         } catch (const std::runtime_error&) { refused = true; }
         require(refused && rows.rows() == 3, "a row the stream cannot take throws and is not counted");
+        rows.publish();
+        require(lines_in(path) == 4 && !std::filesystem::exists(staged), "publish() puts the rows at the path");
     }
+    require(std::filesystem::exists(path), "a published writer's rows stay");
     std::filesystem::remove(path);
+    {
+        llama::PositionWriter rows(path);
+        rows.add(0, 0, value);
+        rows.close();
+    }
+    require(!std::filesystem::exists(path) && !std::filesystem::exists(staged),
+            "an unpublished writer (a failed run) left rows behind");
 }
 
 // The decode path's observed form (bucket_row, compare_bucket) against its definition in binary64: the KL sum's

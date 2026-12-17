@@ -83,6 +83,22 @@ def test_reuse_needs_the_files_the_earlier_result_was_made_from(tmp_path: Path) 
     assert not any("from earlier" in c["name"] for c in replaced["checks"]), "a result of the replaced artifact was reused"
 
 
+def test_an_identity_result_against_another_golden_is_made_again(tmp_path: Path) -> None:
+    # RX-1328: the identity check compares with the store's golden; an earlier pass against another golden (or none)
+    # is not this run's, while an unchanged golden still reuses it.
+    golden = tmp_path / "store" / "q27gw" / "golden.json"
+    golden.parent.mkdir(parents=True)
+    golden.write_text('{"tokens": [1, 2, 3]}', encoding="utf-8")
+    earlier = tmp_path / "earlier"
+    plan(tmp_path, ("q27gw",), mode="release", out="earlier")
+    (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
+    steps, _ = plan(tmp_path, ("q27gw",), mode="release", extra=("--reuse", str(earlier)), out="same")
+    assert "e2e-q27gw-identity" not in {s["name"] for s in steps}, "an unchanged golden did not reuse the result"
+    golden.write_text('{"tokens": [1, 2, 4]}', encoding="utf-8")
+    steps, _ = plan(tmp_path, ("q27gw",), mode="release", extra=("--reuse", str(earlier)), out="changed")
+    assert "e2e-q27gw-identity" in {s["name"] for s in steps}, "a result against another golden was reused"
+
+
 def test_a_reference_of_an_earlier_scoring_generation_is_made_again(tmp_path: Path) -> None:
     """RX-141: the stored references carry their scoring generation. One made before RX-109's log-sum (the old name) is
     neither read nor overwritten; the run makes the current generation's beside it."""
@@ -330,6 +346,75 @@ def test_an_interrupted_step_leaves_no_child_running(tmp_path: Path, monkeypatch
     except KeyboardInterrupt:
         raised = True
     assert raised and started and started[0].poll() is not None, "the interrupted step's process is still running"
+
+
+def test_a_check_whose_reference_is_missing_waits_for_it(tmp_path: Path, monkeypatch) -> None:
+    # RX-1327: C0 re-scores a C1 reference; with the reference missing (its step failed) the check is not run and not
+    # recorded as a failure, so the run after the reference is made judges it.
+    reference = tmp_path / "store" / "a" / "main-lossless.ref"
+    result = tmp_path / "checks" / "verify.json"
+    (tmp_path / "logs").mkdir()
+    step = certify.Step(block="C0", name="verify", argv=["x"], outputs=[str(result)], minutes=1, check=str(result),
+                        needs=[str(reference)])
+    (tmp_path / "steps.json").write_text(json.dumps([certify.asdict(step)]), encoding="utf-8")
+    ran = []
+
+    def fake_run_step(s, run):
+        ran.append(1)
+        (Path(run) / "logs" / f"{s.name}.log").write_text("verified\n", encoding="utf-8")
+        return 0, 1.0
+
+    monkeypatch.setattr(certify, "run_step", fake_run_step)
+    monkeypatch.setattr(certify, "certificate_command", lambda args: 0)
+    from types import SimpleNamespace
+
+    def go():
+        certify.run_command(SimpleNamespace(run=str(tmp_path), blocks=None, dry_run=False, retry_failed=False))
+
+    go()
+    blocked = json.loads(result.read_text(encoding="utf-8"))
+    assert not ran and blocked["passed"] is False and blocked["retryable"] is True and blocked.get("blocked") is True
+    reference.parent.mkdir(parents=True)
+    reference.write_bytes(b"reference")
+    go()
+    assert ran == [1] and json.loads(result.read_text(encoding="utf-8"))["passed"] is True
+
+
+def test_a_result_of_another_build_is_made_again(tmp_path: Path, monkeypatch) -> None:
+    # RX-1334: a run folder planned again on a rebuilt binary keeps its old results under the same names; a step whose
+    # build file changed runs again, and an unchanged one resumes.
+    build = tmp_path / "build"
+    build.mkdir()
+    exe = build / "infernix-certify.exe"
+    exe.write_bytes(b"build A")
+    run = tmp_path / "run"
+    result = run / "arms" / "a.json"
+    result.parent.mkdir(parents=True)
+    (run / "logs").mkdir()
+    step = certify.Step(block="C", name="a", argv=[str(exe), "measure"], outputs=[str(result)], minutes=1)
+    (run / "steps.json").write_text(json.dumps([certify.asdict(step)]), encoding="utf-8")
+    (run / "plan.json").write_text(json.dumps({"provenance": {"build": str(build)}}), encoding="utf-8")
+    ran = []
+
+    def fake_run_step(s, folder):
+        ran.append(exe.read_bytes())
+        result.write_text(json.dumps({"by": exe.read_bytes().decode()}), encoding="utf-8")
+        return 0, 1.0
+
+    monkeypatch.setattr(certify, "run_step", fake_run_step)
+    monkeypatch.setattr(certify, "certificate_command", lambda args: 0)
+    from types import SimpleNamespace
+
+    def go():
+        certify.run_command(SimpleNamespace(run=str(run), blocks=None, dry_run=False, retry_failed=False))
+
+    go()
+    go()                                      # the same build resumes: nothing runs again
+    assert ran == [b"build A"]
+    exe.write_bytes(b"build B, rebuilt")
+    go()                                      # another build: its result is made again
+    assert ran == [b"build A", b"build B, rebuilt"]
+    assert json.loads(result.read_text(encoding="utf-8"))["by"] == "build B, rebuilt"
 
 
 def test_a_check_the_watchdog_killed_runs_again_and_a_real_failure_only_on_request(tmp_path: Path, monkeypatch) -> None:
