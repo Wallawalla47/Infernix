@@ -63,6 +63,30 @@ if(_git_executable)
         ERROR_QUIET)
     endif()
   endif()
+  # A supplied id that names a commit of this checkout must name the one it is at (RX-810): a release
+  # packaged from that other commit's checkout would otherwise take these binaries for its own. The
+  # mismatch is recorded in the id (packaging refuses it, as it names no commit); a label that names no
+  # commit stays a label.
+  if(_git_top AND NOT "$ENV{INFERNIX_BUILD_ID}" STREQUAL "")
+    execute_process(
+      COMMAND "${_git_executable}" rev-parse --verify --quiet "${_id}^{commit}"
+      WORKING_DIRECTORY "${SRC_DIR}"
+      OUTPUT_VARIABLE _named_commit
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _named_result
+      ERROR_QUIET)
+    execute_process(
+      COMMAND "${_git_executable}" rev-parse --verify --quiet HEAD
+      WORKING_DIRECTORY "${SRC_DIR}"
+      OUTPUT_VARIABLE _head_commit
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(_named_result EQUAL 0 AND NOT "${_named_commit}" STREQUAL "${_head_commit}")
+      message(WARNING "INFERNIX_BUILD_ID ${_id} names commit ${_named_commit}, but the sources are at "
+                      "${_head_commit}: the build id is marked -not-head, and packaging refuses it.")
+      set(_id "${_id}-not-head")
+    endif()
+  endif()
   # The dirty test applies to the id however it was chosen: a supplied id names the commit the release
   # is built from, so it must not hide product edits made since.
   if(_git_top AND NOT "${_id}" STREQUAL "")
