@@ -1,0 +1,268 @@
+"""Word-equality qualification of a Mistral 5 Nano artifact (recipe ``mistral5_nano``; design
+docs/maintainer/mistral5_nano-design.md §6), independent of the converter: its own safetensors reader, its own reading
+of ``hybrid_layer_pattern`` and its own inverse of every name.
+
+    python -m tools.convert.verify_mistral5 --model CHECKPOINT --artifact OUT.infernix [--report FILE]
+
+- Every bound BF16 or FP32 parameter equals its checkpoint tensor bit for bit, with its type and shape.
+- Every MoE's ``mxfp4_expert_rg16_v1`` bank decodes to the checkpoint's per-expert ``w1``/``w2`` codes and UE8M0 scale
+  words.
+- Each projection's Use declares the forms the design gives it: a matrix stored with a ``qscale_weight`` permits A8
+  and ``mxfp8_stored_v1`` with a ``weight_scale`` plane equal to that scale's exact BF16 words; the head, the GDP
+  projections and the latent projections ``q8_g32_canonical_v1``; every other Use nothing.
+- The text component's config carries ``params.json`` and its tokenizer resource is ``tekken.json`` byte for byte.
+
+Every checkpoint tensor must be consumed, except those of components the artifact does not hold (the MTP drafter and
+the vision tower), which the report lists.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import struct
+import time
+
+import numpy as np
+import torch
+
+from tools.artifact.codecs.mxfp4_expert import decode_mxfp4_expert_bank_words
+from tools.artifact.reader import Artifact
+
+_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "U8": torch.uint8}
+_FORMAT = {"BF16": "bf16", "F32": "fp32"}
+_WIDTH = {"bf16": 2, "fp32": 4}
+# Checkpoint tensors of components a text-only artifact does not hold.
+_LATER_COMPONENTS = {"mtp": ("mtp_",), "vision": ("vision_encoder.", "vision_language_adapter.", "patch_merger.",
+                                                  "pre_mm_projector_norm.")}
+
+_TOP = {"text/token_embedding": "tok_embeddings.weight", "text/output_head": "output.weight",
+        "text/final_norm": "norm.weight", "text/readout": "wide_residual_readout.read_logit"}
+# A block's parameters below text/blocks/{b}/: (which layer holds it, its name there).
+_MIXER, _FFN = "mixer", "ffn"
+_BLOCK = {
+    "attention_norm": (_MIXER, "attention_norm.weight"),
+    "attention_connection/read": (_MIXER, "attention_connection.reader.read_logit"),
+    "attention_connection/retention": (_MIXER, "attention_connection.writer.discount.retention_logit"),
+    "attention_connection/write": (_MIXER, "attention_connection.writer.write_logit"),
+    "gdp/query": (_MIXER, "attention.wq.weight"), "gdp/key": (_MIXER, "attention.wk.weight"),
+    "gdp/value": (_MIXER, "attention.wv.weight"), "gdp/gate": (_MIXER, "attention.wo_gate.weight"),
+    "gdp/decay": (_MIXER, "attention.w_decay.weight"), "gdp/beta": (_MIXER, "attention.w_beta.weight"),
+    "gdp/output": (_MIXER, "attention.wo.weight"),
+    "gdp/query_conv": (_MIXER, "attention.q_conv1d.weight"), "gdp/key_conv": (_MIXER, "attention.k_conv1d.weight"),
+    "gdp/value_conv": (_MIXER, "attention.v_conv1d.weight"),
+    "gdp/a_log": (_MIXER, "attention.decay.A_log"), "gdp/dt_bias": (_MIXER, "attention.decay.dt_bias"),
+    "gdp/output_norm": (_MIXER, "attention.o_norm.weight"),
+    "attention/query": (_MIXER, "attention.wq.weight"), "attention/key": (_MIXER, "attention.wk.weight"),
+    "attention/value": (_MIXER, "attention.wv.weight"), "attention/output": (_MIXER, "attention.wo.weight"),
+    "attention/indexer/query_norm": (_MIXER, "attention.indexer.q_input_norm.weight"),
+    "attention/indexer/query_norm_bias": (_MIXER, "attention.indexer.q_input_norm.bias"),
+    "attention/indexer/query": (_MIXER, "attention.indexer.wq_b.weight"),
+    "attention/indexer/key": (_MIXER, "attention.indexer.wk.weight"),
+    "attention/indexer/weights": (_MIXER, "attention.indexer.weights_proj.weight"),
+    "attention/indexer/key_norm": (_MIXER, "attention.indexer.k_norm.weight"),
+    "attention/indexer/key_norm_bias": (_MIXER, "attention.indexer.k_norm.bias"),
+    "ffn_norm": (_FFN, "ffn_norm.weight"),
+    "ffn_connection/read": (_FFN, "ffn_connection.reader.read_logit"),
+    "ffn_connection/retention": (_FFN, "ffn_connection.writer.discount.retention_logit"),
+    "ffn_connection/write": (_FFN, "ffn_connection.writer.write_logit"),
+    "ffn/up": (_FFN, "ffn.ffn.w1.weight"), "ffn/down": (_FFN, "ffn.ffn.w2.weight"),
+    "moe/pre_norm": (_FFN, "shortcut_moe_pre_norm.weight"), "moe/reader": (_FFN, "shortcut_moe_reader.read_logit"),
+    "moe/router": (_FFN, "gate.weight"), "moe/router_bias": (_FFN, "router_biases"),
+    "moe/latent_down": (_FFN, "routed_expert_down_proj.weight"),
+    "moe/latent_norm": (_FFN, "routed_expert_norm.weight"),
+    "moe/latent_up": (_FFN, "routed_expert_up_proj.weight"),
+    "moe/shared/up": (_FFN, "shared_experts.w1.weight"), "moe/shared/down": (_FFN, "shared_experts.w2.weight"),
+}
+_Q8_AT_LOAD = re.compile(r"text/output_head|text/blocks/\d+/(gdp/(query|key|value|gate|output)|moe/latent_(down|up))")
+
+
+class _Checkpoint:
+    """The consolidated shards, read through memory mapping; ``get`` returns a tensor's stored words."""
+
+    def __init__(self, root: Path):
+        index = json.loads((root / "consolidated.safetensors.index.json").read_text(encoding="utf-8"))
+        self.files: dict[str, tuple[dict, int, np.memmap]] = {}
+        self.header: dict[str, tuple[str, dict]] = {}
+        for file in sorted(set(index["weight_map"].values())):
+            with open(root / file, "rb") as handle:
+                length = struct.unpack("<Q", handle.read(8))[0]
+                header = json.loads(handle.read(length))
+            header.pop("__metadata__", None)
+            self.files[file] = (header, 8 + length, np.memmap(root / file, dtype=np.uint8, mode="r"))
+            self.header.update({name: (file, info) for name, info in header.items()})
+        self.used: set[str] = set()
+
+    def info(self, name: str) -> dict:
+        return self.header[name][1]
+
+    def get(self, name: str) -> torch.Tensor:
+        file, info = self.header[name]
+        _, base, data = self.files[file]
+        begin, end = info["data_offsets"]
+        self.used.add(name)
+        raw = torch.from_numpy(np.array(data[base + begin:base + end]))
+        return raw.view(_DTYPES[info["dtype"]]).reshape(info["shape"])
+
+
+def _layers(pattern: str) -> list[tuple[int, int | None, str | None]]:
+    """Each block's (mixer position, FFN position, FFN kind): a mixer (M or *) opens a block; E puts a shortcut MoE in
+    it, stored at the mixer's position; - a dense FFN stored at its own position."""
+    blocks: list[list] = []
+    for position, symbol in enumerate(pattern):
+        if symbol in "M*":
+            blocks.append([position, None, None])
+        elif symbol in "E-":
+            if not blocks or blocks[-1][2] is not None:
+                raise AssertionError(f"pattern {pattern!r}: an FFN at {position} has no mixer")
+            blocks[-1][1:] = [blocks[-1][0] if symbol == "E" else position, "moe" if symbol == "E" else "dense"]
+        else:
+            raise AssertionError(f"pattern {pattern!r}: unknown symbol {symbol!r} at {position}")
+    return [tuple(b) for b in blocks]
+
+
+def _source(name: str, layers) -> str:
+    if name in _TOP:
+        return _TOP[name]
+    match = re.fullmatch(r"text/blocks/(\d+)/(.+)", name)
+    if not match or match.group(2) not in _BLOCK:
+        raise AssertionError(f"{name}: no checkpoint source is known")
+    mixer, ffn, _ = layers[int(match.group(1))]
+    where, leaf = _BLOCK[match.group(2)]
+    position = mixer if where == _MIXER else ffn
+    if position is None:
+        raise AssertionError(f"{name}: block {match.group(1)} has no FFN")
+    return f"layers.{position}.{leaf}"
+
+
+def _bound(artifact: Artifact, binding: dict) -> bytes:
+    if "object" in binding:
+        return artifact.read_object(binding["object"])
+    chunks = []
+    for part in binding["parts"]:
+        obj = artifact.object(part["object"])
+        width = _WIDTH[obj.format]
+        first, last = part["range"]
+        chunks.append(artifact.read_range(obj.offset + first * width, (last - first) * width))
+    return b"".join(chunks)
+
+
+def _bytes(tensor: torch.Tensor) -> bytes:
+    return tensor.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+def _check_geometry(artifact: Artifact, name: str, binding: dict, info: dict) -> None:
+    formats = {artifact.object(p["object"]).format for p in binding.get("parts", [binding])}
+    if formats != {_FORMAT[info["dtype"]]}:
+        raise AssertionError(f"{name}: stored as {sorted(formats)}, the checkpoint's tensor is {info['dtype']}")
+    if "object" in binding and list(artifact.object(binding["object"]).shape) != list(info["shape"]):
+        raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {info['shape']}")
+
+
+def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, position: int, params: dict) -> None:
+    obj = artifact.object(binding["object"])
+    if (obj.format, obj.layout) != ("mxfp4_e2m1_g32_e8m0", "mxfp4_expert_rg16_v1"):
+        raise AssertionError(f"{name}: stored as {obj.format}/{obj.layout}")
+    moe = params["moe"]
+    shape = (moe["num_experts"], moe["expert_latent_dim"], moe["expert_hidden_dim"])
+    words = decode_mxfp4_expert_bank_words(artifact.read_object(binding["object"]), shape)
+    x = f"layers.{position}.experts."
+    for key, matrix, leaf in (("up_codes", "w1", "weight"), ("up_scales", "w1", "weight_scale"),
+                              ("down_codes", "w2", "weight"), ("down_scales", "w2", "weight_scale")):
+        expected = torch.stack([ck.get(f"{x}{e}.{matrix}.{leaf}") for e in range(shape[0])])
+        if not torch.equal(words[key], expected):
+            raise AssertionError(f"{name}: {key} differs from the checkpoint's {x}*.{matrix}.{leaf}")
+
+
+def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
+    counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0}
+    for use in artifact.directory.uses:
+        name = use["parameter"]
+        if name.endswith("/moe/experts"):
+            if use.get("activation_policy") != "AllowA8" or "load_forms" in use:
+                raise AssertionError(f"{name}: an expert bank's Use permits A8 and declares no load form")
+            continue
+        source = _source(name, layers)
+        scale = source.removesuffix(".weight") + ".qscale_weight"
+        forms = use.get("load_forms")
+        if scale in ck.header:
+            if forms != ["mxfp8_stored_v1"] or use.get("activation_policy") != "AllowA8":
+                raise AssertionError(f"{name}: a scaled matrix declares {forms}, {use.get('activation_policy')}")
+            stored = ck.get(scale)
+            words = stored.to(torch.bfloat16)
+            if not torch.equal(words.to(torch.float32), stored):
+                raise AssertionError(f"{scale}: a scale is not exact in BF16")
+            if _bound(artifact, use["auxiliaries"]["weight_scale"]) != _bytes(words):
+                raise AssertionError(f"{name}: its weight_scale plane differs from {scale}")
+            counts["mxfp8_stored"] += 1
+        elif _Q8_AT_LOAD.fullmatch(name):
+            if forms != ["q8_g32_canonical_v1"] or "auxiliaries" in use:
+                raise AssertionError(f"{name}: declares {forms}; the design gives it q8_g32_canonical_v1")
+            counts["q8_canonical"] += 1
+        elif forms is not None:
+            raise AssertionError(f"{name}: declares {forms}; the design gives it none")
+        else:
+            counts["as_stored"] += 1
+    return counts
+
+
+def verify(model: Path, artifact_path: Path) -> dict:
+    began = time.time()
+    ck = _Checkpoint(model)
+    params = json.loads((model / "params.json").read_text(encoding="utf-8"))
+    layers = _layers(params["hybrid_layer_pattern"])
+    counts = {"direct": 0, "mxfp4_banks": 0}
+    with Artifact(artifact_path) as artifact:
+        directory = artifact.directory
+        text = directory.components["text"]
+        if text["config"].get("params") != params:
+            raise AssertionError("the text config does not carry params.json")
+        if artifact.read_object(text["resources"]["tekken.json"]) != (model / "tekken.json").read_bytes():
+            raise AssertionError("tekken.json differs from the checkpoint's")
+        for name in sorted(directory.bindings):
+            binding = directory.bindings[name]
+            match = re.fullmatch(r"text/blocks/(\d+)/moe/experts", name)
+            if match:
+                mixer, ffn, kind = layers[int(match.group(1))]
+                if kind != "moe":
+                    raise AssertionError(f"{name}: block {match.group(1)} has no MoE")
+                _verify_bank(artifact, name, binding, ck, ffn, params)
+                counts["mxfp4_banks"] += 1
+                continue
+            source = _source(name, layers)
+            info = ck.info(source)
+            _check_geometry(artifact, name, binding, info)
+            if _bound(artifact, binding) != _bytes(ck.get(source)):
+                raise AssertionError(f"{name}: the artifact's words differ from {source}")
+            counts["direct"] += 1
+        counts.update(_verify_uses(artifact, ck, layers))
+        held = set(directory.components)
+    unconverted = {}
+    unused = sorted(n for n in ck.header if n not in ck.used)
+    for component, prefixes in _LATER_COMPONENTS.items():
+        if component not in held:
+            later = [n for n in unused if n.startswith(prefixes)]
+            if later:
+                unconverted[component] = len(later)
+                unused = [n for n in unused if not n.startswith(prefixes)]
+    if unused:
+        raise AssertionError(f"checkpoint tensors not in the artifact: {unused[:8]} ({len(unused)})")
+    return {**counts, "unconverted": unconverted, "seconds": round(time.time() - began, 1)}
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args(argv)
+    result = verify(args.model, args.artifact)
+    print(json.dumps(result, indent=1))
+    if args.report:
+        args.report.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

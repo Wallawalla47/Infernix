@@ -54,10 +54,16 @@ def _checkpoint(root: Path, *, scale=None) -> dict:
                     tensors[prefix + "weight"] = torch.randint(0, 256, (rows, k // 2), generator=g, dtype=torch.uint8)
                     tensors[prefix + "weight_scale"] = torch.randint(110, 125, (rows, k // 32), generator=g,
                                                                      dtype=torch.uint8)
+    # Tensors of components not converted yet (the MTP drafter, the vision tower).
+    tensors["mtp_norm.weight"] = torch.ones(64, dtype=torch.bfloat16)
+    tensors["vision_encoder.ln_pre.weight"] = torch.ones(16, dtype=torch.bfloat16)
     if scale is not None:
         scale(tensors)
     root.mkdir()
-    save_file(tensors, str(root / "consolidated-00001-of-00001.safetensors"))
+    shard = "consolidated-00001-of-00001.safetensors"
+    save_file(tensors, str(root / shard))
+    index = {"metadata": {}, "weight_map": {name: shard for name in tensors}}
+    (root / "consolidated.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
     (root / "params.json").write_text(json.dumps(params), encoding="utf-8")
     tekken = {"config": {"pattern": "", "default_vocab_size": 64, "default_num_special_tokens": 8, "version": "v15"},
               "vocab": [], "special_tokens": []}
@@ -155,3 +161,50 @@ def test_other_options_are_refused_until_built(tmp_path):
     with pytest.raises(ValueError, match="Mistral 5"):
         main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,vision",
               "--out", str(tmp_path / "x.infernix"), "--device", "cpu"])
+
+
+def test_the_independent_verifier_accepts_the_artifact(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path)
+    result = verify(tmp_path / "source", out)
+    # Two MoEs; scaled: the dense FFN's up|down, q|k|v|o and wq_b, and the two shared experts' up|down.
+    assert (result["mxfp4_banks"], result["mxfp8_stored"]) == (2, 2 + 5 + 4)
+    assert result["unconverted"] == {"mtp": 1, "vision": 1}
+
+
+def _rewrite(source, change):
+    from safetensors.torch import load_file
+
+    shard = source / "consolidated-00001-of-00001.safetensors"
+    tensors = load_file(str(shard))
+    change(tensors)
+    save_file(tensors, str(shard))
+    index = {"metadata": {}, "weight_map": {name: shard.name for name in tensors}}
+    (source / "consolidated.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+
+
+def _bump(tensors, suffix, delta=1):
+    name = next(n for n in sorted(tensors) if n.endswith(suffix))
+    tensors[name] = tensors[name].clone()
+    flat = tensors[name].view(-1)
+    flat[0] = flat[0] * 2 if tensors[name].dtype == torch.float32 else flat[0] + delta
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda t: _bump(t, "attention_norm.weight"), "differ"),            # a weight word
+    (lambda t: _bump(t, "experts.3.w2.weight_scale"), "down_scales"),  # an expert's scale word
+    (lambda t: _bump(t, "experts.0.w1.weight"), "up_codes"),            # an expert's codes
+    (lambda t: _bump(t, "attention.wq.qscale_weight"), "weight_scale"),  # a scale plane
+    # A GDP matrix with a scale: the design would give its Use mxfp8_stored_v1, the artifact declares Q8.
+    (lambda t: t.__setitem__("layers.0.attention.wq.qscale_weight", torch.ones(64, 2)), "scaled matrix"),
+    (lambda t: t.__setitem__("layers.0.unused_probe.weight", torch.zeros(4, dtype=torch.bfloat16)),
+     "not in the artifact"),
+])
+def test_the_independent_verifier_refuses_what_differs(tmp_path, change, message):
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path)
+    _rewrite(tmp_path / "source", change)
+    with pytest.raises(AssertionError, match=message):
+        verify(tmp_path / "source", out)
