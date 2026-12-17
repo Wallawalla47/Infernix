@@ -1093,8 +1093,22 @@ def inkling2_mini_dflash2_nvfp4_mlp(model, recipe, sources):
     _dflash2_nvfp4_mlp(model, recipe)
 
 
+def mistral5_nano(model, recipe, sources):
+    """mistralai/NemoChonk-Nano-95B-A7B-Preview as one artifact (docs/maintainer/mistral5_nano-design.md §6): the
+    checkpoint's words throughout (BF16 dense weights, F32 biases, MXFP4 routed experts exact in
+    mxfp4_expert_rg16_v1), each projection's Use declaring the load-time forms the weight sets choose from (the
+    scaled matrices MXFP8 with their stored scales, the D4(b) matrices and the head Q8), so the default 8-bit load,
+    Mistral's served set and the exact weights all come from the same bytes."""
+    from .mistral5 import ARCHITECTURE, assign_text
+
+    if model.config.get("architectures") != [ARCHITECTURE]:
+        raise ValueError("this official recipe requires Mistral 5 mathematics")
+    assign_text(model, recipe, sources["base"])
+
+
 RECIPES = {
     "inkling2_mini": inkling2_mini,
+    "mistral5_nano": mistral5_nano,
     "inkling2_mini_dflash2": inkling2_mini_dflash2,
     "inkling2_mini_dflash2_nvfp4_mlp": inkling2_mini_dflash2_nvfp4_mlp,
     "qwen3_6_27b": qwen3_6_27b,

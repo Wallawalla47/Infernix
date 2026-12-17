@@ -397,6 +397,10 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
+**Status 2026-12-17:** the text component converts (`python -m tools.convert --model <checkpoint> --recipe
+mistral5_nano`): 904 weight objects (57.91 GB), 457 Uses (104 MXFP8, 217 Q8, 136 as stored) and 104 BF16 scale planes
+(77.1 MB) on the downloaded checkpoint. The MTP drafting forms, vision tower, proposal head and screens are not built yet.
+
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when
   it exists.

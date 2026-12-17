@@ -24,8 +24,9 @@ from tools.artifact.codecs.mxfp4_expert import (
 )
 from tools.artifact.layouts import mxfp4_expert_geometry
 
-from .methods import PrepareRequest, PreparedMethod
-from .sources.safetensors import SafetensorsSource
+from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod
+from .model import Model, Parameter
+from .sources.safetensors import SafetensorsSource, tensor_source
 
 ARCHITECTURE = "Mistral5ForCausalLM"
 PARAMS = "params.json"
@@ -361,3 +362,100 @@ def import_mxfp4_bank(request: PrepareRequest) -> PreparedMethod:
             output.write_bytes(first * geometry.record_stride, part)
 
     return request.job(produce=produce)
+
+
+# ---------------------------------------------------------------------------- the logical model
+
+
+def tekken_domain(tekken: bytes, params: Mapping) -> tuple[int, int]:
+    """(public token count, special token count) of tekken.json, which must give the model's vocabulary."""
+    config = json.loads(tekken).get("config", {})
+    vocab, specials = config.get("default_vocab_size"), config.get("default_num_special_tokens")
+    if vocab != params["vocab_size"] or type(specials) is not int or not 0 < specials < vocab:
+        raise ValueError(f"{TOKENIZER}: {vocab} tokens with {specials} specials; the model has {params['vocab_size']} rows")
+    return vocab, specials
+
+
+def expert_shape(params: Mapping) -> tuple[int, int, int]:
+    moe = params["moe"]
+    return moe["num_experts"], moe["expert_latent_dim"], moe["expert_hidden_dim"]
+
+
+def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",)) -> Model:
+    """The logical text model of a consolidated Mistral 5 checkpoint (``params.json``, ``tekken.json``, shards).
+    The MTP drafter and the vision tower are later components (design §6.1)."""
+
+    if tuple(components) != ("text",):
+        raise ValueError("Mistral 5: only the text component converts so far (mtp and vision are not built yet)")
+    root = Path(base.root)
+    params = read_params(root)
+    config = text_config(params)
+    tekken = (root / TOKENIZER).read_bytes()
+    vocab, specials = tekken_domain(tekken, params)
+    resource = f"resource/text/{TOKENIZER}"
+    records = {"text": {"config": config, "resources": {TOKENIZER: resource}}}
+    model = Model(records, resources={resource: tekken}, token_count=vocab, special_token_ids=tuple(range(specials)))
+    entries, groups = text_entries(params)
+    for entry in entries:
+        info = base.describe(entry.tensor)
+        if tuple(info.shape) != entry.shape or info.dtype != entry.dtype:
+            raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(entry.shape)}, got {info.dtype} "
+                             f"{list(info.shape)}")
+        model.add(Parameter(entry.name, entry.shape, tensor_source(base, entry.tensor, entry.shape), None,
+                            entry.inputs, "fp32" if entry.dtype == "F32" else "bf16", residency="text"))
+    shape = expert_shape(params)
+    for block in validate_params(params):
+        if block.ffn != "moe":
+            continue
+        prefix = f"layers.{block.ffn_position}.experts."
+        name = f"text/blocks/{block.index}/moe/experts"
+        bank = Mxfp4ExpertBank(shape, f"{base.path}:{prefix}*", base, prefix)
+        model.add(Parameter(name, shape, bank, None, (f"text/blocks/{block.index}/moe/latent_input",),
+                            "mxfp4_e2m1_g32_e8m0", residency="text"))
+    model.packing_groups = groups
+    return model
+
+
+# ---------------------------------------------------------------------------- recipe helpers
+
+# The D4(b) set: unscaled dense matrices the default weight set takes to Q8 at load (design §6.1).
+_Q8_AT_LOAD = ("/gdp/query", "/gdp/key", "/gdp/value", "/gdp/gate", "/gdp/output", "/moe/latent_down",
+               "/moe/latent_up")
+
+
+def scale_plane(store: SafetensorsSource, name: str, shape: tuple[int, int]) -> AuxiliaryValue:
+    """A checkpoint-scaled matrix's ``qscale_weight`` (F32 powers of two, one a 32 of a row) as its exact BF16
+    ``weight_scale`` plane, refusing a scale that is not a positive power of two whose UE8M0 word lies in [3, 246]."""
+    info = store.describe(name)
+    if info.dtype != "F32" or tuple(info.shape) != shape:
+        raise ValueError(f"{name}: expected F32 {list(shape)}, got {info.dtype} {list(info.shape)}")
+    bits = store.read_flat(name).contiguous().view(torch.int32)
+    exponent = (bits >> 23) & 0xFF
+    if bool(((bits & 0x807FFFFF) != 0).any()) or bool(((exponent < 3) | (exponent > 246)).any()):
+        raise ValueError(f"{name}: every scale must be a positive power of two 2^(e-127) with e in [3, 246]")
+    words = (bits >> 16).to(torch.int16)  # exact: the low 16 bits of a power of two are zero
+    return AuxiliaryValue("bf16", shape, words.numpy().tobytes())
+
+
+def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
+    """The text component of recipe mistral5_nano: every tensor stored as the checkpoint holds it, the routed
+    experts exact in mxfp4_expert_rg16_v1, and each projection's Use declaring what the weight sets may do at load
+    (design §6.1-6.3): scaled matrices MXFP8 with their own scales (A8 permitted, as the reference serves them), the
+    D4(b) matrices and the head Q8, the rest BF16 as stored."""
+    entries, _ = text_entries(model.config["params"])
+    for entry in entries:
+        name = entry.name
+        for source_input in entry.inputs:
+            if entry.qscale:
+                plane = scale_plane(base, entry.qscale, (entry.shape[0], entry.shape[1] // 32))
+                recipe.use(name, source_input, activation_policy="AllowA8", load_forms=["mxfp8_stored_v1"],
+                           auxiliaries={"weight_scale": plane})
+            elif name == "text/output_head" or name.endswith(_Q8_AT_LOAD):
+                recipe.use(name, source_input, activation_policy="A16Only", load_forms=["q8_g32_canonical_v1"])
+            else:
+                recipe.use(name, source_input, activation_policy="A16Only")
+    for name, parameter in model.parameters.items():
+        if isinstance(parameter.source, Mxfp4ExpertBank):
+            recipe.assign(name, format="mxfp4_e2m1_g32_e8m0", layout="mxfp4_expert_rg16_v1",
+                          method=import_mxfp4_bank, activation_policy="AllowA8")
+            recipe.group(name, shape=parameter.shape)

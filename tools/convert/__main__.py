@@ -17,7 +17,7 @@ from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
-from . import dspine, inkling2_loop, qwen4
+from . import dspine, inkling2_loop, mistral5, qwen4
 from .screen import add_screen_heads
 from .qwen3_5 import build_model
 from .recipe import Recipe
@@ -276,6 +276,13 @@ def main(argv=None):
                 raise ValueError("a DSpineDraftModel checkpoint converts with --components dspine and no other options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         is_qwen4 = qwen4.is_qwen4(base.config)
+        # Mistral 5 (a consolidated Mistral checkpoint: params.json, tekken.json) converts its text component only
+        # so far: no companion, GGUF, graft, proposal, screen, n-gram or resource options.
+        model_root = Path(args.model) if Path(args.model).is_dir() else Path(args.model).parent
+        is_mistral5 = mistral5.is_mistral5(model_root)
+        if is_mistral5 and (components != ("text",) or graft_paths or args.gguf or args.mmproj or args.proposal or
+                            args.screen_heads or args.ngram_out or args.ngram_reuse or overrides or refreshed):
+            raise ValueError("a Mistral 5 checkpoint converts with --components text and no other options so far")
         companion = "text" not in components and components != ("dspine",)
         if graft_paths and (is_qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
@@ -318,6 +325,8 @@ def main(argv=None):
             if not dspine.is_dspine(base.config):
                 raise ValueError("--components dspine converts a DSpineDraftModel checkpoint (--model)")
             model = dspine.build_model(base)
+        elif is_mistral5:
+            model = mistral5.build_model(base, components=components)
         elif inkling and companion:
             model = inkling2_loop.build_dflash2_companion(base, sources["dflash2"])
         elif inkling:
