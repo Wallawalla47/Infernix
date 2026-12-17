@@ -682,6 +682,19 @@ private:
             case AVCOL_SPC_SMPTE170M: matrix = SWS_CS_ITU601; break;
             case AVCOL_SPC_SMPTE240M: matrix = SWS_CS_SMPTE240M; break;
             case AVCOL_SPC_BT2020_NCL: matrix = SWS_CS_BT2020; break;
+            // A named matrix the converter has no coefficients for (constant luminance, YCgCo, ICtCp, derived): its
+            // samples converted as BT.601 would be the wrong colors, so the media is refused (DR-285).
+            case AVCOL_SPC_BT2020_CL:
+            case AVCOL_SPC_SMPTE2085:
+            case AVCOL_SPC_CHROMA_DERIVED_NCL:
+            case AVCOL_SPC_CHROMA_DERIVED_CL:
+            case AVCOL_SPC_ICTCP:
+            case AVCOL_SPC_YCGCO:
+                throw Error(ErrorKind::InvalidInput, std::string("media color matrix ") +
+                                                         (av_color_space_name(frame->colorspace) != nullptr
+                                                              ? av_color_space_name(frame->colorspace)
+                                                              : "unknown") +
+                                                         " is not supported");
             default: break;
         }
         // The cached context keeps what the previous frame set, so every frame starts from the defaults of a fresh
@@ -708,8 +721,14 @@ private:
         if (matrix >= 0) { inverse_table = const_cast<int*>(sws_getCoefficients(matrix)); }
         if (frame->color_range == AVCOL_RANGE_JPEG) { source_range = 1; }
         if (frame->color_range == AVCOL_RANGE_MPEG) { source_range = 0; }
-        sws_setColorspaceDetails(sws_, inverse_table, source_range, table, destination_range, brightness, contrast,
-                                 saturation);
+        const bool tagged = matrix >= 0 || frame->color_range == AVCOL_RANGE_JPEG || frame->color_range == AVCOL_RANGE_MPEG;
+        // A frame's tags the converter refused would convert it with the defaults instead (DR-285); an untagged frame
+        // keeps the defaults it had either way.
+        if (sws_setColorspaceDetails(sws_, inverse_table, source_range, table, destination_range, brightness, contrast,
+                                     saturation) < 0 &&
+            tagged) {
+            throw std::runtime_error("failed to set the media frame's color matrix and range");
+        }
     }
 
     // Every constructor failure and the destructor end here. A custom AVIOContext's buffer stays
@@ -759,6 +778,31 @@ private:
 
 // The stream's orientation as an EXIF value (1-8): the display matrix's rotation and reflection (an MP4 flip is a
 // matrix with a negative determinant, not a rotation; candidates RX-288), else the legacy "rotate" tag.
+// A display matrix's orientation as an EXIF value, or `fallback` for a degenerate matrix. A rotation that is not a
+// quarter turn (within 2 degrees) cannot be shown by a right-angle transform: the media is refused rather than shown
+// in its stored orientation (DR-700).
+int matrix_orientation(const std::int32_t* matrix, int fallback) {
+    // The matrix maps a stored point (x, y) to a = m[0], b = m[1], c = m[3], d = m[4]: x' = a x + c y, y' = b x + d y
+    // (y down). A negative determinant is a reflection: the horizontal flip is undone first, and the rest is the
+    // clockwise rotation theta.
+    const double a = matrix[0], b = matrix[1], c = matrix[3], d = matrix[4];
+    const double determinant = a * d - b * c;
+    if (determinant == 0.0 || !std::isfinite(determinant)) { return fallback; }
+    const bool reflected = determinant < 0.0;
+    const double theta   = reflected ? std::atan2(-b, -a) : std::atan2(b, a);
+    double degrees       = theta * 180.0 / 3.14159265358979323846;
+    if (degrees < 0.0) { degrees += 360.0; }
+    const int quarter = static_cast<int>(round_half_even(degrees / 90.0)) % 4;
+    if (std::fabs(degrees - 90.0 * round_half_even(degrees / 90.0)) > 2.0) {
+        throw Error(ErrorKind::InvalidInput, "media display rotation of " + std::to_string(std::lround(degrees)) +
+                                                 " degrees is not supported (only quarter turns)");
+    }
+    //                          theta: 0  90  180 270
+    constexpr int kRotation[4]   = {1, 6, 3, 8};
+    constexpr int kReflection[4] = {2, 7, 4, 5};
+    return reflected ? kReflection[quarter] : kRotation[quarter];
+}
+
 int orientation_of(const AVStream* stream) {
     int orientation              = 1;
     const AVDictionaryEntry* tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
@@ -768,29 +812,25 @@ int orientation_of(const AVStream* stream) {
         if (rotation == 89 || rotation == 91) { rotation = 90; }
         if (rotation == 179 || rotation == 181) { rotation = 180; }
         if (rotation == 269 || rotation == 271) { rotation = 270; }
+        if (rotation % 90 != 0 && rotation != 1 && rotation != 359) {
+            throw Error(ErrorKind::InvalidInput, "media display rotation of " + std::to_string(rotation) +
+                                                     " degrees is not supported (only quarter turns)");
+        }
         orientation = rotation == 90 ? 6 : rotation == 180 ? 3 : rotation == 270 ? 8 : 1;
     }
     const AVPacketSideData* side =
         av_packet_side_data_get(stream->codecpar->coded_side_data,
                                 stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
     if (side == nullptr || side->size < 9 * sizeof(std::int32_t)) { return orientation; }
-    // The matrix maps a stored point (x, y) to a = m[0], b = m[1], c = m[3], d = m[4]: x' = a x + c y, y' = b x + d y
-    // (y down). A negative determinant is a reflection: the horizontal flip is undone first, and the rest is the
-    // clockwise rotation theta.
-    const std::int32_t* matrix = reinterpret_cast<const std::int32_t*>(side->data);
-    const double a = matrix[0], b = matrix[1], c = matrix[3], d = matrix[4];
-    const double determinant = a * d - b * c;
-    if (determinant == 0.0 || !std::isfinite(determinant)) { return orientation; }
-    const bool reflected = determinant < 0.0;
-    const double theta   = reflected ? std::atan2(-b, -a) : std::atan2(b, a);
-    double degrees       = theta * 180.0 / 3.14159265358979323846;
-    if (degrees < 0.0) { degrees += 360.0; }
-    const int quarter = static_cast<int>(round_half_even(degrees / 90.0)) % 4;
-    if (std::fabs(degrees - 90.0 * round_half_even(degrees / 90.0)) > 2.0) { return orientation; }
-    //                          theta: 0  90  180 270
-    constexpr int kRotation[4]   = {1, 6, 3, 8};
-    constexpr int kReflection[4] = {2, 7, 4, 5};
-    return reflected ? kReflection[quarter] : kRotation[quarter];
+    return matrix_orientation(reinterpret_cast<const std::int32_t*>(side->data), orientation);
+}
+
+// A decoded frame's orientation: its own display matrix (an H.264 display-orientation SEI, exported on the frame and
+// not the stream, DR-834) where it has one, else the stream's.
+int frame_orientation(const AVFrame* frame, int stream_orientation) {
+    const AVFrameSideData* side = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
+    if (side == nullptr || side->size < 9 * sizeof(std::int32_t)) { return stream_orientation; }
+    return matrix_orientation(reinterpret_cast<const std::int32_t*>(side->data), stream_orientation);
 }
 
 // A still image's orientation on the FFmpeg path: a PNG's from its eXIf chunk (FFmpeg reports it on the decoded frame,
@@ -938,7 +978,9 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
             throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
         }
         if (wanted < plan.indices.size() && index == plan.indices[wanted]) {
-            const ImageInfo info = decoder.oriented_size(frame, plan.orientation);
+            // The frame's own display matrix where it has one (DR-834): its size, budget and pixels all follow it.
+            const int orientation = frame_orientation(frame, plan.orientation);
+            const ImageInfo info  = decoder.oriented_size(frame, orientation);
             const std::uint64_t pixels =
                 static_cast<std::uint64_t>(info.width) * static_cast<std::uint64_t>(info.height);
             if (retained_pixels > policy.max_decoded_video_pixels ||
@@ -960,7 +1002,7 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
             const double seconds = stamped ? static_cast<double>(pts - origin) * decoder.time_base_seconds() : 0.0;
             if (!stamped || (!times.empty() && seconds < times.back())) { real_times = false; }
             times.push_back(seconds);
-            retain(decoder, frame, plan.orientation);
+            retain(decoder, frame, orientation);
             ++wanted;
         }
         // An estimated count is verified against the real one: the scan continues past the last wanted frame to the end

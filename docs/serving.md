@@ -882,7 +882,8 @@ are then incomplete JSON) and closes with the terminal status; it stays out of t
 and of stored history. Each protocol renders the steps in its own events (below). Free tool output
 (`tool_constraints:"auto"` without a constraint that applies) still publishes its calls whole in the
 terminal event sequence, since a malformed region there reverts to text.
-Assistant continuation may finish a partial call; a prefix containing a completed call, or ending with
+Assistant continuation may finish a partial call; a prefix containing a completed call (in its text,
+or as a structured call on the final assistant message), or ending with
 closing lines on which the output could end the call, is rejected (a quoted call's closing lines and
 their newline leave it open). The call such a prefix began streams from its start, prefix included.
 
@@ -1247,7 +1248,10 @@ user or tool message is a PDF document, read as described in
 Decoded media is shown as a viewer shows it. A video's pictures take the display matrix's rotation and
 reflection (a horizontally mirrored MP4 is mirrored, not turned 180 degrees), are stretched to the sample aspect
 ratio (an anamorphic 2:1 clip is twice as wide as it is coded), and convert from YUV with the matrix and range the
-stream is tagged with (BT.709, SMPTE 170M and so on; untagged is BT.601 as FFmpeg's converter does). A video's
+stream is tagged with (BT.709, SMPTE 170M and so on; untagged is BT.601 as FFmpeg's converter does). A frame's own
+display matrix (an H.264 display-orientation message) takes precedence over the stream's. Media whose display
+rotation is not a quarter turn, or whose tagged color matrix the converter cannot apply (BT.2020 constant luminance,
+YCgCo, ICtCp, chroma-derived), is refused as invalid media rather than shown unrotated or in the wrong colors. A video's
 timestamps in the prompt are the sampled frames' presentation times from the container (a variable-rate clip keeps
 its gaps), counted from its first frame, with frame index over the nominal rate only where the container has no
 usable time. A Matroska or WebM clip that stores no frame count is sampled on the frames the decoder delivers, not
@@ -1533,7 +1537,10 @@ carries en `encrypted_content` equal to its raw `reasoning_text`. This field is 
 **encrypted** and provides no confidentiality.
 
 Ordinary model/string stops produce `completed`. Output-token or context-capacity exhaustion
-produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`. Errors accepted after
+produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`, the protocol's only
+reason for running out of room: a hosted `tool_search` continuation whose prompt no longer fits the
+context reports it too, and there a larger `max_output_tokens` does not help (shorten the history or
+serve a longer `--max-context`). Errors accepted after
 an SSE response has started produce `response.failed`; validation and preparation errors remain
 normal HTTP error responses, except a streamed request's prompt over the context limit, which
 fails inside its stream after `response.created` and `response.in_progress`, as described with
@@ -1719,11 +1726,15 @@ definition. `tool_choice` may name a tool the history defines and may not force 
 A server tool search does not offer a deferred tool a message already showed, and it loads a
 redefined tool as its newer definition; a recorded search result resolves its `tool_reference`s
 against the definitions in force where it stands in the history.
-With a `tool_addition` in the messages, every top-level tool may be deferred. `cache_control` on a
+With a `tool_addition` in the messages, every top-level tool may be deferred; with none listed, the
+tools the history shows at its end are listed in the tool section as their final versions (their
+messages keep no copy of that version, while an earlier version stays where it was in force, so
+an earlier call reads against the definition it was made with). `cache_control` on a
 tool block (or its definition, not both) is a breakpoint after the System message. Refused:
 `tool_reference_unresolved` for a name in neither `tools` nor an earlier definition,
 `tool_name_conflict` for a definition under a server tool's name, `mcp_servers_not_supported` for
-MCP references and toolsets, `invalid_cache_control` for a deferred definition with a breakpoint.
+MCP references and toolsets, `invalid_cache_control` for a deferred definition with a breakpoint and
+for tool blocks of one System message whose breakpoints set different TTLs (they mark one boundary).
 Turn-scoped messages (`clear_at`) are not interpreted. A final Assistant message
 is an Assistant prefill: generation continues its existing text instead of opening another turn.
 Assistant prefill cannot contain media and cannot start with Thinking enabled; a turn cut by the
@@ -1925,7 +1936,9 @@ by blank lines); `<search_result>` with its `<source>` and `<title>`, then its b
 pinned release; `build_native.bat` and the Dockerfile use it). A build without it refuses PDF
 documents (`documents_not_supported`). One that needs a password or an unsupported security handler
 is refused (`pdf_encrypted`), and bytes PDFium cannot open are `invalid_pdf`. Each page's text comes
-from its text layer. With `--vision`, each page is also rendered and enters the prompt as an image,
+from its text layer, followed by the values of its filled text, combo-box and list-box form fields
+(one a line). With `--vision`, each page is also rendered, its form fields drawn as a viewer draws
+them, and enters the prompt as an image,
 sized to the processor's 32-pixel grid so it is not resized again: at most 1,024 vision tokens a page
 (about a million pixels), out of a budget of `min(32768, --max-context / 4)` tokens that the
 request's PDFs spend in request order, less 1,024 for each image or video before them, so a page's
@@ -2114,7 +2127,9 @@ Declare one `tool_search` tool. Without `execution`, or with `"execution":"serve
 hosted: the tool's description lists what can be loaded, each namespace that has deferred members
 (with the namespace description) and each top-level deferred function or custom tool (with its
 description), and the model passes the names in `paths`. Infernix loads the named namespaces'
-deferred members and the named functions; unknown names load nothing. The response shows
+deferred members and the named functions; unknown names load nothing. A top-level deferred tool
+and a namespace with deferred members may not share a name, since one path would load both
+(`duplicate_tool_name`). The response shows
 
 ```json
 {"id": "tsc_…", "type": "tool_search_call", "execution": "server", "call_id": null,
@@ -2142,10 +2157,15 @@ definition with `strict:true` keeps its schema numbers exactly or is refused
 (`unsupported_json_schema`), as a strict tool in `tools` is.
 
 `defer_loading:true` needs a `tool_search` tool (`tool_search_required`), and a request declares at
-most one. Hosted `tool_search_call`/`tool_search_output` Items without `call_id` pair in order. A
-Response stored for `previous_response_id` keeps its searches' results as history. The namespace of
-a namespaced tool that only a client `tool_search_output` declared is restored on output only while
-the request still carries that Item; afterwards its calls show the flattened `namespace__name`.
+most one. Hosted `tool_search_call`/`tool_search_output` Items without `call_id` pair in order; a
+client `tool_search_output` names its call's `call_id`, and an output pairs only with a call of
+the same `execution` (`invalid_tool_history` otherwise). A
+Response stored for `previous_response_id` keeps its searches' results as history, and the wire
+identity of every tool it declared or loaded (`tools`, `additional_tools`, a `tool_search_output`):
+a later Response that does not redeclare such a tool still returns its calls as that tool's Item
+type (`custom_tool_call` with its raw input, or `function_call`) in its namespace. A result Item must
+be of its call's kind (`custom_tool_call_output` for a custom call, `function_call_output` for a
+function call), with or without `name` (`invalid_tool_history`).
 
 ## Decisions
 
@@ -2794,7 +2814,8 @@ would make the series cardinality unbounded.
 | `session_stats` | the console statistics panel's figures as numbers, also without a terminal: `completed`, `failed`, `cancelled`, `rejected`, the model `drafter` (`null` until one drafted), `ngram_enabled`, `recent_window` (10), and two rows, `session` (every completed request) and `recent` (the last ten). Each row has `requests`, mean `ttft_s`, `prompt_tokens`, `cached_tokens` and `cache_hit_rate`, `prefill_tokens`, `prefill_s` and `prefill_tok_s`, `decode_tokens`, `decode_s`, `decode_tok_s` (aggregate) and `batch`, the model drafter's `rounds` (its drafted rounds), `drafted`, `accepted`, `acceptance` and `accepted_per_round` (accepted drafts a drafted round, the target's own token not counted), the n-gram drafter's `ngram_drafted`, `ngram_accepted`, `ngram_acceptance` and `ngram_rounds`, the archive's `archive_drafted`, `archive_accepted` and `archive_acceptance`, and the VRAM expert cache's `expert_lookups`, `expert_hits` and `expert_hit_rate`; a ratio or rate is `null` while its denominator is zero. The [launcher](launcher.md)'s dashboard shows them |
 
 Each request row carries its id, completion time in Unix seconds, `label` (the request's
-`X-Infernix-Request-Label`, or `null` without one), protocol, finish reason, token counts, cache
+`X-Infernix-Request-Label`, or `null` without one), `proxy_id` (its `X-Infernix-Proxy-Id`, the
+[launcher](launcher.md)'s own id for a request it relays, or `null`), protocol, finish reason, token counts, cache
 reuse, TTFT/prompt/decode milliseconds, total seconds, speculative draft and accept counts, and the
 Qwen3.8-Flash-Next expert-cache lookups. A prompt call that prefills several requests together (`--prefill-groups on`)
 counts in full in each one's `prompt_ms` (each waited that long), so the session rows' `prefill_s` counts that call
@@ -2816,6 +2837,7 @@ entry is:
 |---|---|
 | `id` | the server request id (the `id` of its row in `requests` once it ends) |
 | `label` | its `X-Infernix-Request-Label`, or `null` |
+| `proxy_id` | its `X-Infernix-Proxy-Id` (one header of 1-128 letters, digits, `.`, `_`, `:` or `-`), or `null` |
 | `protocol` | as in `requests` (`openai_chat_completions`, `openai_responses`, `anthropic_messages`, `decide`) |
 | `phase` | `queued` until the Engine admits it, `prefill` until its first output token, then `decode` |
 | `prompt_tokens` | its prompt's tokens |
@@ -2862,8 +2884,9 @@ The [launcher](launcher.md)'s dashboard draws `memory` as one bar per member, wi
 taken out of the free space.
 
 The route follows the server's API-key authentication. The document contains no prompt, completion,
-tool argument, key, or client address, and no header value but the client's own request label
-(`X-Infernix-Request-Label`, accepted only as printable ASCII of at most 128 bytes). `requests` is a
+tool argument, key, or client address, and no header values but the client's own request label
+(`X-Infernix-Request-Label`, accepted only as printable ASCII of at most 128 bytes) and the launcher's
+`X-Infernix-Proxy-Id` (an identifier of at most 128 bytes). `requests` is a
 bounded window, not a durable log; use `--request-log-jsonl` when every request must be retained.
 
 ### Request monitor
@@ -3035,7 +3058,9 @@ or `null` for unconstrained requests. Preparation failures and execution errors 
 rejection/error records rather than successful constraint outcomes.
 
 `request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `prefill`, `decode`, and `total`
-as full-precision JSON numbers, and two figures of what the client saw after its first token:
+as full-precision JSON numbers; `prepare_first_output`, the preparation before the first output (for a
+response that continued after a server-side tool, the generations' up to and including the one that
+emitted it; otherwise `prepare`); and two figures of what the client saw after its first token:
 `output_pause_max`, the longest wall time between two successive output commits (a speculative round
 commits several tokens at once, so the gap runs commit to commit; a preemption's pause counts; a
 response that continued after a server-side tool takes its longest generation's), and
@@ -3264,6 +3289,8 @@ overloaded, as generation requests are. The absolute
 waiting, and returns HTTP 503 with code `request_queue_timeout` and the same `Retry-After` if admission
 does not occur in time; a Messages or Responses streaming request still queued 5 s after it was queued
 has started its stream by then and gets the timeout as the stream's error event instead.
+A `/v1/decide` request has one such deadline: its evidence reads and every question's preparation and
+admission end by it, rather than each starting a window of its own.
 Once admitted, a request may pause for resource pressure without restarting this initial-admission
 deadline. Fresh requests enter in FIFO order with a bounded bypass allowance when an earlier request
 cannot fit; `/v1/decide` questions enter ahead of the waiting requests that are not questions, within the

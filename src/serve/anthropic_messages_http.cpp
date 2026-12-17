@@ -188,7 +188,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                 .output_tokens_explicit = request.output_tokens_explicit,
                                 .label                  = request_label(req),
                                 .client_request_id      = client_header_id(req, "x-request-id"),
-                                .session_id             = client_header_id(req, "x-session-id")};
+                                .session_id             = client_header_id(req, "x-session-id"),
+                                .proxy_id               = client_header_id(req, "x-infernix-proxy-id")};
     const GenerationConsumerMode consumer_mode =
         request.stream ? GenerationConsumerMode::Streaming : GenerationConsumerMode::Aggregate;
     PreparedRequest prepared;
@@ -266,12 +267,15 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         lifecycle->done(totals);
         if (totals.finish_reason == infernix::FinishReason::Cancelled) {
             // A message cannot carry a cancelled generation (the client left, or the server is stopping): the
-            // cancellation error the server gives elsewhere, not a render failure counted as internal.
+            // cancellation error the server gives elsewhere, not a render failure counted as internal. A cancellation
+            // while the server is stopping is the server's (DR-071): a 503, and no client transport failure.
+            const bool client_left = !stop_requested_.load();
             ApiError error;
-            error.status  = 499;
-            error.type    = "request_cancelled";
-            error.code    = "client_disconnected";
-            error.message = "the request was cancelled before it finished";
+            error.status  = client_left ? 499 : 503;
+            error.type    = client_left ? "request_cancelled" : "api_error";
+            error.code    = client_left ? "client_disconnected" : "server_stopping";
+            error.message = client_left ? "the request was cancelled before it finished"
+                                        : "the server stopped before the request finished";
             write_anthropic_error(res, error, request_id);
             return;
         }
@@ -381,7 +385,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 }
 
                 const GenerationOutcome totals = state->totals();
-                if (!record_stream_generation(*lifecycle, totals, stream->cancelled)) { return false; }
+                if (!record_stream_generation(*lifecycle, totals, stream->cancelled, stop_requested_.load())) { return false; }
                 std::vector<std::string> terminal;
                 try {
                     terminal = encoder->finish(state->final_segment(), totals, state->stop_reason);

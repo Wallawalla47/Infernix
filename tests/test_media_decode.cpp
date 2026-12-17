@@ -1386,6 +1386,32 @@ void test_png_cancellation() {
 
 } // namespace
 
+// DR-700, DR-285, DR-834: a display rotation that is no quarter turn and a color matrix the converter cannot apply are
+// refused, not shown unrotated or in the wrong colors; a frame-side H.264 orientation turns the frames as a stream-side
+// matrix does.
+void test_unrepresentable_media_and_frame_orientation() {
+    namespace md = infernix::media::decode;
+    const auto refused = [](std::string_view clip, const char* what) {
+        const auto bytes = decode_base64(clip);
+        try {
+            (void)md::decode_video(bytes, {}, 1.0, 1, 1);
+        } catch (const md::Error& error) {
+            if (error.kind() == md::ErrorKind::InvalidInput) { return; }
+            throw;
+        }
+        throw std::runtime_error(std::string(what) + " was decoded instead of refused");
+    };
+    refused(video_extra_fixtures::rotated_30_mp4, "a 30-degree display rotation");
+    refused(video_extra_fixtures::bt2020_cl_mkv, "a BT.2020 constant-luminance picture");
+    const auto turned = decode_base64(video_extra_fixtures::h264_frame_rotation_mp4);
+    const md::Video video = md::decode_video(turned, {}, 2.0, 1, 1);
+    const md::VideoInfo info = md::inspect_video(turned, {}, 2.0, 1, 1);
+    if (video.frames.empty() || video.frames[0].width != 32 || video.frames[0].height != 64 || video.width != 32 ||
+        video.height != 64 || info.width != 32 || info.height != 64) {
+        throw std::runtime_error("the frame-side 90-degree orientation of a 64x32 H.264 clip was not applied");
+    }
+}
+
 int main() {
     try {
         test_issue_20_unaligned_jpeg();
@@ -1431,6 +1457,7 @@ int main() {
         attempt("underestimated_frame_count", test_underestimated_frame_count);
         attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
         attempt("changing_resolution_budget", test_changing_resolution_budget);
+        attempt("unrepresentable_media_and_frame_orientation", test_unrepresentable_media_and_frame_orientation);
         if (failures != 0) { return 1; }
         std::cout << "ok\n";
         return 0;

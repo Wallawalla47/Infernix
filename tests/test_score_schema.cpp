@@ -593,9 +593,32 @@ void test_logits_cursor() {
     check(unselected.words.empty() && unselected.words.capacity() == 0, "no selection allocates nothing");
 }
 
+// DR-613: the host normalizer against an FP64 oracle that keeps the tail in the log domain. A token ahead of the rest
+// by 50 nats: the others hold 999 e^-50 ~ 1.9e-19 of the mass, below FP64's half ulp of 1, so log(1 + rest) gave 0
+// for it; its log-probability is -1.9e-19, a normal FP32 value.
+void test_log_normalizer() {
+    using infernix::models::log_normalizer;
+    std::vector<float> row(1000, 0.0F);
+    row[7]                      = 50.0F;
+    const auto norm             = log_normalizer(row);
+    const double rest           = 999.0 * std::exp(-50.0);
+    const auto winner           = static_cast<float>(norm.logprob(row[7]));
+    const auto expected_winner  = static_cast<float>(-rest);
+    check(winner != 0.0F && std::fabs(winner - expected_winner) <= 1e-6F * std::fabs(expected_winner),
+          "a near-certain token keeps its tiny log-probability (" + std::to_string(winner) + ")");
+    check(std::fabs(norm.logprob(row[0]) - (-50.0 - rest)) <= 1e-12, "another token's log-probability is exact");
+    // Ties: one occurrence of the maximum is the 1, the other joins the rest.
+    const std::vector<float> tie{3.0F, 3.0F};
+    check(std::fabs(log_normalizer(tie).logprob(3.0F) - std::log(0.5)) <= 1e-15, "two equal maxima share the mass");
+    // Masked rows add nothing.
+    const std::vector<float> masked{-std::numeric_limits<float>::infinity(), 1.0F};
+    check(log_normalizer(masked).logprob(1.0F) == 0.0, "a lone unmasked token is certain");
+}
+
 } // namespace
 
 int main() {
+    test_log_normalizer();
     test_parse();
     test_refusals();
     test_response();

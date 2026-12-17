@@ -306,6 +306,19 @@ void rule_cases(const Harness& h) {
         check(turn.content == "<|message_model|><|content_text|>hi<|end_message|>",
               "raw: content " + Json(turn.content).dump());
     }
+    { // DR-367: raw output keeps the thinking block's canonical count (the n-gram archive's), which split output counts.
+        const auto ids = cat({M, CT, h.encode("weigh it"), E, M, CX, h.encode("hi"), E, EOS});
+        ink::OutputSession split(h.settings(nullptr));
+        (void)Harness::run(split, ids, 2, false);
+        auto s       = h.settings(nullptr);
+        s.output.raw = true;
+        ink::OutputSession raw(std::move(s));
+        (void)Harness::run(raw, ids, 2, false);
+        check(split.reasoning_tokens() > 0 && split.canonical_reasoning_tokens() == split.reasoning_tokens() &&
+                  raw.reasoning_tokens() == 0 && raw.canonical_reasoning_tokens() == split.canonical_reasoning_tokens(),
+              "raw: canonical thinking count " + std::to_string(raw.canonical_reasoning_tokens()) + ", split " +
+                  std::to_string(split.canonical_reasoning_tokens()));
+    }
     { // A limit inside a call: its bytes are the turn's text.
         auto s = h.settings(Json::array({"f"}));
         ink::OutputSession session(std::move(s));

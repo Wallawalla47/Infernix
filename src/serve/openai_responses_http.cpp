@@ -35,6 +35,7 @@ struct PendingResponseStorage {
     std::vector<ChatTurn> input_turns;
     std::vector<Json> input_items;
     OpenAIResponseContext previous_context;
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity> tool_identities; // the request's, inherited included
     bool enabled = false;
 };
 
@@ -200,6 +201,7 @@ void commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage 
     stored.context           = terminal_context(std::move(pending.previous_context),
                                                 std::move(pending.input_turns), std::move(output_history));
     stored.preserve_thinking = preserve_thinking;
+    stored.tool_identities   = std::move(pending.tool_identities);
     store.put(std::move(stored));
 }
 
@@ -381,6 +383,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         request                   = parse_openai_responses_create_request(body, limits);
         request.prompt.model = resolve_openai_model(request.prompt.model, public_model_id_, options_.any_model_name);
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_);
+        inherit_tool_identities(request, resolved);
         resolved.generation.ngram_session = resolve_ngram_session(req, body, options_);
         if (request.store) {
             openai_responses_store_.check_input_capacity(resolved.parent, request.prompt.input_turns,
@@ -408,6 +411,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         .label                             = request_label(req),
         .client_request_id                 = client_header_id(req, "x-request-id"),
         .session_id                        = client_header_id(req, "x-session-id"),
+        .proxy_id                          = client_header_id(req, "x-infernix-proxy-id"),
     };
     PreparedRequest prepared;
     try {
@@ -522,6 +526,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         storage.input_turns      = std::move(request.prompt.input_turns);
         storage.input_items      = std::move(request.prompt.input_items);
         storage.previous_context = std::move(resolved.parent);
+        storage.tool_identities  = request.tool_identities;
         // A cancelled response (status "cancelled": the client left, or the server is stopping) is answered but not
         // kept: it would take store room and a later previous_response_id could chain onto a cut answer.
         storage.enabled = request.store && outcome.finish_reason != infernix::FinishReason::Cancelled;
@@ -570,6 +575,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         stream->storage.input_turns      = std::move(request.prompt.input_turns);
         stream->storage.input_items      = std::move(request.prompt.input_items);
         stream->storage.previous_context = std::move(resolved.parent);
+        stream->storage.tool_identities  = request.tool_identities;
         stream->storage.enabled          = request.store;
         // The searches read the request's tools while the encoder owns its copy.
         auto search_request              = std::make_shared<const OpenAIResponsesCreateRequest>(request);
@@ -628,7 +634,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 }
 
                 const GenerationOutcome outcome = stream->rounds.totals();
-                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled)) { return false; }
+                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled, stop_requested_.load())) { return false; }
                 std::optional<OpenAIResponsesStreamFinish> finished;
                 try {
                     const std::vector<OpenAIResponsesRound> all = stream->rounds.all();

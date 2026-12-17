@@ -12,6 +12,7 @@
 // owning bytes.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -188,10 +189,16 @@ struct ToolContractChange {
     std::optional<ToolDefinition> definition;
 };
 
+// The kind a wire protocol gave a call or its result where the protocol has several (OpenAI Responses: a function_call
+// or a custom_tool_call, a client- or server-executed tool search). Call-graph normalization requires a result's kind
+// to be its call's (DR-034, DR-164), and the Responses encoders show a stored call as its kind (DR-013).
+enum class ToolWireKind : std::uint8_t { Function, Custom, ClientSearch, HostedSearch };
+
 struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments_json;
+    std::optional<ToolWireKind> wire_kind; // unset: the protocol's one kind
 };
 
 using ToolChoiceMode = infernix::ToolChoiceMode;
@@ -205,6 +212,8 @@ struct ChatTurn {
     // Optional protocol assertion for a tool result. Call-graph normalization verifies it against
     // the function identified by tool_call_id before the Engine sees the history.
     std::optional<std::string> tool_result_name;
+    // The result's wire kind (ToolWireKind), verified against its call's the same way.
+    std::optional<ToolWireKind> tool_result_wire_kind;
     bool tool_result_is_error = false;
     std::string reasoning_content; // assistant thinking carried across turns (round-tripped to the
                                    // template)
@@ -292,6 +301,9 @@ struct GenerationRequest {
     // The client knows tools it does not declare (Anthropic Messages with a deferred tool and no
     // server tool search: Claude Code's MCP tools, listed by name only): infernix::PromptOptions::open_tool_names.
     bool open_tool_names = false;
+    // A /v1/decide decision's one deadline (DR-665): its evidence reads and each question's pending wait end by it, so
+    // they share the --pending-timeout-ms window instead of each taking its own. Unset: the request's own window.
+    std::optional<std::chrono::steady_clock::time_point> pending_deadline;
     std::size_t tool_name_max_length = kMaximumToolNameLength;
     ToolChoice tool_choice;
     std::vector<std::string> stop_strings;

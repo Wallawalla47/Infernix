@@ -1331,6 +1331,7 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
     // turn's body and its "<|im_end|>"; the header (its role word and newline) is prompt text.
     const auto bytes = [&](std::size_t i) { return impl_->tokenizer->decode_token_bytes(out.ids[i]); };
     const std::size_t count = out.ids.size();
+    std::size_t marked      = 0;
     for (std::size_t i = 0; i < count;) {
         if (bytes(i) != "<|im_start|>") {
             ++i;
@@ -1352,8 +1353,22 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
         // An assistant turn with no <|im_end|> is a generation prompt (nothing written yet), not output.
         if (role == "assistant" && end < count) {
             for (std::size_t k = body; k <= end; ++k) { out.generated[k] = 1; }
+            ++marked;
         }
         i = end + 1;
+    }
+    // Every assistant message is a closed turn, except a final one the continuation leaves open. A template whose turns
+    // are not ChatML's leaves some unfound: the mask then says nothing (DR-780).
+    std::size_t assistants = static_cast<std::size_t>(std::count_if(
+        messages.begin(), messages.end(),
+        [](const fi::ChatMessage& message) { return message.role == ChatRole::Assistant; }));
+    if (options.continuation == PromptContinuationMode::ContinueFinalAssistant && !messages.empty() &&
+        messages.back().role == ChatRole::Assistant) {
+        --assistants;
+    }
+    if (marked != assistants) {
+        out.generated.assign(out.ids.size(), 0);
+        out.generated_marked = false;
     }
     return out;
 }

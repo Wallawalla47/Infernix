@@ -2089,6 +2089,49 @@ int test_mid_conversation_tool_changes() {
                           redefined_prompt.options.withdrawn_tool_names.empty() &&
                           redefined_request.tool_contract_changes.empty(),
                       "a promoted redefinition listed the older definition");
+    // DR-195: with no listed tool, a tool redefined after a call keeps its earlier version where it was in force: only
+    // the copy of the listed (final) version gives way to the tool section.
+    {
+        const auto weather = [](const char* parameter) {
+            return Json{{"name", "get_weather"},
+                        {"description", "Weather"},
+                        {"input_schema", Json{{"type", "object"},
+                                              {"properties", Json{{parameter, Json{{"type", "string"}}}}}}}};
+        };
+        Json versions      = all_deferred;
+        versions["messages"] = Json::array(
+            {Json{{"role", "user"}, {"content", "Weather in Paris?"}},
+             Json{{"role", "system"}, {"content", Json::array({inline_addition(weather("city"))})}},
+             Json{{"role", "assistant"},
+                  {"content", Json::array({Json{{"type", "tool_use"}, {"id", "toolu_w1"}, {"name", "get_weather"},
+                                                {"input", Json{{"city", "Paris"}}}}})}},
+             Json{{"role", "user"},
+                  {"content", Json::array({Json{{"type", "tool_result"}, {"tool_use_id", "toolu_w1"}, {"content", "sun"}},
+                                           Json{{"type", "text"}, {"text", "And SW1A?"}}})}},
+             Json{{"role", "system"}, {"content", Json::array({inline_addition(weather("postcode"))})}}});
+        GenerationRequest parsed;
+        try {
+            parsed = parse(versions).generation;
+        } catch (const std::exception& error) {
+            std::cerr << "DR-195 case threw: " << error.what() << "\n";
+            return failures + 1;
+        }
+        const auto listed_weather = std::find_if(parsed.tools.begin(), parsed.tools.end(),
+                                                 [](const ToolDefinition& tool) { return tool.name == "get_weather"; });
+        failures += check(listed_weather != parsed.tools.end() && !listed_weather->deferred &&
+                              listed_weather->input_schema_json.find("postcode") != std::string::npos,
+                          "the redefined tool was not listed as its final version");
+        bool earlier_kept = false;
+        bool final_copied = false;
+        for (const ChatTurn& turn : parsed.messages) {
+            for (const ToolDefinition& loaded : turn.loaded_tools) {
+                earlier_kept = earlier_kept || loaded.input_schema_json.find("city") != std::string::npos;
+                final_copied = final_copied || loaded.input_schema_json.find("postcode") != std::string::npos;
+            }
+        }
+        failures += check(earlier_kept && !final_copied,
+                          "the earlier version in force at the historical call was dropped, or the listed one kept a copy");
+    }
     Json no_tools = body;
     no_tools.erase("tools");
     failures += check(prompt(parse(no_tools).generation).options.tool_jsons.size() == 1,
@@ -2123,6 +2166,31 @@ int test_mid_conversation_tool_changes() {
     body["messages"]                 = conversation(Json::array({inline_addition(cached_definition)}));
     failures += check(api_code([&] { (void)parse(body); }) == "invalid_cache_control",
                       "cache_control on both a tool_addition block and its definition was accepted");
+    // DR-260: two tool blocks of one system message mark its one boundary. Opposing TTLs are refused in either order
+    // (the later block's used to win); equal ones merge.
+    Json second_tool    = docs_tool;
+    second_tool["name"] = "mcp__claude_ai_Docs__read";
+    Json five_minutes   = inline_addition(second_tool);
+    five_minutes["cache_control"]["ttl"] = "5m";
+    for (const bool hour_first : {true, false}) {
+        body["messages"] = conversation(hour_first ? Json::array({inline_addition(docs_tool), five_minutes})
+                                                   : Json::array({five_minutes, inline_addition(docs_tool)}));
+        failures += check(api_code([&] { (void)parse(body); }) == "invalid_cache_control",
+                          "opposing cache_control TTLs on one system message's tool blocks were accepted");
+    }
+    body["messages"] = conversation(Json::array({inline_addition(docs_tool), inline_addition(second_tool)}));
+    {
+        GenerationRequest merged;
+        try {
+            merged = parse(body).generation;
+        } catch (const std::exception& error) {
+            std::cerr << "DR-260 merge case threw: " << error.what() << "\n";
+            return failures + 1;
+        }
+        failures += check(merged.messages.size() == 4 && merged.messages[1].cache_boundary_after &&
+                              merged.messages[1].cache_boundary_after->ttl == CacheBoundary::Ttl::OneHour,
+                          "equal cache_control TTLs on one system message's tool blocks did not merge");
+    }
 
     // 3. Removing a listed tool: the prompt keeps listing it, the contract drops it, a line says so; tool_choice may
     //    no longer force it.
@@ -2639,6 +2707,19 @@ int test_tool_search_effective_tools() {
                                             system_tool_message(tool_definition_addition(snow))});
     failures += check(api_code([&] { (void)parse(early_replay); }) == "tool_reference_not_found",
                       "a search result for a tool defined only later was accepted");
+    // DR-099: a recorded result after a tool_removal of that tool does not reload its declaration: the live search
+    // would not have offered it. Withdrawn after the result, it still replays.
+    const Json removal = system_tool_message(
+        Json{{"type", "tool_removal"}, {"tool", Json{{"type", "tool_reference"}, {"name", "get_tides"}}}});
+    failures += check(api_code([&] { (void)replay(removal, Json()); }) == "tool_reference_not_found",
+                      "a recorded search result reloaded a tool a system message had withdrawn");
+    try {
+        failures += check(loaded_description(replay(Json(), removal)) == "Tide tables for a harbour",
+                          "a recorded search result before a removal did not replay");
+    } catch (const std::exception& error) {
+        std::cerr << "DR-099 replay case threw: " << error.what() << "\n";
+        ++failures;
+    }
     return failures;
 }
 

@@ -100,7 +100,12 @@ private:
 
         void done(const GenerationOutcome& outcome);
         void failure(const RequestFailure& failure);
+        // A failure after the request's record (a terminal event or the transfer that did not reach the client):
+        // recorded once, so a release after an earlier response failure does not count it again.
         void response_failure(const RequestFailure& failure);
+        // The connection's release reported a transfer that did not complete: the request's failure while it has no
+        // record, else a response failure (DR-345: the terminal chunk's write can fail after the record).
+        void transport_failure(const RequestFailure& failure);
 
         [[nodiscard]] std::uint64_t request_id() const noexcept { return context_.id; }
 
@@ -116,6 +121,7 @@ private:
         HttpServer* owner_ = nullptr;
         RequestLogContext context_;
         std::atomic<State> state_{State::Pending};
+        std::atomic<bool> response_failed_{false};
     };
 
     [[nodiscard]] std::shared_ptr<RequestLifecycle> begin_request(RequestLogContext context);

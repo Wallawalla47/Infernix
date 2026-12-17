@@ -238,7 +238,8 @@ HttpServer::RequestLifecycle::RequestLifecycle(HttpServer& owner, RequestLogCont
                                  {.label             = context_.label,
                                   .protocol          = context_.protocol,
                                   .client_request_id = context_.client_request_id,
-                                  .session_id        = context_.session_id},
+                                  .session_id        = context_.session_id,
+                                  .proxy_id          = context_.proxy_id},
                                  context_.prompt_tokens, context_.started);
 }
 
@@ -262,7 +263,18 @@ void HttpServer::RequestLifecycle::failure(const RequestFailure& failure) {
 }
 
 void HttpServer::RequestLifecycle::response_failure(const RequestFailure& failure) {
+    if (response_failed_.exchange(true, std::memory_order_acq_rel)) { return; }
     owner_->record_response_failure(context_.id, failure);
+}
+
+void HttpServer::RequestLifecycle::transport_failure(const RequestFailure& failure) {
+    if (claim(State::Error)) {
+        owner_->record_request_failure(context_, failure);
+        owner_->live_requests_.end(context_.id);
+        return;
+    }
+    // A request that failed has its failure already; one that finished gets the transfer's failure beside its record.
+    if (state_.load(std::memory_order_acquire) == State::Done) { response_failure(failure); }
 }
 
 std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestLogContext context) {

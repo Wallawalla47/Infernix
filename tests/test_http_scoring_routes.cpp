@@ -6,7 +6,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -110,8 +112,10 @@ public:
 
     // The service's own selection (read_media_sources_once) over a read that refuses an empty source as
     // media_acquire::acquire_bytes does.
-    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()>) const override {
+    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()>,
+                               std::chrono::steady_clock::time_point deadline) const override {
         ++resolutions;
+        evidence_deadline = deadline;
         read_media_sources_once(parts, [this](const infernix::product::media_acquire::Source& source) {
             if (source.value.empty()) { throw std::invalid_argument("media source is empty"); }
             const std::string body = "image read " + std::to_string(resolutions);
@@ -122,6 +126,7 @@ public:
     PreparedRequest prepare(const GenerationRequest& request, GenerationConsumerMode mode,
                             infernix::GenerationObservationOptions observation,
                             std::function<bool()> cancelled) const override {
+        question_deadlines.push_back(request.pending_deadline);
         for (const ChatTurn& turn : request.messages) {
             for (const ContentPart& part : turn.content) {
                 if (part.kind == ContentKind::Image) { images.push_back(part.source); }
@@ -134,6 +139,8 @@ public:
 
     mutable int resolutions = 0;
     mutable std::vector<infernix::product::media_acquire::Source> images;
+    mutable std::chrono::steady_clock::time_point evidence_deadline{};
+    mutable std::vector<std::optional<std::chrono::steady_clock::time_point>> question_deadlines;
 };
 
 Json chat_body() {
@@ -237,6 +244,12 @@ void test_decide_reads_evidence_once() {
                source.value == "http://127.0.0.1:9/image.png";
     }
     check(same, "the questions did not all carry the one read of the image URL");
+    // DR-665: the evidence reads and every question's pending wait share the decision's one deadline.
+    bool one_deadline = backend.question_deadlines.size() == 3 && backend.evidence_deadline != std::chrono::steady_clock::time_point{};
+    for (const auto& deadline : backend.question_deadlines) {
+        one_deadline = one_deadline && deadline == backend.evidence_deadline;
+    }
+    check(one_deadline, "the decision's questions did not share its evidence deadline");
 }
 
 // RX-57's selection: the media parts whose sources name something are read, once each; a text part (whose source is

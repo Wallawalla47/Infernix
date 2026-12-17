@@ -1,6 +1,7 @@
 """Writes tests/fixtures/media/video_extra.h: tiny clips for tests/test_media_decode.cpp (defect-fix round DR-2026-12-16:
 DR-393 eight frames sampled to four, RX-588 a container duration below the real frame count, DR-473 a long audio track
-beside a short video, DR-598 a stream whose size changes).
+beside a short video, DR-598 a stream whose size changes, DR-700 a 30-degree display matrix, DR-285 a BT.2020
+constant-luminance tag, DR-834 an H.264 frame-side orientation).
 
 py -3.11 -I tests/fixtures/media/make_video_extra.py tests/fixtures/media/video_extra.h    (ffmpeg 8.1 on PATH)
 
@@ -52,6 +53,20 @@ def build(directory):
     run("-framerate", "1", "-f", "mjpeg", "-i", str(directory / "joined.mjpeg"), "-c:v", "copy", *BITEXACT,
         str(directory / "mixed.mp4"))
     out["mixed_resolution_mp4"] = (directory / "mixed.mp4").read_bytes()
+    # DR-700: a 64x32 clip whose display matrix turns it 30 degrees (no quarter turn).
+    run(*source("0x2060c0", "64x32", 1, 1), "-c:v", "ffv1", *BITEXACT, str(directory / "plain.mkv"))
+    run("-display_rotation:v:0", "30", "-i", str(directory / "plain.mkv"), "-c", "copy", *BITEXACT,
+        str(directory / "rotated30.mp4"))
+    out["rotated_30_mp4"] = (directory / "rotated30.mp4").read_bytes()
+    # DR-285: one 16x16 picture tagged BT.2020 constant luminance.
+    run(*source("0x2060c0", "16x16", 1, 1), "-vf", "format=yuv420p,setparams=colorspace=bt2020c:range=tv",
+        "-c:v", "ffv1", *BITEXACT, str(directory / "bt2020c.mkv"))
+    out["bt2020_cl_mkv"] = (directory / "bt2020c.mkv").read_bytes()
+    # DR-834: a 64x32 H.264 clip whose 90-degree orientation is only a display-orientation SEI on its frames (no
+    # container matrix).
+    run(*source("0x2060c0", "64x32", 2, 2), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-bsf:v", "h264_metadata=display_orientation=insert:rotate=90", *BITEXACT, str(directory / "sei.mp4"))
+    out["h264_frame_rotation_mp4"] = (directory / "sei.mp4").read_bytes()
     return out
 
 

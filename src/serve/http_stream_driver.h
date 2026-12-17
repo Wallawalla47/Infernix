@@ -66,15 +66,18 @@ bool end_failed_stream_generation(Lifecycle& lifecycle, Normalize&& normalize, I
 
 // Records the finished generation (`totals`, over every generation of the response; its finish reason is the last
 // one's) and whether the stream goes on to its terminal events. False when it ends here instead: the last generation
-// was cancelled, or the client left (a response failure after the request's record).
+// was cancelled, or the client left (a response failure after the request's record). The cause is carried, not read
+// from the socket (DR-071): a generation cancelled while the server is stopping (`server_stopping`, set before the
+// server stops its service) is the server's own, never a client transport failure; otherwise the client left.
 template <class Lifecycle>
 [[nodiscard]] bool record_stream_generation(Lifecycle& lifecycle, const GenerationOutcome& totals,
-                                            const std::atomic<bool>& cancelled) {
+                                            const std::atomic<bool>& cancelled, bool server_stopping) {
     lifecycle.done(totals);
-    if (totals.finish_reason != infernix::FinishReason::Cancelled && !cancelled.load(std::memory_order_acquire)) {
-        return true;
-    }
-    lifecycle.response_failure(make_client_disconnected_failure(RequestFailurePhase::Transport));
+    const bool client_left = cancelled.load(std::memory_order_acquire);
+    if (totals.finish_reason != infernix::FinishReason::Cancelled && !client_left) { return true; }
+    lifecycle.response_failure(server_stopping && !client_left
+                                   ? make_server_cancelled_failure(RequestFailurePhase::Transport)
+                                   : make_client_disconnected_failure(RequestFailurePhase::Transport));
     return false;
 }
 
@@ -94,13 +97,15 @@ bool write_stream_terminal(SseTransport& transport, httplib::DataSink& sink, Lif
 }
 
 // The provider's release: the stream is cancelled (a generation still running stops at its next poll), and a stream
-// that never started or did not end successfully is a client disconnect, unless the request already has its record.
+// that never started or did not end successfully is a client disconnect: the request's failure while it has no
+// record, else a response failure beside it (a terminal chunk whose write failed after the record, DR-345), counted
+// once with any earlier response failure.
 template <class Stream, class Lifecycle>
 [[nodiscard]] auto stream_release(std::shared_ptr<Stream> stream, std::shared_ptr<Lifecycle> lifecycle) {
     return [stream = std::move(stream), lifecycle = std::move(lifecycle)](bool successful) {
         stream->cancelled.store(true, std::memory_order_release);
         if (!successful || !stream->started.load(std::memory_order_acquire)) {
-            lifecycle->failure(make_client_disconnected_failure(RequestFailurePhase::Transport));
+            lifecycle->transport_failure(make_client_disconnected_failure(RequestFailurePhase::Transport));
         }
     };
 }

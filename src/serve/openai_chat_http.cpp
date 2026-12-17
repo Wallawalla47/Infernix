@@ -65,7 +65,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                 .label                  = request_label(req),
                                 .reasoning              = reasoning,
                                 .client_request_id      = client_header_id(req, "x-request-id"),
-                                .session_id             = client_header_id(req, "x-session-id")};
+                                .session_id             = client_header_id(req, "x-session-id"),
+                                .proxy_id               = client_header_id(req, "x-infernix-proxy-id")};
     PreparedRequest prepared;
     try {
         infernix::GenerationObservationOptions observation{
@@ -228,7 +229,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                         send_error);
                 }
 
-                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled)) { return false; }
+                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled, stop_requested_.load())) { return false; }
                 std::vector<std::string> terminal;
                 try {
                     // An answer with no streamed delta (an empty one, or tool calls sent whole) opens here.

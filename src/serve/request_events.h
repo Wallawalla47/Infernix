@@ -22,6 +22,9 @@ struct RequestLogContext {
     // The client's X-Request-Id and X-Session-Id (client_header_id; empty: none), for the live views.
     std::string client_request_id;
     std::string session_id;
+    // X-Infernix-Proxy-Id (client_header_id; empty: none): the launcher's own id for the request it relays, so its
+    // Usage page credits the right client when clients' labels repeat (DR-502).
+    std::string proxy_id;
     std::string response_id;
     std::string protocol;
     std::string model;
@@ -65,6 +68,7 @@ struct RequestLogMetadata {
     std::optional<ReasoningRestore> reasoning; // RequestLogContext::reasoning
     std::string client_request_id;             // RequestLogContext::client_request_id
     std::string session_id;
+    std::string proxy_id;                      // RequestLogContext::proxy_id
 };
 
 // A parsed generation request that failed during synchronous preparation. It intentionally has a
@@ -224,5 +228,8 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
 [[nodiscard]] RequestFailure make_internal_request_failure(RequestFailurePhase phase,
                                                            std::string machine_message);
 [[nodiscard]] RequestFailure make_client_disconnected_failure(RequestFailurePhase phase);
+// A generation cancelled because the server is stopping: Unavailable, never counted as a client transport failure
+// (DR-071).
+[[nodiscard]] RequestFailure make_server_cancelled_failure(RequestFailurePhase phase);
 
 } // namespace infernix::serve

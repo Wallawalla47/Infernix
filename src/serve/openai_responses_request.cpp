@@ -452,6 +452,7 @@ ToolCall parse_function_call_item(
         bad_request("partial function_call Items cannot be represented in model history", "input",
                     "partial_tool_call_not_supported");
     }
+    call.wire_kind = ToolWireKind::Function;
     canonical = {{"id", item_id(item, "fc")},
                  {"type", "function_call"},
                  {"status", "completed"},
@@ -487,6 +488,7 @@ ToolCall parse_custom_tool_call_item(
         bad_request("partial custom_tool_call Items cannot be represented in model history",
                     "input", "partial_tool_call_not_supported");
     }
+    call.wire_kind = ToolWireKind::Custom;
     canonical = {{"id", item_id(item, "ctc")},
                  {"type", "custom_tool_call"},
                  {"status", "completed"},
@@ -531,6 +533,7 @@ ChatTurn parse_function_call_output_item(
     ChatTurn turn;
     turn.role                = ChatRole::Tool;
     turn.tool_call_id        = item.at("call_id").get<std::string>();
+    turn.tool_result_wire_kind = custom ? ToolWireKind::Custom : ToolWireKind::Function; // DR-034
     const bool has_name      = item.contains("name") && !item.at("name").is_null();
     const bool has_namespace = item.contains("namespace") && !item.at("namespace").is_null();
     if (has_namespace && !has_name) {
@@ -777,12 +780,18 @@ std::optional<std::string> optional_call_id(const Json& item, const char* kind) 
     return item.at("call_id").get<std::string>();
 }
 
+// The input's search calls as their outputs pair with them: hosted calls without call_id in order, and each call_id's
+// execution owner (DR-164: an output pairs only with a call of its own owner).
+struct SearchPairing {
+    std::deque<std::string> pending_hosted;
+    std::unordered_map<std::string, std::string> owners; // call_id -> execution
+};
+
 // A tool_search_call is the model's call of the tool_search function. A hosted call has no
 // call_id: its output is the next hosted tool_search_output, matched in order.
 ToolCall parse_tool_search_call_item(
     const Json& item, Json& canonical,
-    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities,
-    std::deque<std::string>& pending_hosted) {
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities, SearchPairing& pairing) {
     static const std::unordered_set<std::string> allowed = {"id",        "type",      "call_id",
                                                             "execution", "arguments", "status"};
     reject_nonnull_unknown_members(item, allowed, "input");
@@ -810,7 +819,12 @@ ToolCall parse_tool_search_call_item(
         OpenAIResponsesFunctionIdentity{.name = kToolSearchFunctionName, .tool_search = true},
         identities, "input");
     call.arguments_json = arguments.dump();
-    if (!call_id) { pending_hosted.push_back(call.id); }
+    call.wire_kind      = execution == "client" ? ToolWireKind::ClientSearch : ToolWireKind::HostedSearch;
+    if (call_id) {
+        pairing.owners[*call_id] = execution;
+    } else {
+        pairing.pending_hosted.push_back(call.id);
+    }
     canonical = {{"id", id},
                  {"type", "tool_search_call"},
                  {"execution", execution},
@@ -822,8 +836,7 @@ ToolCall parse_tool_search_call_item(
 
 ChatTurn parse_tool_search_output_item(
     const Json& item, Json& canonical,
-    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities,
-    std::deque<std::string>& pending_hosted) {
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities, SearchPairing& pairing) {
     static const std::unordered_set<std::string> allowed = {"id",        "type",  "call_id",
                                                             "execution", "tools", "status"};
     reject_nonnull_unknown_members(item, allowed, "input");
@@ -833,17 +846,29 @@ ChatTurn parse_tool_search_output_item(
         bad_request("tool_search_output must contain a tools array", "input");
     }
     const std::optional<std::string> call_id = optional_call_id(item, "tool_search_output");
+    // A client's output answers its call by call_id; it never takes a hosted call's place in the order (DR-164).
+    if (execution == "client" && !call_id) {
+        bad_request("a client tool_search_output must contain the call_id of its tool_search_call", "input",
+                    "invalid_tool_history");
+    }
     std::string result_id;
     if (call_id) {
+        const auto owner = pairing.owners.find(*call_id);
+        if (owner != pairing.owners.end() && owner->second != execution) {
+            bad_request("tool_search_output '" + *call_id + "' is " + execution + "-executed, but its tool_search_call is " +
+                            owner->second + "-executed",
+                        "input", "invalid_tool_history");
+        }
         result_id = *call_id;
-    } else if (!pending_hosted.empty()) {
-        result_id = pending_hosted.front();
-        pending_hosted.pop_front();
+    } else if (!pairing.pending_hosted.empty()) {
+        result_id = pairing.pending_hosted.front();
+        pairing.pending_hosted.pop_front();
     } else {
         bad_request("a tool_search_output without call_id must follow a hosted tool_search_call",
                     "input", "invalid_tool_history");
     }
     ChatTurn turn = lower_openai_tool_search_output(item.at("tools"), result_id, identities);
+    turn.tool_result_wire_kind = execution == "client" ? ToolWireKind::ClientSearch : ToolWireKind::HostedSearch;
     canonical     = {{"id", item_id(item, "tso")},
                      {"type", "tool_search_output"},
                      {"execution", execution},
@@ -889,7 +914,7 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
     AssistantInputRun assistant;
     std::size_t breakpoint_count = 0;
     std::unordered_set<std::string> item_ids;
-    std::deque<std::string> pending_hosted_searches;
+    SearchPairing search_pairing;
     for (std::size_t index = 0; index < values.size(); ++index) {
         const Json& item = values.at(index);
         if (!item.is_object()) {
@@ -929,11 +954,9 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
             assistant.flush(out.input_turns);
             out.input_turns.push_back(std::move(result));
         } else if (type == "tool_search_call") {
-            assistant.append_call(parse_tool_search_call_item(item, canonical, identities,
-                                                              pending_hosted_searches));
+            assistant.append_call(parse_tool_search_call_item(item, canonical, identities, search_pairing));
         } else if (type == "tool_search_output") {
-            ChatTurn result = parse_tool_search_output_item(item, canonical, identities,
-                                                            pending_hosted_searches);
+            ChatTurn result = parse_tool_search_output_item(item, canonical, identities, search_pairing);
             assistant.flush(out.input_turns);
             out.input_turns.push_back(std::move(result));
         } else if (type == "additional_tools") {
@@ -1337,6 +1360,16 @@ void parse_tools(const Json& body, ParsedPromptFields& out) {
                     "tools", "tool_search_required");
     }
     if (search_definition && out.prompt.tool_search->server) {
+        // A hosted search loads by path: a deferred tool and a namespace of deferred members under one name would be
+        // one catalog entry loading both (DR-259), so the declaration is refused instead.
+        std::unordered_set<std::string> paths;
+        for (const OpenAIResponsesSearchPath& path : search_paths) {
+            if (!paths.insert(path.path).second) {
+                bad_request("'" + path.path + "' names both a deferred tool and a namespace of deferred tools; a hosted "
+                                "tool search loads by name, so the names must differ",
+                            "tools", "duplicate_tool_name");
+            }
+        }
         out.prompt.generation.tools[*search_definition].description =
             hosted_tool_search_description(search_paths);
         out.prompt.tool_search->paths = std::move(search_paths);

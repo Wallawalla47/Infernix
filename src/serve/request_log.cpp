@@ -785,7 +785,10 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
     const std::optional<double> per_output_token = time_per_output_token(outcome);
     record["timings_seconds"] = Json{
-        {"prepare", outcome.timings.prepare_seconds}, {"ttft", outcome.timings.first_token_seconds},
+        {"prepare", outcome.timings.prepare_seconds},
+        // The preparation before the first output (a hosted-tool response's later generations prepare after it).
+        {"prepare_first_output", outcome.first_output_prepare_seconds.value_or(outcome.timings.prepare_seconds)},
+        {"ttft", outcome.timings.first_token_seconds},
         {"vision", outcome.timings.vision_seconds},   {"prefill", outcome.timings.prefill_seconds},
         {"decode", outcome.timings.decode_seconds},   {"total", outcome.timings.total_seconds},
         {"output_pause_max", outcome.timings.max_output_gap_seconds ? Json(*outcome.timings.max_output_gap_seconds)

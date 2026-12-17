@@ -333,6 +333,7 @@ MetricsJsonRequest make_metrics_json_request(std::uint64_t id, const RequestLogC
     row.id                      = id;
     row.time_unix               = time_unix;
     row.label                   = context.label;
+    row.proxy_id                = context.proxy_id;
     row.protocol                = context.protocol;
     row.finish                  = finish_reason_name(outcome.finish_reason);
     row.prompt_tokens           = outcome.prompt_tokens;
@@ -367,6 +368,7 @@ MetricsJsonRequest make_metrics_json_failure(std::uint64_t id, const RequestLogC
     row.id        = id;
     row.time_unix = time_unix;
     row.label     = context.label;
+    row.proxy_id  = context.proxy_id;
     row.protocol  = context.protocol;
     row.finish    = cancelled ? "cancelled" : "failed";
     // From the monotonic start the server took the request at; no start, no measurement.
@@ -390,6 +392,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
         active.push_back(Json{
             {"id", a.id},
             {"label", a.label.empty() ? Json(nullptr) : Json(a.label)},
+            {"proxy_id", a.proxy_id.empty() ? Json(nullptr) : Json(a.proxy_id)},
             {"protocol", a.protocol},
             {"phase", active_request_phase_name(a.phase)},
             {"prompt_tokens", a.prompt_tokens},
@@ -416,6 +419,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
             {"id", r.id},
             {"time", r.time_unix},
             {"label", r.label.empty() ? Json(nullptr) : Json(r.label)},
+            {"proxy_id", r.proxy_id.empty() ? Json(nullptr) : Json(r.proxy_id)},
             {"protocol", r.protocol},
             {"finish", r.finish},
             {"duration_s", r.total_seconds ? Json(*r.total_seconds) : Json(nullptr)},
@@ -739,6 +743,7 @@ std::vector<MetricsJsonActiveRequest> LiveRequests::rows(Clock::time_point now) 
         row.protocol           = entry.identity.protocol;
         row.client_request_id  = entry.identity.client_request_id;
         row.session_id         = entry.identity.session_id;
+        row.proxy_id           = entry.identity.proxy_id;
         row.phase         = !entry.admitted              ? ActiveRequestPhase::Queued
                             : p.generated_tokens != 0 ? ActiveRequestPhase::Decode
                                                       : ActiveRequestPhase::Prefill;

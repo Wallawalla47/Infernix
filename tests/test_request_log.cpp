@@ -664,6 +664,29 @@ int main() {
         failures += check(line.find("decode 50.0 tok/s") != std::string::npos,
                           ("a response's decode rate must exclude every generation's first token: " + line).c_str());
     }
+    {
+        // DR-885: the preparation before the first output is the generations' through the one that emitted it.
+        GenerationOutcome first;
+        first.timings.prepare_seconds = 0.010;
+        first.first_output_timing     = infernix::GenerationFirstOutputTiming{};
+        GenerationOutcome final_round;
+        final_round.timings.prepare_seconds = 0.200;
+        final_round.first_output_timing     = infernix::GenerationFirstOutputTiming{};
+        const ServerToolRound round{.outcome = first};
+        const GenerationOutcome merged = combine_round_outcomes(std::span(&round, 1), final_round);
+        failures += check(merged.first_output_prepare_seconds && *merged.first_output_prepare_seconds == 0.010 &&
+                              merged.timings.prepare_seconds == 0.010 + 0.200,
+                          "a later generation's preparation was counted before the first output");
+        GenerationOutcome silent = first;
+        silent.first_output_timing.reset();
+        const ServerToolRound silent_round{.outcome = silent};
+        const GenerationOutcome late = combine_round_outcomes(std::span(&silent_round, 1), final_round);
+        failures += check(late.first_output_prepare_seconds && *late.first_output_prepare_seconds == 0.010 + 0.200,
+                          "a first output from the final generation must count every preparation");
+        const Json record = Json::parse(format_request_done_json("serve-test", 3000, context, merged));
+        failures += check(record.at("timings_seconds").at("prepare_first_output") == 0.010,
+                          "the request log lacks prepare_first_output");
+    }
     failures += check(done.at("result").at("prefix_reuse_path") == "hybrid_snapshot",
                       "prefix reuse path missing");
     // Cached blocks past the reused prefix with no state to resume from (issue #59: a restored

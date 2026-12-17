@@ -62,6 +62,10 @@ struct GenerationOutcome {
     bool ablated = false;
     infernix::PrefixReusePath prefix_reuse_path = infernix::PrefixReusePath::Root;
     infernix::GenerationTimings timings;
+    // A response that continued after server-side tools (combine_round_outcomes): the preparation before its first
+    // output, the generations' up to and including the one that emitted it (timings.prepare_seconds sums every
+    // generation's). Unset for one generation, whose preparation all precedes its output (DR-885).
+    std::optional<double> first_output_prepare_seconds;
     // A response that continued after server-side tools (combine_round_outcomes): the intervals between successive
     // output tokens inside its generations, each generation's tokens minus one, summed. timings.generation_wall_seconds
     // is those generations' summed walls, so the time a tool round takes between two generations is neither in the
@@ -217,9 +221,11 @@ public:
     // questions are prepared, so every question sees the same image and a later question cannot fail a read the first
     // one passed (RX-57); nothing is kept across HTTP requests. The default (a backend that acquires no media) leaves
     // the parts as they are.
-    virtual void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled) const {
+    virtual void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled,
+                                       std::chrono::steady_clock::time_point deadline) const {
         (void)parts;
         (void)is_cancelled;
+        (void)deadline;
     }
 
     // Engine owns the once-normalized startup configuration. Serving diagnostics must use this
@@ -355,7 +361,8 @@ public:
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const override;
 
-    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled) const override;
+    void resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled,
+                               std::chrono::steady_clock::time_point deadline) const override;
 
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
                           std::function<bool()> is_cancelled = {}) override;
@@ -392,13 +399,15 @@ private:
                  std::function<bool()> is_cancelled, CacheParticipation cache_participation,
                  DeadlinePolicy deadline_policy, bool admitted = false) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
-    acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted) const;
+    acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted,
+                             std::optional<std::chrono::steady_clock::time_point> shared_deadline = std::nullopt) const;
     // Hands a finished conversation (prepared.next_turn plus the reply) to Engine::prefill_next_turn.
     void schedule_next_turn(PreparedRequest& prepared, const GenerationOutcome& outcome) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_lifetime(const std::shared_ptr<RequestCapacity>& capacity,
                      DeadlinePolicy deadline_policy, const char* full_message,
-                     bool admitted = false) const;
+                     bool admitted = false,
+                     std::optional<std::chrono::steady_clock::time_point> shared_deadline = std::nullopt) const;
 
     // The Retry-After of a queue-pressure answer: the admission window (--pending-timeout-ms), at
     // least 1 s.

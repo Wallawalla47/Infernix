@@ -485,6 +485,13 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             throw std::invalid_argument("assistant continuation requires a final assistant message "
                                         "without media and with thinking disabled");
         }
+        // A structured call is a completed one, and the template renders it after the content the continuation
+        // resumes from, where the prefix ends: it would vanish from the prompt (DR-689). A completed call in a
+        // continuation prefix is refused, as one written in the content is.
+        if (!final.tool_calls.empty()) {
+            throw std::invalid_argument("assistant continuation cannot continue a final assistant message "
+                                        "that has completed tool calls");
+        }
     }
     context["continue_final_message"] = continuation;
     context["messages"]               = Json::array();

@@ -23,18 +23,7 @@ namespace infernix::serve {
 
 struct GenerationOutcome;
 
-struct OpenAIResponsesFunctionIdentity {
-    std::string name;
-    std::optional<std::string> wire_namespace;
-    // A free-form `custom` tool: served to the model as a function with one string parameter,
-    // `input`, and returned on the wire as custom_tool_call Items carrying that text.
-    bool custom = false;
-    // The `tool_search` tool: served to the model as a function; its calls are tool_search_call
-    // Items.
-    bool tool_search = false;
-
-    bool operator==(const OpenAIResponsesFunctionIdentity&) const = default;
-};
+// OpenAIResponsesFunctionIdentity: serve/openai_responses_store.h (stored Responses keep their identities, DR-013).
 
 // A function's wire identity in a request's canonical item or a response Item: its client-side name, and its
 // namespace when it has one.
@@ -97,6 +86,9 @@ struct OpenAIResponsesCreateRequest {
 struct OpenAIResponsesResolvedPrompt {
     GenerationRequest generation;
     OpenAIResponseContext parent;
+    // The wire identities of the tools its stored ancestors declared or loaded (DR-013): the request takes those of
+    // names it does not declare itself, so a call of a tool an ancestor loaded keeps its Item type and namespace.
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity> inherited_identities;
     bool preserve_thinking_semantic_change = false;
 };
 
@@ -111,6 +103,10 @@ struct BuiltOpenAIResponse {
     std::vector<nlohmann::json> output_items;
     std::vector<ChatTurn> output_history;
 };
+
+// A tool a stored ancestor declared or loaded keeps its wire identity (Item type and namespace) in this Response's
+// Items (DR-013): `request` takes the ancestors' identities of the names it does not declare itself.
+void inherit_tool_identities(OpenAIResponsesCreateRequest& request, const OpenAIResponsesResolvedPrompt& resolved);
 
 OpenAIResponsesCreateRequest parse_openai_responses_create_request(const RequestJson& body,
                                                                    const RequestLimits& limits);

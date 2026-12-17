@@ -6,6 +6,7 @@
 #include "serve/request_events.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -69,6 +70,10 @@ ApiError internal_error(std::string message, std::string code) {
 } // namespace
 
 void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& res) {
+    // The decision's one --pending-timeout-ms window (DR-665): its evidence reads and its questions' pending waits
+    // share it instead of each taking a fresh one.
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     DecideRequest request;
     std::vector<std::optional<DecideSchedule>> schedules;
     try {
@@ -88,7 +93,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
         // One evidence snapshot for the decision (RX-57): each URL and file part is read once here, and every
         // question's request carries those bytes. A failed read fails the decision, not one question.
         if (request.has_parts()) {
-            service_->resolve_media_sources(request.parts, [&req] { return client_disconnected(req); });
+            service_->resolve_media_sources(request.parts, [&req] { return client_disconnected(req); }, deadline);
         }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
@@ -112,6 +117,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     for (std::size_t q = 0; q < runs.size(); ++q) {
         runs[q].generation =
             question_request(request, request.questions[q], decide_labels_, schedules[q]);
+        runs[q].generation.pending_deadline = deadline;
     }
 
     const auto prepare = [&](QuestionRun& run) {
@@ -124,6 +130,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
             .label                  = request_label(req),
             .client_request_id      = client_header_id(req, "x-request-id"),
             .session_id             = client_header_id(req, "x-session-id"),
+            .proxy_id               = client_header_id(req, "x-infernix-proxy-id"),
         };
         try {
             run.prepared.emplace(service_->prepare(

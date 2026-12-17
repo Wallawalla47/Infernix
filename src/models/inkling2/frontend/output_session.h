@@ -166,6 +166,8 @@ public:
     [[nodiscard]] bool has_tool_calls() const noexcept;
     [[nodiscard]] ToolCallParseDiagnostics tool_call_parse_diagnostics() const noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
+    // The thinking block's tokens however the output is shown (raw output included): what the n-gram archive keys on.
+    [[nodiscard]] std::uint32_t canonical_reasoning_tokens() const noexcept;
     [[nodiscard]] ThinkingBudgetStats thinking_stats() const noexcept;
     [[nodiscard]] std::optional<std::string> matched_stop_string() const;
 

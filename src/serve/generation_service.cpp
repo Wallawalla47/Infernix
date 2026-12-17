@@ -512,15 +512,16 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
 }
 
 std::shared_ptr<RequestLifetime>
-GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted) const {
+GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy, bool admitted,
+                                            std::optional<Clock::time_point> shared_deadline) const {
     return acquire_lifetime(request_capacity_, deadline_policy, "inference request queue is full",
-                            admitted);
+                            admitted, shared_deadline);
 }
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capacity,
                                     DeadlinePolicy deadline_policy, const char* full_message,
-                                    bool admitted) const {
+                                    bool admitted, std::optional<Clock::time_point> shared_deadline) const {
     const auto started = Clock::now();
     {
         std::lock_guard lock(capacity->mutex);
@@ -533,10 +534,11 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
         ++capacity->active;
     }
     try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
+        Clock::time_point deadline = deadline_policy == DeadlinePolicy::UnboundedStartup
+                                         ? Clock::time_point::max()
+                                         : started + std::chrono::milliseconds(options_.pending_timeout_ms);
+        // A decision's questions end by its one deadline (DR-665), never later than their own.
+        if (shared_deadline) { deadline = std::min(deadline, *shared_deadline); }
         return std::make_shared<RequestLifetime>(capacity, started, deadline);
     } catch (...) {
         std::lock_guard lock(capacity->mutex);
@@ -564,11 +566,10 @@ PreparedRequest GenerationService::prepare_continuation(
                         DeadlinePolicy::ClientPendingTimeout, /*admitted=*/true);
 }
 
-void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts,
-                                              std::function<bool()> is_cancelled) const {
+void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts, std::function<bool()> is_cancelled,
+                                              Clock::time_point deadline) const {
     // Without vision each question's preparation refuses the media (vision_disabled) before reading anything.
     if (!options_.enable_vision) { return; }
-    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
     read_media_sources_once(parts, [&](const infernix::product::media_acquire::Source& source) {
         return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
@@ -646,7 +647,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             }
         }
     }
-    prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted);
+    prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted, request.pending_deadline);
     prepared.started  = prepared.lifetime->started;
 
     try {

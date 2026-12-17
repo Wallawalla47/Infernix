@@ -60,6 +60,9 @@ struct DecoderState {
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
+    // The tokens of the canonical thinking phase (the reasoning cursor's), whatever the output shows: raw output
+    // counts them as split output does (DR-367: the n-gram archive keys on it).
+    std::uint32_t canonical_reasoning_tokens = 0;
     std::optional<std::uint32_t> matched_stop_order;
     // Inside a tool call in the answer stop strings do not match: a call's arguments are the tool's data, not the
     // answer (vLLM #64088). A call opens at the byte where the tool-call decoder's reader opens one (CallMarkers: the
@@ -693,6 +696,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         // The close token is the last thinking token; its spelling in ordinary tokens is not.
+        if (framing.reasoning) { ++impl_->preview_state.canonical_reasoning_tokens; }
         if (framing.reasoning) {
             ++impl_->preview_semantic.model_thinking_tokens;
             if (impl_->preview_semantic.budget &&
@@ -831,6 +835,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
             impl_->preview_framing.step(token == impl_->markers.reasoning_close, decoded.bytes);
         if (framing.canonical) { impl_->preview_execution_split_after = static_cast<std::uint32_t>(index + 1U); }
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
+        if (framing.reasoning) { ++impl_->preview_state.canonical_reasoning_tokens; }
         const std::string_view presentation_bytes =
             !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
         feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, presentation_bytes,
@@ -991,6 +996,10 @@ ToolCallParseDiagnostics OutputSession::tool_call_parse_diagnostics() const noex
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {
     return impl_ != nullptr ? impl_->state.reasoning_tokens : 0;
+}
+
+std::uint32_t OutputSession::canonical_reasoning_tokens() const noexcept {
+    return impl_ != nullptr ? impl_->state.canonical_reasoning_tokens : 0;
 }
 
 ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {

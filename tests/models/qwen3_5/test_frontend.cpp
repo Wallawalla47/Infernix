@@ -1140,7 +1140,7 @@ int test_context_capacity_guard() {
             runs += begins ? 1 : 0;
             if (ends && chat.ids[i] != kImEnd) { runs_end_on_im_end = false; }
         }
-        const bool marked = markers_clean && runs == 2 && runs_end_on_im_end;
+        const bool marked = markers_clean && runs == 2 && runs_end_on_im_end && chat.generated_marked;
         if (!marked) {
             for (std::size_t i = 0; i < chat.ids.size(); ++i) {
                 std::cerr << chat.ids[i] << (i < chat.generated.size() && chat.generated[i] != 0 ? "*" : "") << ' ';
@@ -1327,6 +1327,13 @@ int test_assistant_continuation() {
                       }),
                       "assistant continuation accepted an absent enable_thinking (the template's default, on)");
     options.enable_thinking = false;
+    // DR-689: a final assistant's structured call is a completed call the continuation prefix would drop.
+    fi::ChatMessage with_call = chat_message(infernix::ChatRole::Assistant, "prefix");
+    with_call.tool_calls.push_back({.id = "call_1", .name = "record", .arguments_json = "{}"});
+    failures += check(throws_invalid_argument([&] {
+                          (void)render_chat({chat_message(infernix::ChatRole::User, "question"), with_call}, options);
+                      }),
+                      "assistant continuation dropped a final assistant's completed tool call");
     const auto literal      = render_chat(
         {chat_message(infernix::ChatRole::User, "question"),
               chat_message(infernix::ChatRole::Assistant, "<think>quoted <|im_end|><|image_pad|>")},
@@ -3353,12 +3360,25 @@ int test_thinking_tokens_without_budget(const Frontend& frontend) {
     (void)session.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
     (void)session.commit_preview();
     const infernix::ThinkingBudgetStats stats = session.thinking_stats();
-    return check(!stats.configured_budget &&
-                     stats.model_thinking_tokens >= thought.size() + 1U &&
-                     stats.model_thinking_tokens < tokens.size() &&
-                     stats.model_thinking_tokens == session.reasoning_tokens() &&
-                     stats.injected_tokens == 0 && !stats.applied,
-                 "thinking tokens were not counted without a thinking budget");
+    int failures = check(!stats.configured_budget &&
+                             stats.model_thinking_tokens >= thought.size() + 1U &&
+                             stats.model_thinking_tokens < tokens.size() &&
+                             stats.model_thinking_tokens == session.reasoning_tokens() &&
+                             stats.injected_tokens == 0 && !stats.applied,
+                         "thinking tokens were not counted without a thinking budget");
+    // DR-367: the canonical count (the n-gram archive's) is the split output's reasoning count, and raw output, which
+    // shows no reasoning, keeps it.
+    auto raw = frontend.make_output_session(prompt, {}, infernix::OutputOptions{.raw = true});
+    (void)raw.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
+    (void)raw.commit_preview();
+    failures += check(session.canonical_reasoning_tokens() == session.reasoning_tokens() &&
+                          raw.reasoning_tokens() == 0 &&
+                          raw.canonical_reasoning_tokens() == session.canonical_reasoning_tokens(),
+                      ("raw output changed the canonical thinking count (" +
+                       std::to_string(raw.canonical_reasoning_tokens()) + " raw, " +
+                       std::to_string(session.canonical_reasoning_tokens()) + " split)")
+                          .c_str());
+    return failures;
 }
 
 int test_reasoning_close_resolves_at_terminal(const Frontend& frontend) {
@@ -5168,16 +5188,21 @@ int test_checkpoint_template_prepare_lowers_instruction_roles() {
                           data.token_ids.size(),
                       "count_tokens failed where the same guarded generation request succeeded");
     std::vector<infernix::TokenId> tokenized;
+    infernix::ChatTokens guarded_chat;
     try {
-        tokenized = guarded
-                        .tokenize_chat(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
-                                                           infernix::ChatRole::Assistant, infernix::ChatRole::System}))
-                        .ids;
+        guarded_chat = guarded.tokenize_chat(role_history_input(
+            {infernix::ChatRole::System, infernix::ChatRole::User, infernix::ChatRole::Assistant,
+             infernix::ChatRole::System}));
+        tokenized = guarded_chat.ids;
     } catch (const std::exception& error) {
         std::cerr << "tokenize_chat: " << error.what() << '\n';
     }
     failures += check(tokenized == data.token_ids,
                       "tokenize_chat failed or differed where the same guarded generation request succeeded");
+    // DR-780: this template's turns are not ChatML's, so its assistant turn cannot be located: the mask says so.
+    failures += check(!guarded_chat.generated_marked &&
+                          std::count(guarded_chat.generated.begin(), guarded_chat.generated.end(), 1) == 0,
+                      "tokenize_chat claimed a generated-token mask for a template whose assistant turn it cannot find");
     const auto developer_prepared =
         guarded.prepare(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
                                             infernix::ChatRole::Assistant,

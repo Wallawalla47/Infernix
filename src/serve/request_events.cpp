@@ -18,6 +18,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.label                              = metadata.label;
     context.client_request_id                  = metadata.client_request_id;
     context.session_id                         = metadata.session_id;
+    context.proxy_id                           = metadata.proxy_id;
     context.response_id                        = metadata.response_id;
     context.protocol                           = std::move(protocol);
     context.model                              = metadata.model;
@@ -127,6 +128,17 @@ RequestFailure make_client_disconnected_failure(RequestFailurePhase phase) {
         .error_type      = "request_cancelled",
         .error_code      = "client_disconnected",
         .machine_message = "client disconnected",
+    };
+}
+
+RequestFailure make_server_cancelled_failure(RequestFailurePhase phase) {
+    return RequestFailure{
+        .phase           = phase,
+        .classification  = RequestFailureClass::Unavailable,
+        .http_status     = 503,
+        .error_type      = "server_error",
+        .error_code      = "server_stopping",
+        .machine_message = "the server stopped before the generation finished",
     };
 }
 

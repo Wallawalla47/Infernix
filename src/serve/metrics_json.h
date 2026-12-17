@@ -36,6 +36,7 @@ struct MetricsJsonRequest {
     std::uint64_t id                      = 0;
     double time_unix                      = 0.0;
     std::string label; // X-Infernix-Request-Label; empty: none (rendered null)
+    std::string proxy_id; // X-Infernix-Proxy-Id (RequestLogContext::proxy_id); empty: none (rendered null)
     std::string protocol;
     std::string finish;
     std::int64_t prompt_tokens            = 0;
@@ -96,6 +97,7 @@ struct MetricsJsonActiveRequest {
     // The client's own identifiers (LiveRequestIdentity); not rendered in live.active.
     std::string client_request_id;
     std::string session_id;
+    std::string proxy_id; // X-Infernix-Proxy-Id; empty: none (rendered null in live.active)
     ActiveRequestPhase phase       = ActiveRequestPhase::Queued;
     std::uint32_t prompt_tokens    = 0;
     std::uint32_t cached_tokens    = 0;
@@ -117,6 +119,7 @@ struct LiveRequestIdentity {
     // valid identifier).
     std::string client_request_id;
     std::string session_id;
+    std::string proxy_id; // X-Infernix-Proxy-Id (empty: none)
 };
 
 class LiveRequests {

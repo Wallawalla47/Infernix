@@ -242,8 +242,13 @@ public:
 
     // A content system message: its text blocks, then its net tool change. `index` is its position in messages.
     [[nodiscard]] ChatTurn system_message(const Json& content, std::size_t index);
-    // The definition `name` has at this point when a tool_addition defined or redefined it; nullptr otherwise.
-    [[nodiscard]] const ToolDefinition* current(const std::string& name) const;
+    // `name` at this point: its definition when a tool_addition defined or redefined it, withdrawn when a tool_removal
+    // took it away (no definition is in force: DR-099), neither when the history left its declaration as it is.
+    struct Lookup {
+        bool withdrawn                   = false;
+        const ToolDefinition* definition = nullptr;
+    };
+    [[nodiscard]] Lookup current(const std::string& name) const;
     // The contract changes of declared tools and the declarations of tools the history added by value.
     void finalize(GenerationRequest& request) const;
 
@@ -263,10 +268,6 @@ private:
     std::deque<std::pair<std::string, State>> states_; // first-touch order; a deque keeps State addresses
 };
 
-const ToolDefinition* timeline_definition(const ToolTimeline* timeline, const std::string& name) {
-    return timeline != nullptr ? timeline->current(name) : nullptr;
-}
-
 // The request state history lowering resolves against: declared tools, search tools, and the tool changes of
 // mid-conversation system messages seen so far.
 struct LoweringContext {
@@ -281,9 +282,14 @@ struct LoweringContext {
 };
 
 // The definition a reference loads at the current point of the history: one a system message defined or
-// redefined before it, else the declaration.
+// redefined before it, else the declaration; none for a tool a system message withdrew before it, as the live search
+// offers none (DR-099).
 const ToolDefinition* find_referenced_tool(const LoweringContext& context, const std::string& name) {
-    if (const ToolDefinition* current = timeline_definition(context.timeline, name)) { return current; }
+    if (context.timeline != nullptr) {
+        const ToolTimeline::Lookup current = context.timeline->current(name);
+        if (current.withdrawn) { return nullptr; }
+        if (current.definition != nullptr) { return current.definition; }
+    }
     for (const ToolDefinition& tool : context.request.tools) {
         if (tool.name == name) { return &tool; }
     }
@@ -1594,7 +1600,16 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
             touched.push_back(Before{&state, !state.withdrawn && state.shown, state.definition});
         }
     };
+    // Every tool block's cache_control marks the same boundary, the end of this System turn: contributions merge, and
+    // opposing TTLs are refused whatever their order (DR-260).
     std::optional<CacheBoundary> boundary;
+    const auto mark = [&](const CacheBoundary& contribution) {
+        if (boundary && boundary->ttl != contribution.ttl) {
+            bad_request("the tool blocks of one system message set different cache_control TTLs for its one boundary",
+                        "messages", "invalid_cache_control");
+        }
+        boundary = contribution;
+    };
     for (std::size_t block_index = 0; block_index < content.size(); ++block_index) {
         const Json& block      = content[block_index];
         const std::string type = require_block_type(block, "messages");
@@ -1612,7 +1627,7 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
         }
         const Json& tool      = block.at("tool");
         const auto block_ttl  = cache_boundary(block, "messages");
-        if (block_ttl) { boundary = explicit_cache_boundary(*block_ttl); }
+        if (block_ttl) { mark(explicit_cache_boundary(*block_ttl)); }
         if (type == "tool_removal") {
             State& state = reference(tool, "tool_removal");
             touch(state);
@@ -1649,7 +1664,7 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
                 bad_request("cache_control may be set on a tool_addition block or on its definition, not both",
                             "messages", "invalid_cache_control");
             }
-            boundary = parsed.definition.cache_boundary_after;
+            mark(*parsed.definition.cache_boundary_after);
             parsed.definition.cache_boundary_after.reset();
         }
         if (parsed.defer_loading && (definition_cache || block_ttl)) {
@@ -1709,13 +1724,14 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
     return turn;
 }
 
-const ToolDefinition* ToolTimeline::current(const std::string& name) const {
+ToolTimeline::Lookup ToolTimeline::current(const std::string& name) const {
     for (const auto& [key, state] : states_) {
         if (key == name) {
-            return !state.withdrawn && (state.declared == nullptr || state.redefined) ? &state.definition : nullptr;
+            if (state.withdrawn) { return Lookup{.withdrawn = true}; }
+            return Lookup{.definition = state.declared == nullptr || state.redefined ? &state.definition : nullptr};
         }
     }
-    return nullptr;
+    return {};
 }
 
 void ToolTimeline::finalize(GenerationRequest& request) const {
@@ -1749,10 +1765,15 @@ void ToolTimeline::finalize(GenerationRequest& request) const {
     const bool listed = std::any_of(request.tools.begin(), request.tools.end(),
                                     [](const ToolDefinition& tool) { return !tool.deferred; });
     std::vector<std::string> promoted;
+    // Each promoted tool's listed definition (the one the history ends with): only messages' copies of that version
+    // give way to the listing; an earlier version keeps its copy where it was in force, so a call made under it reads
+    // against the definition it was made with (DR-195).
+    std::vector<ToolDefinition> listed_versions;
     if (!listed) {
         for (const auto& [name, state] : states_) {
             if (state.withdrawn || !state.shown) { continue; }
             promoted.push_back(name);
+            listed_versions.push_back(state.declared != nullptr && !state.redefined ? *state.declared : state.definition);
             if (state.declared == nullptr) { continue; }
             for (ToolDefinition& tool : request.tools) {
                 if (tool.name != name) { continue; }
@@ -1777,7 +1798,9 @@ void ToolTimeline::finalize(GenerationRequest& request) const {
     for (ToolDefinition& tool : added) { request.tools.push_back(std::move(tool)); }
     if (promoted.empty()) { return; }
     const auto is_promoted = [&](const ToolDefinition& tool) {
-        return std::find(promoted.begin(), promoted.end(), tool.name) != promoted.end();
+        return std::any_of(listed_versions.begin(), listed_versions.end(), [&](const ToolDefinition& version) {
+            return version.name == tool.name && same_tool_definition(version, tool);
+        });
     };
     for (std::size_t index = 0; index < request.messages.size();) {
         ChatTurn& turn = request.messages[index];

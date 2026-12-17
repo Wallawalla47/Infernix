@@ -10,7 +10,8 @@ namespace infernix::serve {
 GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds,
                                          GenerationOutcome final_round) {
     if (rounds.empty()) { return final_round; }
-    GenerationOutcome total = std::move(final_round);
+    GenerationOutcome total    = std::move(final_round);
+    const double final_prepare = total.timings.prepare_seconds; // before the earlier generations' are added
     // Each generation's wall spans only its own output tokens, so the summed walls cover each generation's
     // intervals and none across a tool round.
     std::uint32_t intervals = output_token_intervals(total);
@@ -192,12 +193,19 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
     total.timings.first_token_seconds = rounds.front().outcome.timings.first_token_seconds;
     // The first public output is the earliest generation's that emitted one: its snapshot (Engine-submission clock,
     // its own scheduling at that moment) stands whole, else the final generation's.
+    // The preparation before that output: the generations' up to and including the one that emitted it (DR-885); a
+    // later generation's preparation came after the client's first output.
+    double prepare_through = 0.0;
+    bool first_found       = false;
     for (const ServerToolRound& round : rounds) {
+        prepare_through += round.outcome.timings.prepare_seconds;
         if (round.outcome.first_output_timing) {
             total.first_output_timing = round.outcome.first_output_timing;
+            first_found               = true;
             break;
         }
     }
+    total.first_output_prepare_seconds = first_found ? prepare_through : prepare_through + final_prepare;
     generated.insert(generated.end(), total.generated_token_ids.begin(),
                      total.generated_token_ids.end());
     total.generated_token_ids = std::move(generated);
