@@ -24,6 +24,7 @@
 #include "runtime/engine/stop_request.h"
 #include "runtime/engine/qwen4_instance.h"
 #include "runtime/expert_offload/host_slot_pool.h"
+#include "runtime/expert_offload/route_trace.h"
 
 #include <cuda_runtime.h>
 
@@ -564,6 +565,11 @@ public:
                                         static_cast<unsigned long long>(saved.blocks),
                                         static_cast<unsigned long long>(saved.snapshots),
                                         static_cast<double>(saved.bytes) / 1048576.0, saved.seconds);
+            if (!saved.durability_unconfirmed.empty()) {
+                runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                                            "prefix cache saved, but the file may not survive a crash: %s",
+                                            saved.durability_unconfirmed.c_str());
+            }
         } else {
             runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                         "prefix cache not saved: %s", saved.message.c_str());
@@ -1158,6 +1164,15 @@ void Engine::reset_execution_maxima() noexcept {
             }
         },
         impl_->core);
+}
+
+// The trace's phase marks are process-wide (route_trace.h): a benchmark runs one Engine at a time.
+void Engine::mark_route_trace_phase(RouteTracePhase phase, std::uint32_t test) noexcept {
+    using runtime::expert_offload::RouteTracePhase;
+    static_assert(static_cast<std::uint32_t>(infernix::RouteTracePhase::Prime) == static_cast<std::uint32_t>(RouteTracePhase::Prime) &&
+                  static_cast<std::uint32_t>(infernix::RouteTracePhase::Warmup) == static_cast<std::uint32_t>(RouteTracePhase::Warmup) &&
+                  static_cast<std::uint32_t>(infernix::RouteTracePhase::Measured) == static_cast<std::uint32_t>(RouteTracePhase::Measured));
+    runtime::expert_offload::mark_route_trace_phase(static_cast<RouteTracePhase>(phase), test);
 }
 
 void Engine::stop() noexcept {

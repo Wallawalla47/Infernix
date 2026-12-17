@@ -37,6 +37,13 @@ struct HostMemorySnapshot {
 
 [[nodiscard]] HostMemorySnapshot host_memory_snapshot();
 
+// The cgroup v2 path of a /proc/self/cgroup reading (its "0::" line), or none (cgroup v1 alone).
+[[nodiscard]] std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup);
+// The memory a cgroup v2 hierarchy mounted at mount still allows the cgroup at cgroup (a path from
+// cgroup_v2_path): the least memory.max less memory.current over it and each ancestor up to the mount, so a finite
+// limit on a nested service cgroup holds under an unlimited root (RX-498). None when no level has a finite limit.
+[[nodiscard]] std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, std::string_view cgroup);
+
 // Whether this process runs inside a WSL2 virtual machine (Linux: the kernel release names Microsoft; false
 // elsewhere). Every reading above is then the VM's memory, not the Windows host's: the VM grows into the host's
 // RAM as the process page-locks it, and the host cannot take page-locked guest memory back.

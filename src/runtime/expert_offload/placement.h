@@ -110,6 +110,11 @@ struct CpuRateReference {
 struct SettledCpuRates {
     double experts = 0.0; // the best of the readings
     double columns = 0.0;
+    // The best of the quiet, verified readings only (0: none): what a reference records (save_cpu_rate_reference).
+    // A busy reading never stands for the machine's quiet rate, even when it beat the quiet ones (DR-467); the
+    // session still takes the best of all readings above.
+    double quiet_experts = 0.0;
+    double quiet_columns = 0.0;
     std::vector<double> readings; // each reading's experts/s in order (none: no expert record in RAM, the
                                   // reference rates stand)
     double busy_share = -1.0;     // the last reading's when every reading was busy (the startup warns), else < 0
@@ -168,7 +173,12 @@ inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: 
                    reading->columns > out.columns * (1.0 + kRateSettleRise);
         out.experts    = std::max(out.experts, reading->experts);
         out.columns    = std::max(out.columns, reading->columns);
-        quiet          = quiet || (reading->busy_share < 0.0 && !reading->unverified);
+        const bool quiet_reading = reading->busy_share < 0.0 && !reading->unverified;
+        if (quiet_reading) {
+            out.quiet_experts = std::max(out.quiet_experts, reading->experts);
+            out.quiet_columns = std::max(out.quiet_columns, reading->columns);
+        }
+        quiet          = quiet || quiet_reading;
         out.note       = reading->note;
         out.busy_share = quiet ? -1.0 : (reading->unverified ? 0.0 : reading->busy_share);
         out.unverified = !quiet && reading->unverified;

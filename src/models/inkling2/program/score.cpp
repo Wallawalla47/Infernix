@@ -43,19 +43,16 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     const auto consume = [&](std::uint32_t position, const float* device_row) {
         const std::uint32_t scored = position + 1 - first_target;
         CUDA_CHECK(cudaMemcpy(row.data(), device_row, row.size() * 4, cudaMemcpyDeviceToHost));
-        double max = -std::numeric_limits<double>::infinity();
         for (const float v : row) {
             // A NaN or +infinity logit is a failed forward: the row would poison the normalizer and the ordering below
             // (a masked -infinity is fine, DR-572).
             if (std::isnan(v) || v == std::numeric_limits<float>::infinity()) {
                 throw std::runtime_error("Inkling 2 scoring: the model produced a non-finite logit");
             }
-            max = std::max(max, static_cast<double>(v));
         }
-        double sum = 0;
-        for (const float v : row) { sum += std::exp(static_cast<double>(v) - max); }
-        const double lse = max + std::log(sum);
-        out.logprobs.push_back(static_cast<float>(row[static_cast<std::size_t>(tokens[position + 1])] - lse));
+        // log1p of the sum beside the maximum: a near-certain token keeps its tiny log-probability (DR-613).
+        const LogNormalizer norm = log_normalizer(row);
+        out.logprobs.push_back(static_cast<float>(norm.logprob(row[static_cast<std::size_t>(tokens[position + 1])])));
         if (options.top_k != 0) {
             std::vector<std::int32_t> ids(row.size());
             for (std::size_t i = 0; i < ids.size(); ++i) { ids[i] = static_cast<std::int32_t>(i); }
@@ -64,12 +61,12 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             });
             for (std::uint32_t k = 0; k < options.top_k; ++k) {
                 out.top_ids.push_back(ids[k]);
-                out.top_logprobs.push_back(static_cast<float>(row[ids[k]] - lse));
+                out.top_logprobs.push_back(static_cast<float>(norm.logprob(row[ids[k]])));
             }
         }
         for (std::uint32_t k = 0; k < options.candidates_per_position; ++k) {
             const TokenId id = options.candidates[static_cast<std::size_t>(scored) * options.candidates_per_position + k];
-            out.candidate_logprobs.push_back(static_cast<float>(row[id] - lse)); // ids checked above
+            out.candidate_logprobs.push_back(static_cast<float>(norm.logprob(row[id]))); // ids checked above
         }
         if (next_logits < options.logits_positions.size() && options.logits_positions[next_logits] == scored) {
             out.logits.insert(out.logits.end(), row.begin(), row.end());

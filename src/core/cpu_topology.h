@@ -25,6 +25,14 @@ struct PhysicalCore {
 // machine's. 0 when unknown.
 [[nodiscard]] std::uint32_t process_logical_cpus() noexcept;
 
+// The same CPUs as a mask (bits past 63 dropped); 0 when unknown.
+[[nodiscard]] std::uint64_t process_cpu_mask() noexcept;
+
+// cores with each core cut to the CPUs of llowed and the cores left with none dropped (RX-499: a cpuset that
+// allows only some siblings, or some cores, must not pin a worker where the process may not run). llowed 0 (unknown)
+// leaves them as they are.
+[[nodiscard]] std::vector<PhysicalCore> restrict_cores(std::vector<PhysicalCore> cores, std::uint64_t allowed);
+
 // The lowest logical CPU of a non-empty mask.
 [[nodiscard]] int first_cpu(std::uint64_t cpus) noexcept;
 

@@ -160,11 +160,13 @@ int main() {
         std::filesystem::remove(file);
         check(!load_cpu_rate_reference(file, "a"), "no file: no reference");
         SettledCpuRates settled;
-        settled.experts  = 19'500.0;
-        settled.columns  = 48'000.0;
-        settled.readings = {19'000.0, 19'500.0};
+        settled.experts       = 19'500.0;
+        settled.columns       = 48'000.0;
+        settled.quiet_experts = 19'500.0;
+        settled.quiet_columns = 48'000.0;
+        settled.readings      = {19'000.0, 19'500.0};
         save_cpu_rate_reference(file, "a", settled);
-        settled.experts = 9'000.0;
+        settled.experts = settled.quiet_experts = 9'000.0;
         save_cpu_rate_reference(file, "b", settled);
         auto loaded = load_cpu_rate_reference(file, "a");
         check(loaded && loaded->experts == 19'500.0 && loaded->columns == 48'000.0 && loaded->when.size() == 10,
@@ -180,12 +182,30 @@ int main() {
         save_cpu_rate_reference(file, "a", SettledCpuRates{});
         loaded = load_cpu_rate_reference(file, "a");
         check(loaded && loaded->experts == 19'500.0, "a confirmed, a busy or a reading-less start records nothing");
-        settled.experts = 21'000.0;
+        settled.experts = settled.quiet_experts = 21'000.0;
         save_cpu_rate_reference(file, "a", settled);
         loaded               = load_cpu_rate_reference(file, "a");
         const auto other_key = load_cpu_rate_reference(file, "b");
         check(loaded && loaded->experts == 21'000.0 && other_key && other_key->experts == 9'000.0,
               "a later full settle replaces its key's reference and keeps the others");
+        // DR-467: a busy reading above the quiet ones stands for the session, never for the reference.
+        int pauses_467 = 0;
+        std::size_t next_467 = 0;
+        const std::vector<CpuRateReading> mixed{{10'000.0, 40'000.0, -1.0, ""}, {12'000.0, 45'000.0, 0.30, ""}};
+        const SettledCpuRates mixed_rates = settle_cpu_rates(
+            [&]() -> std::optional<CpuRateReading> {
+                if (next_467 == mixed.size()) { return std::nullopt; }
+                return mixed[next_467++];
+            },
+            [&] { ++pauses_467; });
+        check(mixed_rates.experts == 12'000.0 && mixed_rates.columns == 45'000.0 && mixed_rates.busy_share < 0.0,
+              "the session takes the best reading, busy or not");
+        check(mixed_rates.quiet_experts == 10'000.0 && mixed_rates.quiet_columns == 40'000.0,
+              "the quiet maxima leave the busy reading out");
+        save_cpu_rate_reference(file, "a", mixed_rates);
+        loaded = load_cpu_rate_reference(file, "a");
+        check(loaded && loaded->experts == 10'000.0 && loaded->columns == 40'000.0,
+              "the reference records the quiet readings' best, not the busy reading");
         std::filesystem::remove(file);
     }
     // RX-431: a malformed row (infinite, trailing text, not a number, non-positive) is skipped, a later valid row for
@@ -209,6 +229,8 @@ int main() {
         SettledCpuRates bad;
         bad.experts  = std::numeric_limits<double>::infinity();
         bad.columns  = 48'000.0;
+        bad.quiet_experts = std::numeric_limits<double>::infinity();
+        bad.quiet_columns = 48'000.0;
         bad.readings = {1.0};
         save_cpu_rate_reference(file, "a", bad);
         check(!std::filesystem::exists(file), "a non-finite rate is not saved");
@@ -219,6 +241,21 @@ int main() {
     const unsigned machine      = std::thread::hardware_concurrency();
     check(process >= 1, "the process may run on at least one logical CPU");
     check(machine == 0 || process <= machine, "the process's logical CPUs are at most the machine's");
+    check(std::popcount(infernix::process_cpu_mask()) == static_cast<int>(process) || process > 64,
+          "the process's CPU mask is not its logical CPUs");
+
+    // RX-499: a cpuset that allows only each core's second sibling, or only some cores, keeps the allowed CPUs.
+    {
+        using infernix::PhysicalCore;
+        const std::vector<PhysicalCore> machine_cores{{0b0011, 1}, {0b1100, 1}, {0b110000, 0}};
+        const auto second_only = infernix::restrict_cores(machine_cores, 0b101010);
+        check(second_only.size() == 3 && second_only[0].cpus == 0b0010 && second_only[1].cpus == 0b1000 &&
+                  second_only[2].cpus == 0b100000 && second_only[0].efficiency == 1,
+              "a second-sibling-only cpuset lost its allowed siblings");
+        const auto sparse = infernix::restrict_cores(machine_cores, 0b0001);
+        check(sparse.size() == 1 && sparse[0].cpus == 0b0001, "cores outside a sparse cpuset were kept");
+        check(infernix::restrict_cores(machine_cores, 0).size() == 3, "an unknown mask dropped cores");
+    }
 
     const auto cores = infernix::physical_cores();
     if (cores.empty()) {

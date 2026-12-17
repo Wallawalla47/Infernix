@@ -648,8 +648,8 @@ most once while the SSD keeps it (blocks are immutable):
   to 8 candidates are tried. The bound keeps write-backs from displacing one another's backups in
   turn (a test of the first unbounded version looped forever doing exactly that). Held snapshots
   (§9.6) are never SSD victims.
-- A failed write leaves the entries as they were; after three failures the tier stops writing and
-  keeps reading.
+- A failed write leaves the entries as they were; after three failures in a row (a write that lands
+  resets the run) the tier stops writing and keeps reading.
 
 Write policy (2026-11-06/07, the owner's request to cut SSD writes; measurements in §16.9):
 

@@ -108,9 +108,10 @@ std::optional<CpuRateReference> load_cpu_rate_reference(const std::filesystem::p
 }
 
 void save_cpu_rate_reference(const std::filesystem::path& path, const std::string& key, const SettledCpuRates& rates) {
+    // The quiet readings' best, never a busy reading's (DR-467): a reference stands for the quiet machine.
     if (path.empty() || rates.readings.empty() || rates.confirmed || rates.busy_share >= 0.0 || rates.unverified ||
-        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.experts) || !std::isfinite(rates.columns) ||
-        rates.experts <= 0.0 || rates.columns <= 0.0) {
+        key.find_first_of("\t\n\r") != std::string::npos || !std::isfinite(rates.quiet_experts) ||
+        !std::isfinite(rates.quiet_columns) || rates.quiet_experts <= 0.0 || rates.quiet_columns <= 0.0) {
         return;
     }
     try {
@@ -131,7 +132,7 @@ void save_cpu_rate_reference(const std::filesystem::path& path, const std::strin
             if (in.bad()) { return; } // a read error part-way: the rows read are not the whole registry
         }
         char numbers[96];
-        std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.experts, rates.columns);
+        std::snprintf(numbers, sizeof(numbers), "\t%.0f\t%.0f\t", rates.quiet_experts, rates.quiet_columns);
         kept.push_back(key + numbers + today());
         TemporarySibling temporary(file);
         {

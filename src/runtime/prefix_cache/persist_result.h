@@ -10,6 +10,9 @@ namespace infernix::runtime::prefix_cache {
 struct PersistResult {
     bool ok = false;
     std::string message; // why nothing was saved or loaded
+    // Save only, POSIX: the file was published (renamed into place) but its directory could not be synced, so the rename
+    // may not survive a crash (DR-082); why. Empty when the rename is durable.
+    std::string durability_unconfirmed;
     std::uint64_t blocks    = 0;
     std::uint64_t snapshots = 0;
     std::uint64_t bytes     = 0;

@@ -30,6 +30,8 @@
 #ifndef _WIN32
 #    include <fcntl.h>
 #    include <unistd.h>
+
+#    include <cerrno>
 #endif
 
 #include <algorithm>
@@ -128,17 +130,45 @@ private:
     std::size_t at_ = 0;
 };
 
-// POSIX: the rename itself is durable only once its directory is (Windows' rename journals it).
-void make_rename_durable([[maybe_unused]] const std::filesystem::path& path) noexcept {
+// POSIX: the rename itself is durable only once its directory is (Windows' rename journals it). The directory is opened
+// before the rename (DR-082), and sync() reports why the rename's durability is unconfirmed (empty: it is durable).
+class RenameDurability {
+public:
+    explicit RenameDurability([[maybe_unused]] const std::filesystem::path& path) {
 #ifndef _WIN32
-    const std::filesystem::path directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-    const int fd = ::open(directory.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        (void)::fsync(fd);
-        ::close(fd);
-    }
+        const std::filesystem::path directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+        do {
+            fd_ = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (fd_ < 0 && errno == EINTR);
+        if (fd_ < 0) { error_ = std::string("its directory could not be opened: ") + std::strerror(errno); }
 #endif
-}
+    }
+    RenameDurability(const RenameDurability&)            = delete;
+    RenameDurability& operator=(const RenameDurability&) = delete;
+    ~RenameDurability() {
+#ifndef _WIN32
+        if (fd_ >= 0) { ::close(fd_); }
+#endif
+    }
+
+    [[nodiscard]] std::string sync() {
+#ifndef _WIN32
+        if (fd_ < 0) { return error_; }
+        int rc = 0;
+        do {
+            rc = ::fsync(fd_);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) { return std::string("its directory could not be synced: ") + std::strerror(errno); }
+#endif
+        return {};
+    }
+
+private:
+#ifndef _WIN32
+    int fd_ = -1;
+#endif
+    std::string error_;
+};
 
 // Issues one batch and waits for it; a failed transfer throws.
 void run_batch(DirectScratchFile& file, DirectScratchFile::Batch&& batch, const char* what) {
@@ -434,8 +464,9 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
         // The flush and the close can block, so an abandon that arrived meanwhile is seen here, once the scratch file
         // is closed: the rename is the commit point, and nothing after it stops the save.
         check_abandoned();
+        RenameDurability durability(path);
         temporary.publish();
-        make_rename_durable(path);
+        out.durability_unconfirmed = durability.sync();
         out.bytes     = total;
         out.blocks    = nodes.size();
         out.snapshots = snapshots.size();

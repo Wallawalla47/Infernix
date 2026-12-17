@@ -112,6 +112,14 @@ Expected oracle(const std::vector<std::uint16_t>& logits, std::int32_t physical_
                     : 0.0;
         }
         expected.records[column * kRecord + kChoices] = restricted / full;
+        // The log of the mass, in the log domain about the permitted set's own maximum: finite however small the
+        // mass (an FP64 quotient underflows too, below about e^-745).
+        double permitted_top = -std::numeric_limits<double>::infinity();
+        for (const std::int32_t token : permitted) { permitted_top = std::max(permitted_top, value(token)); }
+        double permitted_sum = 0.0;
+        for (const std::int32_t token : permitted) { permitted_sum += std::exp(value(token) - permitted_top); }
+        expected.records[column * kRecord + kChoices + 1] =
+            std::min(0.0, permitted_top + std::log(permitted_sum) - (top + std::log(full)));
         expected.argmax[column]                       = best;
         if (!observe.empty()) {
             const double log_full = top + std::log(full);
@@ -185,6 +193,8 @@ int run_case(const std::string& label, std::int32_t physical_rows, std::int32_t 
     const auto records = from_device<float>(device_records.data(), expected.records.size());
     std::vector<double> constrained_records;
     std::vector<double> constrained_expected;
+    std::vector<double> log_masses;
+    std::vector<double> log_masses_expected;
     std::vector<std::uint32_t> untouched_bits;
     for (std::size_t column = 0; column < descriptors.size(); ++column) {
         for (std::int32_t i = 0; i < kRecord; ++i) {
@@ -193,6 +203,9 @@ int run_case(const std::string& label, std::int32_t physical_rows, std::int32_t 
                 std::uint32_t bits = 0;
                 std::memcpy(&bits, &records[index], sizeof(bits));
                 untouched_bits.push_back(bits);
+            } else if (i == kChoices + 1) {
+                log_masses.push_back(records[index]);
+                log_masses_expected.push_back(expected.records[index]);
             } else {
                 constrained_records.push_back(records[index]);
                 constrained_expected.push_back(expected.records[index]);
@@ -203,6 +216,11 @@ int run_case(const std::string& label, std::int32_t physical_rows, std::int32_t 
     if (!constrained_records.empty()) {
         failures += verify_reduction(label + " records", constrained_records, constrained_expected,
                                      kRecordCriterion);
+    }
+    // The log of the mass is a log-probability: the observations' criterion (DR-329).
+    if (!log_masses.empty()) {
+        failures += verify_reduction(label + " log masses", log_masses, log_masses_expected,
+                                     kObservedCriterion);
     }
     failures += verify_exact((label + " leaves unconstrained records").c_str(), untouched_bits,
                              std::vector<std::uint32_t>(untouched_bits.size(), 0xcdcdcdcdu));
@@ -384,6 +402,13 @@ INFERNIX_OP_TEST(token_constraint) {
     // Equal logits: every observed token and the maximum share one log-probability, -log(V).
     failures += run_case("constrain_logits observes equal logits", 523, 509, flat, {0, -1, 0, -2 - 508},
                          small_choices, {4}, true, observe_lists(4, 509, -1));
+    // DR-329: a forced token about e^-136 of the distribution. Its mass underflows FP32 to 0; its log stays exact.
+    {
+        std::vector<std::uint16_t> improbable = random_logits(523, 509, 2, 13);
+        improbable[100]                       = f32_to_bf16(-100.0f);
+        failures += run_case("constrain_logits keeps an underflowing mass's log", 523, 509, improbable,
+                             {-2 - 100, -1}, small_choices, {4}, true);
+    }
     failures += run_validation_cases();
     if (failures == 0) { std::cout << "constrain_logits tests passed\n"; }
     return failures == 0 ? 0 : 1;

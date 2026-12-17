@@ -63,7 +63,8 @@ CpuPlacement cpu_placement(const OffloadSwitches& switches, std::uint32_t config
         }
         return out;
     }
-    std::vector<PhysicalCore> cores = physical_cores();
+    // Only the CPUs the process may run on (RX-499): a worker pinned to a sibling outside its cpuset cannot run there.
+    std::vector<PhysicalCore> cores = restrict_cores(physical_cores(), process_cpu_mask());
     if (cores.empty()) {
         out.text = "CPU placement ignored: the CPU topology is unknown (or the machine has more than 64 logical CPUs)";
         return out;

@@ -110,6 +110,32 @@ std::uint32_t process_logical_cpus() noexcept {
 #endif
 }
 
+std::uint64_t process_cpu_mask() noexcept {
+#if defined(_WIN32)
+    DWORD_PTR process = 0, system = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) { return static_cast<std::uint64_t>(process); }
+    return 0;
+#elif defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) { return 0; }
+    std::uint64_t mask = 0;
+    for (int c = 0; c < 64; ++c) {
+        if (CPU_ISSET(c, &set)) { mask |= std::uint64_t{1} << c; }
+    }
+    return mask;
+#else
+    return 0;
+#endif
+}
+
+std::vector<PhysicalCore> restrict_cores(std::vector<PhysicalCore> cores, std::uint64_t allowed) {
+    if (allowed == 0) { return cores; }
+    for (PhysicalCore& core : cores) { core.cpus &= allowed; }
+    std::erase_if(cores, [](const PhysicalCore& core) { return core.cpus == 0; });
+    return cores;
+}
+
 int first_cpu(std::uint64_t cpus) noexcept { return cpus == 0 ? -1 : std::countr_zero(cpus); }
 
 std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept {

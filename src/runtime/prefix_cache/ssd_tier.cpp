@@ -26,7 +26,9 @@ constexpr std::uint32_t kWriteJobs = 2;
 // refused scans once in two seconds, not ten times a second.
 constexpr std::chrono::milliseconds kWriteRetry{100};
 constexpr std::chrono::milliseconds kWriteRetryMax{2000};
-// After this many failed writes the tier stops writing (reads go on).
+// After this many failed writes in a row the tier stops writing (reads go on). A write that lands resets the run
+// (DR-864): transient failures spread over a long session never add up to a stop; Counters::write_failures keeps
+// the total.
 constexpr std::uint64_t kWriteFailureLimit = 3;
 // Consecutive slabs join one I/O up to this size: several in flight reach a drive's sequential rate.
 constexpr std::size_t kMaxIoBytes = 8U << 20U;
@@ -420,7 +422,7 @@ void SsdTier::issue_write(PrefixCacheIndex& index, std::uint64_t tag, Job& job) 
         // A transfer the file refuses fails like one the drive fails: the entries stay as they were.
         index.abort_ssd_write(job.job);
         release_budget(job);
-        ++counters_.write_failures;
+        write_failed();
         note_error(error);
         write_finished(job);
         if (job.staging) {
@@ -466,7 +468,7 @@ void SsdTier::apply_codec(PrefixCacheIndex& index) {
             } catch (const std::exception& error) {
                 // An encoded write that cannot be issued fails like a refused transfer.
                 note_error(error);
-                ++counters_.write_failures;
+                write_failed();
                 index.abort_ssd_write(job.job);
                 release_budget(job);
                 write_finished(job);
@@ -549,8 +551,9 @@ void SsdTier::apply(PrefixCacheIndex& index) {
                     ++manifest_revision_;
                 }
                 index.complete_ssd_write(job.job);
+                consecutive_write_failures_ = 0;
             } else {
-                ++counters_.write_failures;
+                write_failed();
                 index.abort_ssd_write(job.job);
             }
             if (job.staging) {
@@ -585,7 +588,7 @@ bool SsdTier::budget_still_blocked(const PrefixCacheIndex& index) const noexcept
 bool SsdTier::compute_wanted(const PrefixCacheIndex& index) const noexcept {
     const std::uint64_t room   = index.host_lossless_slabs() + write_slabs_in_flight_;
     const std::uint64_t target = write_back_target(index);
-    return counters_.write_failures < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
+    return consecutive_write_failures_ < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
            !(packed_write_busy_ && 2U * room >= target) && !budget_still_blocked(index) && room < target;
 }
 
@@ -596,7 +599,7 @@ void SsdTier::publish_due(const PrefixCacheIndex& index) noexcept {
 }
 
 void SsdTier::start_write_backs(PrefixCacheIndex& index) {
-    if (counters_.write_failures >= kWriteFailureLimit) { return; }
+    if (consecutive_write_failures_ >= kWriteFailureLimit) { return; }
     if (budget_ && budget_still_blocked(index)) { return; }
     const auto began = std::chrono::steady_clock::now();
     struct Timed {
@@ -638,7 +641,7 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
     // needed: with slack the tier waits for the packed write.
     // The failure limit is tested at every start: a write the file refuses at once (issue_write) fails here,
     // inside the loop, and its candidate is offered again.
-    while (counters_.write_failures < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
+    while (consecutive_write_failures_ < kWriteFailureLimit && writes_in_flight_ < kWriteJobs &&
            index.host_lossless_slabs() + write_slabs_in_flight_ < target) {
         const bool slack = 2U * (index.host_lossless_slabs() + write_slabs_in_flight_) >= target;
         if (packed_write_busy_ && slack) { break; }

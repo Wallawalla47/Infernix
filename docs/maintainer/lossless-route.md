@@ -241,6 +241,12 @@ binary32, as for the Qwen families: owner 2026-10-21) over the 200,058 real rows
 `--logits-dtype bf16` (2026-11-29): `ℓ = bf16(x W_head)`, each exact sum correctly rounded once to BF16, and the same
 FP32 softcap of it, as Transformers' BF16 model computes `lm_head(x).float()` and its softcap; `L` stays binary32.
 
+Scoring's log-probabilities (and the prompt readout's) come from `L` on the host in FP64: `(L_t - max) - log1p(rest)`,
+`rest` the sum of `exp(L_j - max)` beside one occurrence of the maximum (`models::log_normalizer`). **A scoring fix,
+2026-12-17 (DR-613, under the owner's rule of 2026-12-08 that a fix may change bits):** the log of `1 + rest` rounded a
+near-certain token's `-rest` (below 1.1e-16) to 0; every reported log-probability may change in its last bits, the
+logits themselves do not. `SCORING` in `tools/quality/certify.py` is 3 since this fix.
+
 ## 3. Kernels
 
 **Linear** (`lossless_linear`, `include/infernix/ops/lossless_linear.h`): each 64-element block of an

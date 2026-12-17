@@ -223,6 +223,10 @@ public:
     // Restarts RuntimeStats::execution's maxima (counts and totals keep running), so they describe
     // what follows: a benchmark's measured runs, or serving after the startup warm-up.
     void reset_execution_maxima() noexcept;
+    // Marks what the requests that follow are, in EngineOptions::route_trace_path's trace (a Phase record before the
+    // next round, DR-855), so a replay can tell a benchmark's priming and warm-up traffic from its measured runs.
+    // `test` names the caller's test. Call it between requests; without a route trace it records nothing.
+    void mark_route_trace_phase(RouteTracePhase phase, std::uint32_t test) noexcept;
 
     // Begins the orderly stop without waiting for it: new work is refused, and queued and active
     // generation requests end with an Unavailable error within one unit of work. A Generation

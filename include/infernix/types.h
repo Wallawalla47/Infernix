@@ -661,6 +661,10 @@ private:
 // rounded state. Device snapshots stay exact.
 enum class HybridHostStatePrecision : std::uint8_t { Fp32, Fp24, Bf16 };
 
+// What a benchmark's requests are, in the route trace (Engine::mark_route_trace_phase): its CUDA-graph priming requests,
+// a test's warm-up repetitions, or its measured ones.
+enum class RouteTracePhase : std::uint32_t { Prime = 0, Warmup = 1, Measured = 2 };
+
 // Prefix-cache tuning. Every field is optional: Engine construction derives the unset ones from
 // max_concurrency, prefill_chunk and whether a Host tier exists (ContextCacheOptions::host_capacity_bytes,
 // sized automatically when unset, 0 disables it), and Engine::options() reports the effective values.
@@ -840,7 +844,7 @@ struct EngineOptions {
     // Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): writes the internal per-round route
     // trace (runtime/expert_offload/route_trace.h) to this file, truncating it at startup. Empty
     // (default): no trace is written and the run is numerically unchanged. Programs without
-    // offloaded experts ignore it.
+    // offloaded experts ignore it. Engine::mark_route_trace_phase marks a benchmark's phases in it.
     std::filesystem::path route_trace_path;
     std::size_t grammar_cache_bytes    = 256ULL * 1024 * 1024;
     // Message the model receives when it hits its thinking budget, closed as the chat template
@@ -1205,6 +1209,9 @@ struct ConstrainedDraw {
     std::vector<float> probabilities;
     // The permitted tokens' share of the whole next-token distribution.
     float mass = 0.0F;
+    // Its natural log (at most 0), computed in the log domain: finite where `mass` underflows FP32, so a forced
+    // token's log-probability stays exact however improbable the token (DR-329).
+    float log_mass = 0.0F;
     // For a step with an observe list: the log-probabilities of its tokens in their order, and
     // the step's largest log-probability (both over the whole distribution, temperature 1, from
     // the logits the sampler reads, before penalties). Empty and 0 otherwise.
@@ -1626,6 +1633,10 @@ struct PromptInput {
 struct ChatTokens {
     std::vector<TokenId> ids;
     std::vector<std::uint8_t> generated;
+    // False when the template's assistant turns could not all be located in the rendered chat (a custom template
+    // without the family's turn delimiters): generated is then all 0 and attributes nothing, and a consumer that
+    // scores the model's own tokens must refuse the chat rather than score none of it (DR-780).
+    bool generated_marked = true;
 };
 
 enum class RequestErrorKind : std::uint8_t {

@@ -128,6 +128,9 @@ struct DirectReadQueue::Impl {
         std::uint32_t issues = 0, hard_failures = 0, timeouts = 0, transient_retries = 0;
         Clock::time_point issued{}, first_transient{}, not_before{};
         bool timed_out = false, stalled = false, transient_seen = false;
+        // Its timeout passed but the device could not abandon it (a POSIX pread): it completes normally, and its past
+        // deadline no longer sets the next wake (RX-649: every wait had been zero until it landed).
+        bool timeout_passed = false;
     };
 
     // A finished device read waiting to be applied (held by the delay fault, or synthetic).
@@ -486,8 +489,9 @@ struct DirectReadQueue::Impl {
     void issue(Io& io, Clock::time_point now) {
         ++io.issues;
         const std::uint64_t n = ++stats.issued;
-        io.issued    = now;
-        io.timed_out = false;
+        io.issued         = now;
+        io.timed_out      = false;
+        io.timeout_passed = false;
         flight.push_back(io.self);
         ++in_class[static_cast<int>(io.priority)];
         if (faults.fail_read != 0 && n >= faults.fail_read && n < faults.fail_read + faults.fail_count) {
@@ -512,10 +516,13 @@ struct DirectReadQueue::Impl {
     void check_timeouts(Clock::time_point now) {
         for (const std::size_t i : flight) {
             Io& io = ios[i];
-            if (!io.timed_out && now - io.issued >= timeout_of(io) && platform_cancel(io)) {
+            if (io.timed_out || io.timeout_passed || now - io.issued < timeout_of(io)) { continue; }
+            if (platform_cancel(io)) {
                 io.timed_out = true;
                 ++io.timeouts;
                 ++stats.timeouts;
+            } else {
+                io.timeout_passed = true;
             }
         }
     }
@@ -617,7 +624,7 @@ struct DirectReadQueue::Impl {
         for (const auto& f : held) { due = std::min(due, f.release); }
         for (const std::size_t i : backoff) { due = std::min(due, ios[i].not_before); }
         for (const std::size_t i : flight) {
-            if (!ios[i].timed_out) { due = std::min(due, ios[i].issued + timeout_of(ios[i])); }
+            if (!ios[i].timed_out && !ios[i].timeout_passed) { due = std::min(due, ios[i].issued + timeout_of(ios[i])); }
         }
         return due;
     }

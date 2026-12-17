@@ -1,4 +1,5 @@
 #include "models/inkling2/program/program_impl.h"
+#include "models/score_logits.h"
 
 namespace infernix::models::inkling2::detail {
 
@@ -138,7 +139,8 @@ void ProgramImpl::take_constraint_draws(std::size_t rows) {
         const float* record     = records.data() + row * ops::kTokenConstraintRecord;
         ConstrainedDraw draw{.token         = sampled_tokens_[row],
                              .probabilities = std::vector<float>(record, record + count),
-                             .mass          = record[ops::kTokenConstraintChoices]};
+                             .mass          = record[ops::kTokenConstraintChoices],
+                             .log_mass      = record[ops::kTokenConstraintChoices + 1]};
         if (staged_steps_[row] < p.observe.size()) {
             const float* values = observed.data() + row * ops::kTokenObserveRecord;
             draw.observed_logprobs.assign(values, values + p.observe[staged_steps_[row]].size());
@@ -438,21 +440,16 @@ PromptReadout ProgramImpl::readout(const Lane& lane, std::int32_t column) {
     CUDA_CHECK(cudaMemcpyAsync(row.data(), call_logits() + static_cast<std::size_t>(column) * vocab_, row.size() * 4,
                                cudaMemcpyDeviceToHost, device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    double max = -std::numeric_limits<double>::infinity();
     std::int32_t top = 0;
-    for (std::int32_t v = 0; v < vocab_; ++v) {
-        if (row[v] > max) {
-            max = row[v];
-            top = v;
-        }
+    for (std::int32_t v = 1; v < vocab_; ++v) {
+        if (row[v] > row[top]) { top = v; }
     }
-    double sum = 0;
-    for (const float v : row) { sum += std::exp(static_cast<double>(v) - max); }
-    const double lse = max + std::log(sum);
+    // log1p of the sum beside the maximum: a near-certain token keeps its tiny log-probability (DR-613).
+    const LogNormalizer norm = log_normalizer(row);
     PromptReadout out;
-    for (const TokenId id : lane.options.readout_tokens) { out.logprobs.push_back(static_cast<float>(row[id] - lse)); }
+    for (const TokenId id : lane.options.readout_tokens) { out.logprobs.push_back(static_cast<float>(norm.logprob(row[id]))); }
     out.top_token   = top;
-    out.top_logprob = static_cast<float>(max - lse);
+    out.top_logprob = static_cast<float>(norm.logprob(row[top]));
     return out;
 }
 

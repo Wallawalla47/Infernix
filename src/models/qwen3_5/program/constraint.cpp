@@ -156,6 +156,7 @@ ProgramImpl::read_constraint_draws(const RequestConstraintPlan& plan, std::uint3
             .token         = tokens[index],
             .probabilities = std::vector<float>(record, record + permitted),
             .mass          = record[ops::kTokenConstraintChoices],
+            .log_mass      = record[ops::kTokenConstraintChoices + 1],
         };
         if (!plan.observe.empty()) {
             const float* values = observed.data() + index * kObserved;

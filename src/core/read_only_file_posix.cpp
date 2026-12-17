@@ -191,6 +191,24 @@ void ReadOnlyFile::read_direct_blocks(std::span<const std::uint64_t> offsets, st
                 const long submitted = ::syscall(SYS_io_submit, context, 1L, &submit);
                 if (submitted != 1) {
                     if (submitted < 0 && errno == EAGAIN && in_flight > 0) { break; } // reap first
+                    if (submitted < 0 && errno == EAGAIN) {
+                        // Nothing in flight to reap (RX-609: the system's AIO queue is full for now): this block is
+                        // read serially into its idle slot and consumed once, and the next is offered to the kernel
+                        // again. No read is replayed.
+                        const std::span<std::byte> target(ring.data() + slot * block_bytes, block_bytes);
+                        if (read_direct(offsets[next], target) != block_bytes) {
+                            short_read = true;
+                            break;
+                        }
+                        try {
+                            consume(next, target);
+                        } catch (...) {
+                            consume_error = std::current_exception();
+                            break;
+                        }
+                        ++next;
+                        continue;
+                    }
                     if (submitted < 0 && errno == EINTR) { continue; }
                     failure = submitted < 0 ? errno : EIO;
                     break;

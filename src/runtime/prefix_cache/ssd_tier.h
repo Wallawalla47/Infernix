@@ -243,6 +243,12 @@ private:
     std::uint64_t refused_epoch_ = 0;
     std::vector<DirectScratchFile::Completion> completions_;
     Counters counters_;
+    // Failed writes since the last one that landed: the stop rule's count (DR-864); counters_ keeps the total.
+    std::uint64_t consecutive_write_failures_ = 0;
+    void write_failed() noexcept {
+        ++counters_.write_failures;
+        ++consecutive_write_failures_;
+    }
     std::string last_error_;
     // Records a failure's text in last_error_ without throwing (a failed copy leaves it empty): every failure path
     // settles its job whatever memory is left.

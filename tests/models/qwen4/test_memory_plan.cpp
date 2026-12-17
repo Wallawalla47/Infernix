@@ -18,6 +18,10 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <random>
 #include <functional>
 #include <future>
 #include <stdexcept>
@@ -1287,6 +1291,31 @@ void test_ram_monitor() {
     require(kernel_release_is_wsl("5.15.167.4-microsoft-standard-WSL2") && kernel_release_is_wsl("4.4.0-19041-Microsoft") &&
                 !kernel_release_is_wsl("6.8.0-45-generic") && !kernel_release_is_wsl(""),
             "the WSL kernel release test");
+
+    // RX-498: a finite limit on a nested cgroup holds under an unlimited root; the tightest level wins.
+    {
+        require(cgroup_v2_path("12:pids:/x\n0::/system.slice/infernix.service\n") ==
+                    std::optional<std::string>("/system.slice/infernix.service") &&
+                    !cgroup_v2_path("12:pids:/x\n").has_value(),
+                "the cgroup v2 path of /proc/self/cgroup");
+        const std::filesystem::path mount =
+            std::filesystem::temp_directory_path() / ("infernix_cgroup_" + std::to_string(std::random_device{}()));
+        const auto write = [&](const std::filesystem::path& relative, const char* max, const char* current) {
+            std::filesystem::create_directories(mount / relative);
+            std::ofstream(mount / relative / "memory.max") << max << '\n';
+            std::ofstream(mount / relative / "memory.current") << current << '\n';
+        };
+        write("", "max", "999999999");
+        write("system.slice", "max", "500");
+        write("system.slice/infernix.service", "4000", "1000");
+        require(cgroup_memory_headroom(mount.string(), "/system.slice/infernix.service") == std::optional<std::uint64_t>(3000),
+                "a nested cgroup's finite limit under an unlimited root was not applied");
+        write("system.slice", "2000", "1500");
+        require(cgroup_memory_headroom(mount.string(), "/system.slice/infernix.service") == std::optional<std::uint64_t>(500),
+                "a tighter ancestor's headroom was not applied");
+        require(!cgroup_memory_headroom(mount.string(), "/").has_value(), "an unlimited root gave a headroom");
+        std::filesystem::remove_all(mount);
+    }
 }
 
 int main() {

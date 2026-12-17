@@ -1083,6 +1083,41 @@ void test_refused_submit(const std::filesystem::path& directory) {
     index.check_invariants();
 }
 
+// DR-864: the stop counts failures in a row. Three rounds, each one refused write and then a write that lands: three
+// failures in all, never two in a row, and the tier keeps writing (a total-count limit stopped it at the third
+// failure, so nothing landed after it). A first conversation gives the Host tier the dirty data write-back starts at.
+void test_failures_reset_by_landed_write(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); });
+    const auto writes = [&] { return tier.counters().image_writes + tier.counters().block_writes; };
+    (void)publish(index, backend, 860, 2);
+    for (std::uint64_t round = 1; round <= 3; ++round) {
+        (void)publish(index, backend, 860 + static_cast<std::uint32_t>(round), 3);
+        const std::uint64_t before = writes();
+        infernix::runtime::prefix_cache::testing::fail_ssd_writes(1, 0);
+        for (int i = 0; i < 50 && tier.counters().write_failures < round; ++i) {
+            (void)tier.poll(index);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        infernix::runtime::prefix_cache::testing::fail_ssd_writes(0, 0);
+        require(tier.counters().write_failures == round,
+                "round " + std::to_string(round) + ": one refused write (" +
+                    std::to_string(tier.counters().write_failures) + " in all)");
+        const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (writes() == before && std::chrono::steady_clock::now() < stop) {
+            (void)tier.poll(index);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        settle(tier, index);
+        require(writes() > before, "round " + std::to_string(round) + ": a write lands after the refused one (" +
+                                       std::to_string(tier.counters().write_failures) + " failures in all)");
+    }
+    tier.drain(index);
+    index.check_invariants();
+}
+
 // A promotion whose read cannot be submitted (here a misaligned destination, which the file refuses) has read
 // nothing, so the entry keeps its SSD copies (PC-03): Unavailable now, and a later promotion reads them back.
 void test_refused_promotion(const std::filesystem::path& directory) {
@@ -1636,6 +1671,7 @@ int main() {
         test_room_wait(directory / "room");
         test_idle_retry(directory / "retry");
         test_refused_submit(directory / "refused");
+        test_failures_reset_by_landed_write(directory / "failures-reset");
         test_refused_promotion(directory / "refused-promotion");
         test_file_round_trip(directory / "file");
         test_file_extra(directory / "extra");

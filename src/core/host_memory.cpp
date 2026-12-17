@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -83,8 +85,10 @@ std::optional<std::uint64_t> proc_kib_field(const char* path, const std::string&
     return std::nullopt;
 }
 
+#endif
+
 // A cgroup v2 memory file holding one byte count ("max" means unlimited).
-std::optional<std::uint64_t> cgroup_bytes(const char* path) {
+std::optional<std::uint64_t> cgroup_bytes(const std::filesystem::path& path) {
     std::ifstream file(path);
     std::string value;
     if (!(file >> value) || value == "max") { return std::nullopt; }
@@ -92,9 +96,37 @@ std::optional<std::uint64_t> cgroup_bytes(const char* path) {
         return std::stoull(value);
     } catch (const std::exception&) { return std::nullopt; }
 }
-#endif
 
 } // namespace
+
+std::optional<std::string> cgroup_v2_path(std::string_view proc_self_cgroup) {
+    std::size_t begin = 0;
+    while (begin < proc_self_cgroup.size()) {
+        std::size_t end = proc_self_cgroup.find('\n', begin);
+        if (end == std::string_view::npos) { end = proc_self_cgroup.size(); }
+        std::string_view line = proc_self_cgroup.substr(begin, end - begin);
+        if (!line.empty() && line.back() == '\r') { line.remove_suffix(1); }
+        if (line.starts_with("0::")) { return std::string(line.substr(3)); }
+        begin = end + 1;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> cgroup_memory_headroom(const std::string& mount, std::string_view cgroup) {
+    std::optional<std::uint64_t> headroom;
+    const std::filesystem::path root(mount);
+    for (std::filesystem::path level = std::filesystem::path(std::string(cgroup)).relative_path();;
+         level = level.parent_path()) {
+        const std::filesystem::path directory = level.empty() ? root : root / level;
+        if (const auto limit = cgroup_bytes(directory / "memory.max")) {
+            const std::uint64_t used = cgroup_bytes(directory / "memory.current").value_or(0);
+            const std::uint64_t room = *limit > used ? *limit - used : 0;
+            headroom                 = headroom ? std::min(*headroom, room) : room;
+        }
+        if (level.empty()) { break; }
+    }
+    return headroom;
+}
 
 std::uint64_t available_host_memory_bytes() {
 #ifdef _WIN32
@@ -129,9 +161,16 @@ HostMemorySnapshot host_memory_snapshot() {
 #else
     out.total_physical     = proc_kib_field("/proc/meminfo", "MemTotal:").value_or(0);
     out.available_physical = available_host_memory_bytes();
-    if (const auto limit = cgroup_bytes("/sys/fs/cgroup/memory.max")) {
-        const std::uint64_t used = cgroup_bytes("/sys/fs/cgroup/memory.current").value_or(0);
-        out.available_physical   = std::min(out.available_physical, *limit > used ? *limit - used : 0);
+    // The process's own cgroup and its ancestors (RX-498): the root's limit alone missed a nested service's.
+    std::string own;
+    {
+        std::ifstream file("/proc/self/cgroup");
+        std::stringstream text;
+        text << file.rdbuf();
+        own = cgroup_v2_path(text.str()).value_or("/");
+    }
+    if (const auto headroom = cgroup_memory_headroom("/sys/fs/cgroup", own)) {
+        out.available_physical = std::min(out.available_physical, *headroom);
     }
     out.available_commit = out.available_physical + proc_kib_field("/proc/meminfo", "SwapFree:").value_or(0);
     out.process_private  = proc_kib_field("/proc/self/status", "VmRSS:").value_or(0);

@@ -221,7 +221,7 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
     }
     std::uint32_t header[16]{};
     in.read(reinterpret_cast<char*>(header), sizeof(header));
-    if (!in || std::memcmp(header, "NRTRACE1", 8) != 0 || header[2] != 2) {
+    if (!in || std::memcmp(header, "NRTRACE1", 8) != 0 || header[2] != 3) {
         std::cerr << "trace header is invalid\n";
         return 1;
     }
@@ -260,6 +260,9 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
         if (in.gcount() == 0) { break; }
         if (!in) { return fail("truncated"); }
         const std::uint32_t kind = head[0];
+        if (kind == 5) { // a Phase record (DR-855): this test marks no phases, so none may appear
+            return fail("an unmarked run wrote a Phase record");
+        }
         if (kind == 4) {
             const auto before = static_cast<long long>(head[4] | (static_cast<std::uint64_t>(head[5]) << 32));
             const auto after  = static_cast<long long>(head[6] | (static_cast<std::uint64_t>(head[7]) << 32));

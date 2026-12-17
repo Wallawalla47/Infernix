@@ -1,6 +1,7 @@
 #include "runtime/expert_offload/route_trace.h"
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -12,12 +13,29 @@
 namespace infernix::runtime::expert_offload {
 namespace {
 
-constexpr std::uint32_t kVersion = 2;
+constexpr std::uint32_t kVersion = 3;
 constexpr std::size_t kBufferBytes = std::size_t{4} << 20;
 
 std::mutex& seam_mutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+// The marked phase (mark_route_trace_phase): its generation is read on every record without the lock, which is taken
+// only when a mark is new.
+struct PhaseMark {
+    std::uint64_t generation = 0;
+    RouteTracePhase phase    = RouteTracePhase::Prime;
+    std::uint32_t test       = 0;
+};
+std::atomic<std::uint64_t> g_phase_generation{0};
+std::mutex& phase_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+PhaseMark& phase_mark() {
+    static PhaseMark mark;
+    return mark;
 }
 
 std::filesystem::path& seam_path() {
@@ -75,13 +93,30 @@ void RouteTrace::write(const void* data, std::size_t bytes) {
     }
 }
 
+// A phase marked since this trace's last record: its Phase record goes first, in execution order (DR-855).
+void RouteTrace::write_marked_phase() {
+    if (g_phase_generation.load(std::memory_order_acquire) == phase_seen_) { return; }
+    PhaseMark mark;
+    {
+        const std::lock_guard lock(phase_mutex());
+        mark = phase_mark();
+    }
+    if (mark.generation == phase_seen_) { return; }
+    phase_seen_ = mark.generation;
+    const std::array<std::uint32_t, 8> head{static_cast<std::uint32_t>(RouteTraceKind::Phase),
+                                            static_cast<std::uint32_t>(mark.phase), mark.test, 0, 0, 0, 0, 0};
+    write(head.data(), sizeof(head));
+}
+
 void RouteTrace::append(const RouteTraceRound& round, std::span<const std::int32_t> lanes,
                         std::span<const std::uint8_t> live, const std::int32_t* routes, std::size_t route_stride) {
     const std::uint64_t columns = static_cast<std::uint64_t>(round.rows) * round.width;
-    if (round.kind == RouteTraceKind::Graph || columns == 0 || columns > max_columns_ || lanes.size() != round.rows ||
-        (!live.empty() && live.size() < columns) || static_cast<std::uint64_t>(top_k_) * columns > route_stride) {
+    if (round.kind == RouteTraceKind::Graph || round.kind == RouteTraceKind::Phase || columns == 0 ||
+        columns > max_columns_ || lanes.size() != round.rows || (!live.empty() && live.size() < columns) ||
+        static_cast<std::uint64_t>(top_k_) * columns > route_stride) {
         throw std::logic_error("route trace: round does not match its routes");
     }
+    write_marked_phase();
     const std::array<std::uint32_t, 8> head{static_cast<std::uint32_t>(round.kind),
                                             static_cast<std::uint32_t>(columns),
                                             round.rows,
@@ -103,6 +138,7 @@ void RouteTrace::append(const RouteTraceRound& round, std::span<const std::int32
 
 void RouteTrace::graph(RouteTraceGraph family, std::uint32_t batch, std::uint32_t width, std::uint64_t free_before,
                        std::uint64_t free_after) {
+    write_marked_phase();
     const std::array<std::uint32_t, 8> head{static_cast<std::uint32_t>(RouteTraceKind::Graph),
                                             static_cast<std::uint32_t>(family),
                                             batch,
@@ -112,6 +148,15 @@ void RouteTrace::graph(RouteTraceGraph family, std::uint32_t batch, std::uint32_
                                             static_cast<std::uint32_t>(free_after),
                                             static_cast<std::uint32_t>(free_after >> 32)};
     write(head.data(), sizeof(head));
+}
+
+void mark_route_trace_phase(RouteTracePhase phase, std::uint32_t test) noexcept {
+    const std::lock_guard lock(phase_mutex());
+    PhaseMark& mark = phase_mark();
+    mark.phase      = phase;
+    mark.test       = test;
+    mark.generation = g_phase_generation.load(std::memory_order_relaxed) + 1;
+    g_phase_generation.store(mark.generation, std::memory_order_release);
 }
 
 namespace testing {

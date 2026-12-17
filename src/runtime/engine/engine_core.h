@@ -1096,8 +1096,9 @@ private:
             if (reason != FinishReason::Cancelled &&
                 !request->cancelled.load(std::memory_order_acquire)) {
                 result.ngram_archive.published =
-                    ngram_archive_->publish(std::move(request->ngram_archive),
-                                            result.generated_token_ids, result.reasoning_tokens);
+                    // The canonical thinking count, not the shown one: raw output keeps the same split (DR-367).
+                    ngram_archive_->publish(std::move(request->ngram_archive), result.generated_token_ids,
+                                            request->output.canonical_reasoning_tokens());
             } else {
                 request->ngram_archive.reset();
             }

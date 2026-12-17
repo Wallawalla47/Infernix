@@ -237,7 +237,8 @@ void ProgramImpl::take_constraint_draws(Lane& lane, std::size_t first_column, st
         const float* record      = host.data() + i * kRecord;
         ConstrainedDraw draw{.token         = tokens[i],
                              .probabilities = std::vector<float>(record, record + count),
-                             .mass          = record[kChoices]};
+                             .mass          = record[kChoices],
+                             .log_mass      = record[kChoices + 1]};
         if (!plan.observe.empty()) {
             const float* values = observed.data() + i * kObserved;
             draw.observed_logprobs.assign(values, values + plan.observe[first + i].size());

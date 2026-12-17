@@ -11,8 +11,9 @@ namespace infernix::ops {
 // Most tokens one constrained column may permit.
 inline constexpr std::int32_t kTokenConstraintChoices = 16;
 // Probability record per constrained column: the restricted distribution over the permitted
-// tokens in their declared order, padded with zeros, then the permitted tokens' total mass.
-inline constexpr std::int32_t kTokenConstraintRecord = kTokenConstraintChoices + 1;
+// tokens in their declared order, padded with zeros, then the permitted tokens' total mass, then
+// its natural log.
+inline constexpr std::int32_t kTokenConstraintRecord = kTokenConstraintChoices + 2;
 // Most tokens one constrained column may observe.
 inline constexpr std::int32_t kTokenObserveTokens = 256;
 // Observation record per constrained column: the observed tokens' log-probabilities in their
@@ -32,6 +33,8 @@ inline constexpr std::int32_t kTokenObserveRecord = kTokenObserveTokens + 1;
  *
  *     records[i,c]  = exp(l[P_i]) / sum_j exp(l[P_j])              for i < n, else 0;
  *     records[16,c] = sum_j exp(l[P_j]) / sum_{r<V} exp(l[r]);
+ *     records[17,c] = log(records[16,c]), evaluated in the log domain (finite where records[16,c]
+ *                     underflows FP32);
  *     argmax[c]     = P_k maximizing l[P_k], the smallest token id among equal maxima;
  *     logits[r,c]   = -inf for r < V with r not in P; permitted and r >= V rows are unchanged.
  *
