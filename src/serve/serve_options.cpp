@@ -10,10 +10,13 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1203,6 +1206,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.context_cost_presets.empty()) {
                 throw std::invalid_argument("--context-cost-presets must not be empty");
             }
+            // The presets price the prefix cache's restores: without the cache they would be read (after the weights
+            // load) for nothing, and a broken file would stop a start that never uses it (RX-1287).
+            cache_option_flag = "--context-cost-presets";
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = require_value("--ablate");
             if (options.ablate_sidecar_path.empty()) { throw std::invalid_argument("--ablate must not be empty"); }
@@ -1651,6 +1657,33 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                             ": the directory " + file.parent_path().string() +
                                             " does not exist");
             }
+            // A save stages its file beside this one and renames it over: a directory it cannot write in, or a
+            // read-only file, would fail only at the first save, hours on (RX-1293). A probe file of this start's own
+            // is created and removed; the cache file itself is not touched.
+            {
+                std::random_device entropy;
+                char suffix[40];
+                std::snprintf(suffix, sizeof(suffix), ".%08x%08x.probe", entropy(), entropy());
+                std::filesystem::path probe = file;
+                probe += suffix;
+                bool writable = false;
+                {
+                    std::ofstream out(probe, std::ios::binary);
+                    writable = static_cast<bool>(out);
+                }
+                std::error_code removed;
+                std::filesystem::remove(probe, removed);
+                if (!writable) {
+                    throw std::invalid_argument("--prefix-cache-file " + file.string() + ": the directory " +
+                                                file.parent_path().string() + " cannot be written");
+                }
+                const std::filesystem::file_status status = std::filesystem::status(file, error);
+                if (!error && std::filesystem::exists(status) &&
+                    (status.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none) {
+                    throw std::invalid_argument("--prefix-cache-file " + file.string() +
+                                                " is read-only, so a save cannot replace it");
+                }
+            }
         }
         // The SSD tier (hybrid-prefix-cache-spec §5.7): off unless both are given.
         std::filesystem::path& ssd = options.context_cache.ssd_directory;
@@ -1782,13 +1815,22 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                                                    : std::filesystem::path();
         // The request log's rotation names its own files beside it: `NAME.1`, `NAME.2` ... and `NAME.rotating`.
         const std::filesystem::path request_log = normalized(std::filesystem::path(options.request_log_jsonl));
+        // Names compared as the file system compares them: on Windows without case, so `LOG.JSONL.1` is the rotation's
+        // `log.jsonl.1` (RX-1354).
+        const auto file_key = [](const std::filesystem::path& value) {
+            std::string text = value.generic_string();
+#ifdef _WIN32
+            for (char& c : text) { c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+#endif
+            return text;
+        };
         const auto in_rotation_namespace = [&](const std::filesystem::path& path) {
             if (options.request_log_rotation.max_bytes == 0 || options.request_log_jsonl.empty() ||
-                path.parent_path() != request_log.parent_path()) {
+                file_key(path.parent_path()) != file_key(request_log.parent_path())) {
                 return false;
             }
-            const std::string name = path.filename().string();
-            const std::string base = request_log.filename().string();
+            const std::string name = file_key(path.filename());
+            const std::string base = file_key(request_log.filename());
             if (name.size() <= base.size() + 1U || name.compare(0, base.size(), base) != 0 || name[base.size()] != '.') {
                 return false;
             }

@@ -1185,7 +1185,9 @@ int main() {
                                                    {"--cache-tool-hold-secs", "-1"},
                                                    {"--cache-next-turn-ms", "3600001"},
                                                    {"--cache-next-turn-ms", "-1"},
-                                                   {"--no-prefix-reuse", "--cache-next-turn-ms", "150"}}) {
+                                                   {"--no-prefix-reuse", "--cache-next-turn-ms", "150"},
+                                                   // RX-1287: the presets price a cache that is off
+                                                   {"--no-prefix-reuse", "--context-cost-presets", "presets.json"}}) {
             std::vector<std::string> arguments{"infernix-serve", "model.ninfer"};
             arguments.insert(arguments.end(), bad.begin(), bad.end());
             bool rejected = false;
@@ -1288,6 +1290,22 @@ int main() {
     failures += check(rejected_cache_file(
                           {"--prefix-cache-file", std::filesystem::temp_directory_path().string()}),
                       "--prefix-cache-file accepted a directory");
+    // RX-1293: a file a save cannot replace (read-only) fails at launch, not at the first save; a writable one passes.
+    {
+        const std::filesystem::path locked =
+            (std::filesystem::temp_directory_path() / "infernix-serve-options-readonly.cache").lexically_normal();
+        { std::ofstream(locked, std::ios::binary) << "x"; }
+        failures += check(!rejected_cache_file({"--prefix-cache-file", locked.string()}),
+                          "a writable --prefix-cache-file was refused");
+        std::filesystem::permissions(locked, std::filesystem::perms::owner_write | std::filesystem::perms::group_write | std::filesystem::perms::others_write, std::filesystem::perm_options::remove);
+        // Only where the permission takes effect (a POSIX superuser writes regardless).
+        const bool unwritable = !std::ofstream(locked, std::ios::binary | std::ios::app);
+        failures += check(!unwritable || rejected_cache_file({"--prefix-cache-file", locked.string()}),
+                          "--prefix-cache-file accepted a read-only file a save cannot replace");
+        std::filesystem::permissions(locked, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+        std::error_code ignored;
+        std::filesystem::remove(locked, ignored);
+    }
     failures +=
         check(rejected_cache_file({"--prefix-cache-file", "file.cache", "--host-context-mib", "0"}),
               "--prefix-cache-file was accepted without a Host tier to save");
@@ -1344,6 +1362,11 @@ int main() {
                           "a log file named like a rotated request log was accepted");
         failures += check(refused({"--request-log-jsonl", "req.jsonl", "--request-log-max-mib", "1", "--log-file", "req.jsonl.rotating"}),
                           "a log file named like the rotation's staging file was accepted");
+#ifdef _WIN32
+        // RX-1354: Windows names files without case, so a case variant of a rotated name is that file.
+        failures += check(refused({"--request-log-jsonl", "req.jsonl", "--request-log-max-mib", "1", "--prefix-cache-file", "REQ.JSONL.1"}),
+                          "a case variant of a rotated request log name was accepted");
+#endif
         failures += check(!refused({"--request-log-jsonl", "req.jsonl", "--log-file", "req.jsonl.1"}),
                           "a name beside an unrotated request log was refused");
         failures += check(!refused({"--request-log-jsonl", "req.jsonl", "--request-log-max-mib", "1", "--log-file", "req.jsonl.txt"}),

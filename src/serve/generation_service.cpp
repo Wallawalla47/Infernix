@@ -677,7 +677,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             request.continuation == infernix::PromptContinuationMode::NewAssistantTurn &&
             !lowered_has_media && request.readout_tokens.empty() &&
             request.token_constraint.empty() && !request.ignore_eos && request.max_tokens > 0) {
-            prepared.next_turn = input;
+            // Optional: a copy refused for memory leaves only the warming out, never the request (RX-1259).
+            try {
+                prepared.next_turn = input;
+            } catch (const std::bad_alloc&) { prepared.next_turn.reset(); }
         }
         const PreparationControl control{
             .deadline     = prepared.lifetime->deadline,
@@ -857,9 +860,13 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // total include it.
     outcome.timings = result.timings;
     outcome.timings.prepare_seconds += prepared.service_prepare_seconds;
+    // A request that emitted no token has no first-token time (zero, as the Engine reports it): the serve's
+    // preparation alone is no time to first token (RX-1067).
     outcome.timings.first_token_seconds =
-        outcome.timings.prepare_seconds +
-        std::max(0.0, result.timings.first_token_seconds - result.timings.prepare_seconds);
+        result.timings.first_token_seconds > 0.0
+            ? outcome.timings.prepare_seconds +
+                  std::max(0.0, result.timings.first_token_seconds - result.timings.prepare_seconds)
+            : 0.0;
     outcome.timings.total_seconds += prepared.service_prepare_seconds;
     outcome.engine_timing               = result.engine_timing;
     outcome.first_output_timing         = std::move(result.first_output_timing);

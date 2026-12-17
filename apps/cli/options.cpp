@@ -56,6 +56,12 @@ float parse_float(const char* text, std::string_view label, float minimum, float
         value < static_cast<double>(minimum) || value > static_cast<double>(maximum)) {
         throw std::invalid_argument("invalid " + std::string(label) + ": " + text);
     }
+    // A nonzero value too small for a float would become 0, which means something else (a temperature of 0 is
+    // greedy): refused rather than changed (RX-1034).
+    if (value != 0.0 && static_cast<float>(value) == 0.0F) {
+        throw std::invalid_argument("invalid " + std::string(label) + ": " + text +
+                                    " is below the smallest positive FP32 value; use 0");
+    }
     return static_cast<float>(value);
 }
 
