@@ -4,6 +4,20 @@
 
 namespace infernix::launcher {
 
+namespace {
+
+// The change notice is publication only (the launcher's observer builds a JSON snapshot): a failure of it must not
+// unwind the Router's bookkeeping (a waiter count left raised blocks every later switch, a granted lease is lost)
+// nor end its worker thread (RX-1425).
+void announce(const std::function<void()>& changed) noexcept {
+    if (!changed) { return; }
+    try {
+        changed();
+    } catch (...) {}
+}
+
+} // namespace
+
 using Clock = std::chrono::steady_clock;
 
 Router::Router(Hooks hooks) : hooks_(std::move(hooks)) {
@@ -105,6 +119,13 @@ std::shared_ptr<Router::Epoch> Router::push_epoch_locked(const std::string& key)
 
 std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std::function<bool()>& cancelled,
                                                Refusal& refusal) {
+    // A client already gone takes no lease, on the ready path too: forwarded, its request would start inference that
+    // holds a lane until the proxy noticed the closed socket (RX-1230). Asked before the lock (the probe is the
+    // caller's).
+    if (cancelled && cancelled()) {
+        refusal = {499, "client_closed", "the client closed the connection before its request was forwarded"};
+        return nullptr;
+    }
     std::unique_lock lock(mutex_);
     if (stopping_) {
         refusal = {503, "shutting_down", "the launcher is shutting down"};
@@ -117,12 +138,13 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
     ++epoch->waiting;
     lock.unlock();
     cv_.notify_all();
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
+    std::shared_ptr<Lease> lease;
+    try {
     // Read with the lock released: the hooks copy the settings under the Store's lock.
     const auto deadline =
         Clock::now() + std::chrono::seconds(hooks_.load_timeout_s() + hooks_.drain_timeout_s() + 30);
     lock.lock();
-    std::shared_ptr<Lease> lease;
     for (;;) {
         if (epoch->failed) {
             refusal = {503, "model_load_failed", epoch->error, hold_remaining_s_locked(key)};
@@ -145,10 +167,19 @@ std::shared_ptr<Router::Lease> Router::acquire(const std::string& key, const std
         }
         cv_.wait_for(lock, std::chrono::milliseconds(500));
     }
+    } catch (...) {
+        // A throwing settings hook or cancellation probe: this waiter leaves the epoch's count as any other does,
+        // so the epoch can still be popped (RX-1425). A lease granted before the throw releases itself as it goes.
+        if (!lock.owns_lock()) { lock.lock(); }
+        --epoch->waiting;
+        lock.unlock();
+        cv_.notify_all();
+        throw;
+    }
     --epoch->waiting;
     lock.unlock();
     cv_.notify_all();
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
     return lease;
 }
 
@@ -161,7 +192,7 @@ void Router::release(std::uint32_t instance) {
         touch_locked();
     }
     cv_.notify_all();
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
 }
 
 void Router::request_load(const std::string& key, bool force) {
@@ -176,7 +207,7 @@ bool Router::request_load_if_idle(const std::string& key) {
         push_epoch_locked(key)->requested = true;
     }
     cv_.notify_all();
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
     return true;
 }
 
@@ -227,7 +258,7 @@ bool Router::queue_load(const std::string& key, bool force, std::optional<std::u
     }
     cv_.notify_all();
     if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
     return true;
 }
 
@@ -254,7 +285,7 @@ void Router::request_unload() {
     }
     cv_.notify_all();
     if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
 }
 
 bool Router::request_unload_of(const std::string& key) {
@@ -266,7 +297,7 @@ bool Router::request_unload_of(const std::string& key) {
     }
     cv_.notify_all();
     if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
     return true;
 }
 
@@ -285,7 +316,7 @@ void Router::request_restart(const std::string& key) {
     }
     cv_.notify_all();
     if (cancel && hooks_.cancel_load) { hooks_.cancel_load(); }
-    if (hooks_.changed) { hooks_.changed(); }
+    announce(hooks_.changed);
 }
 
 bool Router::load_cancelled() const {
@@ -383,7 +414,7 @@ void Router::run() {
             drain_since_.reset();
             lock.unlock();
             cv_.notify_all();
-            if (hooks_.changed) { hooks_.changed(); }
+            announce(hooks_.changed);
             lock.lock();
             continue;
         }
@@ -394,7 +425,7 @@ void Router::run() {
                 epochs_.pop_front();
                 lock.unlock();
                 cv_.notify_all();
-                if (hooks_.changed) { hooks_.changed(); }
+                announce(hooks_.changed);
                 lock.lock();
             }
             continue;
@@ -437,7 +468,7 @@ void Router::run() {
         const std::uint32_t unloaded_marked = unloaded_through_;
         ready_instance_   = 0;
         lock.unlock();
-        if (hooks_.changed) { hooks_.changed(); }
+        announce(hooks_.changed);
         Loaded loaded = hooks_.load(key);
         lock.lock();
         loading_key_.clear();
@@ -482,7 +513,7 @@ void Router::run() {
         lock.unlock();
         cv_.notify_all();
         if (timing && hooks_.switched) { hooks_.switched(*timing); }
-        if (hooks_.changed) { hooks_.changed(); }
+        announce(hooks_.changed);
         lock.lock();
     }
 }
