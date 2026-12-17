@@ -800,6 +800,9 @@ __global__ __launch_bounds__(kUpV4Threads, 1) void hc_up_collapse_v4_kernel(
     const int d0   = static_cast<int>(blockIdx.x) * kUpFeatures;
     constexpr int width = kStreams * kHidden;
     const int chunks    = rank / 8;
+    // Step 5 writes the other CTA's shared memory, valid only once both CTAs of the cluster have started: this arrive
+    // pairs with the wait before that write (2026-12-17).
+    if constexpr (kA8) { asm volatile("barrier.cluster.arrive.relaxed.aligned;" : : : "memory"); }
 
     // 1. Weights first: row q of the warp is stream q / 2 of feature d0 + warp + 8 (q % 2), chunks lane
     // and lane + 32.
@@ -1025,6 +1028,7 @@ __global__ __launch_bounds__(kUpV4Threads, 1) void hc_up_collapse_v4_kernel(
         unsigned key              = bits & 0x7FFFU;
 #pragma unroll
         for (int o = 8; o >= 1; o >>= 1) { key = max(key, __shfl_xor_sync(0xFFFFFFFFU, key, o)); }
+        asm volatile("barrier.cluster.wait.aligned;" : : : "memory"); // both CTAs of the cluster have started
         if (live && fe == 0) { *cluster.map_shared_rank(&partner_key[te], half_of ^ 1U) = key; }
         cluster.sync();
         if (live) { key = max(key, partner_key[te]); }

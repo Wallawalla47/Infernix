@@ -69,6 +69,10 @@ __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const _
                                                                          __nv_bfloat16* u, int rows, int k, int tokens) {
     extern __shared__ __align__(16) unsigned char split_shared[];
     cg::cluster_group cluster = cg::this_cluster();
+    // A rank writes its group sums into rank 0's shared memory, which is valid only once every CTA of the cluster has
+    // started: this arrive pairs with the wait before those writes (without it the writes could reach a CTA not yet
+    // running, an intermittent unspecified launch failure, 2026-12-17).
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" : : : "memory");
     const int rank = static_cast<int>(cluster.block_rank()), ranks = static_cast<int>(cluster.num_blocks());
     const int groups = (k + kGroupValues - 1) / kGroupValues; // the last one partial when K is not a multiple of 1024
     const int g_begin = group_begin(rank, ranks, groups), g_end = group_begin(rank + 1, ranks, groups);
@@ -124,6 +128,7 @@ __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const _
         part[((local_group * 4 + chunk) * NT + nt) * 32 + lane] = make_float4(c[nt][0], c[nt][1], c[nt][2], c[nt][3]);
     }
     __syncthreads();
+    asm volatile("barrier.cluster.wait.aligned;" : : : "memory"); // every CTA of the cluster has started
     // Each element of each of the rank's groups: its four chunk partials in order, stored at rank 0.
     for (int i = static_cast<int>(threadIdx.x); i < G * NT * 32; i += kThreads * G) {
         const int lg = i / (NT * 32), nt = (i / 32) % NT, l = i % 32;
