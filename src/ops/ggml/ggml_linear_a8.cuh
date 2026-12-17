@@ -43,6 +43,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -423,6 +424,7 @@ constexpr int kMinUnits   = 4;
 struct Device {
     int sms   = 0;
     int limit = 0; // opt-in shared memory per block
+    int id    = -1; // the device these describe
 };
 
 inline Device device() {
@@ -433,38 +435,41 @@ inline Device device() {
     if (current != current_device) {
         CUDA_CHECK(cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, current));
         CUDA_CHECK(cudaDeviceGetAttribute(&d.limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, current));
+        d.id           = current;
         current_device = current;
     }
     return d;
 }
 
-// Lets `kernel` take up to the device's opt-in shared memory (once per kernel and thread).
+// Lets `kernel` take up to the device's opt-in shared memory (once per kernel, device and thread: the attribute is the
+// current device's, RX-1105).
 template <class Kernel>
-void allow_shared(Kernel kernel, int limit) {
-    thread_local std::vector<const void*> done;
-    const void* key = reinterpret_cast<const void*>(kernel);
+void allow_shared(Kernel kernel, const Device& dev) {
+    thread_local std::vector<std::pair<const void*, int>> done;
+    const std::pair<const void*, int> key{reinterpret_cast<const void*>(kernel), dev.id};
     if (std::find(done.begin(), done.end(), key) != done.end()) { return; }
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, limit));
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dev.limit));
     done.push_back(key);
 }
 
 // `kernel`'s resident CTAs per SM at `threads` threads and `shared` bytes (cached per thread).
 template <class Kernel>
-int resident(Kernel kernel, int threads, std::size_t shared) {
+int resident(Kernel kernel, int threads, std::size_t shared, int device) {
     struct Entry {
         const void* kernel;
         int threads;
         std::size_t shared;
+        int device;
         int resident;
     };
     thread_local std::vector<Entry> cache;
     const void* key = reinterpret_cast<const void*>(kernel);
     for (const Entry& e : cache) {
-        if (e.kernel == key && e.threads == threads && e.shared == shared) { return e.resident; }
+        if (e.kernel == key && e.threads == threads && e.shared == shared && e.device == device) { return e.resident; }
     }
     int count = 0;
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&count, kernel, threads, shared));
-    cache.push_back({key, threads, shared, count});
+    cache.push_back({key, threads, shared, device, count});
     return count;
 }
 
@@ -476,7 +481,7 @@ Shape choose_shape(Kernel kernel, int tiles, int units, int slot_bytes, const De
         if (shared > static_cast<std::size_t>(dev.limit)) { continue; }
         const int per_cta = s.warps / s.split;
         const int ctas    = (tiles + per_cta - 1) / per_cta;
-        if (ctas <= resident(kernel, 32 * s.warps, shared) * dev.sms) { return s; }
+        if (ctas <= resident(kernel, 32 * s.warps, shared, dev.id) * dev.sms) { return s; }
     }
     return kManyWaves;
 }
@@ -489,7 +494,7 @@ void launch_mma(Kernel kernel, A8Group g, const Columns& in, int slot_bytes, int
     int tiles = 0;
     for (int i = 0; i < g.count; ++i) { tiles += (g.rows[i] + 15) / 16; }
     const Device dev = device();
-    allow_shared(kernel, dev.limit);
+    allow_shared(kernel, dev);
     const int units   = (in.k / 32 + kUnitSlices - 1) / kUnitSlices;
     const Shape shape = choose_shape(kernel, tiles, units, slot_bytes, dev);
     require(shape.stages * slot_bytes >= nt * kPartialBytesPerTile, "a warp's ring holds its partial sums");
