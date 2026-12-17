@@ -47,7 +47,7 @@ int main() {
     failures += check(options.lossless_noise_units == infernix::ops::kAllLosslessNoiseUnits,
                       "EngineOptions::lossless_noise_units does not default to every noise group");
     // Both artifact extensions name the same container; any other is rejected before reading.
-    for (const char* artifact : {"absent-artifact.infernix", "absent-artifact.ninfer"}) {
+    for (const char* artifact : {"absent-artifact.infernix", "absent-artifact.ninfer", "absent-artifact.InFeRnIx", "absent-artifact.NINFER"}) { // any case (RX-987)
         bool invalid_argument  = false;
         const std::string what = construction_error(options, invalid_argument, artifact);
         failures += check(what.find("accepts only") == std::string::npos,

@@ -34,6 +34,7 @@ add_library(infernix_engine STATIC
   engine/instance_common.cpp
   engine/expert_memory.cpp
   engine/model_instance.cpp
+  engine/process_identity.cpp
   engine/qwen4_instance.cpp
   engine/inkling2_instance.cpp
   engine/model_shelf.cpp

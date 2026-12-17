@@ -694,6 +694,7 @@ struct HybridPrefixCacheOptions {
     // and restored from it at startup, but only when it was written for the same artifact, KV and
     // state formats and `persistent_identity` (the product binary's build). Empty disables it.
     std::filesystem::path persistent_file;
+    // Empty: the running executable's path, size and time stand for the build.
     std::string persistent_identity;
     // Lets the product abandon the save at shutdown (infernix-serve: Ctrl+C during the stop).
     PrefixCacheSaveControl persistent_save;
@@ -843,7 +844,8 @@ struct EngineOptions {
     // artifact's) the cache is seeded from the model's built-in calibrated expert order instead (half the
     // frames on the 122B), and only a given file is saved.
     std::filesystem::path expert_state_path;
-    // --expert-state off: no file and no seed, so the expert cache starts empty (cold benchmarks).
+    // --expert-state off: no file and no seed, so the expert cache starts empty (cold benchmarks); it wins over
+    // expert_state_path, which is then neither read nor written.
     bool expert_state_off = false;
     // Offloaded experts' stripe (tools/flash_next/expert_stripe.py): the tail of every routed
     // expert record on a second drive, read beside each record's head in the artifact when the SSD

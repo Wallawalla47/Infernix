@@ -94,6 +94,9 @@ struct ExpertStripe {
         std::uint64_t stride = 0, head = 0, offset = 0;
     };
     std::filesystem::path path;
+    // The file the header was checked in: the tier opens the path expecting it, so a stripe replaced since is refused
+    // instead of mixing its tails with this artifact's heads (RX-1320).
+    FileIdentity identity{};
     artifact::ArtifactId artifact_id{};
     std::uint32_t experts = 0;
     std::vector<Layer> layers;

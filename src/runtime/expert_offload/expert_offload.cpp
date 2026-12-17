@@ -1191,9 +1191,11 @@ bool ExpertOffload::take_frames(std::uint64_t bytes, cudaStream_t compute) {
 void ExpertOffload::give_frames(std::uint64_t bytes, cudaStream_t compute) {
     const std::lock_guard<std::mutex> lock(vram_mutex_);
     const std::uint32_t frames = residency_->frames();
+    // The release first, then the grow into it: growth_limit read before the rebase took the freed bytes for
+    // reserve already given back (RX-1363, as Qwen4's shrink_kv).
+    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(bytes)); }
     (void)residency_->resize(frames + static_cast<std::uint32_t>(bytes / residency_->frame_bytes()), compute, *vram_,
                              growth_limit());
-    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(bytes)); }
     frames_now_ = residency_->frames();
     pool_now_   = residency_->pool_bytes();
 }
@@ -1378,6 +1380,7 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
 
 void ExpertOffload::save_state() noexcept {
     if (options_.expert_state.empty() || !residency_ || residency_->frames() == 0) { return; }
+    if (state_schedule_.unchanged(residency_->stats().routed)) { return; }
     state_schedule_.attempted = Clock::now(); // a failed save is retried after the interval, not every call
     try {
         const std::uint64_t routed = residency_->stats().routed;

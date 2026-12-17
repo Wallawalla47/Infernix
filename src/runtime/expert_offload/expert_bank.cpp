@@ -26,7 +26,12 @@ CsfTables::CsfTables(std::size_t words, std::uint64_t expanded_bytes, std::uint6
     CUDA_CHECK(cudaHostAlloc(&p, words * sizeof(std::uint32_t), cudaHostAllocMapped | cudaHostAllocPortable));
     host_ = static_cast<std::uint32_t*>(p);
     void* d = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&d, p, 0));
+    // A constructor that throws runs no destructor: the pages go back here when the mapping fails (RX-1073).
+    if (const cudaError_t mapped = cudaHostGetDevicePointer(&d, p, 0); mapped != cudaSuccess) {
+        (void)cudaFreeHost(p);
+        host_ = nullptr;
+        CUDA_CHECK(mapped);
+    }
     device_ = static_cast<const std::uint32_t*>(d);
 }
 

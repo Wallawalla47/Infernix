@@ -66,6 +66,15 @@ int main() {
         failures += check(normalize_engine_options(options).context_cache.hybrid.device_snapshot_slots == 8U,
                           "decision lanes changed the Device-only snapshot slots");
     }
+    // RX-1229: a relative prefix cache file is resolved when the Engine starts, so a later change of directory moves
+    // neither its save nor its kept SSD file.
+    {
+        EngineOptions options;
+        options.context_cache.hybrid.persistent_file = "relative.cache";
+        failures += check(normalize_engine_options(options).context_cache.hybrid.persistent_file ==
+                              (std::filesystem::current_path() / "relative.cache").lexically_normal(),
+                          "a relative prefix cache file was not resolved at startup");
+    }
 
     // Explicit overrides are kept verbatim.
     {
@@ -580,6 +589,49 @@ int main() {
         write_config(loop_config, "{\"lora_alpha\": 4}", kept);
         failures += check(loop8 != fingerprint(), "a same-size, same-time loop adapter configuration edit kept the fingerprint");
         fs::remove_all(dir);
+    }
+    // RX-1262: a caller that names no build still binds its cache to one (the running executable); a named build is
+    // taken as given.
+    {
+        EngineOptions options;
+        options.artifact_path = "model.infernix";
+        const cudaDeviceProp device{};
+        const std::string unnamed = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+        failures += check(unnamed.find(";build=;") == std::string::npos && unnamed.find(";build=exe=") != std::string::npos,
+                          "a cache with no caller identity was bound to no build");
+        options.context_cache.hybrid.persistent_identity = "serve-build-1";
+        const std::string named = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+        failures += check(named.find(";build=serve-build-1;") != std::string::npos,
+                          "a caller's build identity was not taken as given");
+    }
+    // RX-1310: an original prompt-attention kernel names its own cache where it runs (its KV format), and nowhere else.
+    {
+        EngineOptions options;
+        options.artifact_path = "model.infernix";
+        const cudaDeviceProp device{};
+        const auto fingerprint = [&] { return infernix::runtime::hybrid_cache_fingerprint(options, "sig", device); };
+        for (const auto [kv, nvfp4] : {std::pair{infernix::KvCacheStorage::Nvfp4Group16, true}, std::pair{infernix::KvCacheStorage::Int8Group64, false}}) {
+            options.kv_cache                      = kv;
+            options.original_nvfp4_prefill_kernel = false;
+            options.original_int8_prefill_kernel  = false;
+            const std::string fast                = fingerprint();
+            (nvfp4 ? options.original_nvfp4_prefill_kernel : options.original_int8_prefill_kernel) = true;
+            failures += check(fingerprint() != fast, "an original prefill kernel kept the fast kernel's prefix-cache fingerprint");
+        }
+        options.kv_cache                      = infernix::KvCacheStorage::BFloat16;
+        options.original_nvfp4_prefill_kernel = false;
+        const std::string bf16                = fingerprint();
+        options.original_nvfp4_prefill_kernel = true;
+        failures += check(fingerprint() == bf16, "an inert original-kernel flag changed the BF16-KV fingerprint");
+        // RX-1332: prefill groups off names its own cache on the fast route, and not on the exact route.
+        options.original_nvfp4_prefill_kernel = false;
+        options.prefill_groups                = false;
+        failures += check(fingerprint() != bf16, "prefill groups off kept the grouped cache's fingerprint");
+        options.fast_paths     = false;
+        options.prefill_groups = true;
+        const std::string exact = fingerprint();
+        options.prefill_groups  = false;
+        failures += check(fingerprint() == exact, "prefill groups off changed the exact route's fingerprint");
     }
     // Neighbouring YaRN factors rotate long-context rows differently (candidates RX-90: 107 of 4,096 rows at 1.25 and
     // the next float), so a cache saved under one is not the other's; the same factor names the same file.

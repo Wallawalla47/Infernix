@@ -11,6 +11,13 @@
 
 namespace infernix::runtime {
 
+bool artifact_extension(const std::filesystem::path& path) {
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return extension == ".infernix" || extension == ".ninfer";
+}
+
 std::vector<std::filesystem::path>
 artifacts_beside(const std::filesystem::path& artifact_path, const std::function<bool(const artifact::Directory&)>& accepts) {
     std::vector<std::filesystem::path> out;
@@ -19,11 +26,8 @@ artifacts_beside(const std::filesystem::path& artifact_path, const std::function
     std::error_code error;
     for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
         const std::filesystem::path& path = it->path();
-        std::string extension             = path.extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         std::error_code ignored;
-        if ((extension != ".infernix" && extension != ".ninfer") || !it->is_regular_file(ignored) ||
+        if (!artifact_extension(path) || !it->is_regular_file(ignored) ||
             std::filesystem::equivalent(path, artifact_path, ignored)) {
             continue;
         }

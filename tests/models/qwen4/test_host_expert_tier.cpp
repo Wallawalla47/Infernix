@@ -836,6 +836,21 @@ void test_stripe(const ExpertStore& base) {
         } catch (const infernix::artifact::ArtifactError&) { return true; }
         return false;
     };
+    // RX-1320: a stripe replaced after its header was checked (a refresh renamed over it, every check still passing)
+    // is refused when the tier opens it, not read as tails of the checked one.
+    {
+        const ExpertStore checked = with_stripe(base, read_expert_stripe(path), id);
+        const auto fresh          = infernix::test::unique_temp_path("infernix_host_tier_fresh.stripe");
+        write_stripe(fresh, id, 4096, kRecord);
+        std::filesystem::rename(fresh, path);
+        bool opened = false;
+        try {
+            HostExpertTier tier(checked, options());
+            opened = true;
+        } catch (const std::exception&) {}
+        check(!opened, "stripe: a stripe replaced after its check is refused at open");
+        HostExpertTier again(with_stripe(base, read_expert_stripe(path), id), options());
+    }
     infernix::artifact::ArtifactId other = id;
     other[0] = std::byte{0x7F};
     check(refused([&] { return with_stripe(base, read_expert_stripe(path), other); }), "stripe: another artifact's is refused");
@@ -1524,7 +1539,8 @@ void test_agent_read_edges(const ExpertStore& store) {
             tier.end_round();
         };
         const std::uint32_t keys[] = {61, 62, 63, 64};
-        std::uint64_t reads = 1, tries = 0;
+        // RX-972: the failed read above is counted as a failure, not as a record read (its bytes never landed).
+        std::uint64_t reads = 0, tries = 0;
         bool all = true, ran = false;
         while (!ran && tries < 50) {
             boundary();
@@ -1540,8 +1556,12 @@ void test_agent_read_edges(const ExpertStore& store) {
         }
         // A read's state is published before the agent counts it: boundaries until the count catches up (2 s at most).
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (tier.stats().stream_reads != reads && std::chrono::steady_clock::now() < until) { boundary(); }
+        while ((tier.stats().stream_reads != reads || tier.stats().stream_failures != 1) &&
+               std::chrono::steady_clock::now() < until) {
+            boundary();
+        }
         check(all && tier.stats().stream_reads == reads, "stream edges: the next stream reads land");
+        check(tier.stats().stream_failures == 1, "stream edges: the failed stream read is counted as a failure only");
         std::cout << "stream edges: four neighbouring stream reads " << (ran ? "took a scatter run" : "never took a scatter run")
                   << " after " << tries << " batch(es)\n";
         tier.return_stream();

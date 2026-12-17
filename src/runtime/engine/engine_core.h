@@ -2013,8 +2013,9 @@ private:
             }
             if (control.resumed) {
                 // The prefix cache may hold a snapshot at the paused frontier itself: the request
-                // then resumes from it without replay.
-                if (!progress.replaying) {
+                // then resumes from it without replay. A resume that reused nothing (a request without the
+                // prefix cache, paused in its prefill, starts again from the root) restored no snapshot (RX-933).
+                if (!progress.replaying && control.summary.reused_prompt_tokens != 0) {
                     ++cumulative_stats_.snapshot_restores;
                     ++request->snapshot_restores;
                 }
@@ -3471,6 +3472,12 @@ private:
                 if (stopping_) {
                     lock.unlock();
                     std::scoped_lock execution_lock(execution_mutex_);
+                    // Answers the model has finished are delivered, not failed by the stop (RX-1078); a request a
+                    // context transaction still holds back, and anything a failure here leaves, is failed below.
+                    try {
+                        auto boundary = begin_host_phase();
+                        (void)settle_terminal_requests(boundary);
+                    } catch (...) {}
                     fail_all_locked(
                         std::make_exception_ptr(RequestError(RequestErrorKind::Unavailable,
                                                              "inference engine is shutting down")),

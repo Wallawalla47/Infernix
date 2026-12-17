@@ -983,6 +983,12 @@ void test_budget_refill_retry(const std::filesystem::path& directory) {
         (void)publish(index, backend, 82, 3);
         (void)tier.poll(index);
         require(!tier.busy() && tier.counters().image_writes == 0, "an empty budget writes nothing");
+        // RX-1157: the write the budget alone holds back is still wanted, at the time the budget has refilled, so an
+        // idle Engine (nothing else to wake it) tries again then.
+        const auto retry = tier.write_back_retry_at();
+        const auto now   = std::chrono::steady_clock::now();
+        require(retry.has_value() && *retry > now && *retry < now + std::chrono::seconds(3),
+                "a budget-held write is wanted at the budget's refill time");
         std::this_thread::sleep_for(std::chrono::milliseconds(2500));
         (void)tier.poll(index);
         require(tier.busy() || tier.counters().image_writes >= 1, "the refilled budget writes at the same epoch");

@@ -59,6 +59,26 @@ namespace {
 constexpr std::size_t kStackBytes         = 256;
 constexpr std::size_t kLosslessStackBytes = 1536;
 
+// The calling thread's CUDA device, put back when this ends: planning and an Engine's last release select the Engine's
+// device for their work, which must not change what the caller's own CUDA calls use (RX-1036, RX-1054).
+class CallerDevice {
+public:
+    CallerDevice() noexcept { capture(); }
+    CallerDevice(const CallerDevice&)            = delete;
+    CallerDevice& operator=(const CallerDevice&) = delete;
+    ~CallerDevice() {
+        int now = -1;
+        if (device_ >= 0 && cudaGetDevice(&now) == cudaSuccess && now != device_) { (void)cudaSetDevice(device_); }
+    }
+    void capture() noexcept {
+        int device = -1;
+        device_    = cudaGetDevice(&device) == cudaSuccess ? device : -1;
+    }
+
+private:
+    int device_ = -1;
+};
+
 // A start reads the kernel images beside its weight read, after its RAM plan (ops::KernelImagesLoad).
 DeviceContext initialize_device(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
@@ -504,6 +524,9 @@ public:
     }
 
     ~Impl() noexcept {
+        // The thread that drops the last reference (a GenerationHandle's, maybe) gets its own device back once every
+        // member is destroyed (restore_caller is the first member, so the last destroyed).
+        restore_caller.capture();
         device.bind_to_current_thread_noexcept();
         const bool persists = persists_prefix_cache();
         stop(); // the worker announces the prefix cache save as it begins
@@ -588,6 +611,7 @@ public:
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
 
+    CallerDevice restore_caller; // first: destroyed after everything else (~Impl)
     models::Architecture architecture = models::Architecture::Qwen3_5; // set by normalize
     EngineOptions options;
     DeviceContext device;
@@ -710,6 +734,9 @@ Engine::Engine(EngineOptions options, EngineHost& host) {
 }
 
 EnginePlan Engine::plan(EngineOptions engine_options) {
+    // Destroyed last, after the plan's device context: the caller's device is its own again, whether the plan
+    // succeeds or throws.
+    const CallerDevice caller;
     models::Architecture architecture = models::Architecture::Qwen3_5;
     EngineOptions options             = normalize_options(std::move(engine_options), architecture);
     // The start's CUDA context and stack reserve come first there too, so the free memory the plan
