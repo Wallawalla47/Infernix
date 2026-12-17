@@ -644,6 +644,35 @@
   {
    "type": "function",
    "function": {
+    "name": "set_thermostat_schedule_2",
+    "description": "Sets a schedule for the smart thermostat to adjust the temperature at a specified time.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "device_id": {
+       "type": "string",
+       "description": "The unique identifier of the smart thermostat."
+      },
+      "temperature": {
+       "type": "integer",
+       "description": "The temperature to set in degrees Fahrenheit."
+      },
+      "schedule_time": {
+       "type": "string",
+       "description": "The time to adjust the temperature, in HH:MM format."
+      }
+     },
+     "required": [
+      "device_id",
+      "temperature",
+      "schedule_time"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
     "name": "set_door_lock_schedule",
     "description": "Sets a schedule to lock or unlock the smart door lock at a specified time.",
     "parameters": {
@@ -1084,7 +1113,7 @@
    "content": "",
    "tool_calls": [
     {
-     "name": "set_thermostat_schedule",
+     "name": "set_thermostat_schedule_2",
      "arguments": {
       "device_id": "TH12345",
       "temperature": 68,

@@ -65,8 +65,10 @@ LAYER = 32  # main-set windows per corpus layer (tools/quality/iqs_corpus.py)
 # The scoring generation of what the store keeps across builds (the lossless and design references and their noise
 # twins) and of an earlier run's arms, which were scored against them. Raised when infernix-certify's scoring gives
 # other values for the same artifact and corpus; the stored names carry it, so a new run makes its items again beside
-# the old ones, which are kept (RX-141). 2: RX-109's log-sum, 2026-12-14 (aeacbd1f5).
-SCORING = 2
+# the old ones, which are kept (RX-141). 2: RX-109's log-sum, 2026-12-14 (aeacbd1f5). 3: DR-613's Inkling 2 host
+# normalizer (log1p beside the maximum) and DR-329's exact forced-token log-probability (ConstrainedDraw::log_mass),
+# 2026-12-17.
+SCORING = 3
 TWIN_SEED = 20261022
 # The one-request decode arms: a window's segments run in order, each resuming from the previous segment's
 # cached prompt (the prefix cache), so a window prefills about 3,840 tokens instead of 7,168.

@@ -123,6 +123,23 @@ if ($build -like '*-dirty') { throw "build $build has uncommitted changes: commi
 if ($build -eq 'unknown' -or $build -notmatch '^[0-9A-Za-z][0-9A-Za-z._+-]*$') {
     throw "build '$build' does not identify a revision: build from a git checkout, or set INFERNIX_BUILD_ID, and rebuild"
 }
+# The licences, notices, chat templates and the ablation tool come from this checkout, not the build: it must be the
+# revision the executables were built from, with those files unchanged, or the release mixes revisions (DR-718).
+$built = (& git -C $repo rev-parse --verify --quiet "$build^{commit}" 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $built) {
+    throw "build '$build' names no commit of the checkout at ${repo}: package from the checkout the executables were built from"
+}
+$head = (& git -C $repo rev-parse HEAD)
+if ($head -ne $built) {
+    throw "the checkout is at $head but the executables were built from $built ($build): check out $build to package them"
+}
+$shippedInputs = @('LICENSE', 'packaging/windows/THIRD_PARTY_NOTICES.md', 'tools/chat_templates', 'tools/ablate') +
+                 @($compiled.Keys | ForEach-Object { $_ -replace '\\', '/' })
+$changed = & git -C $repo status --porcelain --untracked-files=all -- @shippedInputs
+if ($LASTEXITCODE -ne 0) { throw "git status failed in $repo" }
+if ($changed) {
+    throw "files the release ships from the checkout differ from ${build}:`n$($changed -join "`n")`ncommit or restore them first"
+}
 # Each executable must hold the whole id, not just a prefix of a longer one (a later revision after the tag,
 # `windows-2026.12.11-178-gabc`, begins with the tag): an occurrence counts only when no identifier character
 # (the ones an id is made of) touches either end.

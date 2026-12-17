@@ -184,8 +184,19 @@ def hermes_tool_chat(conversations: list[dict], first: int, chars: int) -> tuple
     while size < chars:
         conv = conversations[i]
         i += 1
+        # A later session that defines a tool name differently gets its own name for it (name_2, ...), in its tool
+        # list and its calls, so every call replays against the definition it was made with (DR-494).
+        renamed: dict[str, str] = {}
         for tool in json.loads(conv["tools"]) if isinstance(conv.get("tools"), str) else conv.get("tools", []):
-            tools.setdefault(tool["function"]["name"], tool)
+            name = tool["function"]["name"]
+            unique, k = name, 1
+            while unique in tools and tools[unique]["function"] != {**tool["function"], "name": unique}:
+                k += 1
+                unique = f"{name}_{k}"
+            if unique != name:
+                tool = {**tool, "function": {**tool["function"], "name": unique}}
+                renamed[name] = unique
+            tools.setdefault(unique, tool)
         for turn in conv["conversations"]:
             text = turn["value"]
             size += len(text)
@@ -197,7 +208,7 @@ def hermes_tool_chat(conversations: list[dict], first: int, chars: int) -> tuple
                 calls = []
                 for body in re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, flags=re.S):
                     call = json.loads(body.replace("'", '"')) if body.lstrip().startswith("{'") else json.loads(body)
-                    calls.append({"name": call["name"], "arguments": call.get("arguments", {})})
+                    calls.append({"name": renamed.get(call["name"], call["name"]), "arguments": call.get("arguments", {})})
                 content = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S).strip()
                 message = {"role": "assistant", "content": content}
                 if calls:

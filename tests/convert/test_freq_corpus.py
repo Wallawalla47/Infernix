@@ -282,3 +282,18 @@ def test_corpus_preparation_keeps_the_first_of_an_id_reused_for_other_messages(t
     rows = [json.loads(line) for name in ("train.jsonl", "heldout.jsonl") for line in (out / name).read_text(encoding="utf-8").splitlines()]
     assert sorted(row["id"] for row in rows) == ["a", "b"]
     assert "1 of them with different messages" in capsys.readouterr().out
+
+def test_corpus_preparation_keeps_one_prompt_in_one_split(tmp_path, monkeypatch):
+    """DR-342: conversations that open with the same prompt under different ids land in the same split."""
+    module = load_script("prepare_corpus", monkeypatch)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "MANIFEST.json").write_text("{}", encoding="utf-8")
+    records = [conversation(f"same-{i}", reply=f"reply {i}") for i in range(40)]
+    argv = make_corpus_inputs(monkeypatch, module, raw, records) + ["--heldout-fraction", "2"]
+    monkeypatch.setattr(sys, "argv", argv)
+    module.main()
+    out = raw / "out"
+    found = {name: [json.loads(line)["id"] for line in (out / name).read_text(encoding="utf-8").splitlines()]
+             for name in ("train.jsonl", "heldout.jsonl")}
+    assert sum(bool(ids) for ids in found.values()) == 1, found

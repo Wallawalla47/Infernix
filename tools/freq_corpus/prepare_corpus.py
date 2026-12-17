@@ -44,6 +44,14 @@ def turns(*pairs: str) -> list[dict]:
     return [{"role": "user" if i % 2 == 0 else "assistant", "content": text} for i, text in enumerate(pairs)]
 
 
+def split_key(identifier: str, messages: list[dict]) -> bytes:
+    """The order and split key of a conversation: its first user message's hash, then its id's (DR-342). Conversations
+    that open with the same prompt share the first eight bytes, which decide the split, so they land in one split and
+    held-out coverage does not reuse a train prompt; the id's hash orders them within it."""
+    prompt = hashlib.sha256(messages[0]["content"].encode("utf-8")).digest()
+    return prompt[:16] + hashlib.sha256(identifier.encode("utf-8")).digest()[:16]
+
+
 def well_formed(messages: list[dict]) -> list[dict] | None:
     """User and assistant alternating from a user turn, ending on an assistant turn, no empty message."""
     messages = list(messages)
@@ -155,8 +163,7 @@ def main() -> None:
             duplicates += 1
             continue
         first_seen[identifier] = messages
-        digest = hashlib.sha256(identifier.encode("utf-8")).digest()
-        by_stratum[stratum].append((digest, identifier, source, messages))
+        by_stratum[stratum].append((split_key(identifier, messages), identifier, source, messages))
     if conflicting:
         print(f"{duplicates} repeated conversation id(s) dropped, {conflicting} of them with different messages "
               "(the first occurrence kept)")

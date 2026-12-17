@@ -770,9 +770,9 @@ Its SHA-256 is `70d19c5666a74f44604143aa947c7ac4b6f6fda7ae275463dea31cbbb9ce5abb
 BF16 volume instead and check every row:
 
 ```text
-python -m tools.flash_next.ngram_p12 --source <fast drive>/Qwen3.8-Flash-Next-BF16.ngram --census
-python -m tools.flash_next.ngram_p12 --source <fast drive>/Qwen3.8-Flash-Next-BF16.ngram --out <fast drive>/Qwen3.8-Flash-Next-BF16-P12.ngram
-python -m tools.flash_next.ngram_p12 --source <fast drive>/Qwen3.8-Flash-Next-BF16.ngram --out <fast drive>/Qwen3.8-Flash-Next-BF16-P12.ngram --verify --rows all
+python -m tools.flash_next.ngram_p12 --source <fast drive>/Qwen3.8-Flash-Next-BF16.ngram --source-width 160 --census
+python -m tools.flash_next.ngram_p12 --source <fast drive>/Qwen3.8-Flash-Next-BF16.ngram --source-width 160 --out <fast drive>/Qwen3.8-Flash-Next-BF16-P12.ngram
+python -m tools.flash_next.ngram_p12 --source <fast drive>/Qwen3.8-Flash-Next-BF16.ngram --source-width 160 --out <fast drive>/Qwen3.8-Flash-Next-BF16-P12.ngram --verify --rows all
 infernix-serve <artifact part 1> --ngram-volume <fast drive>/Qwen3.8-Flash-Next-BF16-P12.ngram ...
 ```
 

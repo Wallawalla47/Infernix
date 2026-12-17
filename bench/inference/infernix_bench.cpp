@@ -463,6 +463,8 @@ int main(int argc, char** argv) {
             }
         }
 
+        // The route trace's phases (DR-855): priming, then each test's warm-ups and measured repetitions.
+        engine.mark_route_trace_phase(infernix::RouteTracePhase::Prime, 0);
         if (options.use_cuda_graph && has_decode_tests(tests)) { prime_decode_graph(engine, env, corpus); }
 
         std::vector<infernix::bench::TestResult> results;
@@ -479,6 +481,7 @@ int main(int argc, char** argv) {
             engine.reset_memory_peaks();
             // Sampled requests: row k of measured repetition r draws with seed + r * concurrency + k;
             // warm-ups with seeds a million further on.
+            engine.mark_route_trace_phase(infernix::RouteTracePhase::Warmup, static_cast<std::uint32_t>(i));
             for (int warmup = 0; warmup < options.warmup; ++warmup) {
                 run_repetition(engine, env, test, corpus, nullptr,
                                env.seed + 1000000ULL + static_cast<std::uint64_t>(warmup) * env.concurrency);
@@ -491,6 +494,7 @@ int main(int argc, char** argv) {
                 require_cuda(cudaDeviceSynchronize(), "profile pre-boundary synchronize");
                 require_cuda(cudaProfilerStart(), "cudaProfilerStart");
             }
+            engine.mark_route_trace_phase(infernix::RouteTracePhase::Measured, static_cast<std::uint32_t>(i));
             for (int repetition = 0; repetition < options.repetitions; ++repetition) {
                 run_repetition(engine, env, test, corpus, &result,
                                env.seed + static_cast<std::uint64_t>(repetition) * env.concurrency);

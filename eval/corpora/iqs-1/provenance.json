@@ -271,7 +271,7 @@
   "id": "tools-0",
   "domain": "tool_calls",
   "kind": "chat",
-  "chars": 45298,
+  "chars": 46060,
   "source": "NousResearch/hermes-function-calling-v1 func-calling.json",
   "items": [
    0,

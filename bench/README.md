@@ -123,7 +123,9 @@ as a chat-templated fixture); each `-n N` then prefills it and decodes `N` token
 refused). Requests are greedy unless `--temperature` is given; `--top-p`, `--top-k` and `--min-p` then
 override the model's defaults, and row `k` of measured repetition `r` samples with seed
 `--seed + r × concurrency + k`. `--stop-at-eos` lets the model's stop tokens end a request before its
-limit (the default keeps the token count exact), and `--route-trace` writes the expert route trace.
+limit (the default keeps the token count exact), and `--route-trace` writes the expert route trace, with Phase
+records marking the CUDA-graph priming, each test's warm-ups and its measured repetitions, so
+`tools/expert_cache_replay` scores the measured rounds only.
 `tools/bench/basalt_parity.py` runs Basalt's fixtures this way.
 
 `--rope-yarn-factor F` selects the startup-fixed runtime YaRN factor, finite `[1,4]`, default `1`

@@ -51,3 +51,25 @@ def test_a_document_slice_beyond_the_source_is_an_error_not_an_empty_document() 
         iqs_corpus.slice_text(text, 1000, 50)
     with pytest.raises(ValueError, match="too few"):
         iqs_corpus.slice_text(text, 400, 500)
+
+def test_joined_tool_sessions_keep_each_definition_with_its_calls() -> None:
+    """DR-494: a later session defining a tool name differently gets its own name for it, in its tools and calls."""
+    def session(required: str, argument: str) -> dict:
+        tool = {"type": "function", "function": {"name": "lookup", "parameters": {
+            "type": "object", "properties": {required: {"type": "string"}}, "required": [required]}}}
+        call = '{"name": "lookup", "arguments": {"%s": "x"}}' % argument
+        return {"tools": [tool], "conversations": [
+            {"from": "human", "value": "find it"},
+            {"from": "gpt", "value": f"<tool_call>{call}</tool_call>"},
+            {"from": "tool", "value": "<tool_response>found</tool_response>"},
+            {"from": "gpt", "value": "done"}]}
+
+    sessions = [session("city", "city"), session("code", "code"), session("city", "city")]
+    chat, end = iqs_corpus.hermes_tool_chat(sessions, 0, sum(len(t["value"]) for s in sessions
+                                                             for t in s["conversations"]))
+    assert end == 3
+    definitions = {tool["function"]["name"]: tool["function"]["parameters"]["required"] for tool in chat["tools"]}
+    assert definitions == {"lookup": ["city"], "lookup_2": ["code"]}
+    calls = [call for message in chat["messages"] for call in message.get("tool_calls", [])]
+    assert [(call["name"], list(call["arguments"])) for call in calls] == [
+        ("lookup", ["city"]), ("lookup_2", ["code"]), ("lookup", ["city"])]

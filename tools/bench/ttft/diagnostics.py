@@ -90,7 +90,8 @@ def request_timing_analysis(request: dict[str, Any]) -> dict[str, Any]:
 
     engine = first.get("engine", {})
     scheduling = first.get("scheduling", {})
-    prepare = read_seconds(diagnostics.get("terminal_timings_seconds"), "prepare")
+    # The preparation before the first output: a hosted-tool response's later generations prepare after it (DR-885).
+    prepare = read_seconds(diagnostics.get("terminal_timings_seconds"), "prepare_first_output")
     elapsed = read_seconds(first, "elapsed_seconds")
     queue = read_seconds(engine, "queue_wait_seconds")
     binding = read_seconds(first, "initial_binding_seconds")

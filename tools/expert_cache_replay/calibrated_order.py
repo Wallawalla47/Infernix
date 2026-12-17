@@ -82,7 +82,7 @@ def read_header(path):
 def iter_rounds(path, max_columns):
     """The rounds of a route trace in order, as (kind, rows, width, position, lanes, routes): routes int32
     [layers, columns, top_k] for a round of at most `max_columns` columns, None for a wider one (its routes are
-    skipped unread, so a trace of long prompts is not held in memory). Graph records are skipped."""
+    skipped unread, so a trace of long prompts is not held in memory). Graph and Phase records are skipped."""
     header = read_header(path)
     layers, top_k = header['layers'], header['top_k']
     with open(path, 'rb') as f:
@@ -97,7 +97,7 @@ def iter_rounds(path, max_columns):
                 raise ValueError(f'{path}: truncated record at byte {offset}')
             kind, columns, rows, width, _tokens, _budget, position, _frames = struct.unpack('<8I', head)
             offset += 32
-            if kind == ht.GRAPH:
+            if kind in (ht.GRAPH, ht.PHASE):
                 continue
             if kind > ht.VERIFY or columns == 0 or rows * width != columns:
                 raise ValueError(f'{path}: malformed round at byte {offset - 32}')

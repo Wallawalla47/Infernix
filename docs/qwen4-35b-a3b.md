@@ -144,8 +144,8 @@ BF16 P12 volume is made from the BF16 checkpoint's table (shards 1-11 and the ha
 
 ```bat
 py -3.11 -m tools.flash_next.ngram_bf16 --model <Qwen4-35B-A3B BF16 table dir> --out Qwen4-35B-A3B-BF16.ngram
-py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --out Qwen4-35B-A3B-BF16-P12.ngram
-py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --out Qwen4-35B-A3B-BF16-P12.ngram --verify --rows all
+py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --source-width 128 --out Qwen4-35B-A3B-BF16-P12.ngram
+py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --source-width 128 --out Qwen4-35B-A3B-BF16-P12.ngram --verify --rows all
 ```
 
 The two volumes measured the same (2026-12-04): perplexity on the quick set 4.7193 (BF16 P12) against 4.7195 (FP8) on

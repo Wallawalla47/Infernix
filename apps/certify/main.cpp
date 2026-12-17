@@ -530,6 +530,17 @@ json file_identity(const std::filesystem::path& file) {
                 {"modified", std::filesystem::last_write_time(file).time_since_epoch().count()}};
 }
 
+// The n-gram volume the Engine reads for these options (candidates DR-788): --ngram-volume, else the artifact's own
+// sidecar `<artifact>.ngram` when one is there (a Qwen4 artifact's, which the Engine reads by default:
+// models::qwen4::default_ngram_volume); empty: none.
+std::filesystem::path effective_ngram_volume(const Options& options) {
+    if (!options.ngram_volume.empty()) { return std::filesystem::path(options.ngram_volume); }
+    std::filesystem::path sidecar = std::filesystem::path(options.artifact);
+    sidecar += ".ngram";
+    std::error_code error;
+    return std::filesystem::is_regular_file(sidecar, error) ? sidecar : std::filesystem::path();
+}
+
 // An identity as parts compare it: a part written before identities named the n-gram volume has no
 // "ngram_volume", which is the same as one recording none (null).
 json comparable_identity(json identity) {
@@ -543,9 +554,12 @@ json reference_identity(const Options& options, const infernix::Engine& engine) 
     json files = json::array();
     for (const std::filesystem::path& file : artifact_files(options.artifact)) { files.push_back(file_identity(file)); }
     return json{{"artifact", files},
-                // The --ngram-volume the reference was scored with (null: none named; the Engine's own default
-                // companion file is not visible here).
-                {"ngram_volume", options.ngram_volume.empty() ? json(nullptr) : file_identity(options.ngram_volume)},
+                // The n-gram volume the reference was scored with: --ngram-volume or the artifact's own sidecar
+                // (effective_ngram_volume); null: none.
+                {"ngram_volume", [&] {
+                     const std::filesystem::path volume = effective_ngram_volume(options);
+                     return volume.empty() ? json(nullptr) : file_identity(volume);
+                 }()},
                 {"route", options.design ? "design" : "lossless"},
                 {"kv_dtype", options.design ? options.kv : std::string("bf16")},
                 {"logits_dtype", options.logits},
@@ -878,20 +892,26 @@ int run_verify(Options options) {
                                     " but not its noise scale (provenance incomplete): pass the --noise-scale it "
                                     "was written with");
     }
-    // The n-gram volume a reference was scored with (candidates DR-788): the same file must be named again.
+    // The n-gram volume a reference was scored with (candidates DR-788): the run must read the same file, named with
+    // --ngram-volume or found as the artifact's own sidecar (effective_ngram_volume).
     if (meta.contains("identity") && meta.at("identity").contains("ngram_volume")) {
-        const json& recorded = meta.at("identity").at("ngram_volume");
-        if (recorded.is_null() && !options.ngram_volume.empty()) {
-            throw std::invalid_argument("the reference was written without an n-gram volume: drop --ngram-volume");
+        const json& recorded                  = meta.at("identity").at("ngram_volume");
+        const std::filesystem::path effective = effective_ngram_volume(options);
+        if (recorded.is_null() && !effective.empty()) {
+            throw std::invalid_argument(
+                options.ngram_volume.empty()
+                    ? "the reference was written without an n-gram volume, but the Engine would read " +
+                          effective.string() + " beside the artifact: move it away or write the reference again"
+                    : std::string("the reference was written without an n-gram volume: drop --ngram-volume"));
         }
         if (!recorded.is_null()) {
-            if (options.ngram_volume.empty()) {
+            if (effective.empty()) {
                 throw std::invalid_argument("the reference was written with n-gram volume " +
                                             recorded.value("name", std::string()) + ": pass that file as --ngram-volume");
             }
-            if (file_identity(options.ngram_volume) != recorded) {
-                throw std::invalid_argument("--ngram-volume " + options.ngram_volume + " is not the file the reference was "
-                                            "written with: " + recorded.dump());
+            if (file_identity(effective) != recorded) {
+                throw std::invalid_argument("the n-gram volume " + effective.string() + " is not the file the reference "
+                                            "was written with: " + recorded.dump());
             }
         }
     }
@@ -1211,7 +1231,7 @@ int run_decode(const Options& options) {
 
     RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
                    std::filesystem::path(options.out.string() + ".json"));
-    std::uint64_t reused = 0, underflows = 0;
+    std::uint64_t reused = 0;
     double prefill_seconds = 0, decode_seconds = 0;
     for (std::size_t s = 0; s < segments.size(); ++s) {
         const Segment& segment                 = segments[s];
@@ -1228,14 +1248,13 @@ int run_decode(const Options& options) {
         for (std::uint32_t k = 0; k < forced; ++k) {
             const infernix::ConstrainedDraw& draw = result.constrained_draws[k];
             const std::size_t row                 = segment.start + k - 1;
-            underflows += draw.mass < 1.0e-37F ? 1U : 0U;
             const std::span<const float> reference_top(ref.top_logprobs.data() + row * kTop, kTop);
             // top1_agrees without ids: the step reports log-probabilities only (the observed list is the reference's).
             const bool top1 = !draw.observed_logprobs.empty() && draw.observed_logprobs[0] >= draw.top_logprob;
             rows.add(windows[segment.window].index, segment.index, segment.start + k,
                      RowWriter::divergence(windows[segment.window].index, segment.start + k, reference_top,
                                            draw.observed_logprobs, top1, ref.target_logprobs[row],
-                                           static_cast<float>(std::log(std::max(static_cast<double>(draw.mass), 1.0e-37)))));
+                                           draw.log_mass)); // exact where the mass underflows (DR-329)
         }
     }
     rows.finish();
@@ -1264,7 +1283,6 @@ int run_decode(const Options& options) {
     meta["reused_prompt_tokens"] = reused;
     meta["preemptions"]          = stats.preemptions;
     meta["replayed_tokens"]      = stats.replayed_tokens;
-    meta["underflows"]           = underflows;
     meta["prefill_seconds"]      = prefill_seconds;
     meta["decode_seconds"]       = decode_seconds;
     meta["load"]                 = load_json(engine);

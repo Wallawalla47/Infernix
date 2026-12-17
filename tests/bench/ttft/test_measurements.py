@@ -414,7 +414,7 @@ def first_output_event():
     event = done_event(1, "req_wire", "response-a", preemptions=9, replay=9)
     event["result"].update(prompt_tokens=100, prefix_cache_hit_tokens=80,
                            computed_prefill_tokens=20, generated_token_ids=[7, 8])
-    event["timings_seconds"] = {"prepare": 0.020, "prefill": 9.0, "total": 10.0}
+    event["timings_seconds"] = {"prepare": 0.020, "prepare_first_output": 0.020, "prefill": 9.0, "total": 10.0}
     event["engine_timing"] = {"queue_wait_seconds": 0.030}
     event["first_output_timing"] = {
         "elapsed_seconds": 0.070, "initial_binding_seconds": 0.010,
@@ -472,12 +472,24 @@ def test_first_output_partition_preserves_terminal_and_overlapping_work(tmp_path
     assert "First-output latency sources" in render_markdown(summary)
 
 
+def test_preparation_after_first_output_is_not_subtracted(tmp_path):
+    # DR-885: a hosted-tool response's later generations prepared after its first output; their preparation is in
+    # `prepare` but not in the TTFT partition.
+    measured = record([output(101_000_000)])
+    event = first_output_event()
+    event["timings_seconds"]["prepare"] = 0.500
+    row = summarize_campaign(logged_campaign(tmp_path, [measured], [event]))["request_timing_analysis"][0]
+    assert row["analysis_status"] == "available"
+    assert row["prepare_ms"] == 20
+    assert row["http_residual_ms"] == pytest.approx(10)
+
+
 @pytest.mark.parametrize("inconsistent", ["http_residual", "resident"])
 def test_negative_wall_residual_is_retained(tmp_path, inconsistent):
     measured = record([output(101_000_000)])
     event = first_output_event()
     if inconsistent == "http_residual":
-        event["timings_seconds"]["prepare"] = 0.031
+        event["timings_seconds"]["prepare_first_output"] = 0.031
     else:
         event["first_output_timing"]["initial_binding_seconds"] = 0.040
     row = summarize_campaign(logged_campaign(tmp_path, [measured], [event]))["request_timing_analysis"][0]

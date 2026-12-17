@@ -87,7 +87,7 @@ def test_volume_container_verify_and_id(tmp_path, tag, width, per_block, blocks)
                         "header_bytes": 4096, "blocks": blocks, "file_bytes": 4096 * (blocks + 1)}
     volume = p12.Volume(out)
     assert volume.tag == p12.TAG_BF16_P12 and volume.volume_id == volume_id and volume.rows == 101
-    assert p12.verify(source, volume, "all") == {"source": str(source_path), "volume": str(out),
+    assert p12.verify(source, volume, "all", source_width=width) == {"source": str(source_path), "volume": str(out),
                                                  "rows_checked": 101, "row_mismatches": 0}
     assert np.array_equal(p12.decode_rows(volume.read_rows(0, 101), width), words)
     # Each block holds whole rows: the bytes after its last row are zero.
@@ -100,3 +100,20 @@ def test_volume_container_verify_and_id(tmp_path, tag, width, per_block, blocks)
     assert again.read_bytes() == out.read_bytes()
     with pytest.raises(FileExistsError):
         p12.write_volume(source, width, out, volume_id)
+
+def test_an_untagged_source_needs_its_stated_width(tmp_path):
+    # DR-134: an untagged legacy FP8 volume's even 16-byte rows read as eight BF16 words; without its width stated the
+    # source is refused, and a width it does not hold is refused too.
+    path = tmp_path / "fp8.ngram"
+    _write_bf16_volume(path, np.zeros((5, 8), np.uint16), tag=0, volume_id=bytes(16))
+    source = p12.Volume(path)
+    with pytest.raises(ValueError, match="--source-width"):
+        p12.require_bf16_source(source, "--out")
+    with pytest.raises(ValueError, match="not 160 BF16 values"):
+        p12.require_bf16_source(source, "--out", 160)
+    p12.require_bf16_source(source, "--out", 8)  # the width the rows do hold
+    tagged = tmp_path / "bf16.ngram"
+    _write_bf16_volume(tagged, np.zeros((5, 8), np.uint16), tag=3, volume_id=bytes(16))
+    p12.require_bf16_source(p12.Volume(tagged), "--out")
+    with pytest.raises(ValueError, match="hold 8 values"):
+        p12.require_bf16_source(p12.Volume(tagged), "--out", 160)

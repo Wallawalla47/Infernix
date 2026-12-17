@@ -105,15 +105,16 @@ CPU_JOBS = 16               # ProgramOptions::cpu_expert_jobs: CPU-served misses
 SEED_COUNT_CAP = 16         # the warm start caps every saved count (kSeedCountCap)
 SEED_SHARE = 0.5            # and loads at most this share of the frames (kSeedShare)
 
-PREFILL, FORCED, DECODE, VERIFY, GRAPH = 0, 1, 2, 3, 4
+PREFILL, FORCED, DECODE, VERIFY, GRAPH, PHASE = 0, 1, 2, 3, 4, 5
+PRIME, WARMUP, MEASURED = 0, 1, 2  # RouteTracePhase: a benchmark's marks (version 3)
 KIND_NAMES = {PREFILL: 'prefill', FORCED: 'forced', DECODE: 'decode', VERIFY: 'verify'}
 RESIDENT, SHADOW = 1, 2
 
 HEADER_FIELDS = ('version', 'layers', 'experts', 'top_k', 'frames', 'max_columns', 'lanes', 'max_width',
                  'mtp_draft_tokens', 'ngram_draft_tokens', 'prefill_chunk')
 # The engine's route-trace version (route_trace.h). Version 2 stamps each round's eighth header word
-# with the round's expert-pool frame count; version 1 left it reserved (0).
-TRACE_VERSION = 2
+# with the round's expert-pool frame count; version 1 left it reserved (0). Version 3 adds Phase records (DR-855).
+TRACE_VERSION = 3
 DEFAULT_POLICIES = 'lfu:8,lfu:16,lfu:32,lfu:64,lfu:128,lfu:256,lru,clock'
 
 
@@ -131,6 +132,8 @@ class Round:
     live: np.ndarray    # bool [columns]
     routes: np.ndarray  # int32 [layers, columns, top_k]
     frames: int = 0     # the expert pool's frame count this round ran with (0: not recorded)
+    phase: int = -1     # the benchmark phase marked before it (PRIME, WARMUP, MEASURED), -1 in an unmarked trace
+    test: int = -1      # and the benchmark's test it belongs to
 
 
 @dataclass
@@ -138,10 +141,12 @@ class Trace:
     header: dict
     rounds: list = field(default_factory=list)
     graphs: list = field(default_factory=list)
+    phases: list = field(default_factory=list)  # (round index, phase, test) of each Phase record
 
 
 def read_trace(path):
-    """Parses a route trace (route_trace.h). Graph records go to Trace.graphs."""
+    """Parses a route trace (route_trace.h). Graph records go to Trace.graphs, Phase records to Trace.phases and to the
+    phase and test of the rounds after them."""
     with open(path, 'rb') as f:
         data = f.read()
     if len(data) < 64:
@@ -153,12 +158,19 @@ def read_trace(path):
     layers, top_k = header['layers'], header['top_k']
     trace = Trace(header)
     off = 64
+    phase = test = -1
     while off < len(data):
         if off + 32 > len(data):
             raise ValueError(f'{path}: truncated record at byte {off}')
         head = struct.unpack_from('<8I', data, off)
         off += 32
         kind = head[0]
+        if kind == PHASE:
+            if head[1] > MEASURED:
+                raise ValueError(f'{path}: unknown phase {head[1]} at byte {off - 32}')
+            phase, test = head[1], head[2]
+            trace.phases.append((len(trace.rounds), phase, test))
+            continue
         if kind == GRAPH:
             trace.graphs.append({'family': head[1], 'batch': head[2], 'width': head[3],
                                  'free_before': head[4] | head[5] << 32, 'free_after': head[6] | head[7] << 32})
@@ -177,17 +189,23 @@ def read_trace(path):
         off += (columns + 3) // 4 * 4
         routes = np.frombuffer(data, np.int32, layers * top_k * columns, off).reshape(layers, columns, top_k)
         off += 4 * layers * top_k * columns
-        trace.rounds.append(Round(kind, rows, width, tokens, budget, position, lanes, live, routes, frames))
+        trace.rounds.append(Round(kind, rows, width, tokens, budget, position, lanes, live, routes, frames, phase, test))
     return trace
 
 
 def write_trace(path, header, rounds):
-    """Writes rounds in the engine's route-trace format (for synthetic traces and tests)."""
+    """Writes rounds in the engine's route-trace format (for synthetic traces and tests): a round whose phase or test
+    differs from the round before it gets a Phase record first, as the engine writes them."""
     words = [header.get(name, 0) for name in HEADER_FIELDS]
     words[0] = TRACE_VERSION
     with open(path, 'wb') as f:
         f.write(struct.pack('<8s14I', b'NRTRACE1', *words, 0, 0, 0))
+        marked = (-1, -1)
         for r in rounds:
+            mark = (getattr(r, 'phase', -1), getattr(r, 'test', -1))
+            if mark[0] >= 0 and mark != marked:
+                f.write(struct.pack('<8I', PHASE, mark[0], mark[1], 0, 0, 0, 0, 0))
+                marked = mark
             columns = r.rows * r.width
             f.write(struct.pack('<8I', r.kind, columns, r.rows, r.width, r.tokens, r.budget, r.position,
                                 getattr(r, 'frames', 0)))

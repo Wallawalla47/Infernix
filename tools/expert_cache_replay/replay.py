@@ -679,17 +679,25 @@ def round_keys(r, geo, layer):
     return ids + layer * geo.experts
 
 
+def round_scored(trace, r, seen, warmup_tokens):
+    """Whether decode or verification round `r` of `trace` counts. A trace whose benchmark marked its phases (route
+    trace version 3, DR-855) counts its measured rounds only, whatever --warmup-tokens says; an unmarked trace (a
+    server's) counts a round once the decode tokens before it, `seen`, reach `warmup_tokens`."""
+    if trace.phases:
+        return r.phase == ht.MEASURED
+    return seen >= warmup_tokens
+
+
 def decode_groups(traces, geo, warmup_tokens):
     """The decode policies' accesses: one group per (decode or verification round, layer), in order.
-    Returns (groups, scored flags, scored tokens, warm-up tokens). A round is scored once the decode
-    tokens before it reach `warmup_tokens`."""
+    Returns (groups, scored flags, scored tokens, warm-up tokens). A round is scored as round_scored decides."""
     groups, scored = [], []
     seen = tokens = 0
     for t in traces:
         for r in t.rounds:
             if r.kind not in (ht.DECODE, ht.VERIFY):
                 continue
-            score = seen >= warmup_tokens
+            score = round_scored(t, r, seen, warmup_tokens)
             seen += r.tokens
             tokens += r.tokens if score else 0
             for layer in range(geo.layers):
@@ -804,7 +812,7 @@ def run_engine_arm(traces, geo, frames, warmup_tokens, *, setup=None, vram_budge
     seen = 0
     for t in traces:
         for r in t.rounds:
-            scored = r.kind in (ht.DECODE, ht.VERIFY) and seen >= warmup_tokens
+            scored = r.kind in (ht.DECODE, ht.VERIFY) and round_scored(t, r, seen, warmup_tokens)
             if scored:
                 for layer in range(geo.layers):
                     keys = round_keys(r, geo, layer)

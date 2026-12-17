@@ -123,6 +123,10 @@ std::vector<Window> load_windows(const Engine& engine, const Corpus& corpus) {
             generated.assign(tokens.size(), 1);
         } else {
             ChatTokens chat = engine.tokenize_chat(chat_input(text, document.path));
+            if (!chat.generated_marked) {
+                throw std::runtime_error(document.id + ": the artifact's chat template does not show where its "
+                                                       "assistant turns are, so the chat's own tokens cannot be scored");
+            }
             tokens          = std::move(chat.ids);
             generated       = std::move(chat.generated);
         }

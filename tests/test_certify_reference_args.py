@@ -122,6 +122,17 @@ with tempfile.TemporaryDirectory() as name:
           f"a volume was accepted for a reference scored without one ({result.stderr.strip()})")
     result = verify(directory, [without_volume])
     check("n-gram volume" not in result.stderr, "a reference without a volume was refused for one")
+    # ...and the artifact's own sidecar (<artifact>.ngram), which the Engine reads without --ngram-volume, counts as the
+    # volume the run reads.
+    sidecar = directory / "missing.infernix.ngram"
+    sidecar.write_bytes(b"sidecar")
+    result = verify(directory, [without_volume])
+    check(result.returncode != 0 and "but the Engine would read" in result.stderr,
+          f"a reference scored without a volume was verified beside the artifact's sidecar ({result.stderr.strip()})")
+    result = verify(directory, [with_volume])
+    check(result.returncode != 0 and "missing.infernix.ngram is not the file the reference was written with" in
+          result.stderr, f"the artifact's sidecar was not compared with the recorded volume ({result.stderr.strip()})")
+    sidecar.unlink()
 
     recorded = reference(directory, "recorded", manifest, noise_seed=5, noise_units=3, noise_scale=0.25)
     result = verify(directory, [recorded])

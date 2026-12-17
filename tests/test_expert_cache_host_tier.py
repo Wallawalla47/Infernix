@@ -46,14 +46,17 @@ def test_use_counts_mask_unrouted_entries_and_a_replaced_trace_is_read_again(tmp
 
 
 def test_parser_reads_the_engine_record_layout(tmp_path):
-    # route_trace.h: 64-byte header (version 2), rounds with lanes, a padded live mask,
-    # [layers][top_k * columns] routes and the round's pool frame count, and payload-free graphs.
-    header = struct.pack('<8s14I', b'NRTRACE1', 2, 2, 8, 2, 5, 4, 2, 2, 1, 0, 3, 0, 0, 0)
+    # route_trace.h: 64-byte header (version 3), rounds with lanes, a padded live mask,
+    # [layers][top_k * columns] routes and the round's pool frame count, payload-free graphs, and (DR-855)
+    # payload-free Phase records that mark the rounds after them.
+    header = struct.pack('<8s14I', b'NRTRACE1', 3, 2, 8, 2, 5, 4, 2, 2, 1, 0, 3, 0, 0, 0)
     prefill = [[[0, 1], [2, 3], [4, 5]], [[6, 7], [0, 2], [1, 3]]]
     verify = [[[7, 6], [5, 4], [3, 2], [1, 0]], [[0, 7], [1, 6], [2, 5], [3, 4]]]
     data = header
+    data += struct.pack('<8I', ht.PHASE, ht.WARMUP, 4, 0, 0, 0, 0, 0)  # test 4's warm-ups
     data += _record(0, 1, 3, 3, 16, 0, [1], [1, 1, 1], prefill, frames=8340)
     data += struct.pack('<8I', 4, 1, 2, 2, 0, 5, 0x40000000, 4)  # graph: verify, batch 2, width 2
+    data += struct.pack('<8I', ht.PHASE, ht.MEASURED, 4, 0, 0, 0, 0, 0)
     data += _record(3, 2, 2, 2, 1, ht.UNKNOWN_POSITION, [1, 0], [1, 1, 1, 0], verify, frames=8321)
     path = tmp_path / 'trace.bin'
     path.write_bytes(data)
@@ -71,6 +74,26 @@ def test_parser_reads_the_engine_record_layout(tmp_path):
     g = trace.graphs[0]
     assert (g['family'], g['batch'], g['width']) == (1, 2, 2)
     assert g['free_before'] == 5 << 32 and g['free_after'] == 0x40000000 | 4 << 32
+    assert trace.phases == [(0, ht.WARMUP, 4), (1, ht.MEASURED, 4)]
+    assert (first.phase, first.test, second.phase, second.test) == (ht.WARMUP, 4, ht.MEASURED, 4)
+
+
+def test_marked_phases_decide_the_scored_rounds(tmp_path):
+    # DR-855: a benchmark's trace scores its measured rounds only, whatever --warmup-tokens says; the writer emits the
+    # Phase records the reader assigns back.
+    from tools.expert_cache_replay import replay as rp
+    rounds = []
+    for phase in (ht.PRIME, ht.WARMUP, ht.MEASURED):
+        r = ht.Round(ht.DECODE, 1, 1, 1, 1, ht.UNKNOWN_POSITION, np.zeros(1, np.int32), np.ones(1, bool),
+                     np.zeros((1, 1, 1), np.int32), phase=phase, test=0)
+        rounds.append(r)
+    path = tmp_path / 'phased.bin'
+    ht.write_trace(path, {'layers': 1, 'experts': 3, 'top_k': 1}, rounds)
+    trace = ht.read_trace(path)
+    assert [r.phase for r in trace.rounds] == [ht.PRIME, ht.WARMUP, ht.MEASURED]
+    assert [rp.round_scored(trace, r, 0, 0) for r in trace.rounds] == [False, False, True]
+    unmarked = ht.Trace(trace.header, [ht.Round(**{**r.__dict__, 'phase': -1, 'test': -1}) for r in trace.rounds])
+    assert [rp.round_scored(unmarked, r, seen, 1) for seen, r in enumerate(unmarked.rounds)] == [False, True, True]
 
 
 def test_writer_round_trips(tmp_path):
