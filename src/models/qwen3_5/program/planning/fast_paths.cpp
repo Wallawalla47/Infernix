@@ -513,12 +513,45 @@ constexpr std::array kQualified{
     // Gumbel-max sampling on the NVFP4 27B's MTP rounds (2026-11-16, the owner's registration where it was timed
     // faster: +8.5 %; model-quality.md 6.7 holds the timing and that its distribution test is still to run).
     Qualification{FastPath::GumbelSampling, {24, ActivationClass::A4, KvCacheStorage::Int8Group64, kNvfp4}},
+    // q8-dual-int8 (the mixers' output projections) and q8-dual-int8-input (the GDN and attention input projections) on the
+    // Qwen3.6-35B-A3B's prompt calls (RX-693): ENABLED UNQUALIFIED by the owner's decision of 2026-12-17, as a path measured
+    // faster whose activations are 16-bit (two-term int8, the A16 class; no model-level gate has run for it). Measured
+    // (RTX 5090, qwen3_6_35b_a3b.ninfer, INT8 KV, prefill tok/s, ABBA of 4-6 blocks, every pair better, spread at most 0.3 %):
+    // against the exact route both paths gave +5.1 % at pp4096 and +3.7 % at pp16384 (the input path alone +4.2 % and
+    // +3.3 %, the output path alone +0.8 % and +0.4 %, which is unresolved), and the producers' fused forms (the conv in
+    // the GDN projection's epilogue, the output projections fed the gated norm's / sigmoid gate's planes: the same bits)
+    // added +2.6 % and +2.4 % on top. The projections do not read the KV cache, so every KV format takes them (the owner's
+    // decision of 2026-11-01 above); Bf16Packed is qualified as BFloat16. q8_dual_int8_geometry restricts the rows to
+    // resident 16-head MoE models with Q8 mixer projections. model-quality.md 6.7 holds the measurement.
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
+    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
+    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
 };
 // Every row names the gate/up format it was measured on, or that its model has no dense MLP: a row keyed Other would
 // match a dense model of a format nobody measured (a 27B, or a 16-head dense Qwen3.5 beside the 35B-A3B's rows).
 static_assert(std::none_of(kQualified.begin(), kQualified.end(), [](const Qualification& entry) {
     return entry.configuration.gate_up == GateUpFormat::Other;
 }));
+
+// The Qwen3.6-35B-A3B class the q8-dual-int8 routes were built for (docs: RX-693): resident experts, a MoE (no dense MLP),
+// 16 query heads, 16-bit activations and Q8 mixer projections. The Op admits only the shapes its kernels cover
+// (q8_dual_int8_admits), so a Q8 recipe of other shapes keeps its exact projections.
+bool q8_dual_int8_geometry(const FastPathConfiguration& configuration) {
+    return configuration.q8_dense && configuration.query_heads == 16 &&
+           configuration.activations == ActivationClass::A16 && configuration.gate_up == GateUpFormat::NoDenseMlp &&
+           !configuration.offloaded_experts;
+}
 
 // The NVFP4 Qwen3.8-27B artifacts (24 heads, NVFP4 gate/up), whatever activation precision a flag gives them
 // (--a16-activations, --a8-activations): the same drafters and target shapes, so adaptive drafting takes their
@@ -589,6 +622,7 @@ FastPathConfiguration fast_path_configuration(std::span<const BoundWeight> bound
     }
     // Whether every part of a weight's view lies in a parent the predicate accepts.
     const auto stored_as = [&](WeightId id, auto&& accepts) {
+        if (id.index >= bound.size()) { return false; } // an unbound id (a model without that projection)
         const WeightView& view = bound[id.index].view;
         return !view.parts.empty() && std::all_of(view.parts.begin(), view.parts.end(), [&](const WeightRegion& part) {
                    return part.parent != nullptr && accepts(part.parent->geometry);
@@ -602,6 +636,15 @@ FastPathConfiguration fast_path_configuration(std::span<const BoundWeight> bound
     const auto nvfp4 = [](const WeightGeometry& geometry) {
         return geometry.format == QType::NVFP4 || geometry.format == QType::NVFP4_MUL;
     };
+    // The mixers' output projections (the prompt routes of the Q8 recipes read them): every layer's in RowSplit Q8.
+    const auto row_split_q8 = [](const WeightGeometry& geometry) {
+        return geometry.format == QType::Q8_G32_FP16 && geometry.layout == QuantLayout::RowSplit;
+    };
+    bool q8_dense = !text.layers.empty();
+    for (const BlockWeights& layer : text.layers) {
+        const WeightId output = std::visit([](const auto& mixer) { return mixer.output; }, layer.mixer);
+        q8_dense              = q8_dense && stored_as(output, row_split_q8);
+    }
     // A text layer whose dense MLP gate and up are both in the format decides it (orcarouter's NVFP4 27B keeps FP8 in
     // its last eight MLPs).
     bool q4_gate_up = false, nvfp4_gate_up = false, dense_mlp = false;
@@ -621,7 +664,8 @@ FastPathConfiguration fast_path_configuration(std::span<const BoundWeight> bound
                                  : q4_gate_up    ? GateUpFormat::GroupwiseQ4
                                  : nvfp4_gate_up ? GateUpFormat::Nvfp4
                                                  : GateUpFormat::Other,
-            .offloaded_experts = offloaded_experts};
+            .offloaded_experts = offloaded_experts,
+            .q8_dense          = q8_dense};
 }
 
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
@@ -657,7 +701,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::QsaPrepareFused: return false; // Qwen3.8-Flash-Next kernels only
     case FastPath::PromptPv16:
     case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
-    case FastPath::Q8DualInt8: return false;       // Qwen4-35B-A3B's Q8 dense projections only
+    // The resident 16-head MoE with Q8 mixer projections (the Qwen3.6-35B-A3B groupwise recipe): its prompt calls' output
+    // projections (q8-dual-int8) and input projections (q8-dual-int8-input) on int8 tensor cores; qualified in kQualified.
+    case FastPath::Q8DualInt8:
+    // Not on the reproducible route (options.fast_paths off): its prompt projections keep their exact arithmetic.
+    case FastPath::Q8DualInt8Input: return options.fast_paths && q8_dual_int8_geometry(configuration);
     case FastPath::ExpertFp8Pair: return false;    // Qwen4-35B-A3B FP8's block-FP8 experts only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N
@@ -943,6 +991,23 @@ std::string A8Routes::describe() const {
     return std::string("decode and verification: ") +
            (experts ? "the routed experts (calls of up to 128 columns) with their CPU-served misses" : "none") +
            "; prefill: " + (prefill.empty() ? std::string("none") : prefill);
+}
+
+
+PromptDenseRoutes prompt_dense_routes(const FastPathSelection& selection) noexcept {
+    PromptDenseRoutes routes;
+    if (selection.selected(FastPath::Q8DualInt8)) { routes.output = ops::LinearRoutes::Q8DualInt8; }
+    if (selection.selected(FastPath::Q8DualInt8Input)) { routes.input = ops::LinearRoutes::Q8DualInt8; }
+    return routes;
+}
+
+std::string prompt_dense_signature(const FastPathSelection& selection) {
+    const PromptDenseRoutes routes = prompt_dense_routes(selection);
+    if (!routes.any()) { return ";prompt_dense=exact"; }
+    return std::string(";prompt_dense=q8dual:") +
+           (routes.output != ops::LinearRoutes::Exact && routes.input != ops::LinearRoutes::Exact ? "out+in"
+            : routes.output != ops::LinearRoutes::Exact                                           ? "out"
+                                                                                                  : "in");
 }
 
 } // namespace infernix::models::qwen3_5

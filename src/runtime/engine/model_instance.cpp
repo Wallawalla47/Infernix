@@ -1914,6 +1914,10 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             // A DSpine drafter's ring rides in every snapshot: it belongs to that drafter artifact.
             std::string cache_signature = signature;
             append_draft_signature(cache_signature, instance->model->info().draft_artifact_id);
+            // The dense projections' prompt arithmetic (q8-dual-int8, q8-dual-int8-input on the Qwen3.6-35B-A3B): prompt-computed
+            // KV and state differ between the routes, so a saved state restores under its own only.
+            cache_signature += models::qwen3_5::prompt_dense_signature(
+                models::qwen3_5::select_fast_paths(*instance->model, options));
             const runtime::prefix_cache::PersistResult loaded =
                 instance->program->attach_hybrid_cache_file(
                     file, hybrid_cache_fingerprint(options, cache_signature, device.props),

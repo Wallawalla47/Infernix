@@ -399,4 +399,27 @@ void linear_q8_encoded(const Tensor& encoded, const Weight& w, Tensor& out, Line
     detail::q8_dual_int8_linear_encoded(encoded.data, out.ne[1], w, out, limbs, stream);
 }
 
+bool linear_add_q8_encoded_supported(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept {
+    // linear_add's Q8 route: two limbs, the [2048, 4096] mixer output projection (the exact linear_add's own shape).
+    return valid_linear_routes(routes) && valid_linear_policy(policy) && limbs_of(w, policy, routes) == 2 && w.n == 2048 &&
+           w.k == 4096 && w.padded_shape[1] == w.k && w.qdata != nullptr && w.scales != nullptr && w.qhigh == nullptr &&
+           w.scale_dtype == DType::FP16 && w.group_size == 32 && w.group == 32 && w.padded_shape[0] == w.n;
+}
+
+void linear_add_q8_encoded(const Tensor& encoded, const Weight& w, Tensor& residual, LinearRoutes routes, cudaStream_t stream) {
+    constexpr const char* kOp = "linear_add_q8_encoded";
+    if (!linear_add_q8_encoded_supported(w, LinearPolicy::A16Only, routes)) {
+        refuse(kOp, "linear_add of the projection takes no two-limb q8-dual-int8 route under these routes");
+    }
+    if (residual.dtype != DType::BF16 || !residual.is_contiguous() || residual.ne[0] != w.n || residual.ne[1] <= 0 ||
+        residual.ne[2] != 1 || residual.ne[3] != 1 || residual.data == nullptr ||
+        reinterpret_cast<std::uintptr_t>(residual.data) % 16 != 0) {
+        refuse(kOp, "residual must be contiguous 16-byte aligned BF16 [N, T]");
+    }
+    if (encoded.data == nullptr || encoded.bytes() < detail::q8_dual_int8_planes_bytes(w.padded_shape[1], residual.ne[1], 2)) {
+        refuse(kOp, "encoded holds fewer bytes than the planes of residual's columns");
+    }
+    detail::q8_dual_int8_linear_add_encoded(encoded.data, residual.ne[1], w, residual, 2, stream);
+}
+
 } // namespace infernix::ops

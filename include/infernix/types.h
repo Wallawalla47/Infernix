@@ -308,7 +308,8 @@ enum class FastPath : std::uint8_t {
     // Inkling 2 prompt calls over INT8 KV (full-attention visits): the scores' products on int8 tensor cores over the pool's own key
     // codes, each row's query quantized to int8 per 64 values, where the default route decodes the keys to BF16.
     PromptInt8Scores,
-    // Qwen4-35B-A3B with Q8 dense weights: the wide dense projections of prefill calls (ops::LinearRoutes::Q8DualInt8)
+    // Qwen4-35B-A3B and Qwen3.6-35B-A3B (candidate there: its [2048,4096] output projections) with Q8 dense weights: the wide
+    // dense projections of prefill calls (ops::LinearRoutes::Q8DualInt8)
     // run on int8 tensor cores with each activation as a 16-bit fixed point per 32 values (two int8 limbs under a
     // power-of-two scale: exact for every value within 2^8 of its group's largest) and each 32-value group's exact
     // integer sum times its weight scale added to an FP32 chain, instead of BF16 MMA over weights rounded to BF16.
@@ -322,9 +323,13 @@ enum class FastPath : std::uint8_t {
     // stay exact, so a column's bits depend on its expert's column count in the call, which grouped prompts share;
     // decode and verification keep the exact route.
     ExpertFp8Pair,
+    // Qwen3.6-35B-A3B (Q8 dense weights): the prompt calls' input projections (GDN [12288,2048], attention [9216,2048]) on
+    // q8-dual-int8's int8 tensor cores as Q8DualInt8 takes the output projections ([2048,4096]); the same arithmetic,
+    // its own switch so the two arms measure apart. Prompt calls only; the prefix-cache signature names it.
+    Q8DualInt8Input,
 };
 
-inline constexpr std::array<FastPath, 47> kFastPaths{
+inline constexpr std::array<FastPath, 48> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -350,7 +355,8 @@ inline constexpr std::array<FastPath, 47> kFastPaths{
     FastPath::BlockVerification,   FastPath::UniverTrees,
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
     FastPath::PrefillGroups,       FastPath::PromptPv16,
-    FastPath::PromptInt8Scores,    FastPath::Q8DualInt8};
+    FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
+    FastPath::Q8DualInt8Input};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -401,6 +407,7 @@ inline constexpr std::array<FastPath, 47> kFastPaths{
     case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     case FastPath::Q8DualInt8: return "q8-dual-int8";
     case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
+    case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
     }
     return "unknown";
 }

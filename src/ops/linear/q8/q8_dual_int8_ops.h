@@ -54,6 +54,21 @@ void q8_dual_int8_linear_lora_rounded(const Tensor& x, const Weight& weight, Ten
 void q8_dual_int8_linear_encoded(const void* planes, std::int32_t tokens, const Weight& weight, Tensor& out, int limbs,
                                  cudaStream_t stream);
 
+// residual += W x through the route (linear_add's contract: the FP32 sum with the residual rounded to BF16 once, in place),
+// the activations encoded in `workspace` as q8_dual_int8_linear's. Qwen3.6-35B-A3B's [2048, 4096] output projections.
+void q8_dual_int8_linear_add(const Tensor& x, const Weight& weight, Tensor& residual, int limbs,
+                             WorkspaceArena& workspace, cudaStream_t stream);
+
+// residual += W x for planes a producer already encoded (q8_dual_int8_linear_encoded's planes, two limbs): the bits of
+// q8_dual_int8_linear_add on the BF16 the planes were encoded from (the same kernel instantiation, no encoding launch).
+void q8_dual_int8_linear_add_encoded(const void* planes, std::int32_t tokens, const Weight& weight, Tensor& residual,
+                                     int limbs, cudaStream_t stream);
+
+// The Q8 [9216,2048] attention input projection of the Qwen3.6-35B-A3B (rows [0,4096) q, [4096,4608) k, [4608,8704) gate,
+// [8704,9216) v, as attn_input_proj's Q8 parent stores them) through the route into the four outputs.
+void q8_dual_int8_attn_input(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
+                             int limbs, WorkspaceArena& workspace, cudaStream_t stream);
+
 // The Q8 [12288,2048] GDN projection (rows [0, 8192) to qkv, [8192, 12288) to z) through the route. `lora_rounded`: a
 // term of the parent's rows after the rounding, as q8_dual_int8_linear_lora_rounded's (two limbs).
 void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, int limbs,

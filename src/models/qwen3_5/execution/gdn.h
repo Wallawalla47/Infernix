@@ -7,8 +7,18 @@
 
 namespace infernix::models::qwen3_5::execution {
 
+// `routes` (the prefill calls' q8-dual-int8-input route): also covers gdn_projection_conv_prefill's workspace where it applies.
 [[nodiscard]] std::size_t gdn_projection_workspace_bytes(const GdnParameters& parameters,
-                                                         std::int32_t first, std::int32_t last);
+                                                         std::int32_t first, std::int32_t last,
+                                                         ops::LinearRoutes routes = ops::LinearRoutes::Exact);
+// Whether a prompt call of `columns` columns takes gdn_projection_conv_prefill under `routes`: the single Q8 [12288, 2048]
+// parent under q8-dual-int8's two limbs (or one), no column-invariant policy, no LoRA term.
+[[nodiscard]] bool gdn_conv_prefill_applies(const GdnParameters& parameters, std::int32_t columns, ops::LinearRoutes routes);
+// The projection with the causal convolution in its epilogue (ops::gdn_input_proj_conv_prefill): q, k, v and z and the new
+// conv state, the bits of gdn_projection under the same routes then causal_conv1d_silu_split (no qkv plane).
+void gdn_projection_conv_prefill(const Tensor& hidden, const GdnParameters& parameters, const Tensor& conv_state_in,
+                                 Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                 WorkspaceArena& workspace, cudaStream_t stream, ops::LinearRoutes routes);
 [[nodiscard]] std::size_t gdn_snapshot_workspace_bytes(const GdnParameters& parameters,
                                                        const GdnConfig& config, std::int32_t batch,
                                                        std::int32_t first_width,
@@ -20,7 +30,8 @@ namespace infernix::models::qwen3_5::execution {
                                                      std::int32_t last_width, bool tree = false);
 // `lora`: the projection's term (GdnParameters::lora_input's addend over the call's U), or none.
 void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraAddend* lora = nullptr);
+                    WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraAddend* lora = nullptr,
+                    ops::LinearRoutes routes = ops::LinearRoutes::Exact);
 // The input norm into `hidden` and the control's g and beta. --lora: with GdnParameters::lora_input it also computes
 // U = A hidden into `u` (BF16 [lora_input.a.rows, T], the caller's) and returns the projection's term over it (none
 // when only the control is adapted); an adapted control (lora_control) takes its term on the norm alone (rmsnorm,

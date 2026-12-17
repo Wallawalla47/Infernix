@@ -96,6 +96,11 @@ struct ExecutionSchedule {
     // proposal (greedy rows draw the argmax with a one-hot proposal); its rounds verify every draft.
     bool sampled_mtp_drafts           = false;
     ops::LinearRoutes linear_routes   = ops::LinearRoutes::Exact;
+    // q8-dual-int8 / q8-dual-int8-input (Qwen3.6-35B-A3B): the routes of the target layers' PREFILL calls only (never decode,
+    // verification or the drafters): the mixers' output projections and input projections. Workspace planning and every
+    // prefill launch use the same flags (the encoded activations are workspace).
+    ops::LinearRoutes prompt_output_routes = ops::LinearRoutes::Exact;
+    ops::LinearRoutes prompt_input_routes  = ops::LinearRoutes::Exact;
     // q5-ksplit-mma: decode and verification calls of the Q5 output and MLP down projections take
     // ops::LinearRoutes::Q5KSplit (column-invariant where the policy is).
     bool q5_ksplit = false;

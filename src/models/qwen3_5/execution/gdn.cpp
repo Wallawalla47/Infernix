@@ -19,16 +19,37 @@ bool projection_adapted(const GdnParameters& parameters) {
 } // namespace
 
 std::size_t gdn_projection_workspace_bytes(const GdnParameters& parameters, std::int32_t first,
-                                           std::int32_t last) {
+                                           std::int32_t last, ops::LinearRoutes routes) {
     if (first <= 0 || last < first) {
         throw std::invalid_argument("GDN projection: invalid column interval");
     }
     if (const auto* single = std::get_if<LinearParameters>(&parameters.projection)) {
         const auto& w = single->weight;
-        return ops::gdn_input_proj_workspace_capacity_bytes(w.qtype, w.n, w.k, single->policy,
-                                                            first, last);
+        std::size_t bytes = ops::gdn_input_proj_workspace_capacity_bytes(w.qtype, w.n, w.k, single->policy,
+                                                                         first, last, routes);
+        // A call of fewer columns than `last` may take the convolution form (the capacity is the largest call's).
+        if (gdn_conv_prefill_applies(parameters, last, routes)) {
+            bytes = std::max(bytes, ops::gdn_input_proj_conv_prefill_workspace_capacity_bytes(w.qtype, w.n, w.k, last, routes));
+        }
+        return bytes;
     }
     return 0;
+}
+
+bool gdn_conv_prefill_applies(const GdnParameters& parameters, std::int32_t columns, ops::LinearRoutes routes) {
+    const auto* single = std::get_if<LinearParameters>(&parameters.projection);
+    if (single == nullptr || ops::column_invariant(single->policy) || projection_adapted(parameters)) { return false; }
+    const auto& w = single->weight;
+    return w.qtype == QType::Q8_G32_FP16 && ops::valid_linear_routes(routes) &&
+           ops::gdn_input_proj_conv_prefill_supported(w.qtype, w.n, w.k, columns, routes);
+}
+
+void gdn_projection_conv_prefill(const Tensor& hidden, const GdnParameters& parameters, const Tensor& conv_state_in,
+                                 Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                 WorkspaceArena& workspace, cudaStream_t stream, ops::LinearRoutes routes) {
+    const auto& single = std::get<LinearParameters>(parameters.projection);
+    ops::gdn_input_proj_conv_prefill(hidden, single.weight, parameters.convolution, conv_state_in, conv_state_out, query,
+                                     key, value, z, routes, workspace, stream);
 }
 
 std::size_t gdn_snapshot_workspace_bytes(const GdnParameters& parameters, const GdnConfig& config,
@@ -79,13 +100,14 @@ std::size_t gdn_record_workspace_bytes(const GdnParameters& parameters, const Gd
 }
 
 void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraAddend* lora) {
+                    WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraAddend* lora,
+                    ops::LinearRoutes routes) {
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj(hidden, pair->first, pair->second, qkv, z, pair->policy, stream, lora);
     } else {
         const auto& single = std::get<LinearParameters>(parameters.projection);
         ops::gdn_input_proj(hidden, single.weight, qkv, z, single.policy, workspace, stream,
-                            ops::LinearRoutes::Exact, lora);
+                            routes, lora);
     }
 }
 

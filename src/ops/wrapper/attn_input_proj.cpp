@@ -10,6 +10,7 @@
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear/q8/q8_dual_int8_ops.h"
 
 #include <cmath>
 #include <cstddef>
@@ -97,7 +98,8 @@ void validate_policy(LinearPolicy policy, QType qtype) {
 
 void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                             Tensor& k, Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
-                            cudaStream_t stream, const LoraAddend* lora = nullptr) {
+                            cudaStream_t stream, const LoraAddend* lora = nullptr,
+                            LinearRoutes routes = LinearRoutes::Exact) {
     validate_policy(policy, weight.qtype);
     if (lora != nullptr) {
         if (!attn_input_proj_lora_supported(weight.qtype, weight.n, weight.k)) {
@@ -201,6 +203,14 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
     require_q8_rowsplit(weight, rows, hidden, "query/key/gate/value weight");
+    // q8-dual-int8 (Qwen3.6-35B-A3B prompt calls): the [9216,2048] parent, by shape whatever the width; a LoRA term
+    // keeps the exact route.
+    if (const int limbs = detail::q8_dual_int8_limbs(routes);
+        limbs == 2 && workspace != nullptr && !column_invariant(policy) && lora == nullptr && weight.n == 9216 &&
+        detail::q8_dual_int8_admits(weight.n, weight.k, weight.padded_shape[1], limbs)) {
+        detail::q8_dual_int8_attn_input(x, weight, q, gate, k, v, limbs, *workspace, stream);
+        return;
+    }
     detail::q8_attn_input_dispatch(x, weight, q, gate, k, v, stream, column_invariant(policy));
 }
 
@@ -209,7 +219,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
 std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
                                                      std::int32_t input_rows, LinearPolicy policy,
                                                      std::int32_t min_tokens,
-                                                     std::int32_t max_tokens) {
+                                                     std::int32_t max_tokens, LinearRoutes routes) {
     validate_policy(policy, parent_qtype);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("attn_input_proj workspace: invalid token interval");
@@ -246,7 +256,10 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
             {input_rows, q_rows, 512, parent_rows, input_rows, min_tokens}, column_invariant(policy));
         (void)detail::q8_attn_input_resolve_plan(
             {input_rows, q_rows, 512, parent_rows, input_rows, max_tokens}, column_invariant(policy));
-        return 0;
+        // q8-dual-int8 (the [9216,2048] parent only): the encoded activations.
+        return column_invariant(policy) || parent_rows != 9216 || detail::q8_dual_int8_limbs(routes) != 2
+                   ? 0
+                   : detail::q8_dual_int8_workspace_bytes(parent_rows, input_rows, input_rows, max_tokens, routes);
     }
     case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
@@ -297,9 +310,9 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
-                     WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora) {
+                     WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora, LinearRoutes routes) {
     dispatch_single_parent(x, query_key_gate_value_weight, q, gate, k, v, policy, &workspace,
-                           stream, lora);
+                           stream, lora, routes);
 }
 
 bool attn_input_proj_fused_rmsnorm_nvfp4_eligible(const Weight& weight, LinearPolicy policy,

@@ -96,11 +96,13 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
 [[nodiscard]] std::size_t
 attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
                                          std::int32_t input_rows, LinearPolicy policy,
-                                         std::int32_t min_tokens, std::int32_t max_tokens);
+                                         std::int32_t min_tokens, std::int32_t max_tokens,
+                                         LinearRoutes routes = LinearRoutes::Exact);
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
-                     WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora = nullptr);
+                     WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora = nullptr,
+                     LinearRoutes routes = LinearRoutes::Exact);
 
 /**
  * Whether the single-parent NVFP4 [14336,5120] projection uses its AllowA4 TMA route.

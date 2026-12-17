@@ -33,6 +33,7 @@
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/mtp_pack.h"
 #include "infernix/ops/position.h"
+#include "infernix/ops/q8_encode.h"
 #include "infernix/ops/residual_add.h"
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/rope.h"
@@ -1101,7 +1102,8 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             p.lora_input ? &h : nullptr);
     } else {
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
-        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s);
+        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s,
+                             ph == Phase::Prefill ? execution_schedule_.prompt_input_routes : ops::LinearRoutes::Exact);
     }
 
     const auto results = workspace::text_attention_results(work_, config_, T);
@@ -1188,7 +1190,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         const Tensor gated   = tail.view({dimension(config_.attention->query_width()), kept});
         const auto lora      = attention_output_lora(p, gated, work_, s);
         add_output_projection(gated, p.output.weight, columns, residual_projection_policy(p.output, false),
-                              ops::LinearRoutes::Exact, lora ? &*lora : nullptr, layer);
+                              ph == Phase::Prefill ? execution_schedule_.prompt_output_routes : ops::LinearRoutes::Exact, lora ? &*lora : nullptr, layer);
         return;
     } else {
         ops::causal_softmax_attention(
@@ -1201,15 +1203,25 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             execution_schedule_.apply(*active_causal_attention_envelope_),
             work_, a, ctx_.execution_view());
     }
+    Tensor mixed = a.view({dimension(config_.attention->query_width()), T});
+    if (encoded_output_projection(p.output, p.lora_output.has_value(), ph, layer, T)) {
+        // q8-dual-int8 (RX-693): the gate's sigmoid product is written as the output projection's
+        // int8 planes (the bits of sigmoid_mul then q8-dual-int8's encoding), and the projection adds into the residual.
+        const ops::LinearRoutes routes = execution_schedule_.prompt_output_routes;
+        Tensor encoded = work_.alloc(
+            DType::I32, {static_cast<std::int32_t>(ops::linear_q8_encoded_bytes(p.output.weight, T, routes) / 4)});
+        ops::sigmoid_mul_q8_encoded(gate_flat, mixed, p.output.weight, routes, encoded, s);
+        ops::linear_add_q8_encoded(encoded, p.output.weight, x, routes, s);
+        return;
+    }
     ops::sigmoid_mul(gate, a, s);
 
-    Tensor mixed = a.view({dimension(config_.attention->query_width()), T});
     if (output_columns_ > 0) { // YC-01: only the last columns' output is read past this layer
         Tensor columns     = x.slice(1, T - output_columns_, output_columns_);
         const Tensor gated = mixed.slice(1, T - output_columns_, output_columns_);
         const auto lora    = attention_output_lora(p, gated, work_, s);
         add_output_projection(gated, p.output.weight, columns, residual_projection_policy(p.output, false),
-                              ops::LinearRoutes::Exact, lora ? &*lora : nullptr, layer);
+                              ph == Phase::Prefill ? execution_schedule_.prompt_output_routes : ops::LinearRoutes::Exact, lora ? &*lora : nullptr, layer);
         return;
     }
     const auto lora = attention_output_lora(p, mixed, work_, s);
@@ -1217,8 +1229,20 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                           residual_projection_policy(
                               p.output, wide_residual_verification(ph, row_width(T), row_width(T))),
                           ph == Phase::Verify ? execution_schedule_.residual_decode_routes(T, false)
-                                              : ops::LinearRoutes::Exact,
+                                              : execution_schedule_.prompt_output_routes,
                           lora ? &*lora : nullptr, layer);
+}
+
+bool TextContext::encoded_output_projection(const LinearParameters& output, bool adapted, Phase ph, std::size_t layer,
+                                            std::int32_t columns) const {
+    // A full prompt call of one sequence, no LoRA term over the BF16 input, no --ablate cut (it snapshots the residual),
+    // and a projection linear_add_q8_encoded takes under the call's routes.
+    if (ph != Phase::Prefill || adapted || output_columns_ > 0 ||
+        active_sequence_batch_ != 0 || lane_cut(layer, models::AblateParameters::Lane::Attn, columns).active()) {
+        return false;
+    }
+    return ops::linear_add_q8_encoded_supported(output.weight, residual_projection_policy(output, false),
+                                                execution_schedule_.prompt_output_routes);
 }
 
 void TextContext::add_output_projection(const Tensor& input, const Weight& weight, Tensor& residual,
@@ -1320,27 +1344,35 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                     key_output, value_output, gate_output, work_, s, lora);
         }
     } else {
-        Tensor qkv    = workspace::gdn_prefill_conv(work_, config_, T);
         Tensor z_flat = z.view({dimension(config_.gdn->value_width()), T});
-        gdn_projection(h, p, qkv, z_flat, work_, s, lora);
+        const ops::LinearRoutes input_routes = execution_schedule_.prompt_input_routes;
         Tensor conv_state_in =
             state_.conv_slot(static_cast<std::uint32_t>(gidx), linear_state_source_slot_);
         Tensor conv_state_out =
             state_.conv_slot(static_cast<std::uint32_t>(gidx), linear_state_destination_slot_);
-        if (pair_column_ > 0) {
-            // QK-02: the columns before the tap leave their convolution history in the tap's slot, and the rest
-            // continue from it, as two passes cut at the tap compute it.
-            const std::int32_t a = pair_column_, b = T - pair_column_;
-            Tensor conv_state_tap = state_.conv_slot(static_cast<std::uint32_t>(gidx), prefill_pair_slot_);
-            Tensor qc_a = qc.slice(1, 0, a), kc_a = kc.slice(1, 0, a), vc_a = vc.slice(1, 0, a);
-            Tensor qc_b = qc.slice(1, a, b), kc_b = kc.slice(1, a, b), vc_b = vc.slice(1, a, b);
-            ops::causal_conv1d_silu_split(qkv.slice(1, 0, a), p.convolution, conv_state_in, conv_state_tap, qc_a,
-                                          kc_a, vc_a, s);
-            ops::causal_conv1d_silu_split(qkv.slice(1, a, b), p.convolution, conv_state_tap, conv_state_out,
-                                          qc_b, kc_b, vc_b, s);
+        if (ph == Phase::Prefill && pair_column_ == 0 && lora == nullptr &&
+            gdn_conv_prefill_applies(p, T, input_routes)) {
+            // q8-dual-int8-input (RX-693): the dual projection's epilogue runs the causal convolution (and writes the
+            // new conv state), the bits of the composed projection then causal_conv1d_silu_split, without the qkv plane.
+            gdn_projection_conv_prefill(h, p, conv_state_in, conv_state_out, qc, kc, vc, z_flat, work_, s, input_routes);
         } else {
-            ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state_in, conv_state_out, qc, kc, vc,
-                                          s);
+            Tensor qkv    = workspace::gdn_prefill_conv(work_, config_, T);
+            gdn_projection(h, p, qkv, z_flat, work_, s, lora, input_routes);
+            if (pair_column_ > 0) {
+                // QK-02: the columns before the tap leave their convolution history in the tap's slot, and the rest
+                // continue from it, as two passes cut at the tap compute it.
+                const std::int32_t a = pair_column_, b = T - pair_column_;
+                Tensor conv_state_tap = state_.conv_slot(static_cast<std::uint32_t>(gidx), prefill_pair_slot_);
+                Tensor qc_a = qc.slice(1, 0, a), kc_a = kc.slice(1, 0, a), vc_a = vc.slice(1, 0, a);
+                Tensor qc_b = qc.slice(1, a, b), kc_b = kc.slice(1, a, b), vc_b = vc.slice(1, a, b);
+                ops::causal_conv1d_silu_split(qkv.slice(1, 0, a), p.convolution, conv_state_in, conv_state_tap, qc_a,
+                                              kc_a, vc_a, s);
+                ops::causal_conv1d_silu_split(qkv.slice(1, a, b), p.convolution, conv_state_tap, conv_state_out,
+                                              qc_b, kc_b, vc_b, s);
+            } else {
+                ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state_in, conv_state_out, qc, kc, vc,
+                                              s);
+            }
         }
     }
 
@@ -1430,6 +1462,22 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         }
     }
 
+    const std::int32_t value_head_dim = dimension(config_.gdn->linear_value_head_dim);
+    const std::int32_t value_heads    = dimension(config_.gdn->linear_num_value_heads);
+    if (value_head_dim == 128 && p.output.weight.k == value_head_dim * value_heads &&
+        encoded_output_projection(p.output, p.lora_output.has_value(), ph, layer, T)) {
+        // q8-dual-int8 (RX-693): the gated norm writes the output projection's int8 planes (the bits of
+        // gated_rmsnorm then q8-dual-int8's encoding; no BF16 plane, no encoding launch), and the projection adds into the
+        // residual.
+        const ops::LinearRoutes routes = execution_schedule_.prompt_output_routes;
+        Tensor encoded = work_.alloc(
+            DType::I32, {static_cast<std::int32_t>(ops::linear_q8_encoded_bytes(p.output.weight, T, routes) / 4)});
+        Tensor o_rows = o.view({value_head_dim, value_heads * T}), z_rows = z.view({value_head_dim, value_heads * T});
+        ops::gated_rmsnorm_q8_encoded(o_rows, p.norm, z_rows, ops::RmsGate::Silu, config_.rms_norm_eps, p.output.weight,
+                                      routes, encoded, s);
+        ops::linear_add_q8_encoded(encoded, p.output.weight, x, routes, s);
+        return;
+    }
     Tensor on = workspace::gdn_normalized_output(work_, config_, T)
                     .view({dimension(config_.gdn->linear_value_head_dim),
                            dimension(config_.gdn->linear_num_value_heads), T});
@@ -1440,7 +1488,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         const Tensor input = on.view({dimension(config_.gdn->value_width()), T}).slice(1, T - output_columns_, output_columns_);
         const auto out_lora = gdn_output_lora(p, input, work_, s);
         add_output_projection(input, p.output.weight, columns, residual_projection_policy(p.output, false),
-                              ops::LinearRoutes::Exact, out_lora ? &*out_lora : nullptr, layer);
+                              ph == Phase::Prefill ? execution_schedule_.prompt_output_routes : ops::LinearRoutes::Exact, out_lora ? &*out_lora : nullptr, layer);
         return;
     }
     const Tensor input  = on.view({dimension(config_.gdn->value_width()), T});
@@ -1449,7 +1497,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                           residual_projection_policy(
                               p.output, wide_residual_verification(ph, row_width(T), row_width(T))),
                           ph == Phase::Verify ? execution_schedule_.residual_decode_routes(T, false)
-                                              : ops::LinearRoutes::Exact,
+                                              : execution_schedule_.prompt_output_routes,
                           out_lora ? &*out_lora : nullptr, layer);
 }
 

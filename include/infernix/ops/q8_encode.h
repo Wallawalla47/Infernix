@@ -54,4 +54,18 @@ void silu_mul_q8_encoded(const Tensor& gate, const Tensor& up, const Weight& w, 
 /** out [N, T] = w x for the planes a producer above wrote (T = out.ne[1]). */
 void linear_q8_encoded(const Tensor& encoded, const Weight& w, Tensor& out, LinearRoutes routes, cudaStream_t stream);
 
+/**
+ * Whether linear_add() of `w` under `policy` and `routes` runs the two-limb q8-dual-int8 route (LinearRoutes::Q8DualInt8, no
+ * LoRA term; a Q8_G32_FP16 row_split matrix the route admits), whose planes a producer above may write for
+ * linear_add_q8_encoded: linear_q8_encoded_supported, and the [2048, 4096] mixer output projection's shape.
+ */
+[[nodiscard]] bool linear_add_q8_encoded_supported(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept;
+
+/**
+ * residual [N, T] += w x for the planes a producer above wrote (T = residual.ne[1]): linear_add's contract (the FP32 sum with
+ * the residual rounded to BF16 once, in place), and its bits under the same routes from the BF16 the planes were encoded from.
+ * `residual` is contiguous 16-byte aligned BF16 [N, T] and does not overlap `encoded`.
+ */
+void linear_add_q8_encoded(const Tensor& encoded, const Weight& w, Tensor& residual, LinearRoutes routes, cudaStream_t stream);
+
 } // namespace infernix::ops

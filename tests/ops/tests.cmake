@@ -172,6 +172,14 @@ infernix_add_family_op_test(infernix_q8_dual_int8_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_dual_int8.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_q8_dual_int8_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The same route through the public Ops at the Qwen3.6-35B-A3B's Q8 mixer projections (linear_add [2048,4096],
+# attn_input_proj [9216,2048], gdn_input_proj [12288,2048]) at widths 1-2,048: outputs against an FP64 oracle, every
+# element written, token invariance across sub-calls, the exact route's bits under a column-invariant policy and
+# without the route flag, and the reported workspace.
+infernix_add_family_op_test(infernix_q8_dual_int8_routes_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_dual_int8_routes.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_dual_int8_routes_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 # The GDN causal convolution fused into that GEMM's epilogue at the Q8 [12288,2048] parent: q, k, v, z and the conv state bit for
 # bit the composed route's (the production GEMM, then causal_conv1d_silu_split) at widths 1-4,096 and on forced tail tilings, and the
 # convolution against an FP64 evaluation; --bench times the composed route against the fused one.
@@ -185,6 +193,12 @@ infernix_add_family_op_test(infernix_q8_encoded_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_encoded.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_q8_encoded_test PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+# The 35B's output projections under q8-dual-int8 (RX-693): linear_add_q8_encoded (the producer's planes, then the GEMM adding into
+# the residual) against the producer Op then linear_add, bit for bit, at [2048,4096].
+infernix_add_family_op_test(infernix_linear_add_q8_encoded_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_add_q8_encoded.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_linear_add_q8_encoded_test PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 # GGUF block projections against an independent exact oracle (every ggml format, K, width).
 infernix_add_family_op_test(infernix_ggml_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear.cpp"

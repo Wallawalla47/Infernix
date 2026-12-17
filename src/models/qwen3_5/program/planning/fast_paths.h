@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/program/speculative/dflash_width_policy.h"
+#include "infernix/ops/linear.h"
 #include "infernix/types.h"
 
 #include <cstdint>
@@ -37,7 +38,15 @@ struct FastPathConfiguration {
     // its own expert misses, which prices speculation differently.
     bool offloaded_experts = false;
 
-    bool operator==(const FastPathConfiguration&) const = default;
+    // Every text layer's GDN and attention output projection is a RowSplit Q8_G32_FP16 matrix (the official groupwise
+    // recipes' non-expert matrices: the Qwen3.6-35B-A3B). A fact the Q8 prompt routes (q8-dual-int8, q8-dual-int8-input)
+    // read, not a qualification key: the registry rows name the geometry above, and operator== ignores it.
+    bool q8_dense = false;
+
+    [[nodiscard]] bool operator==(const FastPathConfiguration& other) const noexcept {
+        return query_heads == other.query_heads && activations == other.activations && kv == other.kv &&
+               gate_up == other.gate_up && offloaded_experts == other.offloaded_experts;
+    }
 };
 
 // For example "24 heads, 4-bit activations, int8 KV, NVFP4 gate/up" (", Q4 gate/up" or ", NVFP4 gate/up"
@@ -81,6 +90,7 @@ struct FastPathConfiguration {
     case FastPath::PromptPv16:
     case FastPath::PromptInt8Scores:
     case FastPath::Q8DualInt8:
+    case FastPath::Q8DualInt8Input:
     case FastPath::ExpertFp8Pair:
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:
@@ -216,5 +226,24 @@ struct A8Routes {
 // The routes of the configuration; the Engine applies them only with options.a8_activations on the fast route
 // (the reproducible and lossless routes refuse the flag).
 [[nodiscard]] A8Routes a8_activation_routes(const FastPathConfiguration& configuration) noexcept;
+
+
+// The Q8 prompt routes a selection takes (Phase::Prefill calls of the target's layers only; decode, verification and the
+// drafters keep the exact routes): q8-dual-int8's output projections and q8-dual-int8-input's input projections.
+struct PromptDenseRoutes {
+    ops::LinearRoutes output = ops::LinearRoutes::Exact;
+    ops::LinearRoutes input  = ops::LinearRoutes::Exact;
+
+    [[nodiscard]] bool any() const noexcept {
+        return output != ops::LinearRoutes::Exact || input != ops::LinearRoutes::Exact;
+    }
+    [[nodiscard]] bool operator==(const PromptDenseRoutes&) const = default;
+};
+
+[[nodiscard]] PromptDenseRoutes prompt_dense_routes(const FastPathSelection& selection) noexcept;
+
+// The persistent prefix cache's prompt-arithmetic term (";prompt_dense=exact" / ";prompt_dense=q8dual:out" / ":in" /
+// ":out+in"): prompt-computed KV and state differ between the routes, so a saved state never restores under another.
+[[nodiscard]] std::string prompt_dense_signature(const FastPathSelection& selection);
 
 } // namespace infernix::models::qwen3_5

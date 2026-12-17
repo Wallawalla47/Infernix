@@ -428,6 +428,11 @@ private:
     // ops::residual_delta_cut; without a cut, the plain call alone.
     void add_output_projection(const Tensor& input, const Weight& weight, Tensor& residual, ops::LinearPolicy policy,
                                ops::LinearRoutes routes, const ops::LoraAddend* lora, std::size_t layer);
+    // q8-dual-int8 (RX-693): whether a full prompt call of `columns` columns hands `output`'s projection the producing kernel's
+    // int8 planes (ops::linear_add_q8_encoded) instead of a BF16 input: the call is an unbatched prefill with no LoRA term
+    // (`adapted`), no trimmed columns and no ablate cut, and the weight takes the route under the schedule's output routes.
+    [[nodiscard]] bool encoded_output_projection(const LinearParameters& output, bool adapted, Phase phase, std::size_t layer,
+                                                 std::int32_t columns) const;
     // The post-mixer norm and MLP added to x (mlp_write); a cut MLP lane wraps it as add_output_projection does.
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                   const ops::SparseMoeHints& hints, std::size_t layer);

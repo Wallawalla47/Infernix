@@ -54,7 +54,7 @@ std::size_t lora_u_bytes(std::int32_t rows, std::int32_t columns) {
 }
 
 std::size_t attention_projection_workspace_bytes(const AttentionParameters& parameters,
-                                                 std::int32_t first, std::int32_t last) {
+                                                 std::int32_t first, std::int32_t last, ops::LinearRoutes routes) {
     if (first <= 0 || last < first) {
         throw std::invalid_argument("attention projection: invalid column interval");
     }
@@ -63,14 +63,14 @@ std::size_t attention_projection_workspace_bytes(const AttentionParameters& para
     if (const auto* single = std::get_if<LinearParameters>(&parameters.projection)) {
         const auto& weight = single->weight;
         return lora + ops::attn_input_proj_workspace_capacity_bytes(weight.qtype, weight.n, weight.k,
-                                                                    single->policy, first, last);
+                                                                    single->policy, first, last, routes);
     }
     return lora;
 }
 
 void attention_projection(const Tensor& hidden, const AttentionParameters& parameters,
                           Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
+                          WorkspaceArena& workspace, cudaStream_t stream, ops::LinearRoutes routes) {
     // --lora: U = A h for q_proj, k_proj and v_proj, and their term on the projection (U released on return, as
     // attention_projection_workspace_bytes counts it).
     auto scope = workspace.scope();
@@ -87,7 +87,7 @@ void attention_projection(const Tensor& hidden, const AttentionParameters& param
     } else {
         const auto& single = std::get<LinearParameters>(parameters.projection);
         ops::attn_input_proj(hidden, single.weight, query, gate, key, value, single.policy,
-                             workspace, stream, lora ? &*lora : nullptr);
+                             workspace, stream, lora ? &*lora : nullptr, routes);
     }
 }
 

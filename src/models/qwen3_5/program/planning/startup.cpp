@@ -677,12 +677,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     };
     const auto add_scratch = [&](WorkspaceLayoutBuilder& layout,
                                  const execution::LinearParameters& p, int first, int last,
-                                 bool wide_verification = false) {
+                                 bool wide_verification = false,
+                                 ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
         // A round's narrower families may resolve the ordinary policy at the same columns.
         const auto bytes = [&](bool wide) {
             return ops::linear_add_workspace_capacity_bytes(
                 p.weight.qtype, p.weight.n, p.weight.k,
-                execution::residual_projection_policy(p, wide), first, last);
+                execution::residual_projection_policy(p, wide), first, last, routes);
         };
         scratch(layout, wide_verification ? std::max(bytes(true), bytes(false)) : bytes(false));
     };
@@ -693,6 +694,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                    std::int32_t max_width,
                                    ops::CausalAttentionExecutionEnvelope envelope) {
         const bool wide_verification = wide_residual_verification(phase, min_width, max_width);
+        // q8-dual-int8 / q8-dual-int8-input: the prefill calls' routes, whose encoded activations are workspace.
+        const ops::LinearRoutes in_routes =
+            phase == TextPhase::Prefill ? plan.execution_schedule.prompt_input_routes : ops::LinearRoutes::Exact;
+        const ops::LinearRoutes out_routes =
+            phase == TextPhase::Prefill ? plan.execution_schedule.prompt_output_routes : ops::LinearRoutes::Exact;
         // --ablate: a cut lane copies the residual columns it writes first (TextContext::snapshot_residual), one BF16
         // [H, T] held through the lane's write; the sidecar's table says which lanes (a plan-only model has it too).
         // Without a sidecar nothing is reserved.
@@ -734,7 +740,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         std::get_if<execution::AttentionParameters>(&block.mixer)) {
                     (void)workspace::text_attention_projection(layout, config, last);
                     scratch(layout, execution::attention_projection_workspace_bytes(*attention,
-                                                                                    first, last));
+                                                                                    first, last, in_routes));
                     (void)workspace::text_attention_results(layout, config, last);
                     scratch(layout, ops::causal_softmax_attention_workspace_capacity_bytes(
                                         {dimension(config.attention->head_dim),
@@ -747,7 +753,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         (void)layout.alloc(DType::BF16, {attention->lora_output->a.rows, last});
                     }
                     reserve_cut_output(layout, layer, models::AblateParameters::Lane::Attn);
-                    add_scratch(layout, attention->output, first, last, wide_verification);
+                    add_scratch(layout, attention->output, first, last, wide_verification, out_routes);
                 } else {
                     const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
                     const auto* control = std::get_if<execution::LinearParameters>(&gdn.control);
@@ -771,7 +777,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     } else {
                         (void)workspace::gdn_prefill_conv(layout, config, last);
                         scratch(layout,
-                                execution::gdn_projection_workspace_bytes(gdn, first, last));
+                                execution::gdn_projection_workspace_bytes(gdn, first, last, in_routes));
                     }
                     (void)workspace::gdn_recurrent_output(layout, config, last);
                     if (path == GdnWorkspacePath::Prefill) {
@@ -784,7 +790,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     // --lora: out_proj's U (gdn_output_lora), held under the output projection's scratch.
                     if (gdn.lora_output) { (void)layout.alloc(DType::BF16, {gdn.lora_output->a.rows, last}); }
                     reserve_cut_output(layout, layer, models::AblateParameters::Lane::Attn);
-                    add_scratch(layout, gdn.output, first, last, wide_verification);
+                    add_scratch(layout, gdn.output, first, last, wide_verification, out_routes);
                 }
             }
             auto stage = layout.scope();
@@ -1859,6 +1865,8 @@ ExecutionSchedule execution_schedule(const execution::Parameters& parameters,
     const A8Routes a8 = options.a8_activations && options.fast_paths && !options.lossless
                             ? a8_activation_routes(fast_paths.configuration)
                             : A8Routes{};
+    // The prompt routes of q8-dual-int8 (output projections) and q8-dual-int8-input (input projections).
+    const PromptDenseRoutes dense_routes_selected = prompt_dense_routes(fast_paths);
     return {.fast = uses_fast_int8_prefill(options) ||
                     (options.kv_cache == KvCacheStorage::Nvfp4Group16 &&
                      !options.original_nvfp4_prefill_kernel),
@@ -1892,6 +1900,8 @@ ExecutionSchedule execution_schedule(const execution::Parameters& parameters,
             .linear_routes         = fast_paths.selected(FastPath::Q4W4A8) || a8.q4_gate_up
                                          ? ops::LinearRoutes::Q4W4A8
                                          : ops::LinearRoutes::Exact,
+            .prompt_output_routes    = dense_routes_selected.output,
+            .prompt_input_routes     = dense_routes_selected.input,
             .q5_ksplit               = fast_paths.selected(FastPath::Q5KSplitMma),
             .gdn_arithmetic          = fast_paths.selected(FastPath::GdnF16Accumulate)
                                            ? ops::GdnChunkArithmetic::Fp16Accumulate

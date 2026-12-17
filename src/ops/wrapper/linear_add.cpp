@@ -11,6 +11,7 @@
 #include "ops/linear_add/q4/q4_linear_add_dispatch.h"
 #include "ops/linear_add/q5/q5_linear_add_plan.h"
 #include "ops/linear_add/q8/q8_linear_add_plan.h"
+#include "ops/linear/q8/q8_dual_int8_ops.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -115,7 +116,8 @@ bool linear_add_column_invariant_route(QType qtype, std::int32_t output_rows,
 
 std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
                                                 std::int32_t input_rows, LinearPolicy policy,
-                                                std::int32_t min_tokens, std::int32_t max_tokens) {
+                                                std::int32_t min_tokens, std::int32_t max_tokens,
+                                                LinearRoutes routes) {
     validate_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("linear_add workspace: invalid token interval");
@@ -140,7 +142,10 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
                                                  column_invariant(policy));
         (void)detail::q8_linear_add_resolve_plan({output_rows, input_rows, input_rows, max_tokens},
                                                  column_invariant(policy));
-        return 0;
+        // q8-dual-int8 (two limbs): the encoded activations (the exact route needs none).
+        return column_invariant(policy) || detail::q8_dual_int8_limbs(routes) != 2
+                   ? 0
+                   : detail::q8_dual_int8_workspace_bytes(output_rows, input_rows, input_rows, max_tokens, routes);
     }
     if (qtype == QType::Q5_G64_FP16) {
         return detail::q5_linear_add_capacity_workspace_bytes(output_rows, input_rows, input_rows,
@@ -288,7 +293,13 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
             throw std::invalid_argument(
                 "linear_add: Q8 requires 16-byte x/residual/code/scale alignment");
         }
-        (void)ws;
+        // q8-dual-int8 (Qwen3.6-35B-A3B's prompt calls): by the problem's shape, whatever the call's width; a LoRA term
+        // takes no dual route (linear_add_lora_supported: no Q8 weight does, so none reaches here).
+        if (const int limbs = detail::q8_dual_int8_limbs(routes);
+            limbs == 2 && !column_invariant(policy) && detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs)) {
+            detail::q8_dual_int8_linear_add(x, w, residual_out, limbs, ws, stream);
+            return;
+        }
         detail::q8_linear_add_dispatch(x, w, residual_out, stream, column_invariant(policy));
         return;
     }

@@ -38,6 +38,20 @@ void run(const Tensor& x, const Weight& weight, Output output, int limbs, Worksp
     }
 }
 
+// run() for the two-limb form only (the Qwen3.6-35B-A3B routes launch no one-limb kernel, so none is instantiated for them).
+template <class Output, class Epilogue = LinearIdentityEpilogue>
+void run_two_limbs(const Tensor& x, const Weight& weight, Output output, WorkspaceArena& workspace, cudaStream_t stream,
+                   Epilogue epilogue = {}) {
+    const Q8LinearOperands operands = q8_linear_operands(x, weight);
+    validate_problem(operands, 2);
+    auto scope = workspace.scope();
+    const DeviceSpan span = workspace.alloc_bytes(q8_dual_int8_planes_bytes(operands.padded_k, operands.tokens, 2));
+    const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(span.data, operands.padded_k, operands.tokens, 2);
+    launch_q8_dual_int8_encode<2>(static_cast<const __nv_bfloat16*>(x.data), operands.k, operands.padded_k, operands.tokens,
+                                  planes, stream);
+    launch_q8_dual_int8_linear<2>(operands, planes.view(), output, epilogue, stream);
+}
+
 // run() with the term after the rounding in the epilogue (two limbs: the ring's tiles; LoraRoundedEpilogue).
 template <class Output>
 void run_lora_rounded(const Tensor& x, const Weight& weight, Output output, int limbs, const LoraAddend& lora,
@@ -97,6 +111,52 @@ void q8_dual_int8_linear_encoded(const void* planes_base, std::int32_t tokens, c
     } else {
         launch_q8_dual_int8_linear<1>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
     }
+}
+
+void q8_dual_int8_linear_add_encoded(const void* planes_base, std::int32_t tokens, const Weight& weight, Tensor& residual,
+                                     int limbs, cudaStream_t stream) {
+    if (limbs != 2) { throw std::invalid_argument("q8-dual-int8 linear_add: two limbs only"); }
+    // As q8_dual_int8_linear_encoded (the planes are the activations), with q8_dual_int8_linear_add's output and epilogue:
+    // the same kernel instantiation as q8_dual_int8_linear_add's.
+    const Q8LinearOperands operands{static_cast<const __nv_bfloat16*>(planes_base),
+                                    static_cast<const std::uint8_t*>(weight.qdata),
+                                    static_cast<const std::uint8_t*>(weight.scales),
+                                    weight.n,
+                                    weight.k,
+                                    tokens,
+                                    weight.padded_shape[1]};
+    validate_problem(operands, limbs);
+    if (reinterpret_cast<std::uintptr_t>(planes_base) % 256 != 0) {
+        throw std::invalid_argument("q8-dual-int8: the encoded planes must be 256-byte aligned");
+    }
+    const Q8DualInt8Planes planes =
+        carve_q8_dual_int8_planes(const_cast<void*>(planes_base), operands.padded_k, tokens, limbs);
+    auto* data = static_cast<__nv_bfloat16*>(residual.data);
+    launch_q8_dual_int8_linear<2>(operands, planes.view(), LinearBf16Output{data, weight.n},
+                                  LinearResidualAddEpilogue{{data, weight.n, 0}}, stream);
+}
+
+void q8_dual_int8_linear_add(const Tensor& x, const Weight& weight, Tensor& residual, int limbs,
+                             WorkspaceArena& workspace, cudaStream_t stream) {
+    auto* data = static_cast<__nv_bfloat16*>(residual.data);
+    // The epilogue reads each element's residual and the output stores it back at the same coordinate (one thread).
+    if (limbs != 2) { throw std::invalid_argument("q8-dual-int8 linear_add: two limbs only"); }
+    run_two_limbs(x, weight, LinearBf16Output{data, weight.n}, workspace, stream,
+        LinearResidualAddEpilogue{{data, weight.n, 0}});
+}
+
+void q8_dual_int8_attn_input(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
+                             int limbs, WorkspaceArena& workspace, cudaStream_t stream) {
+    if (weight.n != 9216 || weight.k != 2048) {
+        throw std::invalid_argument("q8-dual-int8 attention input: the [9216, 2048] parent");
+    }
+    // The parent's row order is q, k, gate, v (the exact route's TargetOutput).
+    using Output = LinearBf16SegmentedOutput<4096, 512, 4096, 512>;
+    if (limbs != 2) { throw std::invalid_argument("q8-dual-int8 attention input: two limbs only"); }
+    run_two_limbs(x, weight,
+        Output{{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+                static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data)}},
+        workspace, stream);
 }
 
 void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, int limbs,

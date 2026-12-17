@@ -29,7 +29,8 @@ namespace infernix::ops {
                                                               std::int32_t input_rows,
                                                               LinearPolicy policy,
                                                               std::int32_t min_tokens,
-                                                              std::int32_t max_tokens);
+                                                              std::int32_t max_tokens,
+                                                              LinearRoutes routes = LinearRoutes::Exact);
 
 /**
  * Whether the registered problem has a dedicated column-invariant route (NVFP4, FP8, Q5, BF16 and
@@ -87,7 +88,10 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual, WorkspaceAre
 /// `routes` admits fast-path routes (LinearRoutes): under LinearRoutes::WideDownTile the NVFP4
 /// [5120,17408] A16 calls of 5-16 columns take the 8 K-warp tiles; under LinearRoutes::Q5KSplit the
 /// Q5 calls of 2-16 columns (every width under A16ColumnInvariant, still column-invariant) take
-/// the 8 K-warp K-split tiles; without a flag every profile runs its exact route.
+/// the 8 K-warp K-split tiles; under LinearRoutes::Q8DualInt8 a Q8 [2048,4096] call without a LoRA term and under a
+/// policy that is not column-invariant takes q8-dual-int8's int8 tensor-core GEMM (activations encoded in the
+/// workspace, linear_add_workspace_capacity_bytes with the same routes; the residual added to the FP32 sum, rounded
+/// once); without a flag every profile runs its exact route.
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual, LinearPolicy policy,
                 WorkspaceArena& ws, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact,
                 const LoraAddend* lora = nullptr);

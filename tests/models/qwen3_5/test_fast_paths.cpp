@@ -4,11 +4,21 @@
 // The selection itself (select_fast_paths) needs a loaded model; the engine real tests and startup
 // logs cover it.
 
+#include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/program/planning/fast_paths.h"
 
+#include "core/temporary_switches.h"
+#include "infernix/ops/attn_input_proj.h"
+#include "infernix/ops/gdn_input_proj.h"
+#include "infernix/ops/linear_add.h"
+
 #include <iostream>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -651,12 +661,14 @@ int main() {
         infernix::EngineOptions int8 = options;
         int8.kv_cache                = KvCacheStorage::Int8Group64;
         // Text layers of an attention projection and an MLP (gate/up from `gate_up[layer]`, down like the projection).
-        const auto configuration = [&](const infernix::WeightParent& projection,
-                                       std::initializer_list<const infernix::WeightParent*> gate_up, P projection_policy,
-                                       P mlp_policy) {
+        const auto configuration_with = [&](const infernix::WeightParent& projection,
+                                           std::initializer_list<const infernix::WeightParent*> gate_up,
+                                           const std::vector<const infernix::WeightParent*>& outputs, P projection_policy,
+                                           P mlp_policy) {
             std::vector<q::BoundWeight> bound;
             q::TextWeights text;
             std::size_t layer = 0;
+            auto output = outputs.begin();
             for (const infernix::WeightParent* mlp : gate_up) {
                 const std::string prefix = "text/layers/" + std::to_string(layer++) + "/";
                 const std::size_t first  = bound.size();
@@ -664,10 +676,22 @@ int main() {
                 bound.push_back(bind(prefix + "mlp/gate", *mlp, mlp_policy));
                 bound.push_back(bind(prefix + "mlp/up", *mlp, mlp_policy));
                 bound.push_back(bind(prefix + "mlp/down", projection, mlp_policy));
+                // The mixer's output projection (the Q8 prompt routes read it): its own parent per layer.
+                bound.push_back(bind(prefix + "attention/output", **output++, projection_policy));
+                q::AttentionWeights attention;
+                attention.output = q::WeightId{first + 4};
                 text.layers.push_back(q::BlockWeights{
-                    .ffn = q::DenseWeights{q::WeightId{first + 1}, q::WeightId{first + 2}, q::WeightId{first + 3}}});
+                    .mixer = attention,
+                    .ffn   = q::DenseWeights{q::WeightId{first + 1}, q::WeightId{first + 2}, q::WeightId{first + 3}}});
             }
             return q::fast_path_configuration(bound, text, 24, false, int8);
+        };
+        // The mixer outputs are the projection's unless given.
+        const auto configuration = [&](const infernix::WeightParent& projection,
+                                       std::initializer_list<const infernix::WeightParent*> gate_up, P projection_policy,
+                                       P mlp_policy) {
+            const std::vector<const infernix::WeightParent*> same(gate_up.size(), &projection);
+            return configuration_with(projection, gate_up, same, projection_policy, mlp_policy);
         };
         // NVIDIA's NVFP4 27B (NVFP4 with a multiplier beside FP8 projections) and NInfer's (NVFP4 with a divisor);
         // --a16-activations binds every Use A16Only.
@@ -679,6 +703,23 @@ int main() {
         const FastPathConfiguration q6_recipe  = configuration(q5, {&q6}, P::A16Only, P::A16Only);
         const FastPathConfiguration gguf_q8_0  = configuration(q8, {&q8}, P::A16Only, P::A16Only);
         const FastPathConfiguration groupwise_recipe = configuration(q5, {&q4}, P::A16Only, P::A16Only);
+        // q8_dense (RX-693): every layer's mixer output stored RowSplit Q8, whatever the other projections are.
+        {
+            const infernix::WeightParent q8_contiguous = parent(QType::Q8_G32_FP16, QuantLayout::Contiguous);
+            failures += check(configuration_with(q5, {&q6, &q6}, {&q8, &q8}, P::A16Only, P::A16Only).q8_dense &&
+                                  gguf_q8_0.q8_dense,
+                              "Q8 mixer outputs in every layer make a Q8 recipe");
+            failures += check(!configuration_with(q5, {&q6, &q6}, {&q8, &q5}, P::A16Only, P::A16Only).q8_dense &&
+                                  !configuration_with(q5, {&q6, &q6}, {&q5, &q8}, P::A16Only, P::A16Only).q8_dense &&
+                                  !q6_recipe.q8_dense && !groupwise_recipe.q8_dense,
+                              "one layer with a non-Q8 mixer output, or none, is not a Q8 recipe");
+            failures += check(!configuration_with(q5, {&q6}, {&q8_contiguous}, P::A16Only, P::A16Only).q8_dense &&
+                                  !configuration_with(q5, {&q6}, {&fp8}, P::A16Only, P::A16Only).q8_dense,
+                              "only RowSplit Q8 counts");
+            q::TextWeights no_layers;
+            failures += check(!q::fast_path_configuration({}, no_layers, 16, false, int8).q8_dense,
+                              "a model without text layers is not a Q8 recipe");
+        }
         const FastPathConfiguration nvfp4_16{24, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::Nvfp4};
         const FastPathConfiguration other_16{24, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::Other};
         failures += check(nvidia == FastPathConfiguration{24, ActivationClass::A4, KvCacheStorage::Int8Group64,
@@ -721,6 +762,141 @@ int main() {
                               q::dflash_batch_drafts(q6_recipe, SpeculativeBackend::DFlash2) == 0 &&
                               q::dflash_batch_drafts(nvidia_16, SpeculativeBackend::DFlash2) == 7,
                           "a Q6 gate/up 27B keeps the generic drafting constants, not the NVFP4 27B's");
+    }
+
+    // q8-dual-int8 and q8-dual-int8-input (RX-693): the Qwen3.6-35B-A3B class only (resident 16-head MoE with Q8 mixer
+    // projections, 16-bit activations), on by default there (registered unqualified by the owner's decision), and their
+    // prompt routes and prefix-cache term.
+    {
+        FastPathConfiguration moe_35b{16, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::NoDenseMlp};
+        FastPathConfiguration moe_35b_q8 = moe_35b;
+        moe_35b_q8.q8_dense              = true;
+        // The Q8 fact is not a registry key: every existing 35B row still matches the Q8 recipe's configuration.
+        failures += check(moe_35b == moe_35b_q8 && q::fast_path_qualified(FastPath::PromptPv8, moe_35b_q8),
+                          "q8_dense is not part of a configuration's registry key");
+        for (const FastPath path : {FastPath::Q8DualInt8, FastPath::Q8DualInt8Input}) {
+            const std::string name = infernix::fast_path_name(path);
+            failures += check(q::fast_path_applies(path, moe_35b_q8, options), name + " applies to the 35B-A3B's Q8 recipe");
+            failures += check(!q::fast_path_applies(path, moe_35b, options), name + " needs Q8 mixer projections");
+            infernix::EngineOptions reproducible;
+            reproducible.fast_paths = false;
+            failures += check(!q::fast_path_applies(path, moe_35b_q8, reproducible),
+                              name + " never runs on the reproducible route");
+            FastPathConfiguration heads_24 = moe_35b_q8;
+            heads_24.query_heads           = 24;
+            failures += check(!q::fast_path_applies(path, heads_24, options), name + " is the 16-head model's");
+            FastPathConfiguration offloaded = moe_35b_q8;
+            offloaded.offloaded_experts     = true;
+            failures += check(!q::fast_path_applies(path, offloaded, options), name + " needs resident experts");
+            FastPathConfiguration a8 = moe_35b_q8;
+            a8.activations           = ActivationClass::A8;
+            failures += check(!q::fast_path_applies(path, a8, options), name + " keeps to 16-bit activations");
+            FastPathConfiguration dense = moe_35b_q8;
+            dense.gate_up               = GateUpFormat::Other;
+            failures += check(!q::fast_path_applies(path, dense, options), name + " is not a dense-MLP model's");
+            // Qualified on every KV format of the 35B-A3B class (the owner's decision of 2026-12-17: the projections do not read the
+            // KV cache, and their activations are 16-bit); not on a model of another geometry, and they couple nothing.
+            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                                            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                            KvCacheStorage::Q4KeyVq2Value}) {
+                FastPathConfiguration with_kv = moe_35b_q8;
+                with_kv.kv                    = kv;
+                failures += check(q::fast_path_qualified(path, with_kv), name + " is qualified on every KV format");
+            }
+            failures += check(!q::fast_path_qualified(path, heads_24) && !q::fast_path_qualified(path, a8) &&
+                                  !q::fast_path_qualified(path, dense) && !q::couples_requests(path),
+                              name + " is registered for the 16-head 16-bit MoE class only and couples nothing");
+            failures += check(infernix::parse_fast_path(name) == path, name + " parses by its name");
+        }
+        // The selection's routes and the persisted prefix cache's prompt-arithmetic term.
+        const auto selection = [&](std::vector<FastPath> paths) {
+            return q::FastPathSelection{.configuration = moe_35b_q8, .paths = std::move(paths)};
+        };
+        const auto none = selection({}), out = selection({FastPath::Q8DualInt8}), in = selection({FastPath::Q8DualInt8Input}),
+                   both = selection({FastPath::Q8DualInt8, FastPath::Q8DualInt8Input});
+        failures += check(!q::prompt_dense_routes(none).any() &&
+                              q::prompt_dense_routes(out).output == infernix::ops::LinearRoutes::Q8DualInt8 &&
+                              q::prompt_dense_routes(out).input == infernix::ops::LinearRoutes::Exact &&
+                              q::prompt_dense_routes(in).output == infernix::ops::LinearRoutes::Exact &&
+                              q::prompt_dense_routes(in).input == infernix::ops::LinearRoutes::Q8DualInt8 &&
+                              q::prompt_dense_routes(both).output == infernix::ops::LinearRoutes::Q8DualInt8 &&
+                              q::prompt_dense_routes(both).input == infernix::ops::LinearRoutes::Q8DualInt8,
+                          "each arm sets its own prompt routes");
+        const std::string s_none = q::prompt_dense_signature(none), s_out = q::prompt_dense_signature(out),
+                          s_in = q::prompt_dense_signature(in), s_both = q::prompt_dense_signature(both);
+        failures += check(s_none == ";prompt_dense=exact" && s_out == ";prompt_dense=q8dual:out" &&
+                              s_in == ";prompt_dense=q8dual:in" && s_both == ";prompt_dense=q8dual:out+in",
+                          "the prefix-cache term names the routes: " + s_none + " " + s_out + " " + s_in + " " + s_both);
+        failures += check(s_none != s_out && s_none != s_in && s_none != s_both && s_out != s_in && s_out != s_both &&
+                              s_in != s_both,
+                          "every route set has its own prefix-cache term, so a saved state never restores across them");
+        // The Ops' workspace queries (host planning, no GPU): the route's encoded activations at the 35B's shapes, none
+        // without the flag or under a column-invariant policy.
+        {
+            using infernix::ops::LinearPolicy;
+            using infernix::QType;
+            using infernix::ops::LinearRoutes;
+            constexpr int kTokens = 4096;
+            const auto planes = [](int k) { return std::size_t{2} * k * kTokens; }; // two int8 limbs; scales on top
+            const std::size_t out_with = infernix::ops::linear_add_workspace_capacity_bytes(
+                QType::Q8_G32_FP16, 2048, 4096, LinearPolicy::A16Only, 1, kTokens, LinearRoutes::Q8DualInt8);
+            const std::size_t attn_with = infernix::ops::attn_input_proj_workspace_capacity_bytes(
+                QType::Q8_G32_FP16, 9216, 2048, LinearPolicy::A16Only, 1, kTokens, LinearRoutes::Q8DualInt8);
+            const std::size_t gdn_with = infernix::ops::gdn_input_proj_workspace_capacity_bytes(
+                QType::Q8_G32_FP16, 12288, 2048, LinearPolicy::A16Only, 1, kTokens, LinearRoutes::Q8DualInt8);
+            failures += check(out_with >= planes(4096) && attn_with >= planes(2048) && gdn_with >= planes(2048),
+                              "the dual route's workspace holds its encoded activations: " + std::to_string(out_with) +
+                                  " " + std::to_string(attn_with) + " " + std::to_string(gdn_with));
+            failures += check(infernix::ops::linear_add_workspace_capacity_bytes(QType::Q8_G32_FP16, 2048, 4096,
+                                                                                LinearPolicy::A16Only, 1, kTokens) == 0 &&
+                                  infernix::ops::attn_input_proj_workspace_capacity_bytes(
+                                      QType::Q8_G32_FP16, 9216, 2048, LinearPolicy::A16Only, 1, kTokens) == 0 &&
+                                  infernix::ops::linear_add_workspace_capacity_bytes(
+                                      QType::Q8_G32_FP16, 2048, 4096, LinearPolicy::A16ColumnInvariant, 1, kTokens,
+                                      LinearRoutes::Q8DualInt8) == 0 &&
+                                  infernix::ops::attn_input_proj_workspace_capacity_bytes(
+                                      QType::Q8_G32_FP16, 9216, 2048, LinearPolicy::A16ColumnInvariant, 1, kTokens,
+                                      LinearRoutes::Q8DualInt8) == 0,
+                              "without the flag, or under a column-invariant policy, no encoded-activation workspace");
+        }
+        // An unrelated fast path leaves the term alone.
+        failures += check(q::prompt_dense_signature(selection({FastPath::Preemption})) == s_none,
+                          "an unrelated path leaves the prompt-arithmetic term at exact");
+
+        // q8-dual-int8-input's GDN projection runs the causal convolution in its epilogue.
+        {
+            using infernix::ops::LinearRoutes;
+            // Where the GDN projection takes the epilogue convolution and the workspace the planner reserves for it (host
+            // planning; the call allocates the dual route's planes plus the convolution's rim).
+            namespace e = infernix::models::qwen3_5::execution;
+            infernix::Weight parent;
+            parent.qtype = infernix::QType::Q8_G32_FP16, parent.layout = infernix::QuantLayout::RowSplit;
+            parent.scale_dtype = infernix::DType::FP16, parent.group_size = 32, parent.group = 32, parent.ndim = 2;
+            parent.n = 12288, parent.k = 2048, parent.shape[0] = 12288, parent.shape[1] = 2048;
+            parent.padded_shape[0] = 12288, parent.padded_shape[1] = 2048;
+            e::GdnParameters gdn;
+            gdn.projection = e::LinearParameters{parent, infernix::ops::LinearPolicy::A16Only};
+            const auto dual = LinearRoutes::Q8DualInt8;
+            failures += check(e::gdn_conv_prefill_applies(gdn, 4096, dual) && !e::gdn_conv_prefill_applies(gdn, 4096, LinearRoutes::Exact) &&
+                                  !e::gdn_conv_prefill_applies(gdn, 0, dual),
+                              "the epilogue convolution runs under the two-limb route only, for at least one column");
+            e::GdnParameters invariant = gdn;
+            invariant.projection = e::LinearParameters{parent, infernix::ops::LinearPolicy::A16ColumnInvariant};
+            failures += check(!e::gdn_conv_prefill_applies(invariant, 4096, dual), "a column-invariant policy takes no epilogue convolution");
+            e::GdnParameters other = gdn;
+            infernix::Weight narrow = parent;
+            narrow.n = 9216, narrow.shape[0] = 9216, narrow.padded_shape[0] = 9216;
+            other.projection = e::LinearParameters{narrow, infernix::ops::LinearPolicy::A16Only};
+            failures += check(!e::gdn_conv_prefill_applies(other, 4096, dual), "only the [12288, 2048] parent takes it");
+            const std::size_t planes = infernix::ops::gdn_input_proj_workspace_capacity_bytes(
+                infernix::QType::Q8_G32_FP16, 12288, 2048, infernix::ops::LinearPolicy::A16Only, 1, 4096, dual);
+            const std::size_t exact = infernix::ops::gdn_input_proj_workspace_capacity_bytes(
+                infernix::QType::Q8_G32_FP16, 12288, 2048, infernix::ops::LinearPolicy::A16Only, 1, 4096, LinearRoutes::Exact);
+            failures += check(planes > 0 && e::gdn_projection_workspace_bytes(gdn, 1, 4096, dual) > planes &&
+                                  e::gdn_projection_workspace_bytes(gdn, 1, 4096, LinearRoutes::Exact) == exact,
+                              "the planner reserves the convolution form's rim over the dual route's planes (none on the exact route): " +
+                                  std::to_string(planes) + " " + std::to_string(e::gdn_projection_workspace_bytes(gdn, 1, 4096, dual)));
+        }
     }
 
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " fast-path selection\n";
