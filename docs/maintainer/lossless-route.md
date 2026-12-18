@@ -247,6 +247,24 @@ Scoring's log-probabilities (and the prompt readout's) come from `L` on the host
 near-certain token's `-rest` (below 1.1e-16) to 0; every reported log-probability may change in its last bits, the
 logits themselves do not. `SCORING` in `tools/quality/certify.py` is 3 since this fix.
 
+## 2c. Mistral 5 Nano operations (`MistralLarge5ForCausalLM`; draft, 2026-12-18)
+
+The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), read with §2a's rules. Only the Gated
+DeltaProduct mixer's operations are defined so far ([Mistral 5 design §9.1](mistral5_nano-design.md#91-gdp-chunked-prefill-d7));
+the rest of the model follows as its kernels land.
+
+**Gated DeltaProduct** (24 heads, d_k 128, d_v 64, three Householder steps a token; the reference runs FLA's gated delta
+rule over the expanded steps, q zero but on a token's last step and g zero but on its first):
+- gates from the [96, T] gating rows (decay rows, then the β logits h 3 + j): `g = fp32(-fp32(exp(A_log))
+  fp32(softplus(fp32(decay + dt_bias))))`, as §2's g; `beta_j = fp32(sigmoid(logit_j))`, binary32 (the reference's
+  `beta_logits.float().sigmoid()`), not §2's BF16;
+- per token, §2's gated delta rule over the three steps: `S = fp32(S fp32(exp(g)))` once (the other steps' factor
+  exp(0) = 1 is exact), then for j = 0, 1, 2 the update with `k̂_j`, `v_j` and `beta_j`, each key normalized as §2's;
+  `o = bf16(fp32(sum_i fp32(S_vi q̂_i)))` after step 2 only (the reference discards the zero-q steps' outputs);
+- gate-first norm (`RMSNormGated`, `norm_before_gate=False`, groups of 64, the native `forward_static` in binary32):
+  `u = fp32(o fp32(silu(z)))`, `m = fp32(sum fp32(u^2) / 64)` (the sum exact), `r = fp32(rsqrt(fp32(m + eps)))`,
+  `out = bf16(fp32(fp32(u r) w))`.
+
 ## 3. Kernels
 
 **Linear** (`lossless_linear`, `include/infernix/ops/lossless_linear.h`): each 64-element block of an
@@ -306,6 +324,10 @@ window shared by every attention layer.
 CTAs per SM, so the 27B's 192 CTAs are one wave) run the recurrence token by token, a column's 128 state
 rows on 8 threads (16 each, in registers); each
 binary32 sum is exact in a 320-bit accumulator, the 8 partial sums added exactly, and rounded once.
+
+**Gated DeltaProduct** (`lossless_gated_delta_product`, `lossless_gdp_gates`, `lossless_rmsnorm_gate_first`): the gated
+delta rule's kernel at 64 state columns (two CTAs per head) looping a token's three steps, 16 tokens staged a pass (their
+q, three keys normalized, decay, betas and value slices); q, k and v read as row ranges of the convolution's output.
 
 **Flash-Next operations** (`lossless_flash.cu`): the grouped RMSNorm (`lossless_rmsnorm_grouped`), the
 hyper-connection gates, mix and injection (`lossless_hc_gates`, `lossless_hc_mix`, `lossless_hc_inject`:

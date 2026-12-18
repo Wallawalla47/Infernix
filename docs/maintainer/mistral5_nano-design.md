@@ -869,6 +869,44 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   call-split bit test extends to GDP.
 - **Lossless.** `src/ops/lossless/lossless_gdn.cu` loops three sub-transitions a token at `kDv = 64` (2 CTAs a head),
   with decay on the first only.
+
+  **Built (2026-12-18, Claude): lossless GDP, its gates and the gate-first norm** (`lossless_gated_delta_product`,
+  `lossless_gdp_gates`, `lossless_rmsnorm_gate_first` in `include/infernix/ops/lossless_ops.h`).
+  - **Definition.** The reference runs GDP as FLA's gated delta rule over three expanded steps a token (`gdp.py`:
+    q zero except on the last step, g zero except on the first, `use_qk_l2norm_in_kernel`, FLA's default scale
+    128^-½). The lossless form is the existing lossless gated delta rule's operation sequence over those steps:
+    - decay S = fp32(S·exp(g)) once a token (exp(0) = 1 on the other steps is exact, so skipping them changes no bit);
+    - three updates with key j, value j and β j, every sum exact;
+    - the readout after step 2 only (the zero-q readouts are discarded by the reference).
+  - **β stays binary32**, as the reference computes it (`_gates`: `beta_logits.float().sigmoid()`), unlike Qwen's
+    BF16 β. g is `lossless_gdn_gates`' g: −fp32(exp(A_log)·softplus(fp32(decay + dt_bias))).
+  - **Layouts.** q, k and v are read as row ranges of the convolution's [704·24, T] output (strided columns); the
+    state is `gated_delta_product`'s FP32 [128, 64, H] per slot. The gates read the [96, T] gating rows directly.
+  - **The gate-first norm** is `RMSNormGated(norm_before_gate=False)`'s native definition in binary32:
+    u = fp32(x·silu(z)), the mean of the rounded squares rounded once, r = rsqrt(fp32(m + ε)),
+    out = bf16(fp32(fp32(u·r)·w)).
+  - **Kernel.** 256 threads a CTA (32 value columns × 8 key slices), 2 CTAs a head, 16 tokens staged a pass
+    (47.4 KB of shared memory, two CTAs an SM). It reuses the lossless GDN kernel's exact group sums and norms.
+  - **Checks.** `infernix_lossless_ops_test` compares every output bit with `lossless_ops_oracle.py`'s integer
+    oracle: gates (24 heads × 9 columns), two sequences of 3 and of 21 tokens from random states (one in place, a
+    16-token pass and a partial one), and the norm (120 rows at period 24, one row of values near 2^-70). All
+    145,760 outputs are correctly rounded.
+  - **Mutants caught**:
+    - decay on every step;
+    - β rounded to BF16;
+    - a head's β logits in reverse step order;
+    - one weight row for every head;
+    - the norm's mean not divided by 64;
+    - the keys' column stride ignored.
+  - **What the oracle does not check.** It and the kernels come from the same reading of the fork, so they show
+    that the kernels compute this definition, not that it is the reference's. The fork confirms the hand-off into
+    the norm: the GDP output is a BF16 tensor (`hidden_states.new_empty`), and `o_norm` has group 64 and the model's
+    1e-5. The definition itself is checked against the reference by the R1 layer comparison (§14.4).
+  - **Speed is not measured.** The kernel serves `--lossless` only.
+  - **Open.**
+    - The slots form serves decode and prefill alike. A verification or tree form (per-token states for acceptance)
+      comes with the records (§9.2).
+    - The Linux build is not checked.
 - **Qualification.** `tests/ops/test_gated_delta_net.cpp` with the FP64 oracle `gdn_ref.h` generalised to K/V/steps,
   the Compensated limits (output relative L2 ~2e-3, state 3e-5) and `verify_repeatable`. Bench `--force-chunked
   --breakdown`. The reference's per-token GDP oracle (sibling `test_gdp_kernels.py:60-81`) is reproduced as an
@@ -1007,7 +1045,7 @@ the code before it the cases fail (an unregistered profile).
     in the fast geometry.
   - z is loaded with x before the reduction (the `Prefetch` instance hoists it).
   - The exact routes keep the reference's rounding point: the FP32 product inside the native `RMSNormGated`, one
-    rounding at the output.
+    rounding at the output. `--lossless` uses `lossless_rmsnorm_gate_first` (§9.1's lossless record).
 - **Q8 producer.** The gated-norm Q8 producer (`q8_dual_int8_encoded.cu`) gets a 64-wide row form. Its admission for
   `wo` (K = 1,536, under today's 2,048 two-limb minimum) is decided by measurement.
 
@@ -1608,7 +1646,7 @@ the code before it the cases fail (an unregistered profile).
 - **Reproducible.** Column-invariant schedules: the fixed sparse-MQA split count, MXFP8 FP32 chains in K order, the Q8
   SIMT pair, the exact A16 expert routes, GDP on the 16-token call grid. No value atomics; deterministic top-k.
 - **Lossless.** New exact kernels:
-  - lossless GDP (§9.1);
+  - lossless GDP (§9.1; **built** 2026-12-18 with its gates and the gate-first norm);
   - per-token indexer scoring with an exact select (extending `lossless_flash.cu`'s QSA select);
   - attention over the selected set (`lossless_attention.cu`);
   - the wide residual (exact sums);

@@ -309,6 +309,132 @@ void launch(const Tensor& query, const Tensor& key, const Tensor& value, const T
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Mistral 5's Gated DeltaProduct (lossless_gated_delta_product): the rule above over three steps a token at 64 value
+// columns, so a head's columns are kGdpGroups CTAs of 32. A pass stages kGdpChunk tokens: their q and three keys
+// normalized (one warp a vector), decay, three betas and this CTA's three value slices (47.4 KB of shared memory, two
+// CTAs an SM). Step j takes key j, value j and beta j; the decay applies before step 0 and the readout follows step 2.
+constexpr int kGdpDv     = 64;
+constexpr int kGdpSteps  = 3;
+constexpr int kGdpGroups = kGdpDv / kColumnsPerCta;
+constexpr int kGdpChunk  = 16;
+constexpr int kGdpVectors = 1 + kGdpSteps; // q, then the keys
+
+__global__ __launch_bounds__(kThreads, kMinCtasPerSm) void gated_delta_product_kernel(
+    const std::uint16_t* query, const std::uint16_t* key, const std::uint16_t* value, const float* g, const float* beta,
+    float* states, const int* source_slots, const int* destination_slots, std::uint16_t* out, int heads, int width,
+    int q_ld, int k_ld, int v_ld) {
+    __shared__ __align__(16) float qhat[kGdpChunk][kStagedRow];
+    __shared__ __align__(16) float khat[kGdpChunk][kGdpSteps][kStagedRow];
+    __shared__ float vs[kGdpChunk][kGdpSteps][kColumnsPerCta];
+    __shared__ float decay_s[kGdpChunk], beta_s[kGdpChunk][kGdpSteps];
+    const int h = static_cast<int>(blockIdx.x) / kGdpGroups, group = static_cast<int>(blockIdx.x) % kGdpGroups;
+    const int b = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const int slice = lane % kSlices;
+    const int j  = group * kColumnsPerCta + warp * (32 / kSlices) + lane / kSlices; // this thread's value column
+    const int i0 = slice * kRowsPerThread;                                           // its first state row (key)
+    const int jl = j - group * kColumnsPerCta;                                       // its column in the CTA
+    const std::size_t slot = static_cast<std::size_t>(kDk) * kGdpDv * heads;
+    const std::size_t head = (static_cast<std::size_t>(h) * kGdpDv + j) * kDk + i0;
+    float S[kRowsPerThread]; // S_(j, i0 + r), at (h 64 + j) 128 + i0 + r of the slot
+    {
+        const float4* st = reinterpret_cast<const float4*>(states + source_slots[b] * slot + head);
+#pragma unroll
+        for (int r = 0; r < kRowsPerThread / 4; ++r) {
+            const float4 v4 = st[r];
+            S[4 * r]        = v4.x;
+            S[4 * r + 1]    = v4.y;
+            S[4 * r + 2]    = v4.z;
+            S[4 * r + 3]    = v4.w;
+        }
+    }
+    const float scale = 0x1.6a09e6p-4F; // fp32(1 / sqrt(128)), FLA's scale
+    for (int c0 = 0; c0 < width; c0 += kGdpChunk) {
+        const int n = min(kGdpChunk, width - c0);
+        // Stage the pass: one warp a vector (a token's q or one of its keys).
+        for (int item = warp; item < n * kGdpVectors; item += kWarps) {
+            const int tt = item / kGdpVectors, vector = item % kGdpVectors;
+            const std::size_t t = static_cast<std::size_t>(b) * width + c0 + tt;
+            const std::uint16_t* source = vector == 0 ? query + t * q_ld + static_cast<std::size_t>(h) * kDk
+                                                      : key + t * k_ld + (static_cast<std::size_t>(h) * kGdpSteps +
+                                                                          vector - 1) * kDk;
+            float e[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { e[i] = bf16_bits_float(source[lane + 32 * i]); }
+            const float r = warp_inverse_norm(e);
+            float* staged_row = vector == 0 ? qhat[tt] : khat[tt][vector - 1];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float x                   = __fmul_rn(e[i], r);
+                staged_row[staged(lane + 32 * i)] = vector == 0 ? __fmul_rn(x, scale) : x;
+            }
+            if (vector == 0 && lane == 0) {
+                decay_s[tt] = lossless::cr_exp(g[t * heads + h]);
+#pragma unroll
+                for (int step = 0; step < kGdpSteps; ++step) {
+                    beta_s[tt][step] = beta[(t * heads + h) * kGdpSteps + step];
+                }
+            }
+        }
+        for (int e = tid; e < n * kGdpSteps * kColumnsPerCta; e += kThreads) {
+            const int tt = e / (kGdpSteps * kColumnsPerCta), step = e / kColumnsPerCta % kGdpSteps;
+            const int c  = e % kColumnsPerCta;
+            const std::size_t t = static_cast<std::size_t>(b) * width + c0 + tt;
+            vs[tt][step][c] = bf16_bits_float(
+                value[t * v_ld + (static_cast<std::size_t>(h) * kGdpSteps + step) * kGdpDv + group * kColumnsPerCta + c]);
+        }
+        __syncthreads();
+        for (int tt = 0; tt < n; ++tt) {
+            const float decay = decay_s[tt];
+#pragma unroll
+            for (int r = 0; r < kRowsPerThread; ++r) { S[r] = __fmul_rn(S[r], decay); }
+            float terms[kRowsPerThread];
+#pragma unroll
+            for (int step = 0; step < kGdpSteps; ++step) {
+                float kh[kRowsPerThread];
+#pragma unroll
+                for (int r = 0; r < kRowsPerThread / 4; ++r) {
+                    const float4 k4 =
+                        *reinterpret_cast<const float4*>(&khat[tt][step][slice * kSliceStride + 4 * r]);
+                    kh[4 * r] = k4.x, kh[4 * r + 1] = k4.y, kh[4 * r + 2] = k4.z, kh[4 * r + 3] = k4.w;
+                }
+#pragma unroll
+                for (int r = 0; r < kRowsPerThread; ++r) { terms[r] = __fmul_rn(S[r], kh[r]); }
+                const float delta = __fmul_rn(__fsub_rn(vs[tt][step][jl], group_sum(terms)), beta_s[tt][step]);
+#pragma unroll
+                for (int r = 0; r < kRowsPerThread; ++r) { S[r] = __fadd_rn(S[r], __fmul_rn(kh[r], delta)); }
+            }
+#pragma unroll
+            for (int r = 0; r < kRowsPerThread / 4; ++r) {
+                const float4 q4 = *reinterpret_cast<const float4*>(&qhat[tt][slice * kSliceStride + 4 * r]);
+                terms[4 * r]     = __fmul_rn(S[4 * r], q4.x);
+                terms[4 * r + 1] = __fmul_rn(S[4 * r + 1], q4.y);
+                terms[4 * r + 2] = __fmul_rn(S[4 * r + 2], q4.z);
+                terms[4 * r + 3] = __fmul_rn(S[4 * r + 3], q4.w);
+            }
+            const float oj = group_sum(terms);
+            if (slice == 0) {
+                const std::size_t t = static_cast<std::size_t>(b) * width + c0 + tt;
+                out[(t * heads + h) * kGdpDv + j] = __bfloat16_as_ushort(__float2bfloat16_rn(oj));
+            }
+        }
+        __syncthreads(); // the next pass overwrites the staged tokens
+    }
+    float4* so = reinterpret_cast<float4*>(states + destination_slots[b] * slot + head);
+#pragma unroll
+    for (int r = 0; r < kRowsPerThread / 4; ++r) { so[r] = make_float4(S[4 * r], S[4 * r + 1], S[4 * r + 2], S[4 * r + 3]); }
+}
+
+void require_gdp(bool condition, const char* message) {
+    if (!condition) { throw std::invalid_argument(std::string("lossless_gated_delta_product: ") + message); }
+}
+
+// A BF16 [rows, columns] tensor whose columns are at any stride (elements contiguous within a column).
+bool strided_columns(const Tensor& t, int rows, int columns) {
+    return t.dtype == DType::BF16 && t.ne[0] == rows && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1 &&
+           t.nb[0] == 2 && t.nb[1] % 2 == 0 && (columns == 1 || t.nb[1] >= 2 * static_cast<std::int64_t>(rows));
+}
+
 } // namespace
 
 void lossless_gated_delta_rule(const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& g,
@@ -333,6 +459,39 @@ void lossless_gated_delta_rule_slots(const Tensor& query, const Tensor& key, con
     launch(query, key, value, g, beta, static_cast<const float*>(states.data), static_cast<float*>(states.data),
            static_cast<const int*>(source_slots.data), static_cast<const int*>(destination_slots.data), shape,
            sequences, out, stream);
+}
+
+void lossless_gated_delta_product(const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& g,
+                                  const Tensor& beta, int sequences, Tensor& states, const Tensor& source_slots,
+                                  const Tensor& destination_slots, Tensor& out, cudaStream_t stream) {
+    const int heads = static_cast<int>(query.ne[0] / kDk), columns = query.ne[1];
+    require_gdp(heads > 0 && query.ne[0] == heads * kDk && columns > 0 && strided_columns(query, heads * kDk, columns) &&
+                    strided_columns(key, heads * kGdpSteps * kDk, columns) &&
+                    strided_columns(value, heads * kGdpSteps * kGdpDv, columns),
+                "q BF16 [128 H, T], k [384 H, T] and v [192 H, T], columns at any stride");
+    require_gdp(g.dtype == DType::FP32 && g.is_contiguous() && g.ne[0] == heads && g.ne[1] == columns &&
+                    beta.dtype == DType::FP32 && beta.is_contiguous() && beta.numel() == 3 * g.numel() &&
+                    beta.ne[0] == kGdpSteps && beta.ne[1] == heads && out.dtype == DType::BF16 &&
+                    out.is_contiguous() && out.ne[0] == heads * kGdpDv && out.ne[1] == columns,
+                "g FP32 [H, T], beta FP32 [3, H, T] and out BF16 [64 H, T] contiguous");
+    require_gdp(sequences >= 1 && columns % sequences == 0, "the columns are `sequences` equal runs");
+    require_gdp(states.dtype == DType::FP32 && states.is_contiguous() && states.ne[0] == kDk && states.ne[1] == kGdpDv &&
+                    states.ne[2] == heads && reinterpret_cast<std::uintptr_t>(states.data) % 16 == 0,
+                "states FP32 [128, 64, H, slots], 16-byte aligned");
+    require_gdp(source_slots.dtype == DType::I32 && destination_slots.dtype == DType::I32 &&
+                    source_slots.is_contiguous() && destination_slots.is_contiguous() &&
+                    source_slots.numel() >= sequences && destination_slots.numel() >= sequences,
+                "source and destination slots I32 [B]");
+    gated_delta_product_kernel<<<dim3(heads * kGdpGroups, sequences), kThreads, 0, stream>>>(
+        static_cast<const std::uint16_t*>(query.data), static_cast<const std::uint16_t*>(key.data),
+        static_cast<const std::uint16_t*>(value.data), static_cast<const float*>(g.data),
+        static_cast<const float*>(beta.data), static_cast<float*>(states.data),
+        static_cast<const int*>(source_slots.data), static_cast<const int*>(destination_slots.data),
+        static_cast<std::uint16_t*>(out.data), heads, columns / sequences,
+        static_cast<int>(columns == 1 ? query.ne[0] : query.nb[1] / 2),
+        static_cast<int>(columns == 1 ? key.ne[0] : key.nb[1] / 2),
+        static_cast<int>(columns == 1 ? value.ne[0] : value.nb[1] / 2));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace infernix::ops

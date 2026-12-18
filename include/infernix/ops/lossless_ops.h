@@ -127,6 +127,44 @@ void lossless_gated_delta_rule_slots(const Tensor& query, const Tensor& key, con
                                      const Tensor& destination_slots, Tensor& out, cudaStream_t stream);
 
 /**
+ * Mistral 5's Gated DeltaProduct gates from its gating projection's rows: decay BF16 [H, T] and beta_logits BF16
+ * [3 H, T] (the checkpoint's rows h 3 + j), each column's rows contiguous at any column stride of at least the row
+ * count (row slices of the one [4 H, T] projection output), and A_log, dt_bias FP32 [H]:
+ * g = -fp32(fp32(exp(A_log)) fp32(softplus(fp32(decay + dt_bias)))) (FP32 [H, T], lossless_gdn_gates' g) and
+ * beta = fp32(sigmoid(beta_logit)) (FP32 [3, H, T]: the reference computes its betas in binary32).
+ */
+void lossless_gdp_gates(const Tensor& decay, const Tensor& beta_logits, const Tensor& a_log, const Tensor& dt_bias,
+                        Tensor& g, Tensor& beta, cudaStream_t stream);
+
+/**
+ * Mistral 5's Gated DeltaProduct over `sequences` independent sequences, each a run of T / sequences columns, as the
+ * reference runs it: the gated delta rule above (FLA's kernel) over three steps a token, the token's decay on the
+ * first and its query read after the last (the other steps' decay exp(0) = 1 and reads are no-ops). Per head h
+ * (query/key heads and value heads one to one), with k̂_j and q̂ as there and every sum exact:
+ *   S = fp32(S fp32(exp(g))); for j = 0, 1, 2: u_v = fp32(sum_i fp32(S_vi k̂_j,i)),
+ *   δ_v = fp32(fp32(v_j,v - u_v) beta_j), S_vi = fp32(S_vi + fp32(k̂_j,i δ_v)); out_v = bf16(fp32(sum_i fp32(S_vi q̂_i))).
+ * query BF16 [128 H, T], key BF16 [384 H, T] (rows h 384 + j 128 + d) and value BF16 [192 H, T] (rows h 192 + j 64
+ * + d), each with its columns at any stride (row ranges of the convolution's output); g FP32 [H, T] and beta FP32
+ * [3, H, T] contiguous (lossless_gdp_gates'); out BF16 [64 H, T] contiguous. states FP32 [128 (k), 64 (v), H, slots]
+ * (gated_delta_product's layout, S_vi at (h 64 + v) 128 + i), 16-byte aligned: sequence b starts from slot
+ * source_slots[b] and leaves its final state in slot destination_slots[b] (I32 [>= sequences], device); a destination
+ * may equal its own source but no other sequence's source or destination.
+ */
+void lossless_gated_delta_product(const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& g,
+                                  const Tensor& beta, int sequences, Tensor& states, const Tensor& source_slots,
+                                  const Tensor& destination_slots, Tensor& out, cudaStream_t stream);
+
+/**
+ * Mistral 5's gated RMSNorm with the gate first (RMSNormGated with norm_before_gate False, the fork's
+ * forward_static in binary32, groups of 64): per row of x BF16 [64, rows] gated by z (same shape),
+ * u_i = fp32(x_i fp32(silu(z_i))), m = fp32(sum_i fp32(u_i^2) / 64) (the sum exact), r = fp32(rsqrt(fp32(m + eps))),
+ * out_i = bf16(fp32(fp32(u_i r) w_i)), w row (r mod P) of the BF16 weight [64, P] promoted to binary32 (o_norm [1536]
+ * read as [64, 24]).
+ */
+void lossless_rmsnorm_gate_first(const Tensor& x, const Tensor& z, const Tensor& weight, float eps, Tensor& out,
+                                 cudaStream_t stream);
+
+/**
  * Causal softmax attention, one operation (flash attention's): for query column t at position P_t and head
  * h (key/value head h / (Hq / Hkv)), s_j = (q . k_j) 2^-4 exact for j <= P_t (head dim 256),
  * m = max_j s_j, p_j = fp32(exp(fp32(s_j - m))), out = bf16(sum_j p_j v_j / sum_j p_j) with both sums

@@ -61,7 +61,8 @@ const char* kNames[] = {"rmsnorm",       "rmsnorm_gated", "add",          "silu_
                          "moe_combine_entries", "conv_slots", "delta_rule_slots", "attention_paged",
                          "ple_conv_slots", "qsa_cache", "qsa_select_positions", "attention_paged_select",
                          "quantize_nvfp4", "quantize_nvfp4_scaled", "quantize_fp8_token", "round_fp16",
-                         "quantize_fp8_static", "codec_attention"};
+                         "quantize_fp8_static", "codec_attention", "gdp_gates", "gdp_slots",
+                         "rmsnorm_gate_first"};
 
 // One codec plane of the oracle's rows (key j, KV head h at j Hkv + h; per row its code units and scale units,
 // each one u32) packed into lossless_codec_attention's page order: per row the code bytes (VQ2: 16-bit words)
@@ -711,6 +712,61 @@ INFERNIX_OP_TEST(lossless_ops) {
                                           ratio);
             CUDA_CHECK(cudaDeviceSynchronize());
             got = download16(out, static_cast<std::size_t>(256) * heads * cols);
+            break;
+        }
+        case 38: {
+            // Mistral 5's GDP gates from row slices of the [4H, T] gating rows (column stride 4H).
+            const int heads = static_cast<int>(dims[0]), cols = static_cast<int>(dims[1]);
+            DeviceBuffer rows = upload16(inputs[0]), a_log = upload32(inputs[1]), dt = upload32(inputs[2]);
+            DeviceBuffer g(static_cast<std::size_t>(heads) * cols * 4), beta(static_cast<std::size_t>(3) * heads * cols * 4);
+            Tensor all(rows.p, DType::BF16, {4 * heads, cols});
+            const Tensor decay = all.slice(0, 0, heads), logits = all.slice(0, heads, 3 * heads);
+            Tensor ta(a_log.p, DType::FP32, {heads}), tdt(dt.p, DType::FP32, {heads});
+            Tensor tg(g.p, DType::FP32, {heads, cols}), tbeta(beta.p, DType::FP32, {3, heads, cols});
+            ops::lossless_gdp_gates(decay, logits, ta, tdt, tg, tbeta, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download32(g, static_cast<std::size_t>(heads) * cols);
+            const auto bs = download32(beta, static_cast<std::size_t>(3) * heads * cols);
+            got.insert(got.end(), bs.begin(), bs.end());
+            break;
+        }
+        case 39: {
+            // Mistral 5's Gated DeltaProduct: q, k and v as row ranges of one [704 H, T] block (the convolution's
+            // output layout), so their columns are strided.
+            const int heads = static_cast<int>(dims[0]), width = static_cast<int>(dims[1]),
+                      seqs = static_cast<int>(dims[2]), slots = static_cast<int>(dims[3]);
+            const int cols = width * seqs, qr = 128 * heads, kr = 384 * heads, vr = 192 * heads, rows = qr + kr + vr;
+            std::vector<std::uint32_t> block(static_cast<std::size_t>(rows) * cols);
+            for (int t = 0; t < cols; ++t) {
+                std::uint32_t* column = block.data() + static_cast<std::size_t>(t) * rows;
+                std::memcpy(column, inputs[0].data() + static_cast<std::size_t>(t) * qr, qr * 4);
+                std::memcpy(column + qr, inputs[1].data() + static_cast<std::size_t>(t) * kr, kr * 4);
+                std::memcpy(column + qr + kr, inputs[2].data() + static_cast<std::size_t>(t) * vr, vr * 4);
+            }
+            DeviceBuffer qkv = upload16(block), g = upload32(inputs[3]), beta = upload32(inputs[4]);
+            DeviceBuffer st = upload32(inputs[5]), src = upload32(inputs[6]), dst = upload32(inputs[7]);
+            DeviceBuffer out(static_cast<std::size_t>(64) * heads * cols * 2);
+            Tensor all(qkv.p, DType::BF16, {rows, cols});
+            const Tensor tq = all.slice(0, 0, qr), tk = all.slice(0, qr, kr), tv = all.slice(0, qr + kr, vr);
+            Tensor tg(g.p, DType::FP32, {heads, cols}), tbeta(beta.p, DType::FP32, {3, heads, cols});
+            Tensor tout(out.p, DType::BF16, {64 * heads, cols}), tst(st.p, DType::FP32, {128, 64, heads, slots});
+            Tensor tsrc(src.p, DType::I32, {seqs}), tdst(dst.p, DType::I32, {seqs});
+            ops::lossless_gated_delta_product(tq, tk, tv, tg, tbeta, seqs, tst, tsrc, tdst, tout, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(64) * heads * cols);
+            const auto fs = download32(st, static_cast<std::size_t>(128) * 64 * heads * slots);
+            got.insert(got.end(), fs.begin(), fs.end());
+            break;
+        }
+        case 40: {
+            const int rows = static_cast<int>(dims[0]), period = static_cast<int>(dims[1]);
+            DeviceBuffer x = upload16(inputs[0]), z = upload16(inputs[1]), w = upload16(inputs[2]);
+            DeviceBuffer out(static_cast<std::size_t>(64) * rows * 2);
+            Tensor tx(x.p, DType::BF16, {64, rows}), tz(z.p, DType::BF16, {64, rows});
+            Tensor tw(w.p, DType::BF16, {64, period}), tout(out.p, DType::BF16, {64, rows});
+            ops::lossless_rmsnorm_gate_first(tx, tz, tw, 1e-5F, tout, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(64) * rows);
             break;
         }
         default: std::cerr << "FAIL unknown op " << op << "\n"; return 1;

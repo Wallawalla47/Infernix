@@ -138,6 +138,46 @@ __global__ void rmsnorm_gated_kernel(const std::uint16_t* __restrict__ o, const 
     }
 }
 
+// Mistral 5's gate-first norm: one warp per 64-element row, two elements a lane. The squares of the binary32 u are
+// rounded (torch's pow), summed exactly and divided by 64 by the sum's unit (2^-150 -> 2^-156), so the mean rounds once.
+__global__ void rmsnorm_gate_first_kernel(const std::uint16_t* __restrict__ x, const std::uint16_t* __restrict__ z,
+                                          const std::uint16_t* __restrict__ w, int weight_rows, float eps,
+                                          std::uint16_t* __restrict__ out, int rows) {
+    const int row  = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (row >= rows) { return; }
+    const std::size_t base = static_cast<std::size_t>(row) * 64;
+    float u[2];
+    lossless::F32Sum squares;
+    squares.clear();
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const std::size_t i = base + lane + 32 * k;
+        u[k]                = __fmul_rn(bf16_bits_float(x[i]), lossless::cr_silu(bf16_bits_float(z[i])));
+        squares.add(__fmul_rn(u[k], u[k]));
+    }
+    squares.acc.warp_sum();
+    squares.nan     = __any_sync(0xFFFFFFFFU, squares.nan);
+    squares.pos_inf = __any_sync(0xFFFFFFFFU, squares.pos_inf);
+    float m;
+    if (squares.nan) {
+        m = NAN;
+    } else if (squares.pos_inf) {
+        m = INFINITY;
+    } else {
+        std::uint32_t mag[lossless::kF32SumWords];
+        const bool negative = squares.acc.finish(mag);
+        m = __uint_as_float(round_magnitude(mag, -156, negative, false));
+    }
+    const float r = lossless::cr_rsqrt(__fadd_rn(m, eps));
+    const std::size_t w0 = static_cast<std::size_t>(row % weight_rows) * 64;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = lane + 32 * k;
+        out[base + i] = bf16_bits_rn(__fmul_rn(__fmul_rn(u[k], r), bf16_bits_float(w[w0 + i])));
+    }
+}
+
 // --------------------------------------------------------------------------------- elementwise
 
 __global__ void add_kernel(const std::uint16_t* a, const std::uint16_t* b, std::uint16_t* out, std::size_t n) {
@@ -180,6 +220,23 @@ __global__ void gdn_gates_kernel(const std::uint16_t* a, const std::uint16_t* b,
     }
     const float decay = lossless::cr_exp(a_log[h]);
     g[i]             = -__fmul_rn(decay, sp);
+}
+
+// Mistral 5's GDP gates: one (head, column) a thread, its decay and three betas. The rows are row slices of the gating
+// projection's output, columns at strides decay_ld and beta_ld.
+__global__ void gdp_gates_kernel(const std::uint16_t* decay, const std::uint16_t* beta_logits, std::int64_t decay_ld,
+                                 std::int64_t beta_ld, const float* a_log, const float* dt_bias, float* g, float* beta,
+                                 int heads, std::size_t n) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) { return; }
+    const int h          = static_cast<int>(i % static_cast<std::size_t>(heads));
+    const std::int64_t t = static_cast<std::int64_t>(i / static_cast<std::size_t>(heads));
+    const float sp       = lossless::cr_softplus(__fadd_rn(bf16_bits_float(decay[t * decay_ld + h]), dt_bias[h]));
+    g[i]                 = -__fmul_rn(lossless::cr_exp(a_log[h]), sp);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        beta[i * 3 + j] = lossless::cr_sigmoid(bf16_bits_float(beta_logits[t * beta_ld + h * 3 + j]));
+    }
 }
 
 // One thread per (channel, column): the K-term sum exact, rounded once to binary32, then SiLU to BF16.
@@ -290,6 +347,22 @@ void lossless_rmsnorm_gated(const Tensor& o, const Tensor& z, const Tensor& weig
     CUDA_CHECK(cudaGetLastError());
 }
 
+void lossless_rmsnorm_gate_first(const Tensor& x, const Tensor& z, const Tensor& weight, float eps, Tensor& out,
+                                 cudaStream_t stream) {
+    require(contiguous(x, DType::BF16) && contiguous(z, DType::BF16) && contiguous(out, DType::BF16) &&
+                contiguous(weight, DType::BF16) && x.ne[0] == 64 && weight.ne[0] == 64 && x.numel() == z.numel() &&
+                x.numel() == out.numel() && weight.numel() > 0,
+            "gate-first rmsnorm needs BF16 x, z and out [64, rows] and a BF16 weight [64, P]");
+    const int rows        = static_cast<int>(x.numel() / 64);
+    const int weight_rows = static_cast<int>(weight.numel() / 64);
+    require(weight.numel() % 64 == 0 && rows % weight_rows == 0, "gate-first rmsnorm rows hold whole weight periods");
+    if (rows == 0) { return; }
+    rmsnorm_gate_first_kernel<<<blocks_for(static_cast<std::size_t>(rows) * 32, 256), 256, 0, stream>>>(
+        static_cast<const std::uint16_t*>(x.data), static_cast<const std::uint16_t*>(z.data),
+        static_cast<const std::uint16_t*>(weight.data), weight_rows, eps, static_cast<std::uint16_t*>(out.data), rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void lossless_add(const Tensor& a, const Tensor& b, Tensor& out, cudaStream_t stream) {
     require(contiguous(a, DType::BF16) && contiguous(b, DType::BF16) && contiguous(out, DType::BF16) &&
                 a.numel() == b.numel() && a.numel() == out.numel(),
@@ -335,6 +408,29 @@ void lossless_gdn_gates(const Tensor& a, const Tensor& b, const Tensor& a_log, c
         static_cast<const std::uint16_t*>(a.data), static_cast<const std::uint16_t*>(b.data),
         static_cast<const float*>(a_log.data), static_cast<const float*>(dt_bias.data), a_direct,
         static_cast<float*>(g.data), static_cast<std::uint16_t*>(beta.data), a.ne[0], n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void lossless_gdp_gates(const Tensor& decay, const Tensor& beta_logits, const Tensor& a_log, const Tensor& dt_bias,
+                        Tensor& g, Tensor& beta, cudaStream_t stream) {
+    const int heads = decay.ne[0], columns = decay.ne[1];
+    // A gating tensor's column stride in elements (a single column's rows are contiguous either way).
+    const auto rows_ok = [columns](const Tensor& t, int rows) {
+        return t.dtype == DType::BF16 && t.ne[0] == rows && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1 &&
+               t.nb[0] == 2 && (columns == 1 || (t.nb[1] % 2 == 0 && t.nb[1] >= 2 * static_cast<std::int64_t>(rows)));
+    };
+    const auto stride = [](const Tensor& t) { return t.ne[1] == 1 ? std::int64_t{t.ne[0]} : t.nb[1] / 2; };
+    require(heads > 0 && columns > 0 && rows_ok(decay, heads) && rows_ok(beta_logits, 3 * heads) &&
+                contiguous(a_log, DType::FP32) && contiguous(dt_bias, DType::FP32) && a_log.numel() == heads &&
+                dt_bias.numel() == heads && contiguous(g, DType::FP32) && contiguous(beta, DType::FP32) &&
+                g.numel() == static_cast<std::int64_t>(heads) * columns && beta.numel() == 3 * g.numel(),
+            "gdp gates need BF16 decay [H, T] and beta logits [3H, T] (rows contiguous), FP32 A_log and dt_bias [H], "
+            "FP32 g [H, T] and beta [3, H, T]");
+    const std::size_t n = static_cast<std::size_t>(heads) * columns;
+    gdp_gates_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(
+        static_cast<const std::uint16_t*>(decay.data), static_cast<const std::uint16_t*>(beta_logits.data),
+        stride(decay), stride(beta_logits), static_cast<const float*>(a_log.data),
+        static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data), static_cast<float*>(beta.data), heads, n);
     CUDA_CHECK(cudaGetLastError());
 }
 
