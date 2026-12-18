@@ -809,14 +809,61 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   load.
 - **Calibrated expert order.** It is built from a routing trace (`route_trace`), as for Flash-Next and the 35B FP8
   artifact.
-- **Claimed (2026-12-18, Codex)** — Calibrate Nano's 28×512
-  startup ranking on the mixed task route traces with plain and
-  one-draft MTP, equal weights. Test first-request hits, stale
-  sidecars, explicit off, and the time to readiness. Compare cold
-  and seeded first and repeat passes on held-out decode-4m prompts
-  with prefix reuse off. Require identical token IDs, acceptance
-  and termination. Report TTFT, prefill, decode and total time
-  including startup before deciding the default.
+- **Built (2026-12-18, Codex)** — `bc48536f3`, claim `b03a136f6`.
+  `src/models/mistral5/program/{calibrated_order.h,calibrated_order.inc,experts.cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/models/mistral5/test_{prefix_cache,generation,prefill,chain}_real.cpp`,
+  `tools/bench/mistral5_drafting.py`, `docs/{cli,serving}.md`.
+  Prefer a matching saved state. Otherwise seed half the available
+  frames from the trace ranking below on the full geometry. Keep
+  `--expert-state off` cold including on the tests of landing from
+  an empty cache. No changes to the actual expert payloads.
+  - RTX 5090 sm_120a Windows CUDA 13.4.92 MSVC Release, Windows
+    venv Python 3.11. With `$py` and `$model` from the next bullet
+    and `$base='E:\Infernix\.local\nemochonk\codex-score-1218'`, passed
+    ```powershell
+    & $py -m py_compile tools/bench/mistral5_drafting.py
+    & $py -B -m tools.bench.mistral5_drafting --help
+    .\build_native_target.bat infernix_mistral5_prefix_cache_real_test infernix_mistral5_generation_real_test infernix_mistral5_prefill_real_test infernix_mistral5_chain_real_test infernix-serve infernix_bench infernix
+    $env:INFERNIX_TEST_MISTRAL5_FULL=$model
+    .\build-windows\tests\Release\infernix_mistral5_prefix_cache_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    & $py -B -m tools.bench.mistral5_drafting --serve "$PWD\build-windows\apps\Release\infernix-serve.exe" --artifact $model --out "$base\seed-paired-1" --compare-seed --max-depth 1
+    ```
+    Saved state 6946 seeds, 3856/3905 hits on first probe (previous
+    run without calibration 3905/3905). Corrupt identity rejected
+    and 3952 calibrated seeds supplied 1393/3905 hits on the same
+    probe. Explicit off 0/3930 with served weights, file untouched.
+    SSD reuse 389 tokens, 1 promotion, 0 failures. RAM shrink and
+    regrowth, trace, prefix mismatch, cancellation, constraints,
+    eight lanes, odd pool, teacher forcing and readout passed.
+    Cold landing 1113/2555 hits over the first request plus 1442
+    landings, repeat 2555/2555.
+  - Greedy C1 INT8, 1024 context, 512 chunk, no prefix reuse,
+    same 8 held-out decode-4m inputs × two passes, 128 output
+    tokens each (§12). One launch per arm, seeded first K0 and
+    cold first K1. No change to the 64 outputs, finish reasons
+    or K1 acceptance (407/595 per pass). `$py -B -` using the
+    benchmark's `compare` on `{seed-,}k{0,1}.json`, mean request
+    TTFT and aggregate rates as in §12. Times exclude startup here.
+
+  | Cold→calibrated | TTFT ms | Prefill tok/s | Decode tok/s | HTTP s |
+  | --- | --- | --- | --- | --- |
+  | K0 first | 297.34→280.42 | 491.53→521.72 | 132.98→131.65 | 10.026→9.990 |
+  | K0 repeat | 282.00→280.89 | 518.84→520.70 | 138.52→138.41 | 9.598→9.610 |
+  | K1 first | 310.00→292.53 | 471.68→499.63 | 135.15→133.71 | 10.039→9.985 |
+  | K1 repeat | 289.88→287.79 | 504.46→508.12 | 150.16→150.15 | 9.093→9.076 |
+
+  K0/K1 won TTFT 12/13, prefill 11/13, decode 9/10 and wall
+  7/10 of 16 apiece. Worst TTFT +9.08/+12.67%, prefill
+  −8.24/−11.52%, decode −13.24/−18.71% and wall +5.42/+6.00%.
+  First request after readiness 540→413 and 541→417 ms TTFT.
+  Readiness cost 12.576→13.395 and 12.753→13.044 s. Including
+  startup the 16 requests took 32.200→32.995 and 31.885→32.105 s.
+  Retain calibration for first-prompt service latency and prefill,
+  with the explicit cold control for startup-sensitive use. No
+  decode win in the aggregates or claim for sampled requests.
+  Only half-fill tested. More sizing work remains.
 - **Built (2026-12-18, Codex)** — `77bf87768`, `3c17e0217`, claim
   `b03a136f6`. `tools/expert_cache_replay/collect_traces.py`
   `--mistral5` sends high or low effort instead of asking Nano
