@@ -4171,6 +4171,13 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Claimed (2026-12-18, Codex)** — Implement the explicit
+  `--spec-min-p` cut for one-request greedy MTP proposals.
+  Stop before the first draft below the threshold and use the actual
+  reduced width for verification and state replay. Check all-cut,
+  no-cut and partial cases with eager and captured targets. Keep the
+  existing combined graph when the cut is disabled.
+
 - **Built (2026-12-18, Codex)** — Trial `7b691390c` on
   `08de01cc9`, **rejected**. No retained production change.
   `src/models/mistral5/program/{generation.cpp,chain.cpp,score.cpp}`.
@@ -5065,6 +5072,38 @@ Tests taken from bugs other engines found on related Ops:
   The earlier 3404-token diagnostic mixed the weight and activation
   changes and cannot make this decision. Keep checkpoint-vs-lossless
   differences and any arithmetic or KV qualification separate.
+
+- **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
+  In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
+  `docs/maintainer/model-quality.md`, require the same identified
+  baseline across separately evaluated parts of a Nano arm.
+  Python 3.11 `python -m py_compile tools/quality/iqs.py
+  tests/quality/test_iqs.py tests/test_certify_reference_args.py
+  tools/bench/mistral5_drafting.py` passed. `python -B -m pytest
+  -p no:cacheprovider -q tests/quality/test_iqs.py --tb=short`
+  41/41 passed. Mixed reference KV and missing metadata mutations
+  caught. Links, table widths and `git diff --cached --check` passed.
+  - Full Nano, same 5090, Windows MSVC CUDA 13.4 Release,
+    `build_native_target.bat infernix-certify infernix-serve
+    infernix_ops_offloaded_moe_test` passed on `3ac7c31e1` with the
+    full-seed trial. `infernix-certify verify <full> --reference
+    main0.ref --windows 0` **IDENTICAL**. Both
+    `infernix-certify {prefill,decode} <full> --corpus
+    eval/corpora/iqs-1/manifest.json --reference main0.ref --weights
+    default --kv-dtype int8 --windows 0 --prefill-chunk 4096
+    --out default-<arm>-0` passed. Python csv all positions mean/max
+    KL, flips and mean ΔNLL prefill .00484657/.350218, 139/4095,
+    −.00245970, decode .00306623/.045578, 7/256, −.00659639.
+    One English document, mixed weight, activation and KV changes.
+    No claim of meeting IQS, no speculative verification in these arms.
+  - Same build `infernix_ops_offloaded_moe_test.exe offloaded_moe_layer
+    --idle-only` passed in 257 s with a 595 s bound after the 246 s
+    timeout in §9.8. This broader shared-service check includes
+    non-Nano banks. Largest post-wake idle excess 16.12 ms (12
+    experts, one column, top ten, 60 ms idle, median +.97 ms).
+    Trailing rows tested with wide routing agreed. Diagnostic
+    changes of routing are not required to match (last 8/512
+    example, 89905/204800 changed when routed alone).
 
 - **Built (2026-12-18, Codex)** — `98cf252fd`, claim `367c142b1`.
   `apps/certify/{main,iqs_corpus}.cpp`, `tools/quality/iqs.py`,
