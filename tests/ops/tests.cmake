@@ -583,6 +583,12 @@ infernix_add_family_op_test(infernix_wide_residual_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_residual.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_wide_residual_test PROPERTIES SKIP_RETURN_CODE 77)
+# Mistral 5's Gated DeltaProduct recurrence (direct and batch-update forms) against the FP64 oracle at the model's
+# shape, with call-split and form invariance bit for bit.
+infernix_add_family_op_test(infernix_gated_delta_product_test FAMILY recurrent
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_gated_delta_product_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # NVIDIA FP4-Local's PLE: NVFP4 n-gram rows decoded bit-exactly (one rounding of the exact product)
 # and the gate with FP32 norm weights, against FP64.

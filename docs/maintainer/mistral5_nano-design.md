@@ -876,6 +876,38 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
 
 ### 9.2 GDP decode, verify, replay records and trees
 
+**Built (2026-12-18, Claude): the recurrent transition, direct and batch-update forms**
+(`include/infernix/ops/gated_delta_product.h`, `src/ops/linear_attention/gated_delta_net/product.{cuh,cu}`).
+- **Layout.** The kernels read the checkpoint's head-major rows: k [384,H,T], v [192,H,T], beta [3,H,T]. That is how
+  the reference model reads them (the fork's `mistral_large5/nvidia/gdp.py` `_split_qkv` and `_beta_logits`, the class
+  this `params.json` maps to). The kernels and the test come from the same reading, so the real layer comparison
+  (§14) is what confirms it.
+- **Structure.** It is built on `recurrent.cuh`'s tile helpers, which are not edited, so Qwen's kernels are untouched:
+  `kDvPerWarp` 4, 4 state tiles a head, grid (24, B, 4). One step function (`apply_gdp_step`, explicit FMAs) and one
+  sequence loop with per-token hooks serve every GDP form, so the records, fold and tree can reproduce verify's bits.
+  Both kernels wait (PDL) before their first read.
+- **Qualification** (`infernix_gated_delta_product_test`, RTX 5090, CUDA 13).
+  - Against the FP64 oracle `gdn_ref.h` (step-major; the test translates the inputs), every (head, step) distinct:
+    T 1-257, seven input patterns, and B 1, 3 and 8 with in-place and moved rows over a 20-slot pool.
+  - Output relative L2 at most 2.12e-3 (limit 4.1e-3, the recurrent profile's); state at most 7.5e-7 (limit 1e-5).
+  - Call splits (1, 5, 16, 15) and the batch-update form give one call's bits. Slots that are no destination stay
+    unchanged, and repeat runs are identical.
+  - Mutants caught: decay on every step, reversed steps, step-major keys, readout before the last step, step-major
+    betas.
+  - The existing GDN, replay-record and record-conv tests and the stack, register and PDL-wait checks pass.
+- **Speed** (`infernix_gated_delta_product_bench`, cold L2, one graph a call).
+  - Batch update: 5.5 µs at B = 1, 9.6 µs at B = 8. Direct: 1.08 µs a token at T = 1,024.
+  - The nearest kernel, GDN's batch update at the Qwen3.5-27B shape, measures 7.4 µs and 16.1 µs; its recurrent
+    route takes ~0.97 µs a token for one step.
+  - Both GDP forms are latency-bound, well above the state-traffic floor (~0.9 µs a row at 1.79 TB/s).
+- **Rejected.** Normalizing all three keys ahead of the steps gives the same bits but was 17 % slower on the direct
+  form (T = 64: 85.2 against 73.0 µs).
+- **Open.**
+  - The `kDvPerWarp = 2` (192-CTA) variant.
+  - Loading the state before the PDL wait, as GDN's batch update does: it needs the Program's state-slot writers.
+  - The chunked prefill for long T (§9.1), and the records, fold and tree.
+  - The Linux stack and register allowlists (checked on Windows only).
+
 - **Nearest kernels.** `recurrent.cuh`/`recurrent.cu` (SIMT; a warp owns 4 value rows × 128 keys; batch update B = 1-8;
   record, record-conv, fold, tree walk), `replay.cpp`, and `core/gdn_replay_records.h` (`GdnReplayRecordSpec` already
   carries key and value dims).
