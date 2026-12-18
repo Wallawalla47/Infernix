@@ -5734,12 +5734,78 @@ Tests taken from bugs other engines found on related Ops:
     - The decide alphabet is built from the tokenizer when the engine attaches (`src/serve/http_server.cpp:769`). A
       label without a native token sequence gets a clear capability result, never a silent remapping.
 - **Sampling preset.** temperature 1.0, top_p 1.0, min_p 0.005 (the card).
-- **Claimed (2026-12-18, Codex)** — Correct Nano's full-vocabulary
-  sampler and MTP verification. The preset is top-k 0, temperature 1,
-  top-p 1 and min-p .005. Previously this combination reached a
-  top-20 cap and disabled verification. Test the full domain,
-  threshold ties, penalties, bans, masks, nucleus boundaries and
-  exact seeded agreement of plain and drafted requests.
+- **Built (2026-12-18, Codex)** — `08de01cc9`, claim `1d38399a6`.
+  Closes the full-domain sampler gap noted above. Files
+  `include/infernix/{ops/vocabulary_filter.h,types.h}`,
+  `src/ops/{basic_sources.cmake,launcher/vocabulary_filter.cu}`,
+  `tests/ops/{tests.cmake,test_vocabulary_filter.cpp}`,
+  `src/models/mistral5/program/{score,generation,lanes,chain}.cpp`,
+  `tests/models/mistral5/test_chain_real.cpp`,
+  `tools/bench/mistral5_drafting.py`, `docs/{cli,serving}.md`.
+  Top-k 0 with active filters previously reached a top-20 cap,
+  and temperature > 0 with no rank limit skipped MTP. Min-p now
+  compares against the upward-rounded logit threshold over the
+  whole allowed vocabulary. Top-p < 1 uses an ordered radix sort
+  and deterministic FP64 mass reductions, before min-p clipping.
+  Reuse the full-domain Gumbel sampler at the produced position.
+  Verify each column with its draft history, then accept through
+  the first mismatch. Keep constraints on the plain path. This
+  **can change sampled text** wherever the old cap was active.
+  No model arithmetic or other family's draws changed in the code.
+  - Windows RTX 5090 sm_120a, MSVC Release CUDA 13.4.92, venv
+    Python 3.11. Passed
+    ```powershell
+    $base='E:\Infernix\.local\nemochonk\codex-score-1218'
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    $py='E:\Infernix\.local\venv311-cuda\Scripts\python.exe'
+    & $py -m py_compile tools/bench/mistral5_drafting.py
+    .\build_native_target.bat infernix_ops_sampling_test infernix_mistral5_chain_real_test infernix_mistral5_generation_real_test infernix_mistral5_multimodal_real_test infernix_mistral5_pair_real_test infernix_mistral5_vision_real_test infernix_ops_elementwise_test infernix-serve infernix_bench infernix infernix-perplexity
+    .\build-windows\tests\Release\infernix_ops_sampling_test.exe vocabulary_filter
+    .\build-windows\tests\Release\infernix_mistral5_chain_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_multimodal_real_test.exe
+    & $py -B -m tools.bench.mistral5_drafting --sample --serve "$PWD\build-windows\apps\Release\infernix-serve.exe" --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --out "$base\sampler-1" --max-depth 2
+    ```
+    Filter output matched a complete CPU sort and FP64 weights,
+    every adjusted or excluded logit, widths 1/3/4/8, domains
+    31/1025/262144, masks, penalties, reasoning-close and withheld
+    IDs. At T=1e−9 with ties and p=.625 kept 163840. At p=0 kept
+    one. At card settings, minimum support 27938. Hit tokens beyond
+    rank 20. Nonfinite failures preserved, missing history refused,
+    count buffers unchanged. Filter scratch at card width 8 was
+    8192 B, nucleus peak 6349567 B and the plan must reserve it.
+    The generation test had 8208 frames vs 8211 before. Explicit
+    top-20 control diverged from card sampling as required.
+  - K1/3/7 and auto matched plain greedy and sampled continuations
+    including top-p .89, min-p .003, unlimited and penalized runs.
+    C8 mixed, accepted 102/147, 145/283 and 149/507. K7 used
+    422 frames and 242/256 MiB graph allowance. Fault and retry,
+    cancellation, grammar, FP8 odd pool and readout passed. After
+    removing the separate SiLU cast, mixed inputs again passed,
+    161/162 restored. Resident plain vs streamed K1 cold/encode/
+    reuse ms 285.0/47.1/9.8 vs 554.5/245.4/9.7 (different chunks).
+  - Venv `python.exe -B -` over `sampler-1/k{0,1,2}.json` with
+    `compare` in the benchmark. §12's eight inputs twice, greedy
+    **proposals**, target preset with seed 9017 and thinking budget
+    5, 128 generated tokens, expert state and prefix off.
+    Identical IDs and finish reasons on all 48 responses. Mean TTFT
+    ms, aggregate rates in tokens/s, summed HTTP seconds.
+
+  | K / pass | TTFT | Prefill | Decode | Wall | Accepted |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | 0 first | 302.39 | 483.48 | 133.41 | 10.067 | – |
+  | 0 repeat | 289.11 | 506.29 | 138.94 | 9.642 | – |
+  | 1 first | 316.42 | 461.86 | 136.24 | 10.031 | 403/593 |
+  | 1 repeat | 297.25 | 491.90 | 149.57 | 9.178 | 403/593 |
+  | 2 first | 314.70 | 464.35 | 124.38 | 10.709 | 506/980 |
+  | 2 repeat | 289.43 | 505.67 | 139.43 | 9.629 | 506/980 |
+
+  Combined K0/1/2 136.12/142.60/131.48 tok/s. Against plain, K1/K2
+  decode wins 12/5 of 16, worst −8.56/−14.31%, wall wins 10/5,
+  worst +8.44/+15.00%. TTFT wins 0/2 of 16, worst +8.13/+9.18%,
+  prefill wins 0/3, worst −7.54/−8.61%. Compare sampled proposals
+  separately. No claim of optimal depth or complete sampler
+  distribution qualification across weights or contexts.
 
 ---
 
@@ -5881,7 +5947,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--claude-code-prompt` | yes | as other families | Instantiate | real test | Pending |
 | `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | All three weight sets through Engine, short served CLI sample and KL repeat passed (§5.1). Corpus quality pending |
 | `infernix-certify` | yes | certify config row | Instantiate | certify plan | Pending |
-| Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | – | Pending |
+| Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | full-support oracle and seeded MTP | Default weights passed (§15, `08de01cc9`). Other weights pending |
 
 ### 16.8 Adapters and steering
 
