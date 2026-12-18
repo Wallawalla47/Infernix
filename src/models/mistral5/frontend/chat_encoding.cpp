@@ -24,6 +24,7 @@ struct Chunk {
     bool closed = true;
     bool image  = false;
     ImageGrid grid;
+    std::size_t source = 0; // an image's index in ChatRequest::images
 
     [[nodiscard]] bool is_text() const noexcept { return !think && !image; }
 };
@@ -77,7 +78,8 @@ std::vector<Message> convert(const ChatRequest& request) {
                 if (image >= request.images.size()) {
                     throw std::logic_error("mistral5 chat encoding: an image part without its grid");
                 }
-                parts.push_back(Chunk{.image = true, .grid = request.images[image++]});
+                parts.push_back(Chunk{.image = true, .grid = request.images[image], .source = image});
+                ++image;
                 images = true;
             } else if (part.kind == MessagePartKind::Text) {
                 parts.push_back(Chunk{.text = part.text});
@@ -447,11 +449,15 @@ public:
         return spans_;
     }
 
+    // The images' token spans, in encoded order.
+    [[nodiscard]] std::vector<ImageSpan>& image_spans() noexcept { return image_spans_; }
+
 private:
     const text::Tokenizer& tokenizer_;
     const ChatTokens& t_;
     std::vector<int> out_;
     std::vector<std::pair<std::size_t, std::size_t>> spans_;
+    std::vector<ImageSpan> image_spans_;
     std::size_t assistant_start = 0;
 
     void text(std::string_view s) {
@@ -484,6 +490,7 @@ private:
                 text(chunk->text);
                 if (chunk->closed) { out_.push_back(t_.think_end); }
             } else if (chunk->image) {
+                image_spans_.push_back({.source = chunk->source, .begin = out_.size(), .length = chunk->grid.tokens()});
                 append_image_tokens(chunk->grid, ImageTokens{t_.img, t_.img_break, t_.img_end}, out_);
             } else {
                 text(chunk->text);
@@ -532,7 +539,7 @@ Effort effort_from_name(std::string_view name) {
 }
 
 std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens, const ChatRequest& request,
-                             std::vector<std::uint8_t>* generated) {
+                             std::vector<std::uint8_t>* generated, std::vector<ImageSpan>* images) {
     const std::vector<Message> messages = normalize(convert(request));
     validate(messages, request.whole_chat);
     Encoder encoder(tokenizer, tokens);
@@ -544,6 +551,7 @@ std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens&
                       generated->begin() + static_cast<std::ptrdiff_t>(end), std::uint8_t{1});
         }
     }
+    if (images != nullptr) { *images = std::move(encoder.image_spans()); }
     return ids;
 }
 

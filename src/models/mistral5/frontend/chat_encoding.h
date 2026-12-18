@@ -88,9 +88,18 @@ struct ChatRequest {
     std::span<const ImageGrid> images;
 };
 
+// An image's tokens in the encoding: its index in ChatRequest::images and its [begin, begin + length) ids. Spans come in
+// encoded order, which need not be the request's: a turn's tool results are ordered by its calls.
+struct ImageSpan {
+    std::size_t source = 0;
+    std::size_t begin  = 0;
+    std::size_t length = 0;
+};
+
 // `generated`, when given, receives one flag an id: 1 for the tokens of assistant messages (what the model writes:
-// its [THINK] block, text, calls and </s>), 0 for the rest.
+// its [THINK] block, text, calls and </s>), 0 for the rest. `images`, when given, receives the images' spans.
 [[nodiscard]] std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens,
-                                           const ChatRequest& request, std::vector<std::uint8_t>* generated = nullptr);
+                                           const ChatRequest& request, std::vector<std::uint8_t>* generated = nullptr,
+                                           std::vector<ImageSpan>* images = nullptr);
 
 } // namespace infernix::models::mistral5

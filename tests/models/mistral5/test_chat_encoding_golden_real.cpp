@@ -142,7 +142,27 @@ int main() {
                         request.json_schema = format.at("schema_text").get<std::string>();
                     }
                 }
-                actual = mistral5::encode_chat(tokenizer, tokens, request);
+                std::vector<mistral5::ImageSpan> spans;
+                actual = mistral5::encode_chat(tokenizer, tokens, request, nullptr, &spans);
+                // Every image once, each span its own image's tokens (sizes differ where results are reordered).
+                std::vector<bool> seen(grids.size(), false);
+                bool spans_ok = spans.size() == grids.size();
+                for (const mistral5::ImageSpan& span : spans) {
+                    if (!spans_ok || span.source >= grids.size() || seen[span.source]) {
+                        spans_ok = false;
+                        break;
+                    }
+                    seen[span.source] = true;
+                    std::vector<int> want;
+                    mistral5::append_image_tokens(grids[span.source], mistral5::ImageTokens{tokens.img, tokens.img_break,
+                                                                                            tokens.img_end}, want);
+                    spans_ok = span.length == want.size() && span.begin + span.length <= actual.size() &&
+                               std::equal(want.begin(), want.end(), actual.begin() + static_cast<std::ptrdiff_t>(span.begin));
+                }
+                if (!spans_ok) { fail(name + ": image spans do not map to their images"); }
+                if (name.starts_with("reversed tool results") && (spans.size() != 2 || spans[0].source != 1)) {
+                    fail(name + ": the first span is not the first call's (the second part's) image");
+                }
             } catch (const mistral5::ChatEncodingError& e) {
                 error = e.what();
             }
