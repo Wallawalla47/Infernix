@@ -2684,6 +2684,34 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Built (2026-12-18, Codex)** — `f9e25a702`, isolated native residual
+  control and capture validation. `tools/mistral5/reference/{README.md,r1_capture.py,capture_checks.py,run_r1.sh}`
+  and `tests/models/mistral5/test_r1_captures.py`. The optional switch only
+  intercepts the pinned wide-residual module's local environment lookup.
+  Reject a globally enabled invariant mode and an unused control.
+  Separate decode vs extended prefill from repeat spread, by stream.
+  Keep the final-position sample separate from the prompt logit chunks.
+  - Windows CPU, Python 3.11.15, NumPy 2.4.6, four tests and syntax passed.
+    ```powershell
+    $env:OPENBLAS_NUM_THREADS='1'
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B -m unittest discover -s tests/models/mistral5 -p test_r1_captures.py -v
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -m py_compile tools/mistral5/reference/r1_capture.py tools/mistral5/reference/capture_checks.py tests/models/mistral5/test_r1_captures.py
+    & 'C:\Program Files\Git\bin\bash.exe' -n tools/mistral5/reference/run_r1.sh
+    ```
+    Bash initially failed to launch in the sandbox (-1073741502), then
+    passed outside. Scoped whitespace and staged checks passed. Detected
+    a missing block, swapped layers, missing decode logit, short prompt
+    capture, wrong vocabulary, Inf and NaN. A 50% change in stream 1
+    peaked at the expected position 3. Decode and repeat mutations peaked
+    at 2 and 1 respectively. Early EOS with one draw passed.
+  - Metadata only, `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B -` with
+    `zipfile.ZipFile(...).infolist()` and `pickletools.genops(data.pkl)`
+    on `E:\Infernix\.local\nemochonk\spike\served-bfloat16\captures.pt`.
+    The old 32,768-row spike stores eight decode logits and one extra
+    sample before 1,024 + 1,024 + 959 prompt rows. No numerical comparison
+    with that spike. New WSL hook shapes, native branch and full-vocabulary
+    R1 runs are unverified. No M1 or model quality claim.
+
 - **Same-weights correctness (the Phase 5 exit).**
   - Per-block checks of Infernix against R1 (`tools/mistral5/upstream_check.py`, as `tools/flash_next/upstream_check.py`)
     on 3-8 short sequences, block by block.
@@ -2858,6 +2886,31 @@ Tests taken from bugs other engines found on related Ops:
 ---
 
 ## 15. Frontend, tools, APIs
+
+- **Built (2026-12-18, Codex)** — `b53efb8c6`, authenticated HTTP smoke
+  test in `tests/models/mistral5/{serve_real.py,tests.cmake}`. Uses loopback,
+  an ephemeral port and key, and a child server with a bounded lifetime.
+  - Windows RTX 5090 sm_120a, CUDA 13.4.92, MSVC Release. Same full
+    artifact and environment as §5.1. Shared locks, build includes §13
+    pool changes and the free-memory queries from `140242d46`.
+    ```powershell
+    build_native_target.bat infernix infernix-serve
+    .\build-windows\apps\Release\infernix.exe $env:INFERNIX_TEST_MISTRAL5_FULL --prompt 'Name the capital of France.' --max-context 256 --weights served --greedy --spec off --reasoning-effort low --thinking-budget 5 --max-new 64
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tests/models/mistral5/serve_real.py build-windows/apps/Release/infernix-serve.exe
+    ```
+    Passed. CLI answered Paris and stopped after 16 generated tokens
+    including five thinking tokens and one control. Free memory after
+    weights and startup 23.8 and 23.6 GiB. Prefill 41.4 and decode
+    18.4 tokens/s, different options and free memory from the earlier
+    smoke, no speed comparison. Server with default weights and two
+    lanes returned Paris as a choice, equal in aggregate and streamed
+    modes (eight events and final terminator). Python 3.11
+    `-B -c "import ast,pathlib; ast.parse(pathlib.Path('tests/models/mistral5/serve_real.py').read_text())"`
+    passed. Added CTest registration and skip after this direct run.
+    With the environment variable empty, the same Python script
+    returned 77 as intended. Scoped and staged whitespace passed.
+  - No injected transport failures or protocol mutations. This covers
+    one constrained OpenAI chat and streaming, not the full API matrix.
 
 - **Tokenizer: the tekken byte/rank contract.**
   - **Source of truth.**
