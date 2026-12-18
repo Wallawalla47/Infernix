@@ -2275,6 +2275,12 @@ the code before it the cases fail (an unregistered profile).
     MTP stem 0.001378. Q4, BF16, K/V split history and replacement
     checks passed. Full Engine width check in §11.
 
+- **Claimed (2026-12-18, Codex)** — Exact BF16 output from two
+  group-scaled MXFP8 operands and from MXFP4 records with MXFP8
+  activations. Keep scale exponents through the accumulator, including
+  products outside the FP32 range, and distinguish the SM120 signed
+  zero convention from the mathematical activation codec.
+
 - **Built (2026-12-18, Codex)** — `0aa3647e0`, claim `b27757758`.
   `include/infernix/ops/mxfp8_activation.h`, `src/ops/linear/mxfp8/{mxfp8_activation.cu,sources.cmake}`,
   `tests/ops/linear/{test_mxfp8_activation.cpp,tests.cmake}`,
@@ -2771,6 +2777,44 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   counts and response validity. Report time to first delta and
   terminal time, including any tradeoff.
 
+- **Built (2026-12-18, Codex)** — Remeasured `24d606f01` and
+  `c8fe0ac0f` together, registrations and commands in §9.5.
+  Same Windows 5090 and toolchain as the `7abc3f114` baseline below.
+  Reused those binaries from the successful §9.5 build with
+  pre-landing residency and 128 default. Repeated the §11
+  `prefill-2` sweep and `prefill-1` profiles, output directory
+  `prefill-3`. All passed, with the same profiler CPU warning.
+  - All frames, workspace peaks, hit counts and routes exactly as
+    in the baseline table. Prompt tok/s in run order and percentage
+    change against the same width and repetition, one fresh load
+    per width. Positive at all 15 points. No causal split between
+    the two changes.
+
+    | Chunk | Prompt tok/s | Change (%) |
+    |---:|---|---|
+    | 128 | 232.24, 597.17, 631.11 | +14.1, +48.5, +53.6 |
+    | 512 | 335.92, 421.20, 551.77 | +22.4, +27.5, +39.4 |
+    | 1024 | 484.68, 522.79, 567.95 | +34.3, +37.7, +42.6 |
+    | 2048 | 682.24, 705.61, 722.73 | +56.2, +58.6, +60.2 |
+    | 4096 | 913.76, 924.65, 931.13 | +85.1, +86.4, +87.4 |
+
+  - Same SQLite query and union method as below. For pp512 and K1
+    tg32, respectively, MXFP8 launches 80/2080, 9.46/42.52 ms.
+    Total kernel spans 1652.82/612.71 ms, main 165.03/137.69,
+    expert 1497.62/459.69. Overlap fell to 57.22/51.12 ms
+    as the main work shortened. Staging took 1280.68/397.81 ms,
+    only 55.97/38.73 overlapped main. Same H2D byte counts,
+    D2H pp512 increased 573448→573452 bytes. One additional
+    parameter alignment probe on stream 16. Q8 SIMT remains
+    100.75 ms in pp512. Profiles include tracing overhead.
+  - §14.4 R1-SB and native commands with `$v='v4'`, both passed
+    internal equality. Python 3.11.15 `-B -` with
+    `filecmp.cmp(..., shallow=False)` on both stream and both logit
+    files confirmed identical v3 and v4 binaries for both references.
+    JSON diagnostic metrics identical, artifact verification timing
+    separate. Same external disagreements. See §12 for speculative
+    measurements. No new mutation or production width change.
+
 - **Built (2026-12-18, Codex)** — `00649295e`,
   `tests/models/mistral5/{test_prefill_real.cpp,tests.cmake}`.
   Full-model width gate for `24d606f01` and `c8fe0ac0f`.
@@ -2870,6 +2914,23 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 12. Speculation (D11)
+
+- **Built (2026-12-18, Codex)** — Reran the §12 chain gate and
+  K0/K1 pilot after `24d606f01` and `c8fe0ac0f`, before landing.
+  Same 5090 and §9.5 build, `infernix_mistral5_chain_real_test.exe`
+  with §2 full artifact, then the depth sweep command below for
+  0,1 with output `chain-2-k$depth.json`. All passed, including
+  the three deliberately nonfinite requests and clean retries.
+  Acceptance 59/69 for every K1 timing repetition. Same interval
+  hits, routes and frame counts as before. Prompt/decode tok/s
+  and wall seconds on the same pp128+tg128 history, run order.
+  - K0 272.69/353.37/414.68 prompt, 108.58/134.04/145.05 decode,
+    1.654/1.322/1.195 s. K1 225.59/299.20/360.37 prompt,
+    109.68/159.42/192.81 decode, 1.743/1.238/1.026 s.
+    Both improved each rate vs their own §12 baselines. K1 vs K0
+    here improved median decode 18.9% but cost 15.3% median prompt,
+    with the first complete request 5.4% slower. No steady-state
+    inference or auto selection. No mutation beyond fault coverage.
 
 - **Built (2026-12-18, Codex)** — `be0076926`, benchmark counters `c8904c07c` in `bench/inference/infernix_bench{.cpp,_support.*}`, `bench/README.md`, `tests/test_infernix_bench_support.cpp`. `src/models/mistral5/{sources.cmake,load/trunk.*,program/{chain.cpp,experts.cpp,generation.cpp,lanes.cpp,score.cpp,transactions.h,program.h}}`,
   `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp}`,
