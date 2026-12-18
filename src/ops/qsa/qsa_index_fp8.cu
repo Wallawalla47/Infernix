@@ -3,6 +3,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/pdl.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/qsa/fp8_group.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -21,14 +22,9 @@ constexpr int kThreads       = kHeads * kWarpSize;
 constexpr int kMerged        = kDim + kHeads;
 constexpr float kWeightScale = 0x1.6a09e6p-5F; // RN32(1/sqrt(128*4))
 
-struct Values {
-    float x[4];
-};
-
-__device__ __forceinline__ Values load_four(uint2 v) {
-    return {{__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000U),
-             __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000U)}};
-}
+using detail::fp8_group::Values;
+using detail::fp8_group::load_four;
+using detail::fp8_group::encode;
 
 __device__ __forceinline__ float sum(const Values& v) {
     return warp_sum((v.x[0] + v.x[1]) + (v.x[2] + v.x[3]));
@@ -48,29 +44,6 @@ __device__ __forceinline__ void normalize(Values& v, Values weight, Values bias)
         const float y = fmaf(v.x[j] * inv, weight.x[j], bias.x[j]);
         v.x[j]        = __bfloat162float(__float2bfloat16_rn(y));
     }
-}
-
-// One warp per independently scaled row. BF16 values have only seven fraction bits.
-// 448 = 1.75 * 2^8. The scale exponent advances exactly above fraction 96/128.
-// For any nonzero subnormal quotient the reference's upward exponent rounding
-// gives the smallest normal scale. Integer comparison also preserves tiny maxima.
-__device__ __forceinline__ float encode(const Values& v, unsigned* dest) {
-    unsigned peak = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) { peak = max(peak, (__float_as_uint(v.x[i]) >> 16) & 0x7fffU); }
-    peak                   = __reduce_max_sync(kFullWarpMask, peak);
-    const int e            = max(1, static_cast<int>(peak >> 7) - 8 + ((peak & 127U) > 96U));
-    const float reciprocal = peak ? __uint_as_float((254U - e) << 23) : 0.0F;
-    unsigned packed        = 0;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float2 pair =
-            make_float2(__fmul_rn(v.x[2 * i], reciprocal), __fmul_rn(v.x[2 * i + 1], reciprocal));
-        const unsigned codes = __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
-        packed |= codes << (16 * i);
-    }
-    dest[threadIdx.x % kWarpSize] = packed;
-    return peak ? __uint_as_float(static_cast<unsigned>(e) << 23) : 0.0F;
 }
 
 template <bool Weighted>

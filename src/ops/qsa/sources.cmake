@@ -3,6 +3,7 @@
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/qsa.cu" "${CMAKE_CURRENT_LIST_DIR}/qsa_select.cu"
                    "${CMAKE_CURRENT_LIST_DIR}/qsa_index_fp8.cu"
                    "${CMAKE_CURRENT_LIST_DIR}/qsa_index_select_fp8.cu"
+                   "${CMAKE_CURRENT_LIST_DIR}/qsa_mqa_fp8_cache.cu"
                    "${CMAKE_CURRENT_LIST_DIR}/qsa_prompt.cu"
                    "${CMAKE_CURRENT_LIST_DIR}/qsa_prompt_column8.cu"
                    "${CMAKE_CURRENT_LIST_DIR}/qsa_prepare.cu")
