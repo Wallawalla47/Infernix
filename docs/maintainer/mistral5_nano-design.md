@@ -250,8 +250,71 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
-- **Claimed (2026-12-18, Codex)** — Full text trunk parameter planning, pinned
-  MXFP4 dispatch and sequential forward composition through the vocabulary head.
+- **Built (2026-12-18, Codex)** — `19527294e` claim, `540ec8e92` native text trunk.
+  `src/models/mistral5/{load,execution}/trunk.{h,cpp}` and
+  `tests/models/mistral5/{test_trunk_real.cpp,test_prefix_real.cpp}`.
+  Pinned embedding and MXFP4 banks, direct or streamed projections, GDP
+  constants and activation table, native operands for all 40 blocks.
+  The expert stream starts off the shortcut read and runs the dispatch and
+  passes alongside the mixer and shared FFN. Independent scratch regions
+  and Program-owned CUDA events join them at the final residual write.
+  FP32 full head, optional pre-head features. Uses column-invariant A16.
+  - All integration checks in the §5.1, §9.2–§9.4, §9.7, §9.9, §9.12 and §13
+    entries for this commit used the following commands on Windows MSVC Release,
+    RTX 5090, sm_120a, CUDA 13.4. The model tests are in `tests/models/mistral5`.
+    `src/models/mistral5/sources.cmake` and `tests/models/mistral5/tests.cmake`
+    register them. The helper `real_matrix.h` independently decodes the physical
+    weight planes. Each build and run used the shared GPU protocol.
+    ```powershell
+    $env:INFERNIX_TEST_MISTRAL5_ARTIFACT='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    build_native_target.bat infernix_mistral5_config_test infernix_mistral5_gdp_real_test infernix_mistral5_ffn_real_test infernix_mistral5_prefix_real_test infernix_mistral5_sparse_real_test infernix_mistral5_latent_test infernix_mistral5_trunk_real_test
+    .\build-windows\tests\Release\infernix_mistral5_config_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_gdp_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_ffn_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_prefix_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_sparse_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_latent_test.exe
+    $env:INFERNIX_TEST_MISTRAL5_FULL=$env:INFERNIX_TEST_MISTRAL5_ARTIFACT
+    .\build-windows\tests\Release\infernix_mistral5_trunk_real_test.exe
+    ```
+  - Header cross-check via `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -` with
+    Python 3.11.15 and `struct` / `json`, using the same explicit artifact:
+    1,084 trunk bindings and 457 trunk Uses. Independent group totals from
+    the directory: 0 conversions exact, 88 MXFP8 served, 88 MXFP8 and 121 Q8
+    default with 28 mixed BF16/Q8 parents, 49,526,341,632 B pinned. Confirmed
+    the MTP stem input and separate Q2 expert parent ranges. Scoped
+    `git diff --check`, `git diff --cached --check`, PowerShell local links,
+    anchors and table widths passed.
+  - The first two builds passed. Both runs passed config, GDP, prefix,
+    sparse/MTP and latent. FFN failed and both runs skipped full loading.
+    The first runner lost child stdout/stderr. Redirection on the second
+    run captured diagnostics and metrics. The second run added Q4 and BF16
+    synthetic controls alongside the checkpoint Q2 test. After the FFN fix
+    `build_native_target.bat infernix_mistral5_ffn_real_test infernix_mistral5_prefix_real_test infernix_mistral5_sparse_real_test infernix_mistral5_trunk_real_test`
+    and the four corresponding commands above: all passed.
+  - Offline SASS audit (no CUDA execution):
+    ```powershell
+    $base='build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release'
+    $dump='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tools/cuda_stack/check_pdl_wait.py check "$base/resident_moe/resident_moe.cu.obj" "$base/wide_residual/wide_residual.cu.obj" "$base/offloaded_sparse_moe/cuda/latent.cu.obj" --cuobjdump $dump --jobs 1
+    ```
+    18 waiting kernels, zero global loads before a wait, zero unreviewed origins.
+  - Real full artifact, tokens 1 and 197, ordinary BF16 KV, all experts
+    fetched from pinned memory. Staging 20 slots for two-token prefill with
+    overlap, 3 for one-by-one serial decode and 7 for captured verification
+    plus GDP replay. Default and served both passed bitwise equality on all
+    state bytes, hidden features and all 524,288 finite logits. Against FP64
+    projection of seven vocabulary rows per token the worst absolute error
+    divided by sum of absolute products was 1.407e-8 and 1.194e-7 respectively.
+    Main/expert scratch peak matched the plan, 1,194,240/297,472 B for two
+    columns and 597,248/155,392 B for one. Device weights matched plan at
+    4,472,123,392 and 7,191,212,032 B. Exact was planned at 8,385,802,240 B
+    and exercised on the opening blocks only. This checks invariance across
+    calls, not independent whole-model correctness.
+  - Still open: Engine registration, product planning and options, sampling,
+    admission and commit transactions, shared residency policy and CPU/SSD
+    service, parity, R1, lossless, reference routes and end-to-end profiling.
+    Kernel choices and stream overlap are unbenchmarked. No speed claim.
 
 - **Built (2026-12-18, Codex)** — model sparse mixer, claim `43b73038b`,
   implementation `bbddc360a`. Files `src/models/mistral5/execution/sparse_mqa.{h,cpp}`,
@@ -985,6 +1048,17 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
 
 ### 9.2 GDP decode, verify, replay records and trees
 
+- **Built (2026-12-18, Codex)** — `540ec8e92`, `src/models/mistral5/execution/{gdp,trunk}.{h,cpp}`,
+  `tests/models/mistral5/{test_gdp_real.cpp,test_trunk_real.cpp}`. A verification
+  chain writes QKV to the replay convolution plane, runs read-only convolution
+  and records all three recurrence steps. The common all-layer fold applies a
+  selected prefix. Commands and machine in §5.1. GDP test passed with Q8
+  and BF16 weights. Two physical rows sharing a source, no provisional state
+  writes, 0–4 committed inputs versus a direct rerun, cancelled sibling unchanged.
+  First and last layer records exercised in the 32-layer layout. A shifted
+  acceptance would change the compared convolution history. No compiled
+  mutant. Tree selection, masked tails and Engine commit ownership still open.
+
 **Built (2026-12-18, Claude): the recurrent transition, direct and batch-update forms**
 (`include/infernix/ops/gated_delta_product.h`, `src/ops/linear_attention/gated_delta_net/product.{cuh,cu}`).
 - **Layout.** The kernels read the checkpoint's head-major rows: k [384,H,T], v [192,H,T], beta [3,H,T]. That is how
@@ -1077,8 +1151,20 @@ form, and `gdn_replay_fold`'s GDP geometry).
 
 ### 9.3 GDP parent projection, conv and output
 
-- **Claimed (2026-12-18, Codex)** — Native GDP weight binding, direct sequence and
-  state-slot decode composition, workspace planning and a real-artifact state/output check.
+- **Built (2026-12-18, Codex)** — claim `5204ec2e0`, implementation `540ec8e92`.
+  `src/models/mistral5/{load,execution}/gdp.{h,cpp}`, `load/projection.{h,cpp}`,
+  `load/sparse_mqa.{h,cpp}`, `tests/models/mistral5/{real_matrix.h,test_gdp_real.cpp}`.
+  Combined QKVZ projection, separate decay/β, tap-major convolution, three
+  updates, gate-first norm and output. The BF16 parent needs an extra split
+  and temporary. Q8 writes both destinations directly. Commands in §5.1.
+  - Real block 0, four basis tokens, independent FP64 recurrence from the
+    original channel-major taps. Q8/BF16 relative L2 for state
+    9.72e-8/9.84e-8 and for output 0.001691/0.001662. Every Q8 scale and code
+    matched CPU conversion. Sequence and two-row decode with shared source
+    then in-place updates matched in output, convolution and recurrent state.
+    Peak equalled planned 307,200/454,656 B.
+  - Reversing tap order failed the oracle. Not profiled, no fused BF16,
+    convolution epilogue or lossless composition.
 
 **Built (2026-12-18, Claude): the conv's GDP split profile** `Rows3072x9216x4608` over C = 16,896 (q, then each
 head's three keys, then each head's three values, as `gated_delta_product` reads them). It is registered in
@@ -1163,9 +1249,19 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.4 Static wide residual (D9)
 
-- **Claimed (2026-12-18, Codex)** — Bind the native wide reads and writes,
-  compose the consecutive dense GDP blocks and check split execution against
-  whole-sequence outputs and states.
+- **Built (2026-12-18, Codex)** — `19527294e` claim, `540ec8e92` implementation.
+  `src/models/mistral5/{config.*,load/wide.*,execution/block.*}`,
+  `tests/models/mistral5/{test_config.cpp,test_prefix_real.cpp}`. Check the
+  retention limit and fold the per-stream logits once. Expand, write and read
+  across dense, absent and shared FFN boundaries. See §5.1 for commands.
+  - Real four-token opening M-M-M, then both reads at *E. All three
+    weight sets passed split execution bit for bit on three streams,
+    both reads and both GDP state planes. The normalized reads versus FP64
+    over the resulting streams had relative L2 from 0.001673 to 0.001816 after the activation fix
+    (0.001675 to 0.001815 before it). The fix changes some hidden bits. All 40
+    blocks bound. The prefix check does not run the other 37 blocks.
+  - A missing first write changed the downstream read. A retention limit
+    above one was refused. Whole-model agreement with the fork remains open.
 
 - **Built (2026-12-18, Codex)** — WS5, commit `b2b46d9d9`. Eight BF16 variants cover expansion,
   read-only access, one update or a two-branch update, each with one or two normalized reads.
@@ -1643,8 +1739,23 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.7 Router and latent projections
 
-- **Claimed (2026-12-18, Codex)** — Score-space biased top-10, weighted latent
-  reduction and RMSNorm, and native router and latent projections.
+- **Built (2026-12-18, Codex)** — `19527294e` claim, `9b3c22b21` Ops and
+  `e232d91ef` load-form split and `540ec8e92` integration. `include/infernix/ops/latent_moe.h`,
+  `src/ops/offloaded_sparse_moe/{cuda/latent.cu,sources.cmake}`,
+  `src/models/q8_weights.{h,cpp}`, `src/models/mistral5/{load,execution}/latent.{h,cpp}`,
+  `tests/models/mistral5/test_latent.cpp`. Rank by canonical sigmoid plus
+  bias, break ties by lower id and weight from the unbiased top ten. Combine
+  in slot order, BF16 boundary, RMSNorm and latent up. Default preserves the
+  router prefix of the combined parent and converts only the suffix.
+  - §5.1 commands. T=1/8/17/256, exact top-ten IDs, maximum weight
+    error 7.39e-8 and latent relative L2 at most 0.001663 versus FP64.
+    Masked rows zero. Real block 3 default/served and MTP, unchanged router
+    bytes, exact Q8 conversion, basis feature 73 with supplied expert outputs,
+    relative L2 0.001645/0.001648/0.001625. The mixed pair plus up takes
+    8,159,232 B.
+  - Equal logits with six biased winners distinguish ignoring bias and using
+    it in the weights. No source mutation. The fused projection candidate
+    and schedule comparison remain open.
 
 - **Router + latent down: one launch.**
   - `projection_fp32` with two weight segments: 512 router rows with FP32 output, and 768 down rows with BF16 output
@@ -1815,8 +1926,26 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.9 Dense projections, ReLU², head
 
-- **Claimed (2026-12-18, Codex)** — Single-rounding dense/shared ReLU² and
-  FFN projection composition, real dense and shared artifact checks.
+- **Built (2026-12-18, Codex)** — `5204ec2e0` claim, `540ec8e92` implementation.
+  `include/infernix/ops/clamped_relu2.h`, `src/ops/{CMakeLists.txt,clamped_relu2/}`,
+  `src/models/mistral5/{load,execution}/ffn.{h,cpp}`,
+  `tests/models/mistral5/test_ffn_real.cpp`. Separate in-place activation on
+  4,096 and 12,288 rows between two linears. Commands in §5.1.
+  - The exhaustive oracle caught CUDA tanhf at BF16 0x40b1 (5.53125).
+    One word differed, 0x41e2 instead of 0x41e3 at width 4,096, despite
+    relative L2 0.000164. CPU diagnosis with `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -`
+    (NumPy BF16 sweep, perturb the FP32 clamp by ±1 and ±2 ulps) reproduced
+    the downward crossing. The small-input canonical polynomial in the same
+    harness gave a square of 0x41e28002, just above the midpoint. Switched
+    to `canon::tanh_c` without relaxing the test. Both widths now match all
+    65,536 input patterns (NaNs by class), relative L2 0.000164. Moving
+    the clamp round before the square changed 448 words, previously 447.
+    Real FFN basis inputs 31/1224/3071, relative L2 0.001621–0.001681 across
+    BF16 and MXFP8 dense and shared branches and Q8 drafter. Scratch matched
+    the plan at 73,728/24,576 B for dense/shared. Offline audit with §5.1
+    variables, `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tools/cuda_stack/check_pdl_wait.py check "$base/clamped_relu2/clamped_relu2.cu.obj" --cuobjdump $dump --jobs 1`
+    passed one waiting kernel, zero early loads.
+  - No fused epilogue or speed/quality comparison against it.
 
 - **MXFP8 W8A16.** Six shapes are registered: (4096, 3072), (256, 3072), (3072, 4096), (512, 3072), (12288, 3072),
   (3072, 12288). The MTP stem `mtp_linear` [3072, 6144] runs in its drafting form (§9.12).
@@ -1944,6 +2073,27 @@ the code before it the cases fail (an unregistered profile).
   Each has an exact oracle. Bits are fixed from the first commit that ships them.
 
 ### 9.12 MTP block
+
+- **Built (2026-12-18, Codex)** — `9b3c22b21` and `540ec8e92`.
+  `include/infernix/ops/{resident_moe,wide_residual}.h`,
+  `src/ops/{resident_moe/resident_moe,wide_residual/wide_residual}.cu`,
+  `src/models/mistral5/{load,execution}/mtp.{h,cpp}`,
+  `tests/models/mistral5/test_sparse_real.cpp`. Fused normalization and
+  concatenation of next embedding and prior hidden. The history path projects
+  K/V rows and the index key alone. Draft computation adds full sparse
+  attention, both latent and shared branches, and final normalization.
+  - §5.1 sparse test. The Q2 checkpoint's ten selected experts including
+    0 and 511 passed exact intermediate table checks and independent
+    FP64 down dots (relative L2 0.001820). Synthetic full-shape Q4 and BF16
+    banks with ten initialized experts matched exact results. Real stem on
+    five pairs, relative L2 0.001378. Every prefix followed by singletons,
+    a 2+2+1 split and four history rows followed by a proposal matched full
+    draft cache bytes. The final attention and proposal features matched.
+    History scratch 122,880 B.
+  - Mutating the last successor embedding changed the cache and rewriting
+    its pair matched clean replay. No acceptance trial, proposal sampling,
+    prefix restore, vision, or timing. Q4 and BF16 used synthetic GPU checks.
+    No full Q4 or BF16 trial artifact was loaded.
 
 - **Built (2026-12-18, Codex)** — `ff4a1df81`, `tools/convert/{__main__,mistral5,verify_mistral5}.py`
   and `tests/convert/test_mistral5_convert.py`. Initial builds and component
@@ -2227,8 +2377,16 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
-- **Claimed (2026-12-18, Codex)** — Program layout for GDP slots, paired
-  KV/index pages, codec side buffers and independent draft capacity accounting.
+- **Built (2026-12-18, Codex)** — `0e6a80187` claim, `540ec8e92`.
+  `src/models/mistral5/program/state.{h,cpp}`,
+  `tests/models/mistral5/{test_prefix_real.cpp,test_gdp_real.cpp,test_trunk_real.cpp}`.
+  Common linear-attention state pool, per-layer KV and index planes grouped
+  by the same physical page lease, independent optional BF16 draft allocation.
+  - §5.1 commands. Prefix test passed nine layouts, two slots, three trunk
+    pages and one draft page. Independent byte formula including VQ windows
+    and BF16 packed flags. Truncating the final plane was refused every time.
+    Allocation geometry only for compressed storage. Live lease accounting,
+    independent frontier trim, shared-tail COW and pressure recovery remain open.
 
 - **Built (2026-12-18, Codex)** — O14 / WS2 reference FP8-blocked writer and
   BF16 gather. Claim `d72aa36ea`, implementation `225fd065f`. Files
