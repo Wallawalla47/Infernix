@@ -57,7 +57,9 @@ def add_proposal(
     model = recipe.model
     if "proposal/head" in model.parameters:
         raise ValueError("proposal head already configured")
-    vocab = model.config["vocab_size"]
+    # A ranking row covers the vocabulary the LM head scores: its rows (every family's vocab_size, whatever its
+    # config record calls it).
+    vocab = model.parameters["text/output_head"].shape[0]
     ranking = Path(ranking)
     if ranking.stat().st_size == 0 or ranking.stat().st_size % (vocab * 8):
         raise ValueError("ranking must contain complete int64 vocabulary rows")

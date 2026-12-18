@@ -28,7 +28,7 @@ from tools.artifact.tensor_output import TensorOutput
 from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
 
 from .model import Model
-from .pipeline import discard_staged, publish_report, stage_report
+from .pipeline import discard_staged, method_record, publish_report, stage_report
 from .recipe import Recipe, WeightJob
 
 
@@ -227,19 +227,7 @@ def refresh(
             "history_unavailable": f"no conversion report verified as {existing.artifact_id.hex()}'s existed beside "
                                    f"{existing.path}; only the refreshed objects' methods are recorded",
         }
-    methods = {
-        job.spec.id: {
-            "object": job.spec.id,
-            "parameters": job.parameters,
-            "sources": job.sources,
-            "method": job.method_name,
-            "method_parameters": job.method_parameters,
-            "format": job.spec.format,
-            "layout": job.spec.layout,
-            "shape": job.spec.shape,
-        }
-        for job in jobs
-    }
+    methods = {job.spec.id: method_record(job) for job in jobs}
     kept_methods = [methods.get(m["object"], m) for m in report["methods"]]
     report["methods"] = kept_methods + [m for i, m in methods.items() if i not in {k["object"] for k in kept_methods}]
     with ArtifactWriter(

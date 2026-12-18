@@ -446,11 +446,33 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   `pixtral` config carrying `params.json`'s `vision_encoder` (refused unless the patch merger, pre-projector norm,
   bias-free GELU-tanh adapter, 3 channels and 2 x 2 merge the design implements). Converted and verified on a tiny
   checkpoint.
-- Not built yet: the proposal head and the tekken frequency ranking it needs, the screens, the report hook, the
-  calibrated expert order (`route_trace`), §6.1's tokenizer and settings resources beyond `tekken.json`, `--refresh
-  mtp=`/`vision=`, `--rebuild-component`, and the Linux allowlist entries for the MXFP8 shapes.
-  - **In progress (2026-12-18, Claude):** `--screen-heads`, `--proposal`, `--rebuild-component mtp=`, `--refresh
-    mtp=`/`vision=` and the report hook for this family, in `tools/convert` and `tests/convert` (Python only).
+- **Drafting resources and component operations.**
+  - **Built (2026-12-18, Claude):** `--screen-heads`, `--proposal`, `--mtp-forms`, `--refresh` and
+    `--rebuild-component` for this family (`tools/convert/{screen,proposal,mistral5,rebuild,__main__}.py`).
+    - `--proposal` requires the `mtp` component (the head's only reader) and an explicit `--ranking` of the tekken
+      vocabulary; the default file counts Qwen's, so a real conversion waits for the measured ranking. A ranking row
+      now spans the LM head's rows, which is `vocab_size` in every family.
+    - `--screen-heads` stores both screens at width 3,072; the engine reads none until `screened_head_width` takes
+      3,072 (§9.9).
+    - `--mtp-forms projections=FORMAT,experts=FORMAT` sets the trial's forms in any conversion: projections `bf16`,
+      `q8_g32_fp16`, `q4_g64_fp16` or `q2_g64_fp16` (`grouped_absmax`); experts `bf16` (their exact MXFP4 values)
+      or Q4/Q2 with MSE scales. The artifact records its forms (provenance `mtp_forms`), and the verifier judges
+      each drafter matrix in its declared form (BF16 exactly). Each form converts and verifies on the tiny
+      checkpoint. Not offered yet: NVFP4 projections (the trial table's `nvfp4_mse` A16 row) need 128-row tiles,
+      which the tiny drafter lacks, and an NVFP4 decoder in the verifier; the published MXFP4 codes as a bank
+      would change the drafter's parameters, which a rebuild keeps.
+    - `--rebuild-component mtp=ARTIFACT` (not `mtp=FORMATS`: the formats come from `--mtp-forms`, the artifact is
+      the one whose other objects are kept) writes the recipe's directory with every kept object copied from
+      ARTIFACT and read back after publishing, and records the forms it holds. It refuses changed component records
+      or resources, kept parameters, bindings or Uses that differ (a Use whose input the drafter computes included),
+      and objects that mix kept and rebuilt parameters. A Q2-to-Q4 rebuild equals a direct conversion in Q4, object
+      for object.
+    - The report hook: a conversion method may return a report its `produce` fills
+      (`PreparedMethod.report`, `pipeline.method_record`), kept in its `methods` entry by convert, refresh and
+      rebuild. Each MXFP4 bank records `row_exponent_spread`, every expert's up and down matrix.
+  - **Still open:** the measured tekken ranking the proposal head needs, the calibrated expert order (`route_trace`),
+    §6.1's tokenizer and settings resources beyond `tekken.json`, and the Linux allowlist entries for the MXFP8
+    shapes.
 
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when
@@ -459,8 +481,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   ([tensor formats §3.9](tensor-formats.md#39-mxfp4_e2m1_g32_e8m0)). It holds an exact decoder (the FP64 oracle)
   and a validator: the even element sits in the low nibble, and scale words outside `[3, 246]` are refused. The
   converter refuses a row whose live scales span more than the exact A16 route's int128 bound (90, §9.8), rather
-  than trusting a sample. Recording each matrix's spread in the `.conversion.json` report needs a report hook for
-  conversion methods, which the pipeline does not have yet.
+  than trusting a sample. The `.conversion.json` report records each matrix's spread (the bank's
+  `row_exponent_spread`, built 2026-12-18).
 - **Expert records.** `mxfp4_expert_rg16_v1` ([storage layouts §9.2](storage-layouts.md#92-mxfp4_expert_rg16_v1),
   **built 2026-12-17**, Python and C++): the up matrix then the down matrix of an ungated expert, as 16-row groups of
   272 B units per 32-K block (256 B codes in NVFP4's quad order, 8 quads a unit, then 16 scale bytes). A record is
@@ -489,8 +511,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 - **`--refresh mtp=` / `vision=`.** These splice the MTP or vision objects alone, as for the 35B's refreshed MTP heads.
   `--refresh` stays a same-layout operation: `tools/convert/refresh.py:1-11, 165-199` requires every refreshed object
   to keep its id, format, layout and shape, and every parameter its binding and Uses.
-- **Component rebuild for format trials (new, `--rebuild-component mtp=FORMATS`).** This is a separately named
-  operation for the MTP trial (§9.12):
+- **Component rebuild for format trials (`--rebuild-component mtp=ARTIFACT --mtp-forms ...`, built 2026-12-18).**
+  This is a separately named operation for the MTP trial (§9.12):
   - it reconverts one component's objects in new formats and regenerates that component's directory entries,
     bindings, Uses and metadata;
   - it independently validates that the rebuilt component is compatible with the target (hidden size, vocabulary,

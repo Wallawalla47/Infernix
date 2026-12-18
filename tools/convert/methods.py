@@ -73,6 +73,9 @@ AUXILIARY_ROLES = {
 class PreparedMethod:
     produce: Callable[[TensorOutput], None]
     auxiliaries: Mapping[AuxiliaryKey, AuxiliaryValue] = field(default_factory=dict)
+    # What the method measures while producing its object, for its entry in the conversion report's ``methods``
+    # (pipeline.method_record): a dict ``produce`` fills with plain JSON values; None when it reports nothing.
+    report: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +107,8 @@ class PrepareRequest:
         if self.source.shape != tuple(shape):
             raise ValueError(f"source shape {self.source.shape} differs from {shape}")
 
-    def job(self, *, produce, auxiliaries=None) -> PreparedMethod:
-        return PreparedMethod(produce, {} if auxiliaries is None else dict(auxiliaries))
+    def job(self, *, produce, auxiliaries=None, report=None) -> PreparedMethod:
+        return PreparedMethod(produce, {} if auxiliaries is None else dict(auxiliaries), report)
 
     def values(self, begin: int, end: int) -> torch.Tensor:
         """Read the ordered logical inputs as one C-order parent element sequence."""

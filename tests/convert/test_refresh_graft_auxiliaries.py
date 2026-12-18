@@ -12,6 +12,7 @@ from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec, binding_parts
 from tools.artifact.writer import ArtifactWriter
 from tools.convert.graft import Graft
+from tools.convert.methods import PreparedMethod
 from tools.convert.refresh import refresh
 
 BF16 = ("bf16", "contiguous_le_v1")
@@ -53,13 +54,9 @@ def _write(path: Path, *, text_binding: dict, mtp_binding: dict) -> None:
 def _refresh(existing: Artifact, output: Path) -> dict:
     """Refresh mtp with a stub recipe that converts w_mtp and re-prepares the divisors with new values."""
 
-    class Produce:
-        def produce(self, out):
-            out.write_bytes(0, NEW_WEIGHT)
-
     job = SimpleNamespace(
         spec=TensorSpec("w_mtp", (2, 2), *BF16),
-        prepared=Produce(),
+        prepared=PreparedMethod(lambda out: out.write_bytes(0, NEW_WEIGHT)),
         parameters=("mtp/w",),
         sources=(),
         method_name="stub",
@@ -199,12 +196,9 @@ def test_graft_remaps_a_sliced_auxiliary_and_keeps_its_range(tmp_path):
 
 
 def _refresh_with(existing: Artifact, output: Path, model, *, overrides=None, recipe=None) -> dict:
-    class Produce:
-        def produce(self, out):
-            out.write_bytes(0, NEW_WEIGHT)
-
     job = SimpleNamespace(
-        spec=TensorSpec("w_mtp", (2, 2), *BF16), prepared=Produce(), parameters=("mtp/w",), sources=(),
+        spec=TensorSpec("w_mtp", (2, 2), *BF16), prepared=PreparedMethod(lambda out: out.write_bytes(0, NEW_WEIGHT)),
+        parameters=("mtp/w",), sources=(),
         method_name="stub", method_parameters={},
     )
     prepared = SimpleNamespace(

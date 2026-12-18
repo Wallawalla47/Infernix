@@ -714,7 +714,9 @@ one file. Larger artifacts use an entry such as `models/my_qwen.ninfer` plus
 entry path to Infernix and keep all its recorded parts together. `--max-file-bytes` changes the limit.
 
 Conversion writes `models/my_qwen.ninfer.conversion.json` alongside the artifact, recording sources,
-methods, formats, component configs, files and timing. Existing output files are not overwritten. The
+methods, formats, component configs, files and timing. A method that measures what it converts adds that to
+its `methods` entry as `report` (an MXFP4 expert bank: each expert matrix's scale spread), and a refresh
+keeps the entries of the objects it copies. Existing output files are not overwritten. The
 report is staged under a name of its own before the artifact is published, and a file already beside the
 artifact is never touched; a Qwen4 artifact's n-gram volume is written just before its model is
 published, so a failed conversion leaves neither. `--ngram-out` must not name the model, its report or

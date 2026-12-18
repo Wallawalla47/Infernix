@@ -12,9 +12,11 @@ of ``hybrid_layer_pattern`` and its own inverse of every name.
   projections and the latent projections ``q8_g32_canonical_v1``; every other Use nothing.
 - The text component's config carries ``params.json`` and its tokenizer resource is ``tekken.json`` byte for byte;
   the components carry the reference's own names (owner decision O1).
-- The MTP drafter (``mtp``): its BF16 tensors bit for bit; its drafting forms (Q8 projections, Q2 experts) by format,
-  shape and decoded values within the format's error of each matrix's own source (so a swapped or misplaced expert
-  fails); A16-only Uses, and its Use on the trunk's head. The report gives the largest error per format.
+- The MTP drafter (``mtp``): its BF16 tensors bit for bit; its drafting forms (those the artifact records as
+  ``mtp_forms``, else Q8 projections and Q2 experts; a scaled projection's values are its words times their scales)
+  by format, shape and decoded values within the format's error of each matrix's own values (so a swapped or
+  misplaced expert, or a missing scale, fails); A16-only Uses, and its Use on the trunk's head. The report gives the
+  largest error per format.
 - The Pixtral tower (``vision``): every tensor bit for bit, the patch convolution as its [hidden, 3 x 14 x 14]
   matrix, and a config carrying ``params.json``'s ``vision_encoder``.
 
@@ -227,7 +229,20 @@ def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, 
 # A drafting form's decoded values against its own source, as ||decoded - source||_F / ||source||_F: a Q8 g32 absmax
 # matrix is far inside 2 %, a Q2 g64 MSE matrix inside 75 % (about 0.4 on Gaussian or MXFP4 values); another matrix's
 # rows (a swapped, misplaced or transposed source) give about 1.4.
-_DRAFT_ERROR = {_MTP_PROJECTIONS: 0.02, _MTP_EXPERTS: 0.75}
+# A Q4 g64 matrix lands near 0.1 on Gaussian values; BF16 holds every drafter value exactly (an MXFP4 value, or a
+# BF16 word times a power of two), so its bound is equality.
+_DRAFT_ERROR = {"bf16": 0.0, "q8_g32_fp16": 0.02, "q4_g64_fp16": 0.4, "q2_g64_fp16": 0.75}
+# The forms the pre-upload trial may store each part in (design §9.12); the artifact records its own (provenance
+# ``mtp_forms``), and an artifact without that record holds the starting forms.
+_DRAFT_FORMS = {"projections": ("bf16", "q8_g32_fp16", "q4_g64_fp16", "q2_g64_fp16"),
+                "experts": ("bf16", "q4_g64_fp16", "q2_g64_fp16")}
+
+
+def _declared_forms(directory) -> dict[str, str]:
+    forms = directory.provenance.get("mtp_forms", {"projections": _MTP_PROJECTIONS, "experts": _MTP_EXPERTS})
+    if set(forms) != set(_DRAFT_FORMS) or any(forms[part] not in _DRAFT_FORMS[part] for part in _DRAFT_FORMS):
+        raise AssertionError(f"the artifact records MTP forms {forms}; a drafter's are one of {_DRAFT_FORMS}")
+    return forms
 _NEAR_DEAD = 2.0 ** -40  # RMS below which a matrix's error is not judged (its groups take the 2^-24 rescue scale)
 
 
@@ -244,17 +259,21 @@ class _Payloads:
         first, last = part.get("range", (0, prod(obj.shape)))
         if first % k or last % k or obj.shape[-1] != k:
             raise AssertionError(f"{obj.id}: a drafting part is not whole rows of K {k}")
+        if obj.format == "bf16":
+            words = np.frombuffer(self.words[obj.id], dtype=np.int16, count=last - first, offset=2 * first).copy()
+            return torch.from_numpy(words).view(torch.bfloat16).reshape(-1, k).to(torch.float32)
         geometry = row_split_geometry(obj.format, obj.shape)
         planes = split_row_planes(self.words[obj.id], geometry, first // k, (last - first) // k)
         return dequantize_row_split(planes, obj.format, ((last - first) // k, k), dtype=torch.float32)
 
 
 def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, source: str,
-                          payloads: _Payloads, errors: dict) -> None:
-    """An MTP matrix stored in its drafting form: the format the design gives it, the matrix's logical shape, and its
-    decoded values within the format's error of its own source (the checkpoint's BF16 words, or an expert's exact
-    MXFP4 values), so a same-shape swap or a wrong source object fails."""
-    expected = _MTP_EXPERTS if name.startswith("mtp/moe/experts/") else _MTP_PROJECTIONS
+                          payloads: _Payloads, errors: dict, forms: dict[str, str]) -> None:
+    """An MTP matrix stored in its drafting form: the form the artifact declares for its part, the matrix's logical
+    shape, and its decoded values within the format's error of its own values (the checkpoint's BF16 words, times
+    their blocks' scales for a scaled matrix, or an expert's exact MXFP4 values), so a same-shape swap, a wrong source
+    object or a missing scale fails."""
+    expected = forms["experts" if name.startswith("mtp/moe/experts/") else "projections"]
     formats = {artifact.object(p["object"]).format for p in binding.get("parts", [binding])}
     if formats != {expected}:
         raise AssertionError(f"{name}: stored as {sorted(formats)}; its drafting form is {expected}")
@@ -364,7 +383,8 @@ def verify(model: Path, artifact_path: Path) -> dict:
             # Every MTP matrix (rank 2: the projections, all but the BF16 two) and expert is stored in a drafting form.
             if name.startswith("mtp/") and name not in _MTP_BF16 and (
                     name.startswith("mtp/moe/experts/") or len(ck.info(source)["shape"]) == 2):
-                _verify_drafting_form(artifact, name, binding, ck, source, payloads, draft_errors)
+                _verify_drafting_form(artifact, name, binding, ck, source, payloads, draft_errors,
+                                      _declared_forms(directory))
                 counts["mtp_drafting"] = counts.get("mtp_drafting", 0) + 1
                 continue
             info = ck.info(source)

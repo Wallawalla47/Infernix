@@ -1,4 +1,4 @@
-"""The 2-bit screens of a Qwen4 artifact's heads (``--screen-heads``): Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+"""The 2-bit screens of an artifact's heads (``--screen-heads``): Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5.
 
 A screened head (include/infernix/ops/screened_head.h) scores every row of a head from its 2-bit copy
 and computes only the near-best rows with the head itself. Two copies, both ``q2_g64_fp16`` in
@@ -12,6 +12,10 @@ or ``--override`` replaces it; ``Recipe.effective_source``):
   shortlist of ``--proposal``), read by the MTP drafter's screened draft head (131,072 x 2,560,
   94.4 MB). Each row is quantized alone, so (with the default proposal source) these are the same bytes as those rows of the LM head's
   copy; a copy of their own keeps the draft screen one contiguous read of only the rows it drafts from.
+
+Mistral 5's heads are 262,144 x 3,072 and, with ``--proposal``, 131,072 x 3,072 (design §6.1: ~226 MB and ~113 MB).
+The engine's screen kernels do not take width 3,072 yet (ops::screened_head_width, design §9.9), so until they do an
+engine binds neither copy.
 
 They are extra parameters outside the logical model, added after every other parameter: the existing
 tensors keep their bytes and their order, and an engine binds a copy only for the path that reads it.
@@ -34,11 +38,12 @@ def add_screen_heads(recipe: Recipe) -> None:
     proposal head."""
 
     model = recipe.model
-    # The engine's screen kernels are built at 2,560 and 2,048 (ops::screened_head_width): Flash-Next's heads
-    # (Qwen4ExpForCausalLM) and Qwen4-35B-A3B's (Qwen4MoeForCausalLM).
-    if model.config.get("architectures") not in (["Qwen4ExpForCausalLM"], ["Qwen4MoeForCausalLM"]):
-        raise ValueError("--screen-heads screens a Qwen4 artifact's heads (Qwen4ExpForCausalLM or "
-                         "Qwen4MoeForCausalLM)")
+    # The heads whose screens an engine reads or will read: Flash-Next's (Qwen4ExpForCausalLM, 2,560 wide),
+    # Qwen4-35B-A3B's (Qwen4MoeForCausalLM, 2,048) and Mistral 5's (MistralLarge5ForCausalLM, 3,072; module docstring).
+    if model.config.get("architectures") not in (["Qwen4ExpForCausalLM"], ["Qwen4MoeForCausalLM"],
+                                                 ["MistralLarge5ForCausalLM"]):
+        raise ValueError("--screen-heads screens a Qwen4 or Mistral 5 artifact's heads (Qwen4ExpForCausalLM, "
+                         "Qwen4MoeForCausalLM or MistralLarge5ForCausalLM)")
     if OUTPUT_HEAD in model.parameters or PROPOSAL_HEAD in model.parameters:
         raise ValueError("the head screens are already configured")
     head = model.parameters.get("text/output_head")

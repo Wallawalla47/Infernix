@@ -127,6 +127,25 @@ class _BufferedObjectWriter:
         return self._data
 
 
+def method_record(job: WeightJob) -> dict:
+    """A weight job's entry in a conversion report's ``methods``. A method that reports (``PreparedMethod.report``)
+    fills its dict while it produces the object, so the entry, made before production, is complete once the object
+    is written, before the report is staged; a refresh or rebuild carries a kept object's entry, its report too."""
+    record = {
+        "object": job.spec.id,
+        "parameters": job.parameters,
+        "sources": job.sources,
+        "method": job.method_name,
+        "method_parameters": job.method_parameters,
+        "format": job.spec.format,
+        "layout": job.spec.layout,
+        "shape": job.spec.shape,
+    }
+    if job.prepared.report is not None:
+        record["report"] = job.prepared.report
+    return record
+
+
 def _produce_buffered(job, obj):
     sink = _BufferedObjectWriter(obj)
     job.prepared.produce(TensorOutput(sink, job.spec.id))
@@ -226,19 +245,7 @@ def convert(
         "uses": len(prepared.uses),
         "objects": len(specs),
         "formats": dict(Counter(job.spec.format for job in prepared.weights)),
-        "methods": [
-            {
-                "object": job.spec.id,
-                "parameters": job.parameters,
-                "sources": job.sources,
-                "method": job.method_name,
-                "method_parameters": job.method_parameters,
-                "format": job.spec.format,
-                "layout": job.spec.layout,
-                "shape": job.spec.shape,
-            }
-            for job in prepared.weights
-        ],
+        "methods": [method_record(job) for job in prepared.weights],
         "grafts": graft_reports,
     }
     json.dumps(report, allow_nan=False, default=_json_default)

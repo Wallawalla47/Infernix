@@ -26,7 +26,7 @@ from tools.artifact.codecs.mxfp4_expert import (
 )
 from tools.artifact.layouts import mxfp4_expert_geometry
 
-from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod, grouped_absmax, grouped_mse
+from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod, cast_direct, grouped_absmax, grouped_mse
 from .model import Model, Parameter
 from .sources.logical import LogicalSource
 from .sources.safetensors import SafetensorsSource, tensor_source
@@ -436,7 +436,9 @@ class Mxfp4ExpertBank:
 
 def import_mxfp4_bank(request: PrepareRequest) -> PreparedMethod:
     """Write one MoE's MXFP4 experts bit-exactly in ``mxfp4_expert_rg16_v1``, refusing scale words outside
-    [3, 246] and a row spread the exact A16 route cannot hold (design §6.2, §9.8)."""
+    [3, 246] and a row spread the exact A16 route cannot hold (design §6.2, §9.8). Its report records each matrix's
+    spread (``row_exponent_spread``: the widest row's binades between its live blocks' scales), expert by expert, as
+    ``{"row_exponent_spread": {"up": [...], "down": [...]}}``."""
 
     if request.target.format != "mxfp4_e2m1_g32_e8m0" or request.target.layout != "mxfp4_expert_rg16_v1":
         raise ValueError("import_mxfp4_bank requires mxfp4_e2m1_g32_e8m0 in mxfp4_expert_rg16_v1")
@@ -449,8 +451,10 @@ def import_mxfp4_bank(request: PrepareRequest) -> PreparedMethod:
         raise ValueError("expert bank target shape differs from its source")
     e, h, i = source.shape
     geometry = mxfp4_expert_geometry("mxfp4_e2m1_g32_e8m0", source.shape)
+    report = {}
 
     def produce(output):
+        spreads = {"w1": [], "w2": []}
         for first in range(0, e, _EXPERT_CHUNK):
             count = min(_EXPERT_CHUNK, e - first)
             words = {"w1": [], "w2": []}
@@ -459,15 +463,16 @@ def import_mxfp4_bank(request: PrepareRequest) -> PreparedMethod:
                     codes, scales = source.words(expert, matrix)
                     label = f"{source.prefix}{expert}.{matrix}"
                     validate_mxfp4_words(codes, scales, label)
-                    require_row_spread(codes, scales, label)
+                    spreads[matrix].append(require_row_spread(codes, scales, label))
                     words[matrix].append((codes, scales))
             part = encode_mxfp4_expert_records(
                 torch.stack([c for c, _ in words["w1"]]), torch.stack([s for _, s in words["w1"]]),
                 torch.stack([c for c, _ in words["w2"]]), torch.stack([s for _, s in words["w2"]]),
                 (count, h, i))
             output.write_bytes(first * geometry.record_stride, part)
+        report["row_exponent_spread"] = {"up": spreads["w1"], "down": spreads["w2"]}
 
-    return request.job(produce=produce)
+    return request.job(produce=produce, report=report)
 
 
 # ---------------------------------------------------------------------------- the logical model
@@ -680,18 +685,43 @@ def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
 # head weights (design §6.1).
 _MTP_BF16 = ("mtp/moe/router", "mtp/attention/indexer/weights")
 MTP_PROJECTIONS, MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
+# The forms the pre-upload trial (§9.12) may store, each with its method: BF16 is the projections' acceptance ceiling
+# and the experts' exact control (an MXFP4 value is a BF16 value); re-quantized experts take MSE-chosen group scales.
+# The published MXFP4 expert codes themselves are a bank, not these per-expert matrices, and are not offered here; nor
+# are NVFP4 projections yet (their 128-row tiles need a larger test drafter, and the verifier an NVFP4 decoder).
+MTP_PROJECTION_FORMS = {"bf16": cast_direct, "q8_g32_fp16": grouped_absmax, "q4_g64_fp16": grouped_absmax,
+                        "q2_g64_fp16": grouped_absmax}
+MTP_EXPERT_FORMS = {"bf16": cast_direct, "q4_g64_fp16": grouped_mse, "q2_g64_fp16": grouped_mse}
+
+
+def parse_mtp_forms(text: str) -> dict[str, str]:
+    """``--mtp-forms projections=FORMAT,experts=FORMAT`` (a part it omits keeps its starting form) as assign_mtp's
+    keywords."""
+    allowed = {"projections": MTP_PROJECTION_FORMS, "experts": MTP_EXPERT_FORMS}
+    forms = {"projections": MTP_PROJECTIONS, "experts": MTP_EXPERTS}
+    named = set()
+    for item in text.split(","):
+        part, separator, form = item.partition("=")
+        if not separator or part not in allowed or form not in allowed[part] or part in named:
+            raise ValueError(f"--mtp-forms takes projections=FORMAT and experts=FORMAT once each (projections "
+                             f"{', '.join(MTP_PROJECTION_FORMS)}; experts {', '.join(MTP_EXPERT_FORMS)}), not {item!r}")
+        named.add(part)
+        forms[part] = form
+    return forms
 
 
 def assign_mtp(model: Model, recipe, *, projections: str = MTP_PROJECTIONS, experts: str = MTP_EXPERTS) -> None:
     """The MTP drafter's drafting forms (design §6.1, §9.12; the owner's starting forms of 2026-12-17): its projections
-    ``projections`` (``grouped_absmax``) and its routed experts ``experts`` with MSE-chosen group scales
-    (``grouped_mse``) over their exact MXFP4 values, so the block is stored only in these forms. The drafter only
-    proposes tokens the main model verifies, so these forms change acceptance, never output; the pre-upload trial
-    (§9.12) chooses the published ones."""
+    ``projections`` (``grouped_absmax`` for the Q forms) and its routed experts ``experts`` from their exact MXFP4
+    values (``grouped_mse`` for the Q forms), so the block is stored only in these forms. The drafter only proposes
+    tokens the main model verifies, so these forms change acceptance, never output; the pre-upload trial (§9.12)
+    chooses the published ones (``--mtp-forms``, ``--rebuild-component mtp=``)."""
+    if projections not in MTP_PROJECTION_FORMS or experts not in MTP_EXPERT_FORMS:
+        raise ValueError(f"no MTP drafting form {projections!r} for projections or {experts!r} for experts")
     for name, parameter in model.parameters.items():
         if not name.startswith("mtp/") or not parameter.inputs or name in _MTP_BF16:
             continue
         if name.startswith("mtp/moe/experts/"):
-            recipe.assign(name, format=experts, method=grouped_mse)
+            recipe.assign(name, format=experts, method=MTP_EXPERT_FORMS[experts])
         else:
-            recipe.assign(name, format=projections, method=grouped_absmax)
+            recipe.assign(name, format=projections, method=MTP_PROJECTION_FORMS[projections])

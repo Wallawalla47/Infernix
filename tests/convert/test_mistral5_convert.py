@@ -1,7 +1,7 @@
 """Recipe mistral5_nano end to end on a tiny consolidated checkpoint (tools/convert/mistral5.py, python -m
 tools.convert): every stored word bound as the checkpoint holds it, the MXFP4 experts exact, each projection's Use
-declaring the design's load-time forms (§6.1-6.3) with the scaled matrices' BF16 scale planes, and the tokenizer
-resource."""
+declaring the design's load-time forms (§6.1-6.3) with the scaled matrices' BF16 scale planes, the tokenizer
+resource, and the drafting resources (the MTP's proposal head over a tekken ranking, the heads' 2-bit screens)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import json
 from math import prod
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -257,6 +258,236 @@ def test_the_mtp_converts_to_its_drafting_forms(tmp_path):
         # The drafter reads the trunk's head through its own Use, with the head's load form.
         head = {u["input"]: u.get("load_forms") for u in directory.uses if u["parameter"] == "text/output_head"}
         assert head == {"text/final_hidden": ["q8_g32_canonical_v1"], "mtp/final_hidden": ["q8_g32_canonical_v1"]}
+
+
+def _object(artifact: Artifact, name: str):
+    return artifact.object(artifact.directory.bindings[name]["object"])
+
+
+def test_the_proposal_head_and_the_screens_convert(tmp_path):
+    _checkpoint(tmp_path / "source")
+    # Token t counts (37 t) mod 64 (a permutation, so no ties): the shortlist is not the ids' order.
+    counts = [(37 * t) % 64 for t in range(64)]
+    ranking = tmp_path / "ranking.i64"
+    np.array([counts], dtype="<i8").tofile(ranking)
+    out = tmp_path / "tiny.infernix"
+    main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,mtp", "--proposal",
+          "--proposal-rows", "16", "--ranking", str(ranking), "--screen-heads", "--out", str(out), "--device", "cpu"])
+    # The tiny tekken's 8 specials forced in, then the 8 most frequent other tokens, all by count.
+    rest = sorted(range(8, 64), key=lambda t: -counts[t])[:8]
+    want = sorted([*range(8), *rest], key=lambda t: -counts[t])
+    with Artifact(out) as artifact:
+        directory = artifact.directory
+        ids = np.frombuffer(_bound(artifact, directory.bindings["proposal/token_ids"]), dtype="<i4").tolist()
+        assert ids == want
+        proposal = _object(artifact, "proposal/head")
+        assert (proposal.format, proposal.shape) == ("q4_g64_fp16", (16, 64))
+        assert directory.components["text"]["proposal"] == {"domain": "indexed", "rows": 16}
+        uses = {u["parameter"]: u["input"] for u in directory.uses if u["parameter"].startswith(("proposal/", "screen/"))}
+        assert uses == {"proposal/head": "mtp/final_hidden"}  # the drafter reads it; nothing computes a screen
+        screens = [_object(artifact, name) for name in ("screen/output_head", "screen/proposal_head")]
+        assert [(s.format, s.layout, s.shape) for s in screens] == [
+            ("q2_g64_fp16", "row_split_k128_v1", (64, 64)), ("q2_g64_fp16", "row_split_k128_v1", (16, 64))]
+        weights = [obj.id for obj in artifact.objects if obj.id.startswith("weight/")]
+        assert weights[-2:] == [s.id for s in screens]  # the last weight objects (the Uses' auxiliaries follow)
+
+
+@pytest.mark.parametrize(("components", "ranking", "message"), [
+    ("text", True, "MTP drafter"),
+    ("text,mtp", False, "tekken vocabulary"),
+])
+def test_a_proposal_without_its_drafter_or_with_qwens_ranking_is_refused(tmp_path, components, ranking, message):
+    _checkpoint(tmp_path / "source")
+    args = ["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", components,
+            "--proposal", "--out", str(tmp_path / "x.infernix"), "--device", "cpu"]
+    if ranking:
+        path = tmp_path / "ranking.i64"
+        np.arange(64, dtype="<i8").tofile(path)
+        args += ["--ranking", str(path)]
+    with pytest.raises(ValueError, match=message):
+        main(args)
+    assert not (tmp_path / "x.infernix").exists()
+
+
+@pytest.mark.parametrize(("component", "tensor", "parameter"), [
+    ("mtp", "mtp_layers.0.gate.weight", "mtp/moe/router"),
+    ("vision", "vision_language_adapter.w_in.weight", "vision/adapter/in"),
+])
+def test_a_refresh_converts_one_component_again_and_copies_the_rest(tmp_path, component, tensor, parameter):
+    _, out = _convert(tmp_path, components="text,mtp,vision")
+    _rewrite(tmp_path / "source", lambda t: _bump(t, tensor))
+    refreshed = tmp_path / "refreshed.infernix"
+    main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,mtp,vision",
+          "--refresh", f"{component}={out}", "--out", str(refreshed), "--device", "cpu"])
+    with Artifact(out) as old, Artifact(refreshed) as new:
+        owners: dict[str, set[str]] = {}
+        for name, binding in old.directory.bindings.items():
+            for part in binding.get("parts", [binding]):
+                owners.setdefault(part["object"], set()).add(name)
+        assert [o.id for o in new.objects] == [o.id for o in old.objects]
+        changed = [o.id for o in old.objects if old.read_object(o.id) != new.read_object(o.id)]
+        assert changed and all(name.startswith(component + "/") for o in changed for name in owners[o])
+        assert any(parameter in owners[o] for o in changed)
+        assert new.directory.bindings == old.directory.bindings and new.directory.uses == old.directory.uses
+    # A kept bank keeps its report entry.
+    prefix = _first_bank()
+    assert _bank_record(_report(refreshed), prefix) == _bank_record(_report(out), prefix)
+
+
+def _report(out: Path) -> dict:
+    return json.loads(Path(str(out) + ".conversion.json").read_text(encoding="utf-8"))
+
+
+def _bank_record(report: dict, prefix: str) -> dict:
+    (entry,) = [m for m in report["methods"] if m["sources"] and m["sources"][0].endswith(prefix + "*")]
+    return entry["report"]["row_exponent_spread"]
+
+
+def _first_bank() -> str:
+    return f"layers.{next(b.ffn_position for b in validate_params(_params()) if b.ffn == 'moe')}.experts."
+
+
+def _known_spreads(tensors):
+    # The first text bank: expert 1's up matrix spans 5 binades and its down matrix 7; expert 2's matrices span none,
+    # its one outlying scale (200) in a block whose codes are all zero (a dead block, which no row's sums read).
+    prefix = _first_bank()
+    for expert, matrix, base, outlier in ((1, "w1", 120, (0, 0, 125)), (1, "w2", 120, (2, 1, 127)),
+                                          (2, "w1", 118, None), (2, "w2", 118, None)):
+        codes = tensors[f"{prefix}{expert}.{matrix}.weight"]
+        scales = tensors[f"{prefix}{expert}.{matrix}.weight_scale"]
+        codes.fill_(0x11)
+        scales.fill_(base)
+        if outlier is not None:
+            scales[outlier[0], outlier[1]] = outlier[2]
+    dead = tensors[f"{prefix}2.w1.weight"]
+    dead[0, :16] = 0
+    tensors[f"{prefix}2.w1.weight_scale"][0, 0] = 200
+    return prefix
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_the_report_records_each_expert_matrix_spread(tmp_path, workers):
+    prefixes = []
+    _checkpoint(tmp_path / "source", scale=lambda t: prefixes.append(_known_spreads(t)))
+    out = tmp_path / "tiny.infernix"
+    _main(tmp_path, out, "--workers", str(workers), components="text")
+    record = _bank_record(_report(out), prefixes[0])
+    e = expert_shape(_params())[0]
+    assert len(record["up"]) == len(record["down"]) == e
+    assert all(type(v) is int for v in record["up"] + record["down"])
+    assert (record["up"][1], record["down"][1], record["up"][2], record["down"][2]) == (5, 7, 0, 0)
+
+
+def _main(tmp_path, out, *extra, components="text,mtp,vision", recipe="mistral5_nano"):
+    main(["--model", str(tmp_path / "source"), "--recipe", recipe, "--components", components, "--out", str(out),
+          "--device", "cpu", *extra])
+
+
+def test_a_component_rebuild_changes_the_mtp_forms_alone(tmp_path):
+    # Gate 1 (design §6.2): a cross-format rebuild, Q2 to Q4 experts and Q8 to Q4 projections.
+    _checkpoint(tmp_path / "source")
+    start, rebuilt, direct = (tmp_path / f"{n}.infernix" for n in ("start", "rebuilt", "direct"))
+    _main(tmp_path, start)
+    forms = "projections=q4_g64_fp16,experts=q4_g64_fp16"
+    _main(tmp_path, rebuilt, "--mtp-forms", forms, "--rebuild-component", f"mtp={start}")
+    _main(tmp_path, direct, "--mtp-forms", forms)
+    with Artifact(start) as old, Artifact(rebuilt) as new, Artifact(direct) as full:
+        # What a full conversion in the new forms writes, object for object, apart from the provenance.
+        assert [(o.id, o.format, o.layout, tuple(o.shape)) for o in new.objects if o.kind == "tensor"] == \
+               [(o.id, o.format, o.layout, tuple(o.shape)) for o in full.objects if o.kind == "tensor"]
+        assert all(new.read_object(o.id) == full.read_object(o.id) for o in full.objects)
+        assert new.directory.bindings == full.directory.bindings and new.directory.uses == full.directory.uses
+        assert new.directory.provenance["rebuilt"][0]["component"] == "mtp"
+        # Every kept parameter's bytes are the start artifact's; every rebuilt matrix took the new form.
+        for name, binding in old.directory.bindings.items():
+            if not name.startswith("mtp/"):
+                assert _bound(new, new.directory.bindings[name]) == _bound(old, binding), name
+        mtp = {name: {new.object(p["object"]).format for p in binding.get("parts", [binding])}.pop()
+               for name, binding in new.directory.bindings.items() if name.startswith("mtp/")}
+        assert mtp["mtp/stem"] == "q4_g64_fp16" and mtp["mtp/moe/experts/3/down"] == "q4_g64_fp16"
+        assert mtp["mtp/moe/router"] == "bf16"
+    # The kept text bank keeps its report entry, and the variant records the forms it holds.
+    report = _report(rebuilt)
+    assert _bank_record(report, _first_bank()) == _bank_record(_report(start), _first_bank())
+    assert report["provenance"]["mtp_forms"] == {"projections": "q4_g64_fp16", "experts": "q4_g64_fp16"}
+    assert _report(start)["provenance"]["mtp_forms"] == {"projections": "q8_g32_fp16", "experts": "q2_g64_fp16"}
+
+
+def test_the_bf16_mtp_forms_are_the_drafters_exact_values(tmp_path):
+    # An expert's exact MXFP4 values, and a scaled projection's words times their blocks' scales (the values the
+    # reference multiplies by; each product is a BF16 value, so the BF16 form holds it exactly).
+    tensors = _checkpoint(tmp_path / "source")
+    out = tmp_path / "control.infernix"
+    _main(tmp_path, out, "--mtp-forms", "projections=bf16,experts=bf16", components="text,mtp")
+    params = _params()
+    e, h, i = expert_shape(params)
+    stem = next(entry for entry in mtp_entries(params)[0] if entry.name == "mtp/stem")
+    assert stem.qscale is not None
+    scaled = (tensors[stem.tensor].double() * tensors[stem.qscale].double().repeat_interleave(32, dim=1))
+    assert not torch.equal(scaled, tensors[stem.tensor].double())
+    with SafetensorsSource(str(tmp_path / "source")) as store, Artifact(out) as artifact:
+        exact = mxfp4_matrix_values(store, "mtp_layers.0.experts.2.w2.", (h, i)).values().to(torch.bfloat16)
+        assert _bound(artifact, artifact.directory.bindings["mtp/moe/experts/2/down"]) == _words(exact)
+        assert torch.equal(scaled.to(torch.bfloat16).double(), scaled)
+        assert _bound(artifact, artifact.directory.bindings["mtp/stem"]) == _words(scaled.to(torch.bfloat16))
+
+
+def _changed_use_recipe(tmp_path, parameter, source_input):
+    recipe = tmp_path / "changed_use.py"
+    recipe.write_text(
+        "from tools.convert.official_recipes import mistral5_nano\n\n\n"
+        "def recipe(model, recipe, sources):\n"
+        "    mistral5_nano(model, recipe, sources)\n"
+        f"    recipe.use({parameter!r}, {source_input!r}, activation_policy='AllowA8')\n",
+        encoding="utf-8")
+    return f"{recipe}:recipe"
+
+
+@pytest.mark.parametrize(("extra", "recipe", "message"), [
+    # Gate 3: a retained Use that would change (the artifact's vision adapter Use differs from the recipe's now).
+    ([], ("vision/adapter/in", "vision/merger_output"), "kept Use would change"),
+    # Kept parameters the artifact does not hold: screens it was converted without.
+    (["--screen-heads"], None, "binds no such parameter"),
+    # A kept object in a new form: rebuilding text while the MTP forms change.
+    (["--rebuild-component", "text={start}"], None, "not the artifact's object"),
+])
+def test_a_rebuild_that_would_change_what_it_keeps_is_refused(tmp_path, extra, recipe, message):
+    _checkpoint(tmp_path / "source")
+    start, out = tmp_path / "start.infernix", tmp_path / "out.infernix"
+    _main(tmp_path, start, recipe=_changed_use_recipe(tmp_path, *recipe) if recipe else "mistral5_nano")
+    extra = [a.replace("{start}", str(start)) for a in extra]
+    if "--rebuild-component" not in extra:
+        extra += ["--rebuild-component", f"mtp={start}"]
+    with pytest.raises(ValueError, match=message):
+        _main(tmp_path, out, "--mtp-forms", "experts=q4_g64_fp16", *extra)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("projections", "experts"), [
+    ("bf16", "bf16"), ("q8_g32_fp16", "q4_g64_fp16"), ("q4_g64_fp16", "q2_g64_fp16"), ("q2_g64_fp16", "q2_g64_fp16"),
+])
+def test_every_offered_mtp_form_converts_and_verifies(tmp_path, projections, experts):
+    from tools.convert.verify_mistral5 import verify
+
+    _checkpoint(tmp_path / "source")
+    out = tmp_path / "variant.infernix"
+    _main(tmp_path, out, "--mtp-forms", f"projections={projections},experts={experts}", components="text,mtp")
+    result = verify(tmp_path / "source", out)
+    assert set(result["unconverted"]) == {"vision"} and result["mtp_drafting"] > 0
+    with Artifact(out) as artifact:
+        assert artifact.directory.provenance["mtp_forms"] == {"projections": projections, "experts": experts}
+        bindings = artifact.directory.bindings
+        formats = {name: {artifact.object(p["object"]).format for p in bindings[name].get("parts", [bindings[name]])}
+                   for name in ("mtp/stem", "mtp/moe/experts/0/up")}
+        assert formats == {"mtp/stem": {projections}, "mtp/moe/experts/0/up": {experts}}
+
+
+@pytest.mark.parametrize("forms", ["experts=mxfp4", "projections=nvfp4", "projections=q8_g32_fp16,projections=bf16",
+                                   "experts", "heads=bf16"])
+def test_unknown_or_repeated_mtp_forms_are_refused(tmp_path, forms):
+    _checkpoint(tmp_path / "source")
+    with pytest.raises(ValueError, match="--mtp-forms"):
+        _main(tmp_path, tmp_path / "x.infernix", "--mtp-forms", forms, components="text,mtp")
 
 
 def test_the_verifier_judges_the_drafter_against_its_scaled_values(tmp_path):

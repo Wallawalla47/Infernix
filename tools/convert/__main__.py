@@ -15,6 +15,7 @@ from tools.artifact.reader import Artifact
 from .graft import Graft
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
+from .rebuild import rebuild_component
 from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
 from . import dspine, inkling2_loop, mistral5, qwen4
@@ -170,6 +171,19 @@ def main(argv=None):
         "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with",
     )
     parser.add_argument(
+        "--rebuild-component",
+        metavar="COMPONENT=ARTIFACT",
+        help="Mistral 5: convert this component again in the formats the recipe and options now give it (--mtp-forms) "
+        "and copy every other object of ARTIFACT byte for byte, verified (tools/convert/rebuild.py); give the "
+        "recipe and other options ARTIFACT was converted with",
+    )
+    parser.add_argument(
+        "--mtp-forms",
+        metavar="projections=FORMAT,experts=FORMAT",
+        help="Mistral 5: the MTP drafter's drafting forms (default projections=q8_g32_fp16,experts=q2_g64_fp16; "
+        "projections bf16, q8_g32_fp16, q4_g64_fp16 or q2_g64_fp16; experts bf16, q4_g64_fp16 or q2_g64_fp16)",
+    )
+    parser.add_argument(
         "--resource",
         action="append",
         default=[],
@@ -191,7 +205,7 @@ def main(argv=None):
     parser.add_argument(
         "--screen-heads",
         action="store_true",
-        help="Qwen4: add 2-bit screens (q2_g64_fp16) of the LM head and, with --proposal, of the "
+        help="Qwen4 and Mistral 5: add 2-bit screens (q2_g64_fp16) of the LM head and, with --proposal, of the "
         "proposal head, for the screened heads (tools/convert/screen.py); the artifact's last objects",
     )
     parser.add_argument("--name", help="public instance name saved in metadata")
@@ -259,6 +273,13 @@ def main(argv=None):
             raise ValueError("--refresh converts components that --components also names")
         if graft_paths or args.ngram_out is not None:
             raise ValueError("--refresh copies the artifact's grafts and n-gram binding; give no --graft or --ngram-out")
+    rebuilt = None
+    if args.rebuild_component is not None:
+        rebuilt, separator, rebuild_path = args.rebuild_component.partition("=")
+        if not separator or not rebuilt or not rebuild_path or "," in rebuilt:
+            raise ValueError("--rebuild-component requires COMPONENT=ARTIFACT (one component)")
+        if rebuilt not in components or refreshed:
+            raise ValueError("--rebuild-component rebuilds a component --components also names, without --refresh")
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         if inkling2_loop.is_inkling2_loop(base.config):
@@ -277,14 +298,27 @@ def main(argv=None):
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         is_qwen4 = qwen4.is_qwen4(base.config)
         # Mistral 5 (a consolidated Mistral checkpoint: params.json, tekken.json) converts its text component with its
-        # MTP drafter and vision tower so far: no companion, GGUF, graft, proposal, screen, n-gram or resource options.
+        # MTP drafter and vision tower, the drafter's proposal head and the heads' screens, or refreshes components of
+        # an artifact so converted: no companion, GGUF, graft, n-gram or resource options.
         model_root = Path(args.model) if Path(args.model).is_dir() else Path(args.model).parent
         is_mistral5 = mistral5.is_mistral5(model_root)
         if is_mistral5 and ("text" not in components or not set(components) <= set(mistral5.COMPONENTS) or
-                            graft_paths or args.gguf or args.mmproj or args.proposal or args.screen_heads or
-                            args.ngram_out or args.ngram_reuse or overrides or refreshed):
-            raise ValueError("a Mistral 5 checkpoint converts --components text[,mtp][,vision] and no other options "
+                            graft_paths or args.gguf or args.mmproj or args.ngram_out or args.ngram_reuse or
+                            overrides):
+            raise ValueError("a Mistral 5 checkpoint converts --components text[,mtp][,vision] with --proposal, "
+                             "--screen-heads, --mtp-forms, --refresh and --rebuild-component and no other options "
                              "so far")
+        if (args.mtp_forms is not None or rebuilt is not None) and not is_mistral5:
+            raise ValueError("--mtp-forms and --rebuild-component apply to a Mistral 5 checkpoint")
+        if args.mtp_forms is not None and "mtp" not in components:
+            raise ValueError("--mtp-forms sets the forms of the mtp component, which --components must name")
+        if is_mistral5 and args.proposal:
+            # The MTP drafter is the head's only reader, and the default ranking counts Qwen's vocabulary.
+            if "mtp" not in components:
+                raise ValueError("Mistral 5's proposal head serves its MTP drafter: convert --components text,mtp")
+            if args.ranking.resolve() == DEFAULT_RANKING.resolve():
+                raise ValueError("Mistral 5's proposal head needs a ranking of the tekken vocabulary (--ranking); "
+                                 "the default counts Qwen's")
         companion = "text" not in components and components != ("dspine",)
         if graft_paths and (is_qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
@@ -408,6 +442,14 @@ def main(argv=None):
                 )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
+        # A Mistral 5 drafter's forms are recorded whether chosen or the starting ones, so a trial variant says what it
+        # holds (the recipe assigns the starting forms; --mtp-forms replaces them).
+        mtp_forms = None
+        if is_mistral5 and "mtp" in components:
+            mtp_forms = {"projections": mistral5.MTP_PROJECTIONS, "experts": mistral5.MTP_EXPERTS}
+            if args.mtp_forms is not None:
+                mtp_forms = mistral5.parse_mtp_forms(args.mtp_forms)
+                mistral5.assign_mtp(model, recipe, **mtp_forms)
         if args.proposal:
             add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
         if args.token_rank:
@@ -416,8 +458,9 @@ def main(argv=None):
             add_token_rank(recipe, args.token_rank)
         if args.screen_heads:
             # After every other parameter: the copies are the artifact's last objects.
-            if not is_qwen4 or gguf_store is not None:
-                raise ValueError("--screen-heads screens a Qwen4 artifact converted from its checkpoint (not --gguf)")
+            if not (is_qwen4 or is_mistral5) or gguf_store is not None:
+                raise ValueError("--screen-heads screens a Qwen4 or Mistral 5 artifact converted from its checkpoint "
+                                 "(not --gguf)")
             add_screen_heads(recipe)
         if args.override:
             _function(args.override)(model, recipe, sources)
@@ -448,8 +491,28 @@ def main(argv=None):
             provenance["token_rank"] = args.token_rank.name
         if args.screen_heads:
             provenance["screen_heads"] = {"format": "q2_g64_fp16", "method": "grouped_mse_norm"}
+        if mtp_forms is not None:
+            provenance["mtp_forms"] = mtp_forms
         if grafts:
             provenance["grafts"] = {graft.component: graft.provenance() for graft in grafts}
+        if rebuilt is not None:
+            existing = stack.enter_context(Artifact(rebuild_path))
+            report = rebuild_component(
+                model,
+                recipe,
+                existing,
+                args.out,
+                component=rebuilt,
+                sources=sources.provenance(),
+                device=args.device,
+                rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=progress,
+                provenance_updates={"mtp_forms": mtp_forms} if rebuilt == "mtp" else None,
+            )
+            print(f"wrote {args.out}: {rebuilt} rebuilt from {rebuild_path} ({len(report['rebuild']['objects'])} "
+                  f"objects: {report['rebuild']['formats']}), {report['rebuild']['seconds']:.1f}s", flush=True)
+            return
         if refreshed:
             existing = stack.enter_context(Artifact(refresh_path))
             report = refresh(
