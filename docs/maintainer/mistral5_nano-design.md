@@ -817,6 +817,29 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   with prefix reuse off. Require identical token IDs, acceptance
   and termination. Report TTFT, prefill, decode and total time
   including startup before deciding the default.
+- **Built (2026-12-18, Codex)** — `77bf87768`, `3c17e0217`, claim
+  `b03a136f6`. `tools/expert_cache_replay/collect_traces.py`
+  `--mistral5` sends high or low effort instead of asking Nano
+  to disable reasoning. Set top-k 20 explicitly for **both** arms
+  so sampled MTP runs on the bounded sampler. This is separate
+  from the uncovered full-domain preset (§15). Windows venv
+  `python.exe -m py_compile tools/expert_cache_replay/collect_traces.py tests/test_expert_cache_calibrated_order.py`
+  and `python.exe -B -m pytest -q tests/test_expert_cache_calibrated_order.py`
+  passed before and after specifying top-k (20/20 twice). Preserved
+  fixture contents, budgets and domains. DFlash2 arm refused.
+  RTX 5090 Release using the Pixtral activation test build.
+  ```powershell
+  $py='E:\Infernix\.local\venv311-cuda\Scripts\python.exe'
+  $data='E:\Infernix\.local\nemochonk\codex-score-1218\calibration-1'
+  $model='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+  & $py -B -m tools.expert_cache_replay.collect_traces --mistral5 --serve "$PWD\build-windows\apps\Release\infernix-serve.exe" --artifact $model --out $data --max-new 256 --port 18884 --serve-flags "--kv-capacity auto --no-prefix-reuse --default-thinking-budget 48"
+  & $py -B -m tools.expert_cache_replay.calibrated_order --plain "$data\plain.bin" --mtp "$data\mtp.bin" --expect 28,512,10 --max-columns 64 --weights 0.5,0.5,0 --out src/models/mistral5/program/calibrated_order.inc --json "$data\order.json"
+  ```
+  Passed. Each arm 18 requests + 2 excluded warmups, 7 domains,
+  seed 1000+i, INT8 KV, 1 lane, expert state off. Plain 4238
+  counted rounds and columns, MTP K1 2580 rounds and 5120 columns.
+  Average per-layer top-quarter share 61.5% on these task-weighted
+  traces. This measures concentration only.
 - **Drafting resources** (§6.1), written at conversion with `--components text,vision,mtp --proposal --screen-heads`
   as the Qwen4 published conversions are:
   - the MTP block re-quantized for drafting, in the forms the pre-upload trial chooses (§9.12). The starting forms
