@@ -4235,6 +4235,38 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   no-cut and partial cases with eager and captured targets. Keep the
   existing combined graph when the cut is disabled.
 
+- **Built (2026-12-18, Codex)** — `a0455af36`. Explicit single
+  request MTP min-p with a greedy proposal and independent target
+  sampling. One FP32 probability, reduction workspace and one host
+  synchronization per attempted proposal when enabled. Cut before
+  the first failure. Verify only the remaining width, or call plain
+  decode when empty. Zero retains the combined graph. Multi-row
+  calls retain the fixed depth. No automatic confidence policy.
+  - Files `src/models/mistral5/program/{program.h,chain.cpp,
+    generation.cpp,score.cpp}`, `src/runtime/{contract/option_table,
+    engine/mistral5_instance}.cpp`, `tests/{fixtures/option_matrix.golden.txt,
+    test_launcher.cpp,ops/test_argmax.cpp,models/mistral5/{tests.cmake,
+    test_chain_real.cpp}}`, `docs/{cli,serving}.md` including §9.8
+    calibrated fill. RTX 5090 i9-13900K, Windows MSVC Release
+    CUDA 13.4, `build_native_target.bat infernix-certify infernix-serve
+    infernix_mistral5_chain_real_test infernix_ops_sampling_test
+    infernix_mistral5_tier_real_test infernix_expert_landing_test
+    infernix_option_matrix_test infernix_launcher_test
+    infernix_serve_options_test` passed. `infernix_option_matrix_test`,
+    `infernix_launcher_test`, `infernix_serve_options_test`,
+    `infernix_ops_sampling_test argmax` passed, including 262144
+    logits against the probability oracle. Tier tests in §9.8.
+  - `INFERNIX_TEST_MISTRAL5_FULL=<full> INFERNIX_TEST_MISTRAL5_GATE=1
+    infernix_mistral5_chain_real_test` passed. K3 D4 FP32, context
+    128, chunk 13. Graph p0 offered 268, accepted 56, ordinary 3.
+    Graph and eager p.5 both 143/46/47. Eager p1 0/0/154. Ten
+    requests per profile matched plain IDs and stops (greedy, preset,
+    top-k, full, penalties, context ends, token stops, constrained).
+    No occupied KV left. Negative, >1 and NaN thresholds refused.
+    No injected source mutation. No speed claim, sampled proposals,
+    screens or trees here. `git diff --cached --check`, links and
+    table widths passed.
+
 - **Built (2026-12-18, Codex)** — Trial `7b691390c` on
   `08de01cc9`, **rejected**. No retained production change.
   `src/models/mistral5/program/{generation.cpp,chain.cpp,score.cpp}`.
