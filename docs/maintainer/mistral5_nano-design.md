@@ -873,29 +873,77 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
 
 ### 9.4 Static wide residual (D9)
 
-- **New kernel: `wide_residual_boundary`.** One CTA a column, 384 threads × 8 elements, BF16 streams packed in
-  registers (the `direction_cut` packed-register lesson).
-- **In one pass it does all of this:**
-  - read `X_s` and `U` (routed + shared, summed at the reference's precision);
-  - write `Y_s = γ_s X_s + 2σ(w_s) U` at the stored precision;
-  - form the next block's one or two reads (`Σ a_s Y_s` from the stored-precision `Y_s`, so the bits equal the
-    separate Ops);
-  - their RMSNorms;
-  - write the normalized BF16 inputs (or the next projection's Q8 planes).
-- **Structure.** The structure is `hc_prefill_norm_kernel`'s, without its GEMMs. The per-layer constants σ(r), γ and
-  2σ(w) are folded at load into FP32 operands. On the exact routes they stay FP32 as in the fused reference kernel or
-  BF16 as in the native one (SQ5).
-- **Variants.**
-  - Expand: the embedding to 3 streams, folded into the first boundary.
-  - Readout: the final boundary writes the head's input.
-  - Decode (≤ 16 columns): a short grid with `pdl::enter()`; the constants load before the wait and the streams after.
-- **Budget [E].** 3 × 3,072 × 2 B of streams read and written plus U and x: ~43 KiB a column, i.e. ~26 µs per 1,000
-  columns.
-- **Registers.** `__launch_bounds__` caps them for 2 CTAs/SM (the prefill-norm lesson: unbounded, it took 180
-  registers).
-- **Lossless.** It extends the `lossless_hc_*` exact sums.
-- **Qualification.** FP64 oracle with the named BF16 rounding points; width independence (`test_hyper_connection.cpp`'s
-  first-97/last-129 columns pattern).
+- **Built (2026-12-18, Codex)** — WS5, commit `b2b46d9d9`. Eight BF16 variants cover expansion,
+  read-only access, one update or a two-branch update, each with one or two normalized reads.
+  Files are [wide_residual.h](../../include/infernix/ops/wide_residual.h),
+  [wide_residual.cu](../../src/ops/wide_residual/wide_residual.cu),
+  [sources.cmake](../../src/ops/wide_residual/sources.cmake), [src/ops/CMakeLists.txt](../../src/ops/CMakeLists.txt),
+  [test_wide_residual.cpp](../../tests/ops/test_wide_residual.cpp) and [tests/ops/tests.cmake](../../tests/ops/tests.cmake).
+  The model owns coefficient folding and the Program owns the streams, outputs and cross-stream join.
+  **Device verification is pending.** The check record below covers this commit on the shared Windows
+  RTX 5090 machine, MSVC Release, CUDA 13.4, `sm_120a`, Python 3.11.
+- **Call sequence.** Give `wide_residual_expand` the BF16 embedding on device and a contiguous
+  `[9216, T]` BF16 destination (feature `s*3072+d`). This initializes all three streams and emits the first
+  normalized input. Use `wide_residual_boundary` for each subsequent in-place write and its following
+  reads. Pass the mixer's update alone for the FFN read. After a MoE, join both branches first and pass
+  routed as `update` and shared as `extra`. Request two reads for the next MoE block's attention and
+  shortcut. Use one for a dense block or the head. `wide_residual_read` also accepts existing streams
+  without a write. Every variant emits one or two independent contiguous `[3072, T]` BF16 outputs.
+- **SQ5.** Fold σ(r), γ and 2σ(w) in FP32 at load and pass their rounded BF16 words by value. With B
+  denoting BF16 rounding, the native path in `wide_residual.py` forms `U = B(routed + shared)` for MoE
+  and `Y_s = B(B(γ_s X_s) + B(2σ(w_s)) U)` via addcmul. Each read forms `z = B(Σ_s B(σ(r_s)) Y_s)` in
+  stream order. The native `ir/ops/layernorm.py` then gives `B(weight · B(z / sqrt(mean(z²) + 1e-5)))`.
+  The kernel uses the stored-precision streams in registers, FP32 dot products and a fixed FP32 tree.
+- **Launch and traffic.** One 384-thread CTA per column, eight features per thread, one CTA barrier,
+  no workspace. All global loads follow `pdl::enter()`. One update and one read move 48 KiB of
+  activations per column (three streams in and out, update and output). Add 6 KiB each for an extra
+  branch and a second output, plus 6 KiB of norm weights per read before caching. These are logical
+  bytes. The earlier 43 KiB estimate and its time projection undercounted the transfers.
+- **Checks run for `b2b46d9d9`.** The build and host test passed. CTest discovery returned one test
+  (`infernix_wide_residual_test`, number 550 at the time). Discovery did not execute it. To repeat, follow
+  `E:\Infernix\.local\nemochonk\codex-gpu-protocol.md` before building or using the GPU, including
+  the separate build lock. These commands use the design worktree root.
+
+  ```powershell
+  $env:VIRTUAL_ENV = (Resolve-Path ../../.local/venv311-cuda).Path
+  $env:Path = "$env:VIRTUAL_ENV\Scripts;$env:Path"
+  .\build_native_target.bat infernix_ops_elementwise_test
+  .\build-windows\tests\Release\infernix_ops_elementwise_test.exe wide_residual --host-only
+  ctest --test-dir build-windows -C Release -N -R '^infernix_wide_residual_test$'
+  $obj = 'build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release/wide_residual/wide_residual.cu.obj'
+  $dump = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+  & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check $obj --cuobjdump $dump
+  & $dump --dump-resource-usage $obj
+  & $dump --dump-sass $obj
+  ```
+
+  - **Host and mutations.** The host test passed the FP64 oracle against the pinned CPU PyTorch
+    column and refused invalid shape, dtype, alignment and column count. An inline
+    `& ../../.local/venv311-cuda/Scripts/python.exe -` PyTorch probe used the eight-feature tile
+    in the test repeated 384 times. Compared with `torch.addcmul(x*g, u+v, w)` and native RMSNorm,
+    skipping the BF16 retained-product cast changed 1,536 stream words, skipping the branch-sum
+    cast changed 384 and skipping the pre-weight norm cast changed 1,536 output words.
+    These were CPU expression comparisons. No CUDA mutant was built or run.
+  - **Compiled code.** The first PDL command placed the object after `--cuobjdump` and failed
+    argument parsing. The order above passed for all eight kernels, zero loads before the wait.
+    Initial SASS showed four strided loads per aligned pack. An explicit `uint4` fixed that.
+    Final SASS has 38 global loads and 30 stores across the eight variants, all 128-bit.
+    Using one in-place stream pointer raised the highest register count from 40 to 48.
+    Final counts are 30–48 registers per thread, 1,072 or 1,120 bytes shared per CTA and zero
+    local or stack bytes. No timing comparison was made.
+  - **Source and documentation.** `git diff --check` and `git diff --cached --check` passed on
+    the selected paths. An inline PowerShell scan using `Get-Content docs/maintainer/mistral5_nano-design.md`
+    checked relative links, heading anchors and table widths. All 39 local links resolved and the
+    tables passed.
+  - **Pending GPU check.** Under the GPU lock, run
+    `.\build-windows\tests\Release\infernix_ops_elementwise_test.exe wide_residual`.
+    Require `OK wide_residual CUDA` and exit 0. Exit 77 means skipped. The test covers T = 1, 16
+    and 226, exact stream words on the fixtures, an FP64 norm oracle, output guards, captured
+    replay at 16 and a bitwise 97 + 129 split at 226.
+
+  **Open.** Another timed run held the 5090 during implementation. Device numerics, replay, width
+  independence and timings remain unchecked. Model wiring, optional Q8 output and the `--lossless`
+  exact-sum extension of `lossless_hc_*` remain separate work.
 
 ### 9.5 Per-token sparse indexer (D8)
 
@@ -1323,7 +1371,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | Latent up | [3072, 768] Q8 | 28 | Q8 stream GEMV | 2.9 | register |
 | Shared expert w1 → ReLU² → w2 | [4096, 3072] + [3072, 4096] MXFP8 | 28 | MXFP8 GEMV + `linear_relu2` | 9.2 + 9.2 | register + new epilogue |
 | Dense FFN | [12288, 3072] + [3072, 12288] MXFP8 | 4 | MXFP8 GEMV + `linear_relu2` | 24.7 + 24.7 | register |
-| Boundary (write + reads + norms) | 3 × 3072 streams | 40 + 28 | new `wide_residual_boundary` | ~2 | new |
+| Boundary (write + reads + norms) | 3 × 3072 streams | 40 + 28 | `wide_residual_boundary` | ~2 | BF16 built, GPU checks pending (§9.4) |
 | Head | [262144, 3072] Q8 → FP32 | 1 | Q8 TC head templated on K | 498.7 | template |
 | MTP stem | [3072, 6144] Q8 (starting form) | per draft | Q8 GEMV | ~13 | register |
 | Vision attention | 16 × d128 | per image | packed dense D128 | – | instantiate |
@@ -1587,8 +1635,9 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 - **Router.** FP32 router logits and sigmoid.
 - **GDP.** FP32 GDP gates (g, β) and state; L2 norms with eps 1e-6.
 - **Head.** FP32 head logits from BF16 inputs (`head_dtype=float32`).
-- **Norms and sums.** One BF16 rounding per norm. The wide-residual write and the routed + shared sum at the native
-  definition on exact routes (SQ5).
+- **Norms and sums.** Preserve the native BF16 cast before the RMSNorm weight multiply and the BF16
+  result cast where the native definition uses both. §9.4 gives the wide-residual write, branch sum,
+  read and norm rounding points (SQ5).
 - **Indexer.** FP32 indexer scores from FP8 q and k (SQ2).
 
 ### 14.2 Op qualification
