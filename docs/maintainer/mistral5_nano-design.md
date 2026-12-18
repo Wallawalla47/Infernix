@@ -67,14 +67,15 @@ are collected in §19.
 | D14 | **Vision**: a Pixtral tower on existing Ops: packed dense attention instantiated at head dim 128, a table-driven 2-D RoPE, RMSNorm, SwiGLU, the 2×2 merger and a GELU-tanh adapter. Offloaded by default (`--vision-offload auto`), with the encode window lent by the expert cache as on Flash-Next | 1.67B BF16 parameters [M]; the reuse path is in §9.10 | a new attention kernel |
 | D15 | **KV**: the eight storages for the 8 sparse-MQA layers (K and V 256 each, one KV head), plus per-token indexer keys (FP8 E4M3 with a power-of-two scale, the reference's 132-byte row), plus GDP state and conv history in the StateImage. One shared pool, `--kv-capacity`, and 1,048,576-token native context. The reference's own FP8 row differs from Infernix's `fp8` storage (§13), so whether the model was trained with an FP8 KV cache (SQ3, reopened) decides whether a ninth, reference-exact storage is a parity row. Provisional default storage: decided by the probe and O5 (§13) | trunk 9.0 KiB a token with BF16 KV, 5.1 KiB with FP8, index keys included, plus 1.1 KiB for the MTP block [M] | – |
 | D16 | **Numerics** follow the reference's boundaries: BF16 residual streams (Nano: `residual_in_fp32` false [P]), FP32 router logits and head logits, FP32 GDP gates and state, one rounding per reference op on the exact routes (the native PyTorch definition, recorded per op: SQ5), and deterministic top-k ties (lower id) where the reference is nondeterministic | §14.1 | FP32 streams (Flash-Next measured them worse; the reference keeps BF16) |
-| D17 | **Quality**: KLD and ΔNLL of every route and weight set against `--lossless` (stored weights). `--reference --weights served` is reported beside it: MXFP8 weights and activations on the scaled tensors, MXFP4×MXFP8 experts and the chosen KV, i.e. the reference's serving arithmetic. Which of the two is the headline depends on SQ1 (O7). No comparator engine runs this model on SM120 today (search 2026-12-17); re-survey per playbook §2.3 | §14.4 | – |
+| D17 | **Quality**: KLD and ΔNLL of every route and weight set against `--lossless` (stored weights). `--reference --weights served` is reported beside it: MXFP8 weights and activations on the scaled tensors, MXFP4×MXFP8 experts and the chosen KV, i.e. the reference's serving arithmetic. Which of the two is the headline depends on SQ1 (O7). No comparator engine ran this model on SM120 on 2026-12-17; superseded 2026-12-18 by §24.1 (NInfer-all publishes 5090 rows, Basalt's draft PR and a Strata fork report runs, llama.cpp merged Nano verified on Metal). Comparator use and its owner questions: §24.3, O17-O19 | §14.4 | – |
 
 ---
 
 ## 2. Baselines, battery and predictions
 
-No engine runs this model on an RTX 5090 or any SM120 GPU today (§4.1). The baselines are the Infernix configurations
-nearest in workload, measured on this machine, plus the floors of §8. Each row's workload and metric are fixed now.
+On 2026-12-17 no engine ran this model on an RTX 5090 or any SM120 GPU (§4.1). §24.1 (2026-12-18) supersedes that:
+NInfer-all publishes single-request 5090 rows, entered below as reported and not reproduced. The baselines are the
+Infernix configurations nearest in workload, measured on this machine, plus the floors of §8. Each row's workload and metric are fixed now.
 A row predicted to fail stays in the table.
 
 **Baselines.**
@@ -84,6 +85,7 @@ A row predicted to fail stays in the table.
 | Qwen3.8-Flash-Next NVFP4 Dense8: 512/top-10 experts offloaded to RAM, ~6B active, the nearest workload | [Flash-Next guide](../qwen3_8-flash-next.md), RTX 5090 [M] | tg512 plain 110-146 tok/s; MTP/DFlash2 drafted ~250-290 tok/s; pp4096 ~2.2-3.3K tok/s; long prompts 4.3-10.9K tok/s |
 | Qwen4-35B-A3B FP8, experts offloaded | README [M] | ~250 tok/s drafted, sampled real text, one lane |
 | The reference engine (vLLM fork) | – | cannot run on SM120 [P]; the card quotes no 5090 number |
+| NInfer-all, Nano on an RTX 5090 with experts in RAM (added 2026-12-18) | its published single-request rows (§24.1), **reported, not reproduced**; BF16 dense arithmetic and an E4M3-rounded cache stored in BF16, unlike this design's default | 105.1→119.5 tok/s with two drafts and 3.60K pp after 4,096 prompt tokens; 103.0→108.8 tok/s and 8.27K pp after 64,000 (128 generated tokens, 65,536 context); 107.7→141.3 at 64K over 256 generated tokens |
 
 **Battery.** All rows run the `default`, `served` and `exact` weight sets, INT8 KV unless named, and one lane
 unless named.
@@ -91,7 +93,7 @@ unless named.
 | Row | Workload and metric | Prediction [E] | Basis |
 |---|---|---|---|
 | B1 | tg512 plain decode after a short prompt | 125-165 tok/s (`default`); 95-130 (`served`); 85-115 (`exact`) | per-token bytes 5.4 GB against Flash-Next Dense8's ~6.4 GB, at Flash-Next's miss behaviour (§8.2) |
-| B2 | Recommended drafted decode (MTP, `--draft-tokens auto`), served corpus at C = 1 | 220-320 tok/s | Flash-Next's drafted/plain ratio 1.8-2.2 applied to B1 |
+| B2 | Recommended drafted decode (MTP, `--draft-tokens auto`), served corpus at C = 1 | 220-320 tok/s | Flash-Next's drafted/plain ratio 1.8-2.2 applied to B1. Since 2026-12-18 a stretch projection, not the expected offload result: the nearest reported 5090 rows run 109-141 tok/s with two drafts (§24.2 item 2). Matched greedy 128/256-token rows at draft depths 0-3 come first; depth defaults follow accepted tokens per round, expert union, cache misses and ms per emitted token at C = 1 and C = 8 |
 | B3 | pp4096 and pp16384 (`--prefill-chunk 16384`) | ~3-4.5K and ~9-13K tok/s | link-bound expert streaming (§8.3) |
 | B4 | Decode after 128K / 512K / 1M prompts | ~0.95 / ~0.85 / ~0.75 × B1 | the indexer scan grows linearly with context (1.1 GB a token at 1M) |
 | B5 | Largest context at C = 1 and capacity at C = 8 | 1,048,576 native at C = 1 with INT8 KV (6.2 GiB, MTP block included) | §13 |
@@ -197,12 +199,16 @@ unless named.
 | Source | Taken | Not taken, and why |
 |---|---|---|
 | **Mistral's vLLM fork** (`Mistral5-NemoChonk-Preview`, ML5 class) | The mathematics (§3), the block order and the shortcut overlap (`routed_moe_overlap.py`). Also its structure: fused wide-residual read/write kernels (`wide_residual.py`), GDP decode prep fused with the conv (`gdp_decode_prep.py`), per-draft-token GDP state slots, the router and down-projection sharing one input, the indexer `wk` and `weights_proj` stacked in one GEMM, FP8 indexer key rows of 132 B, MXFP4×MXFP8 experts. Its arithmetic is the `--reference` route's | Its SM100/SM90 kernels (sparse MQA needs CC 9/10; CuTe MoE configs B200/GB300 only); nondeterministic top-k ties; ReplaySSM refusal (Infernix's replay records carry per-step inputs, §9.2) |
-| llama.cpp, SGLang, upstream vLLM, TokenSpeed, NInfer, Basalt, Strata | – | No support found on 2026-12-17 (web search; the card names only the fork). Re-survey at the start of Phases 4 and 6 and before release (playbook §2.3) |
+| llama.cpp, SGLang, upstream vLLM, TokenSpeed, NInfer, Basalt, Strata | – | No support found on 2026-12-17 (web search; the card names only the fork). **Superseded 2026-12-18 by §24.1:** NInfer-all, llama.cpp (merged), Basalt (draft PR) and a Strata fork implement Nano; they are comparators and structural checks (§24.3), never semantic or numerical authorities. Re-survey at the start of Phases 4 and 6 and before release (playbook §2.3) |
 | Comparison posts (orcarouter.ai, 2026-12-17) | – | specifications only |
 
 ### 4.2 What no engine has on SM120
 
-Every component. The fork's own path refuses SM120. A working, optimised 5090 implementation would be the first.
+On 2026-12-17: every component; the fork's own path refuses SM120. **Superseded 2026-12-18 (§24.1):** NInfer-all
+publishes single-request 5090 rows and Basalt's draft PR reports 5090 runs, so Infernix will not be the first 5090
+implementation. Not found in the reviewed sources: this design's numerical contract on SM120 (the lossless and
+reproducible routes, `--reference --weights served` against Mistral's own arithmetic, one artifact with load-time
+weight sets).
 
 ### 4.3 Infernix lessons that bind this design (Inkling 2 design §3.2, L1-L27, as tabulated in the [35B design §4.3](qwen4_35b_a3b-design.md#43-infernix-lessons-that-bind-this-design-inkling-2-design-32-l1-l27))
 
@@ -289,7 +295,7 @@ Every component. The fork's own path refuses SM120. A working, optimised 5090 im
     - It manipulates Qwen4's state geometry throughout: the GDN replay fold in `commit_body` (`graph_set.cpp:276-320`,
       `GdnReplayFoldRow`), QSA tails and keys, PLE conv, hyper-connection streams. Its MTP, DFlash2 and n-gram-tree
       programs call Qwen4 forward functions.
-    - This model's mixer state differs in every one of those places: GDP with two Householder steps, sparse MQA at
+    - This model's mixer state differs in every one of those places: GDP with three Householder steps, sparse MQA at
       ratio 1 with an FP8 index key, a static wide residual. So a shared Program would need a family hook at each
       point, the "family branches spread through the Program" O2 excludes.
   - **What (c) reuses.**
@@ -398,7 +404,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
 **Status 2026-12-17:**
-- **Text component, converted and verified on the downloaded checkpoint** (`python -m tools.convert --model
+- **Text component, converted and verified on the downloaded checkpoint (2026-12-17, before the O1 name fix; that test
+  artifact is deleted and the full conversion re-runs under the stored names)** (`python -m tools.convert --model
   <checkpoint> --recipe mistral5_nano`, CPU, 5.5 min): 1,009 objects in 2 files, 58.0 GB; 457 Uses (104 MXFP8 with
   their scale planes, 217 Q8, 136 as stored). The independent verifier (`python -m tools.convert.verify_mistral5`, its
   own reader and inverse of every name, 3.7 min) finds every one of the 1,056 parameters bit for bit, all 28 banks'
@@ -406,7 +413,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 - **MTP component** (`--components text,mtp`): the 25 dense tensors as stored, then the owner's starting drafting
   forms: 11 projections `q8_g32_fp16` (`grouped_absmax`), the router and the indexer's head weights BF16, and the 512
   experts `q2_g64_fp16` (`grouped_mse` over their exact MXFP4 values), +0.99 GB prepared. Converted and verified on a
-  tiny checkpoint only; the verifier checks drafting forms by format and shape, not values.
+  tiny checkpoint; the verifier decodes each drafting matrix from its own rows against its own source (§25.2 item 6,
+  `445b67a6d`).
 - **Vision component** (`--components text,...,vision`): the Pixtral tower's 276 tensors bit for bit under
   `vision/` (q|k|v and SwiGLU gate|up grouped), the patch convolution as its [2048, 588] matrix (the same bytes), and a
   `pixtral` config carrying `params.json`'s `vision_encoder` (refused unless the patch merger, pre-projector norm,
@@ -587,8 +595,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 |---|---:|
 | Dense weights (MXFP8 + Q8 + small BF16) | 3.37 |
 | Head (Q8) | 0.80 |
-| Drafting: MTP projections (≈ 86 MB), Q2 MTP experts (≈ 906 MB), Q4 proposal head (≈ 214 MB), 2-bit screens (≈ 339 MB), MTP KV | ~1.5 |
-| KV: 256K context × 1 lane in INT8, MTP block included (§13) | ~1.6 |
+| Drafting: MTP projections (≈ 86 MB), Q2 MTP experts (≈ 906 MB), Q4 proposal head (≈ 214 MB), 2-bit screens (≈ 339 MB); the MTP's KV is in the KV row | ~1.44 |
+| KV: 256K context × 1 lane in INT8, the MTP block's plane included once (BF16 K/V and index row, 1,156 B a token: 289 MiB at 256 Ki; §13) | ~1.6 |
 | GDP state + conv history: 27 MiB a lane; device prefix snapshots | ~0.3-0.5 |
 | Workspaces: prompt chunk 16,384 (the expert h rows at I = 4,096 dominate, §9.8), graphs, cuBLAS-free scratch | ~2.5-3.5 |
 | WDDM and driver reserve | ~1.0 |
@@ -596,6 +604,15 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 With `--weights served` the expert cache shrinks by ~2.5 GiB (about 35 % of the experts); with `--weights exact` by
 ~3.6 GiB (about 32 %).
+
+**One capacity ledger (adopted from §25.1 item 1).** Every byte is charged once. The MTP's KV and index plane (1,156 B
+a token in BF16: 289 MiB at 256 Ki tokens, 1,156 MiB at 1 Mi) sits in the KV row with the trunk's, page by page, and
+never in the drafting row or a snapshot copy (§13). Fixed draft weights, screens, workspaces, graph allocations and
+bounded snapshots are separate lines. Each off-switch (`--spec off`, `--no-head-screens`) states whether it unloads
+weights and pages or only disables execution, and plan and load report the same placement classes. A load that does
+not fit refuses or replans explicitly; it never takes the difference from the expert cache silently. Gate: actual free
+bytes, pinned and committed host bytes and expert frames at C = 1 and C = 8, 256 Ki and 1 Mi aggregate tokens, with
+speculation and screens off and on.
 
 ### 7.2 RAM
 
@@ -698,6 +715,8 @@ lower the hit rate.
 | Experts, prompt | BF16 tensor cores (exact widen), MXFP8 × MXFP4 (`mxf8f6f4` e4m3 × e2m1: the reference's arithmetic), W4A4 on an MXFP4 wrapper (`scale_vec::2X`, ue8m0; ptxas probe first) | op time; error; KLD estimate on the short corpus |
 | Head | Q8 tensor-core head templated on K (today `kK = 2048`), BF16 `projection_fp32` | op time at 1/8/16 columns |
 | Embedding | BF16 against Q8 | KLD (O11) |
+| Precision scope (adopted from §24.2 item 5) | At a fixed expert frame count, one change at a time: GDP projections and head Q8 against generated g32 MXFP8; then the latent down and up Q8 against BF16 | KLD and ΔNLL against the same official reference, expert ids and weights, recurrent drift, TPOT; survivors benchmarked with automatic cache sizing |
+| KV at 256K (adopted from §24.2 item 5) | Reference-layout FP8 (`fp8-blocked`) against INT8, the same index encoding, the MTP cache's precision fixed | retrieval and quality as well as bytes and decode speed: deployment evidence, not the checkpoint's KV training policy, and no change to the lossless route |
 
 The probe uses existing kernels instantiated at these shapes and estimates for missing arithmetic (labelled). Rankings
 within ~10 % are provisional until Phase 4 tunes them. The register records "default X, reopen after Phase 4 with Y".
@@ -863,6 +882,14 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
   - A histogram plus re-scan can approach two sweeps of the keys while saving scratch. Phase 4 measures one-token
     decode and the final 4K of prefill at 128K, 512K and 1M for the exact selector and the screen, recording the
     survivor rate, the fallback rate and the bytes actually read.
+  - **Shard top-K (a candidate from §25.2 item 5).** Each contiguous shard keeps its best 2,048 eligible keys under the
+    exact route's order (FP32 score, then the lower global id), and a merge selects among the winners. A key discarded
+    in its shard already has 2,048 eligible keys ahead of it, so it cannot win globally. At 1 Mi keys and 64 Ki-key
+    shards the winner lists are 16 × 2,048 × 8 B = 256 KiB a query against 4 MiB of dense FP32 scores: a bound on the
+    winner list, not on total scratch or time. Phase 4 measures it beside the screen and the histogram selector on the
+    identical score path (128K, 512K and 1M; single, verify and mixed lane widths; all scratch and bytes), with causal
+    masks, tail shards, signed zeros and equal scores. The screen stays the expected fast path unless the measurements
+    reverse that.
   - Upstream's speed on SM90/100/103 is no SM120 gate: the fork's README lists those parts only.
 - **Qualification.**
   - `tests/ops/test_qsa_select.cu`: FP64 oracle, screen-bound check, ties, candidate overflow, contexts to 1M.
@@ -1044,6 +1071,18 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
 
 - **Reuse.** `mtp_program.cpp`'s chained draft steps and per-(lanes, steps) graphs, and `mtp-rows`. The MTP experts
   are VRAM-resident, as on Flash-Next, so the `DrafterExpertPool` is not needed.
+- **History rows are K/V-only (adopted from §24.2 item 3; the dependency read on the fork's graph 2026-12-18).**
+  - The MTP has one layer (`mtp.n_layers` 1). Its K/V and index keys at a position depend only on `input_layernorm`
+    of the stem output `mtp_linear(cat(norm_e(embedding of the next token), norm_h(trunk hidden row)))` (`mtp.py:115`,
+    `283-288`, and the decoder layer's `forward`).
+  - A history row therefore stops after the stem, that norm and the K/V and index-key writes: no attention readout,
+    experts or head. Proposals keep the full computation. Flash-Next's kv-only MTP cell (its MR3 flush) is the
+    precedent.
+  - Checks: draft-state writes and first draft logits for one call against ragged chunks and singletons, beside
+    vision embeddings, after a prefix restore and at rejection and rewind; a case per accepted length; a
+    snapshot/rerun oracle for GDP against the ReplaySSM fold. NInfer-all's bounded trail fallback is a comparison,
+    not a replacement for the fold.
+  - The draft frontier may trail the trunk by the pair a history row needs (§13's commit rule).
 - **Weights for drafting: as small as drafting quality allows**, chosen by measurement (owner, 2026-12-17; the
   standing rule of 2026-12-13 says drafters run as low-bit as is fastest end to end).
   - **Precedents.**
@@ -1133,6 +1172,22 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | Vision attention | 16 × d128 | per image | packed dense D128 | – | instantiate |
 | Prompt rows (4K / 16K) | every Op above at T = 4,096 / 16,384 | – | tensor-core routes per §9.0 | per §8.3 | per probe |
 
+**Phase 4 benchmark method (adopted from §25.2 item 4 and §24.2 item 7).** The Phase 1 cold single calls below bound
+only the large matrices (their 6.75 µs floor hides the small ones), and a requested A8 route may resolve to A16.
+- Phase 4 decisions use one captured chain with distinct, correctly sized layer weights and the real producer and
+  consumer edges (shortcut fork and join, mixer and shared work), cycling through a footprint larger than L2.
+  Identical-weight repeats stay only as a labelled hot control.
+- Each row records the resolved kernel and schedule ids, formats, fallback reasons, launch count, and cold and warm
+  wall time per width, swept over 1/2/4/8/9/12/16 columns so a width cliff (the BF16 router's ~11 → 74 µs at 8 → 16)
+  separates from launch overhead. Two narrower calls, or a registered wide microkernel with exact same-row outputs,
+  are the candidates for the cliff.
+- Grouped against solo launches are compared only where formats and accumulation match (heterogeneous grouped
+  descriptors otherwise, never a second weight copy), with occupancy, bus and SM contention, and critical-path time
+  with the shortcut overlap on and off at T = 1/2/4/8/16. Stable mixer and projection slices are captured; dynamic
+  expert delivery binds separately unless its event and slot lifetimes are proven.
+- A winner is kept only if it improves end-to-end ms per emitted token at C = 1 or C = 8 with the other within the
+  established noise band.
+
 **Phase 1 nearest-kernel benches (2026-12-17, RTX 5090, worktree build).**
 - **Method.** `infernix_linear_bench --execution graph`, one call a sample after a 256 MiB L2 flush (median of 20).
   Commands are in `.local/nemochonk/phase1/run_phase1_linear.sh`, results in `phase1/linear-summary.txt`.
@@ -1179,7 +1234,8 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
     so verify widths cost no more than decode.
   - **§9.7's conflict is undecided.** A fused BF16 launch (8.8 µs) against a BF16 router plus a Q8 latent down
     (6.75 + 6.75 µs) compares launches: all three sit at the cold-launch floor, the timer moves in 2.05 µs steps, and
-    the bench ran generic BF16 Linear, not the two-segment `projection_fp32`. In-graph timing in Phase 4 decides. The
+    the bench ran generic BF16 Linear, not the two-segment `projection_fp32`. In-graph timing in Phase 4 decides, by the
+    route-attested chain below (§24.2 item 7, §25.2 item 4). The
     artifact stores the latent down in BF16 either way and the recipe keeps its Q8-at-load permission, so nothing
     ships committed to either form.
   - The BF16 small-matrix route jumps from ~11 µs at 8 columns to ~74 µs at 16 (router, gating, indexer `wk`). That
@@ -1214,6 +1270,23 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
   - Prefill groups for prompts admitted together.
   - The wide expert route streams uncached experts with CPU assist under the link-price rule.
   - The GDP chunked route keeps call starts on the 16-token grid.
+  - **Span and tile (adopted from §24.2 item 1 and §25.1 item 3; the wide call stays the incumbent until measured).**
+    - A memory-bounded logical span (4K-16K) is walked layer by layer in 2K kernel tiles, reusing each layer's missing
+      experts across the span and overlapping transfers under bounded bank leases. The span's saved residuals, offset
+      tables, in-flight copies and the decode cache frames it takes are charged to the one planner (§7.1), and the span
+      shrinks under memory pressure.
+    - A tile is not a commit point. Residual backing, expert slots and candidate KV and index pages are leased to the
+      span until all its producer fences complete.
+    - An admitted decode is served within a declared quantum: the span finishes a bounded step, or abandons to the last
+      all-layer frontier with its in-flight writes quarantined until drained. A prefix whose upper layers are
+      unfinished is never published.
+    - Span size is capped by concurrent decode p95 as well as by VRAM and transfer reuse; a smaller-span fallback stays
+      even where the large span wins average prompt throughput.
+    - Measured: H2D bytes per layer, bank reuse, peak VRAM, pp4K/16K/64K, concurrent decode p95/p99 stalls, admission
+      latency, rolled-back work. Checked: whole against split outputs and state, a partial tile, image boundaries,
+      cancellation before and after each fence, a stalled CPU expert job.
+    - This separates the chunk-versus-frames trade-off Flash-Next measured (its design, "Prefill chunk versus
+      decode"). NInfer-all's executor is the reference design, not its residual type, size or bank count.
 
 ---
 
@@ -1241,8 +1314,20 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
   `--lossless`.
 - **Index keys.** FP8 rows of 132 B a token per layer (E4M3 + power-of-two scale), one pool per sparse-MQA layer.
 - **StateImage.** GDP state 24 × 64 × 128 FP32 (768 KiB a layer, 24 MiB a sequence) plus conv history (16,896 channels
-  × 3 BF16, 3.1 MiB a sequence); the MTP block's KV and index keys; the prefix cache's device/host/SSD tiers hold it as
-  for Qwen4.
+  × 3 BF16, 3.1 MiB a sequence); references (not copies) to the trunk's and the MTP block's paged KV and index keys, a shared page charged once
+  (§7.1's ledger); the prefix cache's device/host/SSD tiers hold it as for Qwen4.
+- **One commit for every state plane (adopted from §25.1 item 2).**
+  - At an accepted-token boundary a lane publishes together: GDP after all three ordered Householder updates, the
+    convolution history, the trunk K/V and index validity, and the exact draft-valid frontier.
+  - The MTP frontier may trail the trunk (a history row needs the next token's embedding) but never passes its proven
+    valid predecessor pair.
+  - A host or SSD restore covers every required plane at the declared frontier before publication, or restores the
+    trunk alone with an explicitly invalid draft frontier, rebuilt from proven predecessor hidden rows, otherwise
+    recomputed or decoded plainly until valid.
+  - Checks: concurrent lanes with different accepted lengths and a cancelled sibling; copy-on-write on shared prefix
+    pages with K/V and index pages addressed separately; page boundaries and the 2,048 → 2,049 sparse transition.
+    Rejected positions are poisoned in the test, and the ordered selected ids, logits and state at the next committed
+    token match a serial oracle.
 - **Capacity.** Eight trunk layers plus the MTP block, which keeps its own KV and index keys for the whole context
   (`fp8_kv_cache: false` for MTP in `params.json`, so BF16 there unless the probe qualifies more).
 
@@ -1378,8 +1463,12 @@ Tests taken from bugs other engines found on related Ops:
     which reference is "the official model" is O7.
   - D4(b)'s Q8 GDP and latent projections get their own row: `default` against `served` differs only there and in
     the head.
-- **Comparators.** None runs on SM120 today. If one appears (llama.cpp, SGLang, vLLM upstream), its quality row is
-  measured against the same references. Mistral's hosted API, if it serves this model with logprobs, would give an
+- **Comparators.** None ran on SM120 on 2026-12-17; §24.1 (2026-12-18) lists NInfer-all, llama.cpp, Basalt's draft
+  PR and a Strata fork. A comparator's quality row is measured against the same references, and none is a semantic
+  authority. llama.cpp's GDP and sparse graphs are structural checks (§24.2 item 4: per-step GDP outputs and state
+  across the 16-step boundary, the K/V/β and conv-row reorder, the 2,048 → 2,049 selection transition after chunked
+  or restored history), not speed baselines or rounding oracles. A GGUF serves as a quality comparator only after
+  O17's gate. Mistral's hosted API, if it serves this model with logprobs, would give an
   end-to-end cross-check on public prompts (O15).
 - **The reference set-up (R7, D12): verified by the spike on 2026-12-17 (below).**
   - **R1.**
@@ -1598,7 +1687,7 @@ Tests taken from bugs other engines found on related Ops:
 | LoRA PEFT folders | yes | read beside the artifact | Instantiate | `lora` | Pending |
 | Loop adapter | none published for this model | refused | N/A (input) | refusal | Pending |
 | PLE n-gram table and volumes | the model has none | – | N/A (architecture) | – | – |
-| GGUF import | no GGUF exists; llama.cpp lacks the architecture | – | N/A (input) | re-survey | – |
+| GGUF import | feasibility pending (§24.2 item 4): llama.cpp has the architecture and community Nano GGUFs exist, unverified | comparator gate first; no product import planned | O17 | O17's mapping and logit checks | – |
 | Publication (HF, card, deploy `.bat`) | owner approval | – | Phase 7 | – | Pending |
 
 ### 16.2 Offloaded experts
@@ -1721,7 +1810,7 @@ Tests taken from bugs other engines found on related Ops:
 | Option rules and defaults, weight-set choice, native context | yes | three weight sets offered with VRAM differences | Instantiate | launcher tests | Pending |
 | "Will it fit?", Ablation page, adapter matching, downloads | yes | as other families | Instantiate | launcher tests | Pending |
 | Model guide, CLI/serving rows, README, performance and quality pages, deploy `.bat`, card | yes | disclosure of the load-time conversion | Phase 7 | links, `git diff --check` | Pending |
-| Engine comparison tables | no comparator on SM120 | re-survey | – | – | – |
+| Engine comparison tables | yes since 2026-12-18 (§24.1): NInfer-all on a 5090; llama.cpp and Basalt as they land | matched rows only: same prompts, lengths, cache and quantization class, warm and cold apart (§24.2 item 2) | Phase 6, downloads on approval (O19) | `docs/performance` methodology | Pending |
 | Certify `Config` row, `CONFORMANCE` and `KV_REPRESENTATIVES` membership, `LOCAL.json` key | yes | as other families | Instantiate | certify plan | Pending |
 
 ---
@@ -1748,6 +1837,12 @@ now settled: the reference spike passed (R1, no R2), and the coupling review cho
 | 7 | Quality runs, docs, card, deploy `.bat`, publication on approval. The uploaded artifact carries the trial's MTP forms; it is not produced before the trial ends | 1-2 days |
 | **Total** | release-ready with full parity | **~15-23 working days (low confidence)**, then a speed tail as on every family |
 
+**The 2026-12-18 reviews (§24.3, §25.3)** add work the estimates above do not hold: the span/tile prefill with its
+latency rule (~1.5-2.5 days, Phases 4-5), the state-plane commit and capacity-ledger tests (~1-1.5 days, Phase 5),
+K/V-only MTP history (~0.5 day), the route-attested chain bench (~0.5-1 day), the shard top-K candidate (~1 day) and the
+precision and KV ablations (GPU windows, ~0.5-1 day). Unmeasured estimate: **+5-7.5 days, ~20-30 working days in
+all**. Comparator reproduction (O19) is extra and waits on approval.
+
 **M1 (first correct scored tokens).** Text only, on row R1-SB of the coverage matrix (§14.4): `served` weights, BF16
 KV, BF16 expert activations. Plain decode and teacher-forced scoring of `--reference --weights served` match R1 at
 fixed positions. About 6-9 working days in; the spike has passed. R1-EB (the `--lossless` pairing) is the next row
@@ -1770,14 +1865,14 @@ after M1.
 | Link-bound speed (PCIe x8, fixed) | B1-B3 bounded by misses | shortcut overlap (D10), CPU assist, calibrated order, KV/frames balance |
 | Indexer cost at 1M | long-context prefill and decode | tensor-core screen at any width; fused histogram; measured in B4 |
 | The 8-bit GDP projections cost quality (they were BF16 in training) | KLD | their own KLD row (§14.4); `served` as the fallback default; `--weights exact` |
-| No comparator engine | "fastest in the world" untestable today | re-survey; floors as targets |
+| Unlike-for-like comparison | NInfer-all's published 5090 rows (§24.1) use other arithmetic, cache and output lengths; a pooled or mismatched comparison would mislead either way | matched rows only (§24.2 item 2); the floors stay the targets |
 
 ---
 
 ## 19. Owner decisions
 
-On 2026-12-17 the owner adopted every recommendation below ("adopt your recommendations for all those owner
-decisions"), and had already decided O10 that day. A decision that names measurements is adopted as a rule; the
+On 2026-12-17 the owner adopted every recommendation in O1-O16 ("adopt your recommendations for all those owner
+decisions"), and had already decided O10 that day. O17-O19 are open (2026-12-18). A decision that names measurements is adopted as a rule; the
 measurement then picks the value.
 
 | # | Decision | Adopted (2026-12-17) | Still open |
@@ -1799,6 +1894,9 @@ measurement then picks the value.
 | O14 | Mistral's FP8 KV row | If SQ3 makes FP8 KV a model property, the `fp8-blocked` storage (the reference's exact row) is built and becomes `--reference`'s KV. On two blocks, FP8 against BF16 KV already moved 1 % of top-1 tokens (§14.4). SQ3 was settled yes from the published sources in the final review, so `fp8-blocked` is built | – |
 | O15 | Hosted-API cross-check | Used if Mistral's API serves this model with logprobs, with public prompts only | whether the API offers logprobs |
 | O16 | MTP drafter formats | Owner 2026-12-17: Q8 dense layers and Q2 experts to start, with trials of the formats on acceptance and drafting speed before the artifact is finalised for the Hugging Face upload (§9.12) | the trial's result |
+| O17 | GGUF comparator gate (§24.2 item 4) | **Open (2026-12-18).** Recommendation: convert one pinned trunk with llama.cpp's own converter from the downloaded checkpoint (not a community GGUF) and check tensor and scale mapping, the handling of BF16 weight scales, tokenizer bytes, GDP ordering and known-token full logits before any use as a quality comparator; the draft GGUF and vision are validated separately; no product import and no change to the native artifact. Needs a llama.cpp checkout and build in `Y:\Engine-Comparisons` | owner |
+| O18 | Static no-mirror expert residency (§24.2 item 6) | **Open (2026-12-18).** Recommendation: not now. Only if the memory plan (§7) blocks a target, as an explicit non-evictable subset with the artifact as reload authority, measured against the same static map with host mirrors and against adaptive placement | owner |
+| O19 | Reproducing comparator rows (§24.2 item 2) | **Open (2026-12-18).** Recommendation: in Phase 6, download NInfer-all and its Nano artifact to `Y:\Engine-Comparisons` (over 1 GB, so it needs approval) and reproduce matched greedy 128/256-token rows at draft depths 0-3, warm and cold apart | owner |
 
 ---
 
@@ -1944,6 +2042,22 @@ This is a source review, not a new benchmark or certification run. It supersedes
 
 **Implementation order:** Phase 0: freeze dimensions, conversion and reference fixtures, plus GGUF eligibility. Phases 3–4: separate span from tile and prove K/V-only draft fill and rollback. Phases 5–6: run matched 5090 comparisons before promoting any numeric or residency route. The other engines supply comparisons, not exceptions to the existing correctness gates.
 
+### 24.3 Disposition (2026-12-18)
+
+| Item | Disposition | Where |
+|---|---|---|
+| 24.1 availability | Adopted. The dated statements stay, marked superseded | D17, §2, §4.1, §4.2, §14.4, §16.1, §16.9, §18 |
+| 1 Span and tile | Adopted as a Phase 4-5 gate with §25.1 item 3's latency rule; the wide call stays until measured. Not a retried idea: Flash-Next measured the chunk-versus-frames trade-off this separates | §11, §7.1 |
+| 2 Baseline reset | Adopted. NInfer-all's rows are entered as reported, not reproduced; B2 stays as the original prediction, labelled a stretch; reproduction is O19 | §2, §16.9, §18, §19 |
+| 3 K/V-only history | Adopted. The dependency holds on the fork's graph (one MTP layer; its K/V and index keys depend only on the normed stem output) and follows Flash-Next's kv-only MTP cell | §9.12, §13 |
+| 4 Fixtures and GGUF gate | The structural checks are adopted; the GGUF gate is owner question O17 | §14.4, §16.1, §19 |
+| 5 Precision scope | Adopted into the probe | §9.0 |
+| 6 No-mirror residency | Deferred to O18: only if memory blocks a target | §19 |
+| 7 Grouped projections | Adopted with §25.2 item 4's method; it decides §9.7's conflict | §9.7, §10 |
+
+The implementation order above puts GGUF eligibility in Phase 0, which closed on 2026-12-17; it moves to Phases 1-2
+behind O17. The schedule effect of the adopted items is in §17.
+
 ---
 
 ## 25. Follow-up review: memory, commit boundaries and measured routes (2026-12-18)
@@ -1967,3 +2081,14 @@ Reviewed the live design and the Phase 1 worktree through commit 9788dff03. The 
 6. **Verify what the MTP trial actually stored before comparing acceptance.** The independent artifact verifier at tools/convert/verify_mistral5.py:224–238 checks draft format and logical shape, then marks source names used; unlike its trunk-bank check at lines 209–221, it never compares the lossy payload with the intended source transformation. This is valid as a structural check, not sufficient to catch a same-shape expert swap, transposed grouping or wrong source object in a rebuild. For each trial format, pin the source component digest, recipe and encoder version; independently identify source rows by layer/expert/projection and compare decoded/digest results against CPU conversion for deterministic disjoint samples, including first/last group and semantic row boundaries. Use full streaming component digests for the selected release format and a fixture that swaps two same-shape expert objects and must fail. Stream native MXFP4 verification by record or small batches as well: the current verifier reads and decodes one full bank and stacks each checkpoint plane for comparison. Surface “format/shape checked” separately from “draft payload independently checked”, and hold trunk digest and cache frames constant for the acceptance-only comparison.
 
 **Order:** Fix the capacity/commit contracts before the first multi-lane Program run. Put route attestation and the MTP payload check ahead of performance and acceptance decisions. Trial the shard selector against the incumbent; keep it only if its bounded workspace or latency pays off.
+
+### 25.3 Disposition (2026-12-18)
+
+| Item | Disposition | Where |
+|---|---|---|
+| 1 Capacity ledger | Adopted. §7.1's drafting row named the MTP KV that its KV row already charged; it now names it once | §7.1, §13 |
+| 2 One commit for every state plane | Adopted; §5.1's "two Householder steps" is corrected to three | §5.1, §13 |
+| 3 Prefill latency budget | Adopted with §24.2 item 1 | §11 |
+| 4 Route-attested in-graph benchmark | Adopted for every Phase 4 decision | §10, §9.7 |
+| 5 Shard top-K | Adopted as a candidate against the screen | §9.5 |
+| 6 MTP payload check | Done in `445b67a6d`: each drafting matrix decodes from its own rows against its own source (Q8 within 2 %, Q2 within 75 %; another matrix's values give ~1.4), and a swapped-expert fixture fails. Still open: per-format digests and the recipe/encoder version for each trial build, and streaming the MXFP4 bank check by record | §6.2, §9.12 |
