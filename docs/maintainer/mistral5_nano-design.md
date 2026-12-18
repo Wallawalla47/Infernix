@@ -937,6 +937,13 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
   06:41, RTX 5090, CUDA 13):** `infernix_ops_elementwise_test` passes with the fix; with `b2b46d9d9`'s write
   restored it fails at `T=226 mode=2`; on CUDA, torch's `addcmul` again matched FP32-then-BF16 on all
   400,000 triples (6 differ from one rounding).
+- **Device review of Codex's three ops (2026-12-18 06:41, Claude; RTX 5090, CUDA 13, MSVC Release).**
+  `load_weight` (`56dfafba7`, §6.3, with the checkpoint fixture), the fixed `wide_residual` and
+  `qsa_index_fp8` (`cabba8e9e`, §9.5) pass their test members on the device. A mutant of each fails on its
+  own mismatch text: no underflow rule in the Q8 scale, a single-rounded read, the FP8 exponent's
+  `frac > 96` widened to `>= 96`. The PDL check passes on the three objects, which use no stack (15-47
+  registers). The "pending" lines in those commits' records predate this run
+  (`.local/nemochonk/scripts/verify_codex_window.ps1`).
 - **Launch and traffic.** One 384-thread CTA per column, eight features per thread, one CTA barrier,
   no workspace. All global loads follow `pdl::enter()`. One update and one read move 48 KiB of
   activations per column (three streams in and out, update and output). Add 6 KiB each for an extra
