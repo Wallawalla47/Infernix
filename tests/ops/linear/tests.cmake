@@ -4,6 +4,9 @@ infernix_test_includes(infernix_linear_test_support)
 infernix_op_oracle_options(infernix_linear_test_support)
 target_link_libraries(infernix_linear_test_support PUBLIC infernix_ops)
 
+infernix_add_family_op_test(infernix_load_weight_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_load_weight.cpp")
+
 infernix_add_family_op_test(infernix_linear_q4_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q4_a16.cpp"
   LIBRARIES infernix_linear_test_support)

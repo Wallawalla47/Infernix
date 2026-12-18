@@ -9,6 +9,7 @@ The owner authorized implementation phase by phase (§17) and adopted O1–O16 (
   (§14.4). The coupling review chose a new Program on the shared expert runtime (§5.1).
 - **Components in progress.** The real text, MTP and vision conversion passed independent verification (§6.2).
   The configuration readers, frontend and expert kernels have component-level coverage (§§9.8, 15, 16).
+  Both load-time encoders passed their GPU checks (§6.3). Loader integration is pending.
   The artifact still lacks the proposal head and screens. The precision and schedule choices await the probes
   and in-graph measurements (§§9.0, 10).
 - **Next integration check.** [M1](#17-milestones-and-schedule) compares plain decode and scoring through the public
@@ -534,6 +535,44 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
     - AGENTS.md's ownership line ("the loader validates, uploads and binds the stored representation"), which needs
       the owner's amendment to name recipe-declared load-time forms;
     - `docs/cli.md` (`--weights`).
+- **WS4 device encoders built 2026-12-18.** The [Op contract](../../include/infernix/ops/load_weight.h)
+  and [CUDA kernels](../../src/ops/linear/load_weight.cu) cover both versioned forms. The existing
+  `quantize_bf16_q8_g32` and its callers retain their own arithmetic.
+  - Feed contiguous BF16 row tiles on the caller's stream. Each group of four lanes reads 32 weights.
+    `q8_g32_canonical_v1` reduces magnitudes as unsigned BF16 words and writes RowSplit with zero K padding.
+    `mxfp8_stored_v1` reads the row-major BF16 scale auxiliary, validates the exponent and writes
+    G32ScaleRows16 with native paired E4M3 conversion. Keep MXFP8 tile boundaries on multiples of 16 rows.
+    Both APIs accept separate destinations so a tile can write directly into both final planes.
+  - The loader owns the 32-bit device error word. Clear it before the first tile, order the check after
+    all contributing streams and reject the whole load if set. A bad later tile must invalidate the load
+    even when earlier tiles succeeded. A non-finite source, invalid MXFP8 scale or Q8 scale overflow sets
+    the word. Bad geometry throws before launch. No allocation, synchronization or graph dependency
+    is required inside these load-only Ops.
+  - **Repeat the checks** from the worktree root with the native build environment and the GPU lock.
+    The [test](../../tests/ops/linear/test_load_weight.cpp) covers code and scale planes separately,
+    split and unsplit tiles, padding, ties, subnormals, saturation, invalid inputs and guarded outputs.
+    The optional [Python fixture](../../tests/ops/linear/load_weight_fixture.py) adds 512 × 3,072 real
+    rows from GDP `layers.4.attention.wq` and the complete `layers.5.attention.indexer.wq_b`, checked
+    against the converter and ML5's stored-scale expression on CPU.
+
+    ```powershell
+    $env:VIRTUAL_ENV = 'E:\Infernix\.local\venv311-cuda'
+    .\build_native_target.bat infernix_ops_linear_test
+    $source = 'E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview'
+    $fixture = Join-Path $env:TEMP 'mistral5-load-weight.bin'
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tests/ops/linear/load_weight_fixture.py $source $fixture
+    .\build-windows\tests\Release\infernix_ops_linear_test.exe load_weight $fixture
+    ```
+
+  - **Passed 2026-12-18**, RTX 5090, Windows Release, CUDA 13.4, `sm_120a`. The command above ran
+    the `infernix_load_weight_test` member with the Python 3.11 fixture from checkpoint `9cd610c3`.
+    All code and scale bytes matched, both whole and split at row 16. This includes all finite BF16
+    inputs at MXFP8 scale one, all legal stored exponents, Q8 positive underflow and rounding ties,
+    a 65,537-row padded Q8 matrix and both real samples. Invalid geometry, invalid scales, non-finite
+    sources, scale overflow and retaining an earlier tile's error all passed. Each kernel uses 25 registers
+    per thread and zero stack, local and shared bytes (`cuobjdump --dump-resource-usage`).
+  - **Open.** Loader integration, whole-artifact digests, load cancellation and retry, peak memory, disclosure
+    and startup timing remain open. No Engine option or route selects these Ops yet.
 - **Mechanism: bounded, per-object staging.** The shared `src/models/q8_weights.{h,cpp}` path (Inkling 2's
   `--q8-weights`) is reused for planning and repointing. It gains the canonical codecs and a bounded staging schedule
   in place of an all-at-once upload.
@@ -1995,7 +2034,7 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | Recipe `mistral5_nano` | one artifact (D3) | converter writes the checkpoint's bytes, UE8M0 scales, MXFP4 records, Uses | Build | conversion + artifact contract tests; real conversion | Text, MTP and vision converted and independently verified (§6.2). Remaining resources tracked below |
 | MXFP4 import and record codec | yes | exact; refuses out-of-range exponents and row spreads | Built 2026-12-17: `mxfp4_e2m1_g32_e8m0` + `mxfp4_expert_rg16_v1` (Python codec, C++ geometry and registry, docs) | `tests/artifact/test_mxfp4_expert.py`, `test_reader.cpp`; the checkpoint census (every expert's scales; layer 5 round trip) | Codec **passed**. Import enforces the live spread limit of 90 (`test_mistral5_experts.py`), all 28 real banks verified (§6.2) |
-| Load-time codec, `--weights default` | yes (default) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Build on `q8_weights` (new canonical kernel; the existing encoder unchanged) | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Pending |
+| Load-time codec, `--weights default` | yes (default) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Device encoders built (§6.3). Integrate with `q8_weights` | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Both CUDA encoders passed the Op and sampled checkpoint checks (§6.3). Loader and Engine checks pending |
 | `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Pending |
 | `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Pending |
 | `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Pending |
