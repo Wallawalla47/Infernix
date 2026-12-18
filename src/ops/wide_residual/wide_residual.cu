@@ -141,6 +141,29 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
 }
 
+template <int N>
+__global__ void mtp_norm_kernel(const Pack* first, const Pack* weight, const Pack* second,
+                                const Pack* second_weight, Pack* out) {
+    pdl::enter();
+    const auto row = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
+    const bool other = blockIdx.y != 0;
+    auto src = (other ? second : first)[row];
+    auto gain = (other ? second_weight : weight)[threadIdx.x];
+    float sum[1] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 v = __bfloat1622float2(src.pair(i));
+        sum[0] += v.x * v.x + v.y * v.y;
+    }
+    rms_scales(sum);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 v = __bfloat1622float2(src.pair(i));
+        src.pair(i) = __hmul2_rn(__floats2bfloat162_rn(v.x * sum[0], v.y * sum[0]), gain.pair(i));
+    }
+    out[(static_cast<std::size_t>(blockIdx.x) * N + blockIdx.y) * kThreads + threadIdx.x] = src;
+}
+
 Pack* checked(const Tensor& t, int rows, int columns) {
     if (!t.data || reinterpret_cast<std::uintptr_t>(t.data) % alignof(Pack) ||
         t.dtype != DType::BF16 || t.ne[0] != rows || t.ne[1] != columns || columns <= 0 ||
@@ -178,6 +201,21 @@ void launch(const Tensor& streams, WideResidualWrite write, const Tensor* input,
 }
 
 } // namespace
+
+void mtp_normalize(const Tensor& first, const Tensor& weight, const Tensor* second,
+                   const Tensor* second_weight, Tensor& out, cudaStream_t stream) {
+    if (bool(second) != bool(second_weight)) { throw std::invalid_argument("incomplete MTP norm pair"); }
+    const int n = first.ne[1], count = second ? 2 : 1;
+    const auto* x = checked(first, kWidth, n);
+    const auto* w = checked(weight, kWidth, 1);
+    const auto* y = second ? checked(*second, kWidth, n) : nullptr;
+    const auto* v = second ? checked(*second_weight, kWidth, 1) : nullptr;
+    auto* result = checked(out, kWidth * count, n);
+    const auto kernel = second ? mtp_norm_kernel<2> : mtp_norm_kernel<1>;
+    const pdl::LaunchConfig config{dim3(n, count), dim3(kThreads), 0, stream};
+    const auto error = pdl::launch_consumer(config, kernel, x, w, y, v, result);
+    if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }
+}
 
 void wide_residual_expand(const Tensor& embedding, Tensor& streams, const WideResidualRead& first,
                           const WideResidualRead* second, cudaStream_t stream) {

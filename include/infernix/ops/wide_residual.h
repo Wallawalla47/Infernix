@@ -41,4 +41,11 @@ void wide_residual_boundary(Tensor& streams, const WideResidualWrite& write, con
                             const Tensor* extra, const WideResidualRead& first,
                             const WideResidualRead* second, cudaStream_t stream);
 
+// Mistral 5's MTP has no wide residual. Apply the same two BF16
+// rounding points and epsilon to a single [3072,T] row stream. With a
+// second pair, normalize both independently into [6144,T], first on top
+// (embedding, then hidden). No scratch. Disjoint output.
+void mtp_normalize(const Tensor& first, const Tensor& weight, const Tensor* second,
+                   const Tensor* second_weight, Tensor& out, cudaStream_t stream);
+
 } // namespace infernix::ops
