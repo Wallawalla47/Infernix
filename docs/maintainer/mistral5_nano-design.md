@@ -250,9 +250,33 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
-- **Claimed (2026-12-18, Codex)** — model-side sparse mixer execution and
-  workspace planning for the trunk and MTP, from normalized input through
-  output projection. Includes separate index and KV page maps and FP8-blocked.
+- **Built (2026-12-18, Codex)** — model sparse mixer, claim `43b73038b`,
+  implementation `bbddc360a`. Files `src/models/mistral5/execution/sparse_mqa.{h,cpp}`,
+  `src/models/mistral5/sources.cmake`, `tests/models/mistral5/{test_sparse_mqa.cpp,tests.cmake}`.
+  - Borrowed Parameters and a shared planning/execution path for the normalized
+    input, affine query LayerNorm, index projections (merged or separate key
+    and weights), normalized index append, selection, QKV parent, KV write,
+    attention and output projection. Program supplies physical slots and tables.
+    VQ uses the attention Op's append. No publication of committed lengths here.
+  - **Checks** on Windows RTX 5090 SM120a, MSVC Release, CUDA 13.4 in the shared
+    venv under both locks. `.\build_native_target.bat infernix_mistral5_sparse_mqa_test`
+    and `.\build-windows\tests\Release\infernix_mistral5_sparse_mqa_test.exe`
+    passed. Two rows (positions starting at 4,094 and 62), BF16 and FP8-blocked
+    caches at widths 1, 8 and 9. Full-size synthetic BF16 projections, separate
+    index matrices at width 9. Every output matched the BF16-rounded FP64
+    formula. Guard bytes and scope release passed. Measured and planned scratch
+    both 1,108,224 / 8,864,000 / 8,915,200 B respectively. Scoped `git diff --check`,
+    `git diff --cached --check` and inline PowerShell local links (55), anchors and
+    table widths passed.
+  - **Mutations.** Flipping the signed query factor on graph replay excluded
+    the new values on the long row, preserving the short dense result in all six
+    cases. No kernel source mutant.
+  - **Open** — real weights, quantized drafter, other cache codecs at the
+    model boundary, padded calls, Program transactions, lossless, timings and R1.
+
+- **Claimed (2026-12-18, Codex)** — Mistral 5 artifact binding and materialization
+  for the sparse mixer. Exact BF16 and stored-scale MXFP8 trunk, stored drafter
+  projections, checked against the converted local artifact.
 
 - **Model (`src/models/mistral5/`, new).**
   - `config` reads `params.json` (the Mistral format) and the artifact config. It refuses keys whose semantics differ
