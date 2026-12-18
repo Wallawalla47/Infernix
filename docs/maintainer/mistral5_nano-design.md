@@ -3181,6 +3181,13 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
+- **Claimed (2026-12-18, Codex)** — Capture the trunk and
+  vocabulary head for exact batch and verification widths. Keep
+  proposal, host policy, masks and commit outside this first
+  capture. Budget the executable memory alongside expert frames.
+  Compare output bits, acceptance, TTFT and time per emitted
+  token with eager mode, including short and sparse histories.
+
 - **Built (2026-12-18, Codex)** — `5ae324d70`, claim `2bae50d9c`.
   `src/models/mistral5/program/program.h`,
   `src/runtime/engine/mistral5_instance.cpp`,
