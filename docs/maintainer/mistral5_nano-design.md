@@ -930,6 +930,13 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
 
 ### 9.3 GDP parent projection, conv and output
 
+**Built (2026-12-18, Claude): the conv's GDP split profile** `Rows3072x9216x4608` over C = 16,896 (q, then each
+head's three keys, then each head's three values, as `gated_delta_product` reads them). It is registered in
+`causal_conv1d_silu`'s split, snapshot-split and from-states-split forms. `infernix_causal_conv1d_silu_test` checks it
+against the FP64 oracle across T 1-1,024, with aliased states and pair-offset destinations, and against the
+contiguous form bit for bit: decode at B = 8, a masked verification batch, and the small-W and sequence kernels. On
+the code before it the cases fail (an unregistered profile).
+
 - **Parent.** One projection writes [q | k | v | z] (3072 + 9216 + 4608 + 1536 = 18,432 rows). The β/decay rows
   [72 + 24] are a separate BF16 GEMV, as in the reference: a new `gdn_gating_proj` profile [96, 3072].
   - The parent becomes a registered `gdn_input_proj` problem (Q8 under `default`; BF16 or `bf16_p12` under `served` and `exact`).

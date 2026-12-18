@@ -171,6 +171,9 @@ detail::CausalConvSplitGeometry resolve_split_geometry(std::int32_t channels, st
     if (channels == 12288 && out0.ne[0] == 2048 && out1.ne[0] == 2048 && out2.ne[0] == 8192) {
         return detail::CausalConvSplitGeometry::Rows2048x2048x8192;
     }
+    if (channels == 16896 && out0.ne[0] == 3072 && out1.ne[0] == 9216 && out2.ne[0] == 4608) {
+        return detail::CausalConvSplitGeometry::Rows3072x9216x4608;
+    }
     throw std::invalid_argument("causal_conv1d: split received an unregistered row profile");
 }
 
