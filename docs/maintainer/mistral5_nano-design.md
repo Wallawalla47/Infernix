@@ -2762,6 +2762,29 @@ the code before it the cases fail (an unregistered profile).
   identity of the processed pixels. Check the exact transforms first,
   then compare the tower against the pinned fork and include the
   temporary working set in admission.
+- **Built (2026-12-18, Codex)** — `88ff7c327`,
+  `tools/mistral5/reference/vision_capture.py` loads the 276 original
+  BF16 tensors into the pinned fork's own Pixtral modules and calls
+  its image processing entry point with Nano's projector settings.
+  RTX 5090, WSL Python 3.11 R1 venv, fork `16916ca8d880553d3fa46e40715654c1b6d2f2c3`.
+  Windows `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -m py_compile tools/mistral5/reference/vision_capture.py`
+  passed. Compared the native `cfc57b02c` traces below via
+  ```bash
+  source "$HOME/nemochonk/venv/bin/activate"
+  cd /mnt/e/Infernix/.local/wt-mistral5-design
+  p=/mnt/e/Infernix/.local/nemochonk/codex-score-1218/pixtral-device-1
+  python -B tools/mistral5/reference/vision_capture.py --source /mnt/e/Infernix-Models/sources/NemoChonk-Nano-95B-A7B-Preview --trace "$p" --out "$p/fork.json"
+  ```
+  Execution passed, **parity unresolved**. Fork repeats had zero
+  different BF16 words on all five grids. Native relative L2 /
+  worst cell relative L2 / minimum cosine against fork, in grid order
+  1×1 .01853/.01853/.99983, 7×3 .02465/.09666/.99730,
+  2×55 .03133/.14629/.99014, 55×2 .11365/.76180/.65038,
+  55×55 .11223/1.14038/.47765. The last grid had 8,990,565
+  differing words, max absolute .621094. Fork used native RMSNorm
+  and warned of unavailable optional torchcodec (raw planes supplied).
+  No mutation in this run. Synthetic pixels only, no language logits
+  or image-conditioned task quality measured.
 
 - **Built (2026-12-18, Codex)** — `cfc57b02c`, claim `bbe2c6a8f`.
   `src/models/mistral5/{sources.cmake,load/vision.{h,cpp},execution/vision.{h,cpp}}`
