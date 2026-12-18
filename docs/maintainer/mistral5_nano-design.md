@@ -2742,6 +2742,29 @@ the code before it the cases fail (an unregistered profile).
   then compare the tower against the pinned fork and include the
   temporary working set in admission.
 
+- **Built (2026-12-18, Codex)** — `0dc0ceef5`, claim `bbe2c6a8f`.
+  `include/infernix/ops/vision_patches.h`,
+  `src/ops/vision_patches/{pixtral.cu,sources.cmake}` and
+  `tests/ops/{test_pixtral_layout.cpp,tests.cmake}`. GPU pack
+  normalized planar pixels into 14×14 BF16 patches with K=640,
+  including 52 zero pads per row and local positions. Unfold
+  2×2 groups in channel-major order. No internal workspace.
+  - Windows RTX 5090, MSVC Release CUDA 13.4.92. First build
+    mistakenly named the CTest case `infernix_pixtral_layout_test`
+    as a Ninja target, failed before compilation. Corrected from
+    `build-windows/tests/CTestTestfile.cmake`.
+    ```powershell
+    build_native_target.bat infernix_ops_elementwise_test infernix_mistral5_prefix_cache_real_test infernix_mistral5_pair_real_test infernix_mistral5_generation_real_test
+    .\build-windows\tests\Release\infernix_ops_elementwise_test.exe pixtral_layout
+    ```
+    Passed at 1×1, 2×7, 55×1, 1×55 and 55×55 cells. Two graph
+    replays each. Checked every word against scalar pixel and
+    channel indexing, midpoint ties, subnormal edge, negative
+    zero, arbitrary BF16 bits, guards and the position table.
+    Swapped two spatial neighbors and saw the exact output change.
+    Refused cropped and malformed shapes. No speed claim or tower
+    qualification from these layout tests.
+
 - **Built (2026-12-18, Codex)** — WS7 vision Ops, claim `3b5156a41`, implementation `a75f84427`.
   - **D128 attention.** Use `softmax_attention` for one image, `packed_softmax_attention`
     with equal segment lengths or a device prefix sum for several. Segments count raw patches.
@@ -4154,11 +4177,53 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Extend R1-SB to 2048
-  prompt tokens and the generated suffix on the two-block pair.
-  Include the 2048th and 2049th visible keys, paired teacher
-  forcing and sparse route diagnostics. Report any free decode
-  divergence and retain original short controls.
+- **Built (2026-12-18, Codex)** — Long paired sparse check, claim
+  `568c0f3e9`. Used the existing pair runner
+  `tests/models/mistral5/test_pair_real.cpp`, `tools/mistral5/{reference/{run_r1.sh,r1_capture.py},upstream_check.py}`
+  (checker `865f13b23`, exact products `a1d5657f5`). Windows
+  RTX 5090 sm_120a, CUDA 13.4.92, MSVC Release, WSL pinned fork
+  `16916ca8d880553d3fa46e40715654c1b6d2f2c3`. Full 262144 vocabulary
+  of the 4,5 slice. M1 unmodified residual read, served MXFP8
+  matrices, BF16 expert inputs, BF16 KV. Used the §9.10 elementwise
+  build. Commands (Windows Python 3.11.15).
+  ```powershell
+  $slice='E:\Infernix\.local\nemochonk\slices\codex-m1-1218'
+  $linux='/mnt/e/Infernix/.local/nemochonk/slices/codex-m1-1218'
+  $code='/mnt/e/Infernix/.local/wt-mistral5-design/tools/mistral5/reference'
+  $tag='R1-SB-2048'
+  wsl --exec timeout -k 10s 315s bash "$code/run_r1.sh" "$linux/served" "$linux/$tag" --ids "$linux/prompt-2048.json" --prompt-tokens 2048 --kv-cache-dtype bfloat16 --repeat --probe-sparse
+  wsl --exec timeout -k 10s 225s bash "$code/run_r1.sh" "$linux/served" "$linux/R1-S8-64" --ids "$code/r1_prompt_ids.json" --prompt-tokens 64 --kv-cache-dtype fp8_ds_mla --repeat
+  $env:INFERNIX_TEST_MISTRAL5_SLICE="$slice\m1.infernix"
+  $env:INFERNIX_TEST_MISTRAL5_REFERENCE='1'
+  $env:INFERNIX_TEST_MISTRAL5_R1="$slice\$tag"
+  $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-$tag"
+  .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+  & 'E:\Infernix\.local\venv311-cuda\Scripts\python.exe' -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$tag" --engine "$slice\engine-$tag" --out "$slice\compare-$tag.json"
+  ```
+  - Both captures finite. S8 is capture only. SB pair passed
+    internal identity and history checks. 2055 inputs, both blocks'
+    six BF16 streams unchanged between Engine passes, all eight
+    forced FP32 vocabulary rows identical. Across engines free IDs
+    identical, 9/9 winners at 0 and 2047–2054 vs full prefill,
+    8/8 vs decode. Mean/max KL 7.179e-5/1.386e-4 and
+    7.296e-5/1.386e-4 respectively, max absolute logit differences
+    0.08517/0.08517 at 2047. The fork's own decode versus prefill
+    mean/max KL 2.265e-5/2.883e-5. Repeat versus prefill all 2055
+    winners unchanged, mean/max KL 1.586e-7/8.709e-6.
+  - **External stream gate failed** despite winner agreement. Max
+    relative L2 by stream 0.01048/0.00556/0.00256 after GDP and
+    0.01278/0.30450/0.04093 after sparse, all six over both fork
+    spreads. The worst was at 1368 (fork decode/prefill maximum
+    0.01957, repeat maximum 0.01103). One expert swapped on each
+    of 114 rows, including 230 vs 397 there. The other 1941 rows
+    reached 0.06392 on that stream. No swaps at or beyond 2045.
+    V differed in 471385 values, but rounding V through FP16 would
+    change zero fork and one Engine value. No fork repeat V or
+    expert changes. Read `compare-R1-SB-2048.json` by stream,
+    position and exchange count. No new source mutation. This does
+    not establish sparse ID equality, attribute all 114 exchanges
+    or qualify full Nano. The two full-model tests deferred after
+    WSL exceeded the window's conservative RAM threshold.
 
 - **Built (2026-12-18, Codex)** — `6bac1afda`, oracle
   `ca69e0fa3`, claim `5ab3e4bd4`. Sparse projected V and
