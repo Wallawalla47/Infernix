@@ -1462,7 +1462,7 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
             const std::uint32_t layer  = load.key / experts_;
             const std::uint32_t expert = load.key % experts_;
             const Pool& pool           = pools_[pool_of_layer_[layer]];
-            const std::uint8_t* source = banks_[layer] + static_cast<std::size_t>(expert) * host_strides_[layer];
+            const std::uint8_t* source;
             if (tier_ != nullptr) {
                 // T1: the RAM slot is pinned until the copy completes (admission required a host copy,
                 // and the Queue pin kept it since). An unpinned record never moves.
@@ -1479,6 +1479,9 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
                     host.unqueued(load.key); // an earlier copy of the key still holds the H2D pin
                 }
                 queue_pinned_[load.key] = 0;
+            } else {
+                // Streamed banks have no contiguous base address.
+                source = banks_[layer] + static_cast<std::size_t>(expert) * host_strides_[layer];
             }
             // The bank's own record: its stride, the pool's pitch.
             auto* destination = pool.base() + static_cast<std::size_t>(load.frame) * pool.pitch;
