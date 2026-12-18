@@ -143,6 +143,7 @@ std::optional<ExpertCacheTotals> Program::expert_cache_totals() const noexcept {
     const auto& stats = cache_->stats();
     return ExpertCacheTotals{.frames = cache_->frames(), .routed = stats.routed, .hits = stats.hits,
                              .promotions = stats.promotions, .landed = stats.landed,
+                             .duplicate_landings = stats.duplicate_landings,
                              .cpu_served = cpu_ ? cpu_->served_experts() : 0};
 }
 

@@ -973,13 +973,19 @@ void ExpertResidency::route_round(std::int32_t first_column, std::int32_t column
                 const std::uint32_t frame = reserved_[layer * landing_per_layer_ + n];
                 const std::int32_t expert = landed[n];
                 const std::uint32_t key   = layer * experts_ + static_cast<std::uint32_t>(expert);
-                if (expert >= 0 && static_cast<std::uint32_t>(expert) < experts_ &&
-                    (!filtered || std::find(group_.begin(), group_.end(), key) != group_.end()) &&
-                    pool.controller->adopt(key, frame, group_, round_, pool.commands)) {
+                const bool used_landing = expert >= 0 && static_cast<std::uint32_t>(expert) < experts_ &&
+                    (!filtered || std::find(group_.begin(), group_.end(), key) != group_.end());
+                if (used_landing && pool.controller->adopt(key, frame, group_, round_, pool.commands)) {
                     table[key]   = static_cast<std::int32_t>(frame);
                     table_dirty_ = true;
                     ++adopted;
                 } else {
+                    // A CPU-served miss may also start a background
+                    // promotion. A later round can stage the same key
+                    // while its original copy is still unpublished.
+                    if (used_landing && pool.controller->entry(key).state != ResidencyState::kAbsent) {
+                        ++stats_.duplicate_landings;
+                    }
                     pool.controller->release(frame);
                 }
             }

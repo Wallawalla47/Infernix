@@ -1042,6 +1042,7 @@ ExpertCacheTotals ExpertOffload::totals() const noexcept {
                              .hits       = s.hits,
                              .promotions = s.promotions,
                              .landed     = s.landed,
+                             .duplicate_landings = s.duplicate_landings,
                              .cpu_served = cpu_service_ ? cpu_service_->served_experts() : 0};
 }
 

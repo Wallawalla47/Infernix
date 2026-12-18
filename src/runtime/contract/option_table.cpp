@@ -99,12 +99,11 @@ constexpr std::array kRules = {
                [](const EngineOptions& o) { return !o.expert_stripe_path.empty(); }},
     OptionRule{"--route-trace", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return !o.route_trace_path.empty(); }},
-    // Only the Qwen4 start reads stored CPU rates (EngineOptions::cpu_rates_saved); the offloaded Qwen3.5 MoE settles
+    // Qwen4 and Mistral 5 read stored CPU rates (EngineOptions::cpu_rates_saved). The offloaded Qwen3.5 MoE settles
     // its CPU team's rates on every start, and the resident models have no CPU team. A front end's own option
     // (refuse_given_options): its default cannot be told from a given value in Engine options.
-    OptionRule{"--cpu-rates", kQwen4Models, kQwen35Models | kInkling,
-               "applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not "
-               "read stored CPU rates",
+    OptionRule{"--cpu-rates", kQwen4Models | kMistral5, kQwen35Models | kInkling,
+               "requires a Qwen4 or Mistral 5 CPU expert team",
                nullptr},
     // The prefix caches and their cost model.
     // Only the Qwen3.5 start resolves the registry; the Qwen4 family and Inkling 2 rank cache entries with fixed rates

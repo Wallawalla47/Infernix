@@ -397,8 +397,7 @@ int main() {
         failures += check(rejected, "--tolerant-tool-calls accepted a value other than on or off");
     }
     {
-        // Only Qwen3.8-Flash-Next reads the stored CPU rates: given to any other model, --cpu-rates is refused by
-        // name instead of doing nothing; its default is no reason to refuse.
+        // A model without saved rates refuses an explicit selection.
         const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
             try {
                 infernix::serve::refuse_unsupported_options(parse(arguments), architecture);
@@ -407,6 +406,8 @@ int main() {
             }
             return false;
         };
+        failures += check(!refused_for("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix", "--cpu-rates", "measure"}),
+                          "Mistral 5 refused --cpu-rates");
         failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
                           "Flash-Next refused --cpu-rates");
         failures += check(!refused_for("Qwen4MoeForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),

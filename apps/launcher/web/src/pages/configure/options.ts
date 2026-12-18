@@ -397,8 +397,8 @@ const EXPERTS: FormSection = {
       kind: "select",
       flag: "--cpu-rates",
       label: "CPU expert rates",
-      help: "Where the CPU expert team's speeds come from at startup (Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact). Saved (the default) reuses the rates stored beside the expert state, with no readings; a first start or a deleted file still measures. Measure reads them at every start, each reading waiting up to 20 s for a quiet CPU.",
-      usage: "Leave on Saved: a changed machine or configuration is stored as a new entry and measured on its first start. Use Measure only to refresh stored rates. The rates decide which experts the CPU serves, never the output.",
+      help: "Qwen4 and Mistral 5 can use a CPU expert team. Saved reuses rates stored beside the expert state and measures them on first use. Measure probes at every start. Qwen4 can wait up to 20 s per reading for a quiet CPU.",
+      usage: "Leave on Saved for normal use. A new machine or team gets its own entry. The rates decide which experts the CPU serves.",
       options: [
         { value: "saved", label: "Saved" },
         { value: "measure", label: "Measure at every start" },

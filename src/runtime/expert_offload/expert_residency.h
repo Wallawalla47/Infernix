@@ -91,6 +91,7 @@ public:
         std::uint64_t shadows_at_loan = 0;
         std::uint64_t seeded         = 0; // experts loaded by the warm start
         std::uint64_t landed         = 0; // staged misses landed in reserved frames and adopted (S4)
+        std::uint64_t duplicate_landings = 0; // staged again while a promotion was still pending
         std::uint64_t demotions      = 0; // SSD tier: VRAM victims copied to RAM (T4)
         std::uint64_t refill_fallbacks = 0; // SSD tier: demotions whose refill read failed, copied over the link
         std::uint64_t d2h_demotions    = 0; // SSD tier: demotions copied over the link (no refill id, or past the budget)

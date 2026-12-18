@@ -63,8 +63,8 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
     for (auto& job : jobs) { generated.push_back(job.wait().generated_token_ids); }
     const auto stats = engine.runtime_stats();
     const auto& usage = stats.memory;
-    check(memory.runtime_reservation_bytes == memory.sequence.capacity_bytes + memory.workspace.capacity_bytes +
-                                              usage.device.experts + usage.host.staging &&
+    const auto& d = usage.device;
+    check(memory.runtime_reservation_bytes == d.kv + d.prefix + d.state + d.workspace + d.experts + d.staging &&
           usage.device.expert_frames && memory.expert_cache &&
           memory.expert_cache->frames == usage.device.expert_frames, "frame memory accounting");
     std::printf("eight-row rounds %llu, preemptions %llu, occupied %u\n",
@@ -130,12 +130,23 @@ void test(const char* path) {
         const auto warm = engine.runtime_stats().expert_cache;
         check(again.generated_token_ids == generated && again.readout && again.readout->top_logprob == readout,
               "cached experts changed the greedy output or prompt readout");
-        // With enough free frames, every miss of both prefill passes
-        // and plain decode is retained without a second PCIe copy.
-        check(cold && warm && cold->frames > cold->routed && cold->promotions == 0 &&
-              cold->landed > 0 && cold->landed + cold->hits == cold->routed &&
-              warm->hits - cold->hits == cold->routed && warm->routed == 2 * cold->routed &&
-              warm->landed == cold->landed, "incomplete cold landings or repeat misses");
+        // With free frames, every staged miss lands. A CPU job
+        // returns only a vector. The cache can promote its record
+        // separately with the remaining per-layer budget.
+        check(cold && warm, "missing expert traffic counters");
+        for (const auto& t : {*cold, *warm}) {
+            std::printf("routed %llu, hits %llu, staged landings %llu, CPU %llu, promotions %llu, duplicates %llu\n",
+                        static_cast<unsigned long long>(t.routed), static_cast<unsigned long long>(t.hits),
+                        static_cast<unsigned long long>(t.landed), static_cast<unsigned long long>(t.cpu_served),
+                        static_cast<unsigned long long>(t.promotions),
+                        static_cast<unsigned long long>(t.duplicate_landings));
+            check(t.hits + t.landed + t.duplicate_landings + t.cpu_served == t.routed,
+                  "unaccounted cold or repeat miss");
+        }
+        check(cold->frames > cold->routed && cold->promotions <= cold->cpu_served &&
+              warm->promotions <= warm->cpu_served &&
+              cold->landed > 0 && warm->hits - cold->hits >= cold->hits + cold->landed &&
+              warm->routed == 2 * cold->routed, "incomplete PCIe landings or repeat misses");
         auto capture = request;
         for (const auto token : generated) { capture.execution.constraint.steps.push_back({token}); }
         capture.execution.constraint.capture_logits = true;

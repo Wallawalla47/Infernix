@@ -516,7 +516,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         const auto memory = program.memory_usage();
         const auto extra = memory.device.experts + memory.host.staging;
         auto& resolved = out.instance->kv_capacity_resolution;
-        resolved.runtime_reservation_bytes += extra;
+        // The service sequence is device staging, precharged as a
+        // separate allocation in required. Its mapped host buffers
+        // never count towards the VRAM reservation.
+        resolved.runtime_reservation_bytes += extra + (assist ? sizeof(std::uint32_t) : 0);
         resolved.planned_slack_bytes -= extra;
     }
     std::string artifact_identity;

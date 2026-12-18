@@ -307,6 +307,8 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
                 "Experts copied into frames by the cache policy.");
         counter("expert_cache_landed_total", e.landed, b.landed,
                 "Staged misses adopted into frames.");
+        counter("expert_cache_duplicate_landings_total", e.duplicate_landings, b.duplicate_landings,
+                "Live staged expert copies discarded because another frame already holds or is loading the key.");
         counter("expert_cache_cpu_served_total", e.cpu_served, b.cpu_served,
                 "Misses computed by the CPU expert team.");
     }

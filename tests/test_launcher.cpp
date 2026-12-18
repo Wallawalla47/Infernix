@@ -473,6 +473,7 @@ void test_library() {
                   nano.hidden_size == 3072 && nano.num_experts == 512 && nano.vocab_size == 262144 &&
                   nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
             const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
+            check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
             check(flag_value(defaults, "--spec") == "auto" && flag_value(defaults, "--kv-capacity") == "auto" &&
                   flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
                   flag_value(defaults, "--draft-tokens") == "auto" &&

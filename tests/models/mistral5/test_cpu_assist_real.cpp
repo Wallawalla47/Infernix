@@ -1,6 +1,6 @@
 // Frozen 4,5 slice. Force a new token at each step, then score the
 // same sequence with the GPU-only staged route and compare every logit.
-// Run with INFERNIX_TMP_LINK_SHARE=auto and a fresh directory for rates.
+// Use the default link share and a fresh directory for rates.
 #include "infernix/engine.h"
 #include "runtime/contract/execution.h"
 
@@ -51,7 +51,7 @@ void run(const char* file, const fs::path& dir) {
     catch (const std::invalid_argument& e) {
         refused = std::string_view(e.what()).find("distinct") != std::string_view::npos;
     }
-    require(refused && fs::is_empty(dir), "rate output collision or missing CPU trial switch");
+    require(refused && fs::is_empty(dir), "rate output collision");
 
     std::vector<float> expected;
     {

@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
@@ -77,8 +78,13 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
                 .note = "saved " + prior->when, .confirmed = prior};
     }
     const int engines = eo::running_engine_count().load();
+    // Each Nano reading already streams over 2 GiB. In saved mode
+    // take consecutive readings on a cache miss. Explicit measure
+    // retains the full settling interval between probes.
+    std::function<void()> pause;
+    if (options.cpu_rates_saved) { pause = [] {}; }
     const auto result = eo::settle_cpu_rates([&] { return measure(layers, placement, clamp); },
-                                             {}, prior ? &*prior : nullptr);
+                                             pause, prior ? &*prior : nullptr);
     if (!path.empty() && !eo::overlapped_engine(engines)) { eo::save_cpu_rate_reference(path, key, result); }
     return result;
 }
@@ -86,11 +92,10 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
 } // namespace
 
 bool cpu_assist_requested(const EngineOptions& o) {
-    // During qualification, use the shared link-share experiment.
     // An all-PCIe control must not spin up a team or touch a sidecar.
-    if (o.lossless || o.purpose != EnginePurpose::Generation) { return false; }
+    if (o.lossless || o.reference || o.purpose != EnginePurpose::Generation) { return false; }
     const auto& config = temporary_switches::offload();
-    return config.link_share == Mode::kAuto ||
+    return config.link_share == Mode::kDivisor || config.link_share == Mode::kAuto ||
            (config.link_share == Mode::kFixed && config.link_share_fixed < 1.0);
 }
 
@@ -106,7 +111,8 @@ std::filesystem::path cpu_rate_path(const EngineOptions& o) {
 }
 
 void Program::start_cpu_assist(const EngineOptions& options, const std::string& identity) {
-    const auto& switches = temporary_switches::offload();
+    auto switches = temporary_switches::offload();
+    if (switches.link_share == Mode::kDivisor) { switches.link_share = Mode::kAuto; }
     const auto placement = eo::cpu_placement(switches, kWorkers);
     const auto clamp = model_.config.relu2_clamp;
     std::vector<Service::Layer> layers;

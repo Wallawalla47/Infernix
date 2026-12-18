@@ -103,12 +103,12 @@ flash-next	--expert-state off	ok
 qwen4-moe	--expert-state off	ok
 inkling2	--expert-state off	refused: Inkling 2: --expert-state applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
 mistral5	--expert-state off	ok
-qwen35-dense	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
-qwen35-moe	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
-qwen35-moe-offloaded	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
+qwen35-dense	--cpu-rates measure	refused: --cpu-rates requires a Qwen4 or Mistral 5 CPU expert team
+qwen35-moe	--cpu-rates measure	refused: --cpu-rates requires a Qwen4 or Mistral 5 CPU expert team
+qwen35-moe-offloaded	--cpu-rates measure	refused: --cpu-rates requires a Qwen4 or Mistral 5 CPU expert team
 flash-next	--cpu-rates measure	ok
 qwen4-moe	--cpu-rates measure	ok
-inkling2	--cpu-rates measure	refused: Inkling 2: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
+inkling2	--cpu-rates measure	refused: Inkling 2: --cpu-rates requires a Qwen4 or Mistral 5 CPU expert team
 mistral5	--cpu-rates measure	ok
 qwen35-dense	--expert-stripe stripe.bin	ok
 qwen35-moe	--expert-stripe stripe.bin	ok

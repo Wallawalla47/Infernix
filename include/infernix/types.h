@@ -2226,6 +2226,7 @@ struct ExpertCacheTotals {
     std::uint64_t hits       = 0; // of those, served from a frame
     std::uint64_t promotions = 0; // experts copied into frames by the cache policy
     std::uint64_t landed     = 0; // staged misses adopted into frames
+    std::uint64_t duplicate_landings = 0; // live staged copies already loading or resident in another frame
     std::uint64_t cpu_served = 0; // misses computed by the CPU expert team
 };
 

@@ -210,7 +210,7 @@ MemorySummary Program::memory_summary() const {
             .frames = cache_->frames(), .startup_frames = cache_->frames(),
             .routed_experts = sources_.size() * 512, .frame_bytes = cache_->frame_bytes(),
             .staging_bytes = plan_.staging.bytes + cache_->pinned_bytes() +
-                             (cpu_ ? cpu_channel_bytes() + sizeof(std::uint32_t) : 0),
+                             (cpu_ ? sizeof(std::uint32_t) : 0),
             .host_ram_bytes = model_.backing.stats().pinned_bytes - model_.pinned_weights()};
     }
     return m;

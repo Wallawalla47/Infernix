@@ -29,6 +29,7 @@ int main() {
                                                           .hits       = 900,
                                                           .promotions = 50,
                                                           .landed     = 5,
+                                                          .duplicate_landings = 2,
                                                           .cpu_served = 60};
     Metrics metrics;
     metrics.configure("custom\"model\\name\nline", options, memory, baseline);
@@ -43,6 +44,7 @@ int main() {
                                                             .hits       = 1332,
                                                             .promotions = 80,
                                                             .landed     = 9,
+                                                            .duplicate_landings = 5,
                                                             .cpu_served = 100};
     metrics.first_token({.prepare_seconds = 0.05, .elapsed_since_submit_seconds = 0.2});
     const auto live = metrics.render(running, true);
@@ -55,6 +57,7 @@ int main() {
               live.find("infernix_expert_cache_hits_total 432\n") != std::string::npos &&
               live.find("infernix_expert_cache_promotions_total 30\n") != std::string::npos &&
               live.find("infernix_expert_cache_landed_total 4\n") != std::string::npos &&
+              live.find("infernix_expert_cache_duplicate_landings_total 3\n") != std::string::npos &&
               live.find("infernix_expert_cache_cpu_served_total 40\n") != std::string::npos,
           "expert-cache counters start after warmup and the frames gauge is absolute");
     {
