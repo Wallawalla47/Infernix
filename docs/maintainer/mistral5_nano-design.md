@@ -85,6 +85,15 @@ are collected in §19.
 
 ## 2. Baselines, battery and predictions
 
+- **Claimed (2026-12-18, Codex)** — Matched public Engine and HTTP
+  benchmarks. Add the weight-set selector, attest the resolved execution
+  route, then collect plain baselines before comparing drafting. Keep
+  cold and warm TTFT apart and retain raw times, per-repetition prefill
+  and output decode rates, draft acceptance and cache statistics. Use the
+  same input IDs, GPU, context, seed, sampling and warmup for each pair.
+  Compare medians, tails and worst cases, plus §14.4 quality. No performance
+  gate can replace a failed quality gate.
+
 On 2026-12-17 no engine ran this model on an RTX 5090 or any SM120 GPU (§4.1). §24.1 (2026-12-18) supersedes that:
 NInfer-all publishes single-request 5090 rows, entered below as reported and not reproduced. The baselines are the
 Infernix configurations nearest in workload, measured on this machine, plus the floors of §8. Each row's workload and metric are fixed now.
@@ -908,8 +917,37 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 ### 6.4 Disclosure (owner requirement)
 
-- **Claimed (2026-12-18, Codex)** — Conversion disclosure for the three
-  weight sets in LoadSummary, the startup log and the server plan.
+- **Built (2026-12-18, Codex)** — `e8ea99202`, claim `99d779b4b`.
+  `include/infernix/types.h`, `src/models/mistral5/load/trunk.{h,cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `src/serve/plan_report.cpp`,
+  `tests/models/mistral5/{test_generation_real.cpp,serve_real.py}`,
+  `docs/{README,cli,serving,weight-conversion}.md`. Plan and LoadSummary give the set,
+  parent count, MXFP8, Q8 projections and head counts, BF16 and encoded
+  bytes without unchanged rows. Added the actual load time for converted
+  matrices (including reads and transfers), and the startup explanation.
+  Applied the common Engine option checks before family normalization.
+  - Windows CPU, `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -m py_compile tests/models/mistral5/serve_real.py`
+    passed. With the full model variable empty, `-B tests/models/mistral5/serve_real.py`
+    returned 77. `python.exe -B -` in the same 3.11 environment with
+    `json.loads(f.read(struct.unpack("<Q", header[8:16])[0]))` on the
+    §5.1 artifact (569,312 bytes of JSON), summing the ranges of text
+    Uses declaring load forms by unique physical parent, then
+    `check_conversion(row, mode)` from `runpy.run_path("tests/models/mistral5/serve_real.py")`.
+    Matched the independent dimension formulas. MXFP8 1,233,125,376,
+    Q8 projections 2,095,054,848 and Q8 head 805,306,368 parameters.
+    Incrementing each of matrix count, BF16 bytes, encoded bytes and
+    head count separately was caught for all three sets.
+  - Windows 5090 commands in §9.8. The Python smoke now runs
+    `infernix-serve.exe $env:INFERNIX_TEST_MISTRAL5_FULL --max-context 256 --kv-capacity auto --max-concurrency 2 --spec off --weights SET --plan FILE`
+    for served, exact and default before starting HTTP.
+    All fit and passed. BF16 bytes to encoded bytes 2,466,250,752
+    to 1,271,660,544 served, zero to zero exact, 8,266,973,184
+    to 4,353,294,336 default. The full 5090 window measured wall time
+    2.000–2.018 s default and 0.713–0.722 s served. Default misses
+    §2's subsecond prediction. These timings include matrix I/O,
+    transfer and encoder synchronization.
+  - Scoped and staged whitespace, design links, anchors and table widths
+    passed. Full-depth qualification, release card and publication pending.
 
 - **Load log, Info.** One line at the point of conversion, for example:
 
@@ -1367,6 +1405,30 @@ the code before it the cases fail (an unregistered profile).
   `wo` (K = 1,536, under today's 2,048 two-limb minimum) is decided by measurement.
 
 ### 9.4 Static wide residual (D9)
+
+- **Built (2026-12-18, Codex)** — `37e8db185`, lossless WS5 component.
+  `include/infernix/ops/wide_residual.h`, `src/ops/lossless/lossless_ops.cu`,
+  `tests/ops/{test_lossless_ops.cu,lossless_ops_oracle.py}`.
+  Exact three-stream read, expand
+  and write operations under §9.11. Preserve SQ5's BF16 coefficients,
+  branch and retained products and the FP32 addcmul boundary. Round the
+  exact three-term dot to BF16 once and use the exact mean of the BF16
+  squares rounded to FP32. FP32 epsilon addition, correctly rounded
+  rsqrt, FP32 normalization with BF16 rounding before the norm weight.
+  Compare every output and stream word with a rational oracle.
+  - Windows CPU, Python 3.11.15, `python.exe -m py_compile tests/ops/lossless_ops_oracle.py`
+    and `python.exe -B -` importing the same module and iterating
+    `wide_residual_cases()`. Eight combinations, 442,368 stream and
+    readout words. Checked sizes, that the read-only case left all
+    streams intact, that its cancellation example gave a nonzero read,
+    that addcmul rounded to 0x3f96, and that requesting a second read
+    preserved the first. CPU arithmetic mutations in the same
+    interpreter: FP32 left-to-right on [2^49, 1/2, −2^49] returned
+    zero versus 1/2 exact. Direct BF16 rounding of the sum at the
+    addcmul midpoint returned 0x3f97 versus 0x3f96 via FP32.
+  - GPU command under §9.11. All 442,368 words matched.
+    No public lossless selection, performance data or verification of
+    coefficient folding from logits here.
 
 - **Built (2026-12-18, Codex)** — `19527294e` claim, `540ec8e92` implementation.
   `src/models/mistral5/{config.*,load/wide.*,execution/block.*}`,
@@ -1916,9 +1978,48 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Use the shared ExpertResidency
-  controller in plain generation, including VRAM planning, frame hits,
-  route download, promotion, telemetry and cold vs warm checks.
+- **Built (2026-12-18, Codex)** — `a160285f8`, claim `312a5b040`.
+  `src/models/mistral5/{sources.cmake,execution/trunk.*,program/{experts.cpp,generation.cpp,lanes.cpp,program.h,score.cpp}}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `include/infernix/types.h`,
+  `tests/models/mistral5/test_generation_real.cpp`, `docs/cli.md`.
+  Plain generation uses the common ExpertResidency controller, one
+  fixed pool of 3,342,336-byte frames. Price route, landing and frame
+  tables (and pinned mirrors), VRAM slack, chunk rounding and OS budget.
+  All MXFP4 banks remain pinned. Scoring stays on staging. On generation
+  download selected IDs after the join, reuse the sampling fence, exclude
+  failed and cancelled decode rows from admission. Bounded LFRU promotions,
+  one per bank for decode and min(columns,10) for prefill, untuned.
+  - Windows RTX 5090 sm_120a, CUDA 13.4.92, MSVC Release, shared locks.
+    Same full artifact and environment as §5.1.
+    ```powershell
+    build_native_target.bat infernix-launcher infernix infernix-serve infernix_bench infernix_mistral5_trunk_real_test infernix_mistral5_generation_real_test infernix_ops_lossless_test infernix_mistral5_engine_real_test infernix_launcher_test infernix_option_matrix_test infernix_plan_report_test infernix_serve_options_test infernix_engine_options_test infernix_bench_support_test
+    .\build-windows\tests\Release\infernix_mistral5_trunk_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\apps\Release\infernix.exe $env:INFERNIX_TEST_MISTRAL5_FULL --prompt 'Name the capital of France.' --max-context 256 --weights served --greedy --spec off --reasoning-effort low --thinking-budget 5 --max-new 64
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tests/models/mistral5/serve_real.py build-windows/apps/Release/infernix-serve.exe
+    ```
+    The first monitor timed out after 40 min waiting for the other
+    sessions, without building or using the GPU. A second monitor
+    observed all locks clear for 180.16 s, took 14:41:58 to 14:50:27
+    including §16.9 builds, §9.11, §2 and §6.4 checks. All passed.
+    The uncached trunk again matched split and graph runs on default
+    and served. Worst normalized head errors 1.41e-8 and 1.20e-7.
+    Default, 8,211 frames: first six-token request 212/2,561 hits,
+    repeat 1,173/2,561, 558 promotions. Identical readout and token
+    IDs, then six forced steps exactly matched all 1,572,864 FP32
+    scoring logits. Six two-row rounds, cancellation, failed-row
+    injection and recovery passed. Eight lanes, nine FP8 pages and
+    restricted VRAM: 382 frames, 6,960 promotions, 23,300 hits, four
+    eight-row rounds. Outputs matched serial and no page remained.
+    Served CLI: 7,395/7,395 planned, 23.0 GiB in frames, 531 MiB
+    free. Paris after five thinking tokens, 48.4 prefill and 23.5
+    decode tokens/s (single smoke). HTTP Paris matched in both modes,
+    eight events. Cold/warm and forced-replacement checks are coverage,
+    not an independent model oracle.
+  - Scoped and staged whitespace and design links, anchors and table
+    widths passed. No saved state, driver spill test,
+    runtime resize, SSD service, CPU misses or speculative settlement.
+    No matched speed comparison or corpus-quality result.
 
 - **Format and records.** §6.2. Frames, RAM tier, SSD tier, miss planner and drafter pool use `record_stride` and
   carry over. CSF is NVFP4-only and stays off.
@@ -2182,7 +2283,9 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.11 Lossless and reproducible counterparts (every Op)
 
-- **Claimed (2026-12-18, Codex)** — Exact affine indexer LayerNorm with
+- **Built (2026-12-18, Codex)** — `37e8db185`, claim `99d779b4b`.
+  `include/infernix/ops/layer_norm.h`, `src/ops/lossless/lossless_ops.cu`,
+  `tests/ops/{test_lossless_ops.cu,lossless_ops_oracle.py}`. Exact affine indexer LayerNorm with
   bias for 3,072-wide queries and 128-wide keys, including pitch 132.
   BF16 inputs. Round the exact mean once to FP32. Round the centered
   difference and its square individually to FP32, then the exact mean
@@ -2191,6 +2294,24 @@ the code before it the cases fail (an unregistered profile).
   gain and bias. One BF16 output cast. Require identical output bits
   against the rational and correctly rounded rsqrt oracle. This is a
   component contract pending the complete lossless model route.
+  - Windows CPU, Python 3.11.15. `python.exe -m py_compile tests/ops/lossless_ops_oracle.py`
+    and `python.exe -B -` importing `lossless_ops_oracle` from `tests/ops`
+    and iterating `index_norm_cases()`. The initial constant-row check
+    incorrectly expected both negative-zero biases to stay negative.
+    At indices 541 and 2,028 the positive-zero product adds to -0
+    giving +0. Track signed zeros explicitly in the oracle and check
+    both signs with a deterministic gain and bias pair. Passed lengths
+    and constant-row checks (128, 1,152 and 9,216 outputs). A rational
+    search over gains from 0x3f81 found an affine FMA mutation on
+    alternating ±1 (0xb501 vs 0xb500). On 127 × −4096 and one −4128
+    the uncentered FP32 second moment minus squared mean gave 8
+    instead of 127/16. Both differences reproduced in CPU checks.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release. Build as in §16.9.
+    `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tests/ops/lossless_ops_oracle.py build-windows/tests/Release/infernix_ops_lossless_test.exe lossless_ops build-windows/tests/oracle-cache`.
+    All 82 cases passed. Exact index norm matched 10,496/10,496
+    words including poisoned padding. See §9.4 for the residuals.
+  - Scoped and staged whitespace, design links, anchors and table widths
+    passed. No performance measurement or public lossless integration.
 
 - **Reproducible.** Column-invariant schedules: the fixed sparse-MQA split count, MXFP8 FP32 chains in K order, the Q8
   SIMT pair, the exact A16 expert routes, GDP on the 16-token call grid. No value atomics; deterministic top-k.
@@ -2757,9 +2878,21 @@ Tests taken from bugs other engines found on related Ops:
     `zipfile.ZipFile(...).infolist()` and `pickletools.genops(data.pkl)`
     on `E:\Infernix\.local\nemochonk\spike\served-bfloat16\captures.pt`.
     The old 32,768-row spike stores eight decode logits and one extra
-    sample before 1,024 + 1,024 + 959 prompt rows. No numerical comparison
-    with that spike. New WSL hook shapes, native branch and full-vocabulary
-    R1 runs are unverified. No M1 or model quality claim.
+    sample before 1,024 + 1,024 + 959 prompt rows.
+  - Follow-up CPU spot check on that historical R1-SB spike, same Python
+    `-B -`, `zipfile.ZipFile.getinfo` and `numpy.frombuffer(dtype="<f4")`
+    on only the last rows of uncompressed storages. Called
+    `_logits(zip(prompt, first, strict=True), 2999)` on storage 29's
+    last eight rows vs 16–23. KL (prefill to decode) mean 3.32564e-5,
+    max 5.02552e-5 at 3,004, slightly over the rounded 5e-5 in the spike
+    table. Max absolute logit change 0.040773 at 3,002, top-1 8/8.
+    The last sample (26) vs prompt at 3,006 differed by up to 3.00407e-5,
+    so keep it separate. `_spread(steps, prefill, 3, 2999)` on each
+    block's rows from 0–15 vs the last eight of 24–25 gave worst
+    per-stream relative L2 0.004136 and 0.018067, respectively, the
+    latter at 3,006 (distinct from the earlier joint-stream metric).
+    New WSL hook shapes, native branch and full-vocabulary R1 runs
+    remain unverified. No M1 or model quality claim.
 
 - **Same-weights correctness (the Phase 5 exit).**
   - Per-block checks of Infernix against R1 (`tools/mistral5/upstream_check.py`, as `tools/flash_next/upstream_check.py`)
@@ -3343,8 +3476,49 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 16.9 Launcher, docs, comparison
 
-- **Claimed (2026-12-18, Codex)** — Launcher family detection and weight
-  selector, serving option table, plain text defaults and coverage.
+- **Built (2026-12-18, Codex)** — `07dc271ef`, claim `99d779b4b`.
+  `include/infernix/option_table.h`, `src/runtime/{contract/option_table.cpp,engine/model_instance.cpp}`,
+  `src/serve/serve_options.cpp`, `src/launcher/{artifact_scan.cpp,model_defaults.cpp,option_support.*}`,
+  `apps/launcher/web/src/{lib/api-types.ts,lib/format.ts,pages/configure/options.ts}`,
+  `apps/launcher/assets/index.html.gz`, `tests/{test_launcher.cpp,test_option_matrix.cpp,fixtures/option_matrix.golden.txt}`,
+  `docs/launcher.md`. Reads Nano's nested params, counts mixer positions,
+  recognizes MXFP4 and offers the three sets with footprint guidance.
+  Defaults chosen for plain text: 8,192 tokens, two lanes, automatic
+  BF16 pool, drafting and prefix reuse off. No unsupported MTP or
+  vision launch even if components are present.
+  - Windows CPU, `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tests/test_launcher_option_coverage.py`.
+    Initially failed for missing `--weights` in the form. All five
+    checks passed after adding it and again after updating the rules.
+    Shared GPU/build protocol. Commands from the worktree root:
+    ```powershell
+    npm --prefix apps/launcher/web ci --no-audit --no-fund --prefer-offline
+    npm --prefix apps/launcher/web test
+    npm --prefix apps/launcher/web run build
+    build_native_target.bat infernix-launcher infernix infernix-serve infernix_bench infernix_mistral5_trunk_real_test infernix_mistral5_generation_real_test infernix_ops_lossless_test infernix_mistral5_engine_real_test infernix_launcher_test infernix_option_matrix_test infernix_plan_report_test infernix_serve_options_test infernix_engine_options_test infernix_bench_support_test
+    .\build-windows\tests\Release\infernix_launcher_test.exe
+    $env:INFERNIX_UPDATE_GOLDEN='1'
+    .\build-windows\tests\Release\infernix_option_matrix_test.exe
+    $env:INFERNIX_UPDATE_GOLDEN='0'
+    .\build-windows\tests\Release\infernix_option_matrix_test.exe
+    .\build-windows\tests\Release\infernix_plan_report_test.exe
+    .\build-windows\tests\Release\infernix_serve_options_test.exe
+    .\build-windows\tests\Release\infernix_engine_options_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_engine_real_test.exe
+    ```
+    Passed. Five web suites and TypeScript and Vite bundle,
+    877,054 B gzip. npm warned about deprecated Recharts and Node
+    module.register; esbuild and Tailwind install scripts were blocked,
+    but packaging worked. The licence script reported 18 packages
+    without a standalone licence file; generated notices were identical
+    by Git blob hash. Native tests passed. Verified with
+    `git diff --numstat -- tests/fixtures/option_matrix.golden.txt`
+    and scoped diff: 79 additions (67 Nano rows plus 12 weight
+    refusals on other families), zero deletions. All five real scoring
+    checks passed again. Worst absolute log probability error 8.63e-7.
+  - Scoped and staged whitespace, links, anchors and table widths passed.
+    Synthetic scanner config includes an MTP and vision component,
+    attempts to restore unsupported options, and a pattern with FFN
+    suffixes. No published catalog entry, download or graphical launch test.
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
