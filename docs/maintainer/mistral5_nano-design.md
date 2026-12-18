@@ -2560,6 +2560,13 @@ the code before it the cases fail (an unregistered profile).
     MTP stem 0.001378. Q4, BF16, K/V split history and replacement
     checks passed. Full Engine width check in §11.
 
+- **Claimed (2026-12-18, Codex)** — Accelerate exact MXFP8
+  products for the reference by proving when every partial sum
+  fits in 64 bits. Keep wide accumulation outside this range.
+  Check exact results, cancellation across the cutoff and
+  bitwise repeat of the 3404-target serving reference. This
+  targets the cost of quality evaluation.
+
 - **Built (2026-12-18, Codex)** — `79c9d94f3`, claim
   `ae82d587e`. `include/infernix/ops/{mxfp8_activation,mxfp8_product}.h`,
   `src/ops/linear/mxfp8/{mxfp8_activation.cu,mxfp8_product.cu,sources.cmake}`,
@@ -3358,11 +3365,73 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
-- **Claimed (2026-12-18, Codex)** — Resolve automatic Nano
-  speculation in the measured single-lane INT8 default-weight
-  configuration with a bundled Q2 MTP. Check depth, disabled,
-  missing-component, scoring and unsupported lane cases. Preserve
-  explicit choice and verify exact greedy and sampled outputs.
+- **Built (2026-12-18, Codex)** — `6bac1afda`, claim
+  `3b5ec36ea`. Resolve auto to one draft with a bundled Q2
+  MTP, default weights, one lane and INT8 KV. Other automatic
+  profiles stay plain. Explicit MTP still supports 1–7. Caps
+  respected, depth static, no per-request adaptation yet.
+  `src/models/mistral5/load/mtp.{cpp,h}`,
+  `src/runtime/engine/{engine.cpp,mistral5_instance.h,mistral5_instance.cpp}`,
+  `tests/models/mistral5/{test_chain_real.cpp,test_pair_real.cpp}`,
+  `docs/{cli,serving}.md`.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release, Python 3.11.15.
+    §2 full artifact and two-block no-draft pair (§14.4).
+    ```powershell
+    .\build_native_target.bat infernix_mistral5_pair_real_test infernix_mistral5_chain_real_test infernix infernix-serve infernix_option_matrix_test infernix_engine_options_test infernix_cli_options_test infernix_serve_options_test infernix_bench infernix-perplexity
+    foreach ($test in 'option_matrix','engine_options','cli_options','serve_options','mistral5_chain_real') {
+        & ".\build-windows\tests\Release\infernix_${test}_test.exe"
+    }
+    .\build-windows\apps\Release\infernix.exe $env:INFERNIX_TEST_MISTRAL5_FULL --prompt 'Name the capital of France.' --max-context 512 --weights default --kv-dtype int8 --greedy --max-new 32 --reasoning-effort low --thinking-budget 5
+    ```
+    All passed including golden matrix, fixed-depth conflict
+    refusal, two-lane and scoring plain plans, fixed K3 vs
+    capped and implicit K1, exact sampled and greedy automatic
+    vs off and nonfinite recovery. CLI without --spec selected
+    K1 and accepted 6/8 proposals. Owned diff checks passed.
+  - Repeated the paired chat command below under `varied-2`
+    after Q8 `b551fcde1`. 64/64 matched within build. The
+    four explicit settings test the depth choice independently
+    of the automatic selector. Same order, prompts and units.
+
+  | Phase, source, offset, prompt tokens | Plain | K1 | K2 | K3 |
+  |---|---:|---:|---:|---:|
+  | first pg19-00-0 112 | 540.5 / 1089.6 | 540.4 / 1076.3 | 541.4 / 1220.8 | 545.5 / 1532.8 |
+  | first pg19-00-4096 115 | 164.4 / 970.7 | 169.6 / 735.5 | 170.4 / 719.9 | 171.8 / 803.2 |
+  | first wikitext-00-0 117 | 200.2 / 1155.9 | 210.3 / 1026.6 | 210.1 / 1117.8 | 212.9 / 1302.7 |
+  | first wikitext-00-4096 104 | 147.6 / 1022.5 | 160.7 / 919.0 | 158.1 / 982.5 | 157.7 / 1121.2 |
+  | first zhwiki-00-0 243 | 387.5 / 1268.3 | 407.7 / 1116.6 | 406.2 / 1159.1 | 406.0 / 1345.4 |
+  | first zhwiki-00-4096 238 | 302.5 / 986.5 | 325.1 / 739.4 | 313.8 / 737.8 | 316.6 / 804.5 |
+  | first sglang-00-0 114 | 305.5 / 1711.0 | 318.9 / 1705.2 | 309.6 / 1804.9 | 312.8 / 2034.2 |
+  | first sglang-00-4096 121 | 329.6 / 1389.7 | 346.1 / 1394.4 | 337.9 / 1466.8 | 334.5 / 1606.7 |
+  | repeat pg19-00-0 112 | 283.5 / 1171.1 | 282.7 / 1113.8 | 266.6 / 1227.7 | 260.4 / 1455.5 |
+  | repeat pg19-00-4096 115 | 214.1 / 1007.2 | 210.8 / 740.1 | 209.0 / 728.4 | 207.8 / 803.8 |
+  | repeat wikitext-00-0 117 | 244.5 / 1131.3 | 248.3 / 999.4 | 243.9 / 1058.8 | 245.3 / 1231.1 |
+  | repeat wikitext-00-4096 104 | 174.9 / 1018.3 | 186.8 / 874.5 | 180.6 / 942.4 | 181.8 / 1078.3 |
+  | repeat zhwiki-00-0 243 | 391.9 / 1115.7 | 407.2 / 894.2 | 396.2 / 877.1 | 399.3 / 1017.9 |
+  | repeat zhwiki-00-4096 238 | 310.7 / 977.5 | 327.0 / 716.3 | 320.1 / 716.4 | 322.8 / 772.4 |
+  | repeat sglang-00-0 114 | 305.8 / 1533.5 | 318.2 / 1449.5 | 311.6 / 1502.2 | 310.6 / 1690.5 |
+  | repeat sglang-00-4096 121 | 325.6 / 1311.7 | 333.2 / 1211.4 | 332.8 / 1264.7 | 330.2 / 1387.8 |
+
+  - First and repeated decode tok/s, wall s. K0 105.90/109.65,
+    12.043/11.526. K1 116.61/127.01, 11.220/10.358, accepted
+    407/595. K2 110.32/122.15, 11.686/10.598, 507/980. K3
+    96.30/107.66, 13.069/11.704, 541/1351. K1/K2/K3 slower
+    than K0 on 1/4/11 requests by wall and by decode time,
+    worst wall +1.25/+7.05/+26.24%, worst decode time
+    +0.34/+12.04/+40.68%. Prompt slower on 13/13/14, worst
+    +8.84/+7.10/+6.80%. K1 traded mean prompt 297→310 ms
+    and 281→289 ms for the best pooled decode and wall.
+  - Python JSON comparison by phase and prompt against
+    `varied-1`. **Six of eight completions changed across
+    builds**, first different zero-based indices 30/86/16/53/
+    same/same/16/20 in table order. Each build repeated exactly.
+    All 64 prompt times fell 1.95–14.11%. Pooled decode times
+    fell 2.05–3.48%, but 1/4/6/8 requests by depth slowed,
+    worst +0.09/8.17/12.56/15.01%. Wall slower on 0/2/3/3
+    requests, worst +9.88%. These cross-build times include
+    changed output histories and acceptance. They do not isolate
+    Q8 time. No semantic judgement of changed responses, sampled
+    speed or guarantee that drafting wins on short outputs.
 
 - **Built (2026-12-18, Codex)** — `15b6f1bba`, claim
   `135bec851`, verification landing check `7f255be83`.
@@ -3788,11 +3857,50 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Inspect the 4,5 slice's
-  first sparse block. Compare actual top-ten route sets and V
-  values, including a counterfactual FP16 store, on the native
-  norm controls. Keep original snapshots and label probes.
-  Check for associations with individual stream errors.
+- **Built (2026-12-18, Codex)** — `6bac1afda`, oracle
+  `ca69e0fa3`, claim `5ab3e4bd4`. Sparse projected V and
+  actual router IDs on both implementations. Files
+  `tools/mistral5/{upstream_check.py,reference/{README.md,r1_capture.py}}`,
+  `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py,check_gdp_trace.py,check_sparse_trace.py}`.
+  - Same §12 automatic MTP build, RTX 5090 and pinned WSL fork.
+    Repeated both native norm commands below in fresh
+    `$case-routes` directories replacing `--probe-gdp` with
+    `--probe-sparse`. Same paired test and upstream_check. Both
+    passed pairing and internal equality. 50 norm calls and 40
+    gate checks each. Repeated the unittest and py_compile steps
+    below plus `-m py_compile tests/models/mistral5/check_sparse_trace.py`,
+    its `--help` and owned diff checks. All eight CPU tests
+    passed including order permutation, ID replacement, duplicate,
+    negative, 512 and FP16 underflow. Repeated the SB-native-norm
+    GDP oracle after factoring its norm and dot helpers, identical.
+  - **Physical V clarification for M1 below.** Both current
+    reference modes use the lossless BF16 K and V planes.
+    Counterfactual NumPy FP16 round trip changed 0/18176 V values
+    on each side in both runs. V across engines differed in
+    11114 (EB) and 15021 (SB) words, including inherited errors.
+    Repeated V and expert sets within R1 were identical.
+  - 69/71 expert sets matched per run. At token 21 Infernix
+    selected 199 vs 318, at 60 selected 73 vs 402. Second
+    stream worst relative L2 on matching vs changed sets
+    0.00881/0.24128 (EB) and 0.02989/0.24253 (SB).
+    ```powershell
+    & $py -B tests/models/mistral5/check_sparse_trace.py --source "$slice\served" --r1 "$slice\$case-routes" --engine "$slice\engine-$case-routes"
+    ```
+    Passed on both. At 0,21,60 every ordered ID matched an
+    exact CPU evaluation of the shortcut mix, RMSNorm, 512
+    projections and biased sigmoid. Substituting the fork's
+    post-GDP streams reproduced its ten IDs in order. Gaps at
+    ranks 10/11 Engine vs fork inputs 0.000353/0.002252 and
+    0.0000753/0.000425 at the two exchanges. This explains
+    membership, not the full sparse error.
+  - Fresh EB **fork generation itself changed** at zero-based
+    output 5 (96721 vs prior 10087), before probe installation.
+    Infernix chose 10087, 7/8 forced winners and 9/9 prefill
+    on the new history. SB 8/8 and 9/9, same history and
+    bit-identical Engine captures to its prior run. Max KL
+    prefill/decode EB 0.00001729/0.00001743, SB 0.00003392/
+    0.00003428. No transfer of one envelope to another or
+    full-depth pass.
 
 - **Built (2026-12-18, Codex)** — Paired four-domain pilot before
   the GDP MMA trial. Lossless `583d94939`, serving reference
