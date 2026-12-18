@@ -1339,6 +1339,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
+- **Claimed (2026-12-18, Codex)** — WS2 one-head D256 paged KV writes for sparse MQA.
+  Direct, masked and batched append for the existing formats, including codec and
+  untouched-page tests. Leaves FP8-blocked and Program integration open.
+
 - **Claimed (2026-12-18, Codex)** — WS2 group-16 sparse MQA decode/verify and prompt
   attention over §9.5 token IDs, including the eight existing KV storages, Op tests and
   bench entry. Leaves the ninth FP8-blocked cache codec and Program integration open.
