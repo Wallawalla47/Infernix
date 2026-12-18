@@ -5091,6 +5091,39 @@ Tests taken from bugs other engines found on related Ops:
   changes and cannot make this decision. Keep checkpoint-vs-lossless
   differences and any arithmetic or KV qualification separate.
 
+- **Built (2026-12-18, Codex)** — O3 eight-domain screen on
+  `3ac7c31e1` with the full-seed trial (no frame cache in these
+  scoring runs). No source changes. RTX 5090, Windows MSVC Release,
+  CUDA 13.4, full Nano. `infernix-certify mask <full> --corpus
+  eval/corpora/iqs-1/manifest.json --out mask.json` passed, all 64
+  windows. With the same corpus `infernix-certify reference <full>
+  --design --weights served --windows 4,8,12,16,20,24,28 --out
+  served-a.ref` passed (347 s). `infernix-certify prefill <full>
+  --lossless --design --weights default --windows 0,4,8,12,16,20,24,28
+  --reference main0.ref --reference served-a.ref --out q8-a`
+  passed (385 s), 32760 positions. Input hashes, target alignment
+  and vocabulary checked. Both sides MXFP8 expert inputs,
+  FP8-blocked KV and FP32 logits. No screening, MTP or context reuse.
+  - Python 3.11 `tools.quality.iqs.load_arm([q8-a],mask.json)`,
+    `point`, `bootstrap_bounds(arm,POLICY)` on 28626 scored rows
+    (4134 excluded, no nonfinites). **Fails**. Mean KL .0878111
+    (upper .2456804), 1896 flips (6.623%, upper 11.876%), p99.9
+    9.74228, max 17.594, clipped mean .015066, mean ΔNLL −.003713
+    (upper +.000651). Means and flips in order English reference
+    .007023/169, long .006614/186, Chinese .009173/207, German
+    .030752/349, code .005333/63, math .013104/78, chat .582750/843
+    (3807 scored), tool .001274/1 (249 scored). Python CSV grouped
+    by 512 positions showed chat outliers before and after the
+    2048 sparse transition. No code mutation. Cause still open.
+  - Optimistic sensitivity check via `iqs.resample(np.arange(64),
+    "main",iqs.POLICY)` with measured sums, zero elsewhere, divided
+    by the maximum 64 × 4095 positions in every draw gives .009591
+    mean and .027106 at 97.5% (10000 draws). Even this exceeds
+    .00136. Proceed with O3 fallback, implicit weights `served`,
+    explicit `--weights default` still selects D4 per D3. Complete
+    the actual 64-window measurement and the separate probe rows.
+    This does not establish arithmetic accuracy or comparator parity.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
