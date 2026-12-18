@@ -250,6 +250,62 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
+- **Built (2026-12-18, Codex)** — `140242d46` native generation and `9ab91092b`
+  product switches. `src/models/mistral5/{frontend/frontend.h,sources.cmake}`,
+  `program/{program.h,transactions.h,generation.cpp,lanes.cpp,score.cpp}`
+  (replaced score-only `score.h`), `src/runtime/engine/{engine.cpp,mistral5_instance.*}`,
+  `tests/models/mistral5/{test_generation_real.cpp,tests.cmake}`,
+  `apps/cli/{main.cpp,options.*}`, `apps/perplexity/main.cpp`,
+  `src/product/weights_options.h`, `src/serve/{serve_options.*,generation_service.cpp}`,
+  `tests/{test_cli_options.cpp,test_serve_options.cpp}`, `README.md`, `docs/{README,cli,serving}.md`.
+  - Plain eager text generation on the common scheduler. One full private
+    context per lane, separate GDP slots, compact batched decode, sampled
+    token counts and reasoning masks. The previous token is consumed on
+    decode and the new draw joins the committed ledger only after preview.
+    A cancelled or failed lane releases its private state and the next
+    binding resets it. Root replay retains the ledger, no cache publication.
+  - Windows RTX 5090 sm_120a, MSVC Release, CUDA 13.4, shared lock protocol.
+    ```powershell
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    build_native_target.bat infernix_mistral5_generation_real_test infernix_mistral5_engine_real_test
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_engine_real_test.exe
+    ```
+    Passed. The test assigned integer zero to an optional float, producing
+    C4244 warnings. Now uses 0.0F. Greedy continuation (six tokens) agreed
+    with the scoring Engine's top IDs, the readout within 2e-5. Concurrent
+    rows, cancelling one beside another, fixed-seed top-10 with presence
+    penalty, forced IDs with observations and the five scoring regressions
+    passed. Scoring maximum absolute error 8.63e-7 as above.
+  - Product and expanded generation checks:
+    ```powershell
+    build_native_target.bat infernix infernix-serve infernix-perplexity infernix_cli_options_test infernix_serve_options_test infernix_mistral5_generation_real_test
+    .\build-windows\tests\Release\infernix_cli_options_test.exe
+    .\build-windows\tests\Release\infernix_serve_options_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\apps\Release\infernix-serve.exe $env:INFERNIX_TEST_MISTRAL5_FULL --plan 'E:\Infernix\.local\nemochonk\codex-score-1218\serve-plan.json' --weights served --max-context 256 --kv-capacity auto --spec off
+    .\build-windows\apps\Release\infernix.exe $env:INFERNIX_TEST_MISTRAL5_FULL --prompt 'Name the capital of France.' --max-context 256 --weights served --greedy --spec off --max-new 16
+    ```
+    Build first hit MSVC C1061 in the server argument chain. Moved the
+    flag to the existing independent parser section. The next build
+    exposed C1083 (missing CUDA headers) after adding the runtime fault
+    injection API to the test. Linked the test to Core. Rebuilds, both options
+    tests, generation and the plan then passed. Six two-row rounds.
+    A 125-token prompt stopped at four new tokens in context 128.
+    Injecting non-finite logits on the second call failed the request,
+    subsequent reuse matched the original. Choice grammar and thinking
+    budget 3 passed. The CLI ran out of tokens during reasoning (16,
+    35.7 prefill and 4.3 decode tokens/s, smoke only). Free VRAM after
+    startup showed an uninitialized 0 B. Added both memory readings to
+    startup and changed the example to budget 5 and 64 new tokens.
+    The rebuild and HTTP checks are tracked separately.
+  - Scoped whitespace, staged whitespace, PowerShell local links, anchors
+    and table widths passed. The private-context
+    route does not yet share free KV capacity, reuse prefixes, use the
+    common frame residency policy, or serve CPU/SSD misses. Actual pressure
+    pause and replay, all eight lanes, speculative acceptance, HTTP traffic,
+    vision, adapters, quality and performance gates remain open.
+
 - **Built (2026-12-18, Codex)** — `9f33fb540` public text scoring, `ac4c8f4c4`
   perplexity. `include/infernix/types.h`, `src/models/registry.{h,cpp}`,
   `src/models/mistral5/{sources.cmake,load/projection.h,execution/trunk.*,program/score.*}`,
@@ -302,9 +358,9 @@ weight sets).
     Smoke runs logged 26.9 and 26.5 scored tokens/s respectively. This
     repeat on one short sample does not establish a performance change.
   - Scoped `git diff --check`, `git diff --cached --check`, PowerShell local
-    links/anchors and table widths passed. Generation, constraints on generation,
-    adapters, vision, lossless and the R1 arithmetic pairing are not available
-    through this route. No throughput or corpus-quality claim.
+    links/anchors and table widths passed. Generation and constraints
+    followed in the entry above. Adapters, vision, lossless and the R1
+    arithmetic pairing remain open. No throughput or corpus-quality claim.
 
 - **Built (2026-12-18, Codex)** — `19527294e` claim, `540ec8e92` native text trunk.
   `src/models/mistral5/{load,execution}/trunk.{h,cpp}` and
@@ -2432,6 +2488,10 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 13. KV formats, capacity and context
+
+- **Claimed (2026-12-18, Codex)** — Shared physical KV and index pool,
+  request extent permits, capacity planning and contention tests for
+  plain generation. Also checking the CLI memory readings and local HTTP.
 
 - **Built (2026-12-18, Codex)** — `0e6a80187` claim, `540ec8e92`.
   `src/models/mistral5/program/state.{h,cpp}`,
