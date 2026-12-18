@@ -4821,6 +4821,25 @@ Tests taken from bugs other engines found on related Ops:
   Neither standard corpus mode nor external full-depth parity
   established by this short pilot.
 
+- **Built (2026-12-18, Codex)** — Native residual control for
+  `8826ab9f9` on the same full-vocabulary, two-block R1-E8 slice.
+  Same files, artifact, hardware and tools as that record.
+  Repeated its WSL, paired Engine and upstream checker commands
+  with `$tag='R1-E8-64-native-norm'` and added
+  `--native-wide-reads --native-wide-norm` to `run_r1.sh`.
+  Passed, 40 native branch checks and 50 native norm calls.
+  Control only. The unmodified fork remains the baseline.
+  - Changing just these fork choices moved its sixth free token
+    from 10087 to 96721. The two free continuations now match,
+    8/8 forced decode winners but only 8/9 prefill winners.
+    Mean KL vs prefill/decode .00001695/.00001624 and peaks
+    .00002028/.00002012. Histories differ from the original
+    comparison after the changed token, so these aggregates
+    cannot isolate its cost. Worst prefill stream relative L2
+    .24151 at 60. One stream now exact, the other five still
+    exceed the fork's own variation. Engine scoring and forced
+    generation matched. No full-depth external qualification.
+
 - **Built (2026-12-18, Codex)** — `8826ab9f9`,
   `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`
   and `tools/mistral5/{upstream_check.py,reference/README.md}`.
