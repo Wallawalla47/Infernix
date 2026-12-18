@@ -58,6 +58,17 @@ CASES = [
     ("p transparent 37x23", "P", 37, 23),
 ]
 
+# Other containers through the media decoder (Pillow decodes JPEG with libjpeg-turbo and WebP with libwebp; the
+# decoder's own codecs may round differently, which the test reports): (name, format, save options, mode, width,
+# height).
+ENCODED = [
+    ("jpeg 4:2:0 64x48", "JPEG", {"quality": 90}, "RGB", 64, 48),
+    ("jpeg 4:4:4 64x48", "JPEG", {"quality": 90, "subsampling": 0}, "RGB", 64, 48),
+    ("jpeg gray 40x40", "JPEG", {"quality": 90}, "L", 40, 40),
+    ("webp lossless rgba 40x30", "WEBP", {"lossless": True}, "RGBA", 40, 30),
+    ("webp lossy 64x48", "WEBP", {"quality": 90}, "RGB", 64, 48),
+]
+
 
 MASK64 = (1 << 64) - 1
 
@@ -88,7 +99,7 @@ def bits_checksum(values: np.ndarray) -> int:
         return int(np.sum(bits * weights, dtype=np.uint64))
 
 
-def make_image(mode: str, width: int, height: int, seed: int) -> bytes:
+def make_image(mode: str, width: int, height: int, seed: int, fmt: str = "PNG", options: dict | None = None) -> bytes:
     rng = np.random.default_rng(seed)
     if mode == "P":
         image = Image.fromarray(rng.integers(0, 16, (height, width), dtype=np.uint8), mode="L").convert("P")
@@ -103,7 +114,10 @@ def make_image(mode: str, width: int, height: int, seed: int) -> bytes:
             pixels[..., -1] = np.where(rng.random((height, width)) < 0.1, 0, pixels[..., -1])
         image = Image.fromarray(pixels[..., 0] if channels == 1 else pixels, mode=mode)
     out = io.BytesIO()
-    image.save(out, format="PNG", **({"transparency": 3} if mode == "P" else {}))
+    if fmt == "PNG":
+        image.save(out, format="PNG", **({"transparency": 3} if mode == "P" else {}))
+    else:
+        image.save(out, format=fmt, **(options or {}))
     return out.getvalue()
 
 
@@ -117,15 +131,16 @@ def main() -> None:
     assert encoder is not None, "the tekken.json has no image config"
     config = encoder.image_config
     out = []
-    for seed, (name, mode, width, height) in enumerate(CASES):
+    every = [(n, m, w, h, "PNG", {}) for n, m, w, h in CASES] + [(n, m, w, h, f, o) for n, f, o, m, w, h in ENCODED]
+    for seed, (name, mode, width, height, fmt, options) in enumerate(every):
         formula = width * height > MAX_PNG_PIXELS
         if formula:
-            assert mode == "RGB"
-            png = None
+            assert mode == "RGB" and fmt == "PNG"
+            encoded = None
             image = Image.fromarray(formula_rgb(width, height, seed), mode="RGB")
         else:
-            png = make_image(mode, width, height, 20261218 + seed)
-            image = Image.open(io.BytesIO(png))
+            encoded = make_image(mode, width, height, 20261218 + seed, fmt, options)
+            image = Image.open(io.BytesIO(encoded))
         encoding = encoder(ImageChunk(image=image))
         tokens = list(encoding.tokens)
         cols = tokens.index(encoder.special_ids.img_break) if encoder.special_ids.img_break in tokens else len(tokens) - 1
@@ -138,7 +153,8 @@ def main() -> None:
         if formula:
             entry["formula_seed"] = seed
         else:
-            entry["png_base64"] = base64.b64encode(png).decode("ascii")
+            entry["format"] = fmt
+            entry["encoded_base64"] = base64.b64encode(encoded).decode("ascii")
         flat = processed.reshape(-1)
         if flat.size <= MAX_STORED_VALUES:
             entry["values_base64"] = base64.b64encode(flat.tobytes()).decode("ascii")

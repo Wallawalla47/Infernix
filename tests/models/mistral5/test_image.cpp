@@ -152,10 +152,10 @@ int main() {
             }
             check(shape, name + ": tokens");
             m5::ProcessedImage processed;
-            if (c.contains("png_base64")) {
+            if (c.contains("encoded_base64")) {
                 infernix::OwnedMedia media;
                 media.kind  = infernix::MediaKind::Image;
-                media.bytes = base64(c.at("png_base64").get<std::string>());
+                media.bytes = base64(c.at("encoded_base64").get<std::string>());
                 processed   = m5::process_image(media, config);
             } else {
                 const std::vector<std::uint8_t> rgb = formula_rgb(width, height, c.at("formula_seed").get<std::uint64_t>());
