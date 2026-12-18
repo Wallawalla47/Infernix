@@ -3800,6 +3800,16 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
+- **Claimed (2026-12-18, Codex)** — Time shared MXFP4 staging
+  against the current serial inner passes. Overlap non-landing
+  prefill copies with work on the previous half of the buffer.
+  For one-pass decode and verification compare parallel resident
+  and missed jobs, and splitting up and down transfers. Preserve
+  the mixer's existing overlap, fixed workspace, graph joins and
+  exact weights. Check the exact Op oracle and paired generated IDs.
+  Compare cold and repeated prompt, TTFT, decode, startup and wall
+  time on fixed inputs before adopting a route.
+
 - **Built (2026-12-18, Codex)** — `71821410a`, `26324e699`, claim `728008222`.
   Startup target CUDA Graphs in
   `src/models/mistral5/{sources.cmake,program/{graphs.cpp,program.h,generation.cpp,score.cpp,lanes.cpp}}`,
