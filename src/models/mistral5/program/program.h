@@ -6,6 +6,7 @@
 #include "models/mistral5/execution/vision.h"
 #include "models/mistral5/program/transactions.h"
 #include "models/mistral5/program/state.h"
+#include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_state.h"
 #include "runtime/expert_offload/prefix_pressure.h"
@@ -18,6 +19,10 @@
 namespace infernix::models::mistral5 {
 
 inline constexpr int kMaxPrefillChunk = 16384;
+
+[[nodiscard]] bool cpu_assist_requested(const EngineOptions& options);
+[[nodiscard]] std::uint64_t cpu_channel_bytes();
+[[nodiscard]] std::filesystem::path cpu_rate_path(const EngineOptions& options);
 
 // Short contexts need no query scoring or selection. Longer models
 // also capture the sparse path with device positions and validity.
@@ -135,6 +140,8 @@ public:
     std::uint64_t engine_thread_cpus() const noexcept { return 0; }
 
 private:
+    void start_cpu_assist(const EngineOptions& options, const std::string& identity);
+    void check_cpu_assist() const;
     Lane& lane(SequenceHandle);
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
@@ -194,6 +201,8 @@ private:
     std::vector<Lane> lanes_;
     std::vector<ops::MoeExpertSource> sources_;
     std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
+    std::unique_ptr<PinnedHostBuffer> cpu_error_;
+    std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_;
     std::filesystem::path expert_file_;
     std::string expert_identity_;
     DiagnosticObserver expert_observer_;

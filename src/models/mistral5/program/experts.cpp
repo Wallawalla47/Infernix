@@ -62,6 +62,7 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity)
     }
     const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
     expert_observer_ = o.diagnostic_observer;
+    if (cpu_assist_requested(o)) { start_cpu_assist(o, identity); }
     if (!o.expert_state_off) {
         expert_file_ = o.expert_state_path;
         expert_identity_ = std::move(identity);
@@ -141,7 +142,8 @@ std::optional<ExpertCacheTotals> Program::expert_cache_totals() const noexcept {
     if (!cache_) { return {}; }
     const auto& stats = cache_->stats();
     return ExpertCacheTotals{.frames = cache_->frames(), .routed = stats.routed, .hits = stats.hits,
-                             .promotions = stats.promotions, .landed = stats.landed};
+                             .promotions = stats.promotions, .landed = stats.landed,
+                             .cpu_served = cpu_ ? cpu_->served_experts() : 0};
 }
 
 } // namespace infernix::models::mistral5

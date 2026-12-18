@@ -32,7 +32,8 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
         return a == b;
 #endif
     };
-    const std::array outputs{o.expert_state_path, o.route_trace_path, o.context_cache.hybrid.persistent_file};
+    const std::array outputs{o.expert_state_path, o.route_trace_path, o.context_cache.hybrid.persistent_file,
+                             m::cpu_rate_path(o)};
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         if (outputs[i].empty()) { continue; }
         for (std::size_t j = 0; j < i; ++j) {
@@ -237,13 +238,16 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
     }
     const auto pinned = plan.direct.pinned_capacity_bytes;
+    const bool assist = m::cpu_assist_requested(o) && plan.config.ffns_of(m::Ffn::Moe);
+    const auto channel = assist ? m::cpu_channel_bytes() : 0;
+    plan.direct.later_pinned_bytes += channel;
     const auto host = host_memory_snapshot();
     auto readings = open_vram_budget_source(device.device, o.vram_past_budget);
     const auto vram = readings->query();
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
-    const auto allocations = std::array<std::uint64_t, 3>{plan.direct.device_capacity_bytes,
-                                                         plan.converted.bytes, plan.constant_bytes()};
+    const auto allocations = std::array<std::uint64_t, 4>{plan.direct.device_capacity_bytes, plan.converted.bytes,
+                                                         plan.constant_bytes(), assist ? sizeof(std::uint32_t) : 0};
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
     const auto after = planned_free_after_weights(free, required);
@@ -390,7 +394,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
         v.headroom_bytes = headroom;
         v.left_bytes = budget > layout.bytes ? budget - layout.bytes - tables - frame_bytes : 0;
-        planned->ram.pinned_bytes = pinned + tables + context_bytes;
+        planned->ram.pinned_bytes = pinned + tables + context_bytes + channel;
         if (cache.enabled) { planned->ram.host_context_bytes = context_bytes; }
         planned->ram.experts_bytes = pinned - geometry.pinned_weights();
         planned->ram.tier = EnginePlanExpertTier::Full;
@@ -536,7 +540,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                            "Mistral 5 prefix cache, %.2f GiB host storage, exact lane state",
                            context_bytes / 1073741824.0);
     }
-    if (frames && (!o.expert_state_off || !o.route_trace_path.empty())) {
+    if (frames && (assist || !o.expert_state_off || !o.route_trace_path.empty())) {
         // The sidecar contains only popularity and rank, never payloads.
         // The actual MXFP4 records always come from this artifact's banks.
         out.instance->program->start_expert_history(o, "mistral5-mxfp4-g32-v1;" + artifact_identity);

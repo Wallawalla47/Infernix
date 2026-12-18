@@ -48,6 +48,7 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
 void Program::sync() {
     const auto start = Clock::now();
     device_.synchronize();
+    if (cpu_) { check_cpu_assist(); }
     wait_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 }
 
@@ -471,7 +472,10 @@ bool Program::recover_after_failure() noexcept {
     const auto a = cudaStreamSynchronize(device_.stream);
     const auto b = cudaStreamSynchronize(device_.transfer_stream);
     fail_all_cleanup();
-    return a == cudaSuccess && b == cudaSuccess;
+    // A failed service or a missed heartbeat poisons its shared
+    // channel. Do not admit another round on that instance.
+    return a == cudaSuccess && b == cudaSuccess &&
+           (!cpu_error_ || !*static_cast<const std::uint32_t*>(cpu_error_->data()));
 }
 
 PhysicalUsage Program::physical_usage() const noexcept {
@@ -504,6 +508,10 @@ MemoryUsage Program::memory_usage() const noexcept {
         // The frame, route and landing tables have identical host mirrors.
         usage.host.staging = cache_->pinned_bytes();
         usage.device.staging += cache_->pinned_bytes();
+        if (cpu_) {
+            usage.host.staging += cpu_channel_bytes();
+            usage.device.staging += sizeof(std::uint32_t);
+        }
     }
     usage.host.weights = model_.pinned_weights();
     usage.host.experts = model_.backing.stats().pinned_bytes - usage.host.weights;

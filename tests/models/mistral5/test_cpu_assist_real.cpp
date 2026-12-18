@@ -1,0 +1,109 @@
+// Frozen 4,5 slice. Force a new token at each step, then score the
+// same sequence with the GPU-only staged route and compare every logit.
+// Run with INFERNIX_TMP_LINK_SHARE=auto and a fresh directory for rates.
+#include "infernix/engine.h"
+#include "runtime/contract/execution.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <numeric>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+using namespace infernix;
+namespace fs = std::filesystem;
+
+void require(bool ok, const char* why) {
+    if (!ok) { throw std::runtime_error(why); }
+}
+
+void run(const char* file, const fs::path& dir) {
+    constexpr int n = 32;
+    std::vector<TokenId> ids{1};
+    RequestOptions r;
+    r.execution.requested_output_tokens = n;
+    r.execution.sampling.temperature = 0.0F;
+    r.execution.constraint.capture_logits = true;
+    r.output.raw = true;
+    r.stop.include_model_defaults = false;
+    for (int i = 0; i < n; ++i) {
+        ids.push_back(2000 + (12913 * i) % 220000);
+        r.execution.constraint.steps.push_back({ids.back()});
+    }
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_context = 128;
+    o.prefill_chunk = 64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.fast_paths = false;
+    o.context_cache.enabled = false;
+    o.expert_state_path = dir / "expert";
+    require(fs::create_directory(dir), "fresh assist directory required");
+    auto invalid = o;
+    invalid.route_trace_path = dir / "expert.cpu-rates";
+    bool refused = false;
+    try { (void)Engine::plan(invalid); }
+    catch (const std::invalid_argument& e) {
+        refused = std::string_view(e.what()).find("distinct") != std::string_view::npos;
+    }
+    require(refused && fs::is_empty(dir), "rate output collision or missing CPU trial switch");
+
+    std::vector<float> expected;
+    {
+        auto scoring = o;
+        scoring.purpose = EnginePurpose::CausalScoring;
+        Engine engine(scoring);
+        ScoreOptions q;
+        q.logits_positions.resize(n);
+        std::iota(q.logits_positions.begin(), q.logits_positions.end(), 0);
+        expected = engine.score_tokens(ids, 1, q).logits;
+        require(expected.size() == n * 262144 && fs::is_empty(dir), "unrequested expert activity");
+    }
+    const auto verify = [&](bool graphs) {
+        o.use_cuda_graph = graphs;
+        const auto plan = Engine::plan(o);
+        require(plan.fits, "CPU start refused");
+        Engine engine(o);
+        require(engine.options().use_cuda_graph == graphs, "wrong CPU graph route");
+        const auto result = engine.generate(engine.prepare_tokens({ids.front()}), r);
+        const auto stats = engine.runtime_stats();
+        require(result.constrained_draws.size() == n && result.generated_token_ids.size() == n &&
+                std::equal(result.generated_token_ids.begin(), result.generated_token_ids.end(), ids.begin() + 1),
+                "forced trajectory");
+        require(stats.expert_cache && stats.expert_cache->cpu_served && !stats.device_main_kv_occupied_pages,
+                "no CPU jobs or pages leaked");
+        for (int i = 0; i < n; ++i) {
+            const auto& got = result.constrained_draws[i].logits;
+            require(got.size() == 262144 && std::equal(got.begin(), got.end(), expected.begin() + i * 262144),
+                    "CPU-assisted logits changed");
+        }
+        std::printf("PASS CPU assist graph=%d routed=%llu served=%llu pinned staging=%llu bytes\n", graphs,
+                    static_cast<unsigned long long>(stats.expert_cache->routed),
+                    static_cast<unsigned long long>(stats.expert_cache->cpu_served),
+                    static_cast<unsigned long long>(stats.memory.host.staging));
+        engine.stop();
+    };
+    for (bool graphs : {false, true}) {
+        verify(graphs); // destroy the Engine before observing shutdown sidecars
+        // Keep the rate reading, but start the next arm with no resident ranking.
+        require(fs::remove(o.expert_state_path), "missing test expert state");
+    }
+}
+} // namespace
+
+int main() {
+    const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_SLICE");
+    const auto* dir = std::getenv("INFERNIX_TEST_MISTRAL5_CPU_DIR");
+    if (!file || !*file || !dir || !*dir) { return 77; }
+    try { run(file, dir); }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

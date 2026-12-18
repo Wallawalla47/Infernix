@@ -99,6 +99,13 @@ public:
         std::function<void(const std::string&)> on_failure;
     };
 
+    // Bytes in the aligned request, BF16 input/output buffers
+    // and host completion line. Does not include the device sequence.
+    [[nodiscard]] static constexpr std::size_t mapped_bytes(ExpertShape shape, int max_jobs, bool wide) {
+        return sizeof(MissRequest) + 64 + sizeof(std::uint16_t) * shape.hidden *
+                   (kMaxCpuXColumns + (wide ? kMaxCpuJobs : max_jobs) * kMaxCpuColumns);
+    }
+
     CpuMissService(std::vector<Layer> layers, Options options);
     ~CpuMissService();
     CpuMissService(const CpuMissService&)            = delete;

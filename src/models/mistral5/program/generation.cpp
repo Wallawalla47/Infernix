@@ -194,7 +194,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     if (cache_) {
-        for (auto& source : sources_) {
+        for (std::size_t i = 0; i < sources_.size(); ++i) {
+            auto& source = sources_[i];
+            if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
             source.landing_slots = landing_slots;
         }
         call.route_log = cache_->route_log();
@@ -254,6 +256,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         upload_pinned(ids.data, input.data(), ids.bytes(), stream);
     }
     const Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
+    if (cpu_ && decode) { cpu_->wake(); }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (decode && !graphs_.empty()) {
         if (batch == 1 && !verify) {
