@@ -577,6 +577,10 @@ infernix_add_family_op_test(infernix_hyper_connection_stream_mean_test FAMILY el
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hyper_connection_stream_mean.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_hyper_connection_stream_mean_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_family_op_test(infernix_wide_residual_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_residual.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_wide_residual_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # NVIDIA FP4-Local's PLE: NVFP4 n-gram rows decoded bit-exactly (one rounding of the exact product)
 # and the gate with FP32 norm weights, against FP64.

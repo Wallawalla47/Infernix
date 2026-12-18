@@ -1,0 +1,43 @@
+#pragma once
+
+#include "core/tensor.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace infernix::ops {
+
+// Static three-stream mixer. All tensors are contiguous, 16-byte aligned BF16, H = 3072.
+// Streams are [3*H, T], feature d of stream s at s*H+d. Other activations are [H, T].
+// Writable tensors must be disjoint from each other and all other operands. T > 0.
+// Coefficients are represented BF16 words folded by the model at load.
+struct WideResidualWrite {
+    std::uint16_t retention[3]; // 1 - max_forget * sigmoid(-retention_logit)
+    std::uint16_t scale[3];     // 2 * sigmoid(write_logit)
+};
+
+struct WideResidualRead {
+    std::uint16_t mix[3]; // sigmoid(read_logit)
+    Tensor weight;        // [H], direct RMSNorm weight
+    Tensor output;
+};
+
+// Each read independently forms z = B(sum_s mix_s * X_s) from the resulting streams,
+// then output = B(weight * B(z / sqrt(mean(z^2) + 1e-5))). B rounds to BF16.
+// The dot product and reduction accumulate in FP32. No workspace or allocation.
+// Expand initializes all streams from the same embedding before the reads.
+void wide_residual_expand(const Tensor& embedding, Tensor& streams, const WideResidualRead& first,
+                          const WideResidualRead* second, cudaStream_t stream);
+
+// Read existing streams without modifying them, including a standalone final readout.
+void wide_residual_read(const Tensor& streams, const WideResidualRead& first,
+                        const WideResidualRead* second, cudaStream_t stream);
+
+// In place, before either read, X_s = B(B(retention_s * X_s) + scale_s * U).
+// U = update, or B(update + extra) for two branches. A single read can feed the head.
+void wide_residual_boundary(Tensor& streams, const WideResidualWrite& write, const Tensor& update,
+                            const Tensor* extra, const WideResidualRead& first,
+                            const WideResidualRead* second, cudaStream_t stream);
+
+} // namespace infernix::ops
