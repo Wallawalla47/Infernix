@@ -53,9 +53,11 @@ can reuse prompts across requests and save the prefix cache across restarts.
 The CLI and server default to `<artifact>.expert-state` for warm starts.
 The file holds expert popularity and resident IDs. The engine always loads
 the actual records from the artifact. With a missing or incompatible file,
-the GPU cache starts empty. A run that routed tokens saves updated ranks
+Nano fills half the available frames from a built-in ranking of its
+28 expert layers. This adds startup transfers to reduce first-prompt
+misses. A run that routed tokens saves updated ranks
 at shutdown and after ten minutes between requests. `--expert-state off`
-disables loading and saving. Nano has no built-in expert ranking yet.
+disables both startup sources and saving. Use it for cold measurements.
 Adapters remain unavailable.
 
 For experimental image input, include the Pixtral component at conversion

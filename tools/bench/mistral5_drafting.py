@@ -4,6 +4,8 @@ Run with python -m tools.bench.mistral5_drafting --artifact ... --serve ... --ou
 A fresh process for each depth. The first pass fills the expert cache,
 then the same requests repeat without prefix reuse. No staging of weights.
 --compare-graphs pairs each depth with eager execution, alternating run order.
+--compare-seed pairs cold and calibrated starts with graphs. Each seeded
+start gets a new sidecar path, so no earlier request can train its seed.
 """
 from __future__ import annotations
 
@@ -50,22 +52,33 @@ def generate(model, prompt):
         client.close()
 
 
-def measure(serve, artifact, folder, depth, *, eager=False):
-    prefix = folder / (f"eager-k{depth}" if eager else f"k{depth}")
+def measure(serve, artifact, folder, depth, *, eager=False, seeded=False):
+    arm = "seed-" if seeded else "eager-" if eager else ""
+    prefix = folder / f"{arm}k{depth}"
     log = prefix.with_suffix(".jsonl")
+    state = prefix.with_suffix(".expert-state")
+    if seeded and state.exists():
+        raise ValueError("calibrated run needs a fresh sidecar path")
     options = ["--max-context", "1024", "--kv-capacity", "auto", "--max-concurrency", "1",
                "--kv-dtype", "int8", "--weights", "default", "--no-prefix-reuse", "--greedy",
-               "--default-thinking-budget", "5", "--prefill-chunk", "512", "--expert-state", "off"]
+               "--default-thinking-budget", "5", "--prefill-chunk", "512",
+               "--expert-state", str(state) if seeded else "off"]
     if eager:
         options.append("--no-cuda-graph")
     options += ["--spec", "mtp", "--draft-tokens", str(depth)] if depth else ["--spec", "off"]
     command = _server_command(serve, artifact, log, options, [])
     rows = []
-    with RunningServe(command, prefix.with_suffix(".log"), 90):
+    server_log = prefix.with_suffix(".log")
+    started = time.perf_counter()
+    with RunningServe(command, server_log, 90):
+        ready = time.perf_counter() - started
         for phase in ("first", "repeat"):
             for name, prompt in prompts():
                 timings, elapsed = generate(artifact.stem, prompt)
-                rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed))
+                rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready))
+    observed = server_log.read_text(encoding="utf-8", errors="replace")
+    if seeded != ("routed experts from the calibrated order" in observed):
+        raise ValueError("unexpected expert startup policy")
     with log.open(encoding="utf-8") as f:
         records = [r for r in map(json.loads, f) if "result" in r]
     for row, record in zip(rows, records, strict=True):
@@ -118,7 +131,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("artifact", "serve", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
-    parser.add_argument("--compare-graphs", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare-graphs", action="store_true")
+    mode.add_argument("--compare-seed", action="store_true")
     parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
     args = parser.parse_args()
     folder = args.out.resolve()
@@ -126,14 +141,22 @@ def main():
     plain = {}
     for depth in range(args.max_depth + 1):
         arms = {}
-        for eager in ((depth % 2 == 0, depth % 2 != 0) if args.compare_graphs else (False,)):
+        for variant in ((depth % 2 == 0, depth % 2 != 0) if args.compare_graphs or args.compare_seed else (False,)):
+            eager = variant and args.compare_graphs
+            seeded = variant and args.compare_seed
             rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth,
-                           eager=eager)
-            arms[eager] = rows
+                           eager=eager, seeded=seeded)
+            arms[variant] = rows
             if not depth:
-                plain[eager] = rows
-            for result in compare(plain[eager], rows):
-                print("eager" if eager else "graph", f"K{depth}", json.dumps(result), flush=True)
+                plain[variant] = rows
+            label = "calibrated" if seeded else "eager" if eager else "graph"
+            print(label, f"K{depth}", "ready", rows[0]["ready"], "first TTFT ms", 1000 * rows[0]["ttft"],
+                  "ready + requests", rows[0]["ready"] + sum(row["wall"] for row in rows), flush=True)
+            for result in compare(plain[variant], rows):
+                print(label, f"K{depth}", json.dumps(result), flush=True)
+        if args.compare_seed:
+            for result in compare(arms[False], arms[True], same_depth=True):
+                print("calibrated vs cold", f"K{depth}", json.dumps(result), flush=True)
         if args.compare_graphs:
             for result in compare(arms[True], arms[False], same_depth=True):
                 print("graph vs eager", f"K{depth}", json.dumps(result), flush=True)

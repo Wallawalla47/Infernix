@@ -271,13 +271,16 @@ void restart(const char* file) {
         require(!engine.load_summary().prefix_cache.restored, "unexpected startup state");
         const auto sample = engine.tokenize_text("Base case for the proof by induction. ");
         for (int i = 0; i < 390; ++i) { ids.push_back(sample[i % sample.size()]); }
-        expected = engine.generate(engine.prepare_tokens(ids), request(true, 18)).generated_token_ids;
+        const auto first = engine.generate(engine.prepare_tokens(ids), request(true, 18));
+        require(first.expert_cache && first.expert_cache->hits > 0, "missing warm cache telemetry");
+        expected = first.generated_token_ids;
         engine.stop();
     }
     verify_trace(o.route_trace_path);
     o.route_trace_path.clear();
     require(fs::exists(saved.persistent_file) && fs::file_size(o.expert_state_path) > 16, "missing shutdown files");
     const std::vector<TokenId> probe(ids.begin(), ids.begin() + 128);
+    std::uint64_t probe_hits = 0;
     const auto first_call_hits = [&](Engine& engine, bool seeded) {
         // A single prefill call has no earlier round from which it
         // could have landed a record. Every hit must come from startup.
@@ -287,14 +290,17 @@ void restart(const char* file) {
         std::printf("expert first call seeded=%d, hits %llu/%llu\n", seeded,
                     static_cast<unsigned long long>(result.expert_cache->hits),
                     static_cast<unsigned long long>(result.expert_cache->routed));
+        probe_hits = result.expert_cache->hits;
         return result.generated_token_ids;
     };
     std::vector<TokenId> warm_probe;
+    std::uint64_t saved_hits = 0;
     {
         Engine engine(o);
         const auto restored = engine.load_summary().prefix_cache;
         require(restored.restored && restored.snapshots && restored.blocks >= 6, "missing persisted path");
         warm_probe = first_call_hits(engine, true);
+        saved_hits = probe_hits;
         const auto warm = engine.generate(engine.prepare_tokens(ids), request(false, 18));
         require(warm.generated_token_ids == expected && !warm.reused_prompt_tokens && warm.expert_cache &&
                 warm.expert_cache->hits > 0, "warm experts changed generation");
@@ -338,7 +344,8 @@ void restart(const char* file) {
     o.context_cache.ssd_capacity_bytes = 512ULL << 20;
     o.context_cache.ssd_write_bytes_per_hour = ContextCacheOptions::kSsdWritesUnlimited;
     Engine engine(o);
-    require(first_call_hits(engine, false) == warm_probe, "expert cache changed the first draw");
+    require(first_call_hits(engine, true) == warm_probe && probe_hits < saved_hits,
+            "expected a calibrated fallback after rejecting the saved identity");
     for (int i = 0; i < 4; ++i) {
         auto distinct = ids;
         distinct.front() = ids.front() + i;

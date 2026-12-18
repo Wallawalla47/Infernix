@@ -51,7 +51,9 @@ when the following token also agrees. Requests resume before the last
 prompt token to recompute logits. Scoring always starts from the root.
 
 The server saves the routed expert ranking separately in
-`<artifact>.expert-state`. Use `--expert-state off` for a cold start.
+`<artifact>.expert-state`. A matching file takes precedence over the
+built-in ranking, which seeds half the frames for a fresh Nano load.
+Use `--expert-state off` for a cold start without either seed or writes.
 `--route-trace FILE` records physical lanes, prompt frontiers, expert IDs
 per layer and which verified columns committed. Use distinct files for
 the trace, prefix cache and expert ranking.

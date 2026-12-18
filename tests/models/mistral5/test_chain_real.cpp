@@ -240,6 +240,7 @@ void test(const char* path) {
     opts.artifact_path = path;
     opts.max_context = 128;
     opts.prefill_chunk = 13;
+    opts.expert_state_off = true; // exercise cold landings explicitly
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.context_cache.enabled = false;
     opts.use_cuda_graph = false;

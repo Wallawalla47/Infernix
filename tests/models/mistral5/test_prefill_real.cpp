@@ -57,6 +57,7 @@ void wide_test(const char* path, const char* corpus, bool draft) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 16388;
+    opts.expert_state_off = true;
     opts.kv_cache = KvCacheStorage::Int8Group64;
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.context_cache.enabled = opts.use_cuda_graph = opts.fast_paths = false;
@@ -132,6 +133,7 @@ void graph_test(const char* path, const char* corpus) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 4100;
+    opts.expert_state_off = true; // graph comparison starts cold
     const bool blocked = std::getenv("INFERNIX_TEST_MISTRAL5_BLOCKED") != nullptr;
     opts.kv_cache = blocked ? KvCacheStorage::Fp8Blocked : KvCacheStorage::Int8Group64;
     if (blocked) { opts.prefill_chunk = 4096; }
@@ -196,6 +198,7 @@ void test(const char* path, const char* corpus) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 4100;
+    opts.expert_state_off = true;
     opts.max_concurrency = 1;
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.kv_cache = KvCacheStorage::Int8Group64;

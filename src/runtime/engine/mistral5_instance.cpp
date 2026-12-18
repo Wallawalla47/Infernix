@@ -536,7 +536,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                            "Mistral 5 prefix cache, %.2f GiB host storage, exact lane state",
                            context_bytes / 1073741824.0);
     }
-    if (frames && (!o.expert_state_path.empty() || !o.route_trace_path.empty())) {
+    if (frames && (!o.expert_state_off || !o.route_trace_path.empty())) {
         // The sidecar contains only popularity and rank, never payloads.
         // The actual MXFP4 records always come from this artifact's banks.
         out.instance->program->start_expert_history(o, "mistral5-mxfp4-g32-v1;" + artifact_identity);

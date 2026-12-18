@@ -1,4 +1,5 @@
 #include "models/mistral5/program/program.h"
+#include "models/mistral5/program/calibrated_order.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -61,18 +62,20 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity)
     }
     const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
     expert_observer_ = o.diagnostic_observer;
-    if (!o.expert_state_off && !o.expert_state_path.empty()) {
+    if (!o.expert_state_off) {
         expert_file_ = o.expert_state_path;
         expert_identity_ = std::move(identity);
-        const auto load = eo::expert_cache::load_expert_state(expert_file_, expert_identity_, shape.layers * shape.experts);
+        const auto load = eo::expert_cache::choose_warm_start(
+            expert_file_, expert_identity_, shape.layers * shape.experts, true, calibration::order(shape));
+        if (!load.message.empty()) {
+            expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 expert state not used, " + load.message);
+        }
         if (load.state) {
-            // Seed the ranked keys up to today's physical budget.
-            // Cap stale counts as in the other offloaded Programs.
-            const auto loaded = cache_->warm_start(*load.state, 16, cache_->frames(), device_.stream);
+            const bool prior = load.source == eo::expert_cache::WarmStartSource::Calibrated;
+            const auto slots = prior ? (cache_->frames() + 1) / 2 : cache_->frames();
+            const auto loaded = cache_->warm_start(*load.state, 16, slots, device_.stream);
             expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 seeded " + std::to_string(loaded) +
-                              " routed experts from " + expert_file_.string());
-        } else {
-            expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 expert cache starts empty, " + load.message);
+                              " routed experts from " + (prior ? "the calibrated order" : expert_file_.string()));
         }
         expert_schedule_.mark_clean(std::chrono::steady_clock::now(), cache_->stats().routed);
     }

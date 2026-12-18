@@ -86,6 +86,7 @@ void test(const char* path) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 128;
+    opts.expert_state_off = true; // require cold landings and complete repeat hits
     opts.prefill_chunk = 4;
     opts.max_concurrency = 2;
     opts.kv_capacity = KvCapacityPolicy::automatic();
