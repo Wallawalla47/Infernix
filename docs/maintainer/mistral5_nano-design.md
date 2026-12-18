@@ -2735,6 +2735,13 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.10 Vision tower (D14)
 
+- **Claimed (2026-12-18, Codex)** — Finish Pixtral patch layout,
+  channel-major 2×2 merge, tower binding and execution through image
+  prefill. Preserve text break/end embeddings and the causal cache
+  identity of the processed pixels. Check the exact transforms first,
+  then compare the tower against the pinned fork and include the
+  temporary working set in admission.
+
 - **Built (2026-12-18, Codex)** — WS7 vision Ops, claim `3b5156a41`, implementation `a75f84427`.
   - **D128 attention.** Use `softmax_attention` for one image, `packed_softmax_attention`
     with equal segment lengths or a device prefix sum for several. Segments count raw patches.
