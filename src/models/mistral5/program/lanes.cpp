@@ -152,6 +152,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
         count(s.lane, std::span<const TokenId>(l.tokens).subspan(l.prompt));
     }
     sync();
+    if (route_columns_) { settle_experts(); }
     return {n, complete, elapsed(start, wait_ns_)};
 }
 
@@ -180,6 +181,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         result.pending.emplace(draw({&s, 1}, false, masks, result.readout ? &*result.readout : nullptr));
     } else {
         sync();
+        if (route_columns_) { settle_experts(); }
     }
     result.timing = elapsed(start, wait_ns_);
     l.timings.prefill_seconds += result.timing.elapsed_ns() * 1e-9;
@@ -199,6 +201,10 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         while (l.processed + 1 < l.tokens.size()) {
             const auto n = std::min<std::size_t>(plan_.chunk, l.tokens.size() - 1 - l.processed);
             run({&s, 1}, static_cast<int>(n), false, false);
+            if (route_columns_) {
+                sync();
+                settle_experts();
+            }
             l.processed += static_cast<std::uint32_t>(n);
         }
     }
@@ -249,6 +255,16 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             throw std::logic_error("Mistral 5 invalid generation decision");
         }
     }
+    if (route_columns_) {
+        std::array<std::uint8_t, kMaxLanes> live{};
+        for (std::size_t i = 0; i < decisions.size(); ++i) {
+            live[i] = !decisions[i].cancelled && !decisions[i].failed;
+        }
+        // A final prompt chunk contains many columns for one request.
+        if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
+        else if (live[0]) { settle_experts(); }
+        else { route_columns_ = 0; }
+    }
     CommitResult result;
     result.row_count = decisions.size();
     for (std::size_t i = 0; i < decisions.size(); ++i) {
@@ -281,6 +297,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
 
 DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
     if (!pending_ || pending.owner_ != this || pending.serial_ != pending_) { return {}; }
+    route_columns_ = 0;
     pending_ = 0;
     pending.owner_ = nullptr;
     return {runtime::ConsumeStatus::Consumed, pending.rows_};
@@ -298,6 +315,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
 }
 
 void Program::fail_all_cleanup() noexcept {
+    route_columns_ = 0;
     pending_ = 0;
     binding_.reset();
     pause_.reset();
@@ -330,6 +348,13 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.device.staging = plan_.staging.bytes;
     usage.device.workspace = plan_.main.bytes + plan_.experts.bytes + plan_.sample.bytes;
     usage.device.state = plan_.bytes - usage.device.kv - usage.device.staging - usage.device.workspace;
+    if (cache_) {
+        usage.device.experts = cache_->pool_bytes();
+        usage.device.expert_frames = cache_->frames();
+        // The frame, route and landing tables have identical host mirrors.
+        usage.host.staging = cache_->pinned_bytes();
+        usage.device.staging += cache_->pinned_bytes();
+    }
     usage.host.weights = std::uint64_t(model_.embedding.n) * model_.embedding.k * 2;
     usage.host.experts = model_.backing.stats().pinned_bytes - usage.host.weights;
     usage.host.expert_records = sources_.size() * 512;

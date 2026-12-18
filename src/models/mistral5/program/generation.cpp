@@ -82,6 +82,11 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
+    if (cache_) {
+        cache_->before_round(stream);
+        call.route_log = cache_->route_log();
+        call.route_stride = cache_->route_stride();
+    }
     call.sparse = {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
                               .batch = batch, .width = width},
                    .index_tables = pages, .index_slots = append, .max_context = plan_.context};
@@ -92,6 +97,13 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     if (head) {
         auto logits = plan_.logits.bind(backing_).slice(1, 0, batch);
         vocabulary_logits(model_.head, hidden.slice(1, n - batch, batch), logits, stream);
+    }
+    if (cache_) {
+        // The compute stream has joined the expert stream at every merge.
+        // Reuse the sampler's fence for a final chunk or decode batch.
+        cache_->enqueue_route_download(stream, n);
+        route_columns_ = n;
+        route_decode_ = decode;
     }
 }
 

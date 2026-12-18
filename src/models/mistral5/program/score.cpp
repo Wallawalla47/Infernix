@@ -128,6 +128,14 @@ MemorySummary Program::memory_summary() const {
     const auto fixed = workspace - plan_.main.bytes - plan_.experts.bytes;
     m.workspace_logical_peak_bytes = fixed + main_.peak_used() + expert_.peak_used();
     m.workspace = {workspace, fixed, m.workspace_logical_peak_bytes};
+    if (cache_) {
+        m.expert_cache = ExpertCacheMemorySummary{
+            .frames = cache_->frames(), .startup_frames = cache_->frames(),
+            .routed_experts = sources_.size() * 512, .frame_bytes = cache_->frame_bytes(),
+            .staging_bytes = plan_.staging.bytes + cache_->pinned_bytes(),
+            .host_ram_bytes = model_.backing.stats().pinned_bytes -
+                              std::uint64_t(model_.embedding.n) * model_.embedding.k * 2};
+    }
     return m;
 }
 

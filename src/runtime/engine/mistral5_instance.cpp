@@ -35,7 +35,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         throw std::invalid_argument("Mistral 5 takes native text without adapters or ablation");
     }
     // Both launchers supply this default sidecar for every architecture.
-    // This route has no persistent cache of expert frames.
+    // The generation frame cache is process-local.
     auto default_state = o.artifact_path;
     default_state += ".expert-state";
     if (o.expert_state_path == default_state) { o.expert_state_path.clear(); }
@@ -99,7 +99,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     const auto weights = plan.device_bytes();
     const auto pinned = plan.direct.pinned_capacity_bytes;
     const auto host = host_memory_snapshot();
-    const auto vram = open_vram_budget_source(device.device, o.vram_past_budget)->query();
+    auto readings = open_vram_budget_source(device.device, o.vram_past_budget);
+    const auto vram = readings->query();
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
     const auto allocations = std::array<std::uint64_t, 3>{plan.direct.device_capacity_bytes,
@@ -134,6 +135,32 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     }
     const auto pages = layout.state.spec.main_pages;
     const auto payload = layout.state.main.payload_bytes();
+    using Cache = expert_offload::ExpertResidency;
+    const expert_offload::ExpertLayout shape{
+        static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), 512, 10};
+    const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
+    std::uint32_t frames = 0;
+    std::uint64_t tables = 0, frame_bytes = 0;
+    expert_offload::GrowthLimit limit{};
+    if (layout.generation && shape.layers && layout.bytes < budget) {
+        // Size after the requested KV pool. One uniform-pitch pool with
+        // full host mirrors, fixed until shutdown. No dependence on hits.
+        const auto bytes = Cache::table_bytes(shape, std::max(layout.chunk, layout.lanes));
+        const auto sizing = expert_offload::size_expert_frames(vram, {
+            .headroom = headroom, .fixed = required + layout.bytes + bytes,
+            .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
+        const auto slack = expert_offload::pool_slack_frames(1, Cache::kChunkBytes, stride);
+        const auto room = budget - layout.bytes;
+        if (sizing.frames > slack && room > bytes + Cache::kChunkBytes &&
+            host.available_commit >= ram + bytes && host.available_physical >= ram + bytes + o.ram_free_bytes) {
+            const auto chunks = (room - bytes) / Cache::kChunkBytes;
+            frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                sizing.frames - slack, chunks * Cache::kChunkBytes / stride));
+            tables = bytes;
+            frame_bytes = (frames * stride + Cache::kChunkBytes - 1) / Cache::kChunkBytes * Cache::kChunkBytes;
+            limit = {sizing.headroom, sizing.reserve};
+        }
+    }
     if (planned) {
         planned->architecture = arch;
         plan_readings(*planned, device.props.name, vram, host, o);
@@ -145,13 +172,17 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
         v.bytes_per_page_group = payload / pages;
         v.workspace_bytes = layout.bytes - layout.state.bytes;
         v.minimum_reservation_bytes = minimum_bytes;
-        v.planned_bytes = required + layout.bytes;
+        v.planned_bytes = required + layout.bytes + tables + frame_bytes;
+        if (layout.generation) {
+            v.expert_frames = frames;
+            v.expert_cache_bytes = frame_bytes;
+        }
         v.headroom_bytes = headroom;
-        v.left_bytes = budget > layout.bytes ? budget - layout.bytes : 0;
+        v.left_bytes = budget > layout.bytes ? budget - layout.bytes - tables - frame_bytes : 0;
         planned->ram.pinned_bytes = pinned;
         planned->ram.experts_bytes = pinned - 2ULL * geometry.config.vocab_size * geometry.config.hidden;
         planned->ram.tier = EnginePlanExpertTier::Full;
-        plan_ram_totals(*planned, ram);
+        plan_ram_totals(*planned, ram + tables);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
         if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
         planning.complete();
@@ -212,8 +243,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     metadata.weight_bytes += plan.constants.size() * (4 * 16896 * 2 + 48 * 4 + 1536 * 2);
     StartupPhaseScope materialize(o.startup_observer, StartupPhase::WeightsMaterialize);
     auto trunk = m::load_trunk(reader, std::move(plan), &device);
-    resolution.available_after_weights_bytes =
-        free_device_bytes(open_vram_budget_source(device.device, o.vram_past_budget)->query());
+    resolution.available_after_weights_bytes = free_device_bytes(readings->query());
     materialize.complete();
     fill_load_stats(summary, trunk.backing.stats(), false, start);
     summary.artifact_bytes_read += upload + json.size();
@@ -223,8 +253,20 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     StartupPhaseScope init(o.startup_observer, StartupPhase::ProgramInitialize);
     out.instance.reset(new Mistral5Instance{std::move(trunk), std::move(frontend), resolution, nullptr});
     out.instance->program = std::make_unique<m::Program>(out.instance->model, std::move(layout), device);
-    out.instance->kv_capacity_resolution.available_after_startup_bytes =
-        free_device_bytes(open_vram_budget_source(device.device, o.vram_past_budget)->query());
+    if (frames) {
+        auto& program = *out.instance->program;
+        program.start_cache(frames, *readings, limit);
+        const auto total = program.expert_cache_totals().value_or(ExpertCacheTotals{});
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 MXFP4 cache %u of %u planned frames, %llu bytes per record",
+                           total.frames, frames, static_cast<unsigned long long>(stride));
+        const auto memory = program.memory_usage();
+        const auto extra = memory.device.experts + memory.host.staging;
+        auto& resolved = out.instance->kv_capacity_resolution;
+        resolved.runtime_reservation_bytes += extra;
+        resolved.planned_slack_bytes -= extra;
+    }
+    out.instance->kv_capacity_resolution.available_after_startup_bytes = free_device_bytes(readings->query());
     init.complete();
     return out;
 }

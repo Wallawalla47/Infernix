@@ -3,6 +3,7 @@
 #include "models/mistral5/execution/trunk.h"
 #include "models/mistral5/program/transactions.h"
 #include "models/mistral5/program/state.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 namespace infernix::models::mistral5 {
 
@@ -28,6 +29,7 @@ struct ProgramLayout {
 class Program {
 public:
     Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device);
+    void start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit);
     [[nodiscard]] MemorySummary memory_summary() const;
     void reset_memory_peaks() noexcept;
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options);
@@ -62,8 +64,8 @@ public:
 
     [[nodiscard]] MemoryUsage memory_usage() const noexcept;
     [[nodiscard]] PhysicalUsage physical_usage() const noexcept;
-    // The pinned route has no eviction, background transfer, prefix
-    // persistence or maintenance queues. Every admission starts at root.
+    // The plain route has no prefix persistence or prefix maintenance
+    // queues. Every admission starts at root.
     std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan&, const ResumeState*) const { return {{}}; }
     bool hybrid_reclaim(runtime::ContextResourceUsage) const noexcept { return false; }
     bool hybrid_poll_storage() const noexcept { return false; }
@@ -72,7 +74,7 @@ public:
     std::optional<std::chrono::steady_clock::time_point> hybrid_storage_retry_at() const { return {}; }
     std::optional<runtime::prefix_cache::PersistResult> save_prefix_cache_now(CancellationView) const { return {}; }
     std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
-    std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return {}; }
+    std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept;
     CacheStats hybrid_stats() const noexcept { return {}; }
     std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool) const { return {}; }
     std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
@@ -93,6 +95,7 @@ private:
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
     void sync();
+    void settle_experts(std::span<const std::uint8_t> live = {});
     void count(int lane, std::span<const TokenId> tokens);
 
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
@@ -115,6 +118,9 @@ private:
     std::optional<DeviceKVPagePool> pool_;
     std::vector<Lane> lanes_;
     std::vector<ops::MoeExpertSource> sources_;
+    std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
+    int route_columns_ = 0;
+    bool route_decode_ = false;
 };
 
 } // namespace infernix::models::mistral5

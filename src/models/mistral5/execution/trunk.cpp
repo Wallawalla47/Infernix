@@ -18,7 +18,8 @@ constexpr auto kPolicy = ops::LinearPolicy::A16ColumnInvariant;
 
 template <class Arena>
 void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
-                   int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream) {
+                   int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
+                   std::int32_t* route_log = nullptr) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
     p.policy = kPolicy;
@@ -41,7 +42,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             moe::kMistral5Shape, jobs, entries, n, moe::ExpertActivation::kA16, moe::WideA16::kExact));
         if constexpr (run) {
             auto batch = ops::carve_moe_dispatch(dispatch.data, kExperts, entries);
-            ops::moe_dispatch(routing, kExperts, batch, nullptr, stream);
+            ops::moe_dispatch(routing, kExperts, batch, route_log, stream);
             const auto& bank = *layer.bank;
             auto source = *residency;
             source.host_records = reinterpret_cast<const std::uint8_t*>(bank.device_records);
@@ -94,8 +95,10 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             if constexpr (run) {
                 experts->ready.record(stream);
                 experts->ready.wait(experts->stream);
-                routed_branch(layer, trunk.expert_activation, &call.residency[bank++], n, shortcut, routed,
-                              expert_work, experts->stream);
+                auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
+                routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
+                              expert_work, experts->stream, log);
+                ++bank;
                 experts->done.record(experts->stream);
             } else {
                 routed_branch(layer, trunk.expert_activation, nullptr, n, shortcut, routed, expert_work, nullptr);

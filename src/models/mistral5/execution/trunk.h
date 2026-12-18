@@ -25,6 +25,8 @@ struct TrunkCall {
     std::span<GdpState> recurrent;
     std::span<SparseMqaCache> attention;
     std::span<const ops::MoeExpertSource> residency;
+    std::int32_t* route_log = nullptr;
+    std::size_t route_stride = 0;
     SparseMqaCall sparse;
     Tensor source_slots, destination_slots;
     const GdnReplayRecords* records = nullptr; // verification, source slots only

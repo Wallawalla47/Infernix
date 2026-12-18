@@ -25,7 +25,11 @@ memory plus staging and the RAM reserve. See [perplexity](perplexity.md)
 for offline scoring.
 
 This initial route uses 16-bit activations, FP32 logits and eager execution.
-It has no persistent expert frames or prefix reuse. Automatic drafting is
+Generation uses spare VRAM after KV allocation for a process-local cache
+of routed experts. Each GPU frame holds one 3,342,336-byte MXFP4 record.
+The engine fixes the frame budget at startup, retains all experts in
+pinned RAM and stages misses from there. Scoring uses staging alone.
+There is no prefix reuse or saved expert state. Automatic drafting is
 off. Explicit speculation, vision, adapters, lossless and reference execution
 are unavailable.
 

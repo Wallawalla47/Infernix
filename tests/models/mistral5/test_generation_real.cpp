@@ -33,14 +33,19 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
     // One request crosses page 64 during decode, the other seven fit
     // a page each. Later, admit a prefill that spans the same boundary.
     opts.kv_capacity = KvCapacityPolicy::explicit_capacity(513);
+    // Leave enough beyond fixed allocations for a small cache. With this
+    // many different routes it must replace experts while the jobs run.
+    constexpr std::uint64_t allowance = 1536ULL << 20;
+    const auto headroom = automatic.vram.headroom_bytes + automatic.vram.left_bytes +
+                          automatic.vram.expert_cache_bytes.value_or(0);
+    if (headroom > allowance) { opts.vram_headroom_bytes = headroom - allowance; }
     const auto plan = Engine::plan(opts);
     check(plan.fits && plan.vram.kv_tokens == 576 && plan.vram.kv_bytes * 16 == automatic.vram.kv_bytes * 9,
           "odd FP8 page count");
     Engine engine(opts);
     const auto memory = engine.memory_summary();
     check(memory.kv_capacity == 576 && memory.kv_capacity_max_page_groups == 16 &&
-          memory.kv_payload_bytes == plan.vram.kv_bytes &&
-          memory.runtime_reservation_bytes == memory.sequence.capacity_bytes + memory.workspace.capacity_bytes,
+          memory.kv_payload_bytes == plan.vram.kv_bytes,
           "resolved KV memory");
     RequestOptions request;
     request.execution.requested_output_tokens = 12;
@@ -57,6 +62,11 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
     std::vector<std::vector<TokenId>> generated;
     for (auto& job : jobs) { generated.push_back(job.wait().generated_token_ids); }
     const auto stats = engine.runtime_stats();
+    const auto& usage = stats.memory;
+    check(memory.runtime_reservation_bytes == memory.sequence.capacity_bytes + memory.workspace.capacity_bytes +
+                                              usage.device.experts + usage.host.staging &&
+          usage.device.expert_frames && memory.expert_cache &&
+          memory.expert_cache->frames == usage.device.expert_frames, "frame memory accounting");
     std::printf("eight-row rounds %llu, preemptions %llu, occupied %u\n",
                 static_cast<unsigned long long>(stats.execution.decode_by_batch[7].count),
                 static_cast<unsigned long long>(stats.preemptions), stats.device_main_kv_occupied_pages);
@@ -65,6 +75,10 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
         const auto solo = engine.generate(engine.prepare_tokens(inputs[i]), request);
         check(generated[i].size() == 12 && generated[i] == solo.generated_token_ids, "shared KV changed output");
     }
+    const auto totals = engine.runtime_stats().expert_cache;
+    check(totals && totals->promotions > totals->frames && totals->hits, "exercise frame replacement");
+    std::printf("pressure %u frames, %llu promotions, %llu hits\n", totals->frames,
+                static_cast<unsigned long long>(totals->promotions), static_cast<unsigned long long>(totals->hits));
     std::puts("PASS shared FP8 KV, eight lanes, odd pool, page crossing and serial comparison");
 }
 
@@ -79,6 +93,7 @@ void test(const char* path) {
     opts.use_cuda_graph = false;
     opts.fast_paths = false;
     std::vector<TokenId> prompt, generated;
+    std::vector<float> cached_logits;
     float readout = 0;
     {
         const auto plan = Engine::plan(opts);
@@ -100,6 +115,26 @@ void test(const char* path) {
         check(solo.readout && solo.readout->top_token == generated[0], "prompt readout");
         readout = solo.readout->top_logprob;
         std::printf("greedy %s\n", engine.detokenize(generated).c_str());
+        const auto cold = engine.runtime_stats().expert_cache;
+        const auto again = engine.generate(engine.prepare_tokens(prompt), request);
+        const auto warm = engine.runtime_stats().expert_cache;
+        check(again.generated_token_ids == generated && again.readout && again.readout->top_logprob == readout,
+              "cached experts changed the greedy output or prompt readout");
+        check(cold && warm && cold->frames && cold->promotions && warm->hits > cold->hits &&
+              warm->hits < warm->routed && warm->routed == 2 * cold->routed, "missing frame hits or misses");
+        auto capture = request;
+        for (const auto token : generated) { capture.execution.constraint.steps.push_back({token}); }
+        capture.execution.constraint.capture_logits = true;
+        const auto replay = engine.generate(engine.prepare_tokens(prompt), capture);
+        for (const auto& draw : replay.constrained_draws) {
+            cached_logits.insert(cached_logits.end(), draw.logits.begin(), draw.logits.end());
+        }
+        std::printf("frames %u, first %llu/%llu hits, repeat %llu/%llu, promotions %llu\n",
+                    warm->frames, static_cast<unsigned long long>(cold->hits),
+                    static_cast<unsigned long long>(cold->routed),
+                    static_cast<unsigned long long>(warm->hits - cold->hits),
+                    static_cast<unsigned long long>(warm->routed - cold->routed),
+                    static_cast<unsigned long long>(warm->promotions));
         auto a = engine.submit(engine.prepare_tokens(other), request);
         auto b = engine.submit(engine.prepare_tokens(prompt), request);
         const auto sibling = a.wait();
@@ -171,7 +206,11 @@ void test(const char* path) {
     Engine scoring(opts);
     auto ids = prompt;
     ids.insert(ids.end(), generated.begin(), generated.end());
-    const auto oracle = scoring.score_tokens(ids, static_cast<std::uint32_t>(prompt.size()), {.top_k = 1});
+    ScoreOptions query;
+    query.top_k = 1;
+    query.logits_positions = {0, 1, 2, 3, 4, 5};
+    const auto oracle = scoring.score_tokens(ids, static_cast<std::uint32_t>(prompt.size()), query);
+    check(cached_logits.size() == 6 * 262144 && cached_logits == oracle.logits, "frame vs staged logits");
     check(oracle.top_ids == generated, "greedy continuation differs from teacher forcing");
     check(std::abs(oracle.top_logprobs.front() - readout) < 2e-5, "readout differs from teacher forcing");
     std::puts("PASS teacher forcing and readout");
