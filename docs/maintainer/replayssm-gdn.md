@@ -28,6 +28,12 @@ round's columns need (`verify_column_capacity`, the same bound as the verify log
 width times the most rows it serves), and a narrower family's rounds view them as more rows of fewer
 columns (`GdnReplayRecords::narrowed(width, rows)`).
 
+Mistral 5's Gated DeltaProduct uses the same records with `steps` 3. A token's record is
+\(R_t=(k_{t,0..2}^{raw},v_{t,0..2},g_t,\beta_{t,0..2})\), and its transition is the product of three delta
+steps with the decay on the first. Everything below holds per token as written. The record and fold are
+`gated_delta_product_replay_record` and the fold's GDP geometry
+([Mistral 5 design §9.2](mistral5_nano-design.md#92-gdp-decode-verify-replay-records-and-trees)).
+
 ---
 
 ## 1. Problem: speculative verify needs a selectable state prefix

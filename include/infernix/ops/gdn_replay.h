@@ -45,8 +45,10 @@ struct GdnReplayFoldRow {
  *
  * The Op admits the registered all-layer geometries only (48 and 36 layers of 48 value heads over
  * 10240 channels, 30 layers of 32 over 8192, 36 of 64 over 12288, and the looped 27B's
- * 48 + 12 (T - 1) layers of 48 over 10240 for T = 2..8), owns no workspace or device
- * allocation, and does not read query or generate token output. The four record planes are
+ * 48 + 12 (T - 1) layers of 48 over 10240 for T = 2..8; and Mistral 5's Gated DeltaProduct, records with
+ * steps 3 over 32 layers of 24 heads, key 128 and value 64, 16896 channels and FP32 state, replayed with
+ * gated_delta_product's arithmetic so the state equals gated_delta_product_replay_record's), owns no
+ * workspace or device allocation, and does not read query or generate token output. The four record planes are
  * read-only, disjoint, and do not overlap either state region.
  */
 class GdnReplayFoldPlan {

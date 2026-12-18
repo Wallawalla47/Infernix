@@ -77,4 +77,38 @@ void gated_delta_product_batch_update(const Tensor& q, const Tensor& k, const Te
                                       float scale, Tensor& states, const Tensor& source_state_slots,
                                       const Tensor& destination_state_slots, Tensor& out, cudaStream_t stream);
 
+// The widest verification a record form takes (columns a row).
+inline constexpr std::int32_t kGdpRecordMaxWidth = 64;
+
+/**
+ * The ReplaySSM verification block (docs/maintainer/replayssm-gdn.md) for B rows of W columns: row b runs
+ * gated_delta_product over its columns [0, valid_columns[b]) (every column when valid_columns is null) from state-pool
+ * slot initial_state_slots[b], with the same bits, and writes no state. Its gates are evaluated with gdp_gating's
+ * arithmetic from `gating` over C = W B columns (row b's column t is column b W + t). It writes out BF16 [64,H,W,B]
+ * (zero from a row's valid count on) and the raw records gdn_replay_fold replays: key_record BF16 [384,H,W,B] and
+ * value_record BF16 [192,H,W,B] (the inputs' bits) and gate_record FP32 [4,H,W,B] ({g, beta_0, beta_1, beta_2}), the
+ * shapes of a layer of GdnReplayRecords with steps 3 (GdnReplayRecords::layer). q [128,H,W,B], k [384,H,W,B] and
+ * v [192,H,W,B] are contiguous, W in [2, kGdpRecordMaxWidth], B in [1,8], states FP32 [128,64,H,Slots],
+ * valid_columns and initial_state_slots device I32 [B] (a count outside [0, W] is clamped to it). The records and out
+ * overlap neither each other nor an input. Captured launches are programmatic dependents that wait before any read.
+ */
+void gated_delta_product_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, const GdpGating& gating,
+                                       float scale, const Tensor& states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
+                                       Tensor& gate_record, Tensor& out, cudaStream_t stream);
+
+/**
+ * The verification-tree form: row b's columns are its tree's nodes (tree_rows I32 [kSpeculativeTreeRowWords, B], the
+ * speculative-tree rows; a row with tree 0 is a chain of its valid prefix). Each live column's output equals
+ * gated_delta_product's at the end of its root path from the row's initial slot, bit for bit; its records are its own
+ * inputs, as the chain form's. Columns from the row's node count (a chain row's valid count) on are zero. The walk
+ * computes every node once, keeping branch states in two shared-memory slots and rebuilding deeper nestings from the
+ * initial state. W in [2, kSpeculativeTreeMaxNodes]; valid_columns is required; otherwise as the chain form.
+ */
+void gated_delta_product_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, const GdpGating& gating,
+                                       float scale, const Tensor& states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, const Tensor& tree_rows,
+                                       Tensor& key_record, Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                       cudaStream_t stream);
+
 } // namespace infernix::ops

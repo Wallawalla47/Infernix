@@ -594,6 +594,10 @@ infernix_add_family_op_test(infernix_gated_delta_product_test FAMILY recurrent
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_gated_delta_product_test PROPERTIES SKIP_RETURN_CODE 77)
+# Its ReplaySSM forms (the verification record, its tree walk and the 32-layer fold) against the direct
+# form bit for bit.
+add_test(NAME infernix_gated_delta_product_replay_test COMMAND infernix_ops_recurrent_test gated_delta_product_replay)
+set_tests_properties(infernix_gated_delta_product_replay_test PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
 # NVIDIA FP4-Local's PLE: NVFP4 n-gram rows decoded bit-exactly (one rounding of the exact product)
 # and the gate with FP32 norm weights, against FP64.

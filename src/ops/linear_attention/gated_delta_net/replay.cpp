@@ -1,4 +1,5 @@
 #include "infernix/ops/gated_delta_net.h"
+#include "infernix/ops/gated_delta_product.h"
 #include "infernix/ops/gdn_replay.h"
 
 #include "ops/linear_attention/gated_delta_net/common.h"
@@ -172,15 +173,22 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
     // are geometry_48's and looped_27b's counts and geometry.
     const bool looped_35b = spec.layers > 30 && spec.layers <= 30 + 12 * 7 && (spec.layers - 30) % 12 == 0 &&
                             spec.qk_heads == 16 && spec.value_heads == 32 && spec.conv_channels == 8192;
-    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64 || looped_27b || looped_35b;
+    return spec.steps == 1 && spec.key_dim == kStateDim && spec.value_dim == kStateDim &&
+           (geometry_48 || geometry_30 || geometry_36 || geometry_36x64 || looped_27b || looped_35b);
+}
+
+// Mistral 5's Gated DeltaProduct: 32 layers of 24 heads, key 128, value 64, three steps, 16,896 channels.
+bool is_gdp_fold_geometry(const GdnReplayRecordSpec& spec) {
+    return spec.steps == kGdpSteps && spec.layers == 32 && spec.qk_heads == kGdpHeads &&
+           spec.value_heads == kGdpHeads && spec.key_dim == kGdpKeyDim && spec.value_dim == kGdpValueDim &&
+           spec.conv_channels == 16896;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
-    if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
-        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 64 ||
-        spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
+    if (!(is_registered_fold_geometry(spec) || is_gdp_fold_geometry(spec)) || spec.record_capacity <= 0 ||
+        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 64) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
     if (spec.layers > std::numeric_limits<std::int32_t>::max() / spec.record_capacity) {
@@ -189,11 +197,11 @@ void validate_fold_records(const GdnReplayRecords& records) {
     const std::int32_t outer = spec.layers * spec.record_capacity;
     require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
                    "conv records");
-    require_tensor(records.key, DType::BF16, {kStateDim, spec.qk_heads, spec.width, outer}, 256,
+    require_tensor(records.key, DType::BF16, {spec.key_dim * spec.steps, spec.qk_heads, spec.width, outer}, 256,
                    kOp, "key records");
-    require_tensor(records.value, DType::BF16, {kStateDim, spec.value_heads, spec.width, outer},
+    require_tensor(records.value, DType::BF16, {spec.value_dim * spec.steps, spec.value_heads, spec.width, outer},
                    256, kOp, "value records");
-    require_tensor(records.gate, DType::FP32, {2, spec.value_heads, spec.width, outer}, 256, kOp,
+    require_tensor(records.gate, DType::FP32, {1 + spec.steps, spec.value_heads, spec.width, outer}, 256, kOp,
                    "gate records");
 
     const std::array<MemoryRange, 4> record_ranges{
@@ -207,18 +215,20 @@ void validate_fold_states(const GdnReplayRecords& records,
     constexpr const char* kOp = "gdn_replay_fold";
     const auto& record        = records.spec;
     const auto& state         = states.spec;
+    // The GDP replay keeps its state in FP32 (gated_delta_product's only state type).
+    const bool fp16_allowed = record.steps == 1;
     if (state.layers != static_cast<std::uint32_t>(record.layers) ||
         state.conv_channels != record.conv_channels || state.conv_width != 3 ||
-        state.value_heads != record.value_heads || state.value_head_dim != kStateDim ||
-        state.key_head_dim != kStateDim || state.slot_count <= 0 ||
+        state.value_heads != record.value_heads || state.value_head_dim != record.value_dim ||
+        state.key_head_dim != record.key_dim || state.slot_count <= 0 ||
         state.conv_dtype != DType::BF16 ||
-        (state.recurrent_dtype != DType::FP32 && state.recurrent_dtype != DType::FP16)) {
+        (state.recurrent_dtype != DType::FP32 && (!fp16_allowed || state.recurrent_dtype != DType::FP16))) {
         throw std::invalid_argument(std::string(kOp) + ": state geometry does not match records");
     }
     require_tensor(states.conv_layer0, DType::BF16, {record.conv_channels, 3, state.slot_count},
                    256, kOp, "conv state layer 0");
     require_tensor(states.recurrent_layer0, state.recurrent_dtype,
-                   {kStateDim, kStateDim, record.value_heads, state.slot_count}, 256, kOp,
+                   {record.key_dim, record.value_dim, record.value_heads, state.slot_count}, 256, kOp,
                    "recurrent state layer 0");
     const auto recurrent_element =
         static_cast<std::int64_t>(state.recurrent_dtype == DType::FP16 ? sizeof(std::uint16_t) : sizeof(float));

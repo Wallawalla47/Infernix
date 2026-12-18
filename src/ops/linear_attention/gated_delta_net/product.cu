@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -34,6 +35,113 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     load_state_tile(state, access.state_read_base(coord), coord);
     run_gdp_sequence<GdpOutputEffects>(state, access, coord, 1);
     store_state_tile(state, access.state_write_base(coord), coord);
+}
+
+// The verification record: the row's gates staged first, then the direct form's sequence over its valid columns.
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    gdp_record_kernel(const __grid_constant__ GdpRecordAccess access) {
+    __shared__ GdpStagedGates staged;
+    const RecurrentCoordinates coord = access.coordinates();
+    pdl::enter_streaming();
+    const std::int32_t valid = access.active_columns(coord);
+    access.stage_gates(coord, valid, staged);
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_read_base(coord), coord);
+    __syncthreads();
+    const GdpRecordView view{access, staged, access.scale};
+    if (valid > 0) { run_gdp_sequence<GdpRecordEffects>(state, view, coord, valid); }
+    zero_output_suffix(view, coord, valid, access.width);
+}
+
+// The verification-tree record: recurrent_tree_walk_kernel's walk (build_tree_walk; branch states in Slots shared
+// slots, deeper nestings rebuilt from the initial state) with GDP tokens.
+template <int Slots>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    gdp_tree_walk_kernel(const __grid_constant__ GdpRecordAccess access, const SpeculativeTreeRow* __restrict__ trees) {
+    __shared__ TreeWalkShared<Slots> walk;
+    __shared__ GdpStagedGates staged;
+    const RecurrentCoordinates coord = access.coordinates();
+    const SpeculativeTreeRow& row    = trees[coord.batch];
+    const int thread                 = coord.warp * kWarpSize + coord.lane;
+    pdl::enter_streaming();
+    const std::int32_t valid = access.active_columns(coord);
+    const std::int32_t live  = row.tree != 0 ? min(max(row.nodes, 0), access.width) : valid;
+    if (thread == 0) {
+        if (row.tree != 0) {
+            walk.count = build_tree_walk<Slots>(row, walk.steps);
+        } else {
+            for (int c = 0; c < valid; ++c) {
+                walk.steps[c] = {static_cast<std::int8_t>(c), kTreeWalkContinue, kTreeWalkNoSlot, 0};
+            }
+            walk.count = valid;
+        }
+    }
+    access.stage_gates(coord, live, staged);
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_read_base(coord), coord);
+    __syncthreads();
+    const GdpRecordView view{access, staged, access.scale};
+    const int count = walk.count;
+    if (count > 0) {
+        TreeWalkStep step = walk.steps[0];
+        GdpTokenInputs in = load_gdp_token(view, coord, step.column);
+        for (int i = 0; i < count; ++i) {
+            const int column = step.column;
+            if (step.restore >= 0) {
+                restore_state_tile(state, walk.saved[step.restore], thread);
+            } else if (step.restore == kTreeWalkReplay) {
+                gdp_replay_root_path(state, view, coord, row, row.parent[column]);
+            }
+            access.store_token(coord, column, in);
+            apply_gdp_token(state, in, coord.lane);
+            if (step.save >= 0) { save_state_tile(state, walk.saved[step.save], thread); }
+            if (i + 1 < count) {
+                step = walk.steps[i + 1];
+                in   = load_gdp_token(view, coord, step.column);
+            }
+            readout_and_store<true>(state, view, coord, column);
+        }
+    }
+    zero_output_suffix(view, coord, live, access.width);
+}
+
+// gdn_replay_fold's GDP geometry: a row's committed columns replayed from its source slot into its destination, then
+// the convolution history.
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    gdp_fold_kernel(const __grid_constant__ GdpFoldAccess access) {
+    const RecurrentCoordinates coord = access.coordinates();
+    const GdnReplayFoldKernelRow row = access.row_of(coord.batch);
+    if (row.commit_columns == 0) { return; }
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile(state, access.state_base(coord, row.source_state_slot), coord);
+    run_gdp_sequence<GdpFoldEffects>(state, access, coord, row.commit_columns);
+    store_state_tile(state, access.state_base(coord, row.destination_state_slot), coord);
+    access.publish_final_conv_history(coord, row.commit_columns);
+}
+
+void launch_gdp_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
+                            const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
+                            std::int32_t active_rows, cudaStream_t stream) {
+    GdpFoldAccess access{static_cast<const __nv_bfloat16*>(records.key.data),
+                         static_cast<const __nv_bfloat16*>(records.value.data),
+                         static_cast<const float*>(records.gate.data),
+                         static_cast<const __nv_bfloat16*>(records.conv.data),
+                         static_cast<float*>(states.recurrent_layer0.data),
+                         static_cast<__nv_bfloat16*>(states.conv_layer0.data),
+                         states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(float)),
+                         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+                         records.spec.record_capacity,
+                         records.spec.width,
+                         rows};
+    if (device_rows != nullptr) {
+        access.device_slots  = device_rows->slots;
+        access.device_commit = device_rows->commit_columns;
+        access.slot_count    = states.spec.slot_count;
+    }
+    const dim3 grid(static_cast<unsigned>(kGdpHeads), static_cast<unsigned>(active_rows),
+                    static_cast<unsigned>(kGdpFoldLayers * kGdpStateTiles));
+    gdp_fold_kernel<<<grid, dim3(kWarpSize, kNumWarps, 1), 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // gdp_gating: one (head, column) an item, the batch update's in-place arithmetic (gdp_gate_values).
@@ -141,6 +249,75 @@ std::int32_t require_operands(const Tensor& q, const Tensor& k, const Tensor& v,
     return heads;
 }
 
+bool aligned(const Tensor& t, std::uintptr_t bytes) {
+    return reinterpret_cast<std::uintptr_t>(t.data) % bytes == 0;
+}
+
+// The bytes an argument occupies (a strided gating tensor: its first row to its last column's last row).
+std::int64_t occupied_bytes(const Tensor& t) {
+    return t.ne[1] > 1 && !t.is_contiguous() ? spanned_bytes(t) : static_cast<std::int64_t>(t.bytes());
+}
+
+// The record forms' arguments: returns H. The outputs (records and out) overlap neither each other nor an input.
+std::int32_t require_record(const Tensor& q, const Tensor& k, const Tensor& v, const GdpGating& gating, float scale,
+                            const Tensor& states, const Tensor& valid_columns, const Tensor& initial_state_slots,
+                            const Tensor* tree_rows, const Tensor& key_record, const Tensor& value_record,
+                            const Tensor& gate_record, const Tensor& out, std::int32_t max_width) {
+    const std::int32_t width = q.ne[2], rows = q.ne[3];
+    if (width < 2 || width > max_width || rows < 1 || rows > 8) {
+        refuse("a record takes W = 2.." + std::to_string(max_width) + " columns and B = 1..8 rows");
+    }
+    const std::int32_t heads = require_operands(q, k, v, scale, out, width, rows);
+    require_gating(gating, heads, width * rows);
+    if (states.ne[3] <= 0) { refuse("states must hold a slot"); }
+    require(states, DType::FP32, kGdpKeyDim, kGdpValueDim, heads, states.ne[3], "states");
+    if (!aligned(states, 16) || !aligned(q, 8) || !aligned(k, 8)) { refuse("states, q and k must be aligned"); }
+    if (valid_columns.data != nullptr || tree_rows != nullptr) {
+        require(valid_columns, DType::I32, rows, 1, 1, 1, "valid_columns");
+    }
+    require(initial_state_slots, DType::I32, rows, 1, 1, 1, "initial_state_slots");
+    require(key_record, DType::BF16, kGdpSteps * kGdpKeyDim, heads, width, rows, "key_record");
+    require(value_record, DType::BF16, kGdpSteps * kGdpValueDim, heads, width, rows, "value_record");
+    require(gate_record, DType::FP32, 1 + kGdpSteps, heads, width, rows, "gate_record");
+    if (!aligned(key_record, 8)) { refuse("key_record must be 8-byte aligned"); }
+    const Tensor* const outputs[] = {&key_record, &value_record, &gate_record, &out};
+    const Tensor* const inputs[]  = {&q, &k, &v, &gating.decay, &gating.beta_logits, &gating.A_log, &gating.dt_bias,
+                                     &states, &valid_columns, &initial_state_slots, tree_rows};
+    for (std::size_t i = 0; i < std::size(outputs); ++i) {
+        const Tensor& output = *outputs[i];
+        const auto bytes     = static_cast<std::int64_t>(output.bytes());
+        for (std::size_t j = 0; j < i; ++j) {
+            if (overlaps(output.data, bytes, outputs[j]->data, static_cast<std::int64_t>(outputs[j]->bytes()))) {
+                refuse("the records and out must not overlap");
+            }
+        }
+        for (const Tensor* input : inputs) {
+            if (input != nullptr && input->data != nullptr &&
+                overlaps(output.data, bytes, input->data, occupied_bytes(*input))) {
+                refuse("the records and out must not overlap an input");
+            }
+        }
+    }
+    return heads;
+}
+
+gdp::GdpRecordAccess record_access(const Tensor& q, const Tensor& k, const Tensor& v, const GdpGating& gating,
+                                   float scale, const Tensor& states, const Tensor& valid_columns,
+                                   const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
+                                   Tensor& gate_record, Tensor& out) {
+    return {gdp::column_access(q, k, v, out),
+            gdp::raw_gates(gating),
+            static_cast<const float*>(states.data),
+            static_cast<const std::int32_t*>(valid_columns.data),
+            static_cast<const std::int32_t*>(initial_state_slots.data),
+            static_cast<__nv_bfloat16*>(key_record.data),
+            static_cast<__nv_bfloat16*>(value_record.data),
+            static_cast<float*>(gate_record.data),
+            q.ne[2],
+            static_cast<std::int64_t>(q.ne[1]) * gdp::kGdpHeadState,
+            scale};
+}
+
 } // namespace
 
 void gdp_gating(const GdpGating& gating, Tensor& g, Tensor& beta, cudaStream_t stream) {
@@ -209,6 +386,41 @@ void gated_delta_product_batch_update(const Tensor& q, const Tensor& k, const Te
                     static_cast<unsigned>(gdp::kGdpStateTiles));
     const dim3 block(kWarpSize, gdp::kNumWarps, 1);
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gdp::gdp_recurrent_batch_update_kernel, access));
+}
+
+void gated_delta_product_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, const GdpGating& gating,
+                                       float scale, const Tensor& states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
+                                       Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+    const std::int32_t heads = require_record(q, k, v, gating, scale, states, valid_columns, initial_state_slots,
+                                              nullptr, key_record, value_record, gate_record, out,
+                                              kGdpRecordMaxWidth);
+    const gdp::GdpRecordAccess access = record_access(q, k, v, gating, scale, states, valid_columns,
+                                                      initial_state_slots, key_record, value_record, gate_record, out);
+    const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(q.ne[3]),
+                    static_cast<unsigned>(gdp::kGdpStateTiles));
+    CUDA_CHECK(pdl::launch_consumer({grid, dim3(kWarpSize, gdp::kNumWarps, 1), 0, stream}, gdp::gdp_record_kernel,
+                                    access));
+}
+
+void gated_delta_product_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, const GdpGating& gating,
+                                       float scale, const Tensor& states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, const Tensor& tree_rows,
+                                       Tensor& key_record, Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                       cudaStream_t stream) {
+    const std::int32_t heads = require_record(q, k, v, gating, scale, states, valid_columns, initial_state_slots,
+                                              &tree_rows, key_record, value_record, gate_record, out,
+                                              kSpeculativeTreeMaxNodes);
+    validate_speculative_tree_rows(tree_rows, q.ne[3], "gated_delta_product_replay_record");
+    const gdp::GdpRecordAccess access = record_access(q, k, v, gating, scale, states, valid_columns,
+                                                      initial_state_slots, key_record, value_record, gate_record, out);
+    const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(q.ne[3]),
+                    static_cast<unsigned>(gdp::kGdpStateTiles));
+    // Two slots hold every branch nesting of a tree with at most four side columns; deeper nestings rebuild their
+    // branch state (recurrent_tree_walk_kernel's choice).
+    CUDA_CHECK(pdl::launch_consumer({grid, dim3(kWarpSize, gdp::kNumWarps, 1), 0, stream},
+                                    gdp::gdp_tree_walk_kernel<2>, access,
+                                    static_cast<const SpeculativeTreeRow*>(tree_rows.data)));
 }
 
 } // namespace infernix::ops

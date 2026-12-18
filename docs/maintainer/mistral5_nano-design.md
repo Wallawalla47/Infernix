@@ -943,8 +943,43 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
 - **Open.**
   - The `kDvPerWarp = 2` (192-CTA) variant.
   - Loading the state before the PDL wait, as GDN's batch update does: it needs the Program's state-slot writers.
-  - The chunked prefill for long T (§9.1), and the records, fold and tree.
+  - The chunked prefill for long T (§9.1).
   - The Linux stack and register allowlists (checked on Windows only).
+
+**Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
+form, and `gdn_replay_fold`'s GDP geometry).
+- **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
+  token's gates `{g, β0, β1, β2}`: 28,032 B a column and layer, plus 33,792 B of convolution input. GDN's planes and
+  bytes are unchanged; the tree compaction and the row promotion move whole columns and need no change.
+- **Verification record.** It runs the direct form's sequence over each row's valid columns from its initial slot and
+  writes no state. Gates are evaluated with `gdp_gating`'s arithmetic before the sequence: one thread a column, staged
+  in shared memory, so no token waits on them. W 2-64, B 1-8.
+- **Tree walk.** `recurrent_tree_walk_kernel`'s walk (`build_tree_walk`, two shared state slots, deeper branch states
+  rebuilt from the initial state) with GDP tokens. Chain rows walk their valid prefix.
+- **Fold.** 32 layers × 24 heads × 4 state tiles (3,072 CTAs a row) replay the committed columns from the recorded
+  inputs. They publish tail_3(history ‖ convolution records) over 16,896 channels: the 96 CTAs of a layer stride the
+  channels, since one pass covers 12,288. GDN's dispatch sends three-step records here. FP32 state only.
+- **One transition.** Every form now calls `apply_gdp_token`. The bench's FNV hashes are unchanged for every batch,
+  direct and gating point (B 1-8, T 1-1,024, C 1-1,024), and the times are unchanged: direct T = 1,024 1,109-1,111
+  µs; T = 4 7.33-7.52 µs over three runs, one of 8.64.
+- **Checks** (`infernix_gated_delta_product_replay_test`, RTX 5090):
+  - Every live column's output equals the direct form's bits from its row's initial slot, along its root path in a
+    tree, and meets the FP64 oracle.
+  - Records hold the inputs' bits and `gdp_gating`'s gates. Idle columns are zero, and the pool is unchanged.
+  - Cases: W 4, 5, 16 and 64, B 1-8, valid counts 0-W and one above W. Trees: a four-child root, a nesting beyond
+    the two slots, a chain row and a 16-column tree.
+  - The fold over 32 layers: destination states equal the direct form's after commits 6, 1, 0 and 2. The
+    convolution history is checked channel by channel, and the other slots are unchanged. `execute_device` gives
+    `execute`'s bits.
+  - The refusals.
+  - The GDN record, fold, records-layout and promote tests and the stack, register and PDL-wait checks pass.
+- **Found and fixed.** The PDL-wait check failed on the conv split profile's new instantiation
+  (`causal_conv1d_snapshot_decode_kernel<CausalConvSplitOutput3<3072, 9216, 4608>>`, §9.3, commit 8a3e693ef). It
+  loads the same immutable slot selectors (`p+0x18`) before its wait as the three reviewed `[2048 | 2048 | N]`
+  instantiations. That commit had not run this check; its allowlist entry is added here (Windows; the Linux entry is
+  open with the other Linux lists).
+- **Open.** The record-with-conv form (convolution and gates evaluated in the record kernel: GDN's
+  `record_conv`), and early state loads before the PDL wait. Both need the Program's verification graph to measure.
 
 - **Nearest kernels.** `recurrent.cuh`/`recurrent.cu` (SIMT; a warp owns 4 value rows × 128 keys; batch update B = 1-8;
   record, record-conv, fold, tree walk), `replay.cpp`, and `core/gdn_replay_records.h` (`GdnReplayRecordSpec` already
@@ -1750,7 +1785,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 |---|---|---:|---|---:|---|
 | GDP parent q\|k\|v\|z | [18432, 3072] Q8 | 32 | Q8 stream / three-stage GEMV → new `gdn_input_proj` problem with conv epilogue | 36.5 | instantiate + register (Q8 form **done** on the runtime-shape routes, 40.1 µs; tuning and conv epilogue open) |
 | GDP decay\|β | [96, 3072] BF16 | 32 | BF16 `linear` → new `n96_k3072` shape; gates evaluated in the batch update | ~1.8 | register (**done**: 6.8 µs at T = 1) |
-| GDP recurrence (3 steps) | 24 heads, 128 × 64 | 32 | `recurrent_batch_update` → template K/V/steps | ~3-4 | template |
+| GDP recurrence (3 steps) | 24 heads, 128 × 64 | 32 | `recurrent_batch_update` → template K/V/steps | ~3-4 | **done** (§9.2): batch update 5.3 µs at B = 1; direct, record, tree walk and fold built; chunked prefill open |
 | GDP gate-norm + wo | 1536 → [3072, 1536] Q8 | 32 | rmsnorm GateFirst + Q8 GEMV | 4.3 + ~1.5 | new epilogue + register |
 | Sparse-MQA parent q\|k\|v | [4608, 3072] MXFP8 | 8 | MXFP8 W8A16 GEMV → new shape | ~9.9 | register (**done**, exact route) |
 | Index query: LayerNorm(+bias) of the normed input, then `wq_b` | 3,072 → [512, 3072] MXFP8 | 8 | LayerNorm + MXFP8 W8A16 GEMV → new shape | ~1.1 + LayerNorm | register (**done**, exact route) + LayerNorm prologue |

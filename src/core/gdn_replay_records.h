@@ -19,6 +19,9 @@ struct GdnReplayRecordSpec {
     std::int32_t value_heads     = 0;
     std::int32_t key_dim         = 0;
     std::int32_t value_dim       = 0;
+    // Delta steps a token: 1 for Gated DeltaNet, 3 for Mistral 5's Gated DeltaProduct (a column records each step's
+    // key and value, and the token's decay with each step's beta).
+    std::int32_t steps = 1;
 };
 
 struct GdnReplayRecordLayout {
@@ -36,9 +39,9 @@ struct GdnReplayRecordLayout {
 
 struct GdnReplayRecordLayer {
     Tensor conv;  // BF16 [conv_channels, width, rows]
-    Tensor key;   // BF16 [key_dim, qk_heads, width, rows]
-    Tensor value; // BF16 [value_dim, value_heads, width, rows]
-    Tensor gate;  // FP32 [2, value_heads, width, rows], ordered {g, beta}
+    Tensor key;   // BF16 [key_dim * steps, qk_heads, width, rows], step-major within a head
+    Tensor value; // BF16 [value_dim * steps, value_heads, width, rows], step-major within a head
+    Tensor gate;  // FP32 [1 + steps, value_heads, width, rows], ordered {g, beta of each step}
 
     [[nodiscard]] GdnReplayRecordLayer single_row_prefix(std::int32_t width) const;
 };
