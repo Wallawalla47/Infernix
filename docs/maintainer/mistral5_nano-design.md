@@ -2319,6 +2319,96 @@ the code before it the cases fail (an unregistered profile).
     `git diff --cached --check`, local links and table widths passed.
     Runtime demand reads and two-drive speed remain unverified.
 
+- **Built (2026-12-18, Codex)** — `c5893de2d`, CPU-assisted decode
+  default for ordinary generation with frames, building on `657f98049`.
+  `INFERNIX_TMP_LINK_SHARE=1` keeps the GPU-only control. State off
+  disables persistence. Saved mode takes consecutive throughput
+  readings on first use. Explicit measure retains settling waits.
+  Device summary excludes mapped host memory and prices the service
+  sequence. Live staged copies of keys already loading or resident
+  are now counted separately from adopted landings and rejected
+  speculative rows.
+  - Files `src/models/mistral5/program/{cpu_assist,score,experts}.cpp`,
+    `tests/models/mistral5/test_{generation,cpu_assist}_real.cpp`,
+    `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp,
+    expert_offload/{expert_residency.h,expert_residency.cpp,expert_offload.cpp}}`,
+    `src/models/qwen4/program/program_impl.h`, `include/infernix/types.h`,
+    `src/serve/{metrics.cpp,serve_options.cpp,serve_options.h}`,
+    `tests/{test_metrics.cpp,test_launcher.cpp,test_serve_options.cpp,fixtures/option_matrix.golden.txt}`,
+    `apps/launcher/{web/src/pages/configure/options.ts,assets/index.html.gz}`,
+    `docs/{cli,serving}.md`.
+  - Same Windows i9-13900K, RTX 5090, MSVC Release, CUDA 13.4.
+    After §9's first tier Op build, `INFERNIX_TMP_LINK_SHARE=auto
+    infernix_mistral5_chain_real_test.exe` on the full artifact
+    passed greedy, sampled, stops, penalties, verification fault,
+    reuse, compaction, cancellation and automatic depth. Eight-row
+    K1/K3/K7 accepted 102/147, 145/283, 149/507 at 7828/7800/422
+    frames. This arm still had the settling waits.
+  - `build_native_target.bat infernix_mistral5_{cpu_assist,generation,chain}_real_test
+    infernix-serve infernix_{serve_options,option_matrix,launcher,cpu_topology}_test`
+    passed. Run the latter four and CPU assist from tests/Release
+    with the same slice, fresh CPU_DIR as above and default settings.
+    Passed, CPU 220/320 eager and graph, full logits equal and rates
+    12,400 experts/s, 25,985 columns/s reloaded. Launcher intentionally
+    exercised corrupt JSON and backup restoration. The option matrix
+    had already accepted Nano by omission. Updated applicability for
+    launcher and the refusal wording for other families.
+  - `npm.cmd --prefix apps/launcher/web run build` passed, Node DEP0205
+    deprecation and package licence-file warnings, no tracked licence
+    change, bundled gzip 877,118 → 877,069 bytes.
+    `infernix_mistral5_generation_real_test.exe` initially failed on
+    the GPU-only expectation of zero promotions. Replaced it with
+    a bound by CPU jobs, then failed again. Cold/repeat cumulative
+    traffic 2555/5110 routed, 1003/3213 hits, 1079/1115 adopted,
+    472/780 CPU, 63/146 promotions left 1/2 unexplained. Under
+    `INFERNIX_TMP_LINK_SHARE=1` passed all checks including
+    eight lanes and staged scoring (1113/3668 hits, 1442/1442
+    adopted, 0 promotions). Added a counter at CacheController
+    adoption refusal to test the competing promotion explanation.
+  - Full matched server run with the same flags and methods as
+    `657f98049` above except `--out cpu-fast-1 --max-depth 2 --compare-seed`,
+    no environment override. All 96 responses match IDs across
+    depths and seeding. K1 accepted 403/593 and K2 506/980 per pass.
+    Mean TTFT ms, aggregate prefill and decode tok/s first/repeat
+    plus combined decode
+    - K0 cold 315.11/288.45, 463.76/506.85, 159.43/164.01 (161.69).
+      Seed 291.86/286.48, 501.30/510.58, 159.44/165.03 (162.19).
+    - K1 cold 331.56/298.82, 440.62/490.27, 175.01/189.49 (181.96).
+      Seed 308.91/294.97, 473.26/495.71, 175.02/189.90 (182.15).
+    - K2 cold 328.80/288.96, 444.50/506.16, 166.28/186.04 (175.61).
+      Seed 305.64/285.94, 478.33/511.43, 167.97/186.20 (176.62).
+    - Against the earlier cold GPU-only K0/K1, unseeded decode
+      won 32/32, wall 30/32 (worst +3.12%), TTFT and prompt 8/32
+      each (worst +14.74%, −13.03%). Ready time 12.95/12.98 →
+      13.25/13.56 s. Ready plus summed wall 32.59/32.26 →
+      30.74/29.93 s. Within the new cold arms K1/K2 beat K0 in
+      decode 15/13 times of 16 (worst −1.19/−6.39%), wall 14/11
+      (worst +0.47/+8.30%), TTFT and prompt 0/2 (worst +11.01%,
+      −10.07%). K1 remains preferred on this workload.
+    - Fresh calibrated order cut first-request TTFT 608/621/624 →
+      443/461/463 ms for K0/K1/K2. Ready plus summed wall
+      30.74/29.93/30.32 → 31.15/29.82/30.06 s. Across 48 pairs,
+      seeded TTFT won 39, prompt 37, decode 29 and wall 35.
+      Worst changes +9.47%, −8.41%, −5.86% and +6.94% respectively.
+      Single campaign, sequential launches. No claim for other
+      hardware, production mixes, power, or long contexts.
+  - Counter check `build_native_target.bat infernix_metrics_test
+    infernix_expert_landing_test infernix_mistral5_cpu_assist_real_test
+    infernix_mistral5_generation_real_test infernix-serve
+    infernix_launcher_test infernix_option_matrix_test infernix_serve_options_test`.
+    Built and ran all listed tests in tests/Release. Passed including
+    golden, metrics baseline, abandoned and rejected rows. Same
+    counts as the failing run plus exactly 1 and 2 live duplicate
+    landings. Enforced exact totals with these included. Eight lanes
+    under pressure, 382 frames, 6798 promotions, 23661 hits, four
+    eight-row rounds, no preemptions or leaked pages. Teacher forcing,
+    forced logits, greedy, sampling, concurrency, recovery and slot reuse
+    passed. No Qwen throughput test. M1 `python -B -m
+    tools.flash_next.expert_stripe m1.infernix m1-native.stripe --tail-fraction
+    0.0625` and same command with `--verify` instead, 512 × 208896 B
+    tails, zero mismatches. `git diff --cached --check`, design links
+    and table widths passed.
+
 - **Built (2026-12-18, Codex)** — CPU-assisted MXFP4 decode trial `657f98049`
   (claim `9a83df4af`). In `src/models/mistral5/{sources.cmake,program/{program.h,
   cpu_assist.cpp,experts.cpp,generation.cpp,lanes.cpp,score.cpp}}`,
