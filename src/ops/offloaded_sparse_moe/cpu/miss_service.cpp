@@ -80,17 +80,17 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
     }
     const ExpertShape& shape = options_.shape;
     if (options_.mxfp4) {
-        // MXFP4 banks (Mistral 5): every layer at kMistral5Shape on the exact A16 route, in a pinned bank (no tier, no
-        // CSF records, no per-expert scalars) and no other request route (CpuExpertTeam::Options::mxfp4).
+        // Same RG16 records whether addressed directly or supplied
+        // through the RAM table and demand reads. No CSF or side scales.
         if (shape != kMistral5Shape || options_.activation != ExpertActivation::kA16 ||
             options_.narrow_a16 != NarrowA16::kExact || options_.ggml_a8 || options_.nvfp4_a8 || options_.a16_requests ||
-            options_.records != nullptr || options_.tier_csf_pitch != 0 ||
+            options_.tier_csf_pitch != 0 ||
             std::any_of(layers_.begin(), layers_.end(), [&](const Layer& l) {
-                return l.records == nullptr || l.csf != nullptr || l.ggml.valid() || l.scales != nullptr ||
+                return (!l.records && !options_.records) || l.csf != nullptr || l.ggml.valid() || l.scales != nullptr ||
                        l.decode_scales != nullptr || l.record_stride < mxfp4_record_bytes(shape);
             })) {
             throw std::invalid_argument(
-                "CPU miss service: MXFP4 banks take the exact A16 route at Mistral 5's geometry from pinned records");
+                "CPU miss service: MXFP4 needs exact A16, Mistral 5 geometry and pinned or tiered RG16 records");
         }
     } else if (!registered_shape(shape) || (shape != kFlashNextShape && options_.activation != ExpertActivation::kA16)) {
         throw std::invalid_argument("CPU miss service: this expert geometry is registered for A16 banks only");
@@ -374,6 +374,10 @@ void CpuMissService::serve() {
                         status    = EINVAL;
                         continue;
                     }
+                } else if (!layer.records) {
+                    job.ncols = 0;
+                    status = EINVAL;
+                    continue;
                 } else {
                     job.record = layer.records + expert * layer.record_stride;
                     job.csf    = layer.csf != nullptr ? layer.csf + expert * table_words : nullptr;
@@ -393,10 +397,10 @@ void CpuMissService::serve() {
                 // would index past the job's x/y and the kernels' accumulators. An 8-bit request for an
                 // NVFP4 bank this service was not set up for (Options::nvfp4_a8) has no route here.
                 // An MXFP4 service computes the exact route alone (the team refuses other jobs, and a refused job would
-                // stop the service). A kA16 call sets MissRequest::a16 on every request, so only a8 and tiered refuse;
+                // stop the service). A kA16 call sets MissRequest::a16 on every request, so only a8 refuses;
                 // job.a16 is false here (activation kA16).
                 if (job.ncols < 1 || job.ncols > kMaxCpuColumns || (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8) ||
-                    (job.a16 && !options_.a16_requests) || (options_.mxfp4 && (job.a8 || r.tiered != 0))) {
+                    (job.a16 && !options_.a16_requests) || (options_.mxfp4 && job.a8)) {
                     job.ncols = 0;
                     status    = EINVAL;
                     continue;

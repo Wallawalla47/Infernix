@@ -2199,10 +2199,8 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     std::int32_t* cpu_flags = nullptr;
     CpuCall* cpu_call       = cpu_call_of(workspace, x, source, max_jobs, outputs.ne[1], &cpu_flags);
     const bool cpu          = cpu_served(x, source);
-    // The SSD fetch channel does not serve an MXFP4 bank (its records are read from pinned host memory). Its CPU channel
-    // is an MXFP4 service (CpuMissService::Options::mxfp4): require_cpu_channel's geometry check admits no other, since
-    // kMistral5Shape is the MXFP4 banks' alone.
-    require(!mxfp4 || !fetch_served(source), "experts: an MXFP4 bank has no SSD fetch channel");
+    // The fetch channel stages the bank's native records, including
+    // MXFP4. Its CPU channel is checked separately by expert geometry.
     if (cpu) {
         require_cpu_channel(x, source);
         if (!cpu_planned) { // else moe_route_dispatch_plan planned the call

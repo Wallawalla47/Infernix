@@ -29,6 +29,7 @@
 #include "ops/common/canonical_math.h"
 #include "ops/miss_service_count.h"
 #include "ops/mxfp4_expert_fixtures.h"
+#include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 #include "ops/op_tester.h"
@@ -39,6 +40,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -77,6 +79,53 @@ template <class T> T* device_copy(const std::vector<T>& v) {
     cuda_check(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "cudaMemcpy");
     return p;
 }
+
+// Force mixed placement without disk I/O. No base bank is visible
+// to the Op. Only the provider and the responder know the addresses
+// of the missing records. Return each fetch in reverse order.
+struct Tier final : moe::RecordProvider {
+    const std::uint8_t* host;
+    const std::uint8_t* device;
+    std::size_t stride;
+    moe::FetchChannel fetch;
+    std::atomic<int> reads{0}, finishes{0}, requests{0};
+    std::atomic<bool> stop{false}, fail{false};
+    std::thread worker;
+
+    Tier(const std::uint8_t* h, const std::uint8_t* d, std::size_t bytes)
+        : host(h), device(d), stride(bytes), worker([this] {
+              moe::FetchChannel::Request r;
+              while (!stop.load()) {
+                  fetch.beat();
+                  if (!fetch.poll(r)) {
+                      std::this_thread::yield();
+                      continue;
+                  }
+                  ++requests;
+                  if (fail.load()) {
+                      fetch.fail(EIO);
+                      continue;
+                  }
+                  for (auto i = static_cast<std::uint32_t>(r.experts.size()); i > 0; --i) {
+                      fetch.land(i - 1, device + stride * r.experts[i - 1]);
+                  }
+              }
+          }) {}
+    ~Tier() override {
+        stop = true;
+        worker.join();
+    }
+    std::uint32_t demand(int, int expert) noexcept override {
+        ++reads;
+        return static_cast<std::uint32_t>(expert);
+    }
+    bool landed(std::uint32_t) const noexcept override { return true; }
+    const std::uint8_t* wait(std::uint32_t ticket, std::uint32_t& status) noexcept override {
+        status = fail.load() ? EIO : 0;
+        return status ? nullptr : host + stride * ticket;
+    }
+    void done(std::uint32_t) noexcept override { ++finishes; }
+};
 
 struct Bank {
     std::vector<Plain> up, down;                    // [experts]: the plain rows (the oracle's)
@@ -202,6 +251,19 @@ void lossless_bank() {
     ops::moe_experts(Tensor(x.p, DType::BF16, {H, T}), dispatch, source, E, E, workspace.data(), y, nullptr);
     t::cuda_synchronize();
     check(expected == t::from_device<std::uint16_t>(output.data(), expected.size()), "MXFP4 x MXFP8 values");
+    {
+        Tier tier(nullptr, base, bytes);
+        auto missing = t::to_device(std::vector<std::uint64_t>(E, 0));
+        source.host_table = static_cast<const std::uint8_t* const*>(missing.p);
+        source.host_records = nullptr;
+        source.fetch = tier.fetch.channel(0);
+        output.fill(0xff);
+        ops::moe_dispatch(routes, E, dispatch, nullptr, nullptr);
+        ops::moe_experts(Tensor(x.p, DType::BF16, {H, T}), dispatch, source, E, E, workspace.data(), y, nullptr);
+        t::cuda_synchronize();
+        check(tier.requests == 1 && expected == t::from_device<std::uint16_t>(output.data(), expected.size()),
+              "tiered MXFP4 x MXFP8 exact values");
+    }
     check(!workspace.verify_guards("lossless MXFP4") && !output.verify_guards("lossless MXFP4"), "lossless bounds");
 }
 
@@ -323,6 +385,16 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                                  .activation = moe::ExpertActivation::kA16, .mxfp4 = true, .mxfp4_clamp = kClamp,
                                  .shape = shape});
 
+    Tier tier(host, host_device, stride);
+    std::vector<const std::uint8_t*> table(experts);
+    for (int e = 0; e < experts; ++e) {
+        if (e % 2 == 0) { table[e] = host_device + e * stride; }
+    }
+    auto* d_table = device_copy(table);
+    moe::CpuMissService tier_cpu({{.record_stride = stride}},
+                                {.workers = 2, .max_jobs = 1, .max_columns = 64, .cpus = {},
+                                 .activation = moe::ExpertActivation::kA16, .mxfp4 = true, .mxfp4_clamp = kClamp,
+                                 .shape = shape, .records = &tier});
     struct Config {
         int slots;
         bool fork;
@@ -330,6 +402,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
         const char* name;
         bool split = false; // a forked call's misses staged in two launches (MoeExpertSource::split_stream)
         bool land = false;
+        bool tiered = false;
     };
     const Config configs[] = {{0, false, false, "zero-copy"},
                               {3, false, false, "3 staging slots"},
@@ -338,7 +411,10 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                               {64, true, false, "forked"},
                               {64, true, false, "forked, split staging", true},
                               {64, false, true, "CPU-served misses"},
-                              {64, true, true, "forked, CPU-served misses"}};
+                              {64, true, true, "forked, CPU-served misses"},
+                              {3, false, false, "tiered, partial landing", false, true, true},
+                              {3, false, false, "tiered, fetch", false, false, true},
+                              {64, true, true, "tiered, CPU and fetch", false, false, true}};
     for (const auto& config : configs) {
         // The fork takes narrow calls only: an MXFP4 bank's up to moe_narrow_call_columns (16), whatever its jobs' widths.
         if (config.fork && columns > infernix::ops::moe_narrow_call_columns(QType::MXFP4_E2M1_G32_E8M0, moe::WideA16::kExact)) {
@@ -364,6 +440,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                                .record_bytes   = record_bytes,
                                .relu2          = d_relu2};
         if (config.land) {
+            cuda_check(cudaMemset(d_log, 0xff, sizeof(int) * (slots + 1)), "landing reset");
             source.landing = d_reservations;
             source.landed = d_log;
             source.landing_slots = slots;
@@ -378,14 +455,21 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             source.split_events[0] = split_events[0];
             source.split_events[1] = split_events[1];
         }
+        auto& team = config.tiered ? tier_cpu : service;
+        const int fetched = tier.requests.load(), reads = tier.reads.load();
+        if (config.tiered) {
+            source.host_records = nullptr;
+            source.host_table = d_table;
+            source.fetch = tier.fetch.channel(0);
+        }
         if (config.cpu) {
-            service.wake();
-            source.cpu = service.channel(0);
+            team.wake();
+            source.cpu = team.channel(0);
         }
         Tensor tx(d_x, DType::BF16, {H, columns});
         Tensor out(d_out, DType::BF16, {H, top_k * columns});
         const std::uint64_t forks  = infernix::ops::testing::moe_forked_calls(columns);
-        const std::uint64_t served = service.served_experts();
+        const std::uint64_t served = team.served_experts();
         infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
         cuda_check(cudaDeviceSynchronize(), "moe_experts");
         if (config.land) {
@@ -414,7 +498,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                   "mxfp4 experts at " + std::to_string(columns) + " columns, " + config.name + ": the call did not take the fork");
         }
         if (config.cpu) {
-            check(infernix::test::served_experts_past(service, served) > served,
+            check(infernix::test::served_experts_past(team, served) > served,
                   "mxfp4 experts at " + std::to_string(columns) + " columns, " + config.name + ": the CPU served no expert");
         }
         std::vector<std::uint16_t> actual(expected.size());
@@ -439,6 +523,52 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             std::snprintf(what, sizeof what, "mxfp4 experts at %d columns, %s", columns, config.name);
         }
         check(bad == 0, what);
+        if (config.tiered) {
+            if (!config.cpu) { check(tier.requests > fetched, "missing SSD fetch"); }
+            if (config.cpu && columns == 1) {
+                check(tier.reads > reads && tier.finishes == tier.reads, "missing or leaked CPU demand");
+            }
+            if (columns == 1) {
+                auto* error = device_copy(std::vector<std::uint32_t>{0});
+                source.error = error;
+                tier.fail = true;
+                infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
+                infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
+                cuda_check(cudaDeviceSynchronize(), "failed tier read");
+                std::uint32_t status = 0;
+                cuda_check(cudaMemcpy(&status, error, sizeof(status), cudaMemcpyDeviceToHost), "tier status");
+                check(status == EIO && tier.finishes == tier.reads, "missing SSD read error or leaked ticket");
+                tier.fail = false;
+                cudaFree(error);
+            }
+        }
+        if (config.cpu && !config.tiered && columns == 1) {
+            // Lose one request after a real CPU-served call. A private
+            // mailbox isolates the failure from the live worker, with
+            // a stationary heartbeat and no reply. Both stream layouts
+            // must report the bank and cause without losing the context.
+            struct Silent {
+                moe::MissRequest request;
+                std::uint32_t beat, done, error;
+            };
+            Silent *mail = nullptr, *device = nullptr;
+            cuda_check(cudaHostAlloc(&mail, sizeof(Silent), cudaHostAllocMapped), "silent channel");
+            std::memset(mail, 0, sizeof(Silent));
+            cuda_check(cudaHostGetDevicePointer(&device, mail, 0), "mapped silent channel");
+            auto broken = source;
+            broken.cpu.request = &device->request;
+            broken.cpu.done = &device->done;
+            broken.cpu.heartbeat = &device->beat;
+            broken.cpu.layer = 7;
+            broken.error = &device->error;
+            broken.heartbeat_timeout_ns = 1'000'000;
+            infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
+            infernix::ops::moe_experts(tx, dispatch, broken, top_k, max_jobs, d_workspace, out, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "silent MXFP4 host");
+            check(mail->request.sequence && mail->request.jobs > 0 &&
+                  mail->error == ((7U << 16U) | moe::kErrorHostSilent), "silent MXFP4 host did not fail closed");
+            cuda_check(cudaFreeHost(mail), "free silent channel");
+        }
         // Repeated identical calls (with a side stream's copy beside them) give the first call's bits.
         if (config.slots == 64 && !config.split && !config.cpu) {
             const int repeat_bad = infernix::test::verify_repeatable(
@@ -475,6 +605,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     cudaFree(d_workspace);
     cudaFree(d_staging);
     cudaFree(d_log);
+    cudaFree(d_table);
     cudaFree(d_reservations);
     cudaFree(d_x);
     cudaFree(d_dispatch);
