@@ -1,6 +1,7 @@
 #include "models/qwen4/config.h"
 
 #include "artifact/schema.h"
+#include "infernix/ops/dspine2.h"
 #include "core/temporary_switches.h"
 #include "models/qwen3_5/vision_config.h"
 #include "models/registry.h"
@@ -282,17 +283,22 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
-        if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2()) {
-            throw ArtifactError("Qwen4 speculative decoding uses its MTP drafter (--spec mtp) or a DFlash2 "
-                                "drafter (--spec dflash2: the artifact's own, or --draft-model FILE)");
+        if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2() &&
+            !options.dspine()) {
+            throw ArtifactError("Qwen4 speculative decoding uses its MTP drafter (--spec mtp), a DFlash2 "
+                                "drafter (--spec dflash2: the artifact's own, or --draft-model FILE) or a DSpine2 "
+                                "drafter (--spec dspine --draft-model FILE)");
+        }
+        if (options.dspine() && options.draft_model.empty() && options.purpose == EnginePurpose::Generation) {
+            throw ArtifactError("--spec dspine needs the DSpine2 drafter artifact: name it with --draft-model FILE");
         }
         if (options.dflash2() && options.draft_model.empty() && options.purpose == EnginePurpose::Generation &&
             !directory.components.contains("dflash2")) {
             throw ArtifactError("--spec dflash2 needs a DFlash2 drafter: this artifact bundles none, so name its "
                                 "companion artifact (--draft-model FILE)");
         }
-        if (!options.dflash2() && !options.draft_model.empty()) {
-            throw ArtifactError("--draft-model is the DFlash2 drafter: it needs --spec dflash2");
+        if (!options.dflash2() && !options.dspine() && !options.draft_model.empty()) {
+            throw ArtifactError("--draft-model is the DFlash2 or DSpine2 drafter: it needs --spec dflash2 or dspine");
         }
         if (!std::isfinite(options.rope_yarn_factor) || options.rope_yarn_factor < 1.0F ||
             options.rope_yarn_factor > 4.0F) {
@@ -357,7 +363,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 }
             }
         }
-        if (options.purpose == EnginePurpose::Generation && (options.mtp() || options.dflash2())) {
+        if (options.purpose == EnginePurpose::Generation && (options.mtp() || options.dflash2() || options.dspine())) {
             if (options.mtp() && !directory.components.contains("mtp")) {
                 throw ArtifactError("the artifact has no MTP component");
             }
@@ -500,6 +506,74 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& directory, const T
     } catch (const std::exception& error) {
         throw ArtifactError(std::string(companion ? "DFlash2 companion config: " : "DFlash2 config: ") + error.what());
     }
+}
+
+DSpine2Config parse_dspine2_config(const artifact::Directory& directory, const TextConfig& target) {
+    try {
+        // A standalone artifact (no text, no component target): it binds every parameter it reads and reads the
+        // target's token embedding and head itself.
+        if (directory.components.size() != 1 || !directory.components.contains("dspine2")) {
+            throw ArtifactError("the draft model must be a DSpine2 drafter artifact (one dspine2 component, no text; "
+                                "tools.convert --components dspine2)");
+        }
+        const Json& value = directory.component("dspine2").config;
+        require_members(value,
+                        {"architectures", "hidden_size", "vocab_size", "num_hidden_layers", "intermediate_size",
+                         "num_attention_heads", "num_key_value_heads", "head_dim", "rms_norm_eps", "rope_theta",
+                         "dspine2_config"},
+                        {}, "DSpine2 config");
+        const auto& names = value.at("architectures");
+        if (!names.is_array() || names.size() != 1 || names[0] != "Qwen4DSpine2DraftModel") {
+            throw ArtifactError("the draft model is not a Qwen4DSpine2DraftModel");
+        }
+        // The converter checked the drafter's own mathematics (tools/convert/dspine2.py); the engine implements that
+        // form only, at these widths.
+        if (dimension(value, "hidden_size") != 2048 || dimension(value, "vocab_size") != target.vocab_size ||
+            dimension(value, "num_hidden_layers") != 5 || dimension(value, "intermediate_size") != 6144 ||
+            dimension(value, "num_attention_heads") != 16 || dimension(value, "num_key_value_heads") != 2 ||
+            dimension(value, "head_dim") != 256) {
+            throw ArtifactError("the DSpine2 drafter's geometry is not Qwen4-35B-A3B DSpine2's");
+        }
+        // The target the drafter reads: Qwen4-35B-A3B's text geometry (its hidden width, its 40 layers with
+        // attention at 3, 7, ..., 39 and Gated DeltaNet elsewhere, its QSA K/V and indexer, its GDN states).
+        bool layers = target.num_hidden_layers == 40 && target.layer_types.size() == 40;
+        for (std::uint32_t l = 0; layers && l < 40; ++l) {
+            layers = target.layer_types[l] == (l % 4 == 3 ? MixerKind::Attention : MixerKind::Gdn);
+        }
+        if (target.hidden_size != 2048 || !layers || target.attention.heads != 16 || target.attention.kv_heads != 2 ||
+            target.attention.head_dim != 256 || target.qsa.index_heads != 4 || target.qsa.index_head_dim != 128 ||
+            target.qsa.budget != 2048 || target.qsa.compress_ratio != 4 || target.gdn.key_heads != 16 ||
+            target.gdn.value_heads != 32 || target.gdn.key_head_dim != 128 || target.gdn.value_head_dim != 128 ||
+            target.gdn.output_ggml_tiled || target.gdn.a_direct) {
+            throw ArtifactError("the DSpine2 drafter reads Qwen4-35B-A3B's layers: this target's geometry differs");
+        }
+        const Json& d = value.at("dspine2_config");
+        if (!d.is_object() || d.value("version", 0) != 2 || d.value("k_sel", 0) != 2048 || d.value("w_loc", 0) != 512) {
+            throw ArtifactError("dspine2_config must be version 2 with k_sel 2048 and w_loc 512");
+        }
+        DSpine2Config out;
+        out.rms_norm_eps = positive_float(value, "rms_norm_eps");
+        return out;
+    } catch (const std::exception& error) {
+        throw ArtifactError(std::string("DSpine2 drafter config: ") + error.what());
+    }
+}
+
+DFlash2Config dspine2_round_config(const DSpine2Config& drafter) {
+    DFlash2Config out;
+    out.layers             = 1;
+    out.attention.heads    = 1;
+    out.attention.kv_heads = 1;
+    out.attention.head_dim = static_cast<std::uint32_t>(ops::kDSpine2FeatureRows / 2);
+    out.window             = DSpine2Config::kRing;
+    out.rms_norm_eps       = drafter.rms_norm_eps;
+    out.causal             = true;
+    out.tap                = DFlash2Tap::MixerInput;
+    // The mixer inputs of layers 20, 24, 28, 32, 34, 36 and 38 (each tap names the layer before).
+    out.target_layer_ids   = {19, 23, 27, 31, 33, 35, 37};
+    out.extra_feature_rows = static_cast<std::uint32_t>(ops::kDSpine2FeatureRows - 7 * ops::kDSpine2Hidden);
+    out.selector_top_k     = static_cast<std::uint32_t>(ops::kDSpine2Candidates);
+    return out;
 }
 
 bool dflash2_companion_fits(const artifact::Directory& companion, const artifact::Directory& target) noexcept {

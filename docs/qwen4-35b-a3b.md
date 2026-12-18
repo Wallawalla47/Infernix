@@ -25,7 +25,7 @@ feature's status (§16).
 | Residual | 4 hyper-connection streams of 2,048 (rank 256); per-layer n-gram embeddings (PLE) |
 | Hidden size, vocabulary | 2,048; 248,320 |
 | Context | 1,048,576 tokens natively (`max_position_embeddings`, plain RoPE: no YaRN factor needed), as far as the KV cache holds them |
-| Drafters | MTP (bundled); RadixArk's DFlash2 (5 causal layers, blocks of 8: up to 7 drafts a round), bundled |
+| Drafters | MTP (bundled); RadixArk's DFlash2 (5 causal layers, blocks of 8: up to 7 drafts a round), bundled; Tencent's DSpine2 from its own artifact (`--draft-model`, [below](#tencents-dspine2-drafter)) |
 | Input | text, images and video |
 | License | Apache 2.0 |
 
@@ -418,6 +418,31 @@ chains' 40, inside the allowance); `auto` plans the same bytes as `16`. Without 
 copy-heavy prompts and prose continuations (2026-12-08, one greedy request) no tree beat the chain: the option's probes
 verified 4 trees in about 900 rounds, decode 0.35 % slower on the copies with the chain's text, and 5.2 % slower on
 prose, whose greedy text differed from the chain's in 3 of 8 segments, which accepted fewer drafts.
+
+### Tencent's DSpine2 drafter
+
+[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) drafts blocks of seven
+tokens from the target's own state (its attention K/V at the positions its indexer selects and two Gated DeltaNet
+states) through five layers, a bridge of candidate clusters and a causal tail corrector
+([DSpine2](maintainer/dspine2.md)). It runs from its own artifact, converted with
+`tools.convert --components dspine2 --recipe qwen4_35b_a3b_dspine2_nvfp4` (389 MB, the fastest of the four recipes):
+
+```bash
+infernix-serve Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram \
+  --max-context auto --kv-dtype int8 --spec dspine --draft-tokens auto \
+  --draft-model Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix
+```
+
+`--spec auto` takes it too when `--draft-model` names it; without `--draft-model` the bundled DFlash2 drafter runs as
+before. Everything DFlash2 runs works with it: the calibrated draft length, rounds of two requests (rounds of three or
+more decode plain, measured faster), block verification, `--draft-tree-nodes`, `--lm-head-draft`, n-gram copies, FP16
+GDN states and every KV storage but `vq2` and `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
+weights for tables derived from the head and embedding.
+
+It is not the recommended drafter: on Dense8 with INT8 KV (RTX 5090, 2026-12-18) it decoded 621-668 tok/s greedy at one
+request on short prompts against DFlash2's 911 (its acceptance is DFlash2's and its proposal costs 1.74 ms a round
+against 0.45), 393 and 566 against 472 and 587 after prompts of 8,233 and 10,640 tokens (it accepted 21-45 % more
+drafts there), and level at eight requests (1,249-1,294 against 1,275).
 
 ## Routes and precision
 

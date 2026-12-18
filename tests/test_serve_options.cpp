@@ -509,18 +509,19 @@ int main() {
                           dspine.speculative.draft_model == std::filesystem::path("dspine.ninfer") &&
                           dspine.speculative.draft_tokens_auto && dspine.speculative.ngram_draft_tokens_auto,
                       "--spec dspine did not keep its drafter, --draft-tokens auto and --ngram-draft-tokens auto");
-    for (const std::vector<std::string>& refused :
-         {std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7"},
-          std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
-                                   "--draft-model", "dspine.ninfer", "--lm-head-draft"},
-          std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
-                                   "--draft-model", "dspine.ninfer", "--draft-tree-nodes", "auto"}}) {
+    {
         bool rejected = false;
         try {
-            (void)parse(refused);
+            (void)parse({"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7"});
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "--spec dspine admitted a missing drafter, --lm-head-draft or trees");
+        failures += check(rejected, "--spec dspine admitted a missing drafter");
     }
+    // The model decides the drafting head and trees: Qwen3.5's DSpine startup refuses both, Qwen4's DSpine2 runs both.
+    const auto dspine_full = parse({"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
+                                    "--draft-model", "dspine.ninfer", "--lm-head-draft", "--draft-tree-nodes", "auto"});
+    failures += check(dspine_full.speculative.draft_tree_auto &&
+                          dspine_full.speculative.proposal_head == infernix::ProposalHead::Optimized,
+                      "--spec dspine did not keep --lm-head-draft and trees for the model to decide");
     // DFlash2 tree table: entry c applies to rounds of c rows and the last entry to larger batches.
     using TreeTable  = std::array<std::uint32_t, infernix::kMaximumConcurrency>;
     const auto table = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",

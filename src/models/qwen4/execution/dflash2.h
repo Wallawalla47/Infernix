@@ -73,6 +73,9 @@ struct DFlash2TreeCall {
     Tensor tree_rows;         // I32 [kSpeculativeTreeRowWords, 1]
     Tensor tree_masks;        // I32 [N, 1]
     Tensor valid_columns;     // I32 [1]
+    // DSpine2's tree (a chain and side leaves): the proposal's laws FP32 [16, D, 1] and chain I32 [D, 1].
+    Tensor laws;
+    Tensor chain;
 };
 
 class DFlash2 {

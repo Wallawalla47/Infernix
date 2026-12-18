@@ -17,6 +17,7 @@
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/lora_term_add.h"
 #include "infernix/ops/ple.h"
+#include "infernix/ops/dspine2.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/q8_encode.h"
 #include "infernix/ops/argmax.h"
@@ -36,6 +37,8 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
+#include <tuple>
 #include <vector>
 #include <cmath>
 #include <cstdint>
@@ -290,14 +293,26 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         guess_columns_.assign(E, 0);
         CUDA_CHECK(cudaEventCreateWithFlags(&split_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
     }
-    if (const auto& dflash2 = parameters_.model.config().dflash2) {
-        draft_taps_ = dflash2->target_layer_ids;
-        draft_tap_  = dflash2->tap;
-        // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
-        // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
-        for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
-    }
+    bind_draft_taps();
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
+}
+
+void Forward::bind_draft_taps() {
+    const Config& config = parameters_.model.config();
+    std::optional<DFlash2Config> taps = config.dflash2;
+    if (config.dspine2) {
+        // DSpine2: the mixer inputs of its seven layers, then its final hidden and index-query rows.
+        taps                 = dspine2_round_config(*config.dspine2);
+        dspine2_             = true;
+        dspine2_index_first_ = config_.compact_layer_indices.at(23);
+    }
+    if (!taps) { return; }
+    draft_taps_   = taps->target_layer_ids;
+    draft_tap_    = taps->tap;
+    feature_rows_ = dim(taps->feature_width(config_.hidden_size));
+    // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
+    // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
+    for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
 }
 
 Forward::Forward(PlanOnly, const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
@@ -306,13 +321,7 @@ Forward::Forward(PlanOnly, const Parameters& parameters, DeviceContext& device, 
       max_context_(max_context), fast_(fast_paths), storage_(storage),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
                               {config_.rope.yarn_factor, config_.max_position_embeddings})) {
-    if (const auto& dflash2 = parameters_.model.config().dflash2) {
-        draft_taps_ = dflash2->target_layer_ids;
-        draft_tap_  = dflash2->tap;
-        // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
-        // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
-        for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
-    }
+    bind_draft_taps();
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -678,7 +687,13 @@ void Forward::run_impl(A& a, const ForwardBatch* batch, const CallShape& shape, 
         loop_before(a, l, residual, loop, loop_prompt);
         layer_impl(a, l, batch, shape, residual, tap);
     }
-    finish_impl(a, batch, finish, residual, logits);
+    if constexpr (kRuns<A>) {
+        const std::int32_t n        = batch->draft_features.ne[1];
+        const MixerCapture capture{batch->draft_features, T - n, 0};
+        finish_impl(a, batch, finish, residual, logits, batch->draft_features.data != nullptr ? &capture : nullptr);
+    } else {
+        finish_impl(a, batch, finish, residual, logits);
+    }
 }
 
 bool Forward::combine_mix_takes(const HyperConnectionParameters& p, std::int32_t T) const {
@@ -1120,9 +1135,9 @@ void Forward::run_split_impl(A& a, const ForwardBatch* head, const ForwardBatch*
         }
     }
     if constexpr (kRuns<A>) {
-        finish_impl(a, head, finish_shape(*head, nullptr), residual_head, nullptr);
+        finish_impl(a, head, finish_shape(*head, nullptr), residual_head, nullptr, mixer_taps ? &head_capture : nullptr);
         (*at_split)(L);
-        finish_impl(a, tail, finish_shape(*tail, &logits), residual_tail, &logits);
+        finish_impl(a, tail, finish_shape(*tail, &logits), residual_tail, &logits, mixer_taps ? &tail_capture : nullptr);
     } else {
         (void)draft_features, (void)at_split;
         finish_impl(a, head, FinishShape{}, residual_head, nullptr);
@@ -1219,7 +1234,8 @@ void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const st
     }
     for (std::size_t c = 0; c < n; ++c) {
         Tensor* out = logit_columns[c] >= 0 ? &chunk_logits[c] : nullptr;
-        finish_impl(work_, &chunks[c], finish_shape(chunks[c], out), residuals[c], out);
+        finish_impl(work_, &chunks[c], finish_shape(chunks[c], out), residuals[c], out,
+                    mixer_taps ? &captures[c] : nullptr);
     }
 }
 
@@ -1344,7 +1360,14 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
             }
         }
         updates_      = visit_updates;
-        Tensor y      = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr);
+        std::optional<MixerCapture> features;
+        if constexpr (kRuns<A>) {
+            if (batch->draft_features.data != nullptr) {
+                features = MixerCapture{batch->draft_features, T - batch->draft_features.ne[1], 0};
+            }
+        }
+        Tensor y = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr,
+                              features ? &*features : nullptr);
         updates_      = nullptr;
         if (split_call_) { split_state(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr); }
         // The attention half's inject, then the MLP half's mix (on its prefill route one Op injects and forms the
@@ -1451,7 +1474,7 @@ void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual
     const auto it    = std::find(taps.begin(), taps.end(), layer);
     if (it == taps.end()) { return; }
     const std::int32_t H = dim(config_.hidden_size);
-    if (features.ne[1] != residual.ne[1] || features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+    if (features.ne[1] != residual.ne[1] || features.ne[0] != feature_rows_) {
         throw std::invalid_argument("Qwen4 forward: DFlash2 features do not match the residual");
     }
     Tensor out = features.slice(0, static_cast<std::int32_t>(it - taps.begin()) * H, H);
@@ -1465,7 +1488,7 @@ void Forward::capture_mixer_input(std::uint32_t layer, const Tensor& xa, const M
     if (it == taps.end()) { return; }
     const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = capture.features.ne[1];
     if (capture.features.dtype != DType::BF16 || xa.dtype != DType::BF16 || xa.ne[0] != H ||
-        capture.features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+        capture.features.ne[0] != feature_rows_) {
         throw std::invalid_argument("Qwen4 forward: DFlash2 mixer-input features do not match the call");
     }
     // The chunk's columns [offset, offset + T) that the features hold ([first, first + n)).
@@ -1537,7 +1560,7 @@ Tensor Forward::mix_mixer_input_impl(A& a, const BlockParameters& block, Tensor&
 
 template <class A>
 Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape, const Tensor& xa,
-                           const Tensor* xa_a8) {
+                           const Tensor* xa_a8, const MixerCapture* capture) {
     const auto& block           = parameters_.layers[layer];
     const std::uint32_t compact = config_.compact_layer_indices[layer];
     scan_layer_                 = layer;
@@ -1546,6 +1569,23 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
     }
     if constexpr (kRuns<A>) {
         const std::int32_t T = xa.ne[1];
+        // The prepared index queries a caller takes: ForwardBatch::index_queries' last columns, or a DSpine2 drafter's
+        // feature rows of the five layers it reads.
+        Tensor index_out;
+        std::int32_t index_column = 0;
+        if (batch->index_queries.data != nullptr) {
+            const std::int32_t n = batch->index_queries.ne[1];
+            index_out            = batch->index_queries.slice(2, static_cast<std::int32_t>(compact), 1)
+                            .view({batch->index_queries.ne[0], n});
+            index_column = T - n;
+        } else if (capture != nullptr && dspine2_ && compact >= dspine2_index_first_ &&
+                   compact < dspine2_index_first_ + static_cast<std::uint32_t>(ops::kDSpine2QsaLayers)) {
+            const std::int32_t rows = ops::kDSpine2IndexRows;
+            std::tie(index_out, index_column) =
+                dspine2_rows(*capture, T, T, 8 * dim(config_.hidden_size) +
+                                                 static_cast<std::int32_t>(compact - dspine2_index_first_) * rows,
+                             rows);
+        }
         // A verification call records the raw index keys for the tail commit.
         const AttentionCall call{.layer       = kv_.layers.at(compact),
                                  .tails       = state_.qsa_tails.at(compact),
@@ -1561,10 +1601,12 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                  .table_rows       = batch->table_rows,
                                  .batch            = batch->batch,
                                  .width            = batch->width,
-                                 .context_bound    = batch->context_bound};
+                                 .context_bound    = batch->context_bound,
+                                 .index_query_out    = index_out,
+                                 .index_query_column = index_column};
         return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
     } else {
-        (void)batch;
+        (void)batch, (void)capture;
         return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, nullptr,
                               AttentionShape{.batch = shape.batch, .width = shape.width, .storage = storage_}, xa_a8);
     }
@@ -1591,7 +1633,7 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
         } else {
             (void)capture;
         }
-        Tensor y  = mixer_impl(a, layer, batch, shape, xa, nullptr);
+        Tensor y  = mixer_impl(a, layer, batch, shape, xa, nullptr, capture);
         (void)inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, &xm);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
@@ -1675,12 +1717,32 @@ std::int32_t Forward::last_layer_kept(std::int32_t columns) const noexcept {
     return kept < columns ? kept : 0;
 }
 
-void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits) {
-    finish_impl(work_, &batch, finish_shape(batch, logits), residual, logits);
+void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits, const MixerCapture* capture) {
+    finish_impl(work_, &batch, finish_shape(batch, logits), residual, logits, capture);
+}
+
+std::pair<Tensor, std::int32_t> Forward::dspine2_rows(const MixerCapture& capture, std::int32_t T, std::int32_t tail,
+                                                      std::int32_t row, std::int32_t rows) const {
+    // The chunk's columns [T - tail, T) are the call's [offset + T - tail, offset + T); the features hold the call's
+    // [first, first + n).
+    const std::int32_t n  = capture.features.ne[1];
+    const std::int32_t lo = std::max(capture.offset + T - tail, capture.first);
+    const std::int32_t hi = std::min(capture.offset + T, capture.first + n);
+    if (!dspine2_ || capture.features.data == nullptr || lo >= hi) { return {Tensor{}, 0}; }
+    if (capture.features.dtype != DType::BF16 || capture.features.ne[0] != feature_rows_ || row + rows > feature_rows_) {
+        throw std::invalid_argument("Qwen4 forward: DSpine2 features do not match the call");
+    }
+    Tensor out(static_cast<std::byte*>(capture.features.data) + 2ULL * static_cast<std::size_t>(row) +
+                   static_cast<std::size_t>(lo - capture.first) * static_cast<std::size_t>(capture.features.nb[1]),
+               DType::BF16, {rows, hi - lo});
+    out.nb[1] = capture.features.nb[1];
+    out.nb[2] = out.nb[3] = out.nb[1] * out.ne[1];
+    return {out, lo - (capture.offset + T - tail)};
 }
 
 template <class A>
-void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& shape, Tensor& residual, Tensor* logits) {
+void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& shape, Tensor& residual, Tensor* logits,
+                          const MixerCapture* capture) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = residual.ne[1], W = dim(config_.residual_width());
     bool mtp_cells = shape.mtp_cells > 0;
@@ -1767,6 +1829,22 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
         }
     }
     const Tensor final_x = mix_impl(a, parameters_.final_mixer, last, nullptr);
+    if constexpr (kRuns<A>) {
+        // DSpine2: the final mixer outputs of the logit columns (the chunk's trailing ones) its features hold.
+        if (capture != nullptr) {
+            const std::int32_t H        = dim(config_.hidden_size);
+            const auto [out, from]      = dspine2_rows(*capture, T, final_x.ne[1], 7 * H, H);
+            if (out.data != nullptr) {
+                CUDA_CHECK(cudaMemcpy2DAsync(out.data, static_cast<std::size_t>(out.nb[1]),
+                                             static_cast<const std::byte*>(final_x.data) +
+                                                 static_cast<std::size_t>(from) * static_cast<std::size_t>(final_x.nb[1]),
+                                             static_cast<std::size_t>(final_x.nb[1]), 2ULL * static_cast<std::size_t>(H),
+                                             static_cast<std::size_t>(out.ne[1]), cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    } else {
+        (void)capture;
+    }
     if (shape.screened_head) {
         if constexpr (kRuns<A>) {
             screened_text_head_logits(parameters_, final_x, *logits, a, s);
@@ -2519,6 +2597,21 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
         if constexpr (kRuns<A>) { ops::qsa_index_query(iq, p.index_query_norm, call->rope_positions, geometry, s); }
     }
 
+    if constexpr (kRuns<A>) {
+        // The prepared index queries a caller takes (AttentionCall::index_query_out), as qsa_select reads them.
+        if (call->index_query_out.data != nullptr) {
+            const Tensor& dst          = call->index_query_out;
+            const std::int32_t n       = dst.ne[1], from = call->index_query_column;
+            const std::size_t row_bytes = 2ULL * static_cast<std::size_t>(config_.qsa.index_heads * config_.qsa.index_head_dim);
+            if (dst.dtype != DType::BF16 || dst.ne[0] != dim(config_.qsa.index_heads * config_.qsa.index_head_dim) ||
+                from < 0 || from + n > T || static_cast<std::size_t>(iq.nb[2]) != row_bytes) {
+                throw std::invalid_argument("Qwen4 forward: index-query capture does not match the call");
+            }
+            CUDA_CHECK(cudaMemcpy2DAsync(dst.data, static_cast<std::size_t>(dst.nb[1]),
+                                         static_cast<const std::byte*>(iq.data) + static_cast<std::size_t>(from) * row_bytes,
+                                         row_bytes, row_bytes, static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, s));
+        }
+    }
     Tensor out = ws.alloc(DType::BF16, {D, dim(a.heads), T});
     const std::size_t scratch = ops::qsa_attention_workspace_bytes(geometry, T, max_context_, shape.storage);
     const DeviceSpan span     = ws.alloc_bytes(scratch);

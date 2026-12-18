@@ -453,7 +453,7 @@ const SPECULATION: FormSection = {
       flag: "--lm-head-draft",
       label: "Drafting head: always the proposal head",
       help: "The drafter proposes from the artifact's optimized proposal head (on Inkling 2 a shortlist of the most frequent tokens, built from the stored ranking) instead of the full output head. Drafts only: the output is unchanged. Off (the default): the server takes the head measured fastest for the artifact's drafter, the proposal head everywhere it applies except DFlash2 on the Qwen3.8-27B FP8 and NVFP4 heads (their screened full head), Qwen3.8-Flash-Next and Inkling 2, and DSpine.",
-      usage: "Leave off. On forces the proposal head and turns off the switch below. DSpine refuses it.",
+      usage: "Leave off. On forces the proposal head and turns off the switch below. The 27B's DSpine refuses it.",
       excludes: ["--no-lm-head-draft"],
     },
     {

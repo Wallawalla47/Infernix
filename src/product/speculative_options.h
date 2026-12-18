@@ -217,7 +217,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     if (draft_tree_enabled(options)) {
         if (!speculation_requested(options)) {
-            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2 or auto");
+            throw std::invalid_argument("--draft-tree-nodes requires --spec mtp, dflash, dflash2, dspine or auto");
         }
         if (options.draft_tree_auto &&
             std::any_of(options.draft_tree_nodes.begin(), options.draft_tree_nodes.end(),
@@ -258,14 +258,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_model.empty()) {
             throw std::invalid_argument("--spec dspine requires --draft-model FILE (a DSpine drafter artifact)");
         }
-        // The drafter ranks the full head's candidates (its proposal shortlist cost acceptance) and drafts
-        // chains: the serial refinement draws each draft from the one before it.
-        if (options.proposal_head == ProposalHead::Optimized) {
-            throw std::invalid_argument("--spec dspine drafts from the full head: it takes no --lm-head-draft");
-        }
-        if (draft_tree_enabled(options)) {
-            throw std::invalid_argument("--spec dspine verifies chains: it takes no --draft-tree-nodes");
-        }
+        // The model decides the rest: Qwen3.5's DSpine drafter takes neither --lm-head-draft nor trees (its startup
+        // refuses them); Qwen4's DSpine2 drafter takes both.
     }
     if (options.draft_tree_paths < 2 || options.draft_tree_paths > 8) {
         throw std::invalid_argument("--draft-tree-paths must be in [2,8]");

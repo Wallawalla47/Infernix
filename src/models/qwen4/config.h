@@ -334,16 +334,39 @@ struct DFlash2Config {
     bool fused_head         = false;
     bool ggml_head          = false;
 
-    // The feature width: the target hidden width per tapped layer.
+    // Rows a feature column holds past its taps: none for DFlash2; a DSpine2 drafter's round geometry
+    // (dspine2_round_config) adds the final hidden and the index queries.
+    std::uint32_t extra_feature_rows = 0;
+
+    // The feature width: the target hidden width per tapped layer, then the extra rows.
     [[nodiscard]] std::uint32_t feature_width(std::uint32_t hidden) const noexcept {
-        return hidden * static_cast<std::uint32_t>(target_layer_ids.size());
+        return hidden * static_cast<std::uint32_t>(target_layer_ids.size()) + extra_feature_rows;
     }
 };
+
+// Tencent's DSpine2 drafter (docs/maintainer/dspine2.md), from a companion artifact (--spec dspine --draft-model): its
+// mathematics is fixed (tools/convert/dspine2.py refuses any other form); the hidden width, vocabulary, token
+// embedding and head are the target's. Only Qwen4-35B-A3B's geometry runs it (40 layers, QSA layers 3, 7, ..., 39,
+// GDN layers 34 and 38, 4 index heads of 128, budget 2,048 in blocks of 4).
+struct DSpine2Config {
+    float rms_norm_eps = 1e-6F;
+    // The pass-1 candidates the tail rescores (ops::dspine2_topk: 64 or 128); the checkpoint's own is 1,024.
+    std::uint32_t candidates = 64;
+    // The context ring's positions a lane. A proposal reads the last three committed positions; the ring keeps 64 so
+    // that a prefill group or join of up to 64 columns (whose features the call region holds whole) runs as one call.
+    static constexpr std::uint32_t kRing = 64;
+};
+
+// The Program's DFlash2 round geometry of a DSpine2 drafter: a block of 7 drafts, causal, a ring of kRing positions of
+// feature columns (one layer, one head, two halves of ops::kDSpine2FeatureRows), tapping the mixer inputs of layers
+// 20, 24, 28, 32, 34, 36 and 38.
+[[nodiscard]] DFlash2Config dspine2_round_config(const DSpine2Config& drafter);
 
 struct Config {
     TextConfig text;
     bool mtp = false;                // the MTP drafter is bound (--spec mtp)
     std::optional<DFlash2Config> dflash2; // the DFlash2 drafter is bound (--spec dflash2; bundled or --draft-model)
+    std::optional<DSpine2Config> dspine2; // the DSpine2 drafter is bound (--spec dspine --draft-model)
     std::uint32_t proposal_rows = 0; // rows of the bound proposal head (--lm-head-draft), else 0
     // LoadOptions::mtp_expert_pool: the MTP drafter's routed experts are pinned in host memory and its draft steps
     // route among those held by this many device slots (runtime/expert_offload/drafter_pool.h);
@@ -361,6 +384,9 @@ struct Config {
 // without text whose dflash2 component records the target identity it was converted for, tools/convert/qwen4.py)
 // or the artifact itself, whose dflash2 component targets its own text.
 [[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& directory, const TextConfig& target);
+
+// The DSpine2 drafter of a companion artifact (tools/convert/dspine2.py), checked against the target's text config.
+[[nodiscard]] DSpine2Config parse_dspine2_config(const artifact::Directory& directory, const TextConfig& target);
 
 // Throws ArtifactError when a drafter's tap cannot read its target layers (a mixer-input tap needs a next layer
 // without the PLE injection).

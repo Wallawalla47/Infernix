@@ -408,7 +408,7 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
     dflash: "DFlash",
     dflash2: "DFlash2",
     dspark: "DSpark",
-    dspine: "DSpine (long agent and coding sessions)",
+    dspine: model.family === "qwen4-35b-a3b" ? "DSpine2 (needs its drafter artifact)" : "DSpine (long agent and coding sessions)",
   };
   // The drafters this model takes (option_support); `off` is the Off item below.
   const options = model.option_support.spec_values
@@ -432,8 +432,9 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
           <ConfigDefaultNote value={configDefault(form, "--spec")} />
           <span className="mt-1 block">
             <span className="font-medium text-foreground/80">When to use: </span>
-            Leave on Auto. Name a drafter only to compare them; DSpine, for long agent and coding sessions, is never
-            chosen by Auto. The lossless route decodes plainly whatever is chosen here.
+            Leave on Auto. Name a drafter only to compare them; DSpine (the 27B's, for long agent and coding sessions)
+            and DSpine2 (the 35B's) run only with their drafter artifact named below. The lossless route decodes plainly
+            whatever is chosen here.
           </span>
         </div>
       </div>
@@ -459,9 +460,10 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
   );
 }
 
-/** The Qwen3.8-27B's drafter artifact is a DSpine drafter (option_support's drafter_fits): its rounds draft from the
- * full head, so the server refuses --lm-head-draft beside --spec dspine. Turning DSpine on drops a forced proposal
- * head; turning it off drops the DSpine drafter (the server then picks the head measured fastest). */
+/** The Qwen3.8-27B's drafter artifact is a DSpine drafter and Qwen4-35B-A3B's a DSpine2 one (option_support's
+ * drafter_fits). The 27B's DSpine drafts from the full head (the server refuses --lm-head-draft beside it); the 35B's
+ * DSpine2 decoded faster from it too. Turning DSpine on drops a forced proposal head; turning it off drops the drafter
+ * artifact (the server then picks the head measured fastest). */
 function withDSpine(args: string[], on: boolean, form: FormContext): string[] {
   if (on) return setFlag(args, "--lm-head-draft", null, form.takesValue);
   return setFlag(args, "--draft-model", null, form.takesValue);
@@ -473,11 +475,15 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
   const known = compatible.some((drafter) => drafter.path === current);
   const value = current.length > 0 ? current : UNSET;
   const dspine = model.family === "qwen3.8-27b";
-  const label = dspine ? "DSpine drafter" : "DFlash2 drafter";
-  // On the 27B naming a DSpine drafter selects --spec dspine, and clearing it returns to --spec auto.
+  const dspine2 = model.family === "qwen4-35b-a3b";
+  const label = dspine ? "DSpine drafter" : dspine2 ? "DSpine2 drafter" : "DFlash2 drafter";
+  const kindOf = (path: string) => compatible.find((drafter) => drafter.path === path)?.kind ?? "";
+  // On the 27B naming a DSpine drafter selects --spec dspine, on the 35B naming a DSpine2 drafter does, and clearing
+  // it returns to --spec auto.
   const choose = (next: string) => {
     let args = setFlag(form.args, "--draft-model", next === UNSET ? null : next, form.takesValue);
-    if (dspine) {
+    const spine = dspine || (dspine2 && (next === UNSET ? kindOf(current) === "dspine2" : kindOf(next) === "dspine2"));
+    if (spine) {
       args = setFlag(args, "--spec", next === UNSET ? "auto" : "dspine", form.takesValue);
       args = withDSpine(args, next !== UNSET, form);
     }
@@ -491,12 +497,16 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
       help={
         dspine
           ? "Tencent's DSpine drafter artifact, verified as DFlash2's drafts. Measured at one request: 12-17 % faster on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it). None by default."
-          : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it. None by default: Auto then uses a companion it finds alone beside the model, else the model's own drafter."
+          : dspine2
+            ? "Tencent's DSpine2 drafter artifact, verified as DFlash2's drafts: it reads the model's own attention and recurrent state, so it accepts more drafts on long contexts, but its proposal costs four times DFlash2's. Measured: 17-27 % slower at one request, level at eight. Naming it selects --spec dspine. None by default."
+            : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it. None by default: Auto then uses a companion it finds alone beside the model, else the model's own drafter."
       }
       usage={
         dspine
           ? "Choose it for long agent and coding sessions; leave None for short chats. It takes no tree verification or proposal head."
-          : "Choose it: it is the recommended drafter for this model. With None the model's own MTP drafter runs."
+          : dspine2
+            ? "Leave None: the bundled DFlash2 drafter decoded faster in every measured case."
+            : "Choose it: it is the recommended drafter for this model. With None the model's own MTP drafter runs."
       }
     >
       <Select value={value} onValueChange={choose}>
@@ -504,7 +514,7 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={UNSET}>{dspine ? "None (the artifact's own drafters)" : "None (the model's MTP drafter)"}</SelectItem>
+          <SelectItem value={UNSET}>{dspine || dspine2 ? "None (the artifact's own drafters)" : "None (the model's MTP drafter)"}</SelectItem>
           {compatible.map((drafter) => (
             <SelectItem key={drafter.path} value={drafter.path}>
               {drafter.name} · {formatBytes(drafter.bytes)} · {drafter.dir}
@@ -518,6 +528,12 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
           No DSpine drafter in your folders: it is the optional{" "}
           <code className="font-mono text-[11px]">drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix</code> (1.53 GiB) of
           the Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact repository.
+        </div>
+      ) : compatible.length === 0 && dspine2 ? (
+        <div className="text-xs text-muted-foreground">
+          No DSpine2 drafter in your folders: convert Tencent&apos;s{" "}
+          <code className="font-mono text-[11px]">tencent/Qwen4-35B-A3B-DSpine2-b8</code> with{" "}
+          <code className="font-mono text-[11px]">tools.convert --components dspine2</code> (389 MB).
         </div>
       ) : compatible.length === 0 ? (
         <div className="text-xs text-muted-foreground">

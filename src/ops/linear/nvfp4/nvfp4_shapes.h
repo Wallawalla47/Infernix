@@ -31,4 +31,17 @@ extern const Nvfp4LinearShape kNvfp4N2304K6912;
 // Qwen4-35B-A3B's DFlash2 drafter's NVFP4 MLP (gate/up, down), A16 only.
 extern const Nvfp4LinearShape kNvfp4N12288K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K6144;
+// Qwen4-35B-A3B's DSpine2 drafter's NVFP4 projections (recipe qwen4_35b_a3b_dspine2_nvfp4), A16 only.
+extern const Nvfp4LinearShape kNvfp4N8192K2048;
+extern const Nvfp4LinearShape kNvfp4N10240K2048;
+extern const Nvfp4LinearShape kNvfp4N4224K2048;
+extern const Nvfp4LinearShape kNvfp4N10496K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K4096;
+extern const Nvfp4LinearShape kNvfp4N2048K12288;
+extern const Nvfp4LinearShape kNvfp4N3072K4096;
+extern const Nvfp4LinearShape kNvfp4N2048K2048;
+extern const Nvfp4LinearShape kNvfp4N4096K6144;
+extern const Nvfp4LinearShape kNvfp4N6144K2048;
+extern const Nvfp4LinearShape kNvfp4N2560K2048;
+extern const Nvfp4LinearShape kNvfp4N1536K2048;
 } // namespace infernix::ops::detail

@@ -49,6 +49,9 @@ public:
     [[nodiscard]] bool head_screen_available() const;
     // Device bytes of the screen the load fits (execution::Parameters, beside the weights' arena); 0 when none.
     [[nodiscard]] std::uint64_t fitted_head_screen_bytes() const;
+    // Device bytes of the DSpine2 drafter's tables of the target's head and embedding (execution::Parameters, beside
+    // the weights; execution::dspine2_table_bytes); 0 without the drafter.
+    [[nodiscard]] std::uint64_t dspine2_table_bytes() const;
     // Whether the load packs the token embedding to bf16_p12 rows in pinned host memory (LoadOptions::pack_bf16 on a
     // BF16 embedding; a GGUF import's or q8_g32_fp16 rows stay as stored).
     [[nodiscard]] bool packed_embedding() const;

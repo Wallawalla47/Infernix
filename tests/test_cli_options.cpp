@@ -331,17 +331,13 @@ int run_tests() {
                                        "--draft-tokens", "16", "--draft-model", "dspine.ninfer"});
                       }),
                       "CLI admitted --spec dspine --draft-tokens 16");
-    failures += check(rejects([] {
+    // The model decides the drafting head and trees: Qwen3.5's DSpine startup refuses both, Qwen4's DSpine2 runs both.
+    failures += check(!rejects([] {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
-                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--lm-head-draft"});
-                      }),
-                      "CLI admitted --spec dspine --lm-head-draft");
-    failures += check(rejects([] {
-                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
-                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer",
+                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--lm-head-draft",
                                        "--draft-tree-nodes", "12"});
                       }),
-                      "CLI admitted --spec dspine with tree verification");
+                      "CLI refused --spec dspine --lm-head-draft with trees (the model's to decide)");
     failures += check(rejects([] {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
                                        "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--spec-min-p",

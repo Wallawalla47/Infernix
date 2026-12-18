@@ -999,12 +999,17 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // attention paths have nothing to change.
     case FastPath::AdaptiveSpeculation: return options.speculative.backend == SpeculativeBackend::Mtp;
     // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
-    // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
-    case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
-    // Rounds of several rows with DFlash2 (ProgramOptions::row_speculation; up to four rows with resident experts, seven
-    // with offloaded ones): several lanes.
+    // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it. The DSpine2 drafter
+    // runs the same rounds (DFlash2's round machinery, its own proposal; execution/dspine2.h).
+    case FastPath::DFlash2Pairs:
+        return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpine;
+    // Rounds of several rows with DFlash2 or DSpine2 (ProgramOptions::row_speculation; up to four rows with resident
+    // experts, seven with offloaded ones): several lanes.
     case FastPath::DFlash2Rows:
-        return options.speculative.backend == SpeculativeBackend::DFlash2 && options.max_concurrency > 1;
+        return (options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                options.speculative.backend == SpeculativeBackend::DSpine) &&
+               options.max_concurrency > 1;
     // The same rounds of several rows with the MTP drafter (row_speculation with MTP bound): its own entry, as
     // adaptive-speculation is MTP's and dflash2-rows DFlash2's.
     case FastPath::MtpRows:
@@ -1101,10 +1106,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
                ops::screened_head_width(static_cast<std::int32_t>(configuration.hidden));
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState: return true;
-    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and MTP's under
-    // sampled-mtp-drafts.
+    // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model), DSpine2's (its tail's filtered law
+    // over the 16 rescored candidates, in DFlash2's frame) and MTP's under sampled-mtp-drafts.
     case FastPath::BlockVerification:
         return options.speculative.backend == SpeculativeBackend::DFlash2 ||
+               options.speculative.backend == SpeculativeBackend::DSpine ||
                options.speculative.backend == SpeculativeBackend::Mtp;
     case FastPath::UniverTrees: return false; // Qwen3.5's tree rounds only
     case FastPath::GdnTreeClosedForm: return false; // Qwen3.5's tree rounds only

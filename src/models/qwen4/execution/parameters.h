@@ -7,6 +7,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "models/dflash2/backbone.h"
+#include "models/qwen4/execution/dspine2_operands.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/ablate/parameters.h"
 #include "models/qwen4/model.h"
@@ -251,6 +252,7 @@ public:
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;
     std::optional<models::dflash2::Operands> dflash2; // the DFlash2 drafter of a companion artifact (--draft-model)
+    std::optional<DSpine2Operands> dspine2;           // the DSpine2 drafter of a companion artifact (--spec dspine)
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
     std::uint32_t hc_q8_repacked = 0; // matrices the hc_q8 repack rewrote
@@ -276,10 +278,13 @@ public:
     [[nodiscard]] std::uint64_t derived_device_bytes() const noexcept {
         return scales_.bytes + prompt_scales_.bytes + decode_scales_.bytes + lossless_scales_.bytes +
                gdn_value_perm_.bytes + parent_q8_.bytes + head_screen_.bytes + loop_storage_.bytes +
-               loop_shared_.bytes + lora_storage_.bytes + ablate_bytes();
+               loop_shared_.bytes + lora_storage_.bytes + dspine2_tables_.bytes + ablate_bytes();
     }
 
 private:
+    // The DSpine2 drafter's tables of the target's head and embedding (DSpine2Operands::head_rows ..).
+    void derive_dspine2_tables();
+    DeviceBuffer dspine2_tables_;
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
     DeviceBuffer scales_;
     DeviceBuffer prompt_scales_; // MoeConfig::a4_prompts: the W4A4 prompt calls' scalars, laid out as scales_

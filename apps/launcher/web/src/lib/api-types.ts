@@ -221,7 +221,8 @@ export interface ModelArtifact {
   offloaded_experts: boolean;
   /** Qwen3.8-Flash-Next and Qwen4-35B-A3B: need an n-gram volume and take --draft-model. */
   needs_ngram_volume: boolean;
-  /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter. */
+  /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter,
+   * Qwen4-35B-A3B a DSpine2 drafter (or a DFlash2 companion where it bundles no DFlash2 drafter). */
   accepts_draft_model: boolean;
   native_context: number;
   hidden_size: number;

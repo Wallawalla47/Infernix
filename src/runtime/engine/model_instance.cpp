@@ -627,7 +627,8 @@ models::qwen3_5::BundledDrafters artifact_drafters(const artifact::Reader& reade
 
 void resolve_auto_speculative_backend(EngineOptions& options, models::Architecture architecture,
                                       bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters,
-                                      const std::vector<std::filesystem::path>& dflash2_companions) {
+                                      const std::vector<std::filesystem::path>& dflash2_companions,
+                                      bool dspine2_draft_model) {
     SpeculativeOptions& speculative = options.speculative;
     if (!speculative.backend_auto || options.purpose != EnginePurpose::Generation) { return; }
     // The choice follows each drafter's --draft-tokens auto measurement; a fixed length or a cut tuned
@@ -648,7 +649,11 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
         // Inco AI's DFlash2 drafter (a companion artifact) decoded 8-26 % faster than the MTP layer on every
         // conversion measured (README "Qwen3.8-Flash-Next: DFlash2 against MTP", 2026-10-20): the --draft-model
         // drafter, else one companion found alone beside the artifact, else MTP where the artifact bundles it.
-        if (!speculative.draft_model.empty()) {
+        if (!speculative.draft_model.empty() && dspine2_draft_model) {
+            // Tencent's DSpine2 drafter (--draft-model names its artifact; never found beside the model).
+            speculative.backend = SpeculativeBackend::DSpine;
+            why                 = "the --draft-model DSpine2 drafter";
+        } else if (!speculative.draft_model.empty()) {
             speculative.backend = SpeculativeBackend::DFlash2;
             why                 = "the --draft-model drafter, Qwen3.8-Flash-Next's fastest measured";
         } else if (dflash2_companions.size() == 1) {
@@ -906,9 +911,11 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     const bool block_drafter = options.speculative.backend == SpeculativeBackend::DFlash ||
                                options.speculative.backend == SpeculativeBackend::DFlash2 ||
                                options.speculative.backend == SpeculativeBackend::DSpine;
-    // A DSpine drafter runs beside a Qwen3.5-family model (docs/maintainer/dspine.md).
-    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4) {
-        throw std::invalid_argument("--spec dspine applies to Qwen3.5-family artifacts only");
+    // A DSpine drafter runs beside a Qwen3.5-family model (docs/maintainer/dspine.md); Tencent's DSpine2 beside
+    // Qwen4-35B-A3B (docs/maintainer/dspine2.md), from its artifact (--draft-model).
+    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4 && options.speculative.draft_model.empty() &&
+        options.purpose == EnginePurpose::Generation) {
+        throw std::invalid_argument("--spec dspine on Qwen4 needs the DSpine2 drafter artifact (--draft-model FILE)");
     }
     if (options.speculative.draft_tokens_auto) {
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {

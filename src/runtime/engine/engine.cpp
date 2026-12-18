@@ -110,6 +110,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::optional<models::qwen3_5::BundledDrafters> drafters;
     runtime::ArtifactHeads heads;
     std::vector<std::filesystem::path> dflash2_companions;
+    bool dspine2_draft_model = false;
     std::exception_ptr unreadable;
     bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false;
     std::vector<std::filesystem::path> inkling2_companions;
@@ -139,6 +140,13 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
                 dflash2_companions = runtime::dflash2_companions_beside(engine_options.artifact_path,
                                                                         reader.directory());
             }
+            // --spec auto with --draft-model: a DSpine2 drafter artifact (one dspine2 component) or a DFlash2 one.
+            if (speculative.backend_auto && !speculative.draft_model.empty()) {
+                try {
+                    dspine2_draft_model =
+                        artifact::Reader(speculative.draft_model).directory().components.contains("dspine2");
+                } catch (const std::exception&) {} // the load reports an unreadable drafter
+            }
         } else {
             offloaded_experts = runtime::artifact_offloads_experts(reader);
         }
@@ -150,7 +158,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     runtime::validate_engine_options(engine_options, architecture, offloaded_experts);
     if (drafters) {
         runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters,
-                                                  dflash2_companions);
+                                                  dflash2_companions, dspine2_draft_model);
     } else if (engine_options.speculative.backend_auto &&
                engine_options.purpose == EnginePurpose::Generation && unreadable) {
         std::rethrow_exception(unreadable);

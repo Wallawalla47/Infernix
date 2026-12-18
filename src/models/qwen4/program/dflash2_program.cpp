@@ -39,11 +39,19 @@ void ProgramImpl::allocate_dflash2(std::int32_t lanes, std::uint64_t& allocated)
 void ProgramImpl::create_dflash2_drafter() {
     std::vector<CyclicKVCacheLayerView> ring;
     for (std::uint32_t l = 0; l < dflash_ring_->layer_count(); ++l) { ring.push_back(dflash_ring_->layer_view(l)); }
+    drafter_ = std::make_unique<RoundDrafter>();
+    auto* error = static_cast<std::uint32_t*>(device_error_.data());
+    if (plan_.dspine2) {
+        // DSpine2 reads the target's own state at its frontier: its paged K/V and its GDN states, a lane's slot.
+        drafter_->dspine2 = std::make_unique<execution::DSpine2>(parameters_, *parameters_.model.config().dspine2,
+                                                                 device_, *work_, ring.front(), dspine2_kv_, *gdn_,
+                                                                 options_.max_context, error);
+        return;
+    }
     // --lm-head-draft binds the proposal head; the drafts then read it instead of the text head.
     const ProposalHead head = parameters_.draft_head.rows ? ProposalHead::Optimized : ProposalHead::Full;
-    drafter_ = std::make_unique<execution::DFlash2>(parameters_, *parameters_.model.config().dflash2, head, device_,
-                                                    *work_, std::move(ring), options_.max_context,
-                                                    static_cast<std::uint32_t*>(device_error_.data()));
+    drafter_->dflash2 = std::make_unique<execution::DFlash2>(parameters_, *parameters_.model.config().dflash2, head,
+                                                             device_, *work_, std::move(ring), options_.max_context, error);
 }
 
 std::int32_t ProgramImpl::proposal_drafts(std::int32_t batch) const noexcept {
@@ -72,8 +80,11 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
     // place of the workspace; the other graphs are unchanged).
     if (batch == 1 && plan_.neural_tree_paths != 0) {
         call.lattice_scores    = Tensor(dflash_device(dflash_io_.lattice_scores), DType::FP32, {C, K, 1});
-        call.lattice_projected = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
-                                        {dim(plan_.dflash2_config->selector_rank), K, 1});
+        // DSpine2 has no selector projection (its trees rank by the kept scores alone).
+        if (plan_.dflash2_config->selector_rank != 0) {
+            call.lattice_projected = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
+                                            {dim(plan_.dflash2_config->selector_rank), K, 1});
+        }
     }
     return call;
 }
@@ -103,8 +114,10 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
     const execution::DFlash2TreeCall call{
         .candidates        = Tensor(dflash_device(dflash_io_.candidates), DType::I32, {C, D, 1}),
         .scores            = Tensor(dflash_device(dflash_io_.lattice_scores), DType::FP32, {C, D, 1}),
-        .projected         = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
-                                    {dim(plan_.dflash2_config->selector_rank), D, 1}),
+        .projected         = plan_.dflash2_config->selector_rank != 0
+                                     ? Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
+                                              {dim(plan_.dflash2_config->selector_rank), D, 1})
+                                     : Tensor{},
         .anchors           = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {1}),
         .frontiers         = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {1}),
         .current_extents   = Tensor(tree_word(io.current), DType::I32, {1}),
@@ -115,7 +128,9 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
         .proposal_q        = Tensor(tree_word(io.q), DType::FP32, {C, N - 1, 1}),
         .tree_rows         = Tensor(tree_word(io.row), DType::I32, {ops::kSpeculativeTreeRowWords, 1}),
         .tree_masks        = Tensor(tree_word(io.masks), DType::I32, {N, 1}),
-        .valid_columns     = Tensor(tree_word(io.valid), DType::I32, {1})};
+        .valid_columns     = Tensor(tree_word(io.valid), DType::I32, {1}),
+        .laws              = Tensor(dflash_device(dflash_io_.q), DType::FP32, {C, D, 1}),
+        .chain             = Tensor(dflash_device(dflash_io_.drafts), DType::I32, {D, 1})};
     drafter_->build_tree(call);
     CUDA_CHECK(cudaMemcpyAsync(host_words + io.drafts, tree_word(io.drafts), 4ULL * static_cast<std::size_t>(N - 1),
                                cudaMemcpyDeviceToHost, s));
@@ -383,6 +398,14 @@ void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, doubl
 
 bool ProgramImpl::rows_propose(std::int32_t rows) {
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+    // DSpine2 drafts rounds of two rows only: rounds of three and four decoded faster plain (resident experts, NVFP4
+    // Dense8, INT8 KV, the NVFP4 drafter, RTX 5090, 2 x 256 tokens a worker, 2026-12-18: three workers 701-706 tok/s
+    // drafting against 721 plain, four 767-769 / 795-796 greedy / sampled against 857 / 849-860; two workers drafting
+    // 653-662 / 646-651 against 520 / 547 plain), its proposal costing 2.6-2.7 ms there (DFlash2's ~0.5).
+    if (plan_.dspine2 && options_.auto_draft_length && options_.resident_experts && rows > 2) {
+        ++c.plain;
+        return false;
+    }
     if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
         c.rounds > 0 && c.probe.take(c.samples[1], kTimeSamples, kRowsProbe)) {
         ++c.plain;

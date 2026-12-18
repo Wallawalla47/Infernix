@@ -27,8 +27,10 @@ const ScannedDrafter* best_drafter(const LibraryScan& scan, const ScannedModel& 
             drafter.compatible_models.end()) {
             continue;
         }
-        // DSpine is an opt-in for long agent and coding sessions (4-10 % slower on short chats): never a default.
-        if (drafter.kind == "dspine") { continue; }
+        // DSpine is an opt-in for long agent and coding sessions (4-10 % slower on short chats), and DSpine2 decoded
+        // slower than Qwen4-35B-A3B's bundled DFlash2 in every measured case (docs/maintainer/dspine2.md): never a
+        // default.
+        if (drafter.kind == "dspine" || drafter.kind == "dspine2") { continue; }
         // Several copies of compatible drafters: the newest file.
         if (best == nullptr || drafter.modified > best->modified) { best = &drafter; }
     }

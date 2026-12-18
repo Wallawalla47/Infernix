@@ -15,6 +15,18 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2304_k6912.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n12288_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k6144.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n8192_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n10240_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n4224_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n10496_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k4096.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k12288.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n3072_k4096.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n4096_k6144.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n6144_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2560_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n1536_k2048.cu"
 )
 
 target_sources(infernix_ops PRIVATE

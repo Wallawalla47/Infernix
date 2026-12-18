@@ -5,6 +5,9 @@
 #include "infernix/ops/hyper_connection.h"
 #include "artifact/peft_lora.h"
 #include "infernix/ops/lossless_lora.h"
+#include "infernix/ops/dspine2.h"
+#include "infernix/ops/embedding.h"
+#include "infernix/ops/ggml_rows.h"
 #include "infernix/ops/q8_g32.h"
 #include "infernix/ops/screened_head.h"
 #include "models/qwen4/load.h"
@@ -285,6 +288,104 @@ public:
         return out;
     }
 
+    DSpine2Operands dspine2(const DSpine2Weights& w) const {
+        const auto weight = [&](WeightId id) { return linear({id}).weight; };
+        DSpine2Operands out;
+        for (std::size_t t = 0; t < out.aux_norm.size(); ++t) { out.aux_norm[t] = tensor(w.aux_norm[t]); }
+        out.aux_down  = weight(w.aux_down);
+        out.aux_up    = weight(w.aux_up);
+        out.mtp_enorm = tensor(w.mtp_enorm);
+        out.mtp_hnorm = tensor(w.mtp_hnorm);
+        out.mtp_eh    = weight(w.mtp_eh);
+        out.slot_enorm = tensor(w.slot_enorm);
+        out.slot_hnorm = tensor(w.slot_hnorm);
+        out.slot_down  = weight(w.slot_down);
+        for (std::size_t s = 0; s < out.slot_up.size(); ++s) { out.slot_up[s] = weight(w.slot_up[s]); }
+        out.slot_embed   = tensor(w.slot_embed);
+        out.context_proj = weight(w.context_proj);
+        out.context_norm = tensor(w.context_norm);
+        out.fusion       = tensor(w.fusion);
+        out.norm         = tensor(w.norm);
+        for (std::size_t i = 0; i < w.layers.size(); ++i) {
+            out.layers.push_back(with_context("layers/" + std::to_string(i), [&] {
+                const auto& l = w.layers[i];
+                DSpine2LayerOperands layer;
+                layer.input_norm  = tensor(l.input_norm);
+                layer.post_norm   = tensor(l.post_norm);
+                layer.ctx_inject  = weight(l.ctx_inject);
+                layer.attn_kernel = weight(l.attn_kernel);
+                layer.attn_base   = tensor(l.attn_base);
+                layer.mlp_kernel  = weight(l.mlp_kernel);
+                layer.mlp_base    = tensor(l.mlp_base);
+                layer.query       = weight(l.query);
+                layer.key_value   = weight(l.key_value);
+                layer.q_norm      = tensor(l.q_norm);
+                layer.k_norm      = tensor(l.k_norm);
+                layer.q_scale     = tensor(l.q_scale);
+                layer.sink        = tensor(l.sink);
+                layer.qsa_output  = weight(l.qsa_output);
+                layer.adapt_down  = weight(l.adapt_down);
+                layer.adapt_up    = weight(l.adapt_up);
+                layer.gdn         = l.conv_input.valid();
+                layer.wy          = l.conv_kv.valid();
+                if (layer.gdn) {
+                    layer.conv_input   = weight(l.conv_input);
+                    layer.conv_q       = tensor(l.conv_q);
+                    layer.gdn_norm     = tensor(l.gdn_norm);
+                    layer.gdn_output   = weight(l.gdn_output);
+                    layer.clsm_base    = tensor(l.clsm_base);
+                    layer.clsm_gate_up = weight(l.clsm_gate_up);
+                    layer.clsm_s_down  = tensor(l.clsm_s_down);
+                    layer.clsm_s_bias  = tensor(l.clsm_s_bias);
+                }
+                if (layer.wy) {
+                    layer.conv_kv = tensor(l.conv_kv);
+                    layer.a_log   = tensor(l.a_log);
+                    layer.dt_bias = tensor(l.dt_bias);
+                }
+                LinearParameters gate_up = linear({l.gate_up});
+                layer.gate_up            = gate_up.weight;
+                layer.gate_up_policy     = gate_up.policy;
+                layer.down               = weight(l.down);
+                return layer;
+            }));
+        }
+        for (const auto& h : w.hops) {
+            DSpine2HopOperands hop;
+            hop.read_norm      = tensor(h.read_norm);
+            hop.read_gate_down = weight(h.read_gate_down);
+            hop.read_up        = weight(h.read_up);
+            hop.router         = weight(h.router);
+            hop.emb_norm       = tensor(h.emb_norm);
+            hop.emb_proj       = weight(h.emb_proj);
+            hop.state_norm     = tensor(h.state_norm);
+            hop.state_proj     = weight(h.state_proj);
+            hop.write          = weight(h.write);
+            hop.steer_out      = weight(h.steer_out);
+            out.hops.push_back(hop);
+        }
+        out.core_ids        = tensor(w.core_ids);
+        out.cluster_ids     = tensor(w.cluster_ids);
+        out.cluster_novel   = tensor(w.cluster_novel);
+        out.gate_biases     = tensor(w.gate_biases);
+        out.rec_gate_biases = tensor(w.rec_gate_biases);
+        out.raw_inv_temp    = tensor(w.raw_inv_temp);
+        out.write_scales    = tensor(w.write_scales);
+        out.innov_norm      = tensor(w.innov_norm);
+        out.spine_norm      = tensor(w.spine_norm);
+        out.innov_down      = weight(w.innov_down);
+        out.innov_up        = weight(w.innov_up);
+        out.tail_embed_norm = tensor(w.tail_embed_norm);
+        out.tail_lm_norm    = tensor(w.tail_lm_norm);
+        out.tail_h_norm     = tensor(w.tail_h_norm);
+        out.tail_pfx_norm   = tensor(w.tail_pfx_norm);
+        out.tail_gate_up    = weight(w.tail_gate_up);
+        out.tail_down       = weight(w.tail_down);
+        out.tail_qkv        = weight(w.tail_qkv);
+        out.tail_output     = weight(w.tail_output);
+        return out;
+    }
+
 private:
     // One BF16 vector over three consecutive bias parameters (the converter stores them adjacent).
     Tensor joined_bias(const std::array<WeightId, 3>& ids) const {
@@ -315,6 +416,168 @@ private:
 std::uint16_t bf16_rn(float value) { return artifact::peft_factor_to_bf16(value); }
 
 } // namespace
+
+std::uint64_t dspine2_table_bytes(std::uint32_t vocab) {
+    const auto aligned = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    // The core head rows Q8 [8192, H] and the core embedding rows transposed, Q8 [H, 8192], then the embedding's rows.
+    return aligned(ops::q8_g32_bytes(8192, ops::kDSpine2Hidden)) + aligned(ops::q8_g32_bytes(ops::kDSpine2Hidden, 8192)) +
+           aligned(ops::q8_g32_bytes(static_cast<std::int32_t>(vocab), ops::kDSpine2Hidden));
+}
+
+namespace {
+
+Weight bf16_matrix(void* data, std::int32_t n, std::int32_t k) {
+    Weight w;
+    w.payload       = data;
+    w.payload_bytes = static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(k) * 2;
+    w.qtype         = QType::BF16;
+    w.layout        = QuantLayout::Contiguous;
+    w.ndim          = 2;
+    w.shape[0] = w.padded_shape[0] = n;
+    w.shape[1] = w.padded_shape[1] = k;
+    w.qdata                        = data;
+    w.n                            = n;
+    w.k                            = k;
+    w.scale_dtype                  = DType::BF16;
+    return w;
+}
+
+} // namespace
+
+void Parameters::derive_dspine2_tables() {
+    const std::int32_t H = ops::kDSpine2Hidden, V = static_cast<std::int32_t>(model.config().text.vocab_size);
+    const auto aligned   = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    DSpine2Operands& d   = *dspine2;
+    // The head's rows as the target reads it: a BF16 or Q8_G32 RowSplit head in place; a packed bf16_p12 head
+    // (ops::embedding decodes its rows exactly) or a GGUF one of ggml_rows_v1 blocks (ops::ggml_embedding) gathered.
+    std::int32_t head_rows = 0;
+    if (output_head_weight && output_head_weight->is_ggml()) {
+        const auto& segments = output_head_weight->ggml;
+        if (segments.size() != 1 || segments.front().layout != ops::GgmlLayout::Rows || segments.front().out_offset != 0) {
+            throw std::invalid_argument("the drafter gathers a GGUF head's rows from one ggml_rows_v1 matrix (not tiles)");
+        }
+        Weight rows;
+        rows.qtype  = segments.front().format;
+        rows.layout = QuantLayout::GgmlRows;
+        rows.qdata = rows.payload = const_cast<std::uint8_t*>(segments.front().data);
+        rows.n = rows.shape[0] = rows.padded_shape[0] = segments.front().rows;
+        rows.k = rows.shape[1] = rows.padded_shape[1] = H;
+        rows.ndim                                     = 2;
+        d.head_gather                                 = rows;
+        head_rows                                     = segments.front().rows;
+    } else if (output_head_weight && output_head_weight->weight.qtype == QType::BF16_P12) {
+        d.head_gather = output_head_weight->weight;
+        head_rows     = output_head_weight->weight.n;
+    } else {
+        d.head_rows = output_head_weight ? ops::dspine2_table_rows(output_head_weight->weight)
+                                         : ops::dspine2_table_rows(output_head);
+        head_rows   = d.head_rows.rows;
+    }
+    // The token embedding as the target reads it (BF16 rows, packed at load or not, Q8 rows or GGUF blocks; pinned host
+    // memory): its rows decode exactly through ops::embedding or ops::ggml_embedding.
+    const bool q8_embedding   = token_embedding.qtype == QType::Q8_G32_FP16 && token_embedding.layout == QuantLayout::RowSplit;
+    const bool ggml_embedding = token_embedding.layout == QuantLayout::GgmlRows;
+    if (!q8_embedding && !ggml_embedding && token_embedding.qtype != QType::BF16 && token_embedding.qtype != QType::BF16_P12) {
+        throw std::invalid_argument("the drafter reads a BF16, Q8 or ggml_rows_v1 token embedding");
+    }
+    const auto embed_bf16 = [&](const Tensor& ids, Tensor& out, cudaStream_t stream) {
+        if (ggml_embedding) {
+            ops::ggml_embedding(ids, token_embedding, out, stream);
+        } else {
+            ops::embedding(ids, token_embedding, out, stream);
+        }
+    };
+    if (head_rows != V || token_embedding.shape[0] != V) {
+        throw std::invalid_argument("the head and embedding must have the vocabulary's rows");
+    }
+    dspine2_tables_      = DeviceBuffer(dspine2_table_bytes(static_cast<std::uint32_t>(V)));
+    auto* base           = static_cast<std::byte*>(dspine2_tables_.p);
+    const std::int32_t padded = ops::q8_g32_padded_columns(H);
+    auto* head_codes     = base;
+    auto* head_scales    = head_codes + 8192ULL * padded;
+    auto* embed_codes    = base + aligned(ops::q8_g32_bytes(8192, H));
+    auto* embed_scales   = embed_codes + static_cast<std::size_t>(H) * 8192;
+    auto* codes          = embed_codes + aligned(ops::q8_g32_bytes(H, 8192));
+    auto* scales         = codes + static_cast<std::size_t>(V) * padded;
+    const cudaStream_t s = nullptr;
+    const Tensor ids     = d.core_ids;
+    {
+        // The core head rows: a Q8 head's own rows (codes and scales copied), a BF16 head's quantized.
+        DeviceBuffer gathered(8192ULL * H * 2);
+        if (d.head_rows.q8) {
+            std::vector<std::int32_t> host(8192);
+            CUDA_CHECK(cudaMemcpy(host.data(), ids.data, 4ULL * 8192, cudaMemcpyDeviceToHost));
+            const std::size_t scale_bytes = static_cast<std::size_t>(d.head_rows.row_pad) / 16;
+            for (std::int32_t i = 0; i < 8192; ++i) {
+                const std::size_t row = static_cast<std::size_t>(host[static_cast<std::size_t>(i)]);
+                CUDA_CHECK(cudaMemcpyAsync(head_codes + static_cast<std::size_t>(i) * padded,
+                                           static_cast<const std::byte*>(d.head_rows.values) + row * d.head_rows.row_pad,
+                                           static_cast<std::size_t>(padded), cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(head_scales + static_cast<std::size_t>(i) * scale_bytes,
+                                           static_cast<const std::byte*>(d.head_rows.scales) + row * scale_bytes,
+                                           scale_bytes, cudaMemcpyDeviceToDevice, s));
+            }
+            if (d.head_rows.row_pad != padded) { throw std::invalid_argument("the Q8 head's rows are not padded to 128"); }
+        } else {
+            Tensor rows(gathered.p, DType::BF16, {H, 8192});
+            if (d.head_gather) {
+                dspine2_gather_head(d, ids, rows, s);
+            } else {
+                ops::dspine2_gather_rows(d.head_rows, ids, rows, s);
+            }
+            (void)ops::quantize_bf16_q8_g32(bf16_matrix(gathered.p, 8192, H), head_codes, head_scales, s);
+        }
+        // The core embedding rows, transposed (the bridge's mix p_core . E_core is a projection over the 8192 rows).
+        DeviceBuffer transposed(8192ULL * H * 2);
+        Tensor rows(gathered.p, DType::BF16, {H, 8192});
+        embed_bf16(ids, rows, s);
+        Tensor columns(transposed.p, DType::BF16, {8192, H});
+        ops::dspine2_transpose(rows, columns, s);
+        (void)ops::quantize_bf16_q8_g32(bf16_matrix(transposed.p, H, 8192), embed_codes, embed_scales, s);
+        if (cudaStreamSynchronize(s) != cudaSuccess) { throw std::runtime_error("the core tables failed"); }
+    }
+    const auto q8_matrix = [](void* codes_at, void* scales_at, std::int32_t n, std::int32_t k) {
+        Weight q8;
+        q8.qtype  = QType::Q8_G32_FP16;
+        q8.layout = QuantLayout::RowSplit;
+        q8.qdata = q8.payload = codes_at;
+        q8.payload_bytes      = ops::q8_g32_bytes(n, k);
+        q8.scales             = scales_at;
+        q8.scale_dtype        = DType::FP16;
+        q8.n = q8.shape[0] = q8.padded_shape[0] = n;
+        q8.k = q8.shape[1] = k;
+        q8.padded_shape[1]                      = ops::q8_g32_padded_columns(k);
+        q8.ndim                                 = 2;
+        return q8;
+    };
+    d.core_head  = q8_matrix(head_codes, head_scales, 8192, H);
+    d.core_embed = q8_matrix(embed_codes, embed_scales, H, 8192);
+    // The embedding's device rows: Q8_G32 codes and scales (quantized from BF16 rows, or a Q8 embedding's own).
+    if (q8_embedding) {
+        const ops::DSpine2TableRows host = ops::dspine2_table_rows(token_embedding);
+        const std::size_t code_bytes     = static_cast<std::size_t>(V) * host.row_pad;
+        if (host.row_pad != padded) { throw std::invalid_argument("the Q8 embedding's rows are not padded to 128"); }
+        CUDA_CHECK(cudaMemcpy(codes, host.values, code_bytes, cudaMemcpyDefault));
+        CUDA_CHECK(cudaMemcpy(scales, host.scales, code_bytes / 16, cudaMemcpyDefault));
+    } else {
+        // Chunks of rows decoded to BF16, then quantized (a group of 32 lies in one row: chunking changes no bit).
+        constexpr std::int32_t kChunk = 16384;
+        DeviceBuffer chunk_ids(4ULL * kChunk), rows(2ULL * kChunk * H);
+        std::vector<std::int32_t> host_ids(kChunk);
+        for (std::int32_t first = 0; first < V; first += kChunk) {
+            const std::int32_t n = std::min(kChunk, V - first);
+            for (std::int32_t i = 0; i < n; ++i) { host_ids[static_cast<std::size_t>(i)] = first + i; }
+            CUDA_CHECK(cudaMemcpy(chunk_ids.p, host_ids.data(), 4ULL * n, cudaMemcpyHostToDevice));
+            Tensor out(rows.p, DType::BF16, {H, n});
+            embed_bf16(Tensor(chunk_ids.p, DType::I32, {n}), out, s);
+            (void)ops::quantize_bf16_q8_g32(bf16_matrix(rows.p, n, H), codes + static_cast<std::size_t>(first) * padded,
+                                            scales + static_cast<std::size_t>(first) * (padded / 16), s);
+            if (cudaStreamSynchronize(s) != cudaSuccess) { throw std::runtime_error("the embedding's Q8 rows failed"); }
+        }
+    }
+    d.embed_rows = ops::dspine2_table_rows(q8_matrix(codes, scales, V, H));
+    if (cudaStreamSynchronize(s) != cudaSuccess) { throw std::runtime_error("the embedding's Q8 rows failed"); }
+}
 
 Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(source) {
     const Prepare prepare(source);
@@ -537,6 +800,10 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
     }
     if (w.dflash2) {
         dflash2 = with_context("dflash2", [&] { return prepare.dflash2(*w.dflash2, *model.config().dflash2); });
+    }
+    if (w.dspine2) {
+        dspine2 = with_context("dspine2", [&] { return prepare.dspine2(*w.dspine2); });
+        with_context("dspine2", [&] { derive_dspine2_tables(); });
     }
     if (w.proposal) {
         draft_head.rows      = prepare.linear({w.proposal->head});

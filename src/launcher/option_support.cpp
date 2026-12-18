@@ -124,9 +124,12 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
     std::vector<std::string> values = {"off", "auto"};
     if (model.has_mtp) { values.emplace_back("mtp"); }
     if (model.has_dflash) { values.emplace_back("dflash"); }
-    // A drafter artifact is a DFlash2 companion except on the Qwen3.8-27B, whose is a DSpine drafter (drafter_fits).
-    const bool dspine_target = model.family == "qwen3.8-27b";
-    if (model.has_dflash2 || (model.accepts_draft_model && !dspine_target)) { values.emplace_back("dflash2"); }
+    // A drafter artifact is a DFlash2 companion except on the Qwen3.8-27B, whose is a DSpine drafter, and on
+    // Qwen4-35B-A3B, which takes a DSpine2 drafter beside its bundled DFlash2 one (drafter_fits).
+    const bool dspine_target = model.family == "qwen3.8-27b" || model.family == "qwen4-35b-a3b";
+    if (model.has_dflash2 || (model.accepts_draft_model && model.family != "qwen3.8-27b")) {
+        values.emplace_back("dflash2");
+    }
     if (model.has_dspark) { values.emplace_back("dspark"); }
     if (model.accepts_draft_model && dspine_target) { values.emplace_back("dspine"); }
     return values;

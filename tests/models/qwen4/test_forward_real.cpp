@@ -72,6 +72,7 @@
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/screened_head.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "ops/qsa/qsa_select.h"
 #include "runtime/expert_offload/expert_bank.h"
 
 #include <cuda_bf16.h>
@@ -1208,6 +1209,200 @@ bool check_screened_heads(const q4::execution::Parameters& parameters, DeviceCon
     return ok;
 }
 
+// --dspine2-dump DIR: greedy decode of TOKENS (the prompt) for `generate` tokens, writing what a DSpine2 drafter reads at
+// every `every`-th decode step (tools/dspine2/reference.py replays it): for anchor position a (the token the step at
+// a - 1 produced), the final mixer output at a - 1, the mixer inputs of layers 20/24/28/32/36 at a - 1 and of layers
+// 34/38 at a - 3 .. a - 1, the recurrent states of layers 34/38 after a - 1; then the whole sequence's tokens, the
+// K/V planes of the attention layers with the row's block table, the token embedding and the BF16 head.
+void dspine2_dump(const q4::execution::Parameters& parameters, DeviceContext& device, const q4::NgramVolume& volume,
+                  std::vector<std::int32_t> tokens, KvCacheStorage kv, const std::string& dir, std::int32_t generate,
+                  std::int32_t every) {
+    const auto& c        = parameters.model.config().text;
+    const auto P         = static_cast<std::int32_t>(tokens.size());
+    const auto H         = static_cast<std::int32_t>(c.hidden_size);
+    const auto W         = static_cast<std::int32_t>(c.residual_width());
+    const auto V         = static_cast<std::int32_t>(c.vocab_size);
+    const auto L         = static_cast<std::int32_t>(c.num_hidden_layers);
+    const std::int32_t context = (P + generate + 64 + 63) / 64 * 64;
+    if (kv != KvCacheStorage::BFloat16) { throw std::invalid_argument("--dspine2-dump runs bf16 KV"); }
+    if (parameters.output_head_weight) { throw std::invalid_argument("--dspine2-dump needs a BF16 head (the bit-exact artifact)"); }
+    std::filesystem::create_directories(dir);
+    const auto write = [&](const std::string& name, const void* data, std::size_t bytes) {
+        std::ofstream f(dir + "/" + name, std::ios::binary);
+        f.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+        if (!f) { throw std::runtime_error("cannot write " + name); }
+    };
+    Harness harness(parameters, device, context, P, 1, kv);
+    DeviceBuffer logits(static_cast<std::size_t>(V) * 4);
+    DeviceBuffer residual(static_cast<std::size_t>(W) * P * 2);
+    DeviceBuffer inputs(static_cast<std::size_t>(L) * H * P * 2);
+    std::vector<Tensor> mixer_inputs;
+    for (std::int32_t l = 0; l < L; ++l) {
+        mixer_inputs.emplace_back(static_cast<std::byte*>(inputs.p) + static_cast<std::size_t>(l) * H * P * 2, DType::BF16,
+                                  std::initializer_list<std::int32_t>{H, P});
+    }
+    const auto& mixer = parameters.final_mixer;
+    WorkspaceArena work(ops::hyper_connection_mix_workspace_capacity_bytes(mixer.down.weight, mixer.up.weight,
+                                                                          mixer.down.policy,
+                                                                          static_cast<std::int32_t>(c.hc.streams),
+                                                                          static_cast<std::int32_t>(c.hc.rank), 1) +
+                        (16ULL << 20));
+    DeviceBuffer hidden(static_cast<std::size_t>(H) * 2);
+    const std::array<std::int32_t, 5> taps{20, 24, 28, 32, 36};
+    const std::array<std::int32_t, 2> gdn{34, 38};
+    const std::size_t state_values = 128ULL * 128 * c.gdn.value_heads;
+    // Ring of the last three columns' mixer inputs of the GDN layers.
+    std::vector<std::vector<std::uint16_t>> ring[2];
+    std::ofstream anchors(dir + "/anchors.bin", std::ios::binary);
+    std::ofstream selections(dir + "/selections.bin", std::ios::binary);
+    std::int32_t anchor_count = 0;
+    std::int32_t pos          = 0; // next position to run
+    // The index queries of the call's last column at every attention layer, and the target's selection at a - 1 of
+    // the five layers the drafter reads (qsa_select: ascending block ids, count -1 when it selects every block).
+    const auto IR             = static_cast<std::int32_t>(c.qsa.index_heads * c.qsa.index_head_dim);
+    const auto AL             = static_cast<std::int32_t>(c.attention_layers);
+    const ops::QsaGeometry qg = q4::execution::qsa_geometry(c);
+    const std::int32_t top    = static_cast<std::int32_t>(c.qsa.block_budget());
+    DeviceBuffer index_queries(static_cast<std::size_t>(IR) * AL * 2);
+    DeviceBuffer select_words(static_cast<std::size_t>(top + 3) * 4);
+    const std::size_t select_scratch = ops::detail::qsa_select_scratch_bytes(qg, 1, context);
+    DeviceBuffer select_scratch_buffer(select_scratch);
+    const std::array<std::int32_t, 5> qsa_layers{23, 27, 31, 35, 39};
+    const auto step = [&](std::int32_t width) {
+        auto call                 = make_call(c, volume, {tokens}, pos, width, {0}, {0});
+        call.batch.residual_out   = Tensor(residual.p, DType::BF16, {W, width});
+        call.batch.index_queries  = Tensor(index_queries.p, DType::BF16, {IR, 1, AL});
+        std::vector<Tensor> views;
+        for (auto& t : mixer_inputs) { views.emplace_back(t.data, DType::BF16, std::initializer_list<std::int32_t>{H, width}); }
+        q4::execution::ForwardTap tap{};
+        tap.mixer_inputs = &views;
+        Tensor out(logits.p, DType::FP32, {V, 1});
+        run_call(harness, device, call.batch, out, &tap);
+        device.synchronize();
+        std::vector<float> row(static_cast<std::size_t>(V));
+        logits.copy_to_host(row.data(), row.size() * 4);
+        const auto next = static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+        // The GDN layers' mixer inputs of the call's columns, into the ring.
+        for (std::size_t g = 0; g < gdn.size(); ++g) {
+            for (std::int32_t t = std::max(0, width - 3); t < width; ++t) {
+                std::vector<std::uint16_t> x(static_cast<std::size_t>(H));
+                inputs.copy_to_host(x.data(), x.size() * 2,
+                                    (static_cast<std::size_t>(gdn[g]) * H * P + static_cast<std::size_t>(t) * H) * 2);
+                ring[g].push_back(std::move(x));
+                if (ring[g].size() > 3) { ring[g].erase(ring[g].begin()); }
+            }
+        }
+        pos += width;
+        return next;
+    };
+    tokens.push_back(step(P));
+    for (std::int32_t i = 1; i < generate; ++i) {
+        const bool anchor = i % every == 0 && ring[0].size() == 3;
+        tokens.push_back(step(1)); // the call runs position pos (= P + i - 1); it produces token a = pos + 1
+        if (!anchor) { continue; }
+        const std::int32_t a = pos; // the committed length; tokens[a] is the anchor
+        {
+            auto scope = work.scope();
+            Tensor x(hidden.p, DType::BF16, {H, 1});
+            ops::hyper_connection_mix(Tensor(residual.p, DType::BF16, {W, 1}), mixer.norm, mixer.down.weight,
+                                      mixer.up.weight, mixer.down.policy, static_cast<std::int32_t>(c.hc.streams),
+                                      static_cast<std::int32_t>(c.hc.rank), c.rms_norm_eps, x, nullptr, work,
+                                      device.stream);
+            device.synchronize();
+        }
+        std::vector<std::uint16_t> record(static_cast<std::size_t>(H) * (1 + 5 + 6));
+        hidden.copy_to_host(record.data(), static_cast<std::size_t>(H) * 2);
+        for (std::size_t k = 0; k < taps.size(); ++k) {
+            inputs.copy_to_host(record.data() + (1 + k) * H, static_cast<std::size_t>(H) * 2,
+                                static_cast<std::size_t>(taps[k]) * H * P * 2);
+        }
+        for (std::size_t g = 0; g < 2; ++g) {
+            for (std::size_t t = 0; t < 3; ++t) {
+                std::copy(ring[g][t].begin(), ring[g][t].end(), record.begin() + (6 + g * 3 + t) * H);
+            }
+        }
+        std::vector<float> states(2 * state_values);
+        for (std::size_t g = 0; g < 2; ++g) {
+            const Tensor state = harness.gdn->recurrent_slot(c.compact_layer_indices[gdn[g]], 0);
+            if (state.dtype != DType::FP32 || static_cast<std::size_t>(state.numel()) != state_values) {
+                throw std::logic_error("unexpected GDN state");
+            }
+            check(cudaMemcpy(states.data() + g * state_values, state.data, state_values * 4, cudaMemcpyDeviceToHost),
+                  "state");
+        }
+        // The target's selection at a - 1 (selections.bin: per anchor, per drafter layer, count then `top` ids).
+        for (const std::int32_t layer : qsa_layers) {
+            const std::int32_t compact = static_cast<std::int32_t>(c.compact_layer_indices[layer]);
+            auto* words                = static_cast<std::int32_t*>(select_words.p);
+            const std::int32_t host_words[2] = {a - 1, 0}; // position, table row
+            check(cudaMemcpy(words + top + 1, host_words, 8, cudaMemcpyHostToDevice), "select words");
+            ops::QsaBatch qb{.block_tables  = harness.kv_view.block_tables,
+                             .table_rows    = Tensor(words + top + 2, DType::I32, {1}),
+                             .positions     = Tensor(words + top + 1, DType::I32, {1}),
+                             .batch         = 1,
+                             .width         = 1,
+                             .context_bound = a};
+            const Tensor iq(static_cast<std::byte*>(index_queries.p) + static_cast<std::size_t>(compact) * IR * 2,
+                            DType::BF16,
+                            {static_cast<std::int32_t>(c.qsa.index_head_dim), static_cast<std::int32_t>(c.qsa.index_heads), 1});
+            ops::detail::qsa_select(iq, harness.kv_view.layers.at(compact).pooled_pages, qb, qg, context,
+                                    select_scratch_buffer.p, select_scratch,
+                                    {.selected = words, .counts = words + top}, device.stream);
+            device.synchronize();
+            std::vector<std::int32_t> host(static_cast<std::size_t>(top) + 1);
+            check(cudaMemcpy(host.data(), words, host.size() * 4, cudaMemcpyDeviceToHost), "selection");
+            selections.write(reinterpret_cast<const char*>(&host[top]), 4);
+            selections.write(reinterpret_cast<const char*>(host.data()), static_cast<std::streamsize>(top) * 4);
+        }
+        anchors.write(reinterpret_cast<const char*>(&a), 4);
+        anchors.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size() * 2));
+        anchors.write(reinterpret_cast<const char*>(states.data()), static_cast<std::streamsize>(states.size() * 4));
+        ++anchor_count;
+    }
+    write("tokens.bin", tokens.data(), tokens.size() * 4);
+    // K/V planes of the attention layers (bf16 storage: BF16 K, FP16 V) and row 0's block table.
+    const auto& view = harness.kv_view;
+    std::string meta = "{\"prompt\": " + std::to_string(P) + ", \"generated\": " + std::to_string(generate) +
+                       ", \"anchors\": " + std::to_string(anchor_count) + ", \"hidden\": " + std::to_string(H) +
+                       ", \"vocab\": " + std::to_string(V) + ", \"state_values\": " + std::to_string(state_values) +
+                       ", \"kv_layers\": [";
+    for (std::size_t l = 0; l < view.layers.size(); ++l) {
+        const auto& layer = view.layers[l].kv;
+        for (const auto& [name, plane] : {std::pair{"k", &layer.k_pages}, std::pair{"v", &layer.v_pages}}) {
+            std::vector<std::byte> host(plane->bytes());
+            check(cudaMemcpy(host.data(), plane->data, host.size(), cudaMemcpyDeviceToHost), "plane");
+            write("kv_" + std::to_string(l) + "_" + name + ".bin", host.data(), host.size());
+        }
+        meta += std::string(l ? ", " : "") + "[" + std::to_string(layer.k_pages.ne[0]) + ", " +
+                std::to_string(layer.k_pages.ne[1]) + ", " + std::to_string(layer.k_pages.ne[2]) + ", " +
+                std::to_string(layer.k_pages.ne[3]) + "]";
+    }
+    {
+        const Tensor& table = view.block_tables;
+        std::vector<std::int32_t> host(static_cast<std::size_t>(table.numel()));
+        check(cudaMemcpy(host.data(), table.data, host.size() * 4, cudaMemcpyDeviceToHost), "table");
+        write("block_table.bin", host.data(), host.size() * 4);
+        meta += "], \"table\": [" + std::to_string(table.ne[0]) + ", " + std::to_string(table.ne[1]) + "]";
+    }
+    // The token embedding and the head, BF16 [V, H] each.
+    const std::size_t table_bytes = static_cast<std::size_t>(V) * H * 2;
+    const Weight& embedding       = parameters.token_embedding;
+    if (embedding.qtype != QType::BF16 || embedding.payload_bytes < table_bytes ||
+        parameters.output_head.dtype != DType::BF16 || parameters.output_head.bytes() != table_bytes) {
+        throw std::invalid_argument("--dspine2-dump: the embedding and head must be BF16 [V, H]");
+    }
+    for (const auto& [name, data] : {std::pair{"embed", embedding.payload},
+                                     std::pair{"head", static_cast<const void*>(parameters.output_head.data)}}) {
+        std::vector<std::byte> host(table_bytes);
+        check(cudaMemcpy(host.data(), data, table_bytes, cudaMemcpyDefault), name);
+        write(std::string(name) + ".bin", host.data(), host.size());
+    }
+    meta += "}";
+    write("meta.json", meta.data(), meta.size());
+    std::printf("dspine2 dump: %d prompt + %d generated tokens, %d anchors in %s\n", P, generate, anchor_count,
+                dir.c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1219,7 +1414,9 @@ int main(int argc, char** argv) {
     // Each token list takes the options that follow it.
     struct Job {
         std::vector<std::int32_t> tokens;
-        std::string logits_path, residuals_path, routes_path, blocks_path, dump_path;
+        std::string logits_path, residuals_path, routes_path, blocks_path, dump_path, dspine2_dir;
+        std::int32_t generate  = 256; // --dspine2-dump: greedy tokens to generate
+        std::int32_t every     = 4;   // --dspine2-dump: an anchor every this many decode steps
         std::int32_t chunk     = 256;
         std::int32_t dump_from = 0;
         KvCacheStorage kv      = KvCacheStorage::BFloat16;
@@ -1327,6 +1524,12 @@ int main(int argc, char** argv) {
                 job.blocks_path = value;
             } else if (arg == "--dump-logits") {
                 job.dump_path = value;
+            } else if (arg == "--dspine2-dump") {
+                job.dspine2_dir = value;
+            } else if (arg == "--generate") {
+                job.generate = std::stoi(value);
+            } else if (arg == "--every") {
+                job.every = std::stoi(value);
             } else if (arg == "--chunk") {
                 job.chunk = std::stoi(value);
                 if (job.chunk <= 0) { throw std::invalid_argument("--chunk must be positive"); }
@@ -1489,6 +1692,10 @@ int main(int argc, char** argv) {
             return check_trim_last_layer(parameters, device, volume, tokens, job.kv, selected) ? 0 : 1;
         }
         if (job.screened_heads) { return check_screened_heads(parameters, device, volume, tokens, context, job.kv) ? 0 : 1; }
+        if (!job.dspine2_dir.empty()) {
+            dspine2_dump(parameters, device, volume, tokens, job.kv, job.dspine2_dir, job.generate, job.every);
+            return 0;
+        }
         Harness harness(parameters, device, context, n, 3, job.kv);
         DeviceBuffer logits(vocab * 2 * sizeof(float));
         print_memory("harness");

@@ -6,6 +6,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/linear.h"
 
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -106,6 +107,35 @@ struct DFlash2Weights {
     WeightId predecessor_codebook, successor_codebook;   // BF16 [vocab, rank]
 };
 
+// Tencent's DSpine2 drafter of a companion artifact (--spec dspine --draft-model; tools/convert/dspine2.py names); it
+// reads the text model's token embedding and head.
+struct DSpine2LayerWeights {
+    WeightId input_norm, post_norm, ctx_inject;
+    WeightId attn_kernel, attn_base, mlp_kernel, mlp_base;
+    WeightId query, key_value, q_norm, k_norm, q_scale, sink, qsa_output, adapt_down, adapt_up;
+    // The GDN reader and CLSM gate (layers 2, 3, 4; conv_kv, a_log and dt_bias in the in-block layers 3 and 4).
+    WeightId conv_input, conv_q, conv_kv, a_log, dt_bias, gdn_norm, gdn_output;
+    WeightId clsm_base, clsm_gate_up, clsm_s_down, clsm_s_bias;
+    WeightId gate_up, down;
+};
+
+struct DSpine2HopWeights {
+    WeightId read_norm, read_gate_down, read_up, router, emb_norm, emb_proj, state_norm, state_proj, write, steer_out;
+};
+
+struct DSpine2Weights {
+    std::array<WeightId, 5> aux_norm;
+    WeightId aux_down, aux_up;
+    WeightId mtp_enorm, mtp_hnorm, mtp_eh, slot_enorm, slot_hnorm, slot_down, slot_embed;
+    std::array<WeightId, 6> slot_up;
+    WeightId context_proj, context_norm, fusion, norm;
+    std::vector<DSpine2LayerWeights> layers;
+    std::vector<DSpine2HopWeights> hops;
+    WeightId core_ids, cluster_ids, cluster_novel, gate_biases, rec_gate_biases, raw_inv_temp, write_scales;
+    WeightId innov_norm, spine_norm, innov_down, innov_up;
+    WeightId tail_embed_norm, tail_lm_norm, tail_h_norm, tail_pfx_norm, tail_gate_up, tail_down, tail_qkv, tail_output;
+};
+
 // The optimized proposal head (--lm-head-draft): lm_head rows of a frequency shortlist.
 struct ProposalWeights {
     WeightId head;      // [rows, H]
@@ -146,6 +176,7 @@ struct TextWeights {
     std::vector<BlockWeights> layers;
     std::optional<MtpWeights> mtp;
     std::optional<DFlash2Weights> dflash2; // bound from the companion artifact
+    std::optional<DSpine2Weights> dspine2; // bound from the companion artifact (--spec dspine)
     std::optional<ProposalWeights> proposal;
     std::optional<VisionWeights> vision;
 };

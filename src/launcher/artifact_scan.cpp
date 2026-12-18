@@ -146,8 +146,9 @@ void classify_family(ScannedModel& model) {
         model.offloaded_experts   = lower(model.quantization.value_or("")).starts_with("fp8");
         model.needs_ngram_volume  = true;
         // Its artifacts bundle RadixArk's DFlash2 drafter (--spec auto runs it); one converted without it takes a
-        // DFlash2 drafter artifact instead (--spec dflash2 --draft-model).
-        model.accepts_draft_model = !model.has_dflash2;
+        // DFlash2 drafter artifact instead (--spec dflash2 --draft-model). Every one takes Tencent's DSpine2 drafter
+        // artifact (--spec dspine --draft-model, docs/maintainer/dspine2.md), an opt-in (drafter_fits).
+        model.accepts_draft_model = true;
         return;
     }
     if (model.model_type == "qwen3_5_moe_text") {
@@ -521,6 +522,12 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
             drafter.target_hidden_size = json_or<std::uint64_t>(config, "hidden_size", 0);
             drafter.target_layers      = json_or<std::uint64_t>(config, "num_target_layers", 0);
             drafter.target_vocab       = json_or<std::uint64_t>(config, "vocab_size", 0);
+        } else if (drafter.kind == "dspine2") {
+            // Tencent's DSpine2 drafter of Qwen4-35B-A3B (Qwen4DSpine2DraftModel) records no target config either:
+            // its width and vocabulary are the target's (models/qwen4/config.cpp).
+            drafter.target_architecture = "Qwen4MoeForCausalLM";
+            drafter.target_hidden_size  = json_or<std::uint64_t>(config, "hidden_size", 0);
+            drafter.target_vocab        = json_or<std::uint64_t>(config, "vocab_size", 0);
         }
         drafter.modified = modified_ms(path);
         out.drafter      = std::move(drafter);
@@ -1087,12 +1094,17 @@ Json to_json(const AdapterConfigFacts& facts) {
 
 bool drafter_fits(const ScannedModel& model, const ScannedDrafter& drafter) {
     if (!model.accepts_draft_model) { return false; }
-    // The Qwen3.8-27B bundles its DFlash2 drafter and takes a standalone DSpine one (--spec dspine); the other models
-    // that take a drafter artifact take DFlash2 companions.
-    const bool dspine_target = model.family == "qwen3.8-27b";
-    const bool dspine        = drafter.kind == "dspine";
-    const bool dflash2       = drafter.kind.find("dflash2") != std::string::npos;
-    if (dspine_target ? !dspine : !dflash2) { return false; }
+    // The Qwen3.8-27B bundles its DFlash2 drafter and takes a standalone DSpine one (--spec dspine); Qwen4-35B-A3B takes
+    // Tencent's DSpine2 drafter, and a DFlash2 companion only when it bundles no DFlash2 drafter; the other models that
+    // take a drafter artifact take DFlash2 companions.
+    const bool dflash2 = drafter.kind.find("dflash2") != std::string::npos;
+    if (model.family == "qwen3.8-27b") {
+        if (drafter.kind != "dspine") { return false; }
+    } else if (model.family == "qwen4-35b-a3b") {
+        if (drafter.kind != "dspine2" && !(dflash2 && !model.has_dflash2)) { return false; }
+    } else if (!dflash2) {
+        return false;
+    }
     if (drafter.target_architecture && *drafter.target_architecture != model.architecture) { return false; }
     if (drafter.target_hidden_size != 0 && drafter.target_hidden_size != model.hidden_size) { return false; }
     if (drafter.target_layers != 0 && drafter.target_layers != model.num_layers) { return false; }

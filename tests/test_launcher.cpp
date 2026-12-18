@@ -567,16 +567,60 @@ void test_library() {
         const ParsedEntry q35 = parse_artifact_directory("Z:/models/q35.infernix", id, q35_directory, 4096);
         check(q35.model && q35.model->family == "qwen4-35b-a3b" && q35.model->family_label == "Qwen4-35B-A3B" &&
                   q35.model->architecture == "Qwen4MoeForCausalLM" && model_kind(*q35.model) == ModelKind::FlashNext &&
-                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && !q35.model->accepts_draft_model &&
+                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && q35.model->accepts_draft_model &&
                   q35.model->has_dflash2 && q35.model->has_mtp,
-              "Qwen4-35B-A3B: its own family, resident experts, bundled drafters");
+              "Qwen4-35B-A3B: its own family, resident experts, bundled drafters, a DSpine2 drafter artifact");
         Json bare_directory = q35_directory;
         bare_directory["components"].erase("dflash2");
         const ParsedEntry bare = parse_artifact_directory("Z:/models/q35-bare.infernix", id, bare_directory, 4096);
         check(bare.model && !bare.model->has_dflash2 && bare.model->accepts_draft_model,
               "a Qwen4-35B-A3B artifact without its DFlash2 drafter takes a drafter artifact");
         if (q35.model) {
-            check(!supports_option(serve_table(), *q35.model, "--draft-model"), "the 35B that bundles DFlash2 takes no --draft-model");
+            check(supports_option(serve_table(), *q35.model, "--draft-model"), "the 35B takes --draft-model (DSpine2)");
+            // Tencent's DSpine2 drafter (its own config holds the target's width and vocabulary): it fits Qwen4-35B-A3B
+            // only, is offered as --spec dspine and is never a default; a DFlash2 companion fits only a 35B without
+            // its bundled DFlash2 drafter.
+            Json dspine2_directory = {
+                {"components",
+                 {{"dspine2",
+                   {{"config",
+                     {{"architectures", Json::array({"Qwen4DSpine2DraftModel"})},
+                      {"hidden_size", 2048},
+                      {"vocab_size", 248320}}}}}}},
+                {"objects", Json::array()},
+                {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 389000000}}})},
+                {"metadata", {{"name", "Qwen4-35B-A3B-DSpine2-NVFP4-Infernix"}}}};
+            const std::array<std::uint8_t, 16> dspine2_id{9};
+            const ParsedEntry dspine2 =
+                parse_artifact_directory("Z:/models/drafter/dspine2.infernix", dspine2_id, dspine2_directory, 4096);
+            check(dspine2.drafter && dspine2.drafter->kind == "dspine2" && dspine2.drafter->target_hidden_size == 2048 &&
+                      dspine2.drafter->target_vocab == 248320 &&
+                      dspine2.drafter->target_architecture == std::optional<std::string>("Qwen4MoeForCausalLM"),
+                  "a DSpine2 drafter takes its target's dimensions from its own config");
+            ScannedModel q35_full = *q35.model;
+            q35_full.vocab_size   = 248320;
+            ScannedDrafter companion;
+            companion.kind = "dflash2";
+            if (dspine2.drafter) {
+                check(drafter_fits(q35_full, *dspine2.drafter), "a DSpine2 drafter fits Qwen4-35B-A3B");
+                ScannedModel other_vocab = q35_full;
+                other_vocab.vocab_size   = 151936;
+                check(!drafter_fits(other_vocab, *dspine2.drafter), "a target of another vocabulary does not take it");
+                check(!drafter_fits(q35_full, companion) && bare.model && drafter_fits(*bare.model, companion),
+                      "a DFlash2 companion fits only the 35B without its bundled DFlash2 drafter");
+                ScannedDrafter offered    = *dspine2.drafter;
+                offered.compatible_models = {q35_full.key};
+                LibraryScan offered_scan;
+                offered_scan.models.push_back(q35_full);
+                offered_scan.drafters.push_back(offered);
+                const Args offered_args = default_args(serve_table(), offered_scan, q35_full);
+                check(!has_flag(offered_args, "--draft-model") && contains(offered_args, {"--spec", "auto"}),
+                      "DSpine2 is opt-in: the 35B's defaults keep its bundled DFlash2");
+            }
+            const std::vector<std::string> q35_specs = spec_values(q35_full);
+            check(std::find(q35_specs.begin(), q35_specs.end(), "dspine") != q35_specs.end() &&
+                      std::find(q35_specs.begin(), q35_specs.end(), "dflash2") != q35_specs.end(),
+                  "the 35B offers dspine beside its bundled DFlash2");
             ScannedModel native  = *q35.model;
             native.native_context = 1048576;
             check(!supports_option(serve_table(), native, "--rope-yarn-factor"),

@@ -199,7 +199,7 @@ folder levels deep, reading file headers only:
 - **Drafters**: artifacts without a text component, matched to the models whose architecture and shape they were
   trained for: DFlash2 companions such as `Qwen3.8-Flash-Next-DFlash2-Infernix.infernix`, and DSpine drafters
   (`Qwen3.8-27B-DSpine-b16-Infernix.infernix`, in the QAD-Exact 27B repository's `drafter` folder) for the
-  Qwen3.8-27B.
+  Qwen3.8-27B, and DSpine2 drafters (`tools.convert --components dspine2`) for Qwen4-35B-A3B.
 - **N-gram volumes**: `.ngram` files of Qwen3.8-Flash-Next, matched to the models that can read them:
   a model's own table first, then FP8, NVFP4, IQ4_NL and BF16 (an FP8 table without a recorded scale
   serves only its own artifact). A model is started without `--ngram-volume` only when the file beside
@@ -265,7 +265,9 @@ pickers (Qwen3.8-Flash-Next) list the compatible
 files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B the drafter picker is the **DSpine
 drafter**, an opt-in for long agent and coding sessions (never a default): naming one writes `--spec dspine` and
 drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`; the
-**Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
+**Speculative decoding** select offers DSpine there too. On Qwen4-35B-A3B it is the **DSpine2 drafter**, which
+the launcher never chooses either (the bundled DFlash2 decoded faster in every measured case): naming one writes
+`--spec dspine` and drops `--lm-head-draft` (the full head drafted faster), and clearing it returns to `--spec auto`. The **LoRA adapter** picker (the dense
 27Bs, Qwen4-35B-A3B and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
 field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)

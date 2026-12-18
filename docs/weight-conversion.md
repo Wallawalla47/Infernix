@@ -225,6 +225,27 @@ case (0.9-2.2 % faster than Q8, 0-0.5 % faster than NVFP4-MLP) and leaves the mo
 fewer accepted drafts than Q8 on varied text. The drafter only proposes tokens the model verifies, so its format
 changes acceptance and speed, never output.
 
+Tencent's DSpine2 drafter of Qwen4-35B-A3B ([tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8))
+converts from its own checkpoint into a standalone artifact that runs beside any Qwen4-35B-A3B artifact
+(`--spec dspine --draft-model FILE`, [DSpine2](maintainer/dspine2.md)):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen4-35B-A3B-DSpine2-b8 \
+  --components dspine2 \
+  --recipe qwen4_35b_a3b_dspine2_nvfp4 \
+  --name Qwen4-35B-A3B-DSpine2-NVFP4-Infernix \
+  --out models/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix
+```
+
+It stores neither the embedding nor the head (the model's bind at load). The converter folds the reference's gates and
+scales into their projections (each product formed in FP64 and rounded to BF16 once), concatenates the projections
+that read one input, and refuses a checkpoint whose config asks for other mathematics than Tencent's reference.
+`qwen4_35b_a3b_dspine2_nvfp4` (recommended, 389 MB) stores the 14 projection shapes the NVFP4 linear registers for it
+in NVFP4 (MSE scales, 16-bit activations) and the rest Q8; `_nvfp4_mlp` only the MLP (570 MB), `_q8` every projection
+Q8 (664 MB) and `_bf16` the checkpoint's values (2.27 GB). On an RTX 5090 the three quantized ones decoded within 2 %
+of each other greedy, and Q8 11 % slower sampled at one request; NVFP4 leaves the most VRAM for KV cache.
+
 Inkling 2 Mini's DFlash2 drafter ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))
 converts the same way into a companion of any Inkling 2 Mini artifact (`--spec dflash2 --draft-model FILE`), with
 `--model` naming an Inkling 2 Mini checkpoint or a folder holding only its `config.json` and tokenizer (no weights
