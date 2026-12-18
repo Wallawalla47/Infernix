@@ -22,9 +22,8 @@ double exact_time(double batch, double runs, double bytes) {
     return 1200.0 * batch + 275.0 * runs + 0.018 * bytes;
 }
 
-double transfer_time(std::uint32_t operations, std::uint64_t bytes) {
-    return std::max(1200.0 + 275.0 * operations, 0.018 * static_cast<double>(bytes));
-}
+// The runtime's restore model: batch + bytes / bandwidth (the copy count is no input to it).
+double transfer_time(std::uint64_t bytes) { return 1200.0 + 0.018 * static_cast<double>(bytes); }
 
 } // namespace
 
@@ -99,77 +98,44 @@ int main() {
             .label           = "transfer-" + std::to_string(index),
             .payload_bytes   = shape.bytes,
             .copy_operations = shape.operations,
-            .elapsed_ns      = transfer_time(shape.operations, shape.bytes),
+            .elapsed_ns      = transfer_time(shape.bytes),
             .validation      = shape.validation,
         });
     }
-    const cost::FitResult transfer_fit = cost::fit_transfer_roofline(transfer_points);
-    failures += check(transfer_fit.accepted, "exact transfer roofline was rejected");
-    failures += check(transfer_fit.quantized_coefficients.size() == 3 &&
+    // The transfer fit is the runtime's two-term restore model (RX-1283): the batch cost and the byte cost, with no
+    // coefficient for the copy count, whatever counts the points carry.
+    const cost::FitResult transfer_fit = cost::fit_transfer_cost(transfer_points);
+    failures += check(transfer_fit.accepted, "exact transfer model was rejected");
+    failures += check(transfer_fit.quantized_coefficients.size() == 2 &&
+                          transfer_fit.coefficient_names == std::vector<std::string>{"batch_ns", "ns_per_byte_q32"} &&
+                          transfer_fit.quantized_coefficients[0] == 1200 &&
                           transfer_fit.validation.p95_relative_error < 0.03 &&
                           transfer_fit.validation.ordering_failures == 0,
-                      "transfer roofline held-out predictions are inaccurate");
+                      "transfer model coefficients or held-out predictions are inaccurate");
+    // The copy counts of the points do not enter the fit.
+    std::vector<cost::TransferRegressionPoint> recounted = transfer_points;
+    for (cost::TransferRegressionPoint& point : recounted) { point.copy_operations = 1 + point.copy_operations % 7; }
+    failures += check(cost::fit_transfer_cost(recounted).quantized_coefficients == transfer_fit.quantized_coefficients,
+                      "transfer fit depends on the points' copy counts");
 
-    // The roofline intentionally cannot distinguish these operation-dominated points. Their
-    // materially different observations must be reported as an unresolved tie, not an inversion.
-    std::vector<cost::TransferRegressionPoint> tie_points = transfer_points;
-    tie_points.push_back(cost::TransferRegressionPoint{.label           = "transfer-tie-cheaper",
-                                                       .payload_bytes   = 1000,
-                                                       .copy_operations = 8,
-                                                       .elapsed_ns      = transfer_time(8, 1000),
-                                                       .validation      = true});
-    tie_points.push_back(cost::TransferRegressionPoint{.label           = "transfer-tie-dearer",
-                                                       .payload_bytes   = 2000,
-                                                       .copy_operations = 8,
-                                                       .elapsed_ns      = 4500.0,
-                                                       .validation      = true});
-    const cost::FitResult tie_fit = cost::fit_transfer_roofline(tie_points);
-    failures += check(tie_fit.accepted && tie_fit.validation.ordering_failures == 0 &&
-                          tie_fit.validation.ordering_ties != 0,
-                      "transfer roofline ties were treated as ordering failures");
-
-    // A large bandwidth-dominated point must not set the launch-cost search scale. Using the
-    // largest elapsed/work ratio makes the operation grid too coarse and collapses this exact
-    // three-coefficient roofline to zero operation and bandwidth costs.
+    // A large bandwidth-dominated point must not hide the batch cost of the small ones: both coefficients survive
+    // exact points a billion-fold apart in size.
     const std::vector<cost::TransferRegressionPoint> separated_scale_points{
-        {.label           = "small-o1",
-         .payload_bytes   = 1,
-         .copy_operations = 1,
-         .elapsed_ns      = 1100.0,
-         .validation      = false},
-        {.label           = "small-o8",
-         .payload_bytes   = 1,
-         .copy_operations = 8,
-         .elapsed_ns      = 1800.0,
-         .validation      = false},
-        {.label           = "large-o1",
-         .payload_bytes   = 1'000'000'000'000ULL,
-         .copy_operations = 1,
-         .elapsed_ns      = 1'000'000'000.0,
-         .validation      = false},
-        {.label           = "large-o8",
-         .payload_bytes   = 1'000'000'000'000ULL,
-         .copy_operations = 8,
-         .elapsed_ns      = 1'000'000'000.0,
-         .validation      = false},
-        {.label           = "held-small",
-         .payload_bytes   = 1,
-         .copy_operations = 4,
-         .elapsed_ns      = 1400.0,
-         .validation      = true},
-        {.label           = "held-large",
-         .payload_bytes   = 500'000'000'000ULL,
-         .copy_operations = 4,
-         .elapsed_ns      = 500'000'000.0,
-         .validation      = true},
+        {.label = "small", .payload_bytes = 1, .copy_operations = 1, .elapsed_ns = transfer_time(1), .validation = false},
+        {.label = "mid", .payload_bytes = 100'000, .copy_operations = 1, .elapsed_ns = transfer_time(100'000),
+         .validation = false},
+        {.label = "large", .payload_bytes = 1'000'000'000, .copy_operations = 8,
+         .elapsed_ns = transfer_time(1'000'000'000), .validation = false},
+        {.label = "held-small", .payload_bytes = 10'000, .copy_operations = 4, .elapsed_ns = transfer_time(10'000),
+         .validation = true},
+        {.label = "held-large", .payload_bytes = 500'000'000, .copy_operations = 4,
+         .elapsed_ns = transfer_time(500'000'000), .validation = true},
     };
-    const cost::FitResult separated_scale_fit =
-        cost::fit_transfer_roofline(separated_scale_points, 0.01);
-    failures += check(separated_scale_fit.accepted &&
-                          separated_scale_fit.validation.p95_relative_error < 0.01 &&
-                          separated_scale_fit.quantized_coefficients[1] != 0 &&
-                          separated_scale_fit.quantized_coefficients[2] != 0,
-                      "transfer roofline search lost a coefficient across separated scales");
+    const cost::FitResult separated_scale_fit = cost::fit_transfer_cost(separated_scale_points, 0.01);
+    failures += check(separated_scale_fit.accepted && separated_scale_fit.validation.p95_relative_error < 0.01 &&
+                          separated_scale_fit.quantized_coefficients[0] != 0 &&
+                          separated_scale_fit.quantized_coefficients[1] != 0,
+                      "transfer fit lost a coefficient across separated scales");
 
     // The calibration corpus is read whole or refused (RX-411): a malformed field, in the middle or at EOF, must
     // not shorten the corpus to its readable prefix.

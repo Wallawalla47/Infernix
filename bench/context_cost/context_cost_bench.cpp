@@ -3,6 +3,7 @@
 
 #include "bench_io.h"
 #include "core/device.h"
+#include "core/gpu_telemetry.h"
 #include "runtime/engine/context_cache/context_cost.h"
 
 #include <nlohmann/json.hpp>
@@ -200,6 +201,10 @@ struct Hardware {
     std::string driver;
     int major = 0;
     int minor = 0;
+    // The PCIe link the device and system allow (0: NVML unavailable): part of the hardware class, as the Engine keys
+    // it, so a calibration is found by a start on the same link and never by another (RX-1282).
+    std::uint32_t link_generation = 0;
+    std::uint32_t link_width      = 0;
 };
 
 Hardware inspect_hardware(int device) {
@@ -215,6 +220,11 @@ Hardware inspect_hardware(int device) {
     out.gpu   = properties.name;
     out.major = properties.major;
     out.minor = properties.minor;
+    try {
+        const infernix::GpuPcieLink link = infernix::GpuTelemetry(device).pcie_link();
+        out.link_generation              = link.max_generation;
+        out.link_width                   = link.max_width;
+    } catch (const std::exception&) {} // unknown reads as 0, and the class stays the GPU's
     return out;
 }
 
@@ -279,7 +289,7 @@ std::array<cost::FitResult, 3> fit_transfers(const cost::TransferSuiteResult& sa
             });
         }
         result[direction] =
-            cost::fit_transfer_roofline(points, kMaximumTransferP95, kOrderingSignificance);
+            cost::fit_transfer_cost(points, kMaximumTransferP95, kOrderingSignificance);
     }
     return result;
 }
@@ -314,9 +324,11 @@ runtime_transfer_cost(const std::array<cost::FitResult, 3>& fits) {
     std::array<infernix::runtime::ContextTransferCost, 3> result;
     for (std::size_t index = 0; index < fits.size(); ++index) {
         const auto& values = fits[index].quantized_coefficients;
-        if (values.size() != 3) { throw std::logic_error("incomplete transfer roofline fit"); }
+        if (values.size() != 2) { throw std::logic_error("incomplete transfer fit"); }
+        // The runtime's restore is batch + bytes / bandwidth; the copy count is no input there (RX-1283), so the
+        // operation term stays absent (0).
         result[index] = infernix::runtime::ContextTransferCost{
-            .batch_ns = values[0], .operation_ns = values[1], .ns_per_byte_q32 = values[2]};
+            .batch_ns = values[0], .operation_ns = 0, .ns_per_byte_q32 = values[1]};
     }
     return result;
 }
@@ -363,7 +375,7 @@ int main(int argc, char** argv) {
     try {
         const Hardware hardware          = inspect_hardware(options.measurement.device);
         const std::string hardware_class = infernix::runtime::context_cost_hardware_class(
-            hardware.gpu, hardware.major, hardware.minor);
+            hardware.gpu, hardware.major, hardware.minor, hardware.link_generation, hardware.link_width);
         std::optional<cost::ArtifactProfile> artifact;
         if (options.suite != Suite::Transfer) {
             artifact = cost::inspect_artifact(options.measurement.artifact);
@@ -431,8 +443,7 @@ int main(int argc, char** argv) {
                 fits[cost::transfer_direction_name(static_cast<cost::TransferDirection>(index))] =
                     fit_json((*transfer_fits)[index]);
             }
-            report["transfer"] = Json{{"model", "max(batch_ns + copy_operations * operation_ns, "
-                                                "payload_bytes * ns_per_byte)"},
+            report["transfer"] = Json{{"model", "batch_ns + payload_bytes * ns_per_byte"},
                                       {"measurements", std::move(measurements)},
                                       {"fits", std::move(fits)}};
         }

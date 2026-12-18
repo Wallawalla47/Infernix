@@ -81,9 +81,11 @@ struct FitResult {
                                               double maximum_p95           = 0.15,
                                               double ordering_significance = 0.20);
 
-[[nodiscard]] FitResult fit_transfer_roofline(const std::vector<TransferRegressionPoint>& points,
-                                              double maximum_p95           = 0.35,
-                                              double ordering_significance = 0.20);
+// The runtime's restore model: batch_ns + payload_bytes * ns_per_byte (two coefficients; the copy count is measured
+// and reported, not fitted). Needs held-out points (validation = true).
+[[nodiscard]] FitResult fit_transfer_cost(const std::vector<TransferRegressionPoint>& points,
+                                          double maximum_p95           = 0.35,
+                                          double ordering_significance = 0.20);
 
 [[nodiscard]] double predict_quantized(const RegressionPoint& point,
                                        const std::vector<std::uint64_t>& coefficients,

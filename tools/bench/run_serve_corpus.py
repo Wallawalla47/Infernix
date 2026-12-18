@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import dataclasses
 import hashlib
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 from urllib.parse import quote
 
 
@@ -735,6 +736,32 @@ def record_key(record: dict[str, Any]) -> tuple[str, str, str, str, int]:
         raise CampaignError(f"invalid corpus result record key: {exc}") from exc
 
 
+REQUIRED_NUMERIC_METRICS = (
+    "prompt_tokens", "completion_tokens", "decode_tokens", "prepare_seconds", "vision_seconds", "prefill_seconds",
+    "decode_seconds", "total_seconds", "server_ttft_ms", "speculative_rounds", "drafted_tokens", "accepted_tokens",
+    "fallback_steps", "queue_wait_seconds", "engine_host_exposed_seconds", "device_wait_exposed_seconds",
+    "decode_rounds",
+)
+
+
+def unmeasured_reason(record: dict[str, Any]) -> str | None:
+    """Why a stored record is not a finished measurement (None: it is): every number a finished request stores must be
+    a finite number, and the request must have ended with a finish reason and a response of its own."""
+    metrics = record.get("metrics")
+    if not isinstance(metrics, dict):
+        return "no metrics"
+    for name in REQUIRED_NUMERIC_METRICS:
+        value = metrics.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return f"metric {name!r} is {value!r}"
+    if not isinstance(metrics.get("finish_reason"), str) or not metrics["finish_reason"]:
+        return "no finish reason"
+    response = record.get("response")
+    if not isinstance(response, dict) or not isinstance(response.get("id"), str) or not response["id"]:
+        return "no response"
+    return None
+
+
 def load_existing_records(
     path: Path,
     expected_specs: dict[tuple[str, str, str, str, int], RunSpec],
@@ -775,10 +802,48 @@ def load_existing_records(
                     raise CampaignError(
                         f"{path}:{line_number}: artifact path differs from the current command"
                     )
+                # The stored request is what was sent: a fixture edited under an unchanged name (its messages, output
+                # limit or thinking switch) is another workload, and its old rows must not stand in for it.
+                if record.get("request") != request_payload(spec.model_id, spec.fixture, spec.seed):
+                    raise CampaignError(
+                        f"{path}:{line_number}: the stored request differs from fixture {spec.fixture.name!r} as it is "
+                        "now (its content changed under the same name); use a new output directory"
+                    )
+                problem = unmeasured_reason(record)
+                if problem is not None:
+                    raise CampaignError(
+                        f"{path}:{line_number}: the stored result for fixture {spec.fixture.name!r} is not a "
+                        f"measurement ({problem}); remove that line to measure it again"
+                    )
                 records[key] = record
     except (OSError, json.JSONDecodeError) as exc:
         raise CampaignError(f"failed to read existing results from {path}: {exc}") from exc
     return records
+
+
+@contextlib.contextmanager
+def campaign_lock(directory: Path) -> Iterator[None]:
+    """Holds the campaign's single writer reservation (an OS lock on run.lock, released when the process ends, even
+    by a crash): two campaigns on one output directory would read the same pending work and append duplicate rows."""
+    handle = (directory / "run.lock").open("a+b")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise CampaignError(
+                f"another campaign is writing {directory}: use a separate --output for a second run"
+            ) from exc
+        yield
+    finally:
+        handle.close()
 
 
 def end_open_line(path: Path) -> None:
@@ -1347,35 +1412,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_dir = args.output.expanduser().resolve()
     (output_dir / "server").mkdir(parents=True, exist_ok=True)
     run_path = output_dir / "run.jsonl"
-    records = load_existing_records(run_path, expected_specs)
-    print(f"resume state: {len(records)}/{total} formal request(s) complete", flush=True)
-    end_open_line(run_path)
+    with campaign_lock(output_dir):
+        records = load_existing_records(run_path, expected_specs)
+        print(f"resume state: {len(records)}/{total} formal request(s) complete", flush=True)
+        end_open_line(run_path)
 
-    with run_path.open("a", encoding="utf-8") as run_handle:
-        for target, _ in artifacts:
-            for mode_name in mode_names:
-                block_specs = [
-                    spec
-                    for spec in specs
-                    if spec.target == target
-                    and spec.speculative_mode == mode_name
-                    and spec.key not in records
-                ]
-                if not block_specs:
-                    print(f"skip {target}/{mode_name}: block complete", flush=True)
-                    continue
-                run_block(
-                    serve,
-                    block_specs,
-                    fixtures,
-                    output_dir,
-                    args.port,
-                    args.device,
-                    run_handle,
-                    records,
-                    len(records),
-                    total,
-                )
+        with run_path.open("a", encoding="utf-8") as run_handle:
+            for target, _ in artifacts:
+                for mode_name in mode_names:
+                    block_specs = [
+                        spec
+                        for spec in specs
+                        if spec.target == target
+                        and spec.speculative_mode == mode_name
+                        and spec.key not in records
+                    ]
+                    if not block_specs:
+                        print(f"skip {target}/{mode_name}: block complete", flush=True)
+                        continue
+                    run_block(
+                        serve,
+                        block_specs,
+                        fixtures,
+                        output_dir,
+                        args.port,
+                        args.device,
+                        run_handle,
+                        records,
+                        len(records),
+                        total,
+                    )
 
     missing = set(expected_specs) - set(records)
     if missing:

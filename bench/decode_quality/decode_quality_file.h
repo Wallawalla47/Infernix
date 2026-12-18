@@ -11,6 +11,7 @@
 // own lines are rejoined with LF) and the last delimiter may end the file without a newline.
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -168,11 +169,14 @@ File<Id> read_generation(const std::string& path) {
     } else {
         std::istringstream fields(lines[0].substr(std::string("#decode_quality 2 ").size()));
         std::string pair;
-        int seen = 0;
+        unsigned seen = 0; // one bit for each field of the header: each must appear exactly once
         while (fields >> pair) {
             const std::size_t eq = pair.find('=');
             if (eq == std::string::npos) { detail::bad(path, 1, "`" + pair + "` is not key=value"); }
             const std::string key = pair.substr(0, eq), value = pair.substr(eq + 1);
+            const unsigned bit = key == "max_context" ? 1U : key == "prefill_chunk" ? 2U : key == "new_tokens" ? 4U : key == "temperature" ? 8U : 0U;
+            if (bit != 0U && (seen & bit) != 0U) { detail::bad(path, 1, "the header field `" + key + "` appears twice"); }
+            seen |= bit;
             if (key == "max_context") {
                 file.header.max_context = static_cast<std::uint32_t>(detail::whole_number(path, 1, value));
             } else if (key == "prefill_chunk") {
@@ -182,13 +186,14 @@ File<Id> read_generation(const std::string& path) {
             } else if (key == "temperature") {
                 std::size_t used = 0;
                 file.header.temperature = std::stod(value, &used);
-                if (used != value.size() || file.header.temperature < 0.0) { detail::bad(path, 1, "bad temperature `" + value + "`"); }
+                if (used != value.size() || !std::isfinite(file.header.temperature) || file.header.temperature < 0.0) {
+                    detail::bad(path, 1, "bad temperature `" + value + "`");
+                }
             } else {
                 detail::bad(path, 1, "unknown header field `" + key + "`");
             }
-            ++seen;
         }
-        if (seen != 4) { detail::bad(path, 1, "the header needs max_context, prefill_chunk, new_tokens and temperature"); }
+        if (seen != 15U) { detail::bad(path, 1, "the header needs max_context, prefill_chunk, new_tokens and temperature, each once"); }
     }
     for (std::size_t n = file.legacy ? 0 : 1; n < lines.size(); ++n) {
         const std::size_t number = n + 1;
@@ -220,6 +225,12 @@ File<Id> read_generation(const std::string& path) {
             const std::uint64_t id = detail::whole_number(path, number, fields[i]);
             if (id > 0x7fffffffULL) { detail::bad(path, number, "token id " + fields[i] + " is out of range"); }
             segment.generated.push_back(static_cast<Id>(id));
+        }
+        // The generator publishes a file only when every segment ended at its output limit: a row with fewer ids than
+        // the header's new_tokens was cut (a partial write or an edit), and would otherwise be scored as a short output.
+        if (!file.legacy && segment.generated.size() != file.header.new_tokens) {
+            detail::bad(path, number, "the row has " + std::to_string(segment.generated.size()) + " token ids, the header says new_tokens=" +
+                                          std::to_string(file.header.new_tokens));
         }
         file.segments.push_back(std::move(segment));
     }
