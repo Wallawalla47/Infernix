@@ -1,166 +1,18 @@
-#include "models/inkling2/program/prefix_cache.h"
+#include "runtime/prefix_cache/paged_cache.h"
 
 #include "core/device.h"
-#include "models/inkling2/program/test_taps.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
-namespace infernix::models::inkling2::testing {
-namespace {
-
-std::atomic<std::uint32_t> forced_stalls{0};
-std::atomic<std::uint64_t> rows_drafted{0};
-std::atomic<std::uint64_t> unequal_rounds{0}, empty_rows{0}, full_rows{0};
-std::atomic<bool> skewed{false};
-std::atomic<bool> host_readout{false};
-std::atomic<bool> copy_all{false};
-std::atomic<std::uint64_t> copy_round_count{0}, copy_wide_rejected{0}, copy_closed{0};
-std::atomic<std::uint32_t> copy_corrupt_every{0}, copy_wide_seen{0};
-std::atomic<bool> probe_trees{false};
-std::mutex probe_mutex;
-TreeProbe probe_counts; // probe_mutex
-std::atomic<std::uint64_t> captures_known{0};
-std::atomic<TreePolicy> trees_policy{TreePolicy::Cost};
-std::atomic<std::uint64_t> tree_round_count{0}, tree_side_wins{0}, tree_side_tokens{0}, shadow_full_syncs{0},
-    shadow_syncs{0};
-std::mutex ram_mutex;
-std::function<std::uint64_t()> ram_reader; // ram_mutex
-ContextObserver context_watcher;           // ram_mutex
-
-} // namespace
-
-void set_ram_available(std::function<std::uint64_t()> reader) {
-    const std::lock_guard<std::mutex> lock(ram_mutex);
-    ram_reader = std::move(reader);
-}
-
-std::function<std::uint64_t()> ram_available() {
-    const std::lock_guard<std::mutex> lock(ram_mutex);
-    return ram_reader;
-}
-
-void set_context_observer(ContextObserver observer) {
-    const std::lock_guard<std::mutex> lock(ram_mutex);
-    context_watcher = std::move(observer);
-}
-
-ContextObserver context_observer() {
-    const std::lock_guard<std::mutex> lock(ram_mutex);
-    return context_watcher;
-}
-
-void force_moe_stall(std::uint32_t rounds) noexcept { forced_stalls.store(rounds); }
-
-void count_rows_drafted(std::uint64_t rows) noexcept { rows_drafted.fetch_add(rows, std::memory_order_relaxed); }
-std::uint64_t rows_drafted_together() noexcept { return rows_drafted.load(std::memory_order_relaxed); }
-
-void count_dealing(std::span<const std::int32_t> drafts, std::int32_t steps) noexcept {
-    if (drafts.empty()) { return; }
-    const auto [lo, hi] = std::minmax_element(drafts.begin(), drafts.end());
-    if (*lo != *hi) { unequal_rounds.fetch_add(1, std::memory_order_relaxed); }
-    for (const std::int32_t d : drafts) {
-        if (d == 0) { empty_rows.fetch_add(1, std::memory_order_relaxed); }
-        if (d == steps) { full_rows.fetch_add(1, std::memory_order_relaxed); }
-    }
-}
-
-Dealing dealing() noexcept {
-    return {unequal_rounds.load(std::memory_order_relaxed), empty_rows.load(std::memory_order_relaxed),
-            full_rows.load(std::memory_order_relaxed)};
-}
-
-void set_skewed_dealing(bool on) noexcept { skewed.store(on, std::memory_order_relaxed); }
-bool skewed_dealing() noexcept { return skewed.load(std::memory_order_relaxed); }
-
-void set_host_prompt_readout(bool on) noexcept { host_readout.store(on, std::memory_order_relaxed); }
-bool host_prompt_readout() noexcept { return host_readout.load(std::memory_order_relaxed); }
-
-void set_copy_everything(bool on, std::uint32_t corrupt_every) noexcept {
-    copy_all.store(on, std::memory_order_relaxed);
-    copy_corrupt_every.store(on ? corrupt_every : 0U, std::memory_order_relaxed);
-}
-bool copy_everything() noexcept { return copy_all.load(std::memory_order_relaxed); }
-bool corrupt_copy() noexcept {
-    const std::uint32_t every = copy_corrupt_every.load(std::memory_order_relaxed);
-    return every != 0 && copy_wide_seen.fetch_add(1, std::memory_order_relaxed) % every == every - 1;
-}
-void count_copy_round(std::int32_t drafts, std::int32_t accepted, bool closed) noexcept {
-    copy_round_count.fetch_add(1, std::memory_order_relaxed);
-    if (drafts >= 8 && accepted == 0) { copy_wide_rejected.fetch_add(1, std::memory_order_relaxed); }
-    if (closed) { copy_closed.fetch_add(1, std::memory_order_relaxed); }
-}
-void set_tree_probe(bool on) noexcept { probe_trees.store(on, std::memory_order_relaxed); }
-bool tree_probe() noexcept { return probe_trees.load(std::memory_order_relaxed); }
-void count_copy_probe(std::int32_t at, std::int32_t source) noexcept {
-    const std::lock_guard<std::mutex> lock(probe_mutex);
-    TreeProbe& p = probe_counts;
-    ++p.copy_rejected;
-    ++p.copy_at[static_cast<std::size_t>(std::clamp(at, 0, 15))];
-    if (source >= 1) {
-        ++p.copy_side_hits;
-        ++p.copy_source[static_cast<std::size_t>(std::min(source, 4) - 1)];
-    }
-}
-void count_neural_probe(std::int32_t at, std::int32_t rank, bool least) noexcept {
-    const std::lock_guard<std::mutex> lock(probe_mutex);
-    TreeProbe& p = probe_counts;
-    ++p.neural_rejected;
-    ++p.neural_at[static_cast<std::size_t>(std::clamp(at, 0, 7))];
-    p.neural_candidate_hits += rank >= 0 ? 1U : 0U;
-    p.neural_rank[rank < 0 ? 5U : rank <= 2 ? static_cast<std::size_t>(rank) : rank <= 7 ? 3U : 4U] += 1;
-    p.neural_least += least ? 1U : 0U;
-    p.neural_least_top2 += least && rank >= 0 && rank <= 1 ? 1U : 0U;
-}
-TreeProbe tree_probes() noexcept {
-    const std::lock_guard<std::mutex> lock(probe_mutex);
-    return probe_counts;
-}
-CopyRounds copy_rounds() noexcept {
-    return {copy_round_count.load(std::memory_order_relaxed), copy_wide_rejected.load(std::memory_order_relaxed),
-            copy_closed.load(std::memory_order_relaxed)};
-}
-
-void set_tree_policy(TreePolicy policy) noexcept { trees_policy.store(policy, std::memory_order_relaxed); }
-TreePolicy tree_policy() noexcept { return trees_policy.load(std::memory_order_relaxed); }
-void count_tree_round(bool side, std::int32_t side_tokens) noexcept {
-    tree_round_count.fetch_add(1, std::memory_order_relaxed);
-    if (side) {
-        tree_side_wins.fetch_add(1, std::memory_order_relaxed);
-        tree_side_tokens.fetch_add(static_cast<std::uint64_t>(side_tokens), std::memory_order_relaxed);
-    }
-}
-void count_shadow_sync(bool full) noexcept {
-    shadow_syncs.fetch_add(1, std::memory_order_relaxed);
-    if (full) { shadow_full_syncs.fetch_add(1, std::memory_order_relaxed); }
-}
-TreeRounds tree_rounds() noexcept {
-    return {tree_round_count.load(std::memory_order_relaxed), tree_side_wins.load(std::memory_order_relaxed),
-            tree_side_tokens.load(std::memory_order_relaxed), shadow_full_syncs.load(std::memory_order_relaxed),
-            shadow_syncs.load(std::memory_order_relaxed)};
-}
-
-void record_known_captures(std::uint64_t count) noexcept { captures_known.store(count, std::memory_order_relaxed); }
-std::uint64_t known_captures() noexcept { return captures_known.load(std::memory_order_relaxed); }
-
-bool take_forced_stall() noexcept {
-    std::uint32_t left = forced_stalls.load();
-    while (left != 0 && !forced_stalls.compare_exchange_weak(left, left - 1U)) {}
-    return left != 0;
-}
-
-} // namespace infernix::models::inkling2::testing
-
-namespace infernix::models::inkling2::prefix {
+namespace infernix::runtime::paged_prefix {
 
 namespace pc = runtime::prefix_cache;
 
@@ -180,7 +32,7 @@ PrefixHostLayout plan_prefix_host_layout(const KVPageGeometry& pages, std::size_
     out.image_bytes = image_bytes;
     out.image_slabs = static_cast<std::uint32_t>((image_bytes + out.slab_bytes - 1U) / out.slab_bytes);
     const std::uint64_t slabs = host_bytes / out.slab_bytes;
-    if (slabs > pc::kNoId / 4U) { throw std::invalid_argument("Inkling 2 prefix cache: the Host tier is too large"); }
+    if (slabs > pc::kNoId / 4U) { throw std::invalid_argument("paged prefix cache: the Host tier is too large"); }
     out.slabs           = static_cast<std::uint32_t>(slabs);
     out.slabs_per_chunk = static_cast<std::uint32_t>(std::max<std::size_t>(1U, kHostChunkBytes / out.slab_bytes));
     return out;
@@ -188,30 +40,31 @@ PrefixHostLayout plan_prefix_host_layout(const KVPageGeometry& pages, std::size_
 
 PrefixCache::PrefixCache(const PrefixCacheConfig& config, DeviceKVPagePool& pool, const LaneImages& lanes,
                          std::uint64_t host_bytes, cudaStream_t compute)
-    : taps_(config.taps), pool_(&pool), lanes_(lanes),
+    : file_magic_(config.file_magic), taps_(config.taps), pool_(&pool), lanes_(lanes),
       host_(plan_prefix_host_layout(pool.geometry(), lanes.image_bytes(), std::max(host_bytes, config.host_ceiling_bytes))),
       compute_(compute) {
     // The slabs page-locked at the start; the rest of host_.slabs is growth room (--ram-resize auto).
     const auto locked = static_cast<std::uint32_t>(std::min<std::uint64_t>(host_bytes / std::max<std::size_t>(host_.slab_bytes, 1U),
                                                                            host_.slabs));
+    const auto label = std::string(config.model_name) + " prefix cache";
     if (locked == 0) {
         // Host-born snapshots are the only snapshot source: without a Host tier there is no cache.
-        throw std::invalid_argument("the Inkling 2 prefix cache needs a Host tier (--host-context-mib)");
+        throw std::invalid_argument("the " + label + " needs a Host tier (--host-context-mib)");
     }
     if (locked < host_.image_slabs + 2U) {
         const std::uint64_t mib =
             (static_cast<std::uint64_t>(host_.image_slabs + 2U) * host_.slab_bytes + (1U << 20U) - 1U) >> 20U;
-        throw std::invalid_argument("--host-context-mib is too small for the Inkling 2 prefix cache: one snapshot needs " +
+        throw std::invalid_argument("--host-context-mib is too small for the " + label + ": one snapshot needs " +
                                     std::to_string(mib) + " MiB");
     }
     // The SSD tier holds whole Host slabs (hybrid-prefix-cache-spec §5.7).
     const std::uint64_t ssd_slabs = config.ssd_bytes / host_.slab_bytes;
     if (config.ssd_bytes != 0 && ssd_slabs < host_.image_slabs + 2U) {
-        throw std::invalid_argument("--ssd-context-gib is too small for the Inkling 2 prefix cache: one snapshot needs " +
+        throw std::invalid_argument("--ssd-context-gib is too small for the " + label + ": one snapshot needs " +
                                     std::to_string(((host_.image_slabs + 2ULL) * host_.slab_bytes + (1ULL << 30U) - 1U) >> 30U) +
                                     " GiB");
     }
-    if (ssd_slabs > pc::kNoId / 4U) { throw std::invalid_argument("Inkling 2 prefix cache: the SSD tier is too large"); }
+    if (ssd_slabs > pc::kNoId / 4U) { throw std::invalid_argument("paged prefix cache: the SSD tier is too large"); }
     pc::PrefixIndexConfig index = config.index;
     index.max_nodes             = config.kv_pages + host_.slabs + static_cast<std::uint32_t>(ssd_slabs) + 1U;
     index.max_snapshots         = (host_.slabs + static_cast<std::uint32_t>(ssd_slabs)) / host_.image_slabs + 1U;
@@ -222,7 +75,7 @@ PrefixCache::PrefixCache(const PrefixCacheConfig& config, DeviceKVPagePool& pool
     index.block_bytes           = host_.page.page_stride;
     index.image_bytes           = host_.image_bytes;
     index.host_blocks           = true;
-    store_ = pc::HostSlabStore(host_.slab_bytes, host_.slabs, locked, kHostChunkBytes, "Inkling 2 prefix cache Host tier");
+    store_ = pc::HostSlabStore(host_.slab_bytes, host_.slabs, locked, kHostChunkBytes, "paged prefix cache Host tier");
     store_.set_floor_chunks((host_.image_slabs + 2U + host_.slabs_per_chunk - 1U) / host_.slabs_per_chunk);
     try {
         CUDA_CHECK(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
@@ -277,7 +130,7 @@ std::uint32_t PrefixCache::allocate_block_id(DeviceKVPageLease&& lease) {
         blocks_[id].emplace(std::move(lease));
         return id;
     }
-    if (blocks_.size() >= pc::kNoId - 1U) { throw std::overflow_error("Inkling 2 prefix cache block ids exhausted"); }
+    if (blocks_.size() >= pc::kNoId - 1U) { throw std::overflow_error("paged prefix cache block ids exhausted"); }
     // Every id can go back to free_blocks_ without allocating: release_device_block is noexcept, and runs where host
     // memory may be short (a withdrawal or eviction, RX-1062).
     if (free_blocks_.capacity() < blocks_.size() + 1U) {
@@ -289,7 +142,7 @@ std::uint32_t PrefixCache::allocate_block_id(DeviceKVPageLease&& lease) {
 
 DeviceKVPageHandle PrefixCache::page(std::uint32_t device_id) const {
     if (device_id >= blocks_.size() || !blocks_[device_id]) {
-        throw std::logic_error("Inkling 2 prefix cache block id is not registered");
+        throw std::logic_error("paged prefix cache block id is not registered");
     }
     return blocks_[device_id]->handle();
 }
@@ -344,7 +197,7 @@ void PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> 
 
 pc::InsertResult PrefixCache::insert_block(pc::NodeRef parent, std::uint64_t lookup_hash, std::span<const TokenId> tokens,
                                            std::uint64_t extra, DeviceKVPageLease& lease) {
-    if (!lease.valid()) { throw std::invalid_argument("Inkling 2 prefix cache: a block needs its page"); }
+    if (!lease.valid()) { throw std::invalid_argument("paged prefix cache: a block needs its page"); }
     const std::uint32_t id = allocate_block_id(std::move(lease));
     pc::InsertResult result;
     try {
@@ -374,7 +227,7 @@ pc::InsertResult PrefixCache::insert_block(pc::NodeRef parent, std::uint64_t loo
 bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const pc::NodeRef> path, cudaStream_t producer) {
     const bool tail = !capture.tail.empty();
     if (tail != capture.tail_page.has_value() || capture.tail.size() >= pc::kBlockTokens) {
-        throw std::invalid_argument("Inkling 2 prefix cache: a capture's tail does not match its page");
+        throw std::invalid_argument("paged prefix cache: a capture's tail does not match its page");
     }
     if (ssd_) {
         // The image, its tail and the path's blocks with no Host copy yet (write_blocks below): an image several times
@@ -635,7 +488,7 @@ void PrefixCache::forget_capture(std::uint64_t id) noexcept {
 // ---- restores --------------------------------------------------------------------------------------
 
 void PrefixCache::open_restore(cudaStream_t producer) {
-    if (restore_.open) { throw std::logic_error("Inkling 2 prefix cache: a restore is already open"); }
+    if (restore_.open) { throw std::logic_error("paged prefix cache: a restore is already open"); }
     restore_          = RestoreBatch{};
     restore_.open     = true;
     restore_.ticket   = RestoreTicket{next_ticket_++};
@@ -646,10 +499,10 @@ void PrefixCache::open_restore(cudaStream_t producer) {
 }
 
 void PrefixCache::restore_block(pc::NodeRef node, DeviceKVPageLease&& destination) {
-    if (!restore_.open) { throw std::logic_error("Inkling 2 prefix cache: no restore is open"); }
+    if (!restore_.open) { throw std::logic_error("paged prefix cache: no restore is open"); }
     const pc::NodeView view = index_->node(node);
     if (view.host != pc::CopyState::Resident || view.device != pc::CopyState::Absent) {
-        throw std::logic_error("Inkling 2 prefix cache: a restored block is not Host-only");
+        throw std::logic_error("paged prefix cache: a restored block is not Host-only");
     }
     pc::reserve_for_push(restore_.pins);
     pc::reserve_for_push(restore_.nodes);
@@ -665,10 +518,10 @@ void PrefixCache::restore_block(pc::NodeRef node, DeviceKVPageLease&& destinatio
 }
 
 void PrefixCache::restore_tail_page(pc::SnapshotRef snapshot, DeviceKVPageHandle destination) {
-    if (!restore_.open) { throw std::logic_error("Inkling 2 prefix cache: no restore is open"); }
+    if (!restore_.open) { throw std::logic_error("paged prefix cache: no restore is open"); }
     const pc::SnapshotView view = index_->snapshot(snapshot);
     if (view.host != pc::CopyState::Resident || view.tail_len == 0) {
-        throw std::logic_error("Inkling 2 prefix cache: a restored tail has no Host copy");
+        throw std::logic_error("paged prefix cache: a restored tail has no Host copy");
     }
     pc::reserve_for_push(restore_.snapshot_pins);
     pc::reserve_for_push(restore_.pages);
@@ -680,9 +533,9 @@ void PrefixCache::restore_tail_page(pc::SnapshotRef snapshot, DeviceKVPageHandle
 }
 
 void PrefixCache::restore_image(pc::SnapshotRef snapshot, std::uint32_t lane) {
-    if (!restore_.open || restore_.image) { throw std::logic_error("Inkling 2 prefix cache: an image restore is not open"); }
+    if (!restore_.open || restore_.image) { throw std::logic_error("paged prefix cache: an image restore is not open"); }
     const pc::SnapshotView view = index_->snapshot(snapshot);
-    if (view.host != pc::CopyState::Resident) { throw std::logic_error("Inkling 2 prefix cache: a restored image is not on the Host"); }
+    if (view.host != pc::CopyState::Resident) { throw std::logic_error("paged prefix cache: a restored image is not on the Host"); }
     pc::reserve_for_push(restore_.snapshot_pins);
     index_->pin_snapshot(snapshot);
     restore_.snapshot_pins.push_back(snapshot);
@@ -692,7 +545,7 @@ void PrefixCache::restore_image(pc::SnapshotRef snapshot, std::uint32_t lane) {
 }
 
 RestoreTicket PrefixCache::submit_restore() {
-    if (!restore_.open) { throw std::logic_error("Inkling 2 prefix cache: no restore is open"); }
+    if (!restore_.open) { throw std::logic_error("paged prefix cache: no restore is open"); }
     if (!restore_.pages.empty()) {
         std::vector<const std::byte*> records;
         std::vector<std::uint32_t> groups;
@@ -791,8 +644,6 @@ pc::HostSlabStore::Progress PrefixCache::step_host_resize(HostMemoryWorker& work
 
 namespace {
 
-constexpr std::array<char, 8> kMagic = {'N', 'I', 'N', 'F', 'I', 'K', '2', 'C'};
-
 template <class T>
 void append(std::vector<std::byte>& out, const T& value) {
     const auto* bytes = reinterpret_cast<const std::byte*>(&value);
@@ -804,7 +655,7 @@ void append(std::vector<std::byte>& out, const T& value) {
 pc::PersistBinding PrefixCache::persist_binding() {
     // The geometry a file must match byte for byte: the slab and page record, and the image's parts.
     pc::PersistBinding binding;
-    binding.magic = kMagic;
+    binding.magic = file_magic_;
     append(binding.geometry, static_cast<std::uint64_t>(host_.slab_bytes));
     append(binding.geometry, static_cast<std::uint64_t>(host_.image_bytes));
     append(binding.geometry, static_cast<std::uint64_t>(host_.page.page_stride));
@@ -822,7 +673,7 @@ pc::PersistBinding PrefixCache::persist_binding() {
 pc::PersistResult PrefixCache::save(const std::filesystem::path& path, std::string_view fingerprint,
                                     const CancellationView& abandoned, std::vector<std::byte> extra) {
     if (!captures_.empty() || !writes_.empty() || restore_.open || !landing_.empty()) {
-        throw std::logic_error("Inkling 2 prefix cache save requires idle transfers");
+        throw std::logic_error("paged prefix cache save requires idle transfers");
     }
     // A kept SSD tier's copies are named by the file: every transfer lands before (the file then makes them durable).
     if (ssd_ && ssd_->kept()) { ssd_->drain(*index_); }
@@ -835,7 +686,7 @@ pc::PersistResult PrefixCache::load(const std::filesystem::path& path, std::stri
                                     const StartupObserver& observer,
                                     std::function<void(std::span<const std::byte>)> take_extra) {
     if (index_->stats().nodes != 0 || index_->stats().snapshots != 0) {
-        throw std::logic_error("Inkling 2 prefix cache load requires an empty cache");
+        throw std::logic_error("paged prefix cache load requires an empty cache");
     }
     pc::PersistBinding binding = persist_binding();
     binding.take_extra         = std::move(take_extra);
@@ -858,4 +709,4 @@ void PrefixCache::release_device_block(std::uint32_t device_id) noexcept {
     free_blocks_.push_back(device_id);
 }
 
-} // namespace infernix::models::inkling2::prefix
+} // namespace infernix::runtime::paged_prefix

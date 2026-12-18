@@ -27,7 +27,7 @@
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/lossless.h"
 #include "models/inkling2/execution/vision.h"
-#include "models/inkling2/program/prefix_cache.h"
+#include "runtime/prefix_cache/paged_cache.h"
 #include "models/inkling2/program/test_taps.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
@@ -506,7 +506,7 @@ struct Lane {
         std::optional<runtime::prefix_cache::SnapshotRef> resume;
         std::vector<runtime::prefix_cache::NodeRef> published;
         std::vector<std::uint64_t> captures;
-        std::optional<prefix::RestoreTicket> restore;
+        std::optional<runtime::paged_prefix::RestoreTicket> restore;
         std::uint64_t capture = 0;
         bool withdraw = false;
         std::uint64_t saves = 0; // the cache file's saves at the binding (prefix_saves_)
@@ -2075,7 +2075,7 @@ private:
     DeviceBuffer tree_rings_, dspark_rings_, lane_ids_;
     std::int32_t tree_ring_count_ = 0, tree_largest_ring_ = 0, dspark_ring_count_ = 0, dspark_largest_ring_ = 0;
     // The prefix cache (ProgramOptions::prefix_cache): destroyed before the pool its blocks' leases return to.
-    std::unique_ptr<prefix::PrefixCache> prefix_;
+    std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t capture_ids_ = 0;
     bool prefix_failed_        = false; // clear_failed_prefix
     bool prefix_ssd_wait_      = false; // a quote is reading its source from the SSD tier (hybrid_source_pending)

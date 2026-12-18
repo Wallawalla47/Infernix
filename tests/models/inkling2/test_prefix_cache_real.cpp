@@ -1,4 +1,4 @@
-// Inkling 2's prefix cache on a real artifact (src/models/inkling2/program/prefix_cache.h): the cache publishes only
+// Inkling 2's prefix cache on a real artifact (src/runtime/prefix_cache/paged_cache.h): the cache publishes only
 // prompt-computed state, and the prompt route gives the same bits whatever its chunks, so a request resumed from a
 // snapshot must give a cold run's output bit for bit (tests/models/resume_cold_probe.h: the tokens, and every
 // teacher-forced log-probability of the cold run's tokens, resumed and cold).

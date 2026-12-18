@@ -1,14 +1,13 @@
 #pragma once
 
-// Physical binding of the generic prefix index (runtime/prefix_cache) to Inkling 2's full-visit page pool, lane state
-// images and pinned Host slab pool (design docs/maintainer/inkling2_mini-design.md §7.4; the hybrid prefix cache spec,
-// docs/maintainer/hybrid-prefix-cache-spec.md). The index decides; this class holds what its opaque ids name and moves
-// the bytes its decisions imply. It follows Qwen3.8-Flash-Next's binding (models/qwen4/program/prefix):
+// Bind the generic prefix index to one paged KV pool and a model's lane image parts.
+// The index owns admission and eviction. The model declares the page geometry,
+// the image parts and the persisted file identity.
 //
 // - A block id owns one Device page lease: a cached full block, or a snapshot's Device tail. Lanes map cached pages
 //   into their block-table rows without a lease of their own; the index's path pins keep a mapped page's node (and so
 //   its lease) alive while any lane maps it.
-// - Snapshots are Host-born: a lane's state image (its window and conv rings, contiguous) and, when the frontier is not
+// - Snapshots are Host-born: a lane's state image (a series of contiguous parts) and, when the frontier is not
 //   a page boundary, its partial page are copied straight to reserved Host slabs on the transfer stream, then
 //   published when the copy lands (poll). There are no Device snapshot slots.
 // - Host writes run on the transfer stream after a producer event; a restore runs on the restore stream after the
@@ -28,11 +27,13 @@
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string_view>
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -41,7 +42,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace infernix::models::inkling2::prefix {
+namespace infernix::runtime::paged_prefix {
 
 struct PrefixCacheCounters {
     std::uint64_t admissions          = 0;
@@ -61,7 +62,7 @@ struct PrefixCacheCounters {
 };
 
 // The lanes' state images, each the concatenation of its parts: part p of lane l is `bytes` at device + l * lane_stride
-// (the target's state image; with DSpark the drafter's sliding rings).
+// and includes any backend state needed to resume.
 struct LaneImagePart {
     std::byte* device       = nullptr;
     std::size_t lane_stride = 0;
@@ -76,7 +77,7 @@ struct LaneImages {
     }
 };
 
-// Geometry of the Host tier: one slab holds one page record (every full visit's planes), 4 KiB aligned; an image spans
+// Geometry of the Host tier: one slab holds one page record (every plane), 4 KiB aligned; an image spans
 // image_slabs slabs and a snapshot tail one more.
 struct PrefixHostLayout {
     HostKVPageLayout page;
@@ -91,6 +92,8 @@ struct PrefixHostLayout {
                                                        std::uint64_t host_bytes);
 
 struct PrefixCacheConfig {
+    std::string_view model_name;
+    std::array<char, 8> file_magic{};
     runtime::prefix_cache::PrefixIndexConfig index; // capacities filled by the cache from the layouts
     runtime::prefix_cache::TapPlannerConfig taps;
     std::uint32_t kv_pages = 0; // Device pages of the pool
@@ -296,6 +299,7 @@ private:
     void make_lossless_room(std::uint64_t slabs);
     void service_ssd();
 
+    std::array<char, 8> file_magic_;
     runtime::prefix_cache::TapPlannerConfig taps_;
     DeviceKVPagePool* pool_ = nullptr;
     LaneImages lanes_;
@@ -320,4 +324,4 @@ private:
     std::optional<runtime::prefix_cache::PrefixCacheIndex> index_;
 };
 
-} // namespace infernix::models::inkling2::prefix
+} // namespace infernix::runtime::paged_prefix

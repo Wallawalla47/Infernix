@@ -434,7 +434,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     if (options.prefill_chunk == 0) { options.prefill_chunk = models::inkling2::kDefaultPrefillChunk; }
     refuse(options.prefill_chunk > static_cast<std::uint32_t>(models::inkling2::kMaxPrefillChunk),
            "prefill chunks are at most 8191 columns");
-    // The prefix cache (models/inkling2/program/prefix_cache.h): generation only, its snapshots born in the Host tier.
+    // The prefix cache (runtime/prefix_cache/paged_cache.h): generation only, its snapshots born in the Host tier.
     // What it does not have is refused on every purpose.
     ContextCacheOptions& cache = options.context_cache;
     {

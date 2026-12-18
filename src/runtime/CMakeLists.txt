@@ -5,6 +5,7 @@ add_library(infernix_runtime_support STATIC
   engine/public_types.cpp
   prefix_cache/block_hash.cpp
   prefix_cache/host_slab_store.cpp
+  prefix_cache/paged_cache.cpp
   prefix_cache/persist_file.cpp
   prefix_cache/prefix_index.cpp
   prefix_cache/prefix_index_host.cpp

@@ -43,5 +43,5 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/rows_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/tree_program.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/prefix_cache.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/test_taps.cpp"
 )
