@@ -3525,6 +3525,12 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Claimed (2026-12-18, Codex)** — Extend the target graph to
+  include the proposal chain. Pack all draft positions and slots with
+  the target page call. Retain the matched eager control. Compare
+  against the measured target-only graphs, checking exact IDs, live
+  prefix lengths and acceptance, including the first sparse decision.
+
 - **Claimed (2026-12-18, Codex)** — Explicit multi-lane MTP.
   Batch proposal steps and trunk verification across up to eight
   rows. Mirror physical KV leases for draft history, keep counts
