@@ -61,8 +61,12 @@ bool starts_with_ignore_case(std::string_view text, std::string_view prefix) {
     return true;
 }
 
+// The decoding passes over an inline payload poll the request's control every this many characters (RX-760): a large
+// attachment whose client has gone must not keep a worker through its whole decode.
+constexpr std::size_t kInlinePollMask = (1ULL << 20) - 1;
+
 // One round of RFC 3986 percent-decoding (a literal '+' stays '+').
-std::string percent_decode(std::string_view text) {
+std::string percent_decode(std::string_view text, const Policy& policy) {
     std::string out;
     out.reserve(text.size());
     const auto hex = [](char c) {
@@ -72,6 +76,7 @@ std::string percent_decode(std::string_view text) {
         return -1;
     };
     for (std::size_t i = 0; i < text.size(); ++i) {
+        if ((i & kInlinePollMask) == 0 && i != 0) { check_control(policy); }
         if (text[i] != '%') {
             out += text[i];
             continue;
@@ -86,7 +91,7 @@ std::string percent_decode(std::string_view text) {
     return out;
 }
 
-std::vector<std::uint8_t> decode_base64(std::string_view text) {
+std::vector<std::uint8_t> decode_base64(std::string_view text, const Policy& policy) {
     static constexpr std::array<std::int8_t, 256> table = [] {
         std::array<std::int8_t, 256> out{};
         out.fill(-1);
@@ -107,7 +112,9 @@ std::vector<std::uint8_t> decode_base64(std::string_view text) {
     std::uint32_t bits = 0;
     int count          = 0;
     bool padded        = false;
+    std::size_t visited = 0;
     for (const unsigned char c : text) {
+        if ((++visited & kInlinePollMask) == 0) { check_control(policy); }
         if (c == '=') {
             padded = true;
             continue;
@@ -506,16 +513,21 @@ std::vector<std::uint8_t> acquire_bytes(const Source& source, const Policy& poli
         std::string unescaped;
         std::string_view payload = std::string_view(source.value).substr(comma + 1);
         if (payload.find('%') != std::string_view::npos) {
-            unescaped = percent_decode(payload);
+            unescaped = percent_decode(payload, policy);
             payload   = unescaped;
         }
-        const auto significant = static_cast<std::size_t>(std::count_if(payload.begin(), payload.end(), [](char c) {
-            return c != ' ' && c != '\n' && c != '\r' && c != '\t' && c != '=';
-        }));
+        std::size_t significant = 0;
+        for (std::size_t begin = 0; begin < payload.size(); begin += kInlinePollMask + 1) {
+            check_control(policy);
+            const std::string_view slice = payload.substr(begin, kInlinePollMask + 1);
+            significant += static_cast<std::size_t>(std::count_if(slice.begin(), slice.end(), [](char c) {
+                return c != ' ' && c != '\n' && c != '\r' && c != '\t' && c != '=';
+            }));
+        }
         if (significant > (policy.max_bytes / 3 + 1) * 4) {
             throw Error(ErrorKind::BudgetExceeded, "media data exceeds byte limit");
         }
-        std::vector<std::uint8_t> bytes = decode_base64(payload);
+        std::vector<std::uint8_t> bytes = decode_base64(payload, policy);
         check_control(policy);
         if (bytes.size() > policy.max_bytes) {
             throw Error(ErrorKind::BudgetExceeded, "media data exceeds byte limit");

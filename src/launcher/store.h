@@ -163,6 +163,11 @@ private:
 
 [[nodiscard]] Json settings_to_json(const Settings& settings);
 
+// Whether a settings change can change how a model loads or whether it can (the server program and its port, the
+// model folders, the load limits): only then may a load that failed be tried again at once. A preference such as the
+// theme, a key name or a log folder leaves a failed model held off.
+[[nodiscard]] bool load_settings_changed(const Settings& before, const Settings& after);
+
 // The Hugging Face token downloads use and where it came from: the saved setting ("settings"), then
 // HF_TOKEN / HUGGING_FACE_HUB_TOKEN ("environment"), then the login file under HF_HOME or
 // ~/.cache/huggingface ("login"); both empty when there is none.

@@ -32,15 +32,17 @@ class FakeClock:
         self.now += seconds
 
 
-def stream(first: float | None, *, done: bool = True, prompt: int | None = 20000, cached: int | None = 0):
-    return idle_gap_ttft.StreamResult(first=first, total=1.0, done=done, prompt_tokens=prompt, cached_tokens=cached)
+def stream(first: float | None, *, done: bool = True, prompt: int | None = 20000, cached: int | None = 0,
+           finish: str | None = "length", error: str | None = None):
+    return idle_gap_ttft.StreamResult(first=first, total=1.0, done=done, prompt_tokens=prompt, cached_tokens=cached,
+                                      finish_reason=finish, error=error)
 
 
 def run_pairs(tmp_path: Path, monkeypatch, replies: list, gaps: str, probe_seconds: float = 0.0,
-              code: int = 0, **extra) -> list[dict]:
+              code: int = 0, corpus_text: str = "word " * 20000, **extra) -> list[dict]:
     clock = FakeClock()
     corpus = tmp_path / "corpus.txt"
-    corpus.write_text("word " * 20000, encoding="utf-8")
+    corpus.write_text(corpus_text, encoding="utf-8")
     out = tmp_path / "arm.jsonl"
     replies = list(replies)
     monkeypatch.setattr(idle_gap_ttft, "time", clock)
@@ -168,6 +170,56 @@ def test_done_counts_only_after_its_frame_is_terminated(monkeypatch) -> None:
     complete = read(b"data: [DONE]\n\n")
     assert complete.done is True and complete.first is not None
     assert (complete.prompt_tokens, complete.cached_tokens) == (9, 4)
+
+
+def test_an_empty_log_is_not_a_successful_summary(tmp_path, capsys) -> None:
+    """RX-766."""
+    for text in ("", "  \n\n"):
+        empty = tmp_path / "empty.jsonl"
+        empty.write_text(text, encoding="utf-8")
+        assert idle_gap_ttft.summary([str(empty)]) == 1
+    assert "no rows" in capsys.readouterr().out
+
+
+def test_a_rewritten_corpus_of_the_same_size_is_another_experiment(tmp_path, monkeypatch) -> None:
+    """RX-767: same name, same size, other bytes."""
+    run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0")
+    with pytest.raises(SystemExit, match="another experiment"):
+        run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0", append=True, corpus_text="pord " * 20000)
+
+
+def test_a_gap_the_probe_stretched_is_summarized_apart(tmp_path, monkeypatch, capsys) -> None:
+    """RX-807: a 3 s gap whose probe took 2 s measured 4.7 s of idle time."""
+    run_pairs(tmp_path, monkeypatch, good_pair() * 2, "3", probe_seconds=2.0)
+    capsys.readouterr()
+    idle_gap_ttft.summary([str(tmp_path / "arm.jsonl")])
+    printed = capsys.readouterr().out
+    assert any(line.split()[1:2] == ["3+"] and "idle 4.7 s" in line for line in printed.splitlines())
+
+
+def test_an_error_event_or_a_failed_finish_is_not_a_completed_sample(tmp_path, monkeypatch) -> None:
+    """RX-808: a [DONE] and usage are not enough; the choice must have ended as intended."""
+    bad_follows = (stream(0.05, cached=900, finish="content_filter"), stream(0.05, cached=900, finish=None),
+                   stream(0.05, cached=900, error="engine failed"))
+    for index, bad in enumerate(bad_follows):
+        folder = tmp_path / f"case{index}"
+        folder.mkdir()
+        rows = run_pairs(folder, monkeypatch, [stream(0.5, prompt=1000), bad] * 2, "0", code=1)
+        assert rows[0]["ttft2"] is None and "continuation" in rows[0]["rejected"]
+
+
+def test_error_and_finish_are_read_from_the_stream(monkeypatch) -> None:
+    content = b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
+    finish = b'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}\n\n'
+    failure = b'data: {"error": {"message": "boom"}}\n\n'
+    monkeypatch.setattr(idle_gap_ttft.urllib.request, "urlopen",
+                        lambda *_a, **_k: FakeSse([content, finish + b"data: [DONE]\n\n"]))
+    ok = idle_gap_ttft.post_stream("http://x", {})
+    assert ok.finish_reason == "length" and ok.error is None
+    monkeypatch.setattr(idle_gap_ttft.urllib.request, "urlopen",
+                        lambda *_a, **_k: FakeSse([content, failure + b"data: [DONE]\n\n"]))
+    failed = idle_gap_ttft.post_stream("http://x", {})
+    assert failed.error == "boom" and failed.finish_reason is None
 
 
 def test_gpu_state_reads_the_serving_gpu_among_several(monkeypatch) -> None:

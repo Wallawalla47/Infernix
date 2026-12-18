@@ -97,7 +97,8 @@ void run_openai_response(GenerationBackend& service, const OpenAIResponsesCreate
         const HostedSearchId& hosted_search_id;
         const bool hosted;
         const std::string& search_name;
-        std::vector<std::string> call_ids;                               // the current generation's, by call
+        const std::function<bool()>& client_gone; // the client left, even after the Engine committed a normal outcome
+        std::vector<std::string> call_ids;                             // the current generation's, by call
         std::vector<std::optional<OpenAIToolSearchExecution>> searches; // likewise
 
         ServerRoundCalls calls(const GenerationOutcome& outcome) {
@@ -109,8 +110,9 @@ void run_openai_response(GenerationBackend& service, const OpenAIResponsesCreate
             for (std::size_t index = 0; index < count; ++index) {
                 const infernix::GeneratedToolCall& call = outcome.tool_calls[index];
                 out.calls[index] = ToolCall{.name = call.name, .arguments_json = call.arguments_json};
+                // A cancelled generation, or a client that has left, runs no search for nobody (RX-1384).
                 if (!hosted || call.name != search_name ||
-                    outcome.finish_reason == infernix::FinishReason::Cancelled) {
+                    outcome.finish_reason == infernix::FinishReason::Cancelled || client_gone()) {
                     out.client_calls = true;
                     continue;
                 }
@@ -146,12 +148,16 @@ void run_openai_response(GenerationBackend& service, const OpenAIResponsesCreate
         }
     };
     const std::string search_name(kToolSearchFunctionName);
+    const std::function<bool()> client_gone = [&] {
+        return (is_cancelled && is_cancelled()) || (sink != nullptr && sink->is_cancelled && sink->is_cancelled());
+    };
     Protocol protocol{.request          = request,
                       .state            = state,
                       .on_round         = on_round,
                       .hosted_search_id = hosted_search_id,
                       .hosted           = request.prompt.tool_search && request.prompt.tool_search->server,
-                      .search_name      = search_name};
+                      .search_name      = search_name,
+                      .client_gone      = client_gone};
     run_server_tool_rounds(service, prepared, sink, is_cancelled, prepare_next, state.continuation, state.rounds,
                            std::span(&search_name, 1), protocol);
 }
@@ -389,6 +395,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             openai_responses_store_.check_input_capacity(resolved.parent, request.prompt.input_turns,
                                                          request.prompt.input_items);
         }
+        // The continuation is accepted: its parent is the most recently used response now (RX-764).
+        if (request.prompt.previous_response_id) { (void)openai_responses_store_.get(*request.prompt.previous_response_id); }
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));
         return;
@@ -473,6 +481,9 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
 
     if (!request.stream) {
         const std::function<bool()> cancelled = [&req] { return client_disconnected(req); };
+        // The sampling the Response reports is the first generation's, as the stream's (its created event is built
+        // before any later round exists); a hosted continuation replaces `prepared` (RX-1217).
+        const OpenAIResponsesRuntimeValues first_runtime = runtime_values(prepared);
         try {
             run_openai_response(*service_, request, rounds, prepared, nullptr, cancelled,
                                 continuation_preparer(cancelled), {},
@@ -490,10 +501,17 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         }
         const GenerationOutcome outcome = rounds.totals();
         lifecycle->done(settled_outcome(outcome, rounds.finish));
+        // A response cut by the server's own stop is the server's 503, not a 200 whose body says cancelled (as
+        // Anthropic's); a client that left is answered as before (RX-732).
+        if (outcome.finish_reason == infernix::FinishReason::Cancelled && stop_requested_.load()) {
+            write_openai_error(res, responses_error(server_stopping_error()));
+            return;
+        }
 
         std::optional<BuiltOpenAIResponse> response;
         try {
-            const OpenAIResponsesRuntimeValues runtime = runtime_values(prepared, &outcome);
+            OpenAIResponsesRuntimeValues runtime = first_runtime;
+            runtime.cached_input_tokens          = static_cast<int>(outcome.reused_prompt_tokens);
             const std::vector<OpenAIResponsesRound> all = rounds.all();
             response.emplace(make_openai_response_object(id, created, request, runtime, all,
                                                          outcome, rounds.finish));
@@ -636,6 +654,11 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 const GenerationOutcome outcome = stream->rounds.totals();
                 if (!record_stream_generation(*lifecycle, settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
                                               stop_requested_.load())) {
+                    // The server's own stop is owed the client as an error event (RX-732).
+                    if (cancelled_by_server_stop(settled_outcome(outcome, stream->rounds.finish), stream->cancelled,
+                                                 stop_requested_.load())) {
+                        return send_failed(responses_error(server_stopping_error()));
+                    }
                     return false;
                 }
                 std::optional<OpenAIResponsesStreamFinish> finished;

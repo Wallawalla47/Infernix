@@ -135,6 +135,26 @@ export function sameEnv(a: readonly EnvVar[], b: readonly EnvVar[]): boolean {
   return a.every((row, index) => row.name === b[index].name && row.value === b[index].value);
 }
 
+/** The edits of a configuration form (the fields a save sends). */
+export interface ConfigDraft {
+  listed: boolean;
+  args: string[];
+  env: EnvVar[];
+  idle: number | null;
+}
+
+/** Moves the edits made while a save ran onto the copy the launcher answered: a field the user did not touch since
+ * `submitted` was sent takes the saved value (which may include another tab's later change to it), a field they did
+ * touch keeps their edit. */
+export function rebaseDraft(current: ConfigDraft, submitted: ConfigDraft, saved: ConfigDraft): ConfigDraft {
+  return {
+    listed: current.listed === submitted.listed ? saved.listed : current.listed,
+    args: current.args.length === submitted.args.length && current.args.every((arg, i) => arg === submitted.args[i]) ? saved.args : current.args,
+    env: sameEnv(current.env, submitted.env) ? saved.env : current.env,
+    idle: current.idle === submitted.idle ? saved.idle : current.idle,
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // What a running server holds
 

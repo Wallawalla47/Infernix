@@ -386,6 +386,13 @@ int run(const Options& o) {
         {"strata_order", kStrata},
         {"strata_emit_counts", strata},
         {"totals", final_totals}};
+    // The manifest of an earlier run describes the counts being replaced: it goes first, so a failure between the two
+    // writes leaves counts with no manifest (an incomplete run), never new counts under the old totals.
+    {
+        std::error_code removed;
+        fs::remove(with_suffix(o.output, ".manifest.json"), removed);
+        if (removed) { throw std::runtime_error("cannot remove the earlier " + with_suffix(o.output, ".manifest.json").string() + ": " + removed.message()); }
+    }
     bench_io::write_file_atomic(with_suffix(o.output, ".counts.i64"), counts.data(), counts.size() * sizeof(std::int64_t));
     const std::string text = manifest.dump(1);
     bench_io::write_file_atomic(with_suffix(o.output, ".manifest.json"), text.data(), text.size());

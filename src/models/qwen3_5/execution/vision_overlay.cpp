@@ -26,7 +26,10 @@ using OverlayClock = std::chrono::steady_clock;
 std::vector<PinnedVisionResult>
 encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                      const qwen3_5::PreparedPromptData& prompt, const detail::VisionPrefillPlan& plan,
-                     std::size_t first_item, VisionOverlayWindowStats* stats, VisionWindowSource* window) {
+                     std::size_t first_item, VisionOverlayWindowStats* stats, VisionWindowSource* window,
+                     runtime::CancellationFlagView cancellation) {
+    // Before anything is evicted, lent or queued: a request cancelled meanwhile costs nothing here.
+    if (cancellation.requested()) { throw runtime::BindingCancelled(); }
     const Model& model = parameters.model;
     if (!model.weights().vision) {
         throw std::logic_error("overlay window requires vision weights");
@@ -130,6 +133,14 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
             Tensor output = VisionContext::bind_output(lease_span, window_plan,
                                                        control.merged_count);
 
+            if (index != first_control && cancellation.requested()) {
+                // Between two items every stage of the earlier one is queued, which is the state at the batch's end:
+                // end it as that does (the streamed uploads finished, the copies landed), so the window is given back
+                // with nothing in flight, then leave (RX-1077).
+                stream.finish(device.stream);
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                throw runtime::BindingCancelled();
+            }
             if (index != first_control) { stream.reset(device.stream); }
             context.encode(VisionItemView{payload->data(), &control}, output, lease_span,
                            window_plan, &stream);

@@ -116,6 +116,12 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     const Json gpu   = plan.value("gpu", Json::object());
     const Json vram  = plan.value("vram", Json::object());
     const Json ram   = plan.value("ram", Json::object());
+    // An elastic KV pool's "KV cache" part is what the start maps (kv_mapped_bytes), so the parts add up to the planned
+    // total; kv_bytes is the ceiling it can grow to by borrowing from the expert cache (RX-845).
+    Json vram_parts = vram;
+    if (vram.is_object() && vram.contains("kv_mapped_bytes") && vram["kv_mapped_bytes"].is_number()) {
+        vram_parts["kv_bytes"] = vram["kv_mapped_bytes"];
+    }
     const auto parts = [&](const Json& source, std::initializer_list<std::pair<const char*, const char*>> names) {
         Json list = Json::array();
         for (const auto& [key, label] : names) {
@@ -127,7 +133,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
         out["vram"] = {{"total", bytes(gpu, "total_bytes")},
                        {"available", bytes(gpu, "free_bytes")},
                        {"planned", bytes(vram, "planned_bytes")},
-                       {"parts", parts(vram, {{"weights_bytes", "Weights"},
+                       {"parts", parts(vram_parts, {{"weights_bytes", "Weights"},
                                               {"draft_screen_bytes", "Draft screen"},
                                               {"dspine_head_write_bytes", "Drafter head writes"},
                                               {"adapter_bytes", "Adapters"},
@@ -349,15 +355,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
         argv.push_back(path_utf8(*cache));
     }
     argv.insert(argv.end(), managed.begin(), managed.end());
-    std::string command_line;
-    for (const auto& [name, value] : env) {
-#ifdef _WIN32
-        command_line += "set \"" + name + "=" + value + "\" && ";
-#else
-        command_line += name + "=" + shell_quote(value) + " ";
-#endif
-    }
-    command_line += command_line_for_display(argv);
+    const std::string command_line = runnable_command_line(env, argv);
     return {{"executable", path_utf8(serve_executable())},
             {"argv", argv},
             {"command_line", command_line},

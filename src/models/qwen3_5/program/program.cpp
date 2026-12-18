@@ -134,7 +134,7 @@ void Program::set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId t
 
 void Program::set_diagnostics(DiagnosticObserver observer) { impl_->diagnostics_ = std::move(observer); }
 
-runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
+runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode) {
     return impl_->reserve_units(units);
 }
 
@@ -142,10 +142,22 @@ void Program::release_units(std::span<const SequenceHandle> units) noexcept {
     impl_->release_units(units);
 }
 
+void Program::observe_binding_cancellation(runtime::CancellationFlagView cancellation) noexcept {
+    impl_->binding_cancellation_ = cancellation;
+}
+
 BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                           const SourceCandidate& source, ResumeState* resume,
                                           ExecutionUnitKind kind, std::uint32_t tokens) {
-    return impl_->start_binding(base, lane, source, resume, kind, tokens);
+    try {
+        return impl_->start_binding(base, lane, source, resume, kind, tokens);
+    } catch (const runtime::BindingCancelled&) {
+        // The image encode stopped between items on the request's cancellation: the binding has unwound (its rollback
+        // ran as for any failure), and the Engine settles the request as cancelled (RX-1077).
+        BindingReservation out;
+        out.refusal = std::current_exception();
+        return out;
+    }
 }
 
 std::uint32_t Program::pause_replay_tokens(SequenceHandle h) const noexcept {

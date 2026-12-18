@@ -189,6 +189,8 @@ public:
     void release() noexcept;
     // The kept Model's device weight bytes (0 when none).
     [[nodiscard]] std::uint64_t kept_device_bytes() const noexcept;
+    // The kept Model's page-locked host bytes (0 when none), which a release gives back (EngineHost::kept_bytes).
+    [[nodiscard]] std::uint64_t kept_pinned_bytes() const noexcept;
 
 private:
     void release_locked() noexcept;

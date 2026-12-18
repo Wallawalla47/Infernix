@@ -46,6 +46,10 @@ public:
     struct PrefetchTarget {
         std::uint64_t id = 0;
         const Base* base = nullptr;
+        // The request's place among the queue's live (not cancelled) waiters, before those no admission pass has
+        // planned yet are skipped: 0 is the FIFO head, the only target that may displace held cache blocks. A
+        // planned waiter behind an unplanned head is not the head (RX-997).
+        std::size_t position = 0;
     };
 
     // The queued requests' Host-only blocks are copied into spare Device cache while they wait
@@ -67,14 +71,14 @@ public:
             if (state == prefetch_.end()) {
                 prefetch_.push_back(PrefetchState{.id = target.id});
                 state = std::prev(prefetch_.end());
-            } else if (!state->retry && state->spare_only == (rank != 0) && program.hybrid_prefetch_room() <= state->room) {
+            } else if (!state->retry && state->spare_only == (target.position != 0) && program.hybrid_prefetch_room() <= state->room) {
                 // (A target promoted to the head is tried again: the head's eligibility is broader than a later
                 // one's, so the same room can serve it now, DR-953.)
                 continue;
             }
-            state->spare_only = rank != 0;
+            state->spare_only = target.position != 0;
             const std::optional<std::uint32_t> started =
-                program.hybrid_prefetch(*target.base, rank != 0);
+                program.hybrid_prefetch(*target.base, target.position != 0);
             // A prefetch still in flight, or one that copied blocks, may leave more to copy.
             state->retry = !started || *started != 0;
             state->room  = program.hybrid_prefetch_room();

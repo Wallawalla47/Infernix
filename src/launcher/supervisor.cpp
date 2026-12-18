@@ -482,6 +482,7 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
     bool ready = false;
     int polls_since_identity = 0;
     int metrics_failures     = 0;
+    Json last_card           = nullptr; // the model card as last read (first /v1/models entry)
     std::optional<Clock::time_point> unanswered_since;
     for (;;) {
         {
@@ -513,14 +514,26 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
             if (++polls_since_identity >= 10) {
                 polls_since_identity = 0;
                 std::string advertised;
+                Json card = nullptr;
                 if (const auto models = client.Get("/v1/models", headers); models && models->status == 200) {
                     try {
                         const Json list = Json::parse(models->body);
                         if (list.contains("data") && list.at("data").is_array() && !list.at("data").empty() &&
                             list.at("data").front().is_object() && list.at("data").front().value("id", Json()).is_string()) {
                             advertised = list.at("data").front().at("id").get<std::string>();
+                            card       = list.at("data").front();
                         }
                     } catch (const Json::exception&) {}
+                }
+                // The same id may now describe another model (the server was restarted): the card the launcher lists
+                // and describes follows what the server advertises.
+                if (card.is_object() && card != last_card) {
+                    last_card = card;
+                    if (callbacks_.attached_card) {
+                        try {
+                            callbacks_.attached_card(instance, card);
+                        } catch (const std::exception&) {}
+                    }
                 }
                 std::string attached_as;
                 {
@@ -582,7 +595,15 @@ void Supervisor::attach_monitor(std::uint32_t instance, int port, std::filesyste
             continue;
         }
         // Not answering: within 30 s of attaching the attach fails; once attached, after the watchdog's hang timeout
-        // the launcher detaches (it never ends a server it did not start).
+        // the launcher detaches (it never ends a server it did not start). The figures shown are unknown after three
+        // polls without an answer, whether /health or only the metrics failed, not the last ones as if current.
+        if (++metrics_failures == 3) {
+            {
+                std::lock_guard lock(mutex_);
+                metrics_ = nullptr;
+            }
+            if (callbacks_.metrics) { callbacks_.metrics(Json(nullptr)); }
+        }
         if (!unanswered_since) { unanswered_since = now; }
         const WatchdogConfig watch = callbacks_.watchdog ? callbacks_.watchdog() : WatchdogConfig{};
         const int limit            = ready ? std::max(5, watch.hang_timeout_s) : 30;
@@ -730,9 +751,22 @@ void Supervisor::monitor(std::uint32_t instance) {
                 // port answers /health too, long before infernix-serve fails to bind it (and exits). A server that
                 // never logs the line (an older build) is taken after 30 s of answers while it runs.
                 bool confirmed = false;
+                bool quiet     = false;
                 {
                     std::lock_guard lock(mutex_);
-                    confirmed = listening_ || !ready_line_expected_;
+                    confirmed = listening_;
+                    quiet     = !ready_line_expected_;
+                }
+                if (!confirmed && quiet) {
+                    // The log level hides the line: what answers /health must also answer with infernix-serve's own
+                    // metrics (an object with `live`), which another program on the port does not.
+                    if (const auto metrics = client.Get("/metrics?format=json", httplib::Headers{{"Accept", "application/json"}});
+                        metrics && metrics->status == 200) {
+                        try {
+                            const Json body = Json::parse(metrics->body);
+                            confirmed       = body.is_object() && body.contains("live") && body["live"].is_object();
+                        } catch (const Json::exception&) {}
+                    }
                 }
                 if (!confirmed) {
                     if (!health_unconfirmed_since) { health_unconfirmed_since = Clock::now(); }
@@ -896,6 +930,11 @@ InstanceSnapshot Supervisor::snapshot() const {
 Json Supervisor::metrics() const {
     std::lock_guard lock(mutex_);
     return metrics_;
+}
+
+std::pair<InstanceSnapshot, Json> Supervisor::snapshot_with_metrics() const {
+    std::lock_guard lock(mutex_);
+    return {state_, metrics_};
 }
 
 std::optional<std::string> Supervisor::serve_build() const {

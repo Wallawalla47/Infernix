@@ -50,6 +50,7 @@
 //   (llama-perplexity's summary) and PREFIX.json.
 
 #include "infernix_build_id.h"
+#include "artifact/reader.h"
 #include "distribution.h"
 #include "output_paths.h"
 #include "iqs_corpus.h"
@@ -438,6 +439,18 @@ json load_json(const infernix::Engine& engine) {
                 {"load_seconds", load.load_seconds}};
 }
 
+// What the Engine decoded with, beside the requested --spec and --draft-model (RX-1343): `--spec auto` starts plain,
+// DSpark or DFlash2 by what the artifact bundles and lies beside it, and the Engine's resolved options say which. The
+// round and token counters show the drafter drafted.
+void record_effective_speculation(json& meta, const infernix::Engine& engine, const infernix::RuntimeStats& stats) {
+    const infernix::SpeculativeOptions& effective = engine.options().speculative;
+    meta["effective_spec"]        = infernix::product::speculative_backend_name(effective.backend);
+    meta["effective_draft_model"] = effective.draft_model.string();
+    meta["speculative_rounds"]    = stats.speculative_rounds;
+    meta["speculative_draft_tokens"]    = stats.speculative_draft_tokens;
+    meta["speculative_accepted_tokens"] = stats.speculative_accepted_tokens;
+}
+
 json provenance(const Options& options, const certify::Corpus* corpus) {
     json out{{"tool", "infernix-certify"}, {"command", options.command}};
     if (!options.artifact.empty()) { out["artifact"] = artifact_path(options.artifact); }
@@ -502,21 +515,12 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
 
 bool selected(const Options& options, std::uint32_t window);
 
-// The files of an artifact: every part of a numbered one (NAME-00001-of-00003.EXT), else the one file.
+// The files of an artifact as the Engine opens them: the entry and every continuation file its directory declares
+// (RX-1089), not names guessed from a pattern.
 std::vector<std::filesystem::path> artifact_files(const std::string& artifact) {
-    const std::filesystem::path path(artifact_path(artifact));
-    static const std::regex numbered(R"(^(.*)-(\d{5})-of-(\d{5})(\.[^.]+)$)");
-    std::smatch match;
-    const std::string name = path.filename().string();
-    if (!std::regex_match(name, match, numbered)) { return {path}; }
+    const infernix::artifact::Reader reader{std::filesystem::path(artifact_path(artifact))};
     std::vector<std::filesystem::path> out;
-    const int count = std::stoi(match[3].str());
-    for (int i = 1; i <= count; ++i) {
-        std::ostringstream part;
-        part << match[1].str() << '-' << std::setw(5) << std::setfill('0') << i << "-of-" << match[3].str()
-             << match[4].str();
-        out.push_back(path.parent_path() / part.str());
-    }
+    for (std::size_t file = 0; file < reader.directory().files.size(); ++file) { out.push_back(reader.file_path(file)); }
     return out;
 }
 
@@ -628,8 +632,16 @@ std::vector<json> reference_metadata(const Options& options) {
 // The stored windows of a reference, which may be in parts (each file holds the windows it was written with,
 // e.g. a corpus layer added later): indexed like `windows`, filled for the windows this run selects. Every
 // stored window must carry the tokens this corpus gives it, and every selected window must be in one part.
+// The engine's vocabulary fingerprint, which a top-token reference's ids are read under (RX-1255).
+std::string engine_vocabulary(const infernix::Engine& engine) {
+    return perplexity::vocabulary_fingerprint(engine.model_metadata().vocab_size, [&](TokenId id) {
+        return engine.detokenize_bytes(std::span<const TokenId>(&id, 1));
+    });
+}
+
 std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, const certify::Corpus& corpus,
-                                                        const std::vector<certify::Window>& windows) {
+                                                        const std::vector<certify::Window>& windows,
+                                                        const std::string& vocabulary) {
     std::vector<perplexity::ReferenceWindow> out(windows.size());
     std::vector<bool> found(windows.size(), false);
     (void)reference_metadata(options);
@@ -641,6 +653,11 @@ std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, 
             throw std::runtime_error(path.string() + " is a reference for corpus " + header.corpus_id + " set " +
                                      header.mode + ", not this corpus set");
         }
+        if (header.vocabulary != vocabulary) {
+            throw std::runtime_error(path.string() + " was recorded with another vocabulary (fingerprint " +
+                                     header.vocabulary + ", this model's " + vocabulary +
+                                     "): its token ids name other tokens here");
+        }
         while (std::optional<perplexity::ReferenceWindow> ref = reader.try_next()) {
             if (ref->stream_index >= windows.size()) {
                 throw std::runtime_error(path.string() + " holds window " + std::to_string(ref->stream_index) +
@@ -651,6 +668,11 @@ std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, 
                 throw std::runtime_error(path.string() + " window " + std::to_string(ref->stream_index) +
                                          " does not match " + window.id + " (other text or tokenizer)");
             }
+            // The stored target log-probabilities must agree with the window's own top tokens (RX-1267), as
+            // infernix-perplexity checks its reference: a partly regenerated reference would otherwise move the
+            // NLL difference without moving the KL.
+            perplexity::check_reference_targets(
+                *ref, std::span<const TokenId>(window.tokens.data() + 1, window.tokens.size() - 1), header.top_k, path);
             if (found[window.index]) {
                 throw std::runtime_error("window " + std::to_string(window.index) + " is in more than one reference part");
             }
@@ -799,12 +821,14 @@ int run_reference(const Options& options) {
     // reference), its design error, written as an arm (OUT.compare.*), so disclosure costs no second pass. REF is
     // read before any output is created, so a part that fails leaves every file as it was.
     std::vector<perplexity::ReferenceWindow> compared;
-    if (!options.references.empty()) { compared = read_reference(options, corpus, windows); }
-    perplexity::ReferenceWriter writer(options.out, perplexity::ReferenceHeader{.corpus_id = corpus.corpus_id,
-                                                                                .mode      = corpus.set.name,
-                                                                                .context   = corpus.set.window_tokens,
-                                                                                .stride    = corpus.set.window_tokens,
-                                                                                .top_k     = kTop});
+    const std::string vocabulary = engine_vocabulary(engine);
+    if (!options.references.empty()) { compared = read_reference(options, corpus, windows, vocabulary); }
+    perplexity::ReferenceWriter writer(options.out, perplexity::ReferenceHeader{.corpus_id  = corpus.corpus_id,
+                                                                                .mode       = corpus.set.name,
+                                                                                .context    = corpus.set.window_tokens,
+                                                                                .stride     = corpus.set.window_tokens,
+                                                                                .top_k      = kTop,
+                                                                                .vocabulary = vocabulary});
     std::optional<RowWriter> compare_rows;
     if (!options.references.empty()) {
         compare_rows.emplace(std::filesystem::path(options.out.string() + ".compare.positions.csv"),
@@ -934,7 +958,7 @@ int run_verify(Options options) {
     infernix::Engine engine(reference_engine(options, corpus.set.window_tokens));
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     // A stored window whose text or tokenizer changed fails here, before any scoring.
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows);
+    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
     bool identical = true;
     std::size_t compared = 0;
     for (const certify::Window& window : windows) {
@@ -967,12 +991,26 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
                                     std::to_string(every) + ": --tokens must exceed --every");
     }
     if (options.out.empty()) { throw std::invalid_argument("capture needs --out"); }
+    // The pair is the exact, unperturbed FP32 reference the publisher's model code is compared with (RX-1315): the
+    // diagnostic settings the shared parser accepts for the other commands would give different rows under the same
+    // label, so they are refused here, before any output is created.
+    if (options.design) { throw std::invalid_argument("capture is the lossless route: --design is not accepted"); }
+    if (options.logits != "fp32") {
+        throw std::invalid_argument("capture records FP32 logits: --logits-dtype " + options.logits + " is not accepted");
+    }
+    if (options.noise_seed != 0 || options.noise_units_named || options.noise_scale_named) {
+        throw std::invalid_argument("capture records unperturbed logits: --noise-seed, --noise-units and --noise-scale "
+                                    "are not accepted");
+    }
     const certify::Corpus corpus = certify::load_corpus(options.corpus, options.set);
     refuse_output_collisions(options, {".f32", ".json"}, &corpus);
     require_windows(options, corpus);
     Options exact                = options;
     exact.design                 = false;
     infernix::Engine engine(reference_engine(exact, std::max(tokens, 2U)));
+    // What the capture was scored with (the artifact's files and n-gram volume), taken before any scoring and recorded
+    // beside the path so a consumer compares content, not only where the file was (RX-894).
+    const json identity = reference_identity(exact, engine);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     for (const certify::Window& window : windows) {
         if (selected(options, window.index) && window.tokens.size() < tokens) {
@@ -983,9 +1021,16 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
     }
     // An earlier capture's metadata must not outlive the logits it described: a run cut short after this point leaves
     // rows without metadata (which certify.py refuses), never a new partial file beside an old run's manifest (DR-454).
+    // A metadata file that cannot be removed stops the run before the logits are touched (RX-893): the old pair
+    // stays whole rather than old metadata beside new rows.
     {
-        std::error_code ignored;
-        std::filesystem::remove(std::filesystem::path(options.out.string() + ".json"), ignored);
+        const std::filesystem::path stale(options.out.string() + ".json");
+        std::error_code error;
+        std::filesystem::remove(stale, error);
+        if (error) {
+            throw std::runtime_error("cannot retire the earlier capture's metadata " + stale.string() + ": " +
+                                     error.message());
+        }
     }
     std::ofstream logits_out(std::filesystem::path(options.out.string() + ".f32"), std::ios::binary | std::ios::trunc);
     if (!logits_out) { throw std::runtime_error("cannot write " + options.out.string() + ".f32"); }
@@ -1017,6 +1062,7 @@ int run_capture(const Options& options, std::uint32_t tokens, std::uint32_t ever
     meta["vocab"]      = vocab;
     meta["sequences"]  = sequences;
     meta["load"]       = load_json(engine);
+    meta["reference_identity"] = identity;
     write_json(std::filesystem::path(options.out.string() + ".json"), meta);
     return 0;
 }
@@ -1079,7 +1125,7 @@ int run_prefill(const Options& options) {
     }
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows);
+    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
     RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
                    std::filesystem::path(options.out.string() + ".json"));
     for (std::size_t w = 0; w < windows.size(); ++w) {
@@ -1156,7 +1202,7 @@ int run_decode(const Options& options) {
     }
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows);
+    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
 
     // Window-major: a window's segments run together, so in a prefix-reuse run they resume from its warm prefix.
     std::vector<Segment> segments;
@@ -1288,7 +1334,8 @@ int run_decode(const Options& options) {
     meta["draft_tree"]           = options.speculative.draft_tree_auto ? json("auto")
                                                                        : json(options.speculative.draft_tree_nodes);
     meta["draft_model"]          = options.speculative.draft_model.string();
-    meta["prefix_reuse"]         = options.prefix_reuse;
+    record_effective_speculation(meta, engine, stats);
+    meta["prefix_reuse"]        = options.prefix_reuse;
     meta["warm_tokens"]          = options.prefix_reuse ? options.warm_tokens : 0;
     meta["warm_tokens_applied"]  = options.prefix_reuse ? warm_applied : 0;
     meta["kv_tokens"]            = options.kv_tokens;
@@ -1760,6 +1807,7 @@ int run_llama_decode(const Options& options) {
     meta["ngram_draft_tokens"] = options.speculative.ngram_draft_tokens_auto ? json("auto")
                                                                              : json(options.speculative.ngram_draft_tokens);
     meta["draft_model"]      = options.speculative.draft_model.string();
+    record_effective_speculation(meta, engine, stats);
     meta["preemptions"]      = stats.preemptions;
     meta["prefill_seconds"]  = prefill_seconds;
     meta["decode_seconds"]   = decode_seconds;

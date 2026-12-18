@@ -6,8 +6,10 @@
 ``windows.json`` is the --save-tokens output of an infernix-perplexity run (its windows' input
 tokens). For every window the independent FP64 forward of reference.py runs over the input tokens,
 and the 64 most probable tokens of every target position, their log-probabilities and the target's
-own log-probability are written in the tool's top-token reference format (version 1, the same
-header, windows and fingerprints). Scoring any route with ``--kl-reference fp64.top`` then reports
+own log-probability are written in the tool's top-token reference format (version 2, the same
+header, windows and fingerprints; the header's vocabulary fingerprint is the one the --save-tokens
+run recorded, so the token ids are read under the model that tokenized the windows). Scoring any
+route with ``--kl-reference fp64.top`` then reports
 its KL divergence from the FP64 evaluation and its top-1 agreement exactly as the gates measure
 them (docs/maintainer/model-quality.md §6).
 """
@@ -25,7 +27,7 @@ from tools.flash_next.outputs import check_report_path, write_report_bytes
 from tools.flash_next.reference import Reference
 
 _MAGIC = b"NINFTOPK"
-_VERSION = 1
+_VERSION = 2  # 2: the header records the vocabulary's fingerprint (RX-1255)
 _END = 0xFFFFFFFF
 _TOP = 64
 
@@ -67,6 +69,17 @@ def window_record(window: dict, logits: np.ndarray) -> bytes:
             + target_lp.tobytes() + order.astype(np.int32).tobytes() + top_lp.tobytes())
 
 
+def header(saved: dict) -> bytearray:
+    """The reference's header from an infernix-perplexity --save-tokens file, which must record the vocabulary."""
+    vocabulary = saved.get("vocabulary")
+    if not isinstance(vocabulary, str) or not vocabulary:
+        raise SystemExit("the --tokens file records no vocabulary fingerprint (an infernix-perplexity from before "
+                         "2026-12-17): run its --save-tokens again")
+    out = bytearray(_MAGIC + struct.pack("<IIII", _VERSION, _TOP, saved["context"], saved["stride"]))
+    out += string(saved["corpus_id"]) + string(saved["mode"]) + string(vocabulary)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, required=True)
@@ -77,9 +90,8 @@ def main() -> int:
     args = parser.parse_args()
     check_report_path(args.out, [args.tokens, args.model])  # before the oracle runs: the output may not be an input
     saved = json.loads(args.tokens.read_text(encoding="utf-8"))
+    out = header(saved)  # refused before the oracle runs
     ref = Reference(args.model, reference_points=args.reference_points, a16_experts=args.a16_experts)
-    out = bytearray(_MAGIC + struct.pack("<IIII", _VERSION, _TOP, saved["context"], saved["stride"]))
-    out += string(saved["corpus_id"]) + string(saved["mode"])
     for index, window in enumerate(saved["windows"]):
         if fingerprint(window["tokens"]) != window["input_hash"]:
             raise ValueError(f"window {index}: the tokens do not match their fingerprint")

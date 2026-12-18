@@ -49,6 +49,9 @@ class MockBackend:
         del job, target
         return None  # the mock has no model behind it
 
+    def discard_resume_cache(self, context: RunContext) -> None:
+        del context  # the mock keeps nothing to resume from
+
     def run(self, context: RunContext, events: EventSink) -> BackendRun:
         start = time.monotonic()
         total = int(context.job.backend_args.get("items", 10)) * context.job.repeats

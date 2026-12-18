@@ -342,6 +342,9 @@ struct macro_statement : public statement {
     // The body reads the implicit `varargs` / `kwargs`: extra arguments are collected, not refused.
     bool uses_varargs = false;
     bool uses_kwargs  = false;
+    // The body reads `caller`. A macro that collects keyword arguments and never reads it takes a
+    // keyword named caller as an ordinary one.
+    bool uses_caller = false;
 
     macro_statement(statement_ptr&& name, statements&& args, statements&& body)
         : name(std::move(name)), args(std::move(args)), body(std::move(body)) {
@@ -368,12 +371,12 @@ struct macro_statement : public statement {
 // {% with a = 1, b = 2 %}...{% endwith %}: the values are evaluated outside the block, the names
 // and anything the body assigns live in a scope of their own.
 struct with_statement : public statement {
-    std::vector<std::string> names;
+    statements targets; // each a name or a tuple of names
     statements values;
     statements body;
 
-    with_statement(std::vector<std::string>&& names, statements&& values, statements&& body)
-        : names(std::move(names)), values(std::move(values)), body(std::move(body)) {}
+    with_statement(statements&& targets, statements&& values, statements&& body)
+        : targets(std::move(targets)), values(std::move(values)), body(std::move(body)) {}
 
     std::string type() const override { return "With"; }
 

@@ -233,6 +233,18 @@ def test_shared_weight_keeps_use_independent_and_can_be_overridden():
     assert independent.bindings["key"] != independent.bindings["context_key"]
 
 
+def test_detaching_a_share_for_a_row_override_keeps_the_targets_current_source():
+    """RX-841: untouched rows follow the target as it stands now, not the snapshot taken when sharing began."""
+    model = _model(("key", "context_key"))
+    recipe = Recipe(model)
+    recipe.share("context_key", "key")
+    replacement = array_source(torch.full((4, 128), 3.0, dtype=torch.bfloat16), "replacement")
+    recipe.assign("key", source=replacement)  # the target is reassigned after the share
+    recipe.assign("context_key", format="q5_g64_fp16", method=grouped_absmax, rows=(0, 1))
+    values = recipe.effective_source("context_key").values(0, 4 * 128).reshape(4, 128)
+    assert bool((values[1:] == 3.0).all()), "rows 1.. must come from the target's replacement source"
+
+
 def _encoded_source(name, divisor, shift=0):
     codes = (
         (torch.arange(128 * 32) + shift).remainder(256).to(torch.uint8).reshape(128, 32)
@@ -344,6 +356,35 @@ def test_modelopt_nvfp4_imports_its_multiplier_and_input_scale_exactly(tmp_path)
             assert artifact.read_object(scale) == struct.pack("<f", 0.0390625)
 
 
+def test_a_selective_prepare_keeps_the_auxiliary_ids_of_the_skipped_uses(tmp_path):
+    """RX-811: a refresh prepares only its components; the kept Uses' auxiliaries still hold their place in the
+    numbering, so the refreshed Uses name the ids a full conversion gave them."""
+    from tools.convert.sources.compressed_tensors import matrix_source
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    _modelopt_nvfp4(tmp_path)
+    with SafetensorsSource(tmp_path) as store:
+        model = Model({"kept": {"config": {}}, "new": {"config": {}}})
+        for component in ("kept", "new"):
+            for name in ("gate", "up"):
+                model.add(Parameter(f"{component}/{name}", (128, 64),
+                                    matrix_source(store, name + ".weight", (128, 64), "nvfp4_mul"), inputs=("input",)))
+            model.packing_groups.append((f"{component}/gate", f"{component}/up"))
+        recipe = Recipe(model)
+        recipe.assign("*", format="nvfp4_mul", layout="block_scale_k16_m128x4_v1", method=import_encoded,
+                      activation_policy="AllowA4")
+        full = recipe.prepare(device="cpu", rows_per_chunk=128)
+        only = lambda names: names[0].startswith("new/")
+        kept = {(f"kept/{n}", "input"): 1 for n in ("gate", "up")}
+        selective = recipe.prepare(device="cpu", rows_per_chunk=128, only=only, reserved_auxiliaries=kept)
+        naive = recipe.prepare(device="cpu", rows_per_chunk=128, only=only)
+    ids = lambda prepared: {(u["parameter"], u["input"]): u["auxiliaries"]["activation_input_scale"]["object"]
+                            for u in prepared.uses if u["parameter"].startswith("new/")}
+    assert ids(full) == {("new/gate", "input"): "auxiliary/000002", ("new/up", "input"): "auxiliary/000003"}
+    assert ids(selective) == ids(full)
+    assert ids(naive) != ids(full)  # without the reservation the refreshed Uses would take the kept Uses' ids
+
+
 def test_fused_modelopt_nvfp4_inputs_need_one_input_scale(tmp_path):
     from tools.convert.sources.compressed_tensors import matrix_source
     from tools.convert.sources.safetensors import SafetensorsSource
@@ -358,8 +399,48 @@ def test_fused_modelopt_nvfp4_inputs_need_one_input_scale(tmp_path):
         recipe = Recipe(model)
         recipe.assign("*", format="nvfp4_mul", layout="block_scale_k16_m128x4_v1", method=import_encoded,
                       activation_policy="AllowA4")
+        # RX-813: the automatic group falls back to separate parents; an explicit one still refuses.
+        assert len(recipe.prepare(device="cpu", rows_per_chunk=128).weights) == 2
+        recipe.group(("gate", "up"))
         with pytest.raises(ValueError, match="one activation scale"):
             recipe.prepare(device="cpu", rows_per_chunk=128)
+
+
+def test_a_parameter_whose_format_the_engine_fixes_refuses_another():
+    """RX-1136: Qwen4's FP8 PLE scale is read as a BF16 scalar; an FP32 override binds yet fails at inference."""
+    def build():
+        model = Model({"text": {"config": {}}})
+        model.add(Parameter("scale", (1,), array_source(torch.tensor([0.5], dtype=torch.bfloat16), "s"), None, (), "bf16"))
+        model.required_formats["scale"] = "bf16"
+        return model
+
+    assert len(Recipe(build()).prepare(device="cpu").weights) == 1
+    wrong = Recipe(build())
+    wrong.assign("scale", format="fp32", method="cast_direct")
+    with pytest.raises(ValueError, match="reads this parameter as bf16"):
+        wrong.prepare(device="cpu")
+
+
+def test_required_groups_cannot_be_separated_or_mispacked():
+    """RX-1172: the native vision tower needs Q/K/V joined; a recipe that splits them is refused."""
+    def build():
+        model = Model({"text": {"config": {}}})
+        for index, name in enumerate(("q", "k", "v")):
+            values = torch.full((4, 128), float(index + 1), dtype=torch.bfloat16)
+            model.add(Parameter(name, (4, 128), array_source(values, name), inputs=("input",)))
+        model.packing_groups = [("q", "k", "v")]
+        model.required_groups = [("q", "k", "v")]
+        return model
+
+    assert len(Recipe(build()).prepare(device="cpu").weights) == 1
+    separated = Recipe(build())
+    separated.separate("k")
+    with pytest.raises(ValueError, match="joined in one parent"):
+        separated.prepare(device="cpu")
+    mispacked = Recipe(build())
+    mispacked.assign("v", format="q4_g64_fp16", method=grouped_absmax)
+    with pytest.raises(ValueError, match="joined in one parent"):
+        mispacked.prepare(device="cpu")
 
 
 def test_incompatible_nvfp4_divisors_keep_default_parents_separate():

@@ -6,8 +6,10 @@
 #include "infernix/types.h"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix::models::qwen3_5 {
@@ -60,6 +62,22 @@ struct FastPathConfiguration {
 [[nodiscard]] FastPathConfiguration fast_path_configuration(std::span<const BoundWeight> bound,
                                                             const TextWeights& text, std::uint32_t query_heads,
                                                             bool offloaded_experts, const EngineOptions& options);
+// The same from a LoadPlan, before anything is uploaded: the stored geometry of each weight's parents is the
+// artifact's, so it equals the Model's after materialization (RX-1063).
+[[nodiscard]] FastPathConfiguration fast_path_configuration(const LoadPlan& plan, const EngineOptions& options);
+
+// What the configuration reads of a weight set, whether the Model's materialized views or a LoadPlan's bindings
+// provide it: each weight's name and uses (by index), and the stored geometry of every parent its parts lie in
+// (empty for an unbound id, or a weight without parts).
+struct ConfigurationWeights {
+    std::size_t count = 0;
+    std::function<std::string_view(std::size_t)> name;
+    std::function<std::span<const WeightUse>(std::size_t)> uses;
+    std::function<std::vector<WeightGeometry>(WeightId)> geometries;
+};
+[[nodiscard]] FastPathConfiguration configuration_of(const ConfigurationWeights& weights, const TextWeights& text,
+                                                     std::uint32_t query_heads, bool offloaded_experts,
+                                                     const EngineOptions& options);
 
 // Whether the path's kernels run in this configuration at all. The request-coupling paths give up a
 // part of the exact route's invariance, which every artifact has (every decode projection runs a
@@ -200,6 +218,10 @@ struct FastPathSelection {
 // options.fast_path_candidates entry (qualification runs), which must apply, less every
 // options.fast_path_exclusions entry, which must be one of those qualified paths.
 [[nodiscard]] FastPathSelection select_fast_paths(const Model& model, const EngineOptions& options);
+// The same from a configuration alone: a stale or wrong --fast-path / --no-fast-path is refused with the same
+// invalid_argument. The Engine runs it on the LoadPlan's configuration before anything is uploaded (RX-1063).
+[[nodiscard]] FastPathSelection select_fast_paths(const FastPathConfiguration& configuration,
+                                                  const EngineOptions& options);
 
 // --a8-activations (EngineOptions::a8_activations; LOSSY, opt-in, never a fast path;
 // docs/maintainer/qwen3_8-flash-next-design.md §19.3.31): the 8-bit activation routes a configuration takes,
@@ -242,7 +264,7 @@ struct PromptDenseRoutes {
 
 [[nodiscard]] PromptDenseRoutes prompt_dense_routes(const FastPathSelection& selection) noexcept;
 
-// The persistent prefix cache's prompt-arithmetic term (";prompt_dense=exact" / ";prompt_dense=q8dual:out" / ":in" /
+// The persistent prefix cache's prompt-arithmetic term ("" for the exact route / ";prompt_dense=q8dual:out" / ":in" /
 // ":out+in"): prompt-computed KV and state differ between the routes, so a saved state never restores under another.
 [[nodiscard]] std::string prompt_dense_signature(const FastPathSelection& selection);
 

@@ -99,8 +99,11 @@ class VolumeEmbedding(torch.nn.Module):
     (Qwen4-35B-A3B's table) is its BF16 weights, bf16(e4m3(code) x scale) with the layer's per-tensor BF16 scale,
     as the route's ple_embed decodes it (include/infernix/ops/ple.h)."""
 
-    def __init__(self, path: str, table: dict, dim: int, scale: float | None = None):
+    def __init__(self, stream, table: dict, dim: int, scale: float | None = None):
+        """`stream`: the volume opened once for the whole audit and shared by every layer, so a sidecar refreshed
+        (replaced under its name) while the audit runs is not read from halfway through (RX-895)."""
         super().__init__()
+        path = stream.name
         if table["format"] not in ("bf16", "fp8_e4m3fn"):
             raise NotImplementedError(f"shadow n-gram rows: a {table['format']} volume")
         if (table["format"] == "fp8_e4m3fn") != (scale is not None):
@@ -109,7 +112,7 @@ class VolumeEmbedding(torch.nn.Module):
         if (table["row_bytes"] < dim * itemsize or table["rows_per_block"] < 1 or table["header_bytes"] < 0
                 or table["block_bytes"] < table["rows_per_block"] * table["row_bytes"]):
             raise ValueError(f"{path}: n-gram geometry {table} cannot hold rows of {dim} {table['format']} values")
-        self.path, self.table, self.dim, self.scale = path, table, dim, scale
+        self.path, self.stream, self.table, self.dim, self.scale = path, stream, table, dim, scale
         self.weight = torch.empty(0)  # the module reads weight.device
 
     def forward(self, ids: torch.Tensor) -> Shadow:
@@ -118,14 +121,14 @@ class VolumeEmbedding(torch.nn.Module):
         rows, inverse = torch.unique(flat, return_inverse=True)
         fp8 = t["format"] == "fp8_e4m3fn"
         values = np.empty((len(rows), self.dim), dtype=np.uint8 if fp8 else np.uint16)
-        with open(self.path, "rb") as stream:
-            for n, r in enumerate(rows.tolist()):
-                stream.seek(t["header_bytes"] + (r // t["rows_per_block"]) * t["block_bytes"]
-                            + (r % t["rows_per_block"]) * t["row_bytes"])
-                raw = stream.read(self.dim * values.itemsize)
-                if len(raw) != self.dim * values.itemsize:
-                    raise ValueError(f"{self.path}: row {r} holds {len(raw)} of its {self.dim * values.itemsize} bytes")
-                values[n] = np.frombuffer(raw, dtype=values.dtype.newbyteorder("<"))
+        stream = self.stream
+        for n, r in enumerate(rows.tolist()):
+            stream.seek(t["header_bytes"] + (r // t["rows_per_block"]) * t["block_bytes"]
+                        + (r % t["rows_per_block"]) * t["row_bytes"])
+            raw = stream.read(self.dim * values.itemsize)
+            if len(raw) != self.dim * values.itemsize:
+                raise ValueError(f"{self.path}: row {r} holds {len(raw)} of its {self.dim * values.itemsize} bytes")
+            values[n] = np.frombuffer(raw, dtype=values.dtype.newbyteorder("<"))
         if fp8:
             codes = torch.from_numpy(values).view(torch.float8_e4m3fn).to(F64)
             words = exact.round_to(codes * self.scale, torch.bfloat16)  # the product is exact in binary64
@@ -164,13 +167,21 @@ def _experts_forward(w: Weights, bank: str):
 
 def run(weights: Weights | str, sequences: list[list[int]], positions: list[list[int]], log=print,
         ngram_volume: str | None = None) -> list[torch.Tensor]:
-    """FP32 logits rows ([len(positions[i]), vocab] binary64 tensors) of each sequence at its positions."""
+    """FP32 logits rows ([len(positions[i]), vocab] binary64 tensors) of each sequence at its positions. The n-gram
+    volume is opened once here: every layer reads the one file this audit started with."""
+    if not ngram_volume:
+        return _run(weights, sequences, positions, log, None)
+    with open(ngram_volume, "rb") as stream:
+        return _run(weights, sequences, positions, log, stream)
+
+
+def _run(weights: Weights | str, sequences: list[list[int]], positions: list[list[int]], log, ngram_volume):
     w = Weights(weights) if isinstance(weights, str) else weights
     c = dict(w.config)
     model_type = c.get("model_type", "qwen4_exp_text")
     config_class, model, a = _transformers(model_type)
     table = c.pop("ngram_table", None)
-    if c.get("ple_layer_ids") and not ngram_volume:
+    if c.get("ple_layer_ids") and ngram_volume is None:
         raise SystemExit(f"{a.model}'s PLE needs the artifact's n-gram volume (--ngram-volume)")
     c["rope_parameters"] = {"rope_type": "default", **c["rope_parameters"]}
     config = config_class(**{k: v for k, v in c.items() if k not in ("architectures", "model_type")})

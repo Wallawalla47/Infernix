@@ -11,7 +11,7 @@ def _write_text_resources(tmp_path, tokenizer, config):
     (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
     (tmp_path / "tokenizer_config.json").write_text(json.dumps(config))
     (tmp_path / "chat_template.jinja").write_text("{{ messages }}")
-    (tmp_path / "generation_config.json").write_text("{}")
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": 0}')
 
 
 def test_final_resources_override_defaults_without_hash_pinning(tmp_path):
@@ -61,7 +61,7 @@ def test_final_resources_keep_one_chat_template_authority(tmp_path):
             }
         )
     )
-    (tmp_path / "generation_config.json").write_text("{}")
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": 0}')
     template = tmp_path / "maintained.jinja"
     template.write_text("maintained {{ messages }}")
     (tmp_path / "chat_template.jinja").write_text("checkpoint {{ messages }}")
@@ -220,7 +220,7 @@ def test_repetition_penalty_must_be_the_number_one(tmp_path, penalty, accepted):
 
 def test_standard_tokenizer_assets_are_not_reserialized(tmp_path):
     tokenizer = {
-        "model": {"type": "BPE", "vocab": {"a": 0}},
+        "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}, "added_tokens": [],
         "pre_tokenizer": {
             "type": "Sequence",
             "pretokenizers": [
@@ -246,7 +246,7 @@ def test_standard_tokenizer_assets_are_not_reserialized(tmp_path):
     (tmp_path / "tokenizer.json").write_bytes(tok_bytes)
     (tmp_path / "tokenizer_config.json").write_bytes(cfg_bytes)
     (tmp_path / "chat_template.jinja").write_text("{{ messages }}")
-    (tmp_path / "generation_config.json").write_text("{}")
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": 0}')
     references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
     assert payloads[references["text"]["tokenizer.json"]] == tok_bytes
     assert payloads[references["text"]["tokenizer_config.json"]] == cfg_bytes
@@ -334,3 +334,115 @@ def test_bpe_merges_must_be_unique_pairs_inside_the_vocabulary(tmp_path):
             load_resources(tmp_path, vocab_size=4)
     _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": vocabulary, "merges": [["a", "b"], "ab b"]}}, {})
     load_resources(tmp_path, vocab_size=4)
+
+
+def _tokenizer(**model):
+    return {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": [], **model}, "added_tokens": []}
+
+
+def test_absent_merges_and_added_tokens_become_the_empty_arrays_the_loader_requires(tmp_path):
+    """RX-734: Qwen resources get canonical empty structures; resources kept byte for byte are refused instead."""
+    _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": None}, "added_tokens": None}, {})
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=2)
+    stored = json.loads(payloads[references["text"]["tokenizer.json"]])
+    assert stored["model"]["merges"] == [] and stored["added_tokens"] == []
+    _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}}, {})
+    with pytest.raises(ValueError, match="merges must be an array"):
+        load_resources(tmp_path, vocab_size=2, qwen_normalizers=False)
+
+
+@pytest.mark.parametrize("config, tokenizer_extra, message", [
+    ({"added_tokens_decoder": {"01": {"content": "<x>"}}}, {}, "canonical decimal"),
+    ({"added_tokens_decoder": {"2": {"content": "<x>"}, "3": {"content": "<x>"}}}, {}, "repeats the spelling"),
+    ({}, {"added_tokens": [{"id": 2, "content": "<x>"}, {"id": 2, "content": "<x>"}]}, "repeats token"),
+])
+def test_noncanonical_decoder_keys_and_repeated_added_tokens_are_refused(tmp_path, config, tokenizer_extra, message):
+    """RX-735."""
+    _write_text_resources(tmp_path, {**_tokenizer(), **tokenizer_extra}, config)
+    with pytest.raises(ValueError, match=message):
+        load_resources(tmp_path, vocab_size=8)
+
+
+@pytest.mark.parametrize("model", [{"byte_fallback": True}, {"dropout": 0.1}, {"end_of_word_suffix": "</w>"}])
+def test_pipeline_options_the_native_loader_refuses_are_refused(tmp_path, model):
+    """RX-736."""
+    _write_text_resources(tmp_path, _tokenizer(**model), {})
+    with pytest.raises(ValueError, match="not supported"):
+        load_resources(tmp_path, vocab_size=2)
+    tokenizer = _tokenizer()
+    tokenizer["decoder"] = {"type": "WordPiece"}
+    _write_text_resources(tmp_path, tokenizer, {})
+    with pytest.raises(ValueError, match="decoder is not supported"):
+        load_resources(tmp_path, vocab_size=2)
+
+
+@pytest.mark.parametrize("eos", [None, "x", True, [], [5], [0, -1], 2.0])
+def test_unusable_stop_ids_are_refused(tmp_path, eos):
+    """RX-747: generation_config.json's eos_token_id as the native loader reads it, against the final tokenizer."""
+    _write_text_resources(tmp_path, _tokenizer(), {})
+    (tmp_path / "generation_config.json").write_text(json.dumps({} if eos is None else {"eos_token_id": eos}))
+    with pytest.raises(ValueError, match="eos_token_id"):
+        load_resources(tmp_path, vocab_size=2)
+
+
+def test_a_required_stop_token_must_be_among_the_stop_ids(tmp_path):
+    tokenizer = {**_tokenizer(), "added_tokens": [{"id": 2, "content": "<end>", "special": True}]}
+    _write_text_resources(tmp_path, tokenizer, {"added_tokens_decoder": {"2": {"content": "<end>", "special": True}}})
+    for eos, accepted in ((2, True), ([0, 2], True), (0, False)):
+        (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": eos}))
+        if accepted:
+            load_resources(tmp_path, vocab_size=4, qwen_normalizers=False, required_stop_token="<end>")
+        else:
+            with pytest.raises(ValueError, match="must include <end>"):
+                load_resources(tmp_path, vocab_size=4, qwen_normalizers=False, required_stop_token="<end>")
+
+
+def test_nonfinite_json_constants_and_repeated_sampling_members_are_refused(tmp_path):
+    """RX-838, RX-862."""
+    _write_text_resources(tmp_path, _tokenizer(), {"bos_token": None, "future_field": 1})
+    (tmp_path / "tokenizer_config.json").write_text('{"added_tokens_decoder": {}, "x": NaN}')
+    with pytest.raises(ValueError, match="NaN"):
+        load_resources(tmp_path, vocab_size=2)
+    _write_text_resources(tmp_path, _tokenizer(), {})
+    sampling = tmp_path / "sampling.json"
+    preset = '{"temperature": 0.6, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}'
+    sampling.write_text('{"thinking": {"temperature": 0.1, "temperature": 0.7, "top_k": 20, "top_p": 0.95, '
+                        '"min_p": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}, "non_thinking": ' + preset + "}")
+    with pytest.raises(ValueError, match="repeated member"):
+        load_resources(tmp_path, vocab_size=2, overrides={"sampling.json": sampling})
+
+
+def test_vision_resources_must_match_the_compiled_preprocessing(tmp_path):
+    """RX-836."""
+    from tools.convert.resources import validate_vision_resource
+
+    good = {"patch_size": 16, "do_resize": True, "resample": 3, "image_mean": [0.5] * 3, "image_std": [0.5] * 3,
+            "rescale_factor": 1 / 255, "size": {"shortest_edge": 1, "longest_edge": 2}}
+    validate_vision_resource(good, tmp_path / "p.json", video=False)
+    validate_vision_resource({**good, "fps": 2.0, "min_frames": 4, "max_frames": 768}, tmp_path / "v.json", video=True)
+    for change, message in (({"resample": 2}, "bicubic"), ({"do_normalize": False}, "do_normalize"),
+                            ({"image_mean": [0.48, 0.45, 0.4]}, "image_mean"), ({"image_std": [0.5]}, "image_std"),
+                            ({"rescale_factor": 0.5}, "rescale_factor"), ({"size": {"shortest_edge": 1}}, "longest_edge"),
+                            ({"fps": 24.0}, "fps"), ({"max_frames": 100}, "max_frames")):
+        with pytest.raises(ValueError, match=message):
+            validate_vision_resource({**good, **change}, tmp_path / "x.json", video=True)
+
+
+def test_qwen4_requires_the_video_processor_class_the_frontend_binds_its_wrapper_to(tmp_path):
+    """RX-837 (handoff from text-media): the frontend picks Qwen4's video wrapper from processor_class alone."""
+    pixels = {"image_mean": [0.5] * 3, "image_std": [0.5] * 3, "size": {"shortest_edge": 1, "longest_edge": 2},
+              "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2}
+    vision = {"patch_size": 16, "temporal_patch_size": 2, "spatial_merge_size": 2}
+    _write_text_resources(tmp_path, _tokenizer(), {})
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(pixels))
+    video = tmp_path / "video_preprocessor_config.json"
+    for extra, accepted in (({}, False), ({"processor_class": "Qwen3VLProcessor"}, False),
+                            ({"processor_class": "Qwen4VLProcessor"}, True)):
+        video.write_text(json.dumps({**pixels, **extra}))
+        kwargs = dict(vocab_size=2, vision_config=vision, video_processor_class="Qwen4VLProcessor")
+        if accepted:
+            load_resources(tmp_path, **kwargs)
+        else:
+            with pytest.raises(ValueError, match="processor_class must be"):
+                load_resources(tmp_path, **kwargs)
+        load_resources(tmp_path, vocab_size=2, vision_config=vision)  # another family does not name one

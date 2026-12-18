@@ -658,9 +658,24 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     return options;
 }
 
-Inkling2Instance::Inkling2Instance(std::unique_ptr<models::inkling2::Model> source, const EngineOptions& options)
-    : model(std::move(source)), parameters(*model), frontend(model->resources(), frontend_options(*model, options)),
-      capacity(options.max_context) {}
+namespace {
+
+// The Model's frontend resources, with the chat template --chat-template names in place of the bundled one.
+models::inkling2::FrontendResources frontend_resources(const models::inkling2::Model& model, const EngineOptions& options,
+                                                       const std::string& chat_template) {
+    models::inkling2::FrontendResources resources = model.resources();
+    if (!options.chat_template_path.empty()) { resources.chat_template_jinja = chat_template; }
+    return resources;
+}
+
+} // namespace
+
+Inkling2Instance::Inkling2Instance(std::unique_ptr<models::inkling2::Model>& source, const EngineOptions& options,
+                                   const std::string& chat_template)
+    : parameters(*source), frontend(frontend_resources(*source, options, chat_template), frontend_options(*source, options)),
+      capacity(options.max_context) {
+    model = std::move(source);
+}
 
 Inkling2Instance::~Inkling2Instance() {
     // The Program first (it reads the Model's weights until it ends), then the Model back to the host's shelf.
@@ -740,6 +755,16 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         return inkling2_kv_fit_bytes(s, automatic, headroom, retry, adapter_bytes);
     };
     if (planned != nullptr) {
+        // The start reads --chat-template before the weights load: a plan that cannot read it refuses too (RX-873; the
+        // template's syntax is parsed when the frontend is built, which a plan does not do).
+        if (!options.chat_template_path.empty()) {
+            try {
+                (void)read_text(options.chat_template_path);
+            } catch (const std::exception& error) {
+                plan_refuse(*planned, error.what());
+                return {};
+            }
+        }
         const models::inkling2::LoadPlan& plan = *load_plan;
         // Engine::plan: the memory a start reads after its weights (their allocations in whole pages, and the kernel
         // images), so the largest context and the pool are the start's.
@@ -792,6 +817,22 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         if (program.prefix_cache) {
             host_tier                       = cache_host_tier(options, pinned, vram, false).bytes;
             planned->ram.host_context_bytes = host_tier;
+            // An explicit tier below one snapshot image and its two spare slabs: the prefix cache's constructor refuses it
+            // at the start (RX-1040). The slab arithmetic is the Program's (a lower bound: a drafter's rings add parts).
+            if (options.context_cache.host_capacity_bytes && device_plan.prefix_slab_bytes != 0) {
+                const std::uint64_t need = std::uint64_t{device_plan.prefix_image_slabs + 2U} * device_plan.prefix_slab_bytes;
+                if (host_tier / device_plan.prefix_slab_bytes < device_plan.prefix_image_slabs + 2U) {
+                    plan_refuse(*planned, "--host-context-mib is too small for the Inkling 2 prefix cache: one snapshot needs " +
+                                              std::to_string((need + (1ULL << 20U) - 1U) >> 20U) + " MiB");
+                }
+            }
+            if (options.context_cache.ssd_capacity_bytes != 0 && device_plan.prefix_slab_bytes != 0) {
+                const std::uint64_t need = std::uint64_t{device_plan.prefix_image_slabs + 2U} * device_plan.prefix_slab_bytes;
+                if (options.context_cache.ssd_capacity_bytes / device_plan.prefix_slab_bytes < device_plan.prefix_image_slabs + 2U) {
+                    plan_refuse(*planned, "--ssd-context-gib is too small for the Inkling 2 prefix cache: one snapshot needs " +
+                                              std::to_string((need + (1ULL << 30U) - 1U) >> 30U) + " GiB");
+                }
+            }
         }
         planned->ram.planned_bytes      = pinned + host_tier;
         const std::uint64_t spare       = host.available_physical > options.ram_free_bytes
@@ -859,8 +900,20 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     // What the pool was sized from and the headroom it kept (a startup retry adds to it), for the KV capacity's
     // resolution below.
     std::uint64_t pool_sizing_bytes = 0, pool_headroom = headroom;
-    if (!program.causal_scoring) {
-        const VramSnapshot now = open_vram_budget_source(device.device, options.vram_past_budget)->query();
+    // What is free beside the weights now, which a scoring start reads as well as a generation one: the same reserve
+    // check as the plan's, and the resolution's available-after-weights figure (DR RX-846, RX-847).
+    const VramSnapshot now = open_vram_budget_source(device.device, options.vram_past_budget)->query();
+    pool_sizing_bytes      = sizing_of(now, 0);
+    if (program.causal_scoring) {
+        const models::inkling2::ProgramDevicePlan sized = models::inkling2::Program::plan_device(program, model->config());
+        if (sized.fixed_bytes() + headroom > pool_sizing_bytes) {
+            const std::uint64_t mib = 1ULL << 20U;
+            throw std::runtime_error(
+                "Inkling 2: the scoring window, the lanes' state and the workspaces need " +
+                std::to_string((sized.fixed_bytes() + headroom + mib - 1) / mib) + " MiB with the display headroom beside the " +
+                "weights, and " + std::to_string(pool_sizing_bytes / mib) + " MiB of VRAM is free: lower --max-context");
+        }
+    } else {
         if (program.prefix_cache) {
             const HostTierSize tier                   = cache_host_tier(options, pinned_bytes, now, true);
             options.context_cache.host_capacity_bytes = tier.bytes;
@@ -870,8 +923,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             options.context_cache.host_growth_capacity_bytes.reset();
             if (tier.ceiling > tier.bytes) { options.context_cache.host_growth_capacity_bytes = tier.ceiling; }
         }
-        pool_sizing_bytes = sizing_of(now, 0);
-        program.kv_pages  = pool_pages(options, program, model->config(), pool_sizing_bytes, headroom);
+        program.kv_pages = pool_pages(options, program, model->config(), pool_sizing_bytes, headroom);
         const models::inkling2::ProgramDevicePlan sized = models::inkling2::Program::plan_device(program, model->config());
         // An explicit context or capacity that does not fit is refused here, with its figures, before any allocation:
         // checked against what the pool was sized in (an automatic pool always fits it, unless one lane's context
@@ -920,7 +972,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                            q8.parents.size(), q8.source_bytes / kMiB, q8.storage.bytes / kMiB, q8.seconds * 1000.0);
     }
     EngineOptions resolved = options;
-    auto instance          = std::make_unique<Inkling2Instance>(std::move(model), resolved);
+    // The instance takes the Model only once its Parameters and Frontend are built (a failure leaves it to the guard
+    // above); the Frontend parses the template --chat-template names, not the bundled one (DR RX-995, RX-1011).
+    auto instance          = std::make_unique<Inkling2Instance>(model, resolved, template_override);
     if (key) {
         instance->shelf     = shelf;
         instance->shelf_key = key;
@@ -932,11 +986,6 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                            static_cast<unsigned long long>((instance->parameters.lora->factors.bytes + (1U << 20) - 1) >> 20));
     }
     report_ablate_sidecar(options, instance->model->ablate(), instance->model->info().artifact_id);
-    if (!options.chat_template_path.empty()) {
-        models::inkling2::FrontendResources resources = instance->model->resources();
-        resources.chat_template_jinja                 = template_override;
-        instance->frontend = models::inkling2::Frontend(resources, frontend_options(*instance->model, options));
-    }
     // --dynamic-ablation on: the sidecar's gate, and the token that ends a message (a gated prompt's probe reads its
     // last one).
     if (program.dynamic_ablation) {
@@ -1065,7 +1114,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     LoadSummary summary;
     summary.architecture         = std::string(models::architecture_name(models::Architecture::Inkling2Loop));
     summary.model_name           = instance->model->info().name;
-    fill_load_stats(summary, stats, reused, start);
+    fill_load_stats(summary, stats, reused, start, instance->model->draft_storage_stats());
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul", "fp8_e4m3fn_g32_e8m0"};
     if (instance->model->packed().source_bytes != 0) { summary.weight_formats.push_back("bf16_p12"); }
     if (instance->model->q8().source_bytes != 0) { summary.weight_formats.push_back("q8_g32_fp16"); }
@@ -1087,8 +1136,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     // n_vocab is the tokenizer's public domain, not the head's padded rows: the SDK and Serve guards read it (RX-1115).
     ModelMetadata metadata  = base_metadata(instance->model->info().name, instance->model->resources().public_token_count,
                                             text.hidden_size, text.max_position_embeddings);
-    metadata.weights_id     = "nvfp4_mul";
-    metadata.weight_bytes   = instance->model->device_weight_bytes();
+    // Every distinct weight parent once, the routed experts included (RX-1118); a DFlash2 companion's weights are
+    // another artifact's.
+    add_weight_totals(metadata, instance->model->weight_data(), instance->model->draft_storage_stats() != nullptr);
     return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved)};
 }
 

@@ -673,7 +673,8 @@ private:
                 } catch (...) { fail_consumer(); }
             }
 
-            if (caller_error == nullptr) {
+            // Not once the request has settled: a probe that throws then would hide the committed result (RX-1065).
+            if (caller_error == nullptr && !done) {
                 try {
                     if (cancellation.requested()) {
                         request->cancelled.store(true, std::memory_order_release);
@@ -1074,9 +1075,11 @@ private:
         result.reasoning_tokens                = request->output.reasoning_tokens();
         result.finish_reason                   = reason;
         result.matched_stop_string             = request->output.matched_stop_string();
-        if (request->begin) {
-            result.reused_prompt_tokens = request->begin->reused_prompt_tokens;
-            result.prefix_reuse_path    = request->begin->prefix_reuse_path;
+        // The full-prefill summary (equal to the initial binding's when both exist: the prefill checks it), or, for a
+        // request cancelled before its prefill finished, the binding's: the prefix it really reused (RX-1206).
+        if (const auto& begin = request->begin ? request->begin : request->admitted_begin) {
+            result.reused_prompt_tokens = begin->reused_prompt_tokens;
+            result.prefix_reuse_path    = begin->prefix_reuse_path;
             result.cached_block_tokens  = request->cached_block_tokens;
         }
         result.timings                 = request->generation_timings;
@@ -2208,7 +2211,7 @@ private:
         for (std::size_t index = 0; index < count; ++index) {
             const auto& request = waiting[index];
             if (!request->base_plan) { continue; }
-            targets[planned++] = {.id = request->id, .base = &*request->base_plan};
+            targets[planned++] = {.id = request->id, .base = &*request->base_plan, .position = index};
         }
         resources_.prefetch_waiting(*instance_.program, std::span(targets.data(), planned));
     }
@@ -2350,6 +2353,20 @@ private:
                " pages";
     }
 
+    // A paused request whose client cancelled leaves the paused list and is answered once, as the cycle's paused sweep
+    // does; false when it is not cancelled. Only called with no context transaction open.
+    bool settle_cancelled_paused(const std::shared_ptr<Request>& request_ref) {
+        if (!request_ref->cancelled.load(std::memory_order_acquire)) { return false; }
+        const std::shared_ptr<Request> request = request_ref; // the paused list's entry may be the one erased
+        admission_decision_.reset();
+        request->suspended.reset();
+        std::erase(paused_, request);
+        complete_detached_cancelled(request);
+        request_admission_check();
+        publish_runtime_stats();
+        return true;
+    }
+
     // `restoring`: restores the paused progress owner (Scheduler::progress_owner), pausing a
     // resident for its lane or capacity; otherwise admits a fresh request.
     bool try_admit_one(bool restoring) {
@@ -2360,6 +2377,9 @@ private:
                                      [&](const auto& request) { return request->id == owner; })
                       : paused_.end();
         if (restoring && suspended == paused_.end()) { return false; }
+        // A paused request its client cancelled since the cycle's sweep is settled here, before it pauses a resident
+        // for its lane or is quoted and restored (DR RX-1167).
+        if (restoring && settle_cancelled_paused(*suspended)) { return true; }
         // The owner needs a lane: the resident whose pause recomputes least, the next one when it cannot
         // pause now (while the owner is paused no resident reserves a unit, so a victim that refused would
         // never reach a boundary where it can). A paused request that is not a decision needs a general
@@ -2461,9 +2481,30 @@ private:
                 }
                 const SourceCandidate& source = decision.sources[decision.current];
                 const auto binding_started    = Clock::now();
+                // A paused request cancelled while its restore was quoted: no restore transfer starts and no resident
+                // is displaced for it (DR RX-1167). A restore keeps its admitted request's place whatever the initial
+                // queue deadline.
+                if (restoring && settle_cancelled_paused(request)) { return true; }
+                // A fresh request its client cancelled since the sweep (while this cycle planned and inspected
+                // sources) leaves the queue now, before a reservation is charged or its GenerationStart published,
+                // as the sweep would have taken it (candidates RX-293). Cancellation is checked before the deadline
+                // here as in the sweep (expire_pending_requests): a request that is both is cancelled, not a retryable
+                // timeout (DR RX-823, RX-1091).
+                if (!restoring && request->cancelled.load(std::memory_order_acquire)) {
+                    trace_admission(*request, decision, "cancelled before its binding");
+                    admission_decision_.reset();
+                    {
+                        std::lock_guard lock(queue_mutex_);
+                        std::erase(pending_, request);
+                    }
+                    complete_detached_cancelled(request);
+                    request_admission_check();
+                    publish_runtime_stats();
+                    return true;
+                }
                 // The cycle's expiry sweep sampled the clock before this cycle's other work: a fresh request whose
                 // queue deadline passed since then gets the timeout it was promised rather than a binding (candidates
-                // RX-135). A restore keeps its admitted request's place whatever the initial deadline.
+                // RX-135).
                 if (!restoring && binding_started >= request->deadline) {
                     trace_admission(*request, decision, "expired before its binding");
                     admission_decision_.reset();
@@ -2478,21 +2519,20 @@ private:
                     publish_runtime_stats();
                     return true;
                 }
-                // Likewise a fresh request its client cancelled since the sweep (while this cycle planned and inspected
-                // sources): it leaves the queue now, before a reservation is charged or its GenerationStart published,
-                // as the sweep would have taken it (candidates RX-293).
-                if (!restoring && request->cancelled.load(std::memory_order_acquire)) {
-                    trace_admission(*request, decision, "cancelled before its binding");
-                    admission_decision_.reset();
-                    {
-                        std::lock_guard lock(queue_mutex_);
-                        std::erase(pending_, request);
-                    }
-                    complete_detached_cancelled(request);
-                    request_admission_check();
-                    publish_runtime_stats();
-                    return true;
+                // A fresh request's image encode (a Program that stages it whole inside start_binding) watches its
+                // cancellation between items; a resumed one is settled by its own checks (RX-1077).
+                if constexpr (requires { instance_.program->observe_binding_cancellation(CancellationFlagView{}); }) {
+                    instance_.program->observe_binding_cancellation(restoring ? CancellationFlagView{}
+                                                                              : CancellationFlagView{&request->cancelled});
                 }
+                struct ObservationEnds {
+                    typename ModelContract::Program& program;
+                    ~ObservationEnds() {
+                        if constexpr (requires { program.observe_binding_cancellation(CancellationFlagView{}); }) {
+                            program.observe_binding_cancellation(CancellationFlagView{});
+                        }
+                    }
+                } observation_ends{*instance_.program};
                 auto reservation           = instance_.program->start_binding(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,
@@ -2517,6 +2557,29 @@ private:
                     // A request no state of the Engine admits, with the Program's own error (Qwen4:
                     // a Vision window its expert cache cannot lend): it fails alone, now.
                     if (reservation.refusal) {
+                        // The request's cancellation stopped its image encode between items (BindingCancelled): the
+                        // Program unwound the binding, and the request leaves the queue as the one cancelled before its
+                        // binding does, not as a failure (RX-1077).
+                        bool cancelled_in_binding = false;
+                        if (!restoring) {
+                            try {
+                                std::rethrow_exception(reservation.refusal);
+                            } catch (const BindingCancelled&) {
+                                cancelled_in_binding = true;
+                            } catch (...) {}
+                        }
+                        if (cancelled_in_binding) {
+                            trace_admission(*request, decision, "cancelled while its binding staged");
+                            admission_decision_.reset();
+                            {
+                                std::lock_guard lock(queue_mutex_);
+                                std::erase(pending_, request);
+                            }
+                            complete_detached_cancelled(request);
+                            request_admission_check();
+                            publish_runtime_stats();
+                            return true;
+                        }
                         trace_admission(*request, decision, "refused by the Program");
                         fail_unadmittable(request, restoring, reservation.refusal);
                         return true;
@@ -2528,7 +2591,8 @@ private:
                     // resumed request pauses a resident for its turn; a fresh one waits for their release.
                     const auto short_by = [&] { return shortage_text(shortage); };
                     if (reservation.reclaim_cache ? reclaim(shortage, restoring)
-                                                  : restoring && pause_reclaim_victim()) {
+                                                  : restoring && reservation.capacity_possible &&
+                                                        pause_reclaim_victim()) { // never for a source that cannot fit alone (DR RX-1183)
                         trace_admission(*request, decision, [&] {
                             return short_by() + (reservation.reclaim_cache
                                                      ? ", reclaimed from the cache or a pause"
@@ -2874,7 +2938,9 @@ private:
                         continue;
                     }
                     const ExecutionUnit unit{*slots_[lane]->sequence, UnitKind::Prefill, 0U};
-                    if (!instance_.program->reserve_units({&unit, 1})) { continue; }
+                    // The pages free now or no join: a companion's reservation evicts nothing, grows nothing, waits for
+                    // nothing (ReserveMode::FreeOnly, RX-1218).
+                    if (!instance_.program->reserve_units({&unit, 1}, ReserveMode::FreeOnly)) { continue; }
                     runnable_units_[lane] = true;
                     group.push_back(*slots_[lane]->sequence);
                     prefill_companions_.push_back(lane);
@@ -3768,11 +3834,13 @@ private:
                     // A decision's unit is taken out of order: it, and its group's companions, leave the
                     // rotation where it was (Scheduler::prefill_executed).
                     const bool decision_led = request->is_decision();
+                    std::uint32_t served_together = 0; // the lanes this one unit served did not wait for each other
+                    for (const auto member : group) { served_together |= std::uint32_t{1} << member; }
                     const auto age = [&](std::uint32_t at, std::uint64_t tokens) {
                         scheduler_.prefill_executed(at, max_concurrency_, slots_,
                                                     static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                                         tokens, std::numeric_limits<std::uint32_t>::max())),
-                                                    decision_led);
+                                                    decision_led, served_together);
                     };
                     age(*lane, request->prefill_work_tokens + request->replayed_tokens - tokens_before);
                     update_recovery(request);

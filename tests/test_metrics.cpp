@@ -183,6 +183,23 @@ int main() {
           "request settlement must not count the first token again");
     check(final.find("infernix_output_pause_max_seconds_count 0\n") != std::string::npos,
           "outcomes without a second output commit are not observed as pauses");
+    // RX-1192: the request wall series spans the whole request (hosted-tool waits between generations included);
+    // the duration series keeps summing the generations' own time.
+    check(final.find("infernix_request_wall_seconds_count 0\n") != std::string::npos,
+          "outcomes settled without a known start are not observed as wall time");
+    {
+        Metrics walled;
+        walled.configure("walled", options, memory, baseline);
+        GenerationOutcome hosted;
+        hosted.finish_reason         = FinishReason::StopToken;
+        hosted.timings.total_seconds = 0.5; // the generations' engine time
+        walled.done(hosted, 3.0);           // a hosted lookup waited between them
+        const auto text = walled.render(running, true);
+        check(text.find("infernix_request_wall_seconds_count 1\n") != std::string::npos &&
+                  text.find("infernix_request_wall_seconds_sum 3\n") != std::string::npos &&
+                  text.find("infernix_request_duration_seconds_sum 0.5\n") != std::string::npos,
+              "request wall time must include waits the generation duration omits");
+    }
     {
         Metrics paused;
         paused.configure("paused", options, memory, baseline);

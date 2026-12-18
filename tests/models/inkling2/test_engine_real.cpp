@@ -1083,6 +1083,19 @@ int main() {
             const infernix::EnginePlan auto_refused = infernix::Engine::plan(auto_big);
             require(!auto_refused.fits && !auto_refused.max_context,
                     "plan: --max-context auto found a context beside an explicit KV pool that does not fit");
+            // RX-1040: an explicit Host tier below one snapshot image and two spare slabs fits the RAM but the start's
+            // prefix cache refuses it, so the plan refuses it too; the 2 GiB tier of engine_options fits.
+            infernix::EngineOptions tiny_tier = fits;
+            tiny_tier.context_cache.host_capacity_bytes = std::size_t{1} << 20U;
+            const infernix::EnginePlan tiny_refused     = infernix::Engine::plan(tiny_tier);
+            require(!tiny_refused.fits && tiny_refused.error.find("too small for the Inkling 2 prefix cache") != std::string::npos,
+                    "plan: a 1 MiB Host tier was reported to fit (" + tiny_refused.error + ")");
+            // RX-873: a --chat-template file that cannot be read fails the start, so the plan refuses it too.
+            infernix::EngineOptions no_template = fits;
+            no_template.chat_template_path      = "does-not-exist.jinja";
+            const infernix::EnginePlan template_refused = infernix::Engine::plan(no_template);
+            require(!template_refused.fits && template_refused.error.find("chat template") != std::string::npos,
+                    "plan: a missing --chat-template file was reported to fit (" + template_refused.error + ")");
             std::cout << "plan: fits with " << (plan.vram.left_bytes >> 20U) << " MiB left; eight 262K lanes refused: "
                       << refused.error << '\n';
         }

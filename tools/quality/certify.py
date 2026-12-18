@@ -632,9 +632,48 @@ def provenance(build: Path, mode: str) -> dict:
             "corpus": str(CORPUS)}
 
 
+def publish_plan(run: Path, steps: list[dict], plan: dict) -> None:
+    """Publish a plan: steps.json (the work) and plan.json (what the certificate judges) are one plan. plan.json
+    records the digest of the steps.json it was made with and is written last, so a run that stopped between the two
+    files, or whose files come from two plannings, is found by load_plan (RX-831)."""
+    import hashlib
+
+    steps_text = json.dumps(steps, indent=1) + "\n"
+    plan["provenance"]["steps_sha256"] = hashlib.sha256(steps_text.encode("utf-8")).hexdigest()
+    for name, text in (("steps.json", steps_text), ("plan.json", json.dumps(plan, indent=1) + "\n")):
+        path = run / name
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+
+
+class PlanError(Exception):
+    """The run folder's plan cannot be used as it is."""
+
+
+def load_plan(run: Path) -> tuple[list[Step], dict]:
+    import hashlib
+
+    try:
+        steps_text = (run / "steps.json").read_text(encoding="utf-8")
+        plan = json.loads((run / "plan.json").read_text(encoding="utf-8"))
+        steps = [Step(**s) for s in json.loads(steps_text)]
+    except (OSError, ValueError, TypeError) as exc:
+        raise PlanError(f"{run}: the plan is unreadable ({exc}); plan it again") from exc
+    recorded = plan.get("provenance", {}).get("steps_sha256") if isinstance(plan, dict) else None
+    if recorded != hashlib.sha256(steps_text.encode("utf-8")).hexdigest():
+        raise PlanError(f"{run}: steps.json and plan.json are not from one planning; plan it again")
+    return steps, plan
+
+
 def plan_command(args) -> int:
     local = json.loads(Path(args.artifacts).read_text(encoding="utf-8"))
     only = set(args.only.split(",")) if args.only else None
+    if only and (unknown := sorted(only - {c.key for c in CONFIGS})):
+        # a key absent from LOCAL.json is left out and said; a key no configuration has is a typo
+        print(f"unknown configuration key(s) in --only: {', '.join(unknown)} "
+              f"(known: {', '.join(c.key for c in CONFIGS)})", file=sys.stderr)
+        return 2
     planner = Planner(local, Path(args.build).resolve(), Path(args.store).resolve(), Path(args.out).resolve(),
                       args.mode, only, args.kv_cell, Path(args.reuse).resolve() if args.reuse else None)
     planner.plan()
@@ -642,12 +681,11 @@ def plan_command(args) -> int:
     (run / "logs").mkdir(parents=True, exist_ok=True)
     (run / "checks").mkdir(parents=True, exist_ok=True)
     (run / "arms").mkdir(parents=True, exist_ok=True)
-    (run / "steps.json").write_text(json.dumps([asdict(s) for s in planner.steps], indent=1) + "\n", encoding="utf-8")
     prov = provenance(planner.build, args.mode)
     prov["left_out"] = planner.left_out
     plan = {"provenance": prov, "decisions": planner.decisions, "disclosures": planner.disclosures,
             "checks": planner.checks, "inputs": planner.inputs}
-    (run / "plan.json").write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
+    publish_plan(run, [asdict(s) for s in planner.steps], plan)
     blocks: dict[str, int] = {}
     for s in planner.steps:
         blocks[s.block] = blocks.get(s.block, 0) + 1
@@ -738,12 +776,21 @@ def in_run(step: Step, run: Path) -> bool:
 
 def run_command(args) -> int:
     run = Path(args.run).resolve()
-    steps = [Step(**s) for s in json.loads((run / "steps.json").read_text(encoding="utf-8"))]
+    try:
+        steps, plan = load_plan(run)
+    except PlanError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     status = run / "status.jsonl"
     blocks = set(args.blocks.split(",")) if args.blocks else None
+    if blocks is not None and (unknown := sorted(blocks - {s.block for s in steps})):
+        # a block that names no step is a typo, not work already done: nothing is run, nothing is certified
+        print(f"unknown block(s) in --blocks: {', '.join(unknown)} (this plan has: "
+              f"{', '.join(dict.fromkeys(s.block for s in steps))})", file=sys.stderr)
+        return 2
     try:
-        build = Path(json.loads((run / "plan.json").read_text(encoding="utf-8"))["provenance"]["build"]).resolve()
-    except (OSError, ValueError, KeyError, TypeError):
+        build = Path(plan["provenance"]["build"]).resolve()
+    except (KeyError, TypeError):
         build = None
     stamps_path = run / "stamps.json"
     try:

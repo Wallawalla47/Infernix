@@ -1,7 +1,9 @@
 #include "media/decode/decode.h"
+#include "media/decode/png_chunks.h"
 #include "media/decode/resize.h"
 #include "fixtures/media/jpeg.h"
 #include "fixtures/media/video_extra.h"
+#include "fixtures/media/video_fix.h"
 #include "fixtures/media/video_png.h"
 #include "fixtures/media/webp_gif.h"
 
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <span>
@@ -1466,6 +1469,210 @@ void test_unrepresentable_media_and_frame_orientation() {
     }
 }
 
+// RX-827, RX-882, RX-883, RX-921, RX-1371, RX-1410, RX-1416, RX-1426 (tests/fixtures/media/make_video_fix.py).
+void test_media_rx827() {
+    namespace md = infernix::media::decode;
+    // RX-827: the container's 8 s (a longer alternate track) is not the 1 s default track's duration.
+    {
+        const auto clip = decode_base64(video_fix_fixtures::two_track_mkv);
+        md::Policy policy;
+        policy.max_video_duration_seconds = 3.0;
+        const md::VideoInfo info = md::inspect_video(clip, policy, 4.0, 1, 768);
+        if (info.width != 32) { throw std::runtime_error("RX-827: the default track was not selected"); }
+    }
+}
+
+void test_media_rx882() {
+    namespace md = infernix::media::decode;
+    // RX-882: a usable display matrix decides; the stale 45-degree rotate tag beside it is not read.
+    {
+        const auto clip = decode_base64(video_fix_fixtures::rotate_tag_mkv);
+        const md::VideoInfo info = md::inspect_video(clip, {}, 1.0, 1, 1);
+        if (info.width != 32 || info.height != 64) { throw std::runtime_error("RX-882: the display matrix was not used"); }
+    }
+}
+
+void test_media_rx883() {
+    namespace md = infernix::media::decode;
+    // RX-883: a shear is no rotation, so it is refused instead of shown as an unrotated picture.
+    {
+        auto bytes                 = decode_base64(video_png_fixtures::orient_mp4);
+        const std::string_view tag = "tkhd";
+        const auto at              = std::search(bytes.begin(), bytes.end(), tag.begin(), tag.end(),
+                                                 [](std::uint8_t byte, char c) { return byte == static_cast<std::uint8_t>(c); });
+        if (at == bytes.end()) { throw std::runtime_error("RX-883: no tkhd box"); }
+        const std::size_t matrix_at = static_cast<std::size_t>(at - bytes.begin()) + 4 + 40;
+        const std::int32_t values[9] = {1 << 16, 0, 0, 1 << 15, 1 << 16, 0, 0, 0, 0x40000000}; // x' = x + y / 2
+        for (int i = 0; i < 9; ++i) {
+            for (int b = 0; b < 4; ++b) {
+                bytes[matrix_at + 4U * static_cast<std::size_t>(i) + static_cast<std::size_t>(b)] =
+                    static_cast<std::uint8_t>(static_cast<std::uint32_t>(values[i]) >> (24 - 8 * b));
+            }
+        }
+        try {
+            (void)md::inspect_video(bytes, {}, 2.0, 1, 1);
+            throw std::runtime_error("RX-883: a sheared display matrix was accepted");
+        } catch (const md::Error& error) {
+            if (error.kind() != md::ErrorKind::InvalidInput) { throw; }
+        }
+    }
+}
+
+void test_media_rx1371() {
+    namespace md = infernix::media::decode;
+    // RX-1371: the probe refuses the color matrix that conversion refuses.
+    {
+        const auto clip = decode_base64(video_extra_fixtures::bt2020_cl_mkv);
+        try {
+            (void)md::inspect_video(clip, {}, 1.0, 1, 1);
+            throw std::runtime_error("RX-1371: a BT.2020 constant-luminance clip was counted");
+        } catch (const md::Error& error) {
+            if (error.kind() != md::ErrorKind::InvalidInput) { throw; }
+        }
+    }
+}
+
+void test_media_rx1426() {
+    namespace md = infernix::media::decode;
+    // RX-1426: a still keeps its coded geometry where a video of the same stream shows its sample aspect ratio.
+    {
+        const auto clip = decode_base64(video_png_fixtures::anamorphic_mp4);
+        const md::ImageInfo still = md::inspect_image(clip, {});
+        const md::Image image     = md::decode_image(clip, {});
+        const md::VideoInfo video = md::inspect_video(clip, {}, 1.0, 1, 1);
+        if (!(video.width > video.height) || still.width != video.height || still.height != video.height ||
+            image.width != still.width || image.height != still.height) {
+            throw std::runtime_error("RX-1426: a still image took the sample aspect ratio");
+        }
+    }
+}
+
+void test_media_rx1416() {
+    namespace md = infernix::media::decode;
+    // RX-1416: 16-bit samples 0x00ff, 0x017f, 0x7fff keep their high byte (0, 1, 127), as the native PNG path does.
+    {
+        const auto clip = decode_base64(video_fix_fixtures::rgb48_nut);
+        const md::Image image = md::decode_image(clip, {});
+        expect_pixel(image, 0, 0, {0, 1, 127}, 0);
+    }
+}
+
+void test_media_rx1414() {
+    namespace md = infernix::media::decode;
+    // RX-1414: a GIF still keeps the palette colour stored for its transparent index (as Pillow and the PNG path do);
+    // FFmpeg's decoder hands over white there. A 2 x 1 image: pixel 0 has palette index 0, pixel 1 index 1.
+    using Bytes = std::vector<std::uint8_t>;
+    const auto gif = [](const Bytes& global, const Bytes& local, bool transparent_index_0) {
+        Bytes out = {'G', 'I', 'F', '8', '9', 'a', 2, 0, 1, 0, static_cast<std::uint8_t>(0x80), 0, 0};
+        out.insert(out.end(), global.begin(), global.end());
+        if (transparent_index_0) { out.insert(out.end(), {0x21, 0xF9, 4, 1, 0, 0, 0, 0}); }
+        out.insert(out.end(), {0x2C, 0, 0, 0, 0, 2, 0, 1, 0, static_cast<std::uint8_t>(local.empty() ? 0x00 : 0x80)});
+        out.insert(out.end(), local.begin(), local.end());
+        out.insert(out.end(), {2, 2, 0x44, 0x0A, 0, 0x3B}); // LZW: clear, 0, 1, end of information
+        return out;
+    };
+    const Bytes red_blue = {255, 0, 0, 0, 0, 255};
+    const Bytes green_white = {0, 255, 0, 255, 255, 255};
+    md::Policy keep;
+    keep.keep_alpha = true;
+    // A global palette: the stored red, not white; the opaque pixel as before; the alpha plane only when kept.
+    {
+        const Bytes bytes = gif(red_blue, {}, true);
+        const md::Image image = md::decode_image(bytes, {});
+        expect_pixel(image, 0, 0, {255, 0, 0}, 0);
+        expect_pixel(image, 1, 0, {0, 0, 255}, 0);
+        const md::Image kept = md::decode_image(bytes, keep);
+        expect_pixel(kept, 0, 0, {255, 0, 0}, 0);
+        if (kept.alpha.size() != 2 || kept.alpha[0] != 0 || kept.alpha[1] != 255 || !image.alpha.empty()) {
+            throw std::runtime_error("RX-1414: the GIF alpha plane is wrong");
+        }
+    }
+    // A local palette overrides the global one.
+    {
+        const md::Image image = md::decode_image(gif(green_white, red_blue, true), {});
+        expect_pixel(image, 0, 0, {255, 0, 0}, 0);
+        expect_pixel(image, 1, 0, {0, 0, 255}, 0);
+    }
+    // Without a transparent index nothing changes.
+    {
+        const md::Image image = md::decode_image(gif(red_blue, {}, false), {});
+        expect_pixel(image, 0, 0, {255, 0, 0}, 0);
+        expect_pixel(image, 1, 0, {0, 0, 255}, 0);
+    }
+}
+
+void test_media_rx921() {
+    namespace md = infernix::media::decode;
+    // RX-921: a reported duration reaches every selected frame's timestamp.
+    for (const std::string_view clip : {video_png_fixtures::vfr_mp4, video_png_fixtures::vfr_mkv}) {
+        const auto bytes         = decode_base64(clip);
+        const md::VideoInfo info = md::inspect_video(bytes, {}, 24.0, 1, 768);
+        if (info.timestamps.empty() || info.duration < info.timestamps.back()) {
+            throw std::runtime_error("RX-921: the duration is shorter than a selected timestamp");
+        }
+    }
+}
+
+void test_media_rx1171() {
+    namespace md = infernix::media::decode;
+    // RX-1171: the checkpoint is polled to the end of a conversion, so a cancellation at the last poll is honoured.
+    {
+        const auto clip = decode_base64(video_extra_fixtures::eight_frame_mkv);
+        const auto webp = decode_base64(webp_gif_fixtures::cases[0].encoded);
+        for (const bool video : {true, false}) {
+            int polls = 0;
+            md::Policy policy;
+            policy.checkpoint = [&] { ++polls; };
+            if (video) {
+                (void)md::decode_video(clip, policy, 4.0, 4, 768);
+            } else {
+                (void)md::decode_image(webp, policy);
+            }
+            const int last = polls;
+            // Polls before the conversion alone gave 18 (a video of four sampled frames) and 3 (the image); each conversion now polls on entry and exit and along its rows.
+            if (last < (video ? 30 : 6)) { throw std::runtime_error("RX-1171: a conversion did not poll the checkpoint: " + std::to_string(last)); }
+            polls          = 0;
+            policy.checkpoint = [&] {
+                if (++polls == last) { throw std::runtime_error("cancelled"); }
+            };
+            bool stopped = false;
+            try {
+                if (video) {
+                    (void)md::decode_video(clip, policy, 4.0, 4, 768);
+                } else {
+                    (void)md::decode_image(webp, policy);
+                }
+            } catch (const std::runtime_error&) { stopped = true; }
+            if (!stopped) { throw std::runtime_error("RX-1171: a cancellation at the last poll was ignored"); }
+        }
+    }
+}
+
+void test_media_rx1410() {
+    namespace md = infernix::media::decode;
+    // RX-1410: an APNG's poster is the same bytes without its animation chunks; a plain PNG has none to strip.
+    {
+        const auto chunk = [](std::string_view type, std::size_t length) {
+            std::vector<std::uint8_t> out(4 + 4 + length + 4, 0);
+            for (int i = 0; i < 4; ++i) { out[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(length >> (24 - 8 * i)); }
+            std::copy(type.begin(), type.end(), out.begin() + 4);
+            return out;
+        };
+        std::vector<std::uint8_t> apng(md::kPngSignature.begin(), md::kPngSignature.end());
+        for (const auto& c : {chunk("IHDR", 13), chunk("acTL", 8), chunk("IDAT", 3), chunk("fcTL", 26), chunk("fdAT", 4),
+                              chunk("IEND", 0)}) {
+            apng.insert(apng.end(), c.begin(), c.end());
+        }
+        const auto poster = md::png_poster_without_animation(apng);
+        std::vector<std::uint8_t> expected(md::kPngSignature.begin(), md::kPngSignature.end());
+        for (const auto& c : {chunk("IHDR", 13), chunk("IDAT", 3), chunk("IEND", 0)}) {
+            expected.insert(expected.end(), c.begin(), c.end());
+        }
+        if (poster != expected) { throw std::runtime_error("RX-1410: the poster kept an animation chunk"); }
+        if (!md::png_poster_without_animation(expected).empty()) { throw std::runtime_error("RX-1410: a plain PNG was rewritten"); }
+    }
+}
+
 int main() {
     try {
         test_issue_20_unaligned_jpeg();
@@ -1512,6 +1719,7 @@ int main() {
         attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
         attempt("changing_resolution_budget", test_changing_resolution_budget);
         attempt("unrepresentable_media_and_frame_orientation", test_unrepresentable_media_and_frame_orientation);
+        for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{{"rx827", test_media_rx827}, {"rx882", test_media_rx882}, {"rx883", test_media_rx883}, {"rx1371", test_media_rx1371}, {"rx1426", test_media_rx1426}, {"rx1416", test_media_rx1416}, {"rx1414", test_media_rx1414}, {"rx921", test_media_rx921}, {"rx1171", test_media_rx1171}, {"rx1410", test_media_rx1410}}) { attempt(name, test); }
         if (failures != 0) { return 1; }
         std::cout << "ok\n";
         return 0;

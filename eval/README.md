@@ -71,7 +71,8 @@ Concurrency has two levels:
 - optional job `max_concurrency` caps how many target slots one job may reserve.
 
 For EvalScope, the granted job slots become `eval_batch_size`. Multiple jobs sharing a target can
-never reserve more slots than the target capacity. For `infernix-serve`, match the target capacity to
+never reserve more slots than the target capacity; targets that address one server (the same `base_url`)
+share one budget, and a suite whose such targets declare different capacities is rejected. For `infernix-serve`, match the target capacity to
 the server's startup `--max-concurrency`; an individual long-output job may set a lower concurrency
 when its KV entitlement requires it.
 

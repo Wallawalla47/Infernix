@@ -19,13 +19,27 @@ std::string local_day(std::int64_t ms) {
     return day;
 }
 
+bool is_valid_day(const std::string& day) {
+    if (day.size() != 10 || day[4] != '-' || day[7] != '-') { return false; }
+    for (std::size_t i = 0; i < day.size(); ++i) {
+        if (i != 4 && i != 7 && (day[i] < '0' || day[i] > '9')) { return false; }
+    }
+    const int y      = std::stoi(day.substr(0, 4));
+    const int m      = std::stoi(day.substr(5, 2));
+    const int d      = std::stoi(day.substr(8, 2));
+    const bool leap  = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    static const int month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12 || d < 1) { return false; }
+    return d <= month_days[m - 1] + (m == 2 && leap ? 1 : 0);
+}
+
 std::string add_days(const std::string& day, const int days) {
     int y = 0;
     unsigned m = 0;
     unsigned d = 0;
     char tail  = 0;
-    if (day.size() != 10 || std::sscanf(day.c_str(), "%4d-%2u-%2u%c", &y, &m, &d, &tail) != 3 || m < 1 || m > 12 ||
-        d < 1 || d > 31) {
+    if (!is_valid_day(day)) { throw std::invalid_argument("a day is a real calendar date, YYYY-MM-DD: " + day); }
+    if (std::sscanf(day.c_str(), "%4d-%2u-%2u%c", &y, &m, &d, &tail) != 3) {
         throw std::invalid_argument("a day is YYYY-MM-DD: " + day);
     }
     // Days since 1970-01-01 of a proleptic Gregorian date, and back (H. Hinnant's civil-day algorithms).
@@ -146,6 +160,11 @@ Json UsageBook::rows(const std::string& from, const std::string& to) const {
 void UsageBook::flush() {
     std::lock_guard lock(mutex_);
     if (dirty_) { save_locked(); }
+}
+
+void UsageBook::flush_if_due(const std::int64_t interval_ms) {
+    std::lock_guard lock(mutex_);
+    if (dirty_ && now_ms() - last_save_ms_ >= interval_ms) { save_locked(); }
 }
 
 void UsageBook::save_locked() {

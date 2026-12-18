@@ -429,7 +429,13 @@ public:
     // The Engine's observer for the Program's run-time warnings (--dynamic-ablation's); without one they go to stderr.
     void set_diagnostics(DiagnosticObserver observer);
     // Reservations stay owned by their lane through commit. Failure leaves prior permits intact.
-    [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
+    // The cancellation of the fresh request whose start_binding follows (empty again after it): a media prompt's image
+    // encode, which start_binding runs whole, stops between items once it is requested, and start_binding then returns
+    // a refusal holding runtime::BindingCancelled (RX-1077).
+    void observe_binding_cancellation(runtime::CancellationFlagView cancellation) noexcept;
+    // Qwen3.5's reservation takes only the pages free now in either mode (it never evicts, grows or waits).
+    [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units,
+                                                             runtime::ReserveMode mode = runtime::ReserveMode::Reclaim);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;
     [[nodiscard]] BindingReservation
     start_binding(const RequestBasePlan& base, runtime::LaneId lane, const SourceCandidate& source,

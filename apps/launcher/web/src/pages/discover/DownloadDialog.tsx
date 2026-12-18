@@ -269,6 +269,12 @@ export function DownloadDialog({
 
   /** Closing the dialog while the requests are being sent stops the ones not yet sent. */
   const dismissed = useRef(false);
+  /** Counts the times the dialog opened, closed or changed repository: a submission that outlives its own dialog
+   * must not close (or keep sending for) the one opened after it. */
+  const dialogRun = useRef(0);
+  useEffect(() => {
+    dialogRun.current += 1;
+  }, [open, repo]);
   const changeOpen = (next: boolean) => {
     if (!next && submitting) dismissed.current = true;
     onOpenChange(next);
@@ -279,13 +285,14 @@ export function DownloadDialog({
     if (list.length === 0 || dest.length === 0) return;
     setSubmitting(true);
     dismissed.current = false;
+    const run = dialogRun.current;
     // The requests start one by one: once one is queued the dialog closes whatever follows, so a retry never
     // queues it twice, and a failure says which were queued.
     const queued: DownloadRequest[] = [];
     try {
       for (const request of list) {
         // Cancelled (the dialog closed) while an earlier one was being sent: the rest are not sent.
-        if (dismissed.current) break;
+        if (dismissed.current || dialogRun.current !== run) break;
         await api.startDownload(request);
         queued.push(request);
       }
@@ -313,7 +320,8 @@ export function DownloadDialog({
     try {
       await queryClient.invalidateQueries({ queryKey: ["downloads"] });
       if (queued.length > 0) onQueued();
-      onOpenChange(false);
+      // Only the dialog that was submitted closes: another opened meanwhile keeps its own choice.
+      if (dialogRun.current === run) onOpenChange(false);
     } finally {
       setSubmitting(false);
     }

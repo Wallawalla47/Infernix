@@ -186,7 +186,7 @@ def run_matrix(tmp_path: Path, monkeypatch, weights: Path, *, resume: bool, retu
                     "artifact_type": "infernix_bench_report",
                     "tool": "infernix_bench",
                     "artifact": {"path": command[command.index("--weights") + 1]},
-                    "tests": [{"label": "p128", "prefill_tok_s_mean": 123.0}] if tests is None else tests,
+                    "tests": [{"label": "pp128", "prefill_tok_s_mean": 123.0}] if tests is None else tests,
                 }
             ),
             encoding="utf-8",
@@ -238,6 +238,27 @@ def test_a_failed_child_and_an_empty_report_are_not_results(tmp_path, monkeypatc
     assert "no measurement" in (tmp_path / "empty" / "failures.json").read_text(encoding="utf-8")
     # Resuming over the schema-valid empty report runs the case again instead of reusing it.
     assert len(run_matrix(tmp_path, monkeypatch, weights, resume=True, tests=[], expect=1, out="empty")) == 1
+
+
+def test_a_partial_or_metric_free_report_is_not_a_result(tmp_path, monkeypatch) -> None:
+    """RX-799: the case asks for pp128 only; another test, a missing one, a row with no rate or a non-finite
+    rate is not that measurement."""
+    from tools.bench.run_infernix_bench_matrix import BenchCase, expected_test_labels, has_measurements
+
+    case = BenchCase("prefill_length", "p", ("-p", "128,256", "-n", "8", "-pg", "64,4"), 1, 0)
+    assert expected_test_labels(case.args) == ["pp128", "pp256", "tg8", "pp64+tg4"]
+    good = [{"label": "pp128", "prefill_tok_s_mean": 1.0}, {"label": "pp256", "prefill_tok_s_mean": 1.0},
+            {"label": "tg8", "decode_output_tok_s_mean": 2.0},
+            {"label": "pp64+tg4", "prefill_tok_s_mean": 1.0, "decode_output_tok_s_mean": 2.0}]
+    assert has_measurements({"tests": good}, case)
+    assert not has_measurements({"tests": good[:2]}, case)  # an interrupted multi-test output
+    assert not has_measurements({"tests": [{"label": "pp128"}, *good[1:]]}, case)  # no metrics
+    assert not has_measurements({"tests": [dict(good[0], prefill_tok_s_mean=float("nan")), *good[1:]]}, case)
+    assert not has_measurements({"tests": [good[0], good[1], good[2], {"label": "pp64+tg4", "prefill_tok_s_mean": 1.0}]}, case)
+
+    weights = weights_file(tmp_path)
+    run_matrix(tmp_path, monkeypatch, weights, resume=False, tests=[{"label": "pp128"}], expect=1, out="nometric")
+    assert not list((tmp_path / "nometric" / "json").rglob("*.identity.json"))
 
 
 def test_a_clean_rerun_removes_the_obsolete_failure_report(tmp_path, monkeypatch) -> None:

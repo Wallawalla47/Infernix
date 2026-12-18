@@ -23,6 +23,7 @@
 #include "runtime/engine/model_shelf.h"
 #include "runtime/engine/stop_request.h"
 #include "runtime/engine/qwen4_instance.h"
+#include "runtime/expert_offload/engine_activity.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 #include "runtime/expert_offload/route_trace.h"
 
@@ -359,21 +360,22 @@ class LosslessNoiseClaim {
 public:
     LosslessNoiseClaim() = default;
 
+    // Whether a lossless Engine of `options` would be refused now beside a held claim: the claim's own test, without
+    // taking it (Engine::plan, RX-1098; the start rechecks under its own lock).
+    static void check(const EngineOptions& options) {
+        if (!options.lossless) { return; }
+        std::lock_guard lock(mutex());
+        const auto found = claims().find(options.device);
+        refuse_if_different(options, found == claims().end() ? 0U : found->second.holders,
+                            found == claims().end() ? Setting{} : found->second.setting);
+    }
+
     explicit LosslessNoiseClaim(const EngineOptions& options) {
         if (!options.lossless) { return; }
-        // With no seed every unit rounds to nearest: the units and the scale then change nothing.
-        const Setting setting = options.lossless_noise_seed == 0
-                                    ? Setting{}
-                                    : Setting{options.lossless_noise_seed, options.lossless_noise_units,
-                                              options.lossless_noise_scale};
         std::lock_guard lock(mutex());
         auto& [held, holders] = claims()[options.device];
-        if (holders != 0 && !(held == setting)) {
-            throw std::invalid_argument(
-                "another lossless Engine on device " + std::to_string(options.device) +
-                " runs a different noise setting (--lossless-noise-*): the lossless ops' noise is set per device, "
-                "so stop that Engine first or use the same setting");
-        }
+        const Setting setting = setting_of(options);
+        refuse_if_different(options, holders, held);
         if (holders == 0) {
             ops::lossless_set_noise(setting.seed, setting.units, setting.scale);
             held = setting;
@@ -400,6 +402,20 @@ private:
         float scale         = 1.0F;
         bool operator==(const Setting&) const = default;
     };
+    // With no seed every unit rounds to nearest: the units and the scale then change nothing.
+    static Setting setting_of(const EngineOptions& options) {
+        return options.lossless_noise_seed == 0
+                   ? Setting{}
+                   : Setting{options.lossless_noise_seed, options.lossless_noise_units, options.lossless_noise_scale};
+    }
+    static void refuse_if_different(const EngineOptions& options, std::uint32_t holders, const Setting& held) {
+        if (holders != 0 && !(held == setting_of(options))) {
+            throw std::invalid_argument(
+                "another lossless Engine on device " + std::to_string(options.device) +
+                " runs a different noise setting (--lossless-noise-*): the lossless ops' noise is set per device, "
+                "so stop that Engine first or use the same setting");
+        }
+    }
     struct Claim {
         Setting setting;
         std::uint32_t holders = 0;
@@ -458,6 +474,9 @@ public:
         : options(normalize(std::move(engine_options))),
           device(initialize_device(options)), noise_claim(options) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        // The host's idle page-locked expert chunks serve a Qwen4 start only: another family's start (whose model the
+        // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
+        if (slot_pool && architecture != models::Architecture::Qwen4) { slot_pool->release_idle(); }
         if (architecture == models::Architecture::Inkling2Loop) {
             auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
             options             = std::move(constructed.options);
@@ -477,7 +496,24 @@ public:
             return;
         }
         if (architecture == models::Architecture::Qwen4) {
-            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool), shelf);
+            auto constructed = [&] {
+                try {
+                    return runtime::construct_qwen4(options, device, nullptr, slot_pool, shelf);
+                } catch (const runtime::ResidentExpertsRefused& resident) {
+                    // The card's size chose resident experts, but what other programs hold now leaves too little
+                    // room: the offloaded route, which needs less VRAM, is tried before refusing (RX-1076).
+                    runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                                                "the routed experts do not fit in VRAM beside what other programs "
+                                                "hold now (%s): starting with them offloaded",
+                                                resident.what());
+                    try {
+                        return runtime::construct_qwen4(options, device, nullptr, slot_pool, shelf, false);
+                    } catch (const std::exception& offloaded) {
+                        throw std::runtime_error(std::string(resident.what()) + "; with the experts offloaded: " +
+                                                 offloaded.what());
+                    }
+                }
+            }();
             options           = std::move(constructed.options);
             qwen4             = std::move(constructed.instance);
             load              = std::move(constructed.load);
@@ -539,6 +575,7 @@ public:
     }
 
     void stop() noexcept {
+        running.end(); // a stopping Engine no longer shares the machine with a calibration (RX-1292)
         (void)runtime::begin_stop(stop_requested, [this] {
             std::visit(
                 [](auto& state) {
@@ -625,6 +662,9 @@ public:
     ModelSamplingDefaults sampling_defaults;
     Core core;
     std::atomic<bool> stop_requested{false};
+    // Counted once the start has completed (Engine's constructors), until stop(): a CPU-rate calibration of another
+    // Engine in this process that overlaps it does not publish its readings as a quiet reference.
+    runtime::expert_offload::RunningEngine running;
     // device_memory(): its own source, opened at the first reading.
     std::mutex vram_mutex;
     std::unique_ptr<VramBudgetSource> vram_source;
@@ -655,7 +695,8 @@ void EngineHost::release() noexcept {
 
 std::uint64_t EngineHost::kept_bytes() const noexcept {
     try {
-        return impl_ ? impl_->slots->idle_bytes() : 0;
+        // The idle expert slots and the kept Model's page-locked host objects: what release() gives back (RX-1124).
+        return impl_ ? impl_->slots->idle_bytes() + impl_->models->kept_pinned_bytes() : 0;
     } catch (...) {
         return 0;
     }
@@ -719,6 +760,7 @@ Engine::Engine(EngineOptions options) {
     StartupObserver startup_observer = options.startup_observer;
     StartupPhaseScope startup_phase(startup_observer, StartupPhase::EngineStartup);
     impl_ = std::make_shared<Impl>(std::move(options));
+    impl_->running.begin();
     startup_phase.complete();
 }
 
@@ -730,7 +772,24 @@ Engine::Engine(EngineOptions options, EngineHost& host) {
     // The Program shares the host's slot pool (ProgramOptions::expert_slot_pool): its tier gives the chunks back
     // when it ends, even after the host itself is gone.
     impl_ = std::make_shared<Impl>(std::move(options), host.impl_->slots, host.impl_->models);
+    impl_->running.begin();
     startup_phase.complete();
+}
+
+std::string Engine::artifact_architecture(const std::filesystem::path& artifact) {
+    // Every family reports its text component's one architecture name (Qwen3.5 and Qwen4 resolve it with the model
+    // type, which never renames it; Inkling 2 requires it).
+    const artifact::Reader reader(artifact);
+    const auto& components = reader.directory().components;
+    const auto text        = components.find("text");
+    if (text == components.end()) {
+        throw std::invalid_argument(artifact.string() + ": the artifact has no text component");
+    }
+    const auto names = text->second.config.find("architectures");
+    if (names == text->second.config.end() || !names->is_array() || names->size() != 1 || !(*names)[0].is_string()) {
+        throw std::invalid_argument(artifact.string() + ": the text component names no single architecture");
+    }
+    return (*names)[0].get<std::string>();
 }
 
 EnginePlan Engine::plan(EngineOptions engine_options) {
@@ -739,6 +798,8 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     const CallerDevice caller;
     models::Architecture architecture = models::Architecture::Qwen3_5;
     EngineOptions options             = normalize_options(std::move(engine_options), architecture);
+    // A start beside a held lossless noise setting of another kind is refused: so is its plan (RX-1098).
+    LosslessNoiseClaim::check(options);
     // The start's CUDA context and stack reserve come first there too, so the free memory the plan
     // reads is the free memory a start would read.
     DeviceContext device = initialize_device(options);

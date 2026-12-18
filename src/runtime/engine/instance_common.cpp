@@ -33,7 +33,12 @@ artifacts_beside(const std::filesystem::path& artifact_path, const std::function
         }
         try {
             const artifact::Reader reader(path); // a continuation part or an unreadable file throws
-            if (accepts(reader.directory())) { out.push_back(path); }
+            if (!accepts(reader.directory())) { continue; }
+            // A companion whose continuation parts are not all there (a download in progress) would pass on its entry
+            // alone and abort the start when its weights load, where the bundled drafter would have served (RX-1160):
+            // each part's header and length are checked here, as the load will.
+            for (std::size_t part = 1; part < reader.directory().files.size(); ++part) { (void)reader.file_path(part); }
+            out.push_back(path);
         } catch (const std::exception&) {}
     }
     std::sort(out.begin(), out.end());
@@ -97,15 +102,16 @@ void report_unused_kept_ssd_files(const EngineOptions& options, const std::files
 }
 
 void fill_load_stats(LoadSummary& summary, const artifact::MaterializationStats& stats, bool reused,
-                     std::chrono::steady_clock::time_point start) {
+                     std::chrono::steady_clock::time_point start, const artifact::MaterializationStats* draft) {
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     summary.weights_reused       = reused;
-    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
-    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
-    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
-    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
-    summary.device_object_count  = stats.device_object_count;
-    summary.host_object_count    = stats.host_object_count;
+    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds + (draft ? draft->upload_seconds : 0.0);
+    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes + (draft ? draft->read_bytes : 0U);
+    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes + (draft ? draft->h2d_bytes : 0U);
+    summary.peak_staging_bytes =
+        reused ? 0U : std::max(stats.peak_staging_bytes, draft ? draft->peak_staging_bytes : std::uint64_t{0});
+    summary.device_object_count = stats.device_object_count + (draft ? draft->device_object_count : 0U);
+    summary.host_object_count   = stats.host_object_count + (draft ? draft->host_object_count : 0U);
 }
 
 ModelMetadata base_metadata(std::string model_id, std::uint64_t vocab_size, std::uint64_t embedding_size,

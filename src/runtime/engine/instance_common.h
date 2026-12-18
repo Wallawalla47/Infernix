@@ -5,6 +5,7 @@
 // sequence and only the step's logic and its observable texts live here once. Sizing formulas
 // shared by Engine::plan live in engine_plan.h; the Host-memory ledger's in expert_memory.h.
 
+#include "artifact/formats.h"
 #include "artifact/framing.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
@@ -17,9 +18,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix::runtime {
@@ -70,12 +74,44 @@ void report_unused_kept_ssd_files(const EngineOptions& options, const std::files
                                   const std::filesystem::path& kept);
 
 // The LoadSummary's read and upload figures: a start that took a kept Model (`reused`) read and uploaded nothing.
+// `draft`: a DFlash2 companion's own materialization, loaded serially after the main one: its bytes, counts and upload
+// time add, the staging peak is the larger of the two (the staging is reused one after the other).
 void fill_load_stats(LoadSummary& summary, const artifact::MaterializationStats& stats, bool reused,
-                     std::chrono::steady_clock::time_point start);
+                     std::chrono::steady_clock::time_point start,
+                     const artifact::MaterializationStats* draft = nullptr);
 
 // The model facts every family's ModelMetadata starts from (/v1/models).
 [[nodiscard]] ModelMetadata base_metadata(std::string model_id, std::uint64_t vocab_size, std::uint64_t embedding_size,
                                           std::uint64_t native_context);
+
+// ModelMetadata's weight totals from a family's bound weights (each has `name` and `view`): the logical elements and the
+// encoded payload bytes of every distinct weight parent, routed experts included whether they are resident, pinned or
+// streamed from the SSD tier, so the totals describe the model and not the residency a start chose (RX-1118). Several
+// weights can share a parent (tied embeddings, packed projections): each is counted once. `weights_id` is the format
+// covering the most elements. A DFlash2 companion artifact's weights (named "dflash2/", present only when a companion
+// is loaded) are a separate artifact and are left out.
+template <class Bound>
+void add_weight_totals(ModelMetadata& metadata, std::span<const Bound> weights, bool companion_loaded) {
+    std::set<const WeightParent*> counted;
+    std::map<std::string, std::uint64_t> elements_by_format;
+    for (const Bound& weight : weights) {
+        if (companion_loaded && std::string_view(weight.name).starts_with("dflash2/")) { continue; }
+        for (const auto& part : weight.view.parts) {
+            if (part.parent == nullptr || !counted.insert(part.parent).second) { continue; }
+            metadata.parameters += part.parent->geometry.elements;
+            metadata.weight_bytes += part.parent->geometry.bytes;
+            elements_by_format[std::string(artifact::format_name(part.parent->geometry.format))] +=
+                part.parent->geometry.elements;
+        }
+    }
+    std::uint64_t dominant = 0;
+    for (const auto& [name, elements] : elements_by_format) {
+        if (elements > dominant) {
+            dominant            = elements;
+            metadata.weights_id = name;
+        }
+    }
+}
 
 // "<prefix>weights kept on the EngineHost by an earlier Engine (N GiB), not read again" (Debug), for a start that took
 // a kept Model holding `device_bytes`.

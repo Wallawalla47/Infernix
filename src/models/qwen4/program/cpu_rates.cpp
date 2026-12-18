@@ -22,6 +22,7 @@
 
 #include "core/cpu_topology.h"
 #include "core/host_load.h"
+#include "runtime/expert_offload/engine_activity.h"
 #include "core/temporary_switches.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 
@@ -238,6 +239,10 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
         const std::string reference_key = runtime::expert_offload::cpu_rate_machine_key() + " | " + pool_key;
         std::optional<runtime::expert_offload::CpuRateReference> reference;
         if (!reference_path.empty()) { reference = runtime::expert_offload::load_cpu_rate_reference(reference_path, reference_key); }
+        // Another Engine of this process running while the readings were taken slowed them, and the host's load
+        // counters count its work as this process's own: the readings stand for this session, but are not published as
+        // a quiet reference or kept for later starts (RX-1292).
+        const int engines_before = runtime::expert_offload::running_engine_count().load();
         if (reference && options_.cpu_rates_saved) {
             // A saved quiet settle of this machine and configuration stands without readings (--cpu-rates saved, the
             // default). Each reading waits up to kRetryBudget for a quiet CPU; on a machine whose other work keeps the
@@ -253,8 +258,16 @@ runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::
             rates = settle_cpu_rates([&] { return measure_cpu_rate(record_stride, decode_class); }, {},
                                      reference ? &*reference : nullptr);
         }
-        if (!reference_path.empty()) { runtime::expert_offload::save_cpu_rate_reference(reference_path, reference_key, rates); }
-        if (options_.expert_slot_pool && !rates.readings.empty() && rates.busy_share < 0.0) {
+        // Only readings taken here can be contaminated: a saved reference's rates took no measurement.
+        const bool measured_here = !(reference && options_.cpu_rates_saved);
+        const bool shared        = measured_here && runtime::expert_offload::overlapped_engine(engines_before);
+        if (shared && !rates.readings.empty()) {
+            rates.note += "; another Engine of this process was running, so these rates are not kept";
+        }
+        if (!reference_path.empty() && !shared) {
+            runtime::expert_offload::save_cpu_rate_reference(reference_path, reference_key, rates);
+        }
+        if (options_.expert_slot_pool && !rates.readings.empty() && rates.busy_share < 0.0 && !shared) {
             options_.expert_slot_pool->note_cpu_rates(pool_key, {.experts = rates.experts,
                                                                  .columns = rates.columns,
                                                                  .note    = rates.note + rates.readings_text()});

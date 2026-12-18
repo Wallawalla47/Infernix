@@ -1,5 +1,6 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/instance_common.h"
+#include "core/gpu_telemetry.h"
 #include "artifact/ablate_sidecar.h"
 #include "artifact/reader.h"
 #include "artifact/formats.h"
@@ -22,6 +23,7 @@
 #include "infernix/ops/screened_head.h"
 #include "runtime/expert_offload/drafter_pool.h"
 #include "runtime/expert_offload/expert_residency.h"
+#include "runtime/expert_offload/expert_store.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/expert_offload/vram_monitor.h"
@@ -76,6 +78,12 @@ void validate_common_engine_options(const EngineOptions& options) {
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument(kMaxConcurrencyRange);
+    }
+    // Generation needs a general lane beside the decision lanes, for every model's plan and start (a scoring Engine
+    // runs one lane and none reserved: its normalization sets both). DR RX-1026.
+    if (options.purpose == EnginePurpose::Generation && options.decision_lanes >= options.max_concurrency) {
+        throw std::invalid_argument(
+            "Engine decision_lanes must leave at least one general lane (less than max_concurrency)");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -254,36 +262,31 @@ bool dense_a8_artifact(const artifact::Directory& directory) {
     return w4a4;
 }
 
+} // namespace
+
 // The hybrid index ranks admission sources and values snapshots with the same calibrated
 // prefill and Host-to-Device coefficients as the original cache's ResourceManager.
-// Uncalibrated (zero) terms keep the index's generic defaults.
+// The model is resolved (resolve_context_machine_cost: generic defaults, then the compiled and external presets, which
+// refuse an all-zero direction or prefill), so every term in it is a measurement: a fitted zero (the RTX 5090's
+// Host-to-Device batch intercept, a prefill with no per-token slope) is used as a zero (RX-1415). Only a zero byte
+// slope has no meaning as a bandwidth: it keeps the index's generic one.
 prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& model) {
     constexpr double kSecondsPerNs = 1.0e-9;
     constexpr double kQ32          = 4294967296.0;
     prefix_cache::CacheCostModel cost;
-    if (model.prefill.chunk_ns != 0) {
-        cost.chunk_seconds = static_cast<double>(model.prefill.chunk_ns) * kSecondsPerNs;
-    }
-    if (model.prefill.token_ns_q32 != 0) {
-        cost.token_seconds = static_cast<double>(model.prefill.token_ns_q32) / kQ32 * kSecondsPerNs;
-    }
-    if (model.prefill.attention_pair_ns_q32 != 0) {
-        cost.attention_pair_seconds =
-            static_cast<double>(model.prefill.attention_pair_ns_q32) / kQ32 * kSecondsPerNs;
-    }
+    cost.chunk_seconds = static_cast<double>(model.prefill.chunk_ns) * kSecondsPerNs;
+    cost.token_seconds = static_cast<double>(model.prefill.token_ns_q32) / kQ32 * kSecondsPerNs;
+    cost.attention_pair_seconds =
+        static_cast<double>(model.prefill.attention_pair_ns_q32) / kQ32 * kSecondsPerNs;
     const ContextTransferCost& h2d =
         model.transfer[static_cast<std::size_t>(ContextTransferDirection::HostToDevice)];
     if (h2d.ns_per_byte_q32 != 0) {
         cost.h2d_bytes_per_second =
             1.0 / (static_cast<double>(h2d.ns_per_byte_q32) / kQ32 * kSecondsPerNs);
     }
-    if (h2d.batch_ns != 0) {
-        cost.transfer_batch_seconds = static_cast<double>(h2d.batch_ns) * kSecondsPerNs;
-    }
+    cost.transfer_batch_seconds = static_cast<double>(h2d.batch_ns) * kSecondsPerNs;
     return cost;
 }
-
-} // namespace
 
 namespace {
 
@@ -1084,14 +1087,18 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
 
 namespace {
 
-models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model, const EngineOptions& options) {
+// `resolved`: options.max_context is the context the Engine runs with. --max-context auto builds the first frontend before the
+// context resolves, at one token, so the media live-byte check (which scales with the context) runs once, against the
+// resolved one (resize_context); a provisional 32K context refused a budget the resolved 8K one fits (RX-1053).
+models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model, const EngineOptions& options,
+                                            bool resolved) {
     return models::qwen3_5::make_frontend(
         model.resources(),
         {.chat_template_path       = options.chat_template_path,
          .grammar_cache_bytes      = options.grammar_cache_bytes,
          .architecture             = model.config().text.architecture,
          .vision_enabled           = options.enable_vision,
-         .max_context              = options.max_context,
+         .max_context              = resolved ? options.max_context : 1U,
          .media_cache_bytes        = options.media_cache_bytes,
          .media_live_bytes         = options.media_live_bytes,
          .media_preprocess_threads = options.media_preprocess_threads,
@@ -1107,11 +1114,11 @@ models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model,
 
 ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
                              const EngineOptions& options)
-    : model(std::move(source)), parameters(*model), frontend(instance_frontend(*model, options)),
+    : model(std::move(source)), parameters(*model), frontend(instance_frontend(*model, options, !options.max_context_auto)),
       capacity(options.max_context) {}
 
 void ModelInstance::resize_context(const EngineOptions& options) {
-    frontend = instance_frontend(*model, options);
+    frontend = instance_frontend(*model, options, true);
     capacity = options.max_context;
 }
 
@@ -1170,6 +1177,19 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                           "them); they now run with 16-bit activations everywhere, which changes the output and "
                           "reads prompts more slowly. The default follows the checkpoint's specification and is the "
                           "recommended configuration");
+        }
+    }
+    // The fast-path flags against the artifact's stored formats, before anything is uploaded (RX-1063): a stale
+    // --fast-path / --no-fast-path or an --a8-activations the artifact has no route for is refused in seconds, not
+    // after a full load (the Program's own selection repeats the check on the loaded Model).
+    {
+        const models::qwen3_5::FastPathConfiguration configuration = models::qwen3_5::fast_path_configuration(plan, options);
+        (void)models::qwen3_5::select_fast_paths(configuration, options);
+        if (options.a8_activations && !models::qwen3_5::a8_activation_routes(configuration).any() && !dense_a8) {
+            throw std::invalid_argument(
+                "--a8-activations: no 8-bit activation route applies to this artifact (it covers offloaded experts in "
+                "decode and prefill, a groupwise Q4 MLP gate/up in prefill, and every NVFP4 and FP8 text projection "
+                "of a dense NVFP4 27B artifact whose NVFP4 projections permit 4-bit activations)");
         }
     }
     // Offloaded experts: the VRAM in use before anything is uploaded, for the reproducible route's nominal
@@ -1350,6 +1370,20 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             o.ram_exclusive         = exclusive_experts;
             o.expert_csf            = options.expert_csf;
             o.expert_stripe         = options.expert_stripe_path;
+            // Engine::plan opens the stripe's header as the SSD tier's start does (RX-1116): a missing, partial or
+            // other-artifact stripe is refused here, not at the start (the header is one small read).
+            if (plan_only && !options.expert_stripe_path.empty()) {
+                try {
+                    const auto stripe = runtime::expert_offload::read_expert_stripe(options.expert_stripe_path);
+                    if (stripe.artifact_id != reader.artifact_id()) {
+                        throw artifact::ArtifactError("expert stripe " + options.expert_stripe_path.string() +
+                                                      ": belongs to another artifact");
+                    }
+                } catch (const std::exception& error) {
+                    plan_refuse(*planned, error.what());
+                    return {};
+                }
+            }
         } else if (!options.expert_stripe_path.empty()) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "--expert-stripe is not used: every expert fits in RAM, so none is read from disk");
@@ -1534,12 +1568,6 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (options.a8_activations) {
         const models::qwen3_5::A8Routes a8 =
             models::qwen3_5::a8_activation_routes(models::qwen3_5::fast_path_configuration(*instance->model, options));
-        if (!a8.any() && !dense_a8) {
-            throw std::invalid_argument(
-                "--a8-activations: no 8-bit activation route applies to this artifact (it covers offloaded experts in "
-                "decode and prefill, a groupwise Q4 MLP gate/up in prefill, and every NVFP4 and FP8 text projection "
-                "of a dense NVFP4 27B artifact whose NVFP4 projections permit 4-bit activations)");
-        }
         if (dense_a8) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "--a8-activations (approximate): every NVFP4 and FP8 text projection at every width "
@@ -1576,10 +1604,20 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug, "mtp drafting | %s",
                            models::qwen3_5::mtp_draft_switch_report(instance->parameters, options).c_str());
     }
-    const auto signature = models::qwen3_5::prefill_signature(*instance->model);
+    // The geometry of what is bound, and the effective prompt arithmetic the timings measure: an exact route adds nothing
+    // (the shipped presets' keys), a route on the int8 tensor cores names itself, so a preset timed on one is not applied
+    // to the other (RX-1281). The bench takes the same string from the load summary.
+    const auto signature = models::qwen3_5::prefill_signature(*instance->model) +
+                           models::qwen3_5::prompt_dense_signature(models::qwen3_5::select_fast_paths(*instance->model, options));
+    // The host link the device and system allow (NVML, loaded at run time: unknown reads as 0 and the class stays the GPU's).
+    GpuPcieLink host_link;
+    try {
+        host_link = GpuTelemetry(device.device).pcie_link();
+    } catch (const std::exception&) {}
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
-                context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
+                context_cost_hardware_class(device.props.name, device.props.major, device.props.minor, host_link.max_generation,
+                                            host_link.max_width),
             .prefill_signature = signature},
         options.context_cost.preset_path);
     std::size_t retry_headroom = 0;
@@ -1729,12 +1767,18 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             EnginePlan probe;
             plan_qwen3_5_context(probe, options, instance->parameters, device, offload, free_bytes, headroom);
             if (!probe.max_context) {
+                // Engine::plan reports it as a plan that does not fit, as every other memory refusal (and Inkling's
+                // auto context) is; a start throws it.
+                if (plan_only) {
+                    plan_qwen3_5_context(*planned, options, instance->parameters, device, offload, free_bytes, headroom);
+                    plan_refuse(*planned, kMaxContextNoFit);
+                    return {};
+                }
                 throw std::runtime_error(kMaxContextNoFit);
             }
-            if (*probe.max_context != options.max_context) {
-                options.max_context = *probe.max_context;
-                instance->resize_context(options);
-            }
+            // Always: the first frontend was built before the context resolved (instance_frontend).
+            options.max_context = *probe.max_context;
+            instance->resize_context(options);
             // The model's positions bound it (plan_qwen3_5_context): its native context, more only with YaRN.
             const double positions =
                 static_cast<double>(instance->parameters.model.config().text.max_position_embeddings) *
@@ -2002,7 +2046,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         summary.prefill_chunk       = planned_prefill_chunk;
         if (fast.selected(FastPath::IdleWidePrefill)) { summary.idle_prefill_width = planned_idle_width; }
     }
-    fill_load_stats(summary, stats, reused, start);
+    fill_load_stats(summary, stats, reused, start, instance->model->draft_storage_stats());
     summary.context_cost         = std::move(context_cost.summary);
     summary.prefix_cache         = std::move(restore);
 

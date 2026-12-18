@@ -1,5 +1,6 @@
 #include "models/inkling2/program/program_impl.h"
 #include "models/score_logits.h"
+#include "infernix/ops/logits_validity.h"
 
 namespace infernix::models::inkling2::detail {
 
@@ -107,7 +108,8 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     double gate_max       = -std::numeric_limits<double>::infinity();
     std::optional<std::uint32_t> gate_trigger;
     std::uint32_t gate_stock = 0; // the positions the stock pass computed before the probe cut the window
-    bool hidden_captured = false;
+    bool hidden_captured    = false;
+    bool argmax_flag_zeroed = false; // ScoreOptions::argmax_only: the call's invalid-row flag is zeroed
     // A failed forward leaves no capture armed for the calls that follow (as Flash-Next's scoring).
     struct Disarm {
         Forward& forward;
@@ -125,6 +127,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
     size_logits();
     next_logits     = 0;
     hidden_captured = false;
+    argmax_flag_zeroed = false; // a cut window rescores: its discarded stock pass flags nothing
     CUDA_CHECK(cudaMemsetAsync(images_.p, 0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
     clear_windows(0);
     clear_unpackable(0);
@@ -200,7 +203,13 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         }
         if (options.argmax_only) {
             // Each slice's argmax on the device; the host reads only the ids (out.top_ids never reallocates).
-            if (score_ids_.bytes == 0) { score_ids_ = DeviceBuffer(static_cast<std::size_t>(kMaxForwardColumns) * 4); }
+            // The ids, then one I32: whether a slice had a row full scoring refuses (RX-1099), zeroed once a call.
+            if (score_ids_.bytes == 0) { score_ids_ = DeviceBuffer((static_cast<std::size_t>(kMaxForwardColumns) + 1) * 4); }
+            auto* const invalid_rows = reinterpret_cast<std::int32_t*>(score_ids_.p) + kMaxForwardColumns;
+            if (!argmax_flag_zeroed) {
+                CUDA_CHECK(cudaMemsetAsync(invalid_rows, 0, 4, device_.stream));
+                argmax_flag_zeroed = true;
+            }
             out.top_ids.resize(n - first_target);
             for (std::int32_t c = from; c < static_cast<std::int32_t>(chunk); c += kMaxForwardColumns) {
                 const std::int32_t count = std::min<std::int32_t>(kMaxForwardColumns, static_cast<std::int32_t>(chunk) - c);
@@ -208,6 +217,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
                 Tensor logits(forward_.buffers().logits, DType::FP32, {static_cast<std::int32_t>(vocab_), count});
                 Tensor ids(score_ids_.p, DType::I32, {count});
                 ops::argmax(logits, ids, static_cast<std::int32_t>(vocab_), device_.stream);
+                ops::flag_invalid_logit_columns(logits, static_cast<std::int32_t>(vocab_), invalid_rows, device_.stream);
                 CUDA_CHECK(cudaMemcpyAsync(out.top_ids.data() + (at + static_cast<std::uint32_t>(c) + 1 - first_target),
                                            score_ids_.p, static_cast<std::size_t>(count) * 4, cudaMemcpyDeviceToHost,
                                            device_.stream));
@@ -235,6 +245,18 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             .turn = score_cut_ ? gate_trigger : std::nullopt};
     }
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    if (argmax_flag_zeroed) {
+        // The argmax-only route refuses what full scoring refuses: a NaN or +infinity logit, or a row with no finite
+        // one, instead of returning whatever id argmax picked there (RX-1099).
+        std::int32_t invalid = 0;
+        CUDA_CHECK(cudaMemcpy(&invalid, reinterpret_cast<const std::int32_t*>(score_ids_.p) + kMaxForwardColumns, 4,
+                              cudaMemcpyDeviceToHost));
+        if (invalid != 0) {
+            release_pages(0);
+            throw std::runtime_error("Inkling 2 scoring: the model produced a non-finite logit or a row with no "
+                                     "finite logit");
+        }
+    }
     release_pages(0);
     // A stalled MoE call (under --a16-activations the prompt route runs the waiting kernels) left wrong expert
     // output in the window: the scores fail, as a sampled call does (finish_sample).

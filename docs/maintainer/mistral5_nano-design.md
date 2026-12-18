@@ -447,9 +447,13 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 - **Drafting resources and component operations.**
   - **Built (2026-12-18, Claude):** `--screen-heads`, `--proposal`, `--mtp-forms`, `--refresh` and
     `--rebuild-component` for this family (`tools/convert/{screen,proposal,mistral5,rebuild,__main__}.py`).
-    - `--proposal` requires the `mtp` component (the head's only reader) and an explicit `--ranking` of the tekken
-      vocabulary; the default file counts Qwen's, so a real conversion waits for the measured ranking. A ranking row
-      now spans the LM head's rows, which is `vocab_size` in every family.
+    - `--proposal` requires the `mtp` component (the head's only reader) and a `--ranking` bound to the
+      checkpoint's `tekken.json` (`python -m tools.freq_corpus.bind_ranking --tokenizer tekken.json`). As in every
+      family since RX-746, the converter refuses a ranking bound to another vocabulary, the default Qwen one
+      included, so a real conversion waits for the measured ranking. The vocabulary fingerprint reads `tekken.json`
+      as the engine spells it (special tokens by name, an unnamed rank as `<SPECIAL_rank>`); on the real file it is
+      `e77ef0a2f97c2297`, which mistral-common's spelling gives too (the tokenizer golden records it). A ranking
+      row spans the LM head's rows, which is `vocab_size` in every family.
     - `--screen-heads` stores both screens at width 3,072; the engine reads none until `screened_head_width` takes
       3,072 (§9.9).
     - `--mtp-forms projections=FORMAT,experts=FORMAT` sets the trial's forms in any conversion: projections `bf16`,
@@ -507,7 +511,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   - the 2-bit screens (`tools/convert/screen.py`).
 
   The proposal shortlist needs a **tekken** token ranking: the frequency corpus (`tools/freq_corpus`) is re-counted
-  with the tekken encoder. The shipped `ranking.train.counts.i64` counts Qwen-vocabulary ids.
+  with the tekken encoder and bound to `tekken.json`. The shipped `ranking.train.counts.i64` counts Qwen-vocabulary
+  ids.
 - **Vision tower.** Stored BF16, bit-exact, under the vision component.
 - **`--refresh mtp=` / `vision=`.** These splice the MTP or vision objects alone, as for the 35B's refreshed MTP heads.
   `--refresh` stays a same-layout operation: `tools/convert/refresh.py:1-11, 165-199` requires every refreshed object

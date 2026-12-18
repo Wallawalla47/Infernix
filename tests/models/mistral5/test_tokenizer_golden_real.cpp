@@ -11,6 +11,7 @@
 //
 // The golden belongs to one tekken.json (its byte count is recorded); another file skips.
 
+#include "distribution.h"
 #include "real_test_env.h"
 #include "text/tokenizer.h"
 
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -118,6 +120,19 @@ int main() {
             if (ids != std::vector<int>{specials + byte}) { fail("byte " + std::to_string(byte) + " encodes wrongly"); }
         }
         if (tokenizer.default_stop_token_ids() != std::vector<int>{2}) { fail("the default stop is not </s> (2)"); }
+
+        // The vocabulary fingerprint a token ranking binds to (tools/freq_corpus/bind_ranking.py), as the perplexity
+        // tool computes it over Engine::detokenize_bytes of each id (Mistral 5's frontend: decode_bytes), against
+        // mistral-common's spelling of every id (the golden's).
+        const std::string fingerprint = infernix::perplexity::vocabulary_fingerprint(
+            tokenizer.vocab_size(), [&](infernix::TokenId id) {
+                const int one = static_cast<int>(id);
+                return tokenizer.decode_bytes(std::span<const int>(&one, 1));
+            });
+        if (fingerprint != golden.at("vocabulary_fingerprint").get<std::string>()) {
+            fail("vocabulary fingerprint " + fingerprint + " differs from mistral-common's " +
+                 golden.at("vocabulary_fingerprint").get<std::string>());
+        }
 
         // The golden cases: ids, and the decode back to the text.
         std::size_t compared = 0;

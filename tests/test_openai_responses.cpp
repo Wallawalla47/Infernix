@@ -2593,6 +2593,46 @@ int test_loaded_tool_redefinition_and_pdf_result_breakpoint() {
     failures += check(same.generation.tools.size() == 1 && same.generation.tools[0].name == "f",
                       "an identical redeclaration across Items was refused");
 
+    // RX-765: the request's own declaration of a loaded name must be the loaded definition, as the prompt shows the
+    // loaded one and only the declaration is enforced; the same definition is fine.
+    const auto declaring = [&](const std::string& declared_type, const std::string& loaded_type) {
+        return parse_openai_responses_create_request(
+            Json{{"model", "m"},
+                 {"input", Json::array({user, additional(loaded_type)})},
+                 {"tools", Json::array({typed_function("f", declared_type)})}},
+            limits());
+    };
+    failures += check(api_code([&] {
+                          (void)resolve_openai_responses_prompt(declaring("integer", "string").prompt, store);
+                      }) == "invalid_tool_history",
+                      "a declared tool that differs from the one the input loaded was accepted");
+    const auto agreeing = resolve_openai_responses_prompt(declaring("string", "string").prompt, store);
+    failures += check(agreeing.generation.tools.size() == 1, "a declared tool equal to its loaded one was refused");
+
+    // RX-764: a continuation refused during resolution does not refresh its parent's recency, so a newer valid
+    // response is not the one evicted by the next store.
+    {
+        OpenAIResponsesStore recency(2, 1ULL << 20);
+        const auto put = [&](const std::string& id) {
+            StoredOpenAIResponse stored;
+            stored.id       = id;
+            stored.response = Json{{"id", id}, {"object", "response"}, {"status", "completed"}};
+            stored.input_items.push_back(Json{{"id", "msg_" + id}, {"type", "message"}});
+            recency.put(std::move(stored));
+        };
+        put("resp_a");
+        put("resp_b");
+        // No user query anywhere: refused after its parent was looked up.
+        const auto refused = parse_openai_responses_create_request(
+            Json{{"model", "m"}, {"previous_response_id", "resp_a"}, {"input", Json::array({additional("string")})}},
+            limits());
+        failures += check(api_code([&] { (void)resolve_openai_responses_prompt(refused.prompt, recency); }) == "invalid_value",
+                          "a continuation with no user query was accepted");
+        put("resp_c");
+        failures += check(recency.peek("resp_a") == nullptr && recency.peek("resp_b") != nullptr,
+                          "a refused continuation promoted its parent over a newer valid response");
+    }
+
     // A PDF tool result takes the explicit cache boundary as text and images do.
     const std::string pdf = "data:application/pdf;base64,JVBERi0xLjQK";
     const Json call       = Json{{"type", "function_call"}, {"call_id", "c1"}, {"name", "read"}, {"arguments", "{}"}};

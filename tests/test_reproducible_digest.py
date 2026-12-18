@@ -1,6 +1,8 @@
 """tools/reproducible_digest.py: request files, request-log digests and their comparison (no GPU)."""
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -208,6 +210,66 @@ def test_a_warm_up_that_gave_no_warm_prefix_is_reported_and_can_fail_the_run(tmp
     hits["b"] = 64
     assert rd.main() == 0
     assert "B restored no cached prefix" not in capsys.readouterr().out
+
+
+class FakeProcess:
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+class Healthy:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_readiness_needs_the_launched_childs_own_server_start_record(tmp_path, monkeypatch):
+    # RX-815: another listener's /health answer does not make the child ready.
+    log = tmp_path / "b.jsonl"
+    monkeypatch.setattr(rd.urllib.request, "urlopen", lambda *a, **k: Healthy())
+    monkeypatch.setattr(rd.time, "sleep", lambda seconds: None)
+    with pytest.raises(RuntimeError, match="not ready"):
+        rd.wait_ready(18432, FakeProcess(), 0.05, log)  # a stranger answers /health; the child wrote nothing
+    write_log(log, [{"event": "server_start", "server": {"port": 18431}}])
+    with pytest.raises(RuntimeError, match="not ready"):
+        rd.wait_ready(18432, FakeProcess(), 0.05, log)  # a start record of another port is not this child's
+    write_log(log, [{"event": "server_start", "server": {"port": 18432}}])
+    rd.wait_ready(18432, FakeProcess(), 5, log)
+
+
+def test_concurrent_requests_are_released_together_and_overlap_is_checked_in_the_log(tmp_path, monkeypatch):
+    # RX-814
+    lock = threading.Lock()
+    state = {"now": 0, "most": 0}
+
+    def post(port, item, timeout, model):
+        with lock:
+            state["now"] += 1
+            state["most"] = max(state["most"], state["now"])
+        time.sleep(0.2)
+        with lock:
+            state["now"] -= 1
+
+    monkeypatch.setattr(rd, "post", post)
+    rd.post_at_once(1, [{"label": f"r{i}"} for i in range(4)], 5, "m")
+    assert state["most"] == 4  # all four were in flight together
+
+    def span(label, start, end):
+        return [{"event": "request_start", "timestamp_unix_ms": start, "request": {"label": label}},
+                {"event": "request_done", "timestamp_unix_ms": end, "request": {"label": label}}]
+
+    log = tmp_path / "b.jsonl"
+    write_log(log, [*span("a", 1000, 1500), *span("b", 1600, 2000)])
+    assert not rd.overlapped(log, ["a", "b"])  # served one after the other
+    write_log(log, [*span("a", 1000, 1500), *span("b", 1400, 2000)])
+    assert rd.overlapped(log, ["a", "b"])
+    assert not rd.overlapped(log, ["a", "c"])  # a label without a span cannot show overlap
 
 
 def test_repeatable_option_tokens_keep_a_path_with_spaces_whole(tmp_path, monkeypatch):

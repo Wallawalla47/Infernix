@@ -502,7 +502,7 @@ def qwen3_5_moe_nvfp4_modelopt(model, recipe, sources):
                 format=FP8_F32,
                 method=import_encoded,
                 source=model.source(name, base, FP8_F32),
-                activation_policy="A16Only" if name.endswith(_MODELOPT_FP8_SHARED) else "AllowA8",
+                activation_policy=modelopt_fp8_activation_policy(name),
             )
     head = model.source("text/output_head", base, FP8_F32 if _fp8_matrix(base, "lm_head.weight") else "nvfp4_mul")
     if _fp8_matrix(base, "lm_head.weight"):
@@ -517,6 +517,17 @@ def qwen3_5_moe_nvfp4_modelopt(model, recipe, sources):
 
 # An FP8 shared expert's dense projections (dealignai's Ornith-1.5-122B-UNCENSORED-NVFP4).
 _MODELOPT_FP8_SHARED = ("/moe/shared/gate", "/moe/shared/up", "/moe/shared/down")
+
+
+def modelopt_fp8_activation_policy(name: str) -> str | None:
+    """The activation policy the ModelOpt recipe gives every Use of this parameter (None: another recipe's
+    parameter): static or per-token FP8 activations for the routed attention and dense projections, 16-bit for the
+    shared experts and the head. The verifier derives its obligations from this, not from the artifact's own Uses."""
+    if name.startswith("text/layers/") and name.endswith(_MODELOPT_FP8_ROLES + _MODELOPT_FP8_SHARED):
+        return "A16Only" if name.endswith(_MODELOPT_FP8_SHARED) else "AllowA8"
+    if name == "text/output_head":
+        return "A16Only"
+    return None
 
 
 def _fp8_matrix(store, name: str) -> bool:

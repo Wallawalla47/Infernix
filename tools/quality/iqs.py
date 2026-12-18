@@ -29,7 +29,9 @@ token the model emits. The estimate over every position is still reported beside
 Statistics: the unit is the window (a document); bounds are percentile bootstraps resampling windows
 (paired: both runs saw the same positions), one-sided at 97.5 %. A set with fewer windows than min_units (the
 32K long set: 4) resamples blocks of 4,096 positions of its windows instead. A criterion passes when its
-bound is within budget. Budgets, kappa and the confidence are parameters (--set NAME=VALUE), so stored runs
+bound is within budget. A sample with no flip at all bounds C2 at 0 whatever its size, so it proves C2 only with
+enough units that a clean sample is unlikely when the rate is at the budget (157 at 2.33 % and 97.5 %): fewer leave C2
+unproven, which does not pass (RX-1411). Budgets, kappa and the confidence are parameters (--set NAME=VALUE), so stored runs
 are decided again under other thresholds without measuring.
 
 Subcommands:
@@ -252,7 +254,20 @@ def _corpus_field(name: str):
 PART_IDENTITY = {"artifact": lambda m: m.get("artifact"), "arm": lambda m: m.get("arm"),
                  "corpus": _corpus_field("id"), "corpus set": _corpus_field("set"),
                  "window tokens": _corpus_field("window_tokens"), "logits dtype": lambda m: m.get("logits_dtype"),
-                 "noise": lambda m: (m.get("noise_seed"), m.get("noise_units"), m.get("noise_scale"))}
+                 "noise": lambda m: (m.get("noise_seed"), m.get("noise_units"), m.get("noise_scale")),
+                 # What the Engine actually ran (RX-1409): the fast paths in effect, the prefill chunking and
+                 # signature, the speculation it resolved to and the decode configuration. Parts that ran another
+                 # path are other arms, whatever route and KV format they are named for.
+                 "execution": lambda m: json.dumps(
+                     {"fast_paths": (m.get("load") or {}).get("fast_paths"),
+                      "fast_path_configuration": (m.get("load") or {}).get("fast_path_configuration"),
+                      "prefill_signature": (m.get("load") or {}).get("prefill_signature"),
+                      "request_invariant": (m.get("load") or {}).get("request_invariant"),
+                      "prefill_chunk": m.get("prefill_chunk"), "expert_a4_activations": m.get("expert_a4_activations"),
+                      "effective_spec": m.get("effective_spec"), "spec": m.get("spec"),
+                      "draft_tokens": m.get("draft_tokens"), "ngram_draft_tokens": m.get("ngram_draft_tokens"),
+                      "draft_tree": m.get("draft_tree"), "concurrency": m.get("concurrency"),
+                      "prefix_reuse": m.get("prefix_reuse"), "kv_tokens": m.get("kv_tokens")}, sort_keys=True)}
 
 
 def check_mask(scored: Path, ids: dict[int, str], meta: dict) -> None:
@@ -375,6 +390,29 @@ def mean_bounds(values: dict[str, np.ndarray], inverse: np.ndarray, weights: np.
             for m, v in values.items()}
 
 
+def zero_flip_units(budget: float, confidence: float) -> int:
+    """The resampling units with no flip that bound the flip rate under `budget` at `confidence` when flips may come
+    in whole units: a unit that flips with probability p leaves all W clean with probability (1 - p)^W, so a clean
+    sample of W units shows p <= budget only when (1 - budget)^W <= 1 - confidence (157 at 2.33 % and 97.5 %)."""
+    if not 0.0 < budget < 1.0:
+        return 0
+    return math.ceil(math.log(1.0 - confidence) / math.log(1.0 - budget))
+
+
+def zero_flip_shortfall(arm: Arm, budget: float, policy: Policy) -> str | None:
+    """Why a clean sample does not prove the flip budget (RX-1411): with no flip at all, every bootstrap draw is zero
+    and the percentile bound is 0 whatever the sample's size, though eight clean windows occur 43 % of the time when
+    each window flips wholesale with probability 0.10. Such a sample proves C2 only with zero_flip_units of them."""
+    if np.any(arm.flip):
+        return None
+    units = int(np.unique(arm.unit).size)
+    needed = zero_flip_units(budget, policy.confidence)
+    if units >= needed:
+        return None
+    return (f"unproven: no flip in {units} resampling units; a clean sample bounds the flip rate under "
+            f"{budget:.4g} at {policy.confidence:.3g} only with {needed}")
+
+
 def bootstrap_bounds(arm: Arm, policy: Policy) -> dict[str, float]:
     """One-sided upper bounds: percentile bootstrap over windows (each resample draws windows with
     replacement; a window's positions keep their weight together)."""
@@ -459,6 +497,10 @@ def decide(arm: Arm, policy: Policy = POLICY, floor: dict[str, float] | None = N
         if m in budget:
             criteria.append({"name": LABELS[m], "estimate": estimate[m], "bound": bound[m], "budget": budget[m],
                              "passed": bound[m] <= budget[m]})
+            if m == "flip_rate":
+                unproven = zero_flip_shortfall(arm_f, budget[m], policy)
+                if unproven:
+                    criteria[-1].update(passed=False, unproven=unproven)
     # Disclosed: perplexity and the per-domain values.
     perplexity = {"mean_dnll": estimate["mean_dnll"], "bound": bound["mean_dnll"],
                   "ratio": math.exp(estimate["mean_dnll"]), "ratio_bound": math.exp(bound["mean_dnll"])}

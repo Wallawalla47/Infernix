@@ -48,9 +48,11 @@ REM Configures when the tree was configured with another generator, or with anot
 REM now (PDFIUM_ROOT reaches CMake only through configure, so an incremental build would keep the cached one).
 :ensure_configured
 call :generator
+REM A bare "exit /b" keeps the configure's status: %errorlevel% in a parenthesized block is read when the block is
+REM parsed, before the call runs, and would report the status of an earlier command.
 if not "%generator%"=="Ninja Multi-Config" (
   call :configure
-  exit /b %errorlevel%
+  exit /b
 )
 call :cached_pdfium
 set "wanted=%PDFIUM_ROOT%"
@@ -58,7 +60,7 @@ if defined wanted set "wanted=%wanted:\=/%"
 if /i not "%wanted%"=="%cached_pdfium%" (
   echo build-windows was configured with PDFIUM_ROOT "%cached_pdfium%", not "%wanted%": configuring again
   call :configure
-  exit /b %errorlevel%
+  exit /b
 )
 exit /b 0
 

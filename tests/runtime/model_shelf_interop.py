@@ -39,8 +39,8 @@ def write(path: Path, seed: int) -> list[Path]:
     return [path, *files]
 
 
-def key(executable: str, *paths: Path) -> list[str]:
-    result = subprocess.run([executable, "--key", *map(str, paths)], capture_output=True, text=True)
+def key(executable: str, *paths: Path | str, cwd: Path | None = None) -> list[str]:
+    result = subprocess.run([executable, "--key", *map(str, paths)], capture_output=True, text=True, cwd=cwd)
     if result.returncode:
         raise SystemExit(f"model key failed: {result.stderr.strip()}")
     return result.stdout.splitlines()
@@ -85,6 +85,45 @@ def main() -> int:
         os.utime(volume, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
         if key(executable, primary[0], companion[0]) == replaced:
             print("FAIL a companion whose continuation volume was rewritten has the same key")
+            failures += 1
+
+        # RX-1158: the same companion named by a relative spelling is the same model as its absolute one.
+        if key(executable, primary[0], companion[0].name, cwd=companion[0].parent) != key(executable, primary[0], companion[0]):
+            print("FAIL a companion named relatively has another key than its absolute spelling")
+            failures += 1
+
+        # RX-935: a reader opened by a relative path still opens the continuation parts after the working directory changed.
+        result = subprocess.run([executable, "--cwd-read", primary[0].name, str(root)], capture_output=True, text=True,
+                                cwd=primary[0].parent)
+        if result.returncode:
+            print(f"FAIL a continuation read after a working directory change: {result.stderr.strip()}")
+            failures += 1
+
+        # RX-1160: a companion whose continuation part is missing or cut short (a download in progress) is not offered
+        # beside the model; the complete one is.
+        beside = root / "beside"
+        beside.mkdir()
+        main_model = write(beside / "model.infernix", 5)
+        draft = write(beside / "draft.infernix", 6)
+
+        def offered() -> list[str]:
+            run = subprocess.run([executable, "--beside", str(main_model[0])], capture_output=True, text=True)
+            if run.returncode:
+                raise SystemExit(f"companion search failed: {run.stderr.strip()}")
+            return run.stdout.split()
+
+        if offered() != ["draft.infernix"]:
+            print(f"FAIL a complete companion was not offered: {offered()}")
+            failures += 1
+        part = draft[-1]
+        cut = part.read_bytes()
+        part.write_bytes(cut[:-1])
+        if offered():
+            print(f"FAIL a companion with a cut continuation part was offered: {offered()}")
+            failures += 1
+        part.unlink()
+        if offered():
+            print(f"FAIL a companion with a missing continuation part was offered: {offered()}")
             failures += 1
 
         # RX-314: a --lora adapter's configuration (alpha scales every module), whichever form --lora took.

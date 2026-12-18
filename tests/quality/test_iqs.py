@@ -216,7 +216,7 @@ def test_identical_windows_bound_their_own_p999(tmp_path: Path) -> None:
 
 def test_certificate_collects_decisions_disclosures_and_checks(tmp_path: Path) -> None:
     rng = np.random.default_rng(9)
-    write_arm(tmp_path, "good", *synthetic(rng, 16, 100, 2e-4, 0.002), windows=16)
+    write_arm(tmp_path, "good", *synthetic(rng, 16, 100, 2e-4, 0.005), windows=16)
     (tmp_path / "invariance.json").write_text(json.dumps({"passed": True, "detail": "4 arms identical"}), encoding="utf-8")
     plan = {"provenance": {"build": "test"},
             "decisions": [{"label": "q27gw bf16 default prefill", "arm": "good"}],
@@ -259,7 +259,9 @@ def test_only_the_positions_the_model_writes_are_scored(tmp_path: Path) -> None:
     # assistant output with a small one
     n, per = 16, 100
     kl = np.where(np.tile(np.arange(per), n) < 50, 5.0, 1e-4)
-    arm = write_arm(tmp_path, "chat", kl, np.zeros(kl.size), np.zeros(kl.size), windows=n)
+    flip = np.zeros(kl.size)
+    flip[per - 1] = 1.0  # one flip in window 0's assistant output: a clean sample of 16 windows would prove no C2
+    arm = write_arm(tmp_path, "chat", kl, flip, np.zeros(kl.size), windows=n)
     scored = write_scored(tmp_path / "scored.json", {w: (per, [[51, per]]) for w in range(n)})
     everything = iqs.decide(iqs.load_arm(arm), FAST)
     only = iqs.decide(iqs.load_arm(arm, scored), FAST)
@@ -267,6 +269,18 @@ def test_only_the_positions_the_model_writes_are_scored(tmp_path: Path) -> None:
     assert only["positions"] == n * 50 and only["unscored"]["positions"] == n * 50
     assert only["unscored"]["estimate"]["mean_kl"] > 4.0  # the prompt text's KL stays reported
     assert only["estimate"]["mean_kl"] < 2e-4
+
+
+def test_a_clean_flip_sample_proves_c2_only_when_large_enough(tmp_path: Path) -> None:
+    # RX-1411: with no flip every bootstrap draw is 0, so eight clean windows "bound" the flip rate at 0, though they
+    # occur 43 % of the time when each window flips wholesale with probability 0.10. C2 is unproven below 157 units.
+    assert iqs.zero_flip_units(0.0233, 0.975) == 157
+    few = write_arm(tmp_path, "few", np.full(8 * 50, 1e-5), np.zeros(8 * 50), np.zeros(8 * 50), windows=8)
+    c2 = next(c for c in iqs.decide(iqs.load_arm(few), FAST)["criteria"] if c["name"] == "C2 flip rate")
+    assert c2["bound"] == 0.0 and not c2["passed"] and "unproven" in c2["unproven"]
+    many = write_arm(tmp_path, "many", np.full(160 * 4, 1e-5), np.zeros(160 * 4), np.zeros(160 * 4), windows=160)
+    c2 = next(c for c in iqs.decide(iqs.load_arm(many), FAST)["criteria"] if c["name"] == "C2 flip rate")
+    assert c2["passed"] and "unproven" not in c2
 
 
 def test_a_scored_list_must_cover_the_arm(tmp_path: Path) -> None:
@@ -511,6 +525,23 @@ def test_parts_of_one_arm_share_artifact_corpus_and_regime(tmp_path: Path) -> No
     edit_meta(other_model, artifact="other.infernix", corpus=corpus)
     with pytest.raises(iqs.Unusable, match="artifact"):
         iqs.load_arm([a, other_model])
+
+
+def test_parts_that_ran_another_execution_path_are_not_one_arm(tmp_path: Path) -> None:
+    # RX-1409: the same nominal route and KV format, a different effective fast-path set or chunking
+    rng = np.random.default_rng(33)
+    a = write_arm(tmp_path, "a", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8)
+    edit_meta(a, prefill_chunk=4096)
+    same = write_arm(tmp_path, "same", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=8)
+    edit_meta(same, prefill_chunk=4096)
+    assert iqs.load_arm([a, same]).window.size == 16 * 50                           # a control of the same mode pools
+    for label, change in (("fast paths", {"load": {"fast_paths": ["prompt-pv8", "other-path"]}}),
+                          ("chunk", {"prefill_chunk": 2048}),
+                          ("speculation", {"effective_spec": "dflash2"})):
+        other = write_arm(tmp_path, "other", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=16)
+        edit_meta(other, **{"prefill_chunk": 4096, **change})
+        with pytest.raises(iqs.Unusable, match="execution"):
+            iqs.load_arm([a, other])
 
 
 def test_a_mask_of_another_corpus_or_window_is_refused(tmp_path: Path) -> None:

@@ -134,8 +134,10 @@ struct DSparkAttentionArgs {
 };
 // `launch_splits` (0: `args.splits`; else 1 .. args.splits): the physical width of the split launch. The logical splits,
 // their key ranges, the scratch strides and the merge order stay args.splits's, so every output is the same bits as the
-// full launch's provided launch_splits covers every active split of every block (dspark_active_splits of the largest
-// block's key count); the CTAs it drops past the active ones would return at once.
+// full launch's provided launch_splits covers every active split of every block: the MAXIMUM of dspark_active_splits
+// over the blocks' key counts, not that of the block with the most keys (the active count is not monotonic in the key
+// count: 5,376 keys give 42 splits of 128, 5,377 keys give 34 of 160). A narrower launch leaves the dropped splits'
+// scratch unwritten, which the merge then reads. The CTAs it drops past the active ones would return at once.
 void dspark_attention(const DSparkAttentionArgs& args, cudaStream_t stream, std::int32_t launch_splits = 0);
 [[nodiscard]] std::size_t dspark_attention_scratch_bytes(std::int32_t splits);
 // The split rule of dspark_attention (one source for the kernels and the Program's launch width): splits are whole

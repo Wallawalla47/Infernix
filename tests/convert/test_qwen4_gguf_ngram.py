@@ -20,6 +20,9 @@ def _table_gguf(path, kind: gguf.GGMLQuantizationType, rows: int, seed: int) -> 
     """A table of random block bytes (a volume copies rows without reading them)."""
     elems, size = gguf.GGML_QUANT_SIZES[kind]
     blocks = np.random.default_rng(seed).integers(0, 256, (rows, WIDTH // elems * size), dtype=np.uint8)
+    if kind != gguf.GGMLQuantizationType.F16:
+        # Every block starts with its binary16 scale: keep it finite (the volume refuses a nonfinite one).
+        blocks.reshape(rows, -1, size)[:, :, 1] &= 0x7B
     writer = gguf.GGUFWriter(str(path), "qwen4exp")
     if kind == gguf.GGMLQuantizationType.F16:
         writer.add_tensor(NGRAM_TABLE, np.zeros((rows, WIDTH), dtype=np.float16))
@@ -104,6 +107,26 @@ def test_reuse_refuses_a_tagged_iq4_nl_volume_for_an_nvfp4_table(tmp_path):
     _retag(volume, 0)
     with pytest.raises(ValueError, match="no row format tag.*nvfp4 table"):
         read_ngram_volume_id(nvfp4, volume)
+
+
+@pytest.mark.parametrize("kind", [gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.IQ4_NL])
+def test_a_nonfinite_block_scale_in_the_table_is_refused(tmp_path, kind):
+    """RX-785: the verbatim rows would reach the model as nonfinite input."""
+    rows = 50
+    path = tmp_path / "table.gguf"
+    _table_gguf(path, kind, rows, seed=3)
+    with GgufStore([path]) as store:
+        table = GgufNgramTable(store, rows)
+        assert table.codes(NGRAM_TABLE, 0, rows).shape[0] == rows
+        data_start, row_bytes = store.tensor(NGRAM_TABLE).offset, table.row_bytes
+    raw = bytearray(path.read_bytes())
+    raw[data_start + 7 * row_bytes + 1] |= 0x7C  # row 7, first block: scale 0x7Cxx is infinite or NaN
+    path.write_bytes(bytes(raw))
+    with GgufStore([path]) as store:
+        table = GgufNgramTable(store, rows)
+        assert table.codes(NGRAM_TABLE, 0, 7).shape[0] == 7
+        with pytest.raises(ValueError, match="non-finite"):
+            table.codes(NGRAM_TABLE, 0, rows)
 
 
 def test_another_table_type_is_refused(tmp_path):

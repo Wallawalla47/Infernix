@@ -501,9 +501,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         };
     }
     prefix_misses_ = std::make_unique<PrefixMissTracker>(std::move(windows));
-    request_capacity_ = std::make_shared<RequestCapacity>(
-        static_cast<std::size_t>(options_.max_concurrency) + options_.decision_lanes +
-        options_.max_pending_requests);
+    request_capacity_ = std::make_shared<RequestCapacity>(request_lifetime_capacity(options_));
     count_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.decision_lanes +
         options_.max_pending_requests);
@@ -618,6 +616,12 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             return out;
         }
     }
+    // An orderly stop (GenerationService::stop) ends this preparation too: it can no longer submit, so decoding or
+    // fetching on would only hold the worker. Its end is the server's, unavailable, not the client's disconnect
+    // (RX-1096).
+    is_cancelled = [this, client = std::move(is_cancelled)] {
+        return stopping_.load(std::memory_order_acquire) || (client && client());
+    };
     PreparedRequest prepared;
     prepared.constraint_param               = request.constraint_param;
     prepared.tool_schema_params             = tool_declaration_params(request);
@@ -739,7 +743,18 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                   : infernix::OutputConsumerMode::Aggregate,
                                               std::move(observation), prepared.lifetime->deadline);
         prepared.sampling   = prepared.generation.resolved_sampling();
-    } catch (const ApiException&) { throw; } catch (const infernix::RequestError& exception) {
+    } catch (const ApiException& exception) {
+        // A preparation cancelled by the server's stop answers as the stop does (RX-1096).
+        if (stopping_.load(std::memory_order_acquire) && exception.error().code == "client_disconnected") {
+            throw_request_error(infernix::RequestError(infernix::RequestErrorKind::Unavailable, "the server is stopping"),
+                                request.constraint_param, prepared.tool_schema_params, queue_retry_after_seconds());
+        }
+        throw;
+    } catch (const infernix::RequestError& exception) {
+        if (stopping_.load(std::memory_order_acquire) && exception.kind() == infernix::RequestErrorKind::Cancelled) {
+            throw_request_error(infernix::RequestError(infernix::RequestErrorKind::Unavailable, "the server is stopping"),
+                                request.constraint_param, prepared.tool_schema_params, queue_retry_after_seconds());
+        }
         throw_request_error(exception, request.constraint_param, prepared.tool_schema_params,
                             queue_retry_after_seconds());
     } catch (const std::invalid_argument& exception) {
@@ -1043,10 +1058,9 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             result = engine_->score_tokens(std::move(tokens), outcome.prompt_tokens, score_options);
         } catch (const std::invalid_argument& exception) {
             bad_request(exception.what(), {}, "invalid_score_request");
-        } catch (const std::runtime_error&) {
-            // A stop between this ticket's admission and the Engine's acceptance: the Engine refuses the call, which
-            // is the shutdown, not a server fault.
-            if (!score_queue_closed(queue)) { throw; }
+        } catch (const infernix::EngineStopping&) {
+            // A stop between this ticket's admission and the Engine's acceptance: the Engine refuses the call with
+            // its typed stopping error, which is the shutdown, not a server fault (any other failure stays one).
             throw_request_error(infernix::RequestError(RequestErrorKind::Unavailable, "the server is stopping"),
                                 "structured_outputs.grammar", {}, queue_retry_after_seconds());
         }

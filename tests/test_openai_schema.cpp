@@ -658,11 +658,31 @@ int test_tools() {
     failures += check(results_order(Json::array({result("c3", "z"), result("c1", "x"), result("c2", "y")})) ==
                           Ids{"c1", "c2", "c3"},
                       "out-of-order tool results follow the call order");
-    failures += check(results_order(Json::array({result("c2", "y"), result("c1", "x")})) == Ids{"c2", "c1"},
-                      "a partial run keeps the order received");
-    failures += check(results_order(Json::array({result("c2", "y"), result("c2", "x"), result("c1", "z")})) ==
-                          Ids{"c2", "c2", "c1"},
-                      "a run with a repeated id keeps the order received");
+    failures += check(results_order(Json::array({result("c2", "y"), result("c1", "x")})) == Ids{"c1", "c2"},
+                      "a prefix of the calls, returned out of order, follows the call order");
+    failures += check(results_order(Json::array({result("c1", "x")})) == Ids{"c1"},
+                      "a one-call prefix is accepted");
+    // A run that is not a prefix of the calls (a later call answered without the earlier ones, a repeated
+    // id, another call's id) is refused: the template renders results without their ids.
+    const auto results_refused = [&](Json results) {
+        Json body        = base_request();
+        body["messages"] = Json::array({Json{{"role", "user"}, {"content", "go"}},
+                                        Json{{"role", "assistant"},
+                                             {"content", nullptr},
+                                             {"tool_calls", Json::array({call("c1", "a"), call("c2", "b"),
+                                                                         call("c3", "c")})}}});
+        for (Json& item : results) { body["messages"].push_back(std::move(item)); }
+        const ApiError error = api_error([&] { (void)parse(body); });
+        return error.status == 400 && error.code == "invalid_tool_history" && error.param == "messages";
+    };
+    failures += check(results_refused(Json::array({result("c2", "y")})),
+                      "a result of a later call without the first was accepted");
+    failures += check(results_refused(Json::array({result("c1", "x"), result("c3", "z")})),
+                      "a run that skips a call was accepted");
+    failures += check(results_refused(Json::array({result("c2", "y"), result("c2", "x"), result("c1", "z")})),
+                      "a run with a repeated id was accepted");
+    failures += check(results_refused(Json::array({result("c1", "x"), result("other", "z")})),
+                      "a result naming no call was accepted");
 
     Json mixed_assistant        = base_request();
     mixed_assistant["messages"] = Json::array(
@@ -832,6 +852,14 @@ int test_messages_and_media() {
         Json::array({Json{{"type", "file"}, {"file", Json{{"file_data", "data:text/plain;base64,SGk="}}}}});
     failures += check(api_error([&] { (void)parse(body); }).code == "file_inputs_not_supported",
                       "a file input that is not a PDF was accepted");
+    // RX-833: the media type and the base64 marker are case-insensitive; the payload bytes are kept as sent.
+    body["messages"][0]["content"] = Json::array(
+        {Json{{"type", "file"}, {"file", Json{{"file_data", "DATA:Application/PDF;BASE64,JVBERi0="}}}}});
+    {
+        const auto parsed = parse(body);
+        failures += check(parsed.generation.messages[0].content[0].document->pdf.value == "DATA:Application/PDF;BASE64,JVBERi0=",
+                          "an upper-case PDF data URI header was refused or altered");
+    }
 
     // GitHub #33: an agent framework's first tool round names the system, assistant and tool
     // messages. Every string name is accepted and ignored: the request parses to the same history

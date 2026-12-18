@@ -57,7 +57,7 @@ def _directory(path, tensors=None):
     if tensors is not None:
         save_file(tensors, path / "model.safetensors")
     for role, value in {"tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}, "merges": MERGES}},
-                        "tokenizer_config.json": {}, "generation_config.json": {}}.items():
+                        "tokenizer_config.json": {}, "generation_config.json": {"eos_token_id": 0}}.items():
         (path / role).write_text(json.dumps(value))
     (path / "chat_template.jinja").write_text("{{ messages }}")
     return SafetensorsSource(path)

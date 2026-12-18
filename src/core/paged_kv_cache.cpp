@@ -382,6 +382,14 @@ std::uint32_t DeviceKVPagePool::capacity_pages() const noexcept { return spec_.p
 
 std::uint32_t DeviceKVPagePool::allocated_pages() const noexcept { return allocated_pages_; }
 
+std::uint32_t DeviceKVPagePool::allocated_pages_from(std::uint32_t pages) const noexcept {
+    std::uint32_t count = 0;
+    for (std::uint32_t page = pages; page < backed_pages_ && page < page_allocated_.size(); ++page) {
+        count += page_allocated_[page] ? 1U : 0U;
+    }
+    return count;
+}
+
 std::uint32_t DeviceKVPagePool::reserved_pages() const noexcept { return reserved_pages_; }
 
 std::uint32_t DeviceKVPagePool::available_pages() const noexcept {

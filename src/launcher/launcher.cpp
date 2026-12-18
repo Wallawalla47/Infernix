@@ -194,6 +194,19 @@ Launcher::Launcher(LauncherOptions options)
                                              router_ && router_->in_flight() > 0};
                    },
                    .notice = [this](const std::string& message) { event("warn", "watchdog", message); },
+                   .attached_card =
+                       [this](std::uint32_t instance, const Json& card) {
+                           const InstanceSnapshot snapshot = supervisor_->snapshot();
+                           if (!snapshot.attached || snapshot.instance != instance) { return; }
+                           bool changed = false;
+                           {
+                               std::lock_guard lock(attach_mutex_);
+                               Json& stored = attach_entries_[snapshot.model_key];
+                               changed      = stored != card;
+                               if (changed) { stored = card; }
+                           }
+                           if (changed) { publish_model_event("*", "models_reload"); }
+                       },
                });
 
     router_ = std::make_unique<Router>(Router::Hooks{
@@ -259,13 +272,8 @@ Launcher::Launcher(LauncherOptions options)
             .in_use =
                 [this](const std::filesystem::path& target) -> std::string {
                     // Files a running server has open cannot be replaced (as the Apply route checks at enqueue).
-                    const InstanceSnapshot instance = supervisor_->snapshot();
-                    if (instance.state == InstanceState::Idle || instance.state == InstanceState::Failed) { return {}; }
-                    std::lock_guard lock(library_mutex_);
-                    const ScannedModel* loaded = library_.model(instance.artifact_key);
-                    return loaded != nullptr && same_or_inside(loaded->path.parent_path(), target, 16)
-                               ? instance.alias + " is loaded from that folder"
-                               : std::string();
+                    const std::string alias = loaded_from_folder(target);
+                    return alias.empty() ? std::string() : alias + " is loaded from that folder";
                 },
             .finished =
                 [this](const std::filesystem::path& dest, const std::filesystem::path& target, const std::string& repo) {
@@ -358,7 +366,7 @@ bool Launcher::serve() {
     }
     if (settings.autoload) {
         if (settings.default_model || store_.last_model()) {
-            autoloader_ = std::thread([this, default_model = settings.default_model, last = store_.last_model()] {
+            autoloader_ = std::thread([this] {
                 // The first scan (after `infernix-serve --help`, however long both take) makes the model
                 // known; a load requested before it would fail and hold the model off for two minutes.
                 std::optional<std::string> key;
@@ -366,9 +374,13 @@ bool Launcher::serve() {
                     std::unique_lock lock(library_mutex_);
                     scan_cv_.wait(lock, [this] { return library_.scanned_at != 0 || stopping_; });
                     if (stopping_) { return; }
+                    // What the settings say now, not at startup: autoload may have been turned off, or the default
+                    // model changed, while the first scan ran.
+                    const Settings current = store_.settings();
+                    if (!current.autoload) { return; }
                     // The default model, when it still exists (its configuration may have been deleted); else the
                     // last one that served.
-                    for (const std::optional<std::string>& candidate : {default_model, last}) {
+                    for (const std::optional<std::string>& candidate : {current.default_model, store_.last_model()}) {
                         if (candidate && find_config_locked(*candidate)) {
                             key = candidate;
                             break;
@@ -377,7 +389,7 @@ bool Launcher::serve() {
                 }
                 // Only while nothing was asked for since startup: a model a caller loaded in the meantime is not
                 // switched away from.
-                if (key) { (void)router_->request_load_if_idle(*key); }
+                if (key && store_.settings().autoload) { (void)router_->request_load_if_idle(*key); }
             });
         }
     }
@@ -490,6 +502,7 @@ void Launcher::flush_logs_loop() {
         }
         logs_.write_files();
         event_log_.write_files(); // the event and request-content logs: their only writer
+        usage_.flush_if_due();    // totals added soon after a save are written on a schedule, not on later traffic
         if (last) { return; }
     }
 }
@@ -563,13 +576,30 @@ void Launcher::scan_loop() {
         std::vector<std::filesystem::path> dirs;
         for (const std::string& dir : settings.model_dirs) { dirs.push_back(utf8_path(dir)); }
         LibraryScan scan = scan_library(dirs, settings.scan_depth);
-        // The inference GPU (listed first) decides whether a Qwen4-35B-A3B's experts stay resident (DR-935).
-        std::optional<std::uint64_t> vram_total;
-        if (const std::optional<SystemReading> reading = telemetry_->latest(); reading && !reading->gpus.empty()) {
-            if (reading->gpus.front().vram_total > 0) { vram_total = reading->gpus.front().vram_total; }
+        // The GPU a model's default configuration computes on (its --device under its environment; the inference GPU
+        // unless it names another) decides whether a Qwen4-35B-A3B's experts stay resident (DR-935). A device the
+        // launcher cannot place leaves the VRAM unknown, which changes nothing (RX-778).
+        const std::optional<SystemReading> reading = telemetry_->latest();
+        for (ScannedModel& model : scan.models) {
+            std::optional<std::uint64_t> vram_total;
+            if (reading && !reading->gpus.empty()) {
+                const std::optional<StoredModelConfig> stored = store_.model_config(model.key);
+                const DeviceSelection selection =
+                    stored ? device_selection(stored->args.value_or(Args{}), stored->env) : DeviceSelection{};
+                if (const std::optional<std::size_t> gpu = effective_gpu_position(reading->gpus, selection)) {
+                    if (reading->gpus[*gpu].vram_total > 0) { vram_total = reading->gpus[*gpu].vram_total; }
+                }
+            }
+            place_expert_banks(model, vram_total);
         }
-        for (ScannedModel& model : scan.models) { place_expert_banks(model, vram_total); }
         lock.lock();
+        // A scan of folders the settings no longer name (edited while it ran) is dropped: it publishes nothing and
+        // wakes no autoload; the next one, already requested, replaces it.
+        if (const Settings now = store_.settings(); now.model_dirs != settings.model_dirs || now.scan_depth != settings.scan_depth) {
+            scanning_       = false;
+            scan_requested_ = true;
+            continue;
+        }
         library_  = std::move(scan);
         scanning_ = false;
         lock.unlock();
@@ -644,9 +674,10 @@ Args Launcher::model_default_args(const ScannedModel& model, const LibraryScan& 
 std::uint64_t Launcher::advertised_context(const std::string& config_id, const ScannedModel& model,
                                            const Args& args) const {
     if (!context_auto(args)) { return context_length(args); }
-    const InstanceSnapshot instance = supervisor_->snapshot();
+    // One read of the instance and its metrics: a switch settling between two reads would hand the replacement's
+    // context to the model it replaced.
+    const auto [instance, metrics] = supervisor_->snapshot_with_metrics();
     if (instance.model_key == config_id && instance.state == InstanceState::Ready) {
-        const Json metrics = supervisor_->metrics();
         if (metrics.is_object() && metrics.contains("engine") && metrics["engine"].is_object()) {
             const Json& resolved = metrics["engine"].value("max_context", Json());
             if (resolved.is_number_unsigned() && resolved.get<std::uint64_t>() > 0) { return resolved.get<std::uint64_t>(); }
@@ -1129,6 +1160,13 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     const double stop_seconds =
         replacing ? std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_began).count() : 0.0;
 
+    // Stopping the old server took time: a configuration deleted meanwhile is not started with the defaults under its
+    // id (its settings are gone, and the model is no longer chosen).
+    if (is_named_config(key) && !store_.model_config(key)) {
+        result.error     = "the configuration was deleted while the model was switching";
+        result.cancelled = true;
+        return result;
+    }
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args args                = effective_args(key, *model, scan);
     strip_managed_flags(args, takes);
@@ -1430,9 +1468,11 @@ void Launcher::handle_load_failure(const InstanceSnapshot& snapshot, const std::
     if (const std::optional<SystemReading> reading = telemetry_->latest()) {
         facts.ram_total     = reading->ram_total;
         facts.ram_available = reading->ram_available;
-        if (!reading->gpus.empty()) { // the inference GPU, listed first
-            facts.vram_total = reading->gpus.front().vram_total;
-            facts.vram_used  = reading->gpus.front().vram_used;
+        // The GPU this configuration's server computes on (its --device under its environment): another GPU's memory
+        // would name the wrong holders and totals, so a device the launcher cannot place leaves them unknown (RX-778).
+        if (const std::optional<std::size_t> gpu = effective_gpu_position(reading->gpus, device_selection(args, env))) {
+            facts.vram_total = reading->gpus[*gpu].vram_total;
+            facts.vram_used  = reading->gpus[*gpu].vram_used;
         }
     }
     Json suggestions = Json::array();
@@ -1478,13 +1518,29 @@ void Launcher::handle_load_failure(const InstanceSnapshot& snapshot, const std::
     publish_instance();
 }
 
+std::string Launcher::loaded_from_folder(const std::filesystem::path& folder) const {
+    const InstanceSnapshot instance = supervisor_->snapshot();
+    if (instance.state == InstanceState::Idle || instance.state == InstanceState::Failed) { return {}; }
+    std::filesystem::path artifact;
+    if (!instance.attached && instance.argv.size() > 1) {
+        artifact = utf8_path(instance.argv[1]); // the executable, then the artifact path it was started with
+    } else {
+        std::lock_guard lock(library_mutex_);
+        const ScannedModel* loaded = library_.model(instance.artifact_key);
+        if (loaded == nullptr) { return {}; }
+        artifact = loaded->path;
+    }
+    return same_or_inside(artifact.parent_path(), folder, 16) ? instance.alias : std::string();
+}
+
 void Launcher::guard_load_memory(const SystemReading& reading) {
     const Settings settings = store_.settings();
     const InstanceSnapshot snapshot = supervisor_->snapshot();
     const std::uint64_t floor = static_cast<std::uint64_t>(settings.load_ram_floor_mib) << 20;
-    // A reading with no available figure (0: /proc/meminfo without MemAvailable, a failed query) is unknown, not low.
-    if (!settings.watchdog || floor == 0 || snapshot.state != InstanceState::Starting || reading.ram_total == 0 ||
-        reading.ram_available == 0 || reading.ram_available >= floor) {
+    // A reading with no available figure (/proc/meminfo without MemAvailable, a failed query) is unknown, not low; a
+    // sampled 0 is the lowest real amount.
+    if (!settings.watchdog || floor == 0 || snapshot.state != InstanceState::Starting ||
+        !ram_below_floor(reading, floor)) {
         low_ram_samples_ = 0;
         return;
     }

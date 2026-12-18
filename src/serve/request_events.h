@@ -190,6 +190,17 @@ public:
                                                        Clock::time_point now) const;
     [[nodiscard]] bool has_baseline() const noexcept { return have_; }
 
+    // take() and peek() over live sources: the timestamp is read right after the Engine's counters and before the GPU
+    // query, which can take far longer than the counters' own read and does not always take the same time, so an
+    // interval is measured between the instants its counters were read (RX-1250).
+    using EngineSource = std::function<infernix::RuntimeStats()>;
+    using GpuSource    = std::function<infernix::GpuTelemetrySample()>;
+    using ClockSource  = std::function<Clock::time_point()>;
+    [[nodiscard]] std::optional<ThroughputReport> take_live(const EngineSource& engine, const GpuSource& gpu,
+                                                            const ClockSource& clock);
+    [[nodiscard]] std::optional<ThroughputReport> peek_live(const EngineSource& engine, const GpuSource& gpu,
+                                                            const ClockSource& clock) const;
+
 private:
     [[nodiscard]] ThroughputReport report_to(const infernix::RuntimeStats& current,
                                              const infernix::GpuTelemetrySample& gpu,

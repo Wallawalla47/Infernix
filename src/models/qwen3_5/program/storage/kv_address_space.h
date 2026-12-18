@@ -287,12 +287,14 @@ public:
         fork.page_reservation_ = pages_->physical_pool().make_empty_reservation();
         pages_->physical_pool().resize_reservation(fork.page_reservation_,
                                                    growth_pages + (tail_columns != 0 ? 1U : 0U));
+        // The metadata copy first: the tail destination below is a live page no destructor gives back until the
+        // fork is complete (RX-1080).
+        fork.full_pages_.assign(full_pages.begin(), full_pages.end());
         fork.row_.emplace(tables_->acquire(execution_row));
         if (tail_columns != 0) {
             fork.tail_destination_ =
                 pages_->materialize_transfer_destination(fork.page_reservation_, tail_columns);
         }
-        fork.full_pages_.assign(full_pages.begin(), full_pages.end());
         fork.tail_source_  = tail_source;
         fork.tail_columns_ = tail_columns;
         fork.growth_pages_ = growth_pages;

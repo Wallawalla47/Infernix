@@ -30,6 +30,9 @@ add_dependencies(infernix infernix_build_id_stamp)
 target_sources(infernix PRIVATE ${INFERNIX_BUILD_ID_HEADER})
 target_include_directories(infernix PRIVATE ${CMAKE_BINARY_DIR}/generated)
 infernix_stage_runtime_dlls(infernix)
+# The prompt and path arguments reach the program as UTF-8 on Windows whatever the system's ANSI code page
+# (RX-740); the launcher already reads the wide command line itself.
+infernix_utf8_manifest(infernix)
 
 add_executable(infernix-serve serve/main.cpp)
 add_dependencies(infernix-serve infernix_build_id_stamp)
@@ -44,6 +47,7 @@ target_include_directories(infernix-serve PRIVATE
   ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(infernix-serve PRIVATE infernix_serve infernix_product_config infernix_product_logging)
 infernix_stage_runtime_dlls(infernix-serve)
+infernix_utf8_manifest(infernix-serve)
 
 # The launcher: web UI and model-switching endpoint in front of infernix-serve (docs/launcher.md).
 add_executable(infernix-launcher launcher/main.cpp)
@@ -70,6 +74,7 @@ target_link_libraries(infernix-perplexity PRIVATE
 add_dependencies(infernix-perplexity infernix_build_id_stamp)
 target_sources(infernix-perplexity PRIVATE ${INFERNIX_BUILD_ID_HEADER})
 infernix_stage_runtime_dlls(infernix-perplexity)
+infernix_utf8_manifest(infernix-perplexity)
 
 # The IQS-2 certification measurements (docs/maintainer/model-quality.md §6): references, prefill and
 # decode arms per position; tools/quality/iqs.py decides.
@@ -89,3 +94,4 @@ target_link_libraries(infernix-certify PRIVATE infernix_engine infernix::json)
 add_dependencies(infernix-certify infernix_build_id_stamp)
 target_sources(infernix-certify PRIVATE ${INFERNIX_BUILD_ID_HEADER})
 infernix_stage_runtime_dlls(infernix-certify)
+infernix_utf8_manifest(infernix-certify)

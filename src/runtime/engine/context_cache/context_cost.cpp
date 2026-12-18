@@ -425,7 +425,8 @@ ContextCostRegistryLock::~ContextCostRegistryLock() {
 #endif
 }
 
-std::string context_cost_hardware_class(std::string_view gpu_name, int major, int minor) {
+std::string context_cost_hardware_class(std::string_view gpu_name, int major, int minor,
+                                        std::uint32_t link_generation, std::uint32_t link_width) {
     std::string slug;
     slug.reserve(gpu_name.size() + 20);
     for (const unsigned char character : gpu_name) {
@@ -438,7 +439,11 @@ std::string context_cost_hardware_class(std::string_view gpu_name, int major, in
     while (!slug.empty() && slug.back() == '-') { slug.pop_back(); }
     if (slug.empty()) { slug = "gpu"; }
     if (slug != "nvidia" && !slug.starts_with("nvidia-")) { slug.insert(0, "nvidia-"); }
-    return slug + "-sm" + std::to_string(major) + std::to_string(minor);
+    slug += "-sm" + std::to_string(major) + std::to_string(minor);
+    if (link_generation != 0 && link_width != 0) {
+        slug += "-pcie" + std::to_string(link_generation) + "x" + std::to_string(link_width);
+    }
+    return slug;
 }
 
 ContextMachineCostModel generic_context_machine_cost_model() {
@@ -526,7 +531,14 @@ resolve_context_machine_cost(const ContextCostIdentity& identity,
 
     const auto& compiled = compiled_context_cost_defaults();
     validate_presets(compiled, "compiled context-cost defaults");
-    if (const ContextCostMachinePreset* machine = find_machine(compiled, identity.hardware_class)) {
+    // The compiled defaults were measured on the project's reference link and are keyed by the GPU alone: a start whose
+    // link is known uses them for its GPU (the summary names the class that was asked for). External presets are
+    // the machine's own calibrations and match the link-qualified class only.
+    std::string_view compiled_class = identity.hardware_class;
+    if (const auto link = compiled_class.rfind("-pcie"); link != std::string_view::npos) {
+        if (find_machine(compiled, compiled_class) == nullptr) { compiled_class = compiled_class.substr(0, link); }
+    }
+    if (const ContextCostMachinePreset* machine = find_machine(compiled, compiled_class)) {
         if (machine->transfer) {
             model.transfer  = *machine->transfer;
             transfer_source = ContextCostPresetSource::CompiledDefault;

@@ -1686,6 +1686,13 @@ struct ContextLengthDetails {
     bool vision                 = false;
 };
 
+// The Engine is stopping and refuses a call it had not yet accepted (offline scoring): the shutdown, not a fault of
+// the request or the model. Callers answer it as unavailable.
+class EngineStopping final : public std::runtime_error {
+public:
+    explicit EngineStopping(const std::string& message) : std::runtime_error(message) {}
+};
+
 class RequestError final : public std::invalid_argument {
 public:
     RequestError(RequestErrorKind kind, std::string message, std::string pointer = {},
@@ -2182,8 +2189,10 @@ struct PromptReadout {
     float top_logprob = 0.0F;
 };
 
-// Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): one request's routed-expert lookups and
-// those its VRAM expert cache served.
+// Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): the routed-expert lookups, and those its VRAM expert
+// cache served, during one request's interval (the engine's counters read at the request's start and end). With one
+// lane in use that is the request's own; with several lanes each request's interval includes the others' lookups.
+// A diagnostic: it drives no scheduling.
 struct ExpertCacheStats {
     std::uint64_t routed = 0;
     std::uint64_t hits   = 0;
@@ -2505,6 +2514,10 @@ struct EnginePlanVram {
     // and kv_bytes are its floor, which the fit counts, and this the most tokens it can reach (the graph reserve's
     // unspent part backing pages). Empty elsewhere: kv_tokens is the start's.
     std::optional<std::uint32_t> kv_tokens_max;
+    // An elastic KV pool (Qwen4 with offloaded experts, no --kv-top-up): kv_bytes is the pool at --max-context, the
+    // ceiling it can grow to by borrowing from the expert cache, while the start maps only this (the base pages, what
+    // planned_bytes counts). Empty elsewhere: kv_bytes is what the start maps.
+    std::optional<std::uint64_t> kv_mapped_bytes;
     // The least device memory the Program needs beside the weights at these options (its persistent
     // buffers, the smallest KV a start accepts, its workspace and CUDA Graph allowance).
     std::uint64_t minimum_reservation_bytes = 0;

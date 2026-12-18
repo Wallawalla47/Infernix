@@ -33,6 +33,7 @@ from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words, d
 from tools.artifact.reader import Artifact
 from tools.flash_next.outputs import check_report_path, write_report
 from tools.convert.expert_banks import ExpertBankSource
+from tools.convert.official_recipes import modelopt_fp8_activation_policy
 from tools.convert.qwen3_5 import build_model
 from tools.convert.sources.modelopt import nvfp4_matrix_words
 from tools.convert.sources.safetensors import SafetensorsSource
@@ -143,20 +144,51 @@ def verify_input_scales(artifact: Artifact, store, model, uses: list[dict], fp8_
     per-token FP8 matrix has none, and its Uses none)."""
 
     checked = bad = 0
+    # Every input of every logical parameter has its Use (the native binder refuses a parameter without one).
+    present = {(use["parameter"], use["input"]) for use in uses}
+    for name, parameter in model.parameters.items():
+        for input_name in getattr(parameter, "inputs", ()):
+            if (name, input_name) not in present:
+                checked += 1
+                bad += 1
     for use in uses:
         binding = use.get("auxiliaries", {}).get("activation_input_scale")
         name = use["parameter"]
+        # The official recipe fixes each matrix's policy: the artifact's own record must not decide the obligation
+        # (a stock static-scale AllowA8 Use downgraded to A16Only without its scale leaves every word unchanged).
+        official = modelopt_fp8_activation_policy(name)
+        policy = use.get("activation_policy")
+        if official is not None:
+            checked += 1
+            if policy != official:
+                bad += 1
+                continue
         if binding is None:
-            owed = name in fp8_rows and use.get("activation_policy") in ("AllowA8", "AllowA4") and \
+            owed = name in fp8_rows and policy in ("AllowA8", "AllowA4") and \
                 model.parameters[name].source_factory(store, _FP8_F32).input_scale is not None
             checked += owed
             bad += owed  # a static scale the recipe gives these Uses, dropped
             continue
-        stored = artifact.read_object(binding["object"])
+        stored = _scalar_bytes(artifact, binding)
         expected = model.parameters[name].source_factory(store, _FP8_F32).input_scale()
         checked += 1
         bad += stored != expected
     return checked, bad
+
+
+def _scalar_bytes(artifact: Artifact, binding: dict) -> bytes:
+    """The FP32 word a scalar auxiliary binding names: the whole object, or the one element of a part slice."""
+    parts = _parts(binding)
+    if len(parts) != 1:
+        return b""  # not one scalar: compares unequal
+    part = parts[0]
+    if "range" not in part:
+        return artifact.read_object(part["object"])
+    begin, end = part["range"]
+    if end - begin != 1:
+        return b""
+    obj = artifact.object(part["object"])
+    return bytes(artifact.read_range(obj.offset + begin * 4, 4))
 
 
 def main(argv=None) -> int:

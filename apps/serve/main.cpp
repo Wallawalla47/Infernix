@@ -343,8 +343,9 @@ int main(int argc, char** argv) {
     // Shares its state with the Engine's copy of the options, and outlives the Engine.
     const infernix::PrefixCacheSaveControl save_control =
         options.context_cache.hybrid.persistent_save;
+    // A scoring start has no prefix cache, so a cache file it was given is never saved (RX-1170).
     StopControl stop_control(
-        !options.context_cache.hybrid.persistent_file.empty(),
+        !options.causal_scoring && !options.context_cache.hybrid.persistent_file.empty(),
         {.show =
              [&](const infernix::serve::StopConsoleLine& line) {
                  if (console_line->enabled()) {
@@ -387,15 +388,20 @@ int main(int argc, char** argv) {
         if (options.config_path) {
             logger->info("{}", infernix::product::describe_config(*options.config_path, options.config_arguments));
         }
+        // Refused from the artifact's directory before the model loads, so a bad option is reported as itself rather
+        // than after (or hidden by) the load (RX-1144).
+        infernix::serve::refuse_unsupported_options(options,
+                                                    infernix::Engine::artifact_architecture(options.artifact_path));
         infernix::serve::GenerationService service(
             options, startup_log.observer(), infernix::product::engine_diagnostic_observer(logger));
-        infernix::serve::refuse_unsupported_options(options, service.load_summary().architecture);
         startup_log.engine_ready(service.load_summary());
-        if (options.context_cache.ssd_capacity_bytes != 0) {
-            // The SSD tier (hybrid-prefix-cache-spec §5.7): a scratch file, removed at exit.
-            logger->info("prefix cache SSD tier | {} GiB in {} | written when the Host tier fills, "
-                         "removed at exit",
-                         options.context_cache.ssd_capacity_bytes >> 30U, options.context_cache.ssd_directory.string());
+        if (options.context_cache.ssd_capacity_bytes != 0 && !options.causal_scoring) {
+            // The SSD tier (hybrid-prefix-cache-spec §5.7): a scratch file removed at exit, or, with a prefix cache
+            // file, the file kept beside it across restarts (RX-1181). A scoring start builds no tier.
+            const bool kept = !options.context_cache.hybrid.persistent_file.empty();
+            logger->info("prefix cache SSD tier | {} GiB in {} | written when the Host tier fills, {}",
+                         options.context_cache.ssd_capacity_bytes >> 30U, options.context_cache.ssd_directory.string(),
+                         kept ? "kept at exit beside --prefix-cache-file" : "removed at exit");
         }
         operational_log.engine_capacity(service);
         startup_log.chat_template_roles(service.chat_template_role_support(),

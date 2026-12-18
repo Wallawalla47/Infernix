@@ -62,6 +62,22 @@ def test_a_sample_as_large_as_the_table_checks_every_row_and_counts_distinct_row
     assert checked == 3  # distinct rows
 
 
+def test_an_fp8_header_scale_must_be_the_sources(tmp_path):
+    # RX-872: the same codes under another scale are other values; a legacy zero scale stays accepted.
+    path, source = _damaged(tmp_path, tag=1)
+    source.scale = lambda: torch.tensor([0.5], dtype=torch.bfloat16)
+    good = qwen4.bf16_bits(source.scale())
+    for recorded, accepted in ((0, True), (good, True), (good + 0x80, False)):
+        data = bytearray(path.read_bytes())
+        qwen4.NGRAM_SCALE.pack_into(data, qwen4.NGRAM_SCALE_OFFSET, recorded)
+        path.write_bytes(bytes(data))
+        if accepted:
+            assert va.verify_ngram(source, path, _table(), "all") == (ROWS, 1)
+        else:
+            with pytest.raises(ValueError, match="header scale"):
+                va.verify_ngram(source, path, _table(), "all")
+
+
 @pytest.mark.parametrize("rows", ["0", "-1", "x", ""])
 def test_a_sample_that_reads_no_row_is_refused(tmp_path, rows):
     # DR-595
@@ -146,6 +162,15 @@ def test_a_report_path_may_not_name_an_input_and_is_published_by_replacement(tmp
         with pytest.raises(SystemExit, match="would overwrite"):
             va.check_report_path(report, [model, artifact, None])
     va.check_report_path(tmp_path / "report.json", [model, artifact, None])
+    # RX-757: the writer's continuation files end in .part-NNNN, whatever the entry's suffix.
+    for entry_name in ("m.infernix", "m.ninfer"):
+        entry = tmp_path / entry_name
+        entry.write_bytes(b"x")
+        continuation = tmp_path / f"{entry_name}.part-0001"
+        continuation.write_bytes(b"x")
+        with pytest.raises(SystemExit, match="would overwrite"):
+            va.check_report_path(continuation, [entry])
+        va.check_report_path(tmp_path / f"{entry_name}.part-notes.json", [entry])
     target = tmp_path / "report.json"
     target.write_text("old")
     va.write_report(target, "new")
@@ -210,6 +235,37 @@ def test_a_stored_bank_with_more_experts_than_the_gguf_is_refused(monkeypatch):
         vg.verify_bank(artifact, {"object": 0}, bank)
 
 
+def test_a_direct_tensor_must_be_stored_in_the_recipes_type(monkeypatch):
+    # RX-871: BF16-rounded values of an FP32 parameter are not the weights the native FP32 binding reads.
+    values = torch.tensor([0.1, 1.0000001, -3.3], dtype=torch.float32)
+    rounded = values.to(torch.bfloat16)
+    parameter = SimpleNamespace(direct_format="fp32", source=SimpleNamespace(values=lambda: values))
+    stored = {}
+    monkeypatch.setattr(vg, "_binding_values", lambda artifact, binding: stored["value"])
+    stored["value"] = ("fp32", values.clone())
+    assert vg.verify_direct(None, {}, parameter)
+    stored["value"] = ("bf16", rounded)  # equal to the expected values cast to the stored type, which is the old check
+    assert not vg.verify_direct(None, {}, parameter)
+    parameter = SimpleNamespace(direct_format="bf16", source=SimpleNamespace(values=lambda: rounded))
+    stored["value"] = ("bf16", rounded.clone())
+    assert vg.verify_direct(None, {}, parameter)
+
+
+def test_every_component_config_must_match_the_rebuilt_one():
+    # RX-869: identical weights under another normalization or PLE setting run another model.
+    rebuilt = {"text": {"config": {"hidden_size": 64, "rms_norm_eps": 1e-6, "layers": (1, 2),
+                                   "ngram_table": {"format": "fp8_e4m3fn", "rows": 5}}},
+               "mtp": {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"}}
+    stored = {"text": {"config": {"hidden_size": 64, "rms_norm_eps": 1e-6, "layers": [1, 2], "published": "x",
+                                  "expert_a4_activations": "optional",
+                                  "ngram_table": {"format": "fp8_e4m3fn", "rows": 5, "volume_id": "00"}}},
+              "mtp": {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"}}
+    assert va.component_config_differences(stored, rebuilt) == {}
+    stored["text"]["config"]["rms_norm_eps"] = 1e-5
+    stored["mtp"]["config"] = {}
+    assert va.component_config_differences(stored, rebuilt) == {"text": ["rms_norm_eps"], "mtp": ["architectures"]}
+
+
 def test_a_stored_gdn_configuration_must_match_the_rebuilt_one():
     # DR-927
     rebuilt = {"hidden_size": 64, "gdn_output_order": "ggml_tiled", "gdn_a": "direct",
@@ -220,3 +276,63 @@ def test_a_stored_gdn_configuration_must_match_the_rebuilt_one():
         broken = {k: v for k, v in stored.items() if k != key}
         assert vg.config_differences(broken, rebuilt) == [key]
     assert vg.config_differences({**stored, "ngram_table": {"format": "q8_0", "rows": 5}}, rebuilt) == ["ngram_table"]
+
+
+_USES_RECIPE = '''
+def configure(model, recipe, sources):
+    recipe.use("a", "x", activation_policy="AllowA8", auxiliaries={"activation_input_scale": 0.5})
+    recipe.use("b", "x", activation_policy="AllowA8")
+'''
+
+
+def test_uses_must_match_the_replayed_recipe_including_expected_absence(tmp_path):
+    # RX-868: a wrong or missing auxiliary, one the recipe never gives, or another policy changes native
+    # arithmetic while every weight word still matches.
+    from contextlib import ExitStack
+
+    from tools.convert.model import Model, Parameter
+    from tools.convert.sources.logical import array_source
+
+    model = Model({"text": {"config": {}}})
+    for name in ("a", "b"):
+        model.add(Parameter(name, (4, 64), array_source(torch.ones((4, 64), dtype=torch.bfloat16), name),
+                            inputs=("x",)))
+    recipe_file = tmp_path / "recipe.py"
+    recipe_file.write_text(_USES_RECIPE)
+    with ExitStack() as stack:
+        prepared = va.replay_recipe(model, {"recipe": str(recipe_file)}, None, None, stack)
+    expected = va.expected_uses(prepared)
+    assert expected[("a", "x")][1] == {"activation_input_scale": np.float32(0.5).tobytes()}
+    assert expected[("b", "x")] == ("AllowA8", {})
+    words = {spec.id: data for spec, data in prepared.auxiliaries}
+    artifact = SimpleNamespace(read_object=lambda object_id: words[object_id])
+
+    def stored(edit=None):
+        uses = [{**use, **({"auxiliaries": dict(use["auxiliaries"])} if "auxiliaries" in use else {})}
+                for use in prepared.uses]
+        if edit:
+            edit({(u["parameter"], u["input"]): u for u in uses}, uses)
+        return va.stored_uses(artifact, uses)
+
+    assert va.use_differences(expected, stored()) == []
+    words["wrong"] = np.float32(0.25).tobytes()
+
+    def wrong(by, uses):
+        by[("a", "x")]["auxiliaries"]["activation_input_scale"] = {"object": "wrong"}
+
+    def dropped(by, uses):
+        del by[("a", "x")]["auxiliaries"]
+
+    def invented(by, uses):
+        by[("b", "x")]["auxiliaries"] = {"activation_input_scale": {"object": "wrong"}}
+
+    def downgraded(by, uses):
+        by[("b", "x")]["activation_policy"] = "A16Only"
+
+    def omitted(by, uses):
+        uses.remove(by[("b", "x")])
+
+    for edit, text in ((wrong, "differs"), (dropped, "missing"), (invented, "present"),
+                       (downgraded, "policy"), (omitted, "missing from the artifact")):
+        found = va.use_differences(expected, stored(edit))
+        assert len(found) == 1 and text in found[0], (edit.__name__, found)

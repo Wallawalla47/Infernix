@@ -1,0 +1,59 @@
+"""File handling shared by the shadow's commands: capture reading and report publication."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+
+def refuse_inputs_as_output(out: Path, inputs: list[Path]) -> None:
+    """A report is never written over a file the run reads (the same file by resolved name or by identity): the
+    capture it just verified would be destroyed by its own report (RX-892)."""
+    for source in inputs:
+        same = out.resolve() == source.resolve()
+        if not same and out.exists() and source.exists():
+            same = os.path.samefile(out, source)
+        if same:
+            raise SystemExit(f"--out {out} is also an input of this run ({source}): choose another output file")
+
+
+def publish_json(path: Path, payload: dict) -> None:
+    """The report in one step: written beside its destination, then moved over it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(path.name + ".tmp")
+    staged.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+    staged.replace(path)
+
+
+def read_capture_rows(path: Path, vocab: int, rows: int) -> np.ndarray:
+    """A capture's logits as `rows` rows of `vocab` little-endian binary32 values, read through one handle whose size
+    is checked against the metadata's: a partly written file (even a few bytes of one value) is refused (RX-891)."""
+    expected = 4 * vocab * rows
+    with path.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if size != expected:
+            raise SystemExit(f"{path} holds {size} bytes, its metadata names {rows} rows of {vocab} binary32 "
+                             f"values ({expected} bytes): an interrupted or foreign capture")
+        data = handle.read(expected)
+    if len(data) != expected:
+        raise SystemExit(f"{path}: read {len(data)} of {expected} bytes")
+    return np.frombuffer(data, dtype="<f4")
+
+
+def check_capture_artifact(meta: dict, artifact: str) -> None:
+    """The artifact given is the one the capture was made from (the capture records the path it ran on): another
+    checkpoint of the same vocabulary would otherwise prove or disprove the wrong model (RX-894)."""
+    recorded = meta.get("artifact")
+    if not recorded:
+        raise SystemExit("the capture's metadata names no artifact: its model cannot be checked")
+    given, named = Path(artifact), Path(recorded)
+    if given.exists() and named.exists():
+        same = os.path.samefile(given, named)
+    else:
+        same = given.resolve() == named.resolve()
+    if not same:
+        raise SystemExit(f"the capture was made from {recorded}, not {artifact}: compare it with the artifact it "
+                         "was captured from")

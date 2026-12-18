@@ -7,6 +7,8 @@
 #include "launcher/event_log.h"
 #include "launcher/events.h"
 #include "launcher/log_buffer.h"
+#include "launcher/launch_script.h"
+#include "launcher/launcher.h"
 #include "launcher/process.h"
 #include "launcher/proxy.h"
 #include "launcher/router.h"
@@ -20,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -141,6 +144,183 @@ void test_usage_ledger() {
     fs::remove_all(dir, ignored);
 }
 
+// RX-828, RX-829
+// Dirty totals are written on a schedule (not only by later traffic), and a range of nonexistent or reversed days is
+// not a valid query.
+void test_usage_schedule_and_calendar() {
+    const fs::path dir = fresh_dir("infernix-launcher-a-usage-schedule");
+    const std::string today = local_day(now_ms());
+    {
+        UsageBook book(dir);
+        book.add(sample_now()); // the first add saves at once
+        book.add(sample_now()); // soon after: held until the schedule is due
+        book.flush_if_due();    // not yet 30 s
+        check(UsageBook(dir).rows(today, today)[0]["requests"] == 1, "totals added soon after a save wait for the schedule");
+        book.flush_if_due(0);
+        check(UsageBook(dir).rows(today, today)[0]["requests"] == 2, "a due schedule writes the held totals without new traffic");
+    }
+    for (const char* good : {"2026-02-28", "2028-02-29", "2000-02-29", "2026-12-31"}) {
+        check(is_valid_day(good), "a real calendar day is valid");
+    }
+    for (const char* bad : {"2026-02-30", "2027-02-29", "2100-02-29", "2026-04-31", "2026-13-01", "2026-00-10",
+                            "2026-06-00", "2026-6-15", "2026-06-1x", ""}) {
+        check(!is_valid_day(bad), "a nonexistent or malformed day is not valid");
+        bool refused = false;
+        try { (void)add_days(bad, 0); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "add_days refuses a nonexistent or malformed day");
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// RX-875
+// The activity list drops finished records first, and keeps running ones up to the hard bound (it used to drop the
+// oldest running record as soon as no finished one was left, at the soft limit).
+void test_activity_eviction_keeps_running_requests() {
+    struct Row {
+        int id;
+        bool live;
+    };
+    const auto live = [](const Row& row) { return row.live; };
+    std::deque<Row> rows;
+    for (int i = 0; i < 250; ++i) { rows.push_back({i, true}); }
+    evict_oldest_finished(rows, 100, 1000, live);
+    check(rows.size() == 250 && rows.front().id == 0, "running requests are kept beyond the soft limit");
+    rows.push_back({250, false});
+    evict_oldest_finished(rows, 100, 1000, live);
+    check(rows.size() == 250 && rows.back().live, "a finished record goes before any running one");
+    for (int i = 251; i < 1200; ++i) { rows.push_back({i, true}); }
+    evict_oldest_finished(rows, 100, 1000, live);
+    check(rows.size() == 1000 && rows.front().id == 199, "above the hard bound the oldest goes");
+    std::deque<Row> mixed;
+    for (int i = 0; i < 120; ++i) { mixed.push_back({i, i % 2 == 0}); }
+    evict_oldest_finished(mixed, 100, 1000, live);
+    check(mixed.size() == 100 && mixed.front().id == 0 && mixed.back().id == 119,
+          "the oldest finished records go, in order, down to the limit");
+}
+
+// RX-877
+// A sampled zero of available RAM is the lowest real amount and counts toward the load guard; an unread figure does not.
+void test_ram_floor_counts_a_sampled_zero() {
+    SystemReading reading;
+    reading.ram_total = 64ull << 30;
+    const std::uint64_t floor = 2ull << 30;
+    reading.ram_available       = 0;
+    reading.ram_available_known = false;
+    check(!ram_below_floor(reading, floor), "an unread available figure is unknown, not low");
+    reading.ram_available_known = true;
+    check(ram_below_floor(reading, floor), "a sampled zero is below the floor");
+    reading.ram_available = floor;
+    check(!ram_below_floor(reading, floor), "at the floor is not below it");
+    reading.ram_available = floor - 1;
+    check(ram_below_floor(reading, floor), "just under the floor is below it");
+    reading.ram_total = 0;
+    reading.ram_available = 0;
+    check(!ram_below_floor(reading, floor), "a reading with no total is unknown");
+}
+
+// RX-848, RX-849, RX-850
+// Batch import: a script-folder placeholder kept in a variable still marks the command that uses it, a SET chained with
+// other commands neither swallows them nor takes their text as its value, and a pair of carets ends its line.
+void test_batch_import_chains_carets_and_provenance() {
+    const TakesValue takes = [](std::string_view flag) -> std::optional<bool> {
+        return flag == "--tolerant-tool-calls" ? std::optional<bool>(false) : std::optional<bool>(true);
+    };
+    const auto parse = [&](const std::string& text) { return parse_launch_script(text, ScriptShell::Cmd, takes); };
+    {
+        const std::vector<ScriptCommand> commands =
+            parse("set M=%~dp0models\\a.infernix\r\ninfernix-serve.exe %M% --port 1\r\n"
+                  "set N=other\\b.infernix\r\ninfernix-serve.exe %N% --port 2\r\n");
+        check(commands.size() == 2 && commands[0].script_relative && !commands[1].script_relative,
+              "a script-relative value carried through a variable marks the command that uses it, and only that one");
+    }
+    {
+        const std::vector<ScriptCommand> commands =
+            parse("set M=a.infernix\r\nset \"X=1\" && infernix-serve.exe %M% --port 1\r\n");
+        check(commands.size() == 1 && commands[0].artifact == "a.infernix" && commands[0].env.size() == 2 &&
+                  commands[0].env[1].first == "X" && commands[0].env[1].second == "1",
+              "a command chained after SET is imported, and SET's value ends at the separator");
+    }
+    {
+        const std::vector<ScriptCommand> commands = parse("set \"A=1\" & set \"B=2\"\r\ninfernix-serve.exe a.infernix\r\n");
+        check(commands.size() == 1 && commands[0].env.size() == 2 && commands[0].env[0].second == "1" &&
+                  commands[0].env[1].second == "2",
+              "two chained SETs set two variables");
+    }
+    {
+        const std::vector<ScriptCommand> commands =
+            parse("infernix-serve.exe a.infernix --port 1 ^^\r\ninfernix-serve.exe b.infernix --port 2\r\n");
+        check(commands.size() == 2 && commands[1].artifact == "b.infernix",
+              "a pair of trailing carets is a literal caret: the next line is a command of its own");
+        const std::vector<ScriptCommand> joined =
+            parse("infernix-serve.exe a.infernix --port 1 ^^^\r\n --max-context 9\r\n");
+        bool has_pair = false;
+        if (joined.size() == 1) {
+            const Args& args = joined[0].args;
+            for (std::size_t i = 0; i + 1 < args.size(); ++i) { has_pair = has_pair || (args[i] == "--max-context" && args[i + 1] == "9"); }
+        }
+        check(joined.size() == 1 && has_pair,
+              "an odd number of trailing carets continues the line");
+    }
+}
+
+// RX-1422
+// A request, and /props, that name the attached server's id are for that server (before the library's models).
+void test_names_attached_model() {
+    InstanceSnapshot attached;
+    attached.state     = InstanceState::Ready;
+    attached.attached  = true;
+    attached.model_key = "attached:9000";
+    attached.alias     = "Remote-Model";
+    check(names_attached_model(attached, "remote-model", false), "the attached id, in any case");
+    check(!names_attached_model(attached, "remote-modle", false), "a typo is not the attached model");
+    check(!names_attached_model(attached, "", false) && names_attached_model(attached, "", true),
+          "no name: a request is for it, a named lookup is not");
+    InstanceSnapshot own = attached;
+    own.model_key        = "0123456789abcdef0123456789abcdef";
+    check(!names_attached_model(own, "remote-model", true), "a model the launcher started is not an attached one");
+    InstanceSnapshot gone = attached;
+    gone.state            = InstanceState::Idle;
+    check(!names_attached_model(gone, "remote-model", true), "a detached server is no longer named");
+}
+
+// RX-1408
+// The command shown to paste into cmd keeps a path with an ampersand one argument (a program's own quoting leaves it
+// bare when it holds no space).
+void test_runnable_command_line_is_for_the_shell() {
+#ifdef _WIN32
+    const std::string line = runnable_command_line({{"A", "1"}}, {"C:\\Infernix\\infernix-serve.exe", "D:\\R&D\\m.infernix", "--port", "8080"});
+    check(line == "set \"A=1\" && C:\\Infernix\\infernix-serve.exe \"D:\\R&D\\m.infernix\" --port 8080",
+          "a Windows command line escapes cmd's metacharacters");
+#else
+    const std::string line = runnable_command_line({{"A", "x y"}}, {"/opt/infernix-serve", "/m/R&D/m.infernix"});
+    check(line == "A='x y' /opt/infernix-serve '/m/R&D/m.infernix'", "a POSIX command line quotes for sh");
+#endif
+}
+
+// RX-796
+// Only a setting that changes how a model loads lets a failed load try again at once.
+void test_load_settings_changed() {
+    const Settings base;
+    Settings cosmetic = base;
+    cosmetic.open_browser = !base.open_browser;
+    cosmetic.cors         = !base.cors;
+    cosmetic.log_bodies   = !base.log_bodies;
+    cosmetic.idle_unload_min += 5;
+    check(!load_settings_changed(base, cosmetic), "a preference that does not touch loading leaves failed loads held");
+    Settings port = base;
+    port.child_port = 5555;
+    Settings exe = base;
+    exe.serve_executable = "other-serve.exe";
+    Settings dirs = base;
+    dirs.model_dirs.push_back("D:/models");
+    Settings floor = base;
+    floor.load_ram_floor_mib = 0;
+    check(load_settings_changed(base, port) && load_settings_changed(base, exe) && load_settings_changed(base, dirs) &&
+              load_settings_changed(base, floor),
+          "the server port, program, model folders and RAM floor release failed loads");
+}
+
 // RX-482
 void test_store_wrong_shape_recovery() {
     const fs::path dir = fresh_dir("infernix-launcher-a-store");
@@ -205,6 +385,32 @@ void test_event_log_files() {
         log.write_files();
         check(read_file(blocked / EventLog::kEventsFile).value_or("").find("after the folder came back") != std::string::npos,
               "disk logging resumes by itself once the folder can be opened");
+    }
+    {
+        // RX-874: lines queued while the folder cannot be opened (and the retry delay runs) are kept, in order, and
+        // written once it can: neither lost nor written twice.
+        const fs::path blocked = dir / "blocked2";
+        write_text(blocked, "in the way");
+        EventLog log(dir / "second");
+        std::string error;
+        check(!log.set_dir(blocked, error), "the blocked folder is refused");
+        log.add("info", "launcher", "queued one");
+        log.write_files(); // fails to open: starts the retry delay
+        log.add("info", "launcher", "queued two");
+        log.write_files(); // inside the delay
+        log.add_request_body(Json{{"body", "queued request"}});
+        log.write_files();
+        fs::remove(blocked, ignored);
+        check(log.set_dir(blocked, error), "the folder is usable again");
+        log.write_files();
+        const std::string text = read_file(blocked / EventLog::kEventsFile).value_or("");
+        const std::size_t one  = text.find("queued one");
+        const std::size_t two  = text.find("queued two");
+        check(one != std::string::npos && two != std::string::npos && one < two &&
+                  text.find("queued one", one + 1) == std::string::npos,
+              "lines queued while the file was unavailable are written once, in order, when it is back");
+        check(read_file(blocked / EventLog::kRequestsFile).value_or("").find("queued request") != std::string::npos,
+              "a request-content record queued meanwhile is kept too");
     }
 #ifdef _WIN32
     {
@@ -451,6 +657,72 @@ void test_router_stale_lease_does_not_block_switch() {
     (void)switched.get();
 }
 
+// RX-1302: the end of a response of a stopped instance is no activity of the loaded model, so it does not restart that
+// model's idle clock.
+void test_router_old_instance_release_keeps_idle_clock() {
+    GatedRouter gated;
+    Router& router = *gated.router;
+    Router::Refusal refusal;
+    std::shared_ptr<Router::Lease> old_lease = router.acquire("A", nullptr, refusal);
+    check(old_lease != nullptr, "A loads and admits");
+    router.request_load("B", true);
+    std::shared_ptr<Router::Lease> b = router.acquire("B", nullptr, refusal);
+    check(b != nullptr, "B replaces A");
+    b.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const std::int64_t before = router.last_activity_ms();
+    old_lease.reset(); // A's response ends after B is ready
+    check(router.last_activity_ms() == before, "a late end on the replaced instance leaves the loaded model's idle clock alone");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::shared_ptr<Router::Lease> again = router.acquire("B", nullptr, refusal);
+    again.reset();
+    check(router.last_activity_ms() > before, "a request on the loaded instance still moves the clock");
+    router.shutdown();
+}
+
+// RX-1304: an unload asked for while a load runs covers the instance that load returns, so a crash of it is not restarted.
+void test_router_unload_during_load_covers_the_late_instance() {
+    GatedRouter gated;
+    gated.set_gate(false);
+    auto request = std::async(std::launch::async, [&] {
+        Router::Refusal refusal;
+        return gated.router->acquire("A", nullptr, refusal) != nullptr;
+    });
+    check(wait_until([&] { return gated.router->loading_model().has_value(); }), "A is loading");
+    gated.router->request_unload();
+    // The load's instance (1) ends and the watchdog asks for its restart before the load has returned.
+    check(!gated.router->restart("A", 1), "a restart of the instance an unload covers is refused, also before it is known");
+    gated.set_gate(true);
+    (void)request.get();
+    check(wait_until([&] { return gated.router->unloaded(1); }), "the instance the load returned counts as unloaded");
+    check(!gated.router->restart("A", 1), "...and its restart stays refused");
+    gated.router->shutdown();
+}
+
+// RX-1306: the watchdog's restart of an instance that ended before its own load returned survives that load's failure.
+void test_router_restart_survives_the_failed_epoch() {
+    GatedRouter gated;
+    gated.set_gate(false);
+    auto first = std::async(std::launch::async, [&] {
+        Router::Refusal refusal;
+        return gated.router->acquire("A", nullptr, refusal) != nullptr;
+    });
+    check(wait_until([&] { return gated.router->loading_model().has_value(); }), "A is loading");
+    gated.router->instance_ended(1); // the instance dies before its load returns
+    check(gated.router->restart("A", 1), "the watchdog's restart is accepted");
+    gated.set_gate(true);
+    check(!first.get(), "the request that waited on the failed load is refused");
+    Router::Refusal refusal;
+    std::shared_ptr<Router::Lease> lease;
+    for (int attempt = 0; attempt < 100 && !lease; ++attempt) {
+        lease = gated.router->acquire("A", nullptr, refusal);
+        if (!lease) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+    }
+    check(lease != nullptr && lease->instance() == 2, "the restart loaded A again as instance 2");
+    lease.reset();
+    gated.router->shutdown();
+}
+
 // DR-496
 void test_router_does_not_admit_a_gone_client() {
     GatedRouter gated;
@@ -582,6 +854,13 @@ void test_log_partial_line_settles() {
     check(lines.size() == 2 && lines[0]["text"] == "an unfinished line of the old file" &&
               lines[1]["text"] == "the new file's first record",
           "an unfinished line is kept apart from the next file's first record");
+    // RX-876: a crash diagnostic the process wrote without a final newline is classified like any other line, so the
+    // warnings-only incident extraction keeps it.
+    logs.begin_instance(2, "m");
+    logs.append_output(2, "CUDA_CHECK failed: an illegal memory access");
+    logs.end_instance();
+    const std::vector<LogRecord> incident = logs.recent(2, 10, true);
+    check(incident.size() == 1 && incident[0].level == "error", "an unterminated crash diagnostic is an error record");
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
@@ -744,10 +1023,20 @@ int main(int argc, char** argv) {
     test_log_partial_line_settles();
     test_log_follow_rotation();
     test_router_stale_lease_does_not_block_switch();
+    test_router_old_instance_release_keeps_idle_clock();
+    test_router_unload_during_load_covers_the_late_instance();
+    test_router_restart_survives_the_failed_epoch();
     test_router_does_not_admit_a_gone_client();
     test_router_force_of_the_loading_model_keeps_its_waiters();
     test_usage_day_arithmetic();
     test_usage_ledger();
+    test_usage_schedule_and_calendar();
+    test_activity_eviction_keeps_running_requests();
+    test_ram_floor_counts_a_sampled_zero();
+    test_load_settings_changed();
+    test_names_attached_model();
+    test_runnable_command_line_is_for_the_shell();
+    test_batch_import_chains_carets_and_provenance();
     test_store_wrong_shape_recovery();
     test_chat_identity_and_damage();
     test_event_log_files();

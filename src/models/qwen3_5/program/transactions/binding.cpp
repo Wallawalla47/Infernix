@@ -35,7 +35,8 @@ void ProgramImpl::preencode_overlay_vision(execution::VisionPrefillSession& sess
         testing::count_binding_vision_encode();
         // With offloaded experts the window runs in lent expert frames.
         preencoded = execution::encode_items_overlay(device, parameters, prompt, plan, first_needed, &window_stats,
-                                                     offload ? &offload->vision_window() : nullptr);
+                                                     offload ? &offload->vision_window() : nullptr,
+                                                     binding_cancellation_);
     } else {
         preencoded.resize(item_end);
     }

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,7 @@ class FakeBackend:
         self.on_run = None
         self.plan_fail: set[str] = set()
         self.identities: list | None = None  # successive identify() answers, then revision
+        self.discarded: list[str] = []
 
     def validate(self, job, target, for_run=False):
         pass
@@ -63,6 +65,9 @@ class FakeBackend:
         if self.identities:
             return self.identities.pop(0)
         return self.revision
+
+    def discard_resume_cache(self, context):
+        self.discarded.append(context.job.id)
 
 
 class CoordinatorFailureBase(unittest.TestCase):
@@ -196,6 +201,38 @@ class CancellationTest(CoordinatorFailureBase):
         self.assertEqual(self.backend.calls, ["first"])
         self.assertEqual(self.summary(run_dir)["status"], "cancelled")
         self.assertEqual(self.statuses(run_dir)["second"], "cancelled")
+
+
+class SecondInterruptTest(CoordinatorFailureBase):
+    """RX-852: a backend call that never looks at the cancellation flag is not waited for after the second
+    interrupt."""
+
+    def test_second_interrupt_unwinds_while_a_backend_call_blocks(self):
+        import _thread
+
+        release = threading.Event()
+        started = threading.Event()
+
+        def on_run(context):
+            started.set()
+            release.wait(30)
+
+        self.backend.on_run = on_run
+        config = self.config(parallel=1, capacity=1, jobs=("first",))
+        timer = threading.Timer(0.5, _thread.interrupt_main)
+        began = time.monotonic()
+        try:
+            with mock.patch("infernix_eval.coordinator.get_backend", lambda name: self.backend):
+                timer.start()
+                with self.assertRaises(KeyboardInterrupt):
+                    Coordinator(config, "all").run()
+            self.assertLess(time.monotonic() - began, 10)
+        finally:
+            timer.cancel()
+            release.set()
+        run_dir = next((self.root / "runs").iterdir())
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "cancelled")
 
 
 class FailedJobResumeTest(CoordinatorFailureBase):
@@ -368,6 +405,130 @@ class ResumeAndRecordTest(CoordinatorFailureBase):
         result = self.summary(run_dir)["results"][0]
         self.assertIsNone(result["identity"])
         self.assertEqual(self.summary(run_dir)["provenance"]["status"], "unverified")
+        self.assertEqual(self.backend.discarded, ["first"])  # RX-783: nothing is resumed from its cache
+
+    def test_an_unchanged_identity_keeps_the_resume_cache(self):
+        self.run_suite(self.config(parallel=1, capacity=1, jobs=("first",)))
+        self.assertEqual(self.backend.discarded, [])
+
+
+class RunStateAndSetupTest(CoordinatorFailureBase):
+    """RX-835, RX-843, RX-844, RX-851."""
+
+    def two_alias_config(self, first_capacity=1, second_capacity=1):
+        path = self.root / "aliases.yaml"
+        path.write_text(
+            f"""
+schema_version: 1
+targets:
+  one:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:8000/v1
+    model: alias
+    api_key_env: EVAL_TEST_KEY
+    max_concurrency: {first_capacity}
+  two:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:8000/v1/
+    model: alias
+    api_key_env: EVAL_TEST_KEY
+    max_concurrency: {second_capacity}
+suites:
+  all:
+    jobs:
+      - id: a
+        backend: fake
+        dataset: a
+        target: one
+      - id: b
+        backend: fake
+        dataset: b
+        target: two
+runtime:
+  max_parallel_jobs: 2
+  runs_dir: {self.root / 'runs'}
+  progress:
+    enabled: false
+""",
+            encoding="utf-8",
+        )
+        return load_config(path)
+
+    def test_aliases_of_one_server_share_its_capacity(self):
+        active = []
+        peak = []
+        lock = threading.Lock()
+
+        def on_run(context):
+            with lock:
+                active.append(context.job.id)
+                peak.append(len(active))
+            time.sleep(0.4)
+            with lock:
+                active.remove(context.job.id)
+
+        self.backend.on_run = on_run
+        run_dir = self.run_suite(self.two_alias_config())
+        self.assertEqual(max(peak), 1)
+        self.assertEqual(self.statuses(run_dir), {"a": "completed", "b": "completed"})
+
+    def test_aliases_of_one_server_with_different_capacities_are_refused(self):
+        from infernix_eval.config import ConfigError
+
+        with self.assertRaisesRegex(ConfigError, "address one server"):
+            self.run_suite(self.two_alias_config(1, 2))
+
+    def test_a_startup_persistence_failure_releases_the_display(self):
+        closed = []
+
+        class Renderer:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def handle(self, event):
+                pass
+
+            def close(self):
+                closed.append(True)
+
+        def broken(*args, **kwargs):
+            raise OSError("state file is not writable")
+
+        with mock.patch("infernix_eval.coordinator.ProgressRenderer", Renderer), mock.patch(
+            "infernix_eval.coordinator.RunState", broken
+        ):
+            with self.assertRaises(OSError):
+                self.run_suite()
+        self.assertEqual(closed, [True])
+
+    def test_a_resumed_attempt_does_not_show_the_previous_attempts_end(self):
+        self.backend.job_status = "failed"
+        run_dir = self.run_suite()
+        before = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("finished_at", before)
+        seen = []
+
+        def on_run(context):
+            state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            seen.append((state.get("finished_at"), state["jobs"][context.job.id].get("finished_at"),
+                         state["jobs"][context.job.id].get("result")))
+
+        self.backend.job_status = "completed"
+        self.backend.on_run = on_run
+        config, _ = load_resume_config(run_dir)
+        self.run_suite(config, resume=run_dir)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(item == (None, None, None) for item in seen), seen)
+
+    def test_an_unwritable_markdown_view_does_not_leave_the_state_running(self):
+        def on_run(context):
+            (context.job_dir.parent.parent / "summary.md").mkdir(exist_ok=True)  # a view that cannot be replaced
+
+        self.backend.on_run = on_run
+        run_dir = self.run_suite()
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(self.summary(run_dir)["status"], "completed")
 
 
 if __name__ == "__main__":

@@ -31,13 +31,14 @@ value, so the BF16 bindings hold exactly what the mmproj holds.
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 from typing import Mapping
 
 import numpy as np
 import torch
 
 from tools.artifact.codecs.ggml import (BY_GGML_ID, GGML_TYPES, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q8_0,
-                                        require_finite_scales)
+                                        block_geometry, require_finite_scales)
 from tools.artifact.layouts import GGML_EXPERT_DOWN_FORMATS, GGML_EXPERT_GATE_UP_FORMATS, ggml_expert_geometry
 from tools.flash_next.ngram import head_tables, layer_multipliers
 
@@ -56,6 +57,8 @@ NGRAM_TABLE = "per_layer_token_embd.weight"
 # The n-gram table's GGUF types a volume stores verbatim, by GGUF type id: IQ4_NL (GSQ-RCO's), Q8_0
 # (Unsloth's Q8_0 GGUFs, a .basalt pack's).
 NGRAM_ROW_FORMATS = {20: "iq4_nl", 8: "q8_0"}
+# The ggml block types (IQ4_XS, IQ3_S, Q6_K) the engine's ggml embedding gathers, beside Q8_0 and plain values.
+EMBEDDING_GGML_IDS = (23, 21, 14)
 
 
 # ---------------------------------------------------------------------------- expert banks
@@ -199,6 +202,23 @@ def _metadata_checks(store: GgufStore, config: dict, rows: int) -> None:
     }
     for key, value in expected.items():
         if m.get(key) != value:
+            raise ValueError(f"{store.path}: {key} = {m.get(key)!r}, the checkpoint config says {value!r}")
+    # The positional and normalization constants the exported rows were made for: the import executes with the
+    # checkpoint config's, so a GGUF that states others (written from another config) is refused. Stated fields only:
+    # llama.cpp omits none of these for a model that needs them, and a GGUF that says nothing is not contradicted.
+    rope = config["rope_parameters"]
+    stated = {
+        "qwen4exp.rope.freq_base": rope["rope_theta"],
+        "qwen4exp.attention.layer_norm_rms_epsilon": config["rms_norm_eps"],
+        "qwen4exp.rope.dimension_count": int(config["head_dim"] * rope["partial_rotary_factor"]),
+    }
+    for key, value in stated.items():
+        found = m.get(key)
+        if found is None:
+            continue
+        if type(value) is float:  # a GGUF float32 field: compare with the config's float32 value
+            value = struct.unpack("<f", struct.pack("<f", value))[0]
+        if isinstance(found, (bool, str, list)) or found != value:
             raise ValueError(f"{store.path}: {key} = {m.get(key)!r}, the checkpoint config says {value!r}")
     if m.get("qwen4exp.ple.layers") != [config["ple_layer_ids"][0] - 1]:
         raise ValueError(f"{store.path}: PLE layers {m.get('qwen4exp.ple.layers')} differ from the config")
@@ -398,6 +418,17 @@ def vision_source(mmproj, vision: dict) -> Bf16ExactSource:
     return Bf16ExactSource(HFAliasSource(mmproj, name_map, transforms=transforms, shapes=shapes, composites=composites))
 
 
+def check_embedding_format(store: GgufStore) -> None:
+    """The engine gathers embedding rows from the formats ops::embedding and ops::ggml_embedding implement: exact
+    BF16 values, Q8_0, IQ4_XS, IQ3_S and Q6_K rows (src/models/qwen4/execution/parameters.cpp). Another block format
+    would publish an artifact that cannot start."""
+
+    embedding_type = store.tensor("token_embd.weight").ggml_type
+    if embedding_type not in (GGUF_F32, GGUF_F16, GGUF_BF16, GGUF_Q8_0, *EMBEDDING_GGML_IDS):
+        raise ValueError(f"{store.path}: token_embd.weight is GGUF type {embedding_type}; the engine reads embedding rows "
+                         "stored as BF16 (from F32, F16 or BF16 values), Q8_0, IQ4_XS, IQ3_S or Q6_K")
+
+
 def build_model(
     base: SafetensorsSource,
     store: GgufStore,
@@ -445,6 +476,7 @@ def build_model(
         base.root,
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
+        video_processor_class="Qwen4VLProcessor",
         overrides=resource_overrides,
     )
     check_vocabulary(store.metadata, resources, config["vocab_size"], store.path)
@@ -453,6 +485,7 @@ def build_model(
     model = Model(records, resources=resources, token_count=count, special_token_ids=special)
     b = _Builder(model, store, config)
     h, v = config["hidden_size"], config["vocab_size"]
+    check_embedding_format(store)
     b.matrix("text/token_embedding", "token_embd.weight", (v, h))
     heads =("text/final_hidden",) + (("mtp/final_hidden",) if "mtp" in selected else ())
     b.matrix("text/output_head", "output.weight", (v, h), inputs=heads)
@@ -504,4 +537,13 @@ class GgufNgramTable:
         self.shards = [(NGRAM_TABLE, self.rows)]
 
     def codes(self, name: str, begin: int, end: int) -> torch.Tensor:
-        return torch.from_numpy(np.array(self.store.raw(name, begin, end)))
+        raw = self.store.raw(name, begin, end)
+        # Rows are copied as stored; a nonfinite block scale would reach the model as nonfinite input (as the expert
+        # banks refuse, import_ggml_expert_bank).
+        # IQ4_NL and Q8_0 blocks both open with one binary16 scale.
+        _, block_bytes = block_geometry(self.store.tensor(name).ggml_type)
+        scales = np.ascontiguousarray(raw.reshape(-1, block_bytes)[:, :2]).view("<u2")[:, 0]
+        bad = np.flatnonzero((scales & 0x7C00) == 0x7C00)
+        if bad.size:
+            raise ValueError(f"{name} rows [{begin},{end}): {bad.size} non-finite block scale words")
+        return torch.from_numpy(np.array(raw))

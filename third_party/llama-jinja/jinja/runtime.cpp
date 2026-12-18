@@ -442,10 +442,15 @@ value binary_expression::combine(operation kind, const std::string& op_text, val
         if (kind == operation::add) {
             auto& left_arr  = left_val->as_array();
             auto& right_arr = right_val->as_array();
-            auto result     = mk_val<value_array>();
-            for (const auto& item : left_arr) { result->push_back(item); }
-            for (const auto& item : right_arr) { result->push_back(item); }
-            return result;
+            std::vector<value> joined;
+            joined.reserve(left_arr.size() + right_arr.size());
+            joined.insert(joined.end(), left_arr.begin(), left_arr.end());
+            joined.insert(joined.end(), right_arr.begin(), right_arr.end());
+            // two tuples make a tuple; any other pair makes a list
+            if (is_val<value_tuple>(left_val) && is_val<value_tuple>(right_val)) {
+                return mk_val<value_tuple>(std::move(joined));
+            }
+            return mk_val<value_array>(std::move(joined));
         }
     } else if (is_val<value_array>(right_val)) {
         // case: 1 in [0, 1, 2]
@@ -455,6 +460,37 @@ value binary_expression::combine(operation kind, const std::string& op_text, val
         } else if (kind == operation::not_in) {
             return mk_val<value_bool>(!member);
         }
+    }
+
+    // Two strings order by code point, as in Python (UTF-8 bytes order the same way)
+    if (is_val<value_string>(left_val) && is_val<value_string>(right_val) &&
+        (kind == operation::less || kind == operation::greater ||
+         kind == operation::greater_equal || kind == operation::less_equal)) {
+        switch (kind) {
+        case operation::less: return mk_val<value_bool>(value_compare(left_val, right_val, lt));
+        case operation::greater: return mk_val<value_bool>(value_compare(left_val, right_val, gt));
+        case operation::greater_equal:
+            return mk_val<value_bool>(value_compare(left_val, right_val, ge));
+        default: return mk_val<value_bool>(value_compare(left_val, right_val, le));
+        }
+    }
+
+    // "format" % operands: Python's printf-style formatting, as the format filter applies it. A
+    // tuple spreads into the positional operands; a mapping supplies the %(name)s ones.
+    if (is_val<value_string>(left_val) && kind == operation::modulo) {
+        func_args args(ctx);
+        args.push_back(left_val);
+        if (is_val<value_tuple>(right_val)) {
+            for (const auto& item : right_val->as_array()) args.push_back(item);
+        } else if (is_val<value_object>(right_val) &&
+                   left_val->as_string().str().find("%(") != std::string::npos) {
+            for (const auto& [key, val] : right_val->as_ordered_object()) {
+                args.push_back(mk_val<value_kwarg>(key->as_string().str(), val));
+            }
+        } else {
+            args.push_back(right_val);
+        }
+        return global_builtins().at("filter_format")(args);
     }
 
     // String concatenation with ~ and +
@@ -1064,7 +1100,7 @@ flow for_statement::run(context& ctx, value iterable_val, string& out, std::int6
 flow with_statement::render_impl(context& ctx, string& out) {
     // the values see the enclosing scope only; the block then has the names and a scope of its own
     context scope(ctx);
-    for (size_t i = 0; i < names.size(); ++i) scope.set_val(names[i], values[i]->execute(ctx));
+    for (size_t i = 0; i < targets.size(); ++i) bind_target(scope, targets[i], values[i]->execute(ctx));
     return render_list(body, scope, out);
 }
 
@@ -1130,20 +1166,28 @@ flow set_statement::render_impl(context& ctx, string&) {
 
 static void bind_parameters(const std::string& name, const statements& parameters,
                             const func_args& args, context& ctx, bool uses_varargs,
-                            bool uses_kwargs) {
+                            bool uses_kwargs, bool uses_caller) {
     std::vector<value> positional;
-    std::map<std::string, value> named;
+    // keyword arguments in call order (kwargs keeps it); a call has few, so lookups scan
+    using named_args = std::vector<std::pair<std::string, value>>;
+    named_args named;
+    const auto find_named = [&named](const std::string& key) {
+        return std::find_if(named.begin(), named.end(),
+                            [&key](const auto& entry) { return entry.first == key; });
+    };
     for (const auto& input : args.get_args()) {
         if (is_val<value_kwarg>(input)) {
             const auto* keyword = cast_val<value_kwarg>(input);
-            if (!named.emplace(keyword->key, keyword->val).second)
+            if (find_named(keyword->key) != named.end())
                 throw std::runtime_error("duplicate macro argument: " + keyword->key);
+            named.emplace_back(keyword->key, keyword->val);
         } else
             positional.push_back(input);
     }
     // The call block's caller is an argument of the macro it calls: a declared parameter takes
-    // it like any other, otherwise it is the macro's own implicit `caller`.
-    if (const auto it = named.find("caller"); it != named.end()) {
+    // it like any other, otherwise it is the macro's own implicit `caller`. A macro that collects
+    // keyword arguments and never reads caller takes a keyword of that name as an ordinary one.
+    if (const auto it = find_named("caller"); it != named.end() && (uses_caller || !uses_kwargs)) {
         const bool declared =
             std::any_of(parameters.begin(), parameters.end(), [](const statement_ptr& parameter) {
                 const auto* plain = cast_stmt<identifier>(parameter);
@@ -1171,7 +1215,7 @@ static void bind_parameters(const std::string& name, const statements& parameter
         }
         const auto key = plain ? plain->val : cast_stmt<identifier>(with_default->key)->val;
         value input;
-        if (const auto it = named.find(key); it != named.end()) {
+        if (const auto it = find_named(key); it != named.end()) {
             if (i < positional.size()) throw std::runtime_error("duplicate macro argument: " + key);
             input = it->second;
             named.erase(it);
@@ -1201,7 +1245,7 @@ value macro_statement::execute_impl(context& ctx) {
     const func_handler func = [this, name,
                                scope = ctx.capture_scope()](const func_args& args) -> value {
         context macro_ctx(args.ctx, scope);
-        bind_parameters(name, this->args, args, macro_ctx, uses_varargs, uses_kwargs);
+        bind_parameters(name, this->args, args, macro_ctx, uses_varargs, uses_kwargs, uses_caller);
 
         // execute macro body
         return render_body(this->body, macro_ctx);
@@ -1224,7 +1268,8 @@ value call_statement::execute_impl(context& ctx) {
     const func_handler func = [this, scope = ctx.current_scope()](const func_args& args) -> value {
         context block_ctx(args.ctx, scope);
 
-        bind_parameters("caller", this->caller_args, args, block_ctx, uses_varargs, uses_kwargs);
+        bind_parameters("caller", this->caller_args, args, block_ctx, uses_varargs, uses_kwargs,
+                        true);
 
         return render_body(this->body, block_ctx);
     };
@@ -1300,6 +1345,13 @@ value member_expression::execute_impl(context& ctx) {
         }
         const std::string& prop = static_name->val;
 
+        // a groupby pair reads as group.grouper and group.list
+        if (is_val<value_tuple>(object) &&
+            static_cast<const value_tuple_t*>(object.get())->group_pair) {
+            if (prop == "grouper") return object->as_array()[0];
+            if (prop == "list") return object->as_array()[1];
+        }
+
         // behavior of jinja2: obj having prop as a built-in function AND 'prop', as an object key,
         // then obj.prop returns the built-in function, not the property value.
         // while obj['prop'] returns the property value.
@@ -1334,6 +1386,11 @@ value member_expression::execute_impl(context& ctx) {
         return mk_val<value_undefined>("object_property"); // a missing key
 
     } else if (is_val<value_array>(object) || is_val<value_string>(object)) {
+        // A boolean index is the integer 0 or 1, as in Python: seq[true] is seq[1].
+        if (is_val<value_bool>(*property)) {
+            computed_property = mk_val<value_int>((*property)->val_int);
+            property          = &computed_property;
+        }
         if (is_val<value_int>(*property)) {
             int64_t index = (*property)->as_int();
             if (is_val<value_array>(object)) {

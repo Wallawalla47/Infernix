@@ -675,7 +675,8 @@ void ProgramImpl::overlay_images(const std::shared_ptr<const std::vector<PromptI
             const std::uint32_t begin = image.first_token;
             const std::uint32_t end   = begin + static_cast<std::uint32_t>(image.image.cells());
             if (end <= first || begin >= first + count) { continue; }
-            if (encoded_set_ != images || encoded_index_ != i) {
+            const bool same_set = !encoded_set_.owner_before(images) && !images.owner_before(encoded_set_);
+            if (!same_set || encoded_index_ != i) {
                 encoded_rows_ = vision_->encode(
                     {image.image.rows, image.image.cols, std::span<const std::uint16_t>(*image.image.patches)},
                     device_.stream);

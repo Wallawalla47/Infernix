@@ -22,6 +22,7 @@ import dataclasses
 import datetime as dt
 import hashlib
 import json
+import math
 import shlex
 import subprocess
 import sys
@@ -316,10 +317,53 @@ def run_identity(command: Sequence[str], args: argparse.Namespace) -> dict[str, 
     }
 
 
-def has_measurements(report: dict[str, Any]) -> bool:
-    """A report counts as a result only if it recorded at least one test row."""
+def expected_test_labels(args: Sequence[str]) -> list[str] | None:
+    """The labels infernix_bench gives the tests a case asks for, in its order (prompts, then generations, then
+    prompt+generation pairs); None when the case names none (the bench then runs its own default test)."""
+    prompts: list[str] = []
+    gens: list[str] = []
+    pairs: list[str] = []
+    for index, arg in enumerate(args[:-1]):
+        value = args[index + 1]
+        if arg in ("-p", "--n-prompt"):
+            prompts += [f"pp{piece}" for piece in value.split(",")]
+        elif arg in ("-n", "--n-gen"):
+            gens += [f"tg{piece}" for piece in value.split(",")]
+        elif arg in ("-pg", "--prompt-gen"):
+            for pair in value.split(";"):
+                p, g = pair.split(",", 1)
+                pairs.append(f"pp{p}+tg{g}")
+    return [*prompts, *gens, *pairs] or None
+
+
+def is_measurement(test: dict[str, Any]) -> bool:
+    """A test row with the finite, positive rates its kind produces: a prefill test its prefill rate, a decode test
+    its decode rate, a combined one both."""
+    label = test.get("label")
+    if not isinstance(label, str):
+        return False
+    needed = []
+    if label.startswith("pp"):
+        needed.append("prefill_tok_s_mean")
+    if "tg" in label:
+        needed.append("decode_output_tok_s_mean")
+    if not needed:
+        return False
+    for key in needed:
+        value = test.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            return False
+    return True
+
+
+def has_measurements(report: dict[str, Any], case: BenchCase) -> bool:
+    """A report counts as a result only if it has exactly the tests the case asked for, each with its finite
+    measurements: a partial multi-test output, or a test object without metrics, is not a result."""
     tests = report.get("tests")
-    return isinstance(tests, list) and bool(tests) and all(isinstance(test, dict) for test in tests)
+    if not isinstance(tests, list) or not tests or not all(isinstance(test, dict) and is_measurement(test) for test in tests):
+        return False
+    expected = expected_test_labels(case.args)
+    return expected is None or [test["label"] for test in tests] == expected
 
 
 def report_digest(report_path: Path) -> str:
@@ -330,7 +374,7 @@ def identity_path(report_path: Path) -> Path:
     return report_path.with_name(report_path.stem + ".identity.json")
 
 
-def report_is_reusable(report_path: Path, identity: dict[str, Any]) -> bool:
+def report_is_reusable(report_path: Path, identity: dict[str, Any], case: BenchCase) -> bool:
     """A report is reusable only if it is valid, holds measurements, and is the very report (its bytes) that was
     produced from this identity: the sidecar binds both."""
     try:
@@ -339,7 +383,7 @@ def report_is_reusable(report_path: Path, identity: dict[str, Any]) -> bool:
         digest = report_digest(report_path)
     except (json.JSONDecodeError, OSError, TypeError, ValueError):
         return False
-    return has_measurements(report) and recorded == {**identity, "report_sha256": digest}
+    return has_measurements(report, case) and recorded == {**identity, "report_sha256": digest}
 
 
 def report_rows(report_path: Path, case: BenchCase) -> list[dict[str, Any]]:
@@ -639,7 +683,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         case = cases[index - 1]
         report_path = Path(record["report"])
         identity = run_identity(record["command"], args)
-        if args.resume and report_is_reusable(report_path, identity):
+        if args.resume and report_is_reusable(report_path, identity, case):
             print(f"[{index}/{len(cases)}] skip {case.name} (existing report, same command and inputs)")
             succeeded.add(case.name)
             continue
@@ -678,7 +722,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             try:
-                measured = has_measurements(load_bench_report(report_path))
+                measured = has_measurements(load_bench_report(report_path), case)
             except (json.JSONDecodeError, OSError, TypeError, ValueError):
                 measured = True  # unparsable: reported with its parse error when the summary reads it
             if not measured:
@@ -687,7 +731,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "suite": case.suite,
                         "case": case.name,
                         "returncode": rc,
-                        "error": "report records no measurement (no test rows)",
+                        "error": "report records no measurement for every requested test (an empty, partial or metric-free test list)",
                         "report": str(report_path),
                     }
                 )

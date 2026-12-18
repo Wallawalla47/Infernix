@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -16,7 +16,7 @@ from typing import Any
 from . import __version__
 from .backends.base import RunContext
 from .backends.registry import get_backend
-from .config import AppConfig, ConfigError, JobConfig, dump_config, load_config
+from .config import AppConfig, ConfigError, JobConfig, TargetConfig, dump_config, load_config
 from .events import EventSink, RunEvent
 from .logging import close_logger, create_run_logger
 from .progress import ProgressRenderer
@@ -88,10 +88,20 @@ def _load_reusable(path: Path, job: JobConfig) -> tuple[DatasetResult | None, st
     return result, ""
 
 
+def _endpoint(target: TargetConfig) -> str:
+    """What a target's capacity belongs to: the server it addresses, whatever alias names it."""
+    return target.base_url.rstrip("/").casefold()
+
+
 class TargetReservations:
-    def __init__(self, capacities: dict[str, int]):
-        self._capacities = capacities
-        self._available = dict(capacities)
+    """Capacity per endpoint: aliases of one server share its budget."""
+
+    def __init__(self, targets: dict[str, TargetConfig]):
+        self._endpoint = {name: _endpoint(target) for name, target in targets.items()}
+        self._capacities: dict[str, int] = {}
+        for name, target in targets.items():
+            self._capacities.setdefault(self._endpoint[name], target.max_concurrency)
+        self._available = dict(self._capacities)
         self._condition = threading.Condition()
 
     def acquire(
@@ -99,6 +109,7 @@ class TargetReservations:
     ) -> int:
         if target is None:
             return requested
+        target = self._endpoint[target]
         with self._condition:
             while self._available[target] <= 0:
                 if cancel.is_set():
@@ -113,6 +124,7 @@ class TargetReservations:
     def release(self, target: str | None, granted: int) -> None:
         if target is None:
             return
+        target = self._endpoint[target]
         with self._condition:
             self._available[target] += granted
             if self._available[target] > self._capacities[target]:
@@ -158,6 +170,15 @@ class RunState:
 
 def validate_suite(config: AppConfig, suite_name: str, for_run: bool = False) -> None:
     suite = config.suite(suite_name)
+    by_endpoint: dict[str, TargetConfig] = {}
+    for name in sorted({job.target for job in suite.jobs if job.target is not None}):
+        target_cfg = config.target(name)
+        other = by_endpoint.setdefault(_endpoint(target_cfg), target_cfg)
+        if other.max_concurrency != target_cfg.max_concurrency:
+            raise ConfigError(
+                f"targets {other.name} and {target_cfg.name} address one server but declare capacities "
+                f"{other.max_concurrency} and {target_cfg.max_concurrency}: give them one"
+            )
     for job in suite.jobs:
         target_cfg = config.target(job.target)
         target = (
@@ -277,48 +298,58 @@ class Coordinator:
                 (run_dir / "state.json").read_text(encoding="utf-8")
             )
             state_existing["status"] = "running"
+            state_existing.pop("finished_at", None)  # the previous attempt's end is not this one's
 
         jobs_dir = run_dir / "backends"
         jobs_dir.mkdir(exist_ok=True)
         logger = create_run_logger(run_dir)
-        used_target_names = {
-            job.target for job in self.suite.jobs if job.target is not None
-        }
-        resolved_targets = {
-            name: resolve_target(self.config.targets[name])
-            for name in used_target_names
-        }
-        secrets = [
-            target.api_key
-            for target in resolved_targets.values()
-            if target and target.api_key
-        ]
-        secrets.extend(_configured_backend_secrets(self.suite.jobs))
-        renderer = ProgressRenderer(
-            enabled=self.config.runtime.progress.enabled,
-            heartbeat_seconds=self.config.runtime.progress.heartbeat_seconds,
-            refresh_seconds=self.config.runtime.progress.refresh_seconds,
-        )
-        events = EventSink(run_dir / "events.jsonl", logger, renderer, secrets)
-        state = RunState(
-            run_dir / "state.json", run_id, self.suite.jobs, state_existing
-        )
-        reservations = TargetReservations(
-            {
-                name: target.max_concurrency
-                for name, target in self.config.targets.items()
+        renderer = None
+        events = None
+        try:
+            used_target_names = {
+                job.target for job in self.suite.jobs if job.target is not None
             }
-        )
-        events.emit(
-            RunEvent(
-                kind="run_start",
-                run_id=run_id,
-                completed=0,
-                total=len(self.suite.jobs),
-                unit="jobs",
-                message=f"suite={self.suite_name}",
+            resolved_targets = {
+                name: resolve_target(self.config.targets[name])
+                for name in used_target_names
+            }
+            secrets = [
+                target.api_key
+                for target in resolved_targets.values()
+                if target and target.api_key
+            ]
+            secrets.extend(_configured_backend_secrets(self.suite.jobs))
+            renderer = ProgressRenderer(
+                enabled=self.config.runtime.progress.enabled,
+                heartbeat_seconds=self.config.runtime.progress.heartbeat_seconds,
+                refresh_seconds=self.config.runtime.progress.refresh_seconds,
             )
-        )
+            events = EventSink(run_dir / "events.jsonl", logger, renderer, secrets)
+            state = RunState(
+                run_dir / "state.json", run_id, self.suite.jobs, state_existing
+            )
+            reservations = TargetReservations(
+                {name: self.config.targets[name] for name in used_target_names}
+            )
+            events.emit(
+                RunEvent(
+                    kind="run_start",
+                    run_id=run_id,
+                    completed=0,
+                    total=len(self.suite.jobs),
+                    unit="jobs",
+                    message=f"suite={self.suite_name}",
+                )
+            )
+        except BaseException:
+            # what startup acquired is released before the failure leaves: the heartbeat and the display of a
+            # run that never began must not outlive it
+            if events is not None:
+                events.close()
+            elif renderer is not None:
+                renderer.close()
+            close_logger(logger)
+            raise
 
         results_by_id: dict[str, DatasetResult] = {}
         runnable: list[JobConfig] = []
@@ -351,9 +382,9 @@ class Coordinator:
                     )
                 else:
                     runnable.append(job)
-            with ThreadPoolExecutor(
-                max_workers=self.config.runtime.max_parallel_jobs
-            ) as pool:
+            pool = ThreadPoolExecutor(max_workers=self.config.runtime.max_parallel_jobs)
+            abandoned = False
+            try:
                 futures = {
                     pool.submit(
                         self._run_job,
@@ -368,19 +399,37 @@ class Coordinator:
                     ): job
                     for job in runnable
                 }
-                for future in as_completed(futures):
-                    job = futures[future]
-                    try:
-                        results_by_id[job.id] = future.result()
-                    except InterruptedError as exc:
-                        self.cancel_event.set()
-                        results_by_id[job.id] = self._failed_result(
-                            job, "cancelled", events.redact_text(str(exc))
-                        )
-                    except Exception as exc:
-                        results_by_id[job.id] = self._failed_result(
-                            job, "failed", events.redact_text(str(exc))
-                        )
+                pending = set(futures)
+                while pending:
+                    # a wait with a timeout: an untimed wait cannot be interrupted on Windows
+                    done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        job = futures[future]
+                        try:
+                            results_by_id[job.id] = future.result()
+                        except InterruptedError as exc:
+                            self.cancel_event.set()
+                            results_by_id[job.id] = self._failed_result(
+                                job, "cancelled", events.redact_text(str(exc))
+                            )
+                        except Exception as exc:
+                            results_by_id[job.id] = self._failed_result(
+                                job, "failed", events.redact_text(str(exc))
+                            )
+            except KeyboardInterrupt:
+                # The second interrupt: a backend call that never looks at the cancellation flag is not waited
+                # for. The run is recorded as cancelled; a resume repeats the jobs that did not finish.
+                abandoned = True
+                self.cancel_event.set()
+                try:
+                    state.update_run(
+                        status="cancelled", finished_at=datetime.now(timezone.utc).isoformat()
+                    )
+                except Exception:  # noqa: BLE001 - the interrupt, not this record, is what propagates
+                    pass
+                raise
+            finally:
+                pool.shutdown(wait=not abandoned, cancel_futures=abandoned)
             ordered = [results_by_id[job.id] for job in self.suite.jobs]
             if self.cancel_event.is_set():
                 final_status = "cancelled"
@@ -453,6 +502,8 @@ class Coordinator:
                 error=None,
                 granted_concurrency=granted,
                 started_at=datetime.now(timezone.utc).isoformat(),
+                finished_at=None,  # a restarted job carries nothing of its previous attempt's end or verdict
+                result=None,
             )
             events.emit(
                 RunEvent(
@@ -486,6 +537,7 @@ class Coordinator:
                     )
                 )
                 identity = None
+                backend.discard_resume_cache(context)
             result.identity = identity
             if result.error:
                 result.error = events.redact_text(result.error)

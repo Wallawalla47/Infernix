@@ -48,15 +48,19 @@ def _config(*, moe=False):
         "text_config": text,
         "vision_config": {
             "depth": 1,
-            "hidden_size": 8,
+            "hidden_size": 1152,
             "intermediate_size": 12,
-            "num_heads": 2,
+            "num_heads": 16,
             "patch_size": 2,
             "temporal_patch_size": 1,
             "spatial_merge_size": 2,
             "num_position_embeddings": 4,
         },
     }
+
+
+# The preprocessing the compiled Vision pipeline implements (the rest of a stock preprocessor_config.json).
+PIXELS = {"image_mean": [0.5] * 3, "image_std": [0.5] * 3, "size": {"shortest_edge": 65536, "longest_edge": 16777216}}
 
 
 def _checkpoint(path, config, tensors):
@@ -66,20 +70,20 @@ def _checkpoint(path, config, tensors):
     for role, value in {
         "tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}}},
         "tokenizer_config.json": {},
-        "generation_config.json": {},
+        "generation_config.json": {"eos_token_id": 0},
         "preprocessor_config.json": {
             "patch_size": config.get("vision_config", {}).get("patch_size", 16),
             "temporal_patch_size": config.get("vision_config", {}).get(
                 "temporal_patch_size", 2
             ),
-            "merge_size": config.get("vision_config", {}).get("spatial_merge_size", 2),
+            "merge_size": config.get("vision_config", {}).get("spatial_merge_size", 2), **PIXELS,
         },
         "video_preprocessor_config.json": {
             "patch_size": config.get("vision_config", {}).get("patch_size", 16),
             "temporal_patch_size": config.get("vision_config", {}).get(
                 "temporal_patch_size", 2
             ),
-            "merge_size": config.get("vision_config", {}).get("spatial_merge_size", 2),
+            "merge_size": config.get("vision_config", {}).get("spatial_merge_size", 2), **PIXELS,
         },
     }.items():
         (path / role).write_text(json.dumps(value))
@@ -92,12 +96,27 @@ def _values(model, name):
     return parameter.source.values().reshape(parameter.shape)
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_checkpoint_that_already_holds_a_nonfinite_value_is_refused_where_it_is_read(tmp_path, bad):
+    """RX-1165: not an overflow of the conversion: a final norm with one makes every token unscorable."""
+    norm = torch.ones(16)
+    finite = torch.ones(16)
+    norm[3] = bad
+    tensors = {"model.language_model.norm.weight": norm, "model.language_model.layers.0.input_layernorm.weight": finite}
+    with _checkpoint(tmp_path / "source", _config(), tensors) as source:
+        model = build_model(source, components=("text",))
+        name = next(n for n in model.parameters if n == "text/final_norm" or n.endswith("final_norm"))
+        with pytest.raises(ValueError, match="nonfinite"):
+            _values(model, name)
+        assert _values(model, "text/layers/0/input_norm").numel() == 16  # a finite tensor reads as before
+
+
 def test_model_mapping_preserves_query_gate_gdn_mtp_and_vision_axes(tmp_path):
     q_gate = torch.arange(32 * 16).float().reshape(32, 16)
     qkv = torch.arange(16 * 16).float().reshape(16, 16)
     conv = torch.arange(16 * 3).float().reshape(16, 1, 3)
-    patch = torch.arange(8 * 3 * 4).float().reshape(8, 3, 1, 2, 2)
-    vision_bias = torch.arange(24).float()
+    patch = torch.arange(1152 * 3 * 4).float().reshape(1152, 3, 1, 2, 2)
+    vision_bias = torch.arange(3 * 1152).float()
     tensors = {
         "model.language_model.layers.1.self_attn.q_proj.weight": q_gate,
         "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": qkv,
@@ -131,10 +150,10 @@ def test_model_mapping_preserves_query_gate_gdn_mtp_and_vision_axes(tmp_path):
             _values(model, "text/layers/0/gdn/convolution"), conv[:, 0, :].T
         )
         assert torch.equal(
-            _values(model, "vision/patch_embedding"), patch.reshape(8, 12)
+            _values(model, "vision/patch_embedding"), patch.reshape(1152, 12)
         )
         assert torch.equal(
-            _values(model, "vision/layers/0/attention/key_bias"), vision_bias[8:16]
+            _values(model, "vision/layers/0/attention/key_bias"), vision_bias[1152:2304]
         )
         assert model.parameters["text/output_head"].inputs == (
             "text/final_hidden",
@@ -144,7 +163,7 @@ def test_model_mapping_preserves_query_gate_gdn_mtp_and_vision_axes(tmp_path):
         other_config["vision_config"]["spatial_merge_size"] = 1
         with _checkpoint(tmp_path / "patch-source", other_config, tensors) as other:
             selected = model.source("vision/patch_embedding", other).values()
-            assert torch.equal(selected.reshape(8, 12), patch.reshape(8, 12))
+            assert torch.equal(selected.reshape(1152, 12), patch.reshape(1152, 12))
 
 
 def test_expert_bank_uses_expert_major_gate_up_and_down_ranges(tmp_path):
@@ -386,7 +405,7 @@ def test_rope_aliases_preserve_supported_parameters_and_reject_changed_mathemati
 def test_selected_vision_processor_geometry_is_checked_before_conversion(tmp_path):
     bad = tmp_path / "custom-processor.json"
     bad.write_text(
-        json.dumps({"patch_size": 99, "temporal_patch_size": 1, "merge_size": 2})
+        json.dumps({"patch_size": 99, "temporal_patch_size": 1, "merge_size": 2, **PIXELS})
     )
     with _checkpoint(
         tmp_path / "source", _config(), {"unused": torch.ones(1)}
@@ -400,3 +419,19 @@ def test_selected_vision_processor_geometry_is_checked_before_conversion(tmp_pat
                     components=("text", "vision"),
                     resource_overrides={role: bad},
                 )
+
+
+@pytest.mark.parametrize("hidden, heads, accepted", [(1152, 16, True), (1152, 12, False), (8, 2, False),
+                                                     (1024, 16, False)])
+def test_vision_geometry_the_engine_does_not_run_is_refused_at_conversion(hidden, heads, accepted):
+    """RX-1377: 1152 / 12 = 96 is shape-valid but the packed attention takes 16 heads and the rotary D72."""
+    from tools.convert.qwen3_5 import vision_config
+
+    config = _config()
+    config["vision_config"].update(hidden_size=hidden, num_heads=heads)
+    config["text_config"]["hidden_size"] = config["vision_config"]["out_hidden_size"] = 16
+    if accepted:
+        assert vision_config(config, config["text_config"])["num_heads"] == 16
+    else:
+        with pytest.raises(ValueError, match="16 attention heads of dimension 72"):
+            vision_config(config, config["text_config"])

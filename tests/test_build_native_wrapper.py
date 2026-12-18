@@ -73,6 +73,42 @@ def test_a_tree_configured_with_the_named_pdfium_is_built_as_is(tmp_path: Path) 
     assert "configuring again" not in result.stdout
 
 
+def run_real(tmp_path: Path, action: str, pdfium: str | None) -> subprocess.CompletedProcess:
+    env = {key: value for key, value in os.environ.items() if key != "PDFIUM_ROOT"}
+    if pdfium is not None:
+        env["PDFIUM_ROOT"] = pdfium
+    return subprocess.run(["cmd", "/c", str(tmp_path / "build_native.bat"), action], capture_output=True, text=True,
+                          cwd=tmp_path, timeout=300, env=env)
+
+
+def test_a_failed_reconfigure_stops_the_build_with_the_configure_status(tmp_path: Path) -> None:
+    """A real trivial project whose build prints a marker and whose configure fails once when `fail-once` exists
+    (removing it). Naming a PDFium makes the wrapper configure again, which fails; the tree it leaves still builds
+    (ninja regenerates it, now that the failure is spent), so a wrapper that reads the failure as success (the status
+    taken when its `if` block was parsed) goes on to build and prints the marker."""
+    shutil.copy(ROOT / "build_native.bat", tmp_path / "build_native.bat")
+    (tmp_path / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\n"
+        "if(EXISTS \"${CMAKE_SOURCE_DIR}/fail-once\")\n  file(REMOVE \"${CMAKE_SOURCE_DIR}/fail-once\")\n"
+        "  message(FATAL_ERROR \"fixture configure failure\")\nendif()\n"
+        "add_custom_target(marker ALL COMMAND ${CMAKE_COMMAND} -E echo BUILD-RAN)\n", encoding="utf-8")
+    first = run_real(tmp_path, "build", None)
+    assert first.returncode == 0 and "BUILD-RAN" in first.stdout, first.stdout + first.stderr
+
+    (tmp_path / "fail-once").write_text("", encoding="utf-8")
+    again = run_real(tmp_path, "build", r"C:\pdfium\new")
+    assert "configuring again" in again.stdout
+    assert again.returncode == 1, again.stdout + again.stderr  # cmake's own failure status
+    assert "BUILD-RAN" not in again.stdout
+
+    wrong_generator = tmp_path / "build-windows" / "CMakeCache.txt"
+    text = wrong_generator.read_text(encoding="utf-8").replace("Ninja Multi-Config", "Ninja")
+    wrong_generator.write_text(text, encoding="utf-8")  # another generator: the wrapper deletes the tree, configures
+    (tmp_path / "fail-once").write_text("", encoding="utf-8")
+    third = run_real(tmp_path, "build", r"C:\pdfium\new")
+    assert third.returncode == 1 and "BUILD-RAN" not in third.stdout, third.stdout + third.stderr
+
+
 @pytest.mark.skipif(not Path("//localhost/c$/Windows").exists(), reason="needs the administrative share")
 def test_a_wrapper_started_through_a_unc_path_works_on_its_own_tree(tmp_path: Path) -> None:
     if tmp_path.drive.upper() != "C:":

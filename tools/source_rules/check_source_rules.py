@@ -46,6 +46,7 @@ SWITCH_LITERAL = re.compile(r'"(INFERNIX_TMP_[A-Z0-9_]+)"')
 SWITCH_ENV_READ = re.compile(r'getenv\s*\(\s*"INFERNIX_TMP_')
 REGISTRATION = re.compile(r'\{"(INFERNIX_TMP_[A-Z0-9_]+)",\s*Scope::\w+,\s*Kind::\w+(?:,\s*"([^"]*)")?\}')
 REGISTRY = "src/core/temporary_switches.cpp"
+RAW_OPEN = re.compile(r'(?:u8|u|U|L)?R"([^ ()\\\t\n"]{0,16})\(')
 
 
 def strip_comments(text: str) -> str:
@@ -68,6 +69,14 @@ def strip_comments(text: str) -> str:
         elif two == "/*":
             j = text.find("*/", i + 2)
             j = n if j < 0 else j + 2
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        elif c in "uULR" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")) and RAW_OPEN.match(text, i):
+            # A raw string literal R"delim( ... )delim" (any encoding prefix): its text, which may span lines and hold
+            # an illustrative #include or comment marker, is blanked, its lines kept.
+            opening = RAW_OPEN.match(text, i)
+            j = text.find(")" + opening.group(1) + '"', opening.end())
+            j = n if j < 0 else j + len(opening.group(1)) + 2
             out.append(re.sub(r"[^\n]", " ", text[i:j]))
             i = j
         elif c in "\"'":

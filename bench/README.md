@@ -324,9 +324,12 @@ on other segments.
 materialization alternatives. It is an offline tool, not a startup benchmark or runtime autotuner.
 It has two independent suites:
 
-- `transfer` measures one machine-level D2H/H2D/D2D roofline with the production paged-KV transfer
-  primitives and representative PageMajor/HeadMajor geometries. Contiguous D2D batches independently
-  vary bytes and operation count to represent StateImage components and identify device bandwidth.
+- `transfer` measures one machine-level D2H/H2D/D2D cost (a per-batch term and a per-byte term) with the
+  production paged-KV transfer primitives and representative PageMajor/HeadMajor geometries. Contiguous
+  D2D batches independently vary bytes and operation count to represent StateImage components. The
+  physical copy count of each point is measured and reported but not fitted: the Engine's restore model
+  takes no copy count, so the preset's `operation_ns` is always 0. The preset is keyed by the hardware
+  class with the PCIe link the device and system allow (`-pcie<gen>x<width>`), as a start keys it.
   It uses synthetic non-compressible buffers and never inspects an artifact or loads a model.
 - `prefill` loads one artifact through the public Engine and measures its Text/Vision recomputation
   cost under the canonical BF16/no-spec configuration. Its result is keyed only by hardware class
@@ -335,8 +338,7 @@ It has two independent suites:
 The runtime models are:
 
 ```text
-transfer = max(batch_ns + copy_operations * operation_ns,
-               payload_bytes * ns_per_byte)
+transfer = batch_ns + payload_bytes * ns_per_byte
 prefill  = chunks * chunk_ns
          + suffix_tokens * token_ns
          + attention_pairs * attention_pair_ns
@@ -345,9 +347,9 @@ prefill  = chunks * chunk_ns
 ```
 
 `payload_bytes` is the actual copied payload, excluding Host arena padding. `copy_operations` is the
-number of physical `cudaMemcpy*` calls implied by the page geometry and contiguous runs. Resource
-kind, KV dtype, and speculative backend do not select different coefficients; any differences they
-create are represented by those two physical quantities. For a suffix `S` after prefix `B`,
+number of physical `cudaMemcpy*` calls implied by the page geometry and contiguous runs (reported with
+each measurement, not a fitted term). Resource kind, KV dtype, and speculative backend do not select
+different coefficients. For a suffix `S` after prefix `B`,
 `attention_pairs = B*S + S*(S+1)/2`. `chunks` is the sum of
 `ceil(segment_tokens/prefill_chunk)` across the actual prefill schedule's capture/rewrite segments;
 with no such boundary it is simply `ceil(S/prefill_chunk)`.

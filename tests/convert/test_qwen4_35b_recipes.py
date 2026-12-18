@@ -226,6 +226,33 @@ def _radix_dflash2() -> dict:
     }
 
 
+def test_dflash2_companion_geometry_the_engine_cannot_instantiate_is_refused_early() -> None:
+    """RX-1155, RX-1362: tap order, mixer-input boundaries and the fused drafter's fixed widths."""
+    from tools.convert.qwen4 import dflash2_config
+
+    def convert(edit=None, target=_TARGET_35B):
+        raw = _radix_dflash2()
+        if edit:
+            edit(raw, raw["dflash_config"])
+        return dflash2_config(raw, target)
+
+    convert()  # the published drafter
+    cases = (
+        (lambda raw, d: d.update(target_layer_ids=[35, 31, 27, 23, 19]), "ascending"),  # reversed: never reordered
+        (lambda raw, d: d.update(target_layer_ids=[19, 23, 23, 31, 35]), "target_layer_ids"),
+        (lambda raw, d: d.update(target_layer_ids=[19, 23, 27, 31, 39]), "next layer"),  # no layer after the final one
+        (lambda raw, d: d.update(selector_top_k=8), "selector_top_k"),
+        (lambda raw, d: d.update(conv_group_size=8), "conv_group_size"),
+        (lambda raw, d: raw.update(rms_norm_eps=1e-5), "rms_norm_eps"),
+    )
+    for edit, message in cases:
+        with pytest.raises(ValueError, match=message):
+            convert(edit)
+    # A tap whose next layer carries the PLE injection (layer 24 of a target whose PLE layer id is 26).
+    with pytest.raises(ValueError, match="PLE"):
+        convert(lambda raw, d: d.update(target_layer_ids=[19, 24, 27, 31, 35]), _TARGET_35B | {"ple_layer_ids": [26]})
+
+
 def test_radix_dflash2_is_a_causal_qwen4_drafter() -> None:
     from tools.convert.qwen4 import dflash2_config
 

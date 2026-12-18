@@ -147,7 +147,7 @@ def test_both_qwen4_models_reach_the_qwen4_shadow(tmp_path, monkeypatch, model_t
     rows = np.arange(2 * vocab, dtype="<f4")
     capture = tmp_path / "capture"
     (tmp_path / "capture.json").write_text(json.dumps(
-        {"vocab": vocab, "sequences": [{"index": 0, "id": "a", "tokens": [1, 2, 3], "positions": [1, 2]}]}),
+        {"vocab": vocab, "artifact": "x.infernix", "sequences": [{"index": 0, "id": "a", "tokens": [1, 2, 3], "positions": [1, 2]}]}),
         encoding="utf-8")
     rows.tofile(tmp_path / "capture.f32")
     reached = []
@@ -186,7 +186,7 @@ def test_a_partial_comparison_does_not_pass(tmp_path, monkeypatch):
     rows = np.arange(4 * vocab, dtype="<f4")
     capture = tmp_path / "capture"
     (tmp_path / "capture.json").write_text(json.dumps(
-        {"vocab": vocab, "sequences": [{"index": 0, "id": "a", "tokens": [1, 2, 3], "positions": [1, 2]},
+        {"vocab": vocab, "artifact": "x.infernix", "sequences": [{"index": 0, "id": "a", "tokens": [1, 2, 3], "positions": [1, 2]},
                                        {"index": 1, "id": "b", "tokens": [1, 2, 3], "positions": [1, 2]}]}),
         encoding="utf-8")
     rows.tofile(tmp_path / "capture.f32")
@@ -244,13 +244,14 @@ def test_an_fp8_ngram_volume_reads_as_the_route_decodes_it(tmp_path):
     table = {"format": "fp8_e4m3fn", "rows": len(rows), "row_bytes": dim, "rows_per_block": rows_per_block,
              "block_bytes": block, "header_bytes": header}
     scale = Fraction(0.005126953125)  # a BF16 value
-    embedding = qwen4.VolumeEmbedding(str(path), table, dim, float(scale))
-    ids = torch.tensor([[len(rows) - 1 - r for r in range(len(rows))]])  # reversed, so unique() reorders them
-    out = value(embedding(ids))
-    for k, r in enumerate(ids[0].tolist()):
-        assert out[0, k].tolist() == [bf16(e4m3(c) * scale) for c in rows[r]]
-    with pytest.raises(ValueError):
-        qwen4.VolumeEmbedding(str(path), table, dim)  # an FP8 volume without its scale
+    with open(path, "rb") as stream:
+        embedding = qwen4.VolumeEmbedding(stream, table, dim, float(scale))
+        ids = torch.tensor([[len(rows) - 1 - r for r in range(len(rows))]])  # reversed, so unique() reorders them
+        out = value(embedding(ids))
+        for k, r in enumerate(ids[0].tolist()):
+            assert out[0, k].tolist() == [bf16(e4m3(c) * scale) for c in rows[r]]
+        with pytest.raises(ValueError):
+            qwen4.VolumeEmbedding(stream, table, dim)  # an FP8 volume without its scale
 
 
 def test_each_qwen4_model_names_its_own_authority():
@@ -397,9 +398,81 @@ def test_a_short_ngram_row_is_refused_not_broadcast(tmp_path):
     table = {"format": "bf16", "rows": 2, "row_bytes": 8, "rows_per_block": 2, "block_bytes": 16, "header_bytes": 4}
     path = tmp_path / "t.ngram"
     path.write_bytes(b"\0" * 4 + b"\x80\x3f" * 4 + b"\x80\x3f")                  # row 1 holds one word of its four
-    embedding = qwen4.VolumeEmbedding(str(path), table, 4)
-    assert embedding(torch.tensor([[0]])).inner.tolist() == [[[1.0] * 4]]
-    with pytest.raises(ValueError, match="row 1 holds 2 of its 8 bytes"):
-        embedding(torch.tensor([[1]]))
-    with pytest.raises(ValueError, match="cannot hold rows"):
-        qwen4.VolumeEmbedding(str(path), dict(table, row_bytes=4), 4)
+    with open(path, "rb") as stream:
+        embedding = qwen4.VolumeEmbedding(stream, table, 4)
+        assert embedding(torch.tensor([[0]])).inner.tolist() == [[[1.0] * 4]]
+        with pytest.raises(ValueError, match="row 1 holds 2 of its 8 bytes"):
+            embedding(torch.tensor([[1]]))
+        with pytest.raises(ValueError, match="cannot hold rows"):
+            qwen4.VolumeEmbedding(stream, dict(table, row_bytes=4), 4)
+
+
+def test_the_ngram_volume_read_is_the_one_the_audit_opened(tmp_path):
+    # RX-895: a sidecar replaced under its name after the audit began is not read from halfway through
+    import os
+    from tools.quality.shadow import qwen4
+    table = {"format": "bf16", "rows": 1, "row_bytes": 8, "rows_per_block": 1, "block_bytes": 8, "header_bytes": 0}
+    path = tmp_path / "t.ngram"
+    path.write_bytes(b"\x80\x3f" * 4)                                             # 1.0
+    with open(path, "rb") as stream:
+        embedding = qwen4.VolumeEmbedding(stream, table, 4)
+        first = embedding(torch.tensor([[0]])).inner.tolist()
+        try:
+            replacement = tmp_path / "new.ngram"
+            replacement.write_bytes(b"\x00\x40" * 4)                                 # 2.0
+            os.replace(replacement, path)
+        except OSError:
+            pass                                                                    # Windows: the open volume is held
+        assert embedding(torch.tensor([[0]])).inner.tolist() == first == [[[1.0] * 4]]
+
+
+def test_a_capture_is_compared_whole_and_by_its_own_model_and_never_overwritten(tmp_path, monkeypatch):
+    # RX-890, RX-891, RX-892, RX-894
+    import json
+
+    from tools.quality.shadow import __main__ as main_module
+    from tools.quality.shadow import files
+
+    engine = np.arange(8, dtype="<f4").reshape(2, 4)
+    with pytest.raises(SystemExit, match="same non-empty"):
+        main_module.compare(engine, torch.tensor(engine[:1], dtype=torch.float64))   # one oracle row for two rows
+    assert main_module.compare(engine, torch.tensor(engine, dtype=torch.float64))["mismatched_elements"] == 0
+
+    path = tmp_path / "c.f32"
+    engine.tofile(path)
+    assert files.read_capture_rows(path, 4, 2).tolist() == engine.ravel().tolist()
+    with open(path, "ab") as handle:
+        handle.write(b"\0" * 5)                                           # a partly written next value
+    with pytest.raises(SystemExit, match="interrupted or foreign"):
+        files.read_capture_rows(path, 4, 2)
+
+    meta = tmp_path / "c.json"
+    meta.write_text("{}", encoding="utf-8")
+    for alias in (meta, tmp_path / "." / "c.json"):
+        with pytest.raises(SystemExit, match="also an input"):
+            files.refuse_inputs_as_output(alias, [meta, path])
+    files.refuse_inputs_as_output(tmp_path / "result.json", [meta, path])
+    files.publish_json(tmp_path / "result.json", {"passed": True})
+    assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8")) == {"passed": True}
+    assert not (tmp_path / "result.json.tmp").exists()
+
+    other = tmp_path / "a.infernix"
+    other.write_bytes(b"x")
+    files.check_capture_artifact({"artifact": str(other)}, str(tmp_path / "." / "a.infernix"))
+    (tmp_path / "b.infernix").write_bytes(b"x")
+    with pytest.raises(SystemExit, match="not .*b.infernix"):
+        files.check_capture_artifact({"artifact": str(other)}, str(tmp_path / "b.infernix"))
+    with pytest.raises(SystemExit, match="names no artifact"):
+        files.check_capture_artifact({}, str(other))
+
+
+def test_bisect_pairs_the_dump_only_with_the_captures_first_sequence(tmp_path, monkeypatch):
+    # RX-902
+    import json
+    bisect, base, rows, write, dump = _bisect_fixture(tmp_path, monkeypatch, {})
+    (tmp_path / "capture.json").write_text(json.dumps({"sequences": [
+        {"index": 0, "tokens": [1, 2, 3]}, {"index": 5, "tokens": [4, 5, 6]}]}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="not paired"):
+        bisect.main([*base, "--sequence", "5"])
+    with pytest.raises(SystemExit, match="also an input"):
+        bisect.main([*base[:-2], "--out", str(tmp_path / "capture.json")])

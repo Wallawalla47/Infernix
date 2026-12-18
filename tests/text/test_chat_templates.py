@@ -269,6 +269,11 @@ class ChatTemplates(unittest.TestCase):
                 preserve_thinking=False,
             ),
             dict(messages=[message("system", "no user")], add_generation_prompt=True),
+            # RX-804: Unicode line boundaries inside one rendered prompt stay inside its record.
+            dict(
+                messages=[message("user", "a b c\u0085d\x0be\x1cf\x0cg")],
+                add_generation_prompt=True,
+            ),
             # MN-01: tools as clients send them (serve passes an OpenAI Chat tool through unchanged): members in the
             # client's order, a non-ASCII description, strict and a member the server does not know.
             dict(
@@ -311,7 +316,9 @@ class ChatTemplates(unittest.TestCase):
             ),
             timeout=30,
         )
-        actual = [json.loads(line) for line in result.stdout.splitlines()]
+        # One JSON record per "\n": str.splitlines would also cut at U+2028, U+2029, U+0085 and
+        # the other Unicode line boundaries that a rendered prompt carries unescaped.
+        actual = [json.loads(line) for line in result.stdout.split("\n") if line]
         self.assertEqual(len(actual), len(cases))
         for (name, context), got in zip(cases, actual):
             with self.subTest(template=name, context=context):

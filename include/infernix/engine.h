@@ -129,6 +129,11 @@ public:
     // (invalid options, an unreadable artifact) throws as the constructor does.
     [[nodiscard]] static EnginePlan plan(EngineOptions options);
 
+    // The architecture a start of `artifact` reports (LoadSummary::architecture), read from its directory alone: no
+    // CUDA context, weight or plan, so a frontend can refuse options the model does not take before it loads
+    // anything (RX-1144). Throws what opening the artifact throws.
+    [[nodiscard]] static std::string artifact_architecture(const std::filesystem::path& artifact);
+
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
 

@@ -3,7 +3,9 @@
 // (docs/maintainer/model-quality.md section 6.7).
 #include "models/qwen3_5/program/planning/fast_paths.h"
 
+#include "artifact/binder.h"
 #include "infernix/ops/linear.h"
+#include "models/qwen3_5/load.h"
 
 #include <algorithm>
 #include <array>
@@ -603,15 +605,48 @@ FastPathConfiguration fast_path_configuration(const Model& model, const EngineOp
                                    model.offloaded_experts(), options);
 }
 
+FastPathConfiguration fast_path_configuration(const LoadPlan& plan, const EngineOptions& options) {
+    const auto& attention = plan.config().text.attention;
+    const ConfigurationWeights weights{
+        .count      = plan.weight_count(),
+        .name       = [&plan](std::size_t index) { return std::string_view(plan.parameter(WeightId{index}).name); },
+        .uses       = [&plan](std::size_t index) { return plan.uses(WeightId{index}); },
+        .geometries = [&plan](WeightId id) { return plan.stored_geometries(id); }};
+    return configuration_of(weights, plan.weights().text,
+                            attention ? static_cast<std::uint32_t>(attention->num_attention_heads) : 0U,
+                            plan.offloaded_experts(), options);
+}
+
 FastPathConfiguration fast_path_configuration(std::span<const BoundWeight> bound, const TextWeights& text,
                                               std::uint32_t query_heads, bool offloaded_experts,
                                               const EngineOptions& options) {
+    const ConfigurationWeights weights{
+        .count = bound.size(),
+        .name  = [bound](std::size_t index) { return std::string_view(bound[index].name); },
+        .uses  = [bound](std::size_t index) { return std::span<const WeightUse>(bound[index].uses); },
+        .geometries = [bound](WeightId id) {
+            std::vector<WeightGeometry> out;
+            if (id.index >= bound.size()) { return out; } // an unbound id (a model without that projection)
+            for (const WeightRegion& part : bound[id.index].view.parts) {
+                if (part.parent == nullptr) { return std::vector<WeightGeometry>{}; }
+                out.push_back(part.parent->geometry);
+            }
+            return out;
+        }};
+    return configuration_of(weights, text, query_heads, offloaded_experts, options);
+}
+
+// One derivation for the Model's materialized views and the LoadPlan's bindings (RX-1063): the stored format of each
+// weight's parents is the artifact's, so the configuration is the same before the upload as after it.
+FastPathConfiguration configuration_of(const ConfigurationWeights& weights, const TextWeights& text,
+                                       std::uint32_t query_heads, bool offloaded_experts,
+                                       const EngineOptions& options) {
     ActivationClass activations = ActivationClass::A16;
     // Text-decoder weights only: drafter and vision weights change proposals and encodings, not
     // the precision of the decoder's own arithmetic.
-    for (const BoundWeight& weight : bound) {
-        if (!std::string_view(weight.name).starts_with("text/")) { continue; }
-        for (const WeightUse& use : weight.uses) {
+    for (std::size_t index = 0; index < weights.count; ++index) {
+        if (!weights.name(index).starts_with("text/")) { continue; }
+        for (const WeightUse& use : weights.uses(index)) {
             if (ops::allows_a4(use.policy)) {
                 activations = ActivationClass::A4;
             } else if ((ops::allows_a8(use.policy) || ops::a8_only(use.policy)) &&
@@ -622,11 +657,8 @@ FastPathConfiguration fast_path_configuration(std::span<const BoundWeight> bound
     }
     // Whether every part of a weight's view lies in a parent the predicate accepts.
     const auto stored_as = [&](WeightId id, auto&& accepts) {
-        if (id.index >= bound.size()) { return false; } // an unbound id (a model without that projection)
-        const WeightView& view = bound[id.index].view;
-        return !view.parts.empty() && std::all_of(view.parts.begin(), view.parts.end(), [&](const WeightRegion& part) {
-                   return part.parent != nullptr && accepts(part.parent->geometry);
-               });
+        const std::vector<WeightGeometry> parents = weights.geometries(id); // empty: unbound, or no parts
+        return !parents.empty() && std::all_of(parents.begin(), parents.end(), accepts);
     };
     // The groupwise recipes: RowSplit Q4_G64_FP16.
     const auto groupwise_q4 = [](const WeightGeometry& geometry) {
@@ -942,7 +974,11 @@ bool FastPathSelection::request_invariant() const noexcept {
 }
 
 FastPathSelection select_fast_paths(const Model& model, const EngineOptions& options) {
-    FastPathSelection out{.configuration = fast_path_configuration(model, options), .paths = {}};
+    return select_fast_paths(fast_path_configuration(model, options), options);
+}
+
+FastPathSelection select_fast_paths(const FastPathConfiguration& configuration, const EngineOptions& options) {
+    FastPathSelection out{.configuration = configuration, .paths = {}};
     for (const FastPath path : options.fast_path_candidates) {
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
@@ -1003,7 +1039,8 @@ PromptDenseRoutes prompt_dense_routes(const FastPathSelection& selection) noexce
 
 std::string prompt_dense_signature(const FastPathSelection& selection) {
     const PromptDenseRoutes routes = prompt_dense_routes(selection);
-    if (!routes.any()) { return ";prompt_dense=exact"; }
+    // The exact route adds no term: a state saved before this term existed was computed by it, so it still restores.
+    if (!routes.any()) { return {}; }
     return std::string(";prompt_dense=q8dual:") +
            (routes.output != ops::LinearRoutes::Exact && routes.input != ops::LinearRoutes::Exact ? "out+in"
             : routes.output != ops::LinearRoutes::Exact                                           ? "out"

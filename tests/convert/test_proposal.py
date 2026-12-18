@@ -1,37 +1,60 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import torch
 
 from tools.convert.model import Model, Parameter
-from tools.convert.proposal import add_proposal
+from tools.convert.proposal import add_proposal, vocabulary_fingerprint
 from tools.convert.recipe import Recipe
 from tools.convert.resources import token_domain
 from tools.convert.sources.logical import array_source
 
 
+_TOKENIZER = {
+    "model": {"vocab": {str(i): i for i in range(5)}},
+    "added_tokens": [{"id": 5, "content": "<eos>", "special": True}],
+}
+_CONFIG = {"added_tokens_decoder": {}}
+
+
+def _resources(tokenizer=_TOKENIZER):
+    return {"resource/text/tokenizer.json": json.dumps(tokenizer).encode(),
+            "resource/text/tokenizer_config.json": json.dumps(_CONFIG).encode()}
+
+
+def _sub(path, name):
+    (path / name).mkdir()
+    return path / name
+
+
+def _ranking(tmp_path, tokenizer=_TOKENIZER, *, fingerprint=True):
+    """ranking.counts.i64 with the manifest the measuring tool writes beside it (bind_ranking adds the fingerprint)."""
+    ranking = tmp_path / "ranking.counts.i64"
+    np.array([[9, 5, 9, 5, 0, 0, 999, 999], [999] * 8], dtype="<i8").tofile(ranking)
+    manifest = {"counts_file": ranking.name}
+    if fingerprint:
+        manifest["vocabulary_fingerprint"] = vocabulary_fingerprint(tokenizer, _CONFIG)
+    (tmp_path / "ranking.manifest.json").write_text(json.dumps(manifest))
+    return ranking
+
+
 def test_proposal_rows_ids_and_uses_follow_final_token_domain(tmp_path):
     head = torch.arange(8 * 4).reshape(8, 4).to(torch.bfloat16)
-    count, special = token_domain(
-        {
-            "model": {"vocab": {str(i): i for i in range(5)}},
-            "added_tokens": [{"id": 5, "content": "<eos>", "special": True}],
-        },
-        {"added_tokens_decoder": {}},
-        vocab_size=8,
-    )
+    count, special = token_domain(_TOKENIZER, _CONFIG, vocab_size=8)
     model = Model(
         {
             "text": {"config": {"vocab_size": 8}},
             "mtp": {"config": {}, "target": "text"},
         },
+        resources=_resources(),
         token_count=count,
         special_token_ids=special,
     )
     model.add(Parameter("text/output_head", (8, 4), array_source(head, "head")))
-    ranking = tmp_path / "ranking.i64"
-    np.array([[9, 5, 9, 5, 0, 0, 999, 999], [999] * 8], dtype="<i8").tofile(ranking)
+    ranking = _ranking(tmp_path)
     recipe = Recipe(model)
     add_proposal(recipe, ranking=ranking, rows=3)
     ids = model.parameters["proposal/token_ids"].source.values()
@@ -42,15 +65,25 @@ def test_proposal_rows_ids_and_uses_follow_final_token_domain(tmp_path):
     assert model.components["text"]["proposal"] == {"domain": "indexed", "rows": 3}
 
 
-def _proposal_model(head):
-    count, special = token_domain(
-        {"model": {"vocab": {str(i): i for i in range(5)}}, "added_tokens": [{"id": 5, "content": "<eos>", "special": True}]},
-        {"added_tokens_decoder": {}},
-        vocab_size=8,
-    )
-    model = Model({"text": {"config": {"vocab_size": 8}}, "mtp": {"config": {}, "target": "text"}}, token_count=count, special_token_ids=special)
+def _proposal_model(head, tokenizer=_TOKENIZER):
+    count, special = token_domain(_TOKENIZER, _CONFIG, vocab_size=8)
+    model = Model({"text": {"config": {"vocab_size": 8}}, "mtp": {"config": {}, "target": "text"}},
+                  resources=_resources(tokenizer), token_count=count, special_token_ids=special)
     model.add(Parameter("text/output_head", (8, 4), array_source(head, "head")))
     return model
+
+
+def test_ranking_must_record_the_final_tokenizers_vocabulary(tmp_path):
+    """RX-746: a tokenizer revision that swapped two ordinary ids keeps every size and permutation check satisfied."""
+    head = torch.zeros(8, 4, dtype=torch.bfloat16)
+    swapped = {**_TOKENIZER, "model": {"vocab": {**{str(i): i for i in range(5)}, "1": 2, "2": 1}}}
+    for ranking, model, message in (
+        (_ranking(_sub(tmp_path, "a")), _proposal_model(head, swapped), "another vocabulary"),
+        (_ranking(_sub(tmp_path, "b"), fingerprint=False), _proposal_model(head), "records no vocabulary_fingerprint"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            add_proposal(Recipe(model), ranking=ranking, rows=3)
+    add_proposal(Recipe(_proposal_model(head)), ranking=_ranking(tmp_path), rows=3)
 
 
 def test_official_proposal_follows_the_head_the_recipe_finally_has(tmp_path):
@@ -58,8 +91,7 @@ def test_official_proposal_follows_the_head_the_recipe_finally_has(tmp_path):
 
     head = torch.arange(8 * 4).reshape(8, 4).to(torch.bfloat16)
     replacement = (head + 100).to(torch.bfloat16)
-    ranking = tmp_path / "ranking.i64"
-    np.array([[9, 5, 9, 5, 0, 0, 999, 999], [999] * 8], dtype="<i8").tofile(ranking)
+    ranking = _ranking(tmp_path)
     model = _proposal_model(head)
     recipe = Recipe(model)
     recipe.assign("text/output_head", source=array_source(replacement, "replacement"))

@@ -2,6 +2,7 @@
 "tekken_json_bytes": 33528416,
 "tekken_json_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
 "mistral_common_version": "2.0.0rc1",
+"vocabulary_fingerprint": "e77ef0a2f97c2297",
 "cases": [
 {"text":" ","ids":[1032]},
 {"text":"  ","ids":[1256]},

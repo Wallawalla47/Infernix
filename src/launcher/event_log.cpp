@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 #include <ctime>
 
 namespace infernix::launcher {
@@ -134,10 +135,42 @@ void EventLog::write_pending_locked() {
         events.swap(pending_events_);
         requests.swap(pending_requests_);
     }
-    for (const std::string& line : events) { write_locked(events_, file_dir_ / kEventsFile, kEventsLimit, line); }
-    for (const std::string& line : requests) {
-        write_locked(requests_, file_dir_ / kRequestsFile, kRequestsLimit, line);
-    }
+    // A line the file could not take at all (the folder gone, a full disk, the retry delay) is kept, in order, for
+    // the next pass; a line whose write began and failed may be partly in the file, so it is not repeated.
+    const auto write_all = [&](File& file, const char* name, const std::uint64_t limit,
+                               std::vector<std::string>& lines, std::vector<std::string>& pending,
+                               const std::size_t keep_lines, const std::size_t keep_bytes) {
+        std::size_t index = 0;
+        for (; index < lines.size(); ++index) {
+            if (write_locked(file, file_dir_ / name, limit, lines[index]) == Write::NotWritten) { break; }
+        }
+        if (index == lines.size()) { return; }
+        // Unwritten lines, bounded: the newest are kept.
+        std::vector<std::string> kept(std::make_move_iterator(lines.begin() + static_cast<std::ptrdiff_t>(index)),
+                                      std::make_move_iterator(lines.end()));
+        std::size_t bytes = 0;
+        std::size_t first = kept.size();
+        while (first > 0 && kept.size() - first < keep_lines && bytes + kept[first - 1].size() <= keep_bytes) {
+            --first;
+            bytes += kept[first].size();
+        }
+        kept.erase(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(first));
+        std::lock_guard lock(mutex_);
+        pending.insert(pending.begin(), std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
+        // Lines added meanwhile may have pushed the queue past its bound: the oldest go first.
+        std::size_t total = 0;
+        std::size_t drop  = 0;
+        for (std::size_t i = pending.size(); i > 0; --i) {
+            total += pending[i - 1].size();
+            if (pending.size() - i + 1 > keep_lines || total > keep_bytes) {
+                drop = i;
+                break;
+            }
+        }
+        pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(drop));
+    };
+    write_all(events_, kEventsFile, kEventsLimit, events, pending_events_, 20000, 16u << 20);
+    write_all(requests_, kRequestsFile, kRequestsLimit, requests, pending_requests_, 1000, 64u << 20);
 }
 
 std::filesystem::path EventLog::dir() const {
@@ -155,13 +188,13 @@ std::filesystem::path EventLog::requests_file() const {
     return dir_ / kRequestsFile;
 }
 
-void EventLog::write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit,
-                            const std::string& line) {
+EventLog::Write EventLog::write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit,
+                                       const std::string& line) {
     // A file that could not be opened (the folder gone, a full disk) is tried again, at most every few seconds: the
-    // records are in memory meanwhile, and the file resumes by itself once the folder is back.
+    // lines wait in memory meanwhile, and the file resumes by itself once the folder is back.
     constexpr std::int64_t kRetryMs = 5000;
     if (file.failed) {
-        if (now_ms() < file.retry_at) { return; }
+        if (now_ms() < file.retry_at) { return Write::NotWritten; }
         file.failed = false;
     }
     if (!file.stream.is_open()) {
@@ -174,7 +207,7 @@ void EventLog::write_locked(File& file, const std::filesystem::path& path, std::
             file.stream.close();
             file.failed   = true;
             file.retry_at = now_ms() + kRetryMs;
-            return;
+            return Write::NotWritten;
         }
     }
     if (file.bytes > 0 && file.bytes + line.size() + 1 > limit && file.bytes >= file.rotate_at) {
@@ -192,7 +225,7 @@ void EventLog::write_locked(File& file, const std::filesystem::path& path, std::
             file.stream.close();
             file.failed   = true;
             file.retry_at = now_ms() + kRetryMs;
-            return;
+            return Write::NotWritten;
         }
     }
     file.stream << line << '\n';
@@ -204,9 +237,10 @@ void EventLog::write_locked(File& file, const std::filesystem::path& path, std::
         file.stream.clear();
         file.failed   = true;
         file.retry_at = now_ms() + kRetryMs;
-        return;
+        return Write::Failed; // possibly partly written: not repeated
     }
     file.bytes += line.size() + 1;
+    return Write::Written;
 }
 
 void EventLog::add(std::string level, std::string category, std::string message, Json fields) {

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace infernix::serve {
@@ -17,7 +18,9 @@ public:
     void configure(std::string model, const EngineOptions& options, const MemorySummary& memory,
                    RuntimeStats baseline);
     void first_token(const GenerationFirstTokenObservation& observation);
-    void done(const GenerationOutcome& outcome);
+    // `wall_seconds`: the whole request, from the server taking it to its settlement (hosted-tool waits
+    // included); absent when the start is unknown.
+    void done(const GenerationOutcome& outcome, std::optional<double> wall_seconds = std::nullopt);
     // A request refused before generation: rejected, or cancelled when its client left during preparation
     // (every summary counts a disconnect as cancelled).
     void rejected(const RequestFailure& failure);
@@ -67,6 +70,7 @@ private:
         std::uint64_t constraint_upload_bytes = 0;
         Histogram ttft;
         Histogram duration;
+        Histogram wall; // whole request wall time, hosted-tool waits included
         Histogram queue;
         Histogram output_pause; // GenerationTimings::max_output_gap_seconds, when observed
     };

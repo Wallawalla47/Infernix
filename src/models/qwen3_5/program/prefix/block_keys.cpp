@@ -126,14 +126,24 @@ std::uint32_t media_agreed_prefix(const PreparedPromptData& waiting,
         waiting.ablation_cut != sibling.ablation_cut) {
         return 0;
     }
-    for (std::size_t item = 0; item < waiting.vision_items.size(); ++item) {
-        const VisionItem& own = waiting.vision_items[item];
-        const std::size_t begin = own.token_spans.empty() ? 0 : own.token_spans.front().begin;
-        if (begin >= shared) { break; }
-        if (item >= sibling.vision_items.size() ||
-            !same_vision_item(own, sibling.vision_items[item])) {
-            return static_cast<std::uint32_t>(begin);
+    // Both ordered inventories are compared (a raw-ID prompt that carries the placeholder tokens but no image agrees
+    // with a sibling that has one only up to that image's first token, whichever prompt waits, RX-1049).
+    const auto begin_of = [](const VisionItem& item) -> std::size_t {
+        return item.token_spans.empty() ? 0 : item.token_spans.front().begin;
+    };
+    const std::size_t items = std::max(waiting.vision_items.size(), sibling.vision_items.size());
+    for (std::size_t item = 0; item < items; ++item) {
+        const VisionItem* own   = item < waiting.vision_items.size() ? &waiting.vision_items[item] : nullptr;
+        const VisionItem* other = item < sibling.vision_items.size() ? &sibling.vision_items[item] : nullptr;
+        if (own != nullptr && other != nullptr && same_vision_item(*own, *other)) {
+            if (begin_of(*own) >= shared) { break; }
+            continue;
         }
+        const std::size_t begin = own != nullptr && other != nullptr ? std::min(begin_of(*own), begin_of(*other))
+                                  : own != nullptr                   ? begin_of(*own)
+                                                                     : begin_of(*other);
+        if (begin >= shared) { break; }
+        return static_cast<std::uint32_t>(begin);
     }
     return shared;
 }

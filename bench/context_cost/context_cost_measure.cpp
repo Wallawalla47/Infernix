@@ -176,25 +176,6 @@ std::uint64_t quantize(double coefficient, CoefficientEncoding encoding) {
     return static_cast<std::uint64_t>(value);
 }
 
-double transfer_prediction(const TransferRegressionPoint& point,
-                           const std::array<double, 3>& coefficients) {
-    return std::max(coefficients[0] + coefficients[1] * point.copy_operations,
-                    coefficients[2] * static_cast<double>(point.payload_bytes));
-}
-
-double quantized_transfer_prediction(const TransferRegressionPoint& point,
-                                     const std::vector<std::uint64_t>& coefficients) {
-    if (coefficients.size() != 3) {
-        throw std::invalid_argument("transfer roofline requires three coefficients");
-    }
-    const long double operation_limited =
-        static_cast<long double>(coefficients[0]) +
-        static_cast<long double>(coefficients[1]) * point.copy_operations;
-    const long double bandwidth_limited = static_cast<long double>(coefficients[2]) *
-                                          point.payload_bytes / static_cast<long double>(kQ32One);
-    return static_cast<double>(std::max(operation_limited, bandwidth_limited));
-}
-
 FitMetrics metrics_for(const std::vector<PointPrediction>& predictions, bool validation,
                        double ordering_significance) {
     std::vector<const PointPrediction*> selected;
@@ -325,108 +306,26 @@ FitResult fit_nonnegative_model(const std::vector<RegressionPoint>& points,
     return result;
 }
 
-FitResult fit_transfer_roofline(const std::vector<TransferRegressionPoint>& points,
-                                double maximum_p95, double ordering_significance) {
-    if (!(maximum_p95 >= 0.0) || !(ordering_significance >= 0.0)) {
-        throw std::invalid_argument("transfer validation thresholds must be nonnegative");
-    }
-    std::vector<const TransferRegressionPoint*> training;
-    bool has_validation   = false;
-    double batch_high     = std::numeric_limits<double>::infinity();
-    double operation_high = std::numeric_limits<double>::infinity();
-    double bandwidth_high = std::numeric_limits<double>::infinity();
+FitResult fit_transfer_cost(const std::vector<TransferRegressionPoint>& points, double maximum_p95,
+                            double ordering_significance) {
+    // The runtime prices a restore as batch + bytes / bandwidth (model_instance.cpp's hybrid_cache_cost): the
+    // physical copy count is not an input there, so it is not a coefficient here (RX-1283). The count stays a
+    // measured, reported quantity of each point.
+    std::vector<RegressionPoint> regression;
+    regression.reserve(points.size());
     for (const TransferRegressionPoint& point : points) {
         if (point.payload_bytes == 0 || point.copy_operations == 0 || !(point.elapsed_ns > 0.0) ||
             !std::isfinite(point.elapsed_ns)) {
             throw std::invalid_argument("transfer point has invalid physical work or timing");
         }
-        if (point.validation) {
-            has_validation = true;
-            continue;
-        }
-        training.push_back(&point);
-        batch_high = std::min(batch_high, point.elapsed_ns);
-        // Each roofline coefficient is bounded by elapsed/work for every exact point. Use the
-        // tightest scale, with headroom below, so small-work cases cannot make the initial grid
-        // too coarse to discover the launch-cost basin.
-        operation_high = std::min(operation_high, point.elapsed_ns / point.copy_operations);
-        bandwidth_high = std::min(bandwidth_high, point.elapsed_ns / point.payload_bytes);
+        regression.push_back(RegressionPoint{.label      = point.label,
+                                             .features   = {1.0, static_cast<double>(point.payload_bytes)},
+                                             .elapsed_ns = point.elapsed_ns,
+                                             .validation = point.validation});
     }
-    if (training.size() < 3 || !has_validation) {
-        throw std::invalid_argument("transfer roofline requires training and held-out points");
-    }
-    batch_high *= 1.25;
-    operation_high *= 1.25;
-    bandwidth_high *= 1.25;
-
-    std::array<double, 3> lower{};
-    std::array<double, 3> upper{batch_high, operation_high, bandwidth_high};
-    std::array<double, 3> best{};
-    double best_error          = std::numeric_limits<double>::infinity();
-    constexpr std::size_t grid = 17;
-    for (int refinement = 0; refinement < 5; ++refinement) {
-        std::array<double, 3> step{};
-        for (std::size_t dimension = 0; dimension < step.size(); ++dimension) {
-            step[dimension] = (upper[dimension] - lower[dimension]) / (grid - 1U);
-        }
-        for (std::size_t batch = 0; batch < grid; ++batch) {
-            for (std::size_t operation = 0; operation < grid; ++operation) {
-                for (std::size_t bandwidth = 0; bandwidth < grid; ++bandwidth) {
-                    const std::array<double, 3> candidate{
-                        lower[0] + step[0] * batch,
-                        lower[1] + step[1] * operation,
-                        lower[2] + step[2] * bandwidth,
-                    };
-                    double error = 0.0;
-                    for (const TransferRegressionPoint* point : training) {
-                        const double relative =
-                            (transfer_prediction(*point, candidate) - point->elapsed_ns) /
-                            point->elapsed_ns;
-                        error += relative * relative;
-                    }
-                    if (error < best_error) {
-                        best_error = error;
-                        best       = candidate;
-                    }
-                }
-            }
-        }
-        for (std::size_t dimension = 0; dimension < best.size(); ++dimension) {
-            lower[dimension] = std::max(0.0, best[dimension] - step[dimension]);
-            upper[dimension] = best[dimension] + step[dimension];
-        }
-    }
-
-    FitResult result;
-    result.coefficient_names = {"batch_ns", "operation_ns", "ns_per_byte_q32"};
-    result.encodings         = {CoefficientEncoding::IntegerNanoseconds,
-                                CoefficientEncoding::IntegerNanoseconds,
-                                CoefficientEncoding::Q32Nanoseconds};
-    result.coefficients.assign(best.begin(), best.end());
-    result.quantized_coefficients = {
-        quantize(best[0], result.encodings[0]),
-        quantize(best[1], result.encodings[1]),
-        quantize(best[2], result.encodings[2]),
-    };
-    result.predictions.reserve(points.size());
-    for (const TransferRegressionPoint& point : points) {
-        const double predicted =
-            quantized_transfer_prediction(point, result.quantized_coefficients);
-        result.predictions.push_back(PointPrediction{
-            .label          = point.label,
-            .elapsed_ns     = point.elapsed_ns,
-            .predicted_ns   = predicted,
-            .relative_error = std::abs(predicted - point.elapsed_ns) / point.elapsed_ns,
-            .validation     = point.validation,
-        });
-    }
-    result.training   = metrics_for(result.predictions, false, ordering_significance);
-    result.validation = metrics_for(result.predictions, true, ordering_significance);
-    result.accepted   = result.training.p95_relative_error <= maximum_p95 &&
-                      result.training.ordering_failures == 0 &&
-                      result.validation.p95_relative_error <= maximum_p95 &&
-                      result.validation.ordering_failures == 0;
-    return result;
+    return fit_nonnegative_model(regression, {"batch_ns", "ns_per_byte_q32"},
+                                 {CoefficientEncoding::IntegerNanoseconds, CoefficientEncoding::Q32Nanoseconds},
+                                 maximum_p95, ordering_significance);
 }
 
 std::string_view encoding_name(CoefficientEncoding encoding) noexcept {

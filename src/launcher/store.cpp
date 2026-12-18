@@ -193,6 +193,14 @@ std::vector<ApiKey> read_api_keys(const Json& settings) {
 
 } // namespace
 
+bool load_settings_changed(const Settings& before, const Settings& after) {
+    return before.serve_executable != after.serve_executable || before.model_dirs != after.model_dirs ||
+           before.scan_depth != after.scan_depth || before.child_port != after.child_port ||
+           before.load_timeout_s != after.load_timeout_s || before.stop_timeout_s != after.stop_timeout_s ||
+           before.load_ram_floor_mib != after.load_ram_floor_mib || before.persist_prefix_cache != after.persist_prefix_cache ||
+           before.watchdog != after.watchdog;
+}
+
 Json settings_to_json(const Settings& s) {
     return {
         {"host", s.host},

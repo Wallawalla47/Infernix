@@ -10,6 +10,11 @@
 
 namespace infernix::artifact {
 
+// A factor value as the BF16 the fast routes upload: round to nearest, ties to even (torch's float32 -> bfloat16 cast);
+// NaN stays NaN. A finite value that rounds to infinity (|x| above the largest finite BF16 plus half an ulp) would poison
+// every output of the adapter while it reads as loaded: it throws std::runtime_error instead.
+[[nodiscard]] std::uint16_t peft_factor_to_bf16(float value);
+
 // One adapted module of a Hugging Face PEFT LoRA adapter: W x becomes W x + scale * B (A x), with A [rank, in] and
 // B [out, rank] stored as the tensors named here.
 struct PeftLoraModule {

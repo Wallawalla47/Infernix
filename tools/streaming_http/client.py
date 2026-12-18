@@ -101,6 +101,27 @@ class HttpExchangeResult:
     cancel_ns: int | None = None
 
 
+class _ObserverFailure(Exception):
+    """An exception of a caller's observer, carried through the transport's exception scope unclassified."""
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(repr(original))
+        self.original = original
+
+
+def _guarded(callback):
+    if callback is None:
+        return None
+
+    def call(*args):
+        try:
+            callback(*args)
+        except BaseException as error:
+            raise _ObserverFailure(error) from None
+
+    return call
+
+
 class PreparedExchange:
     """One preconnected, single-use HTTP/1.1 exchange."""
 
@@ -197,6 +218,12 @@ class PreparedExchange:
             self._connection.close()
             return result
 
+        # The caller's observers run inside the transport's exception scope below, where an OSError or TimeoutError of
+        # theirs (a log sink, a closed pipe) would be taken for a network failure of the exchange: they are wrapped so
+        # that the original exception leaves the exchange, after its cleanup, as the caller's own (RX-880).
+        on_sent, on_body_sent, on_headers, on_chunk = (
+            _guarded(callback) for callback in (on_sent, on_body_sent, on_headers, on_chunk)
+        )
         chunks: list[bytes] = []
         response: http.client.HTTPResponse | None = None
         try:
@@ -234,6 +261,8 @@ class PreparedExchange:
             if response.length:  # a fixed-length body that ended early
                 raise http.client.IncompleteRead(b"".join(chunks), response.length)
             result.ended_ns = time.perf_counter_ns()
+        except _ObserverFailure as failure:
+            raise failure.original from None  # the finally below still releases the exchange
         except (OSError, http.client.HTTPException, TimeoutError, ssl.SSLError) as error:
             result.ended_ns = time.perf_counter_ns()
             with self._lock:

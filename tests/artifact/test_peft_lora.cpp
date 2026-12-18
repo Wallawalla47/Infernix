@@ -369,10 +369,58 @@ void null_strings() {
     require(adapter.base_model().empty(), "null strings: base model should read as empty");
 }
 
+// DR RX-943: a factor word that is an infinity or NaN is refused when the factors are read (it would poison every output
+// of the adapter while it reads as loaded); the largest finite values of each format are read, as are ordinary ones.
+void nonfinite_factors() {
+    Dir dir("nonfinite");
+    const fs::path file = dir.path / "adapter_model.safetensors";
+    const float infinity = std::numeric_limits<float>::infinity();
+    const float nan      = std::numeric_limits<float>::quiet_NaN();
+    for (const std::string dtype : {"F32", "BF16"}) {
+        for (const float bad : {infinity, -infinity, nan}) {
+            write_safetensors(file, {{"a", dtype, {2, 2}, {0.5F, bad, 0.25F, 1.0F}}});
+            const SafetensorsFile read(file);
+            rejects([&] { (void)read.read_f32("a"); }, "infinity or NaN", dtype + " factor with a nonfinite word");
+        }
+    }
+    const float largest_bf16 = 3.3895314e38F; // 0x7F7F0000: the largest finite BF16
+    write_safetensors(file, {{"a", "F32", {1, 2}, {std::numeric_limits<float>::max(), -0.0F}},
+                             {"b", "BF16", {1, 2}, {largest_bf16, -largest_bf16}}});
+    const SafetensorsFile finite(file);
+    require(finite.read_f32("a")[0] == std::numeric_limits<float>::max(), "the largest finite F32 is read");
+    require(finite.read_f32("b")[1] == -largest_bf16, "the largest finite BF16 is read");
+}
+
+// DR RX-943 (rest): a finite FP32 factor that rounds to a BF16 infinity is refused when the fast routes convert it; the
+// largest finite BF16, a value just below the rounding boundary and ordinary values convert (ties to even, NaN stays NaN).
+float float_from_bits(std::uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+void bf16_overflow_factors() {
+    const float largest_bf16 = 3.3895314e38F; // 0x7F7F0000
+    require(peft_factor_to_bf16(largest_bf16) == 0x7F7FU, "the largest finite BF16 converts to itself");
+    require(peft_factor_to_bf16(-largest_bf16) == 0xFF7FU, "the most negative finite BF16 converts to itself");
+    require(peft_factor_to_bf16(1.0F) == 0x3F80U, "1.0 converts");
+    require(peft_factor_to_bf16(std::numeric_limits<float>::quiet_NaN()) == 0x7FC0U, "NaN stays NaN");
+    // 0x7F7F8000 is the tie between the largest BF16 and infinity: the even neighbour is infinity, which is refused.
+    const float tie = float_from_bits(0x7F7F8000U);
+    rejects([&] { (void)peft_factor_to_bf16(tie); }, "rounds to infinity", "a tie that rounds up to infinity");
+    rejects([&] { (void)peft_factor_to_bf16(std::numeric_limits<float>::max()); }, "rounds to infinity",
+            "FLT_MAX");
+    rejects([&] { (void)peft_factor_to_bf16(-std::numeric_limits<float>::max()); }, "rounds to infinity",
+            "-FLT_MAX");
+    require(peft_factor_to_bf16(float_from_bits(0x7F7F7FFFU)) == 0x7F7FU, "just below the tie rounds down");
+}
+
 } // namespace
 
 int main() {
     try {
+        bf16_overflow_factors();
+        nonfinite_factors();
         valid_adapters();
         null_strings();
         refusals();

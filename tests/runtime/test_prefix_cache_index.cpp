@@ -3280,6 +3280,39 @@ void test_dead_device_blocks_first() {
     index.check_invariants();
 }
 
+// RX-1360: a pool shrink that can free only its top pages drops just the host-backed copies on them: the older
+// copies on low pages stay, and an unbacked copy (its last) is never taken, whatever its page.
+void test_evict_backed_device_blocks_above() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(64, 4), backend);
+    const auto backed_a   = insert_sequence(index, backend, make_tokens(128, 850));
+    const auto backed_b   = insert_sequence(index, backend, make_tokens(128, 851));
+    const auto unbacked_c = insert_sequence(index, backend, make_tokens(128, 852)); // the highest ids, no Host copy
+    for (const auto* path : {&backed_a, &backed_b}) {
+        for (const NodeRef node : *path) { backup_node(index, node); }
+    }
+    for (const auto* path : {&backed_a, &backed_b, &unbacked_c}) { index.release_path(*path); }
+    const auto page_of = [](std::uint32_t id) { return id; };
+    // The split falls inside the second backed path: its upper blocks are above it, the first path's are all below.
+    const std::uint32_t split = index.node(backed_b[1]).device_id;
+    std::vector<NodeRef> above, below;
+    for (const auto* path : {&backed_a, &backed_b}) {
+        for (const NodeRef node : *path) {
+            (index.node(node).device_id >= split ? above : below).push_back(node);
+        }
+    }
+    require(!above.empty() && !below.empty(), "the split divides the backed copies");
+    require(index.device_backed_evictable_blocks_above(split, page_of) == above.size(), "the copies above are counted");
+    require(index.evict_backed_device_blocks_above(split, page_of) == above.size(), "exactly the copies above go");
+    for (const NodeRef node : above) { require(index.node(node).device == CopyState::Absent, "an upper copy was kept"); }
+    for (const NodeRef node : below) { require(index.node(node).device == CopyState::Resident, "a lower copy was dropped"); }
+    for (const NodeRef node : unbacked_c) {
+        require(index.valid(node) && index.node(node).device == CopyState::Resident, "an unbacked copy was taken");
+    }
+    require(index.evict_backed_device_blocks_above(split, page_of) == 0, "nothing is left above");
+    index.check_invariants();
+}
+
 // A retained snapshot's value counts the path blocks it alone keeps (2026-11-15). A retained snapshot on another
 // branch that shares blocks with it (no snapshot where the two part) changes that count when it is published,
 // superseded, retained again or removed; it was revalued only at its own next hit.
@@ -3476,10 +3509,31 @@ void test_publish_refusals_consume() {
     index.check_invariants();
 }
 
+// RX-1270: what a candidate costs to restore changes without a snapshot being published or removed (a copy landing on
+// the Host tier, one going away), and the queue's holds are recomputed against hold_revision, which then moves with it;
+// it stays put while nothing changes (O(1) and stable between queries).
+void test_hold_revision_follows_availability() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(), backend);
+    const auto tokens = make_tokens(64 * 4 + 10, 31);
+    const auto path   = insert_sequence(index, backend, tokens);
+    index.release_path(path);
+    const std::uint64_t quiet_availability = index.availability_revision();
+    const std::uint64_t quiet_hold         = index.hold_revision();
+    require(index.availability_revision() == quiet_availability && index.hold_revision() == quiet_hold,
+            "the revision is stable while nothing changes");
+    const std::uint64_t epoch = index.snapshot_epoch();
+    backup_node(index, path[1]); // a Host copy lands: the block's restore cost changes, no snapshot changes
+    require(index.snapshot_epoch() == epoch, "a Host copy publishes or removes no snapshot");
+    require(index.availability_revision() != quiet_availability && index.hold_revision() != quiet_hold,
+            "a Host copy landing moves the revision the holds are validated against");
+}
+
 } // namespace
 
 int main() {
     try {
+        test_hold_revision_follows_availability();
         test_hashes();
         test_match_and_choice();
         test_collisions_and_tails();
@@ -3531,6 +3585,7 @@ int main() {
         test_claim_survives_revaluation();
         test_duplicate_publication();
         test_dead_device_blocks_first();
+        test_evict_backed_device_blocks_above();
         test_sibling_revaluation();
         test_rotation_keeps_gdsf_time();
         test_holds();

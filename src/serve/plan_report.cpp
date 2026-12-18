@@ -60,6 +60,7 @@ std::string render_plan_json(const infernix::EnginePlan& plan) {
               {"kv_bytes", vram.kv_bytes},
               {"kv_tokens", vram.kv_tokens},
               {"kv_tokens_max", optional_json(vram.kv_tokens_max)},
+              {"kv_mapped_bytes", optional_json(vram.kv_mapped_bytes)},
               {"minimum_reservation_bytes", vram.minimum_reservation_bytes},
               {"bytes_per_page_group", optional_json(vram.bytes_per_page_group)},
               {"page_group_tokens", optional_json(vram.page_group_tokens)},

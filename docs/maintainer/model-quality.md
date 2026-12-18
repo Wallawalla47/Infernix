@@ -49,8 +49,8 @@ and the chunk size only picks the scatter. So:
 | `tools/quality/llama_kld.py` | those arms' published statistics (perplexity, mean KLD, KLD 99.9 %, top-1 agreement) with chunk-bootstrap intervals, paired differences, and llama-perplexity's printout read line by line |
 | `tools/quality/engine_compare.py` | one weight set's comparison as an ordered, resumable run: the reference, noise twins, Infernix with fast paths off, its defaults, each fast path alone, other engines; and its report |
 
-A reference's parts must describe one reference: each records its identity (the artifact's files by name, size and
-modification time, the route, KV and logits types, the noise seed, units and scale, the activation option and the
+A reference's parts must describe one reference: each records its identity (the artifact's files, the entry and every
+continuation file its directory declares, by name, size and modification time, the route, KV and logits types, the noise seed, units and scale, the activation option and the
 prefill signature) in its metadata (`PART.json`, which every reader of a reference needs), and parts that disagree
 are refused. Parts written before 2026-12-14 record no identity and are checked on the settings they do record, the
 artifact's file name among them (`verify` says the provenance is incomplete; a noisy one needs its `--noise-units`

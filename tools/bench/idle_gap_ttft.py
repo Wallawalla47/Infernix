@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import random
 import statistics
@@ -45,6 +46,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools.streaming_http.sse import SseDecoder  # noqa: E402
 
 CHARS_PER_TOKEN = 3.6  # English prose and markdown; the server's own counts are in its request log
+OVERSHOOT_S = 1.0  # a measured idle time this far past its gap (a slow device probe) is summarized apart
 MIN_CACHED_FRACTION = 0.5  # of the seed's prompt tokens the continuation must reuse to count as a warm-prefix sample
 
 
@@ -55,6 +57,8 @@ class StreamResult:
     done: bool  # the stream ended with its [DONE] frame
     prompt_tokens: int | None  # from the final usage chunk, None when the server sent none
     cached_tokens: int | None
+    finish_reason: str | None  # the choice's finish reason ("length" for the intended one-token reply), None if none came
+    error: str | None  # the message of an error event in the stream, None when there was none
 
 
 def post_stream(url: str, body: dict, timeout: float = 900.0) -> StreamResult:
@@ -69,6 +73,7 @@ def post_stream(url: str, body: dict, timeout: float = 900.0) -> StreamResult:
     first = None
     done = False
     prompt_tokens = cached_tokens = None
+    finish_reason = error = None
     decoder = SseDecoder()
     with urllib.request.urlopen(request, timeout=timeout) as response:
         # Frames are complete only at their blank line: a [DONE] line without it is a truncated stream.
@@ -81,18 +86,24 @@ def post_stream(url: str, body: dict, timeout: float = 900.0) -> StreamResult:
                     done = True
                     break
                 chunk = json.loads(event.data)
+                if isinstance(chunk.get("error"), (dict, str)):
+                    # A failure after the stream started is one error event (docs/serving.md): not a reply.
+                    detail = chunk["error"]
+                    error = str(detail.get("message", detail) if isinstance(detail, dict) else detail)
                 usage = chunk.get("usage")
                 if isinstance(usage, dict):
                     prompt_tokens = usage.get("prompt_tokens")
                     cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                 for choice in chunk.get("choices", ()):
                     delta = choice.get("delta") or {}
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
                     if first is None and (delta.get("content") or delta.get("reasoning_content")
                                           or delta.get("tool_calls")):
                         first = now - start
             if not data:
                 break
-    return StreamResult(first, time.perf_counter() - start, done, prompt_tokens, cached_tokens)
+    return StreamResult(first, time.perf_counter() - start, done, prompt_tokens, cached_tokens, finish_reason, error)
 
 
 def gpu_state(gpu: str = "0") -> dict:
@@ -151,10 +162,13 @@ def run(args: argparse.Namespace) -> int:
 
     def rejection(seed: StreamResult, follow: StreamResult) -> str | None:
         """Why a pair is not a warm-prefix measurement (None: it is one)."""
-        if not seed.done or seed.first is None:
-            return "seed request did not finish with output"
-        if not follow.done or follow.first is None:
-            return "continuation did not finish with output"
+        for name, stream in (("seed request", seed), ("continuation", follow)):
+            if stream.error is not None:
+                return f"{name} got an error event: {stream.error}"
+            if not stream.done or stream.first is None:
+                return f"{name} did not finish with output"
+            if stream.finish_reason not in ("length", "stop"):
+                return f"{name} ended with finish_reason {stream.finish_reason!r}, not the intended completion"
         if not seed.prompt_tokens or follow.cached_tokens is None:
             return "no usage reported: prefix reuse unconfirmed"
         if follow.cached_tokens < MIN_CACHED_FRACTION * seed.prompt_tokens:
@@ -165,7 +179,9 @@ def run(args: argparse.Namespace) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     # What a row measured: rows of different workloads must never be pooled into one baseline.
     experiment = {"model": model, "doc_tokens": args.doc_tokens, "question_tokens": args.question_tokens,
-                  "corpus": Path(args.corpus).name, "corpus_bytes": Path(args.corpus).stat().st_size}
+                  "corpus": Path(args.corpus).name, "corpus_bytes": Path(args.corpus).stat().st_size,
+                  # The bytes themselves: a rewritten corpus of the same name and size is another workload.
+                  "corpus_sha256": hashlib.sha256(Path(args.corpus).read_bytes()).hexdigest()}
     if out.exists() and out.stat().st_size > 0:
         if not args.append:
             raise SystemExit(f"{out} already has rows: write a new file, or pass --append to add to it")
@@ -244,6 +260,10 @@ def summary(paths: list[str]) -> int:
     status = 0
     for path in paths:
         rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not rows:
+            print(f"{Path(path).name[:32]:32} no rows: nothing measured, no baseline")
+            status = 1
+            continue
         # Rows of different workloads are never pooled: each experiment has its own baseline.
         experiments: dict[str, list[dict]] = {}
         for row in rows:
@@ -251,23 +271,28 @@ def summary(paths: list[str]) -> int:
         for experiment, members in experiments.items():
             if len(experiments) > 1:
                 print(f"{Path(path).name[:32]:32} experiment {experiment}")
-            by_gap: dict[float, list[dict]] = {}
+            # A gap the probe made run over its configured length is a longer gap than its name says: such rows are
+            # summarized apart (marked "+"), with the idle time actually measured, and never pooled with the nominal gap.
+            by_gap: dict[tuple[float, bool], list[dict]] = {}
             for row in members:
                 if row.get("ttft2") is not None:
-                    by_gap.setdefault(row["gap"], []).append(row)
-            base = statistics.median([r["ttft2"] for r in by_gap[0]]) if 0 in by_gap else None
+                    over = row.get("idle_s", row["gap"]) > row["gap"] + OVERSHOOT_S
+                    by_gap.setdefault((row["gap"], over), []).append(row)
+            base = statistics.median([r["ttft2"] for r in by_gap[(0, False)]]) if (0, False) in by_gap else None
             if base is None:
                 print(f"{Path(path).name[:32]:32} no measured gap-0 pair: no baseline for the excess")
                 status = 1
-            for gap in sorted(by_gap):
-                ttfts = [r["ttft2"] for r in by_gap[gap]]
+            for gap, over in sorted(by_gap):
+                ttfts = [r["ttft2"] for r in by_gap[(gap, over)]]
                 # Only a reading taken inside the gap, before request 2, is the state request 2 found.
                 states = Counter(r.get("pstate", "?") if r.get("state_phase") == "before_request2" else "?"
-                                 for r in by_gap[gap])
+                                 for r in by_gap[(gap, over)])
                 median = statistics.median(ttfts)
+                idle = statistics.median([r.get("idle_s", gap) for r in by_gap[(gap, over)]])
                 excess = f"{1000 * (median - base):>10.1f}" if base is not None else f"{'-':>10}"
-                print(f"{Path(path).name[:32]:32} {gap:>6g} {len(ttfts):>3} {1000 * median:>10.1f} "
-                      f"{1000 * p90(ttfts):>8.1f} {excess}  {dict(states)}")
+                label = f"{gap:g}+" if over else f"{gap:g}"
+                print(f"{Path(path).name[:32]:32} {label:>6} {len(ttfts):>3} {1000 * median:>10.1f} "
+                      f"{1000 * p90(ttfts):>8.1f} {excess}  {dict(states)}  idle {idle:.1f} s")
     return status
 
 

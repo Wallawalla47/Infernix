@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 
 namespace infernix::runtime {
 
@@ -81,6 +82,15 @@ struct CancellationFlagView {
     [[nodiscard]] bool requested() const noexcept {
         return flag != nullptr && flag->load(std::memory_order_acquire);
     }
+};
+
+// Thrown inside a Program's start_binding when the request's cancellation was observed at a finite boundary of the
+// staging work (a media prompt's image encode, between its items): the binding unwinds what it held, and the Program
+// returns it as the BindingReservation's refusal, which the Engine settles as a cancelled request, not a failed one
+// (RX-1077).
+class BindingCancelled final : public std::runtime_error {
+public:
+    BindingCancelled() : std::runtime_error("inference request was cancelled while its binding staged") {}
 };
 
 struct RequestPlanSummary {

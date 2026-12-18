@@ -112,11 +112,21 @@ std::optional<KvTopUp> ProgramImpl::top_up_kv() {
     return out;
 }
 
+// The pool grows to the amortized target (a multiple of kKvGrowPages) when memory allows; when it does not, to the
+// fewest pages the request needs: the round-up can cross physical chunks the minimum does not, and an affordable
+// request was refused for them (RX-1195). Only a refused first attempt costs the second.
 bool ProgramImpl::grow_kv(std::uint32_t need) {
     if (!kv_vmm_ || pool_->available_pages() >= need) { return pool_->available_pages() >= need; }
+    const std::uint32_t backed  = pool_->backed_pages();
+    const std::uint32_t minimum = std::min(pool_->capacity_pages(), backed + (need - pool_->available_pages()));
+    const std::uint32_t rounded =
+        std::min(pool_->capacity_pages(), (minimum + kKvGrowPages - 1) / kKvGrowPages * kKvGrowPages);
+    if (grow_kv_to(need, rounded)) { return true; }
+    return minimum < rounded && grow_kv_to(need, minimum);
+}
+
+bool ProgramImpl::grow_kv_to(std::uint32_t need, std::uint32_t target) {
     const std::uint32_t backed = pool_->backed_pages();
-    std::uint32_t target       = backed + (need - pool_->available_pages());
-    target = std::min(pool_->capacity_pages(), (target + kKvGrowPages - 1) / kKvGrowPages * kKvGrowPages);
     // A Debug line for a growth that stops (or, with `retry`, goes on from the frames) and the state it met.
     const auto refused = [&](const char* why, const std::string& detail, bool retry = false) {
         const VramSnapshot vram = vram_->query();
@@ -206,6 +216,7 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
         const std::size_t kept   = kv_vmm_->mapped_bytes() - mapped_before;
         const std::uint32_t gave = frames - std::min(frames, residency_->frames());
         if (control_ && kept != 0) { control_->account_fixed(static_cast<std::int64_t>(kept)); }
+        if (kept != 0) { kv_stray_chunks_.store(true); }
         const auto held = static_cast<std::uint32_t>(std::min<std::uint64_t>(gave, (kept + stride - 1) / stride));
         if (gave > held) { (void)residency_->resize(frames - held, device_.stream, *vram_, growth_limit()); }
         frames_now_ = residency_->frames();
@@ -224,17 +235,33 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
 }
 
 void ProgramImpl::shrink_kv(bool evict) {
-    if (!kv_vmm_ || pool_->backed_pages() <= plan_.kv_base_pages) { return; }
-    if (evict && prefix_) {
+    if (!kv_vmm_) { return; }
+    const bool stray = kv_stray_chunks_.load();
+    if (pool_->backed_pages() <= plan_.kv_base_pages && !stray) { return; }
+    if (evict && prefix_ && pool_->backed_pages() > plan_.kv_base_pages) {
         // The Host writes a lane's release started pin their blocks until poll sees them land, and nothing polls
         // while the engine idles: without this the blocks of the last conversation stayed pinned, the shrink
         // released nothing and the pool kept them (with the frames they took) until the next admission.
         prefix_->poll();
         runtime::prefix_cache::PrefixCacheIndex& index = prefix_->index();
+        // Only the cached blocks on the pages the shrink would release are dropped (RX-1360): the lowest step the
+        // growth grid reaches where every allocated page above it is such a copy. Dropping the least recently used
+        // copies instead released nothing while one newer copy sat on a high page, and lost the older ones for it.
+        const auto page_of = [this](std::uint32_t device_id) { return pool_->page_number(prefix_->page(device_id)); };
+        std::vector<std::uint32_t> steps; // from the backed pages down to the base
+        for (std::uint32_t step = pool_->backed_pages(); step > plan_.kv_base_pages;) {
+            step = std::max(plan_.kv_base_pages, step - std::min(step, kKvGrowPages));
+            steps.push_back(step);
+        }
         std::uint32_t evicted = 0;
-        for (std::uint32_t budget = pool_->backed_pages() - plan_.kv_base_pages;
-             budget != 0 && !pool_->can_back(plan_.kv_base_pages) && index.evict_backed_device_blocks(1) != 0; --budget) {
-            ++evicted;
+        for (auto step = steps.rbegin(); step != steps.rend(); ++step) { // the lowest first
+            if (pool_->can_back(*step)) { break; }
+            const std::uint32_t above = pool_->allocated_pages_from(*step);
+            if (above == index.device_backed_evictable_blocks_above(*step, page_of) &&
+                pool_->allocated_pages() - above + pool_->reserved_pages() <= *step) {
+                evicted = index.evict_backed_device_blocks_above(*step, page_of);
+                break;
+            }
         }
         diagnostic("idle KV shrink: " + std::to_string(evicted) + " cached blocks with Host copies released; " +
                        std::to_string(pool_->allocated_pages()) + " of " + std::to_string(pool_->backed_pages()) +
@@ -256,7 +283,7 @@ void ProgramImpl::shrink_kv(bool evict) {
     // that evicted the experts loaded into them, every turn. The step costs the frames of kKvGrowPages pages
     // until the idle shrink, which goes to the lowest step (and evicts first), returns it after kKvIdleShrink.
     if (!evict) { target = std::min(pool_->backed_pages(), target + kKvGrowPages); }
-    if (target == pool_->backed_pages()) { return; }
+    if (target == pool_->backed_pages() && !stray) { return; }
     const std::lock_guard<std::mutex> lock(vram_mutex_);
     device_.synchronize();
     const std::size_t before = kv_vmm_->mapped_bytes();
@@ -266,7 +293,8 @@ void ProgramImpl::shrink_kv(bool evict) {
         if (!need[c] && kv_vmm_->mapped(c)) { kv_vmm_->unmap(c); }
     }
     kv_grown_.store(target > plan_.kv_base_pages);
-    const std::size_t freed   = before - kv_vmm_->mapped_bytes();
+    kv_stray_chunks_.store(false);
+    const std::size_t freed  = before - kv_vmm_->mapped_bytes();
     const std::uint64_t stride = residency_->frame_bytes();
     const std::uint32_t frames = residency_->frames();
     // The release is accounted before the experts grow into it: growth_limit's reserve compares this process's

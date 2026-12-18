@@ -430,8 +430,9 @@ int main(int argc, char** argv) {
         engine_options.startup_observer                  = startup_log.observer();
         engine_options.diagnostic_observer = infernix::product::engine_diagnostic_observer(logger);
 
-        infernix::Engine engine(std::move(engine_options));
-        if (engine.load_summary().architecture == "Inkling2LoopForCausalLM") {
+        // Read from the artifact's directory before the Engine allocates anything, so a bad option is refused as
+        // itself rather than after (or hidden by) a model load (RX-1144).
+        if (infernix::Engine::artifact_architecture(cli.artifact_path) == "Inkling2LoopForCausalLM") {
             // What the Engine's options cannot tell from their defaults, or the CLI's own, as the option table
             // states them (the Engine refuses the rest before the load).
             const infernix::GivenOption given[] = {
@@ -444,6 +445,7 @@ int main(int argc, char** argv) {
                                             "the CLI serves one request, whose pool is its context (--max-context)");
             }
         }
+        infernix::Engine engine(std::move(engine_options));
         startup_log.engine_ready(engine.load_summary());
         startup_log.chat_template_roles(engine.chat_template_role_support(),
                                         cli.chat_template_path.string());

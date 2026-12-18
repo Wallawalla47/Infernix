@@ -25,6 +25,11 @@ struct NamedPath {
 // The files infernix-perplexity writes into its output directory: the report and the file it is written through.
 [[nodiscard]] std::vector<NamedPath> report_files(const std::filesystem::path& directory);
 
+// The files the two token exports (--save-top-tokens, --save-tokens) write: each given export's own path and the
+// `<path>.tmp` it is written through, which is truncated on creation (candidates RX-751).
+[[nodiscard]] std::vector<NamedPath> export_files(const std::optional<std::filesystem::path>& save_top_tokens,
+                                                  const std::optional<std::filesystem::path>& save_tokens);
+
 // Writes `text` to `path` through `<path>.tmp`, renamed over it once flushed and closed without error: a late
 // buffered write failure is an error and leaves no partial file under the name (candidates DR-486).
 void write_file_staged(const std::filesystem::path& path, std::string_view text);

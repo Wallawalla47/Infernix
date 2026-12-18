@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "text/tokenizer.h"
+#include "models/qwen3_5/program/prefix/block_keys.h"
 #include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/unicode.h"
@@ -989,8 +990,10 @@ int test_history_tool_call_arguments() {
         };
         const auto refused = [&](const std::string& arguments, std::string_view reason) {
             const std::string message = refusal(arguments);
-            return message.find("history tool call 'lookup'") != std::string::npos &&
-                   message.find(reason) != std::string::npos;
+            const bool ok = message.find("history tool call 'lookup'") != std::string::npos &&
+                            message.find(reason) != std::string::npos;
+            if (!ok) { std::cerr << "refusal for [" << arguments << "] was: " << message << '\n'; }
+            return ok;
         };
         for (const std::string arguments :
              {R"({"key":)", R"({"key":"kumquat"} trailing)", "{'key': 1}", "{\"key\":\"\xff\"}"}) {
@@ -1002,6 +1005,19 @@ int test_history_tool_call_arguments() {
             failures +=
                 check(refused(arguments, "are not a JSON object"),
                       "non-object history tool-call arguments were not refused as invalid input");
+        }
+        // RX-1232: a number the DOM would round is refused, not replayed as another value; exact numbers are kept.
+        for (const std::string arguments :
+             {R"({"id":340282366920938463463374607431768211455})", R"({"x":[0.1234567890123456789012345]})",
+              R"({"n":{"id":18446744073709551616}})"}) {
+            failures += check(refused(arguments, "cannot carry exactly"),
+                              "a history tool-call number a double cannot hold was not refused");
+        }
+        for (const std::string arguments :
+             {R"({"id":9223372036854775807,"low":-9223372036854775808,"p":0.1,"q":1.50,"e":1e2})"}) {
+            const std::string message = refusal(arguments);
+            if (!message.empty()) { std::cerr << "refused as: " << message << '\n'; }
+            failures += check(message.empty(), "exactly representable history tool-call numbers were refused");
         }
         const std::string rendered = compiled.render(history(R"({"key":"kumquat"})"), {}).text;
         failures += check(refusal("").empty() && rendered.find("kumquat") != std::string::npos,
@@ -1926,6 +1942,25 @@ int test_image_resize_rejection_policy() {
         failures += check(error.kind() == infernix::RequestErrorKind::InvalidMedia,
                           "oversized_image=error used the wrong request-error classification");
     }
+
+    // RX-1194: a public cap above int range is no reduction (it was narrowed to a negative cap and scaled the image up
+    // past the pixel limit); the image needing no downsize is accepted with it.
+    infernix::PromptInput permissive = image_input();
+    permissive.messages[0].parts[0].media.image_resize_policy = infernix::ImageResizePolicy::RejectOversized;
+    permissive.messages[0].parts[0].media.image_max_long_side = 0xFFFFFFFFU;
+    failures += check(frontend.count_tokens(std::move(permissive)) != 0,
+                      "a permissive long-side cap above int range was read as a reduction");
+
+    // RX-906: a cap below one grid cell (32 pixels) cannot bound the canvas: refused, not read as a larger canvas.
+    infernix::PromptInput tiny_cap = image_input();
+    tiny_cap.messages[0].parts[0].media.image_max_long_side = 16;
+    try {
+        (void)frontend.count_tokens(std::move(tiny_cap));
+        failures += check(false, "a long-side cap below one grid cell was accepted");
+    } catch (const infernix::RequestError& error) {
+        failures += check(error.kind() == infernix::RequestErrorKind::InvalidMedia,
+                          "a long-side cap below one grid cell used the wrong request-error classification");
+    }
     return failures;
 }
 
@@ -2527,6 +2562,81 @@ int test_video_keeps_wrapper_for_qwen4_processor() {
                  "Qwen4VLProcessor's video did not keep the template's outer vision pair");
 }
 
+// RX-864: a sampling value wider than int is refused, not narrowed into the registered one (2^32 + 4 is not 4).
+// RX-1055: a merged-token cap that leaves less than a resource's own minimum is refused at startup, not at every Vision
+// prompt; the same cap with Vision off, or above the minimum, starts.
+int test_resource_range_checks() {
+    int failures = 0;
+    const auto refused = [](const FrontendResources& source, infernix::models::qwen3_5::FrontendOptions options) {
+        try {
+            (void)make_frontend(source, options);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    infernix::models::qwen3_5::FrontendOptions options;
+    options.max_context = std::numeric_limits<std::uint32_t>::max();
+    FrontendResources wide = resources();
+    auto video_config      = nlohmann::json::parse(wide.video_preprocessor_config_json);
+    video_config["min_frames"] = 4294967300LL; // 2^32 + 4
+    wide.video_preprocessor_config_json = video_config.dump();
+    failures += check(refused(wide, options), "a min_frames of 2^32 + 4 was narrowed into the registered 4");
+    video_config.erase("min_frames");
+    video_config["max_frames"] = 4294968064LL; // 2^32 + 768
+    wide.video_preprocessor_config_json = video_config.dump();
+    failures += check(refused(wide, options), "a max_frames of 2^32 + 768 was narrowed into the registered 768");
+
+    FrontendResources large_minimum = resources();
+    large_minimum.preprocessor_config_json =
+        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":1048576,"longest_edge":16777216}})";
+    options.vision_max_merged_tokens = 64; // 64 x 1024 pixels, below the 1,048,576-pixel minimum
+    failures += check(refused(large_minimum, options), "a cap below the image minimum started");
+    failures += check(!refused(resources(), options), "a cap above the stock minimums was refused");
+    options.vision_enabled = false;
+    failures += check(!refused(large_minimum, options), "a text-only start was refused over Vision sizes");
+    return failures;
+}
+
+// RX-937: a cancellation reached during the context-limit recount (its own encode) outranks the context error. The
+// polls of an overflowing prompt are counted first; cancelling at the last of them, the one after the recount, must win.
+int test_recount_honours_cancellation() {
+    infernix::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled = false;
+    options.max_context    = 8;
+    const Frontend frontend = make_frontend(resources(), options);
+    const auto prompt       = [] {
+        infernix::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        message.parts.push_back(infernix::MessagePart{
+            .kind = infernix::MessagePartKind::Text, .text = std::string(400, 'x'), .media = {}});
+        infernix::PromptInput input;
+        input.messages.push_back(std::move(message));
+        return input;
+    };
+    std::atomic<int> polls{0};
+    std::atomic<int> cancel_at{-1};
+    const infernix::PreparationControl control{
+        .deadline     = {},
+        .cancellation = infernix::CancellationView([&] { return polls.fetch_add(1) == cancel_at.load(); }),
+    };
+    int failures = check(throws_context_length([&] { (void)frontend.prepare(prompt(), control); }),
+                         "an overflowing prompt was not refused with its context length");
+    const int total = polls.load();
+    // Seven polls reach the context error without the one after the recount.
+    failures += check(total >= 8, "the context recount was not followed by a cancellation check");
+    polls           = 0;
+    cancel_at       = total - 1;
+    try {
+        (void)frontend.prepare(prompt(), control);
+        failures += check(false, "a cancelled recount completed");
+    } catch (const infernix::RequestError& error) {
+        failures += check(error.kind() == infernix::RequestErrorKind::Cancelled,
+                          "a cancellation during the context recount lost to the context error");
+    }
+    return failures;
+}
+
 int test_video_prepare(const Frontend& frontend) {
     infernix::MessagePart video;
     video.kind              = infernix::MessagePartKind::Media;
@@ -2700,6 +2810,19 @@ int test_prefix_block_keys(const Frontend& frontend) {
                                     first.block_extras[block] != second.block_extras[block],
                           before_image ? "a block before the image carried a Vision key"
                                        : "a block from the image on did not identify the image");
+    }
+    // RX-1049: a raw-ID prompt that carries the image's placeholder tokens but no image agrees with a prompt that has
+    // the image only up to the image's first token, whichever of the two waits.
+    {
+        infernix::models::qwen3_5::PreparedPromptData raw = first;
+        raw.vision_items.clear();
+        const auto shared = static_cast<std::uint32_t>(first.token_ids.size() - 1U);
+        failures += check(infernix::models::qwen3_5::detail::media_agreed_prefix(raw, first, shared) == image_begin,
+                          "a raw-ID waiting prompt agreed past a sibling's image");
+        failures += check(infernix::models::qwen3_5::detail::media_agreed_prefix(first, raw, shared) == image_begin,
+                          "a waiting prompt with an image agreed past a raw-ID sibling");
+        failures += check(infernix::models::qwen3_5::detail::media_agreed_prefix(first, first, shared) == shared,
+                          "identical media inventories did not agree over the whole shared range");
     }
     return failures;
 }
@@ -5446,10 +5569,39 @@ int test_next_turn_history() {
     return failures;
 }
 
+// RX-1057: two images bind to their placeholders by position, so a template that renders them in another order is
+// refused; in order, and a single image under any order, they render.
+int test_media_order_is_proven() {
+    const auto source = [](const char* items) {
+        return std::string("{%- for m in messages %}<|im_start|>{{ m.role }}\n{%- if m.content is string %}"
+                           "{{ m.content }}{% else %}{% for c in ") +
+               items +
+               " %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif c.type == 'text' %}"
+               "{{ c.text }}{% endif %}{% endfor %}{% endif %}<|im_end|>\n{% endfor %}"
+               "{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    };
+    const auto in_order = fi::CompiledChatTemplate::resolve(source("m.content"));
+    const auto reversed = fi::CompiledChatTemplate::resolve(source("m.content | reverse"));
+    fi::ChatMessage two = chat_message(infernix::ChatRole::User, "compare");
+    two.parts.push_back(fi::ChatPart::image({}));
+    two.parts.push_back(fi::ChatPart::image({}));
+    fi::ChatMessage one = chat_message(infernix::ChatRole::User, "describe");
+    one.parts.push_back(fi::ChatPart::image({}));
+    int failures = 0;
+    failures += check(in_order.render({two}).media_placeholders.size() == 2,
+                      "a template rendering two images in order was not accepted");
+    failures += check(throws_invalid_argument([&] { (void)reversed.render({two}); }),
+                      "a template rendering two images in reverse order was accepted");
+    failures += check(reversed.render({one}).media_placeholders.size() == 1,
+                      "a single image under a reordering template was refused");
+    return failures;
+}
+
 int main() try {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
     int failures                  = 0;
+    failures += test_media_order_is_proven();
     failures += test_declared_frontend_semantics();
     failures += test_ngram_proposal_only_sources();
     failures += test_tokenizer_config_merge();
@@ -5490,6 +5642,8 @@ int main() try {
     failures += test_video_prepare(frontend);
     failures += test_video_variable_frame_rate_timestamps(frontend);
     failures += test_video_keeps_wrapper_for_qwen4_processor();
+    failures += test_resource_range_checks();
+    failures += test_recount_honours_cancellation();
     failures += test_video_resize_matches_reference();
     failures += test_item_vision_limit();
     failures += test_prefix_block_keys(frontend);

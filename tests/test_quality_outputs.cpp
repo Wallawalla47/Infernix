@@ -59,7 +59,8 @@ std::vector<char> bytes_of(const fs::path& path) {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
-const ReferenceHeader kHeader{.corpus_id = "corpus-a", .mode = "main", .context = 64, .stride = 32, .top_k = 2};
+const ReferenceHeader kHeader{
+    .corpus_id = "corpus-a", .mode = "main", .context = 64, .stride = 32, .top_k = 2, .vocabulary = "00000000000000aa"};
 
 ReferenceWindow window() {
     return ReferenceWindow{.stream_index    = 0,
@@ -124,6 +125,12 @@ void reference_files() {
             "a comparison of other windows");
     require(!fs::exists(fresh), "a refused comparison created --save-top-tokens");
     intact("a comparison of other windows");
+    // RX-1255: a comparison recorded under another vocabulary is refused (its ids name other tokens).
+    ReferenceHeader respelled = kHeader;
+    respelled.vocabulary      = "00000000000000bb";
+    refused([&] { (void)open_reference_files(fresh, reference, respelled); }, "recorded with another vocabulary",
+            "a comparison under another vocabulary");
+    require(!fs::exists(fresh), "a refused vocabulary created --save-top-tokens");
     // Distinct files: both open; the comparison reads back and the saved one round-trips.
     {
         ReferenceFiles files = open_reference_files(fresh, reference, kHeader);
@@ -162,12 +169,13 @@ struct RawReference {
     std::ofstream out;
     RawReference(const fs::path& path, const ReferenceHeader& header) : out(path, std::ios::binary | std::ios::trunc) {
         out.write("NINFTOPK", 8);
-        put(out, std::uint32_t{1});
+        put(out, std::uint32_t{2});
         put(out, header.top_k);
         put(out, header.context);
         put(out, header.stride);
         put_text(out, header.corpus_id);
         put_text(out, header.mode);
+        put_text(out, header.vocabulary);
     }
     void write(const ReferenceWindow& window) {
         put(out, window.stream_index);
@@ -471,6 +479,15 @@ void documents_reports_and_dumps() {
             "a token dump over a document");
     const std::vector<NamedPath> elsewhere{{"--save-tokens", dir.path / "tokens.json"}};
     refuse_output_collisions(elsewhere, documents);
+    // RX-751: an export is written through `<path>.tmp`, which truncates a document of that name.
+    std::ofstream(dir.path / "d.tmp") << "delta text";
+    const CorpusSelection staged = load_corpus(manifest("a.txt", "d.tmp"), false);
+    const std::vector<NamedPath> staged_documents = corpus_documents(staged);
+    refused([&] { refuse_output_collisions(export_files(std::nullopt, dir.path / "d"), staged_documents); },
+            "is the same file as the corpus document s2", "a token dump whose staging file is a document");
+    refused([&] { refuse_output_collisions(export_files(dir.path / "d", std::nullopt), staged_documents); },
+            "is the same file as the corpus document s2", "a top-token reference whose staging file is a document");
+    refuse_output_collisions(export_files(dir.path / "e", dir.path / "f"), staged_documents);
     // The report's files in an output directory.
     std::vector<NamedPath> outputs{{"--save-tokens", dir.path / "out" / "report.json"}};
     for (NamedPath& file : report_files(dir.path / "out")) { outputs.push_back(std::move(file)); }
@@ -491,8 +508,32 @@ void documents_reports_and_dumps() {
 
 } // namespace
 
+// RX-1255: the fingerprint follows every id's spelling (moving one byte between two tokens changes it) and a
+// version-1 reference, which records none, is refused.
+void vocabulary_fingerprints() {
+    const auto spelled = [](std::vector<std::string> spellings) {
+        return infernix::perplexity::vocabulary_fingerprint(
+            spellings.size(), [&](infernix::TokenId id) { return spellings[static_cast<std::size_t>(id)]; });
+    };
+    require(spelled({"a", "bc"}) == spelled({"a", "bc"}) && spelled({"a", "bc"}).size() == 16,
+            "the fingerprint is a stable 16-digit value");
+    require(spelled({"a", "bc"}) != spelled({"ab", "c"}), "a moved byte left the fingerprint unchanged");
+    require(spelled({"a", "bc"}) != spelled({"bc", "a"}), "swapped ids left the fingerprint unchanged");
+    TempDir dir;
+    const fs::path old = dir.path / "v1.ref";
+    {
+        std::ofstream out(old, std::ios::binary);
+        out.write("NINFTOPK", 8);
+        const std::uint32_t fields[] = {1U, 2U, 64U, 32U};
+        out.write(reinterpret_cast<const char*>(fields), sizeof(fields));
+    }
+    refused([&] { infernix::perplexity::ReferenceReader reader(old); }, "records no vocabulary",
+            "a version-1 reference");
+}
+
 int main() {
     try {
+        vocabulary_fingerprints();
         reference_files();
         collisions();
         reference_rows();

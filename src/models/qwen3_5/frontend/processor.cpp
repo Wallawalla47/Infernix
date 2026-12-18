@@ -122,6 +122,13 @@ Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::ui
 // the grid, at least one cell: the cap wins over the minimum area (candidates RX-82: 1,000 x 10 at 512 was
 // 928 x 32, now 512 x 32).
 Size image_canvas(int height, int width, const ProcessorOptions& options, std::uint32_t max_long_side) {
+    // The canvas is whole grid cells, at least one: a cap below one cell cannot be met and is refused rather than
+    // read as a larger canvas (RX-906).
+    if (max_long_side != 0 && max_long_side < static_cast<std::uint32_t>(kFactor)) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                             "the image long-side cap of " + std::to_string(max_long_side) +
+                                 " pixels is below one vision grid cell (" + std::to_string(kFactor) + " pixels)");
+    }
     std::uint64_t max_pixels = options.image_max_pixels;
     const int long_side      = std::max(height, width);
     if (max_long_side != 0 && height > 0 && width > 0 &&
@@ -455,7 +462,9 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
     // its capped size, not its source's.
     int height = image.height;
     int width  = image.width;
-    if (const std::uint32_t cap = part.media.image_max_long_side; cap != 0 && std::max(height, width) > static_cast<int>(cap)) {
+    // Compared unsigned: a cap above int range is no reduction (a signed narrowing made it one that scaled the image up).
+    if (const std::uint32_t cap = part.media.image_max_long_side;
+        cap != 0 && static_cast<std::uint64_t>(std::max(height, width)) > cap) {
         const double scale = static_cast<double>(cap) / std::max(height, width);
         height             = std::max(1, static_cast<int>(std::floor(height * scale)));
         width              = std::max(1, static_cast<int>(std::floor(width * scale)));
@@ -1031,6 +1040,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                         text::EncodeOptions{.max_tokens = context_recount_limit(maximum_prompt_tokens)},
                         rendered.literal_spans)
                     .input_ids.size();
+            check_preparation_control(control, "tokenization"); // a deadline reached during the recount wins
             throw ProcessorError(context_length_details(counted, maximum_prompt_tokens));
         }
     }
@@ -1215,9 +1225,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         const std::size_t counted =
             encode_rendered_chat(tokenizer_, rendered, context_recount_limit(maximum_prompt_tokens))
                 .input_ids.size();
+        check_preparation_control(control, "tokenization"); // a deadline reached during the recount wins
         throw ProcessorError(context_length_details(counted, maximum_prompt_tokens));
     }
-    output.starts_in_reasoning         = rendered.starts_in_reasoning;
+    output.starts_in_reasoning        = rendered.starts_in_reasoning;
     output.continuation_content        = rendered.continuation_content;
     output.input_ids                   = std::move(encoded.input_ids);
     output.rewrite_checkpoint          = encoded.rewrite_checkpoint;

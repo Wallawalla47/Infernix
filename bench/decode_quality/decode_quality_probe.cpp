@@ -10,8 +10,11 @@
 // 1: one decode step; growing d: state that accumulates). A token that flips back and forth with d, with the
 // KV format (--kv) or with a one-token shift of the context (--trim, --pad) is a route's rounding at a
 // position where the model is unstable, not a fault in one step. The d = t split (no generated token prefilled)
-// replays the generator's own decode, so its generated token must be the most probable at every position
-// (reported as "replay": a nonzero regret means the forced replay is not the generator's decode).
+// forces the generated tokens through plain one-lane decoding, so when the generator also ran plain decoding on
+// one lane its generated token must be the most probable at every position (reported as "replay": a nonzero regret
+// then means the forced replay is not the generator's decode). The generation file does not record the generator's
+// speculation or lane count: after a drafted or batched generation the same difference is the expected gap between
+// those routes and this plain one, so the figure is a plain-decode comparison, not proof of a fault.
 //
 // Usage: infernix_decode_quality_probe [--route reproducible|default|lossless] [--kv bf16|int8|fp8]
 //                                      [--context N] [--prefill-chunk N] [--splits d1,d2,...] [--prompts] [--show]
@@ -323,7 +326,7 @@ int main(int argc, char** argv) {
                           << ", log p(prefill top) " << std::setw(9) << split.choice << ", top " << std::setw(9)
                           << split.top << ", regret " << std::setw(8) << split.top - split.generated
                           << ", forced tokens off their step's top " << split.off_top << " (worst " << split.worst_before
-                          << ")" << (d == t ? "  <- replay of the generator's decode" : "") << '\n';
+                          << ")" << (d == t ? "  <- forced plain one-lane replay (the generator's own decode only if it ran plain on one lane)" : "") << '\n';
             }
         }
         return 0;

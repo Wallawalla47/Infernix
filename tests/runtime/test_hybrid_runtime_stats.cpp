@@ -50,12 +50,24 @@ bool promoted_target_retries() {
     infernix::runtime::HybridResourceManager<PrefetchModel> manager;
     const int first = 1, second = 2;
     using Target    = infernix::runtime::HybridResourceManager<PrefetchModel>::PrefetchTarget;
-    const std::vector<Target> both{{.id = 1, .base = &first}, {.id = 2, .base = &second}};
+    const std::vector<Target> both{{.id = 1, .base = &first, .position = 0}, {.id = 2, .base = &second, .position = 1}};
     manager.prefetch_waiting(program, both);
     if (program.calls.size() != 2 || program.calls[1].base != 2 || !program.calls[1].spare_only) { return false; }
-    const std::vector<Target> promoted{{.id = 2, .base = &second}}; // the head left: the second is the head now
+    const std::vector<Target> promoted{{.id = 2, .base = &second, .position = 0}}; // the head left: the second is the head now
     manager.prefetch_waiting(program, promoted);
     return program.calls.size() == 3 && program.calls[2].base == 2 && !program.calls[2].spare_only;
+}
+
+// RX-997: a planned waiter behind an UNPLANNED queue head (the targets list omits the head) keeps its place: it prefetches
+// from spare room only and does not take the head's eviction privilege.
+bool planned_waiter_behind_unplanned_head_stays_spare_only() {
+    PrefetchProgram program;
+    infernix::runtime::HybridResourceManager<PrefetchModel> manager;
+    const int second = 2;
+    using Target     = infernix::runtime::HybridResourceManager<PrefetchModel>::PrefetchTarget;
+    const std::vector<Target> behind{{.id = 2, .base = &second, .position = 1}};
+    manager.prefetch_waiting(program, behind);
+    return program.calls.size() == 1 && program.calls[0].base == 2 && program.calls[0].spare_only;
 }
 
 } // namespace
@@ -63,6 +75,10 @@ bool promoted_target_retries() {
 int main() {
     if (!promoted_target_retries()) {
         std::cerr << "FAIL: a request promoted to the queue head was not tried again for prefetch\n";
+        return 1;
+    }
+    if (!planned_waiter_behind_unplanned_head_stays_spare_only()) {
+        std::cerr << "FAIL: a planned waiter behind an unplanned queue head took the head's prefetch privilege\n";
         return 1;
     }
     StubProgram program;

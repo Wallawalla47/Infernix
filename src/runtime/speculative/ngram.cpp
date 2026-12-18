@@ -622,6 +622,14 @@ struct NgramArchive::Impl {
     // of a source) and only if that fits without eviction: publication stages it again under its own eviction rules
     // (RX-407), a cancelled request releases it.
     void hold(Request::Impl& request, std::span<const TokenId> tokens, NgramSourceKind kind) {
+        // A chunk already held (the same tool result repeated) is one source at publication: it keeps its slot and takes
+        // the higher priority, so repeats do not fill the bounded slots a distinct chunk needs (RX-1355).
+        for (auto& held : request.held) {
+            if (held.tokens.size() == tokens.size() && std::equal(tokens.begin(), tokens.end(), held.tokens.begin())) {
+                held.kind = std::max(held.kind, kind);
+                return;
+            }
+        }
         if (request.staged.size() + request.held.size() >= limits.sources) { return; }
         const auto bytes = tokens.size_bytes() + allocation_overhead;
         if (!room(request.session, bytes, bytes, kind, false)) { return; }

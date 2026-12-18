@@ -621,12 +621,17 @@ def wait_for_final_throughput(
             events = []  # a line being written; read again
         done = [event for event in events if event.get("event") == "request_done"]
         throughput = [event for event in events if event.get("event") == "throughput"]
-        if (
-            len(done) >= expected_requests
-            and sum_throughput(throughput)["committed_decode_tokens"]
-            >= sum_request_done(done)["decode_tokens"]
-        ):
-            return
+        if len(done) >= expected_requests:
+            counted = sum_throughput(throughput)
+            finished = sum_request_done(done)
+            # Decode tokens alone miss a last request that produced one token (it has no decode after the first):
+            # its prefill is counted in the interval too, and the interval still to come is its own.
+            if (
+                counted["committed_decode_tokens"] >= finished["decode_tokens"]
+                and int(counted["computed_prefill_tokens"]) - int(counted["next_turn_prefill_tokens"])
+                >= finished["computed_prefill_tokens"]
+            ):
+                return
         time.sleep(0.1)
 
 
@@ -674,8 +679,13 @@ def sum_throughput(events: Sequence[dict[str, Any]]) -> dict[str, int | float | 
     committed_decode_tokens = 0
     decode_rounds = 0
     decode_row_rounds = 0
+    next_turn_prefill_tokens = 0
     for event in events:
         try:
+            # The Engine's idle-time prefill of a finished turn (docs/serving.md, next_turn_prefill) is counted in the
+            # interval's computed prefill but is no client request's work: kept apart for the reconciliation.
+            hybrid = (event.get("context_cache") or {}).get("hybrid") or {}
+            next_turn_prefill_tokens += int((hybrid.get("next_turn_prefill") or {}).get("computed_tokens", 0))
             computed_prefill_tokens += int(event["tokens"]["computed_prefill"])
             committed_decode_tokens += int(event["tokens"]["committed_decode"])
             decode_rounds += int(event["decode_batch"]["rounds"])
@@ -685,6 +695,7 @@ def sum_throughput(events: Sequence[dict[str, Any]]) -> dict[str, int | float | 
     return {
         "computed_prefill_tokens": computed_prefill_tokens,
         "committed_decode_tokens": committed_decode_tokens,
+        "next_turn_prefill_tokens": next_turn_prefill_tokens,
         "decode_rounds": decode_rounds,
         "decode_row_rounds": decode_row_rounds,
         "average_decode_batch": (
@@ -817,7 +828,12 @@ def analyze_point(
         "completion_tokens"
     ]:
         raise corpus.CampaignError("client usage and request_done token totals differ")
-    if runtime_totals["computed_prefill_tokens"] != done_totals["computed_prefill_tokens"]:
+    # The device's prefill work is what the requests computed plus the next-turn passes the Engine ran between them;
+    # anything else is unexplained.
+    if (
+        int(runtime_totals["computed_prefill_tokens"]) - int(runtime_totals["next_turn_prefill_tokens"])
+        != done_totals["computed_prefill_tokens"]
+    ):
         raise corpus.CampaignError("throughput and request_done prefill token totals differ")
     if runtime_totals["committed_decode_tokens"] != done_totals["decode_tokens"]:
         raise corpus.CampaignError("throughput and request_done decode token totals differ")
@@ -880,6 +896,7 @@ def analyze_point(
         "memory": server_start.get("memory", {}),
         "environment": server_start.get("environment", {}),
         "totals": done_totals,
+        "next_turn_prefill_tokens": runtime_totals["next_turn_prefill_tokens"],
         "decode_batch": {
             "rounds": runtime_totals["decode_rounds"],
             "row_rounds": runtime_totals["decode_row_rounds"],

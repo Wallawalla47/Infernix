@@ -5,6 +5,8 @@ infernix_add_test(infernix_mistral5_tokenizer_golden_real_test CPU
   LIBRARIES infernix_text infernix::json
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_mistral5_tokenizer_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The perplexity tool's vocabulary fingerprint (header only), which a token ranking binds to.
+target_include_directories(infernix_mistral5_tokenizer_golden_real_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/perplexity)
 # The text config on the checkpoint's params.json: sizes, blocks and every refusal (CPU only, fixture in the tree).
 infernix_add_test(infernix_mistral5_config_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config.cpp"

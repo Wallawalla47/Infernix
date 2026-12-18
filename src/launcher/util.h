@@ -69,6 +69,23 @@ inline constexpr std::size_t kMaxJsonNesting = 256;
 // A client's JSON body; std::invalid_argument when it nests deeper than kMaxJsonNesting.
 [[nodiscard]] Json parse_client_json(const std::string& text);
 
+// Bounds a list of records kept oldest first: above `limit` the oldest record for which `live` is false goes; a list
+// of only live records is kept whole up to `hard_limit`, and above it the oldest goes whatever its state.
+template <class Records, class Live>
+void evict_oldest_finished(Records& records, std::size_t limit, std::size_t hard_limit, Live live) {
+    while (records.size() > limit) {
+        auto finished = records.begin();
+        while (finished != records.end() && live(*finished)) { ++finished; }
+        if (finished != records.end()) {
+            records.erase(finished);
+        } else if (records.size() > hard_limit) {
+            records.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 // JSON members with a fallback when absent or of another type.
 template <class T>
 [[nodiscard]] T json_or(const Json& object, const char* key, T fallback) {

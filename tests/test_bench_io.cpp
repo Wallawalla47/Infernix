@@ -173,6 +173,20 @@ void test_generation_file(const fs::path& dir) {
         } catch (const std::runtime_error& e) { message = e.what(); }
         check(message.find("line 2") != std::string::npos, "a malformed row is rejected with its line: " + row);
     }
+    // RX-801: each header field exactly once (a duplicate in place of temperature must not default to greedy), and a
+    // finite temperature. RX-802: a row with fewer ids than new_tokens was cut.
+    for (const std::string head :
+         {"#decode_quality 2 max_context=3200 prefill_chunk=4096 new_tokens=3 max_context=3200\n",
+          "#decode_quality 2 max_context=3200 prefill_chunk=4096 new_tokens=3 temperature=0.5 temperature=0.5\n",
+          "#decode_quality 2 max_context=3200 prefill_chunk=4096 new_tokens=3 temperature=nan\n",
+          "#decode_quality 2 max_context=3200 prefill_chunk=4096 new_tokens=3 temperature=inf\n"}) {
+        spit(dir / "dup.txt", head + "0 2 0000000000001234 5 6 7\n");
+        check(throws<std::runtime_error>([&] { (void)dq::read_generation<std::int32_t>((dir / "dup.txt").string()); }),
+              "a header with a repeated, missing or non-finite field is refused: " + head);
+    }
+    spit(dir / "cut.txt", dq::format_header(file.header) + "0 2 0000000000001234 5 6\n");
+    check(throws<std::runtime_error>([&] { (void)dq::read_generation<std::int32_t>((dir / "cut.txt").string()); }),
+          "a row with fewer ids than new_tokens is refused");
     // A file of the earlier format (no header, no digests) still reads: flagged legacy, so no prompt-identity check.
     spit(dir / "old.txt", "0 2 5 6 7\n9 2 1 2 3\n\n");
     const auto old = dq::read_generation<std::int32_t>((dir / "old.txt").string());

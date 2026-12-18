@@ -1,6 +1,7 @@
 import io
 import logging
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -85,6 +86,57 @@ class ProgressTest(unittest.TestCase):
             sink.emit(RunEvent(kind="run_end", run_id="r"))
             sink.close()
             self.assertEqual(len((root / "events.jsonl").read_text().splitlines()), 2)
+
+    def test_a_disabled_renderer_stops_its_heartbeat(self):
+        # RX-761
+        stream = NonTTY()
+
+        class FailsOnce(ProgressRenderer):
+            def handle(self, event):
+                super().handle(event)
+                raise RuntimeError("display broke")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = logging.getLogger(f"disable-{id(self)}")
+            logger.handlers.clear()
+            logger.propagate = False
+            renderer = FailsOnce(enabled=True, heartbeat_seconds=0.05, stream=stream)
+            sink = EventSink(Path(tmp) / "events.jsonl", logger, renderer)
+            sink.emit(RunEvent(kind="job_start", run_id="r", job_id="j", phase="planning", completed=0))
+            time.sleep(0.1)
+            lines = len(stream.getvalue().splitlines())
+            time.sleep(0.4)
+            self.assertEqual(len(stream.getvalue().splitlines()), lines)  # no stale progress after the failure
+            self.assertIsNone(renderer._thread)
+            sink.close()
+
+    def test_close_is_bounded_while_a_display_write_blocks(self):
+        # RX-762
+        gate = threading.Event()
+
+        class Blocking(NonTTY):
+            def write(self, text):
+                if "[j]" in text and self.armed:
+                    entered.set()
+                    gate.wait(30)
+                return super().write(text)
+
+            armed = False
+
+        entered = threading.Event()
+        stream = Blocking()
+        renderer = ProgressRenderer(enabled=True, heartbeat_seconds=0.05, stream=stream)
+        renderer.CLOSE_WAIT_SECONDS = 0.3
+        renderer.handle(RunEvent(kind="job_start", run_id="r", job_id="j", phase="planning", completed=0))
+        stream.armed = True
+        try:
+            self.assertTrue(entered.wait(5), "the heartbeat never wrote")
+            closer = threading.Thread(target=renderer.close, daemon=True)
+            closer.start()
+            closer.join(5)
+            self.assertFalse(closer.is_alive(), "close waited for the blocked display write")
+        finally:
+            gate.set()
 
     def test_event_artifacts_redact_known_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:

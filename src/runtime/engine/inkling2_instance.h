@@ -38,7 +38,11 @@ struct Inkling2Instance {
     std::shared_ptr<ModelShelf> shelf;
     std::optional<ModelKey> shelf_key;
 
-    Inkling2Instance(std::unique_ptr<models::inkling2::Model> model, const EngineOptions& options);
+    // `source` is taken only once the Parameters and the Frontend (built with `chat_template` when
+    // options.chat_template_path names an override, else the bundled one) are made: a construction that throws leaves
+    // the Model with the caller, which gives it back to its shelf (DR RX-995, RX-1011).
+    Inkling2Instance(std::unique_ptr<models::inkling2::Model>& source, const EngineOptions& options,
+                     const std::string& chat_template);
     ~Inkling2Instance();
     Inkling2Instance(const Inkling2Instance&)            = delete;
     Inkling2Instance& operator=(const Inkling2Instance&) = delete;

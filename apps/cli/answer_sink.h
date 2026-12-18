@@ -86,18 +86,19 @@ public:
     }
 
     // Ends the streams: a terminating newline after unterminated or empty content (never with `--raw-output`,
-    // whose output is the frontend's bytes alone), then the generation's tool calls, one line each.
+    // whose output is the frontend's bytes alone), then the generation's tool calls, one line each (never with `--raw-output`).
     void finish_streams(bool successful = true,
                         const std::vector<infernix::GeneratedToolCall>& tool_calls = {}) {
         if (finished_) { return; }
         finished_ = true;
-        if (raw_) {
-            if (!tool_calls.empty() && content_seen_ && !content_ends_in_newline_) { write_answer("\n"); }
-        } else if ((successful && !content_seen_ && tool_calls.empty()) ||
-                   (content_seen_ && !content_ends_in_newline_)) {
-            write_answer("\n");
+        // Raw output is the frontend's bytes alone (RX-741): no terminating newline and no tool-call record, which is
+        // this CLI's own rendering of a parsed call (a raw stream parses none).
+        if (!raw_) {
+            if ((successful && !content_seen_ && tool_calls.empty()) || (content_seen_ && !content_ends_in_newline_)) {
+                write_answer("\n");
+            }
+            for (const infernix::GeneratedToolCall& call : tool_calls) { write_answer(tool_call_line(call) + '\n'); }
         }
-        for (const infernix::GeneratedToolCall& call : tool_calls) { write_answer(tool_call_line(call) + '\n'); }
         if (!failed_) {
             answer_.flush();
             failed_ = !answer_;

@@ -82,7 +82,11 @@ class EventSink:
                 # A renderer that fails is dropped: its error must not reach the job whose event it was drawing
                 # (which would replace the job's saved result with a failure).
                 self._logger.warning("progress display failed and is disabled: %s", self.redact_text(str(exc)))
-                self._renderer = NullRenderer()
+                failed, self._renderer = self._renderer, NullRenderer()
+                try:
+                    failed.close()  # its heartbeat would otherwise keep printing stale progress
+                except Exception:  # noqa: BLE001 - best effort: it is already disabled
+                    pass
 
     def close(self) -> None:
         with self._lock:

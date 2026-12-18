@@ -4,13 +4,15 @@ and emitted after every other object, so the recipe's own objects keep their ids
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import torch
 
 from tools.convert.methods import grouped_mse_norm
 from tools.convert.model import Model, Parameter
-from tools.convert.proposal import add_proposal
+from tools.convert.proposal import add_proposal, vocabulary_fingerprint
 from tools.convert.recipe import Recipe
 from tools.convert.resources import token_domain
 from tools.convert.screen import OUTPUT_HEAD, PROPOSAL_HEAD, add_screen_heads
@@ -22,16 +24,15 @@ VOCAB, HIDDEN = 8, 128
 def _model(tmp_path, *, proposal: bool) -> tuple[Model, Recipe, torch.Tensor]:
     rng = np.random.default_rng(3)
     head = torch.from_numpy((rng.standard_normal((VOCAB, HIDDEN)) * 0.02).astype(np.float32)).to(torch.bfloat16)
-    count, special = token_domain(
-        {"model": {"vocab": {str(i): i for i in range(VOCAB)}}, "added_tokens": []},
-        {"added_tokens_decoder": {}},
-        vocab_size=VOCAB,
-    )
+    tokenizer = {"model": {"vocab": {str(i): i for i in range(VOCAB)}}, "added_tokens": []}
+    count, special = token_domain(tokenizer, {"added_tokens_decoder": {}}, vocab_size=VOCAB)
     model = Model(
         {
             "text": {"config": {"architectures": ["Qwen4ExpForCausalLM"], "vocab_size": VOCAB}},
             "mtp": {"config": {}, "target": "text"},
         },
+        resources={"resource/text/tokenizer.json": json.dumps(tokenizer).encode(),
+                   "resource/text/tokenizer_config.json": b'{"added_tokens_decoder": {}}'},
         token_count=count,
         special_token_ids=special,
     )
@@ -41,8 +42,10 @@ def _model(tmp_path, *, proposal: bool) -> tuple[Model, Recipe, torch.Tensor]:
     recipe = Recipe(model)
     recipe.assign("text/output_head", format="q8_g32_fp16", method="grouped_absmax")
     if proposal:
-        ranking = tmp_path / "ranking.i64"
+        ranking = tmp_path / "ranking.counts.i64"
         np.array([[9, 1, 8, 2, 7, 3, 6, 4]], dtype="<i8").tofile(ranking)
+        (tmp_path / "ranking.manifest.json").write_text(
+            json.dumps({"vocabulary_fingerprint": vocabulary_fingerprint(tokenizer, {"added_tokens_decoder": {}})}))
         add_proposal(recipe, ranking=ranking, rows=4)
     return model, recipe, head
 

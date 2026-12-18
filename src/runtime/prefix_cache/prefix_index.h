@@ -387,6 +387,16 @@ public:
     // Changes whenever a snapshot is published or removed, so the queue's holds are recomputed
     // only when a queued request's choice of snapshot may have changed.
     [[nodiscard]] std::uint64_t snapshot_epoch() const noexcept { return snapshot_epoch_; }
+    // Changes when what a candidate costs to restore changes without a snapshot being published or removed: a copy
+    // landing or going away on the Device, Host or SSD tier (a promotion that makes another source the cheaper
+    // choice, an eviction under pressure). A fingerprint of the tiers' occupancy and eviction counters, O(1); the
+    // queue's holds are recomputed when it or the epoch moves (RX-1270).
+    [[nodiscard]] std::uint64_t availability_revision() const noexcept;
+    // What the queue's holds were computed against: moves with the snapshots (snapshot_epoch) and with their cost to
+    // restore (availability_revision).
+    [[nodiscard]] std::uint64_t hold_revision() const noexcept {
+        return snapshot_epoch_ * 0xD6E8FEB86659FD93ULL ^ availability_revision();
+    }
 
     // ---- pins -----------------------------------------------------------------------------
     // Two kinds of holder: one that needs a node to stay indexed pins it and its ancestors (its subtree
@@ -443,6 +453,13 @@ public:
     std::uint32_t evict_device_blocks(std::uint32_t blocks);
     // The same, releasing only host-backed copies (dead ones first): nothing loses its last copy.
     std::uint32_t evict_backed_device_blocks(std::uint32_t blocks);
+    // Releases every unpinned host-backed device copy (block or snapshot tail) whose physical page (`page_of` maps a
+    // device id to it) is at least `page`, and no other: a pool shrink that can free only its top pages drops just the
+    // copies those pages hold. Returns the number released.
+    using PageOf = std::function<std::uint32_t(std::uint32_t device_id)>;
+    std::uint32_t evict_backed_device_blocks_above(std::uint32_t page, const PageOf& page_of);
+    // How many such copies there are (evict_backed_device_blocks_above would release this many).
+    [[nodiscard]] std::uint32_t device_backed_evictable_blocks_above(std::uint32_t page, const PageOf& page_of) const;
     // The same, leaving every copy a queue hold names (set_queue_holds): room made for a request that is not next
     // to bind never takes a block another waiting request resumes over.
     std::uint32_t evict_unheld_backed_device_blocks(std::uint32_t blocks);
@@ -838,6 +855,8 @@ private:
     void refresh_tail(std::uint32_t snapshot);
 
     std::uint32_t evict_device_entries(std::uint32_t blocks, bool unbacked, bool unheld_only = false);
+    std::uint32_t release_popped_device_entry(std::uint32_t entry);
+    [[nodiscard]] std::vector<std::uint32_t> backed_entries_from_page(std::uint32_t page, const PageOf& page_of) const;
     void lru_remove(std::uint32_t entry);
     void lru_append(std::uint32_t entry, std::uint8_t list);
     [[nodiscard]] std::uint32_t lru_pop(std::uint8_t list);

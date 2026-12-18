@@ -66,22 +66,31 @@ public:
 
     [[nodiscard]] ScoreResult score(PreparedPrompt prompt, std::uint32_t first_target,
                                     ScoreOptions options) {
-        // One synchronous public call owns the sole job slot until its result is delivered.
-        std::scoped_lock call_lock(call_mutex_);
+        // One synchronous public call owns the sole job slot until its result is delivered. A caller waiting for the
+        // slot owns no job, so a stop refuses it at once instead of after the accepted score finishes (RX-1122).
         auto job                        = std::make_unique<Job>();
         job->prompt                     = std::move(prompt);
         job->first_target               = first_target;
         job->options                    = std::move(options);
         std::future<ScoreResult> result = job->promise.get_future();
         {
-            std::lock_guard queue_lock(queue_mutex_);
-            if (stopping_) { throw std::runtime_error("causal scoring engine is stopping"); }
-            if (job_ != nullptr) {
-                throw std::logic_error("causal scoring core already has an in-flight job");
-            }
-            job_ = std::move(job);
+            std::unique_lock queue_lock(queue_mutex_);
+            queue_cv_.wait(queue_lock, [&] { return stopping_ || !active_; });
+            if (stopping_) { throw EngineStopping("causal scoring engine is stopping"); }
+            active_ = true;
+            job_    = std::move(job);
         }
-        queue_cv_.notify_one();
+        struct Slot {
+            CausalScoreCore& core;
+            ~Slot() {
+                {
+                    std::lock_guard lock(core.queue_mutex_);
+                    core.active_ = false;
+                }
+                core.queue_cv_.notify_all();
+            }
+        } slot{*this};
+        queue_cv_.notify_all();
         return result.get();
     }
 
@@ -145,10 +154,10 @@ private:
     // Recursive: the worker publishes diagnostics while it holds it, and an observer may call memory_summary or
     // reset_memory_peaks from that callback on the same thread (RX-1235: a plain mutex deadlocked the worker).
     mutable std::recursive_mutex execution_mutex_;
-    std::mutex call_mutex_;
     mutable std::mutex queue_mutex_;
-    std::condition_variable queue_cv_;
+    std::condition_variable queue_cv_; // the worker's job and the callers' slot
     std::unique_ptr<Job> job_;
+    bool active_ = false; // a call owns the slot, from its job's acceptance to its result (queue_mutex_)
     bool stopping_ = false;
     std::thread worker_;
 };

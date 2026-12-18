@@ -22,6 +22,7 @@ import time
 import numpy as np
 import torch
 
+from .files import publish_json, refuse_inputs_as_output
 from .weights import Weights
 
 
@@ -66,8 +67,19 @@ def main(argv: list[str] | None = None) -> int:
                          "shadow to replay the preceding context, which it does not")
     if args.threads:
         torch.set_num_threads(args.threads)
-    meta = json.loads(Path(str(args.capture) + ".json").read_text(encoding="utf-8"))
-    sequence = [s for s in meta["sequences"] if s["index"] == args.sequence][0]
+    capture_meta = Path(str(args.capture) + ".json")
+    if args.out:
+        refuse_inputs_as_output(args.out, [capture_meta, Path(str(args.capture) + ".f32"),
+                                           *(p for p in args.dump.glob("*") if p.is_file())])
+    meta = json.loads(capture_meta.read_text(encoding="utf-8"))
+    if not meta["sequences"] or meta["sequences"][0]["index"] != args.sequence:
+        # The engine's dump files are numbered by its process-wide prefill call, not by the capture's window: chunk 0
+        # is the first sequence the capture run processed, whatever window --sequence names (RX-902).
+        first = meta["sequences"][0]["index"] if meta["sequences"] else None
+        raise SystemExit(f"the engine's chunk-{args.chunk} dump is the capture's first sequence (index {first}); "
+                         f"--sequence {args.sequence} is not paired with it: capture only that window "
+                         "(--windows) and compare it")
+    sequence = meta["sequences"][0]
     weights = Weights(args.artifact)
     hidden_size = int(weights.config["hidden_size"])
     embed = args.dump / f"chunk{args.chunk}_embed.bin"
@@ -163,8 +175,7 @@ def main(argv: list[str] | None = None) -> int:
               "first_detail_difference": first_detail, "unverified": unverified,
               "verdict": {0: "identical", 1: "different", 2: "inconclusive"}[status], "checkpoints": report}
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+        publish_json(args.out, result)
     if status == 2:
         print(f"inconclusive: {len(unverified)} checkpoints were not compared ({', '.join(unverified[:4])}...)")
     else:

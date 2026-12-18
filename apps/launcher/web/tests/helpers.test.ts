@@ -3,7 +3,7 @@
 // counts as a model repository (U-7) and a path box's text (U-8). Run by `npm test` (scripts/test.mjs).
 import { canonRoutes, findRoute, matchesPattern, sameRoutes } from "@/lib/admin";
 import type { CatalogEntry, Library } from "@/lib/api-types";
-import { envNamesCaseless, envRowProblem, idleMinutes } from "@/lib/configs";
+import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } from "@/lib/configs";
 import { formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
 import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor } from "@/lib/library";
@@ -174,6 +174,21 @@ export function run(): string[] {
     const absent = { models: [], drafters: [{ file_name: "other.infernix", compatible_models: [] }], ngram_volumes: [{ file_name: "flash.ngram", compatible_models: [] }] } as unknown as Library;
     check(hasNgramVolumeFor(entry, absent), "while the model is not installed, the entry's own volume file counts");
     check(!hasDrafterFor(entry, absent), "...and an unrelated drafter does not");
+  }
+
+  // RX-913: after a save, a field not touched since it was sent takes the saved copy (another tab's change to it
+  // included); a field edited meanwhile keeps the edit.
+  {
+    const row = (name: string, value: string) => ({ name, value });
+    const submitted = { listed: true, args: ["--ctx", "1"], env: [row("A", "1")], idle: null };
+    // The draft kept editing `args` during the save; another tab changed A to 2 and idle to 5 before it answered.
+    const current = { ...submitted, args: ["--ctx", "2"] };
+    const saved = { listed: true, args: ["--ctx", "1"], env: [row("A", "2")], idle: 5 };
+    const next = rebaseDraft(current, submitted, saved);
+    check(next.env.length === 1 && next.env[0].value === "2" && next.idle === 5, "an untouched field takes the other tab's saved value");
+    check(next.args.join(" ") === "--ctx 2", "a field edited during the save keeps the edit");
+    const nothing = rebaseDraft(submitted, submitted, saved);
+    check(sameEnv(nothing.env, saved.env) && nothing.args.join(" ") === "--ctx 1", "an untouched draft equals the saved copy");
   }
   return failures;
 }

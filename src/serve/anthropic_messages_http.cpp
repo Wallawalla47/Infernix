@@ -92,19 +92,25 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
                             const std::function<bool()>& is_cancelled,
                             const ContinuationPreparer& prepare_next,
                             const SegmentWriter& on_segment, const CallIdentifier& identify) {
+    const std::function<bool()> client_gone = [&] {
+        return (is_cancelled && is_cancelled()) || (sink != nullptr && sink->is_cancelled && sink->is_cancelled());
+    };
     // The protocol's part of run_server_tool_rounds: the searches the executor knows run, any other call is the
     // client's, and each generation keeps its searches' result content for its segment.
     struct Protocol {
         AnthropicResponseState& state;
         const SegmentWriter& on_segment;
         const CallIdentifier& identify;
+        const std::function<bool()>& client_gone; // the client left, even after the Engine committed a normal outcome
         std::vector<std::optional<RequestJson>> results; // the current generation's, by call
 
         ServerRoundCalls calls(const GenerationOutcome& outcome) {
             ServerRoundCalls out;
             out.calls = identify(outcome);
             results.assign(out.calls.size(), std::nullopt);
-            if (outcome.finish_reason == infernix::FinishReason::Cancelled) { return out; }
+            // A cancelled generation, or a client that has left (a failed sink write after the outcome was committed),
+            // runs no lookup for nobody (RX-1384); the committed history stays as it is.
+            if (outcome.finish_reason == infernix::FinishReason::Cancelled || client_gone()) { return out; }
             for (std::size_t index = 0; index < out.calls.size(); ++index) {
                 if (state.executor.search_tool(out.calls[index].name) == nullptr) {
                     out.client_calls = true;
@@ -141,7 +147,7 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
                 break;
             }
         }
-    } protocol{.state = state, .on_segment = on_segment, .identify = identify};
+    } protocol{.state = state, .on_segment = on_segment, .identify = identify, .client_gone = client_gone};
     run_server_tool_rounds(service, prepared, sink, is_cancelled, prepare_next, state.continuation, state.rounds,
                            state.executor.names(), protocol);
 }
@@ -397,6 +403,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 const GenerationOutcome totals = state->totals();
                 if (!record_stream_generation(*lifecycle, state->settled_totals(), stream->cancelled,
                                               stop_requested_.load())) {
+                    // The server's own stop is owed the client as an error event (RX-732).
+                    if (cancelled_by_server_stop(state->settled_totals(), stream->cancelled, stop_requested_.load())) {
+                        return send_error(normalize_anthropic_error(server_stopping_error()));
+                    }
                     return false;
                 }
                 std::vector<std::string> terminal;

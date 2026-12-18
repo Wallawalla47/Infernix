@@ -695,7 +695,7 @@ public:
                         std::span<const std::uint64_t> extras, std::span<const runtime::prefix_cache::TapHint> hints,
                         const std::shared_ptr<const std::vector<PromptImage>>& images);
 
-    ContextProgress poll_context();
+    ContextProgress poll_context(runtime::CancellationFlagView cancellation);
 
     [[nodiscard]] bool has_context_transaction() const noexcept { return binding_.has_value() || pause_.has_value(); }
 
@@ -1086,12 +1086,14 @@ private:
 
     // Grows a lane's reservation so its mapped and reserved pages cover positions [0, end): from free pages, or from
     // what the cache can give up. False when the other lanes hold the rest (`missing`: the pages short).
-    [[nodiscard]] bool grow_lane(std::uint32_t lane, std::uint64_t end, std::uint32_t& missing);
+    // `reclaim`: evict cached blocks for the pages first (make_room); false takes only the pages free now.
+    [[nodiscard]] bool grow_lane(std::uint32_t lane, std::uint64_t end, std::uint32_t& missing, bool reclaim = true);
 
 public:
     // Each unit's lane takes the pages its next call writes: a prompt chunk, a replay call, a decode round (a DSpark
     // round's block rows) or forced tokens and the round after them.
-    runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
+    runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units,
+                                               runtime::ReserveMode mode = runtime::ReserveMode::Reclaim);
 
 private:
 
@@ -1154,7 +1156,7 @@ public:
         return prefix_shutdown_save_;
     }
 
-    [[nodiscard]] std::uint64_t prefix_epoch() const noexcept { return prefix_ ? prefix_->index().snapshot_epoch() : 0U; }
+    [[nodiscard]] std::uint64_t prefix_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0U; }
 
     // The snapshot each queued request would resume from now, in queue order (paused requests first): a paused one's
     // deepest state of its ledger up to its frontier, as its resume binds it (its pause's endpoint while cached), a fresh
@@ -1281,7 +1283,8 @@ private:
     // The image rows of a prompt chunk [first, first + count) over its embedding columns (after the embedding norm,
     // as the reference scatters them; the chunk's first column `column` of the call): each overlapping image encoded,
     // unless the tower still holds its rows (an image across chunks encodes once), and its overlapping rows copied.
-    // `encoded_set_` keeps the encoded image's prompt alive, so its address names it until another image is encoded.
+    // `encoded_set_` is a weak reference to the encoded image's prompt: its control block (not the CPU patches) stays,
+    // so its identity names the prompt until another image is encoded, and a settled request's patches are freed.
     void overlay_images(const std::shared_ptr<const std::vector<PromptImage>>& images, std::uint32_t first,
                         std::uint32_t count, std::uint32_t column = 0);
 
@@ -1981,7 +1984,7 @@ private:
     std::unique_ptr<Drafter> drafter_; // --spec dspark
     std::unique_ptr<DFlash2Drafter> dflash2_; // --spec dflash2
     std::unique_ptr<VisionTower> vision_; // --vision
-    std::shared_ptr<const std::vector<PromptImage>> encoded_set_; // the prompt whose image the tower last encoded
+    std::weak_ptr<const std::vector<PromptImage>> encoded_set_; // the prompt whose image the tower last encoded
     std::size_t encoded_index_          = 0;
     const std::uint16_t* encoded_rows_  = nullptr;
     std::map<std::int32_t, DecodeGraphExecutable> draft_graphs_;

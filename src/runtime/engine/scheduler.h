@@ -243,14 +243,16 @@ public:
 
     // After lane `lane`'s unit prefilled or replayed `tokens`: every other lane still prefilling or
     // replaying waited that long. A decision's unit is taken out of order, so it leaves the rotation
-    // where it was.
+    // where it was. `served_together` (a bit per lane) names the lanes the same grouped unit served: they did not wait
+    // for it, so they are not aged by it (DR RX-1038).
     template <class Slots>
     void prefill_executed(std::uint32_t lane, std::uint32_t concurrency, const Slots& slots,
-                          std::uint32_t tokens, bool decision = false) noexcept {
+                          std::uint32_t tokens, bool decision = false, std::uint32_t served_together = 0) noexcept {
         if (!decision) { prefill_cursor_ = (lane + 1U) % concurrency; }
         for (std::uint32_t other = 0; other < concurrency; ++other) {
             const auto& request = slots[other];
-            if (other == lane || !request || !(request->is_prefilling() || request->is_replaying())) {
+            if (other == lane || ((served_together >> other) & 1U) != 0 || !request ||
+                !(request->is_prefilling() || request->is_replaying())) {
                 continue;
             }
             if (prefill_waiter_[other] != request->id) {
@@ -375,8 +377,10 @@ public:
     // `request` could not obtain its unit after reclamation. Without a turn in progress it takes
     // the first; during one it only records contention (the turn then rotates instead of ending).
     void require_progress(std::uint64_t request) {
-        contended_ = true;
-        if (pressure_) { return; }
+        if (pressure_) {
+            contended_ = true;
+            return;
+        }
         const auto owner = std::find(service_order_.begin(), service_order_.end(), request);
         if (owner == service_order_.end()) {
             throw std::logic_error("capacity waiter is absent from admitted membership");
@@ -384,6 +388,8 @@ public:
         std::rotate(service_order_.begin(), owner, service_order_.end());
         pressure_ = true;
         reset_service();
+        // The owner's own shortage opened the turn: no other request has contended yet (DR RX-1303).
+        contended_ = false;
     }
 
     // An executed unit with committed new progress for `request` (Replay and waiting for a grant

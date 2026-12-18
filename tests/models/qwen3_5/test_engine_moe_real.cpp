@@ -359,6 +359,62 @@ INFERNIX_REAL_TEST_REPEATABLE(moe) {
             if (const int result = exercise_vision(engine); result != 0) { return result; }
         }
         if (const int result = exercise_maximum_configuration(artifact); result != 0) { return result; }
+        if (!offloaded) {
+            // RX-1053: --max-context auto beside a media live-byte budget that holds the Vision prompt of the context
+            // that resolves (a few thousand tokens at most here) but not the provisional context's maximum (32,768
+            // tokens: 402 MiB of prepared patches). The frontend is validated against the resolved context only.
+            infernix::EngineOptions automatic = engine_options(artifact);
+            automatic.expert_ram_layout.reset();
+            automatic.max_context      = 32768; // the provisional context the frontend was once built with
+            automatic.max_context_auto = true;
+            automatic.kv_capacity      = infernix::KvCapacityPolicy::automatic();
+            // A GPU whose KV pool resolves 32,768 tokens or more needs the whole 402 MiB: the case then has nothing to
+            // show (the refusal is right), so the headroom is raised until about 4,096 tokens resolve, sized from a first
+            // plan's KV pool (a fixed headroom left nothing at all beside the weights on a 32 GiB card; an 8,192-token
+            // aim resolved past the ~10,400 tokens whose patches 128 MiB holds, where the refusal is right too).
+            infernix::test::engine_host().release();
+            {
+                // A headroom of the whole card leaves no context: the plan says so (fits false, the refusal), as its
+                // other memory refusals do, where it once threw.
+                infernix::EngineOptions none = automatic;
+                none.vram_headroom_bytes     = std::size_t{1} << 40U;
+                const infernix::EnginePlan refused = infernix::Engine::plan(none);
+                if (refused.fits || refused.error.find("no context fits") == std::string::npos) {
+                    std::cerr << "--max-context auto with no room: the plan did not refuse (" << refused.error << ")\n";
+                    return 1;
+                }
+            }
+            const infernix::EnginePlan first = infernix::Engine::plan(automatic);
+            if (first.fits && first.vram.kv_tokens >= 32768U) {
+                const std::uint64_t spare = first.vram.kv_bytes / first.vram.kv_tokens * (first.vram.kv_tokens - 4096U);
+                automatic.vram_headroom_bytes = first.vram.headroom_bytes + spare;
+            }
+            // The context this headroom resolves, read with the default budget; then a budget just above what that context's
+            // largest Vision prompt needs (12,288 bytes of prepared patches a token) and below the provisional 32,768
+            // tokens' need: the start must take it (it once validated against the provisional context and refused).
+            const infernix::EnginePlan sized = infernix::Engine::plan(automatic);
+            const std::uint64_t context      = sized.max_context.value_or(0);
+            constexpr std::uint64_t kPatchBytesPerToken = 4U * 1536U * 2U;
+            std::cout << "RX-1053: sizing plan " << first.vram.kv_tokens << " KV tokens, headroom "
+                      << (automatic.vram_headroom_bytes.value_or(0) >> 20U) << " MiB, resolved context " << context
+                      << std::endl;
+            const std::uint64_t budget = context * kPatchBytesPerToken + (std::uint64_t{16} << 20U);
+            const bool squeezed = sized.fits && context != 0 && budget < 32768U * kPatchBytesPerToken;
+            if (squeezed) { automatic.media_live_bytes = static_cast<std::size_t>(budget); }
+            const infernix::EnginePlan resolved = infernix::Engine::plan(automatic);
+            if (squeezed && resolved.fits && resolved.max_context) {
+                // The start resolves its context from its own reading after the load (14,336 tokens where the plan
+                // read 14,297 here), so it is checked against the budget, not the plan's figure.
+                infernix::Engine engine = infernix::test::start_engine(automatic);
+                const std::uint64_t started = engine.options().max_context;
+                if (started >= 32768U || started * kPatchBytesPerToken > budget + (std::uint64_t{16} << 20U)) {
+                    std::cerr << "--max-context auto started at " << started << " tokens, outside the patch budget\n";
+                    return 1;
+                }
+            } else {
+                std::cout << "RX-1053 case skipped: no auto context here whose patch budget is below 32,768 tokens' need\n";
+            }
+        }
     } catch (const std::exception& error) {
         std::cerr << "real MoE Engine test failed: " << error.what() << '\n';
         return 1;

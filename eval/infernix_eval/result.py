@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,20 @@ def write_summary(
         "provenance": run_provenance(results),
         "results": [result.to_dict() for result in results],
     }
+    # summary.json is the authoritative terminal record; summary.md is a view of it, written after it and
+    # replaced atomically. A view that cannot be written is reported, never allowed to fail the run whose
+    # result is already published.
     _atomic_json(run_dir / "summary.json", payload)
+    try:
+        _write_markdown(run_dir, run_id, status, payload, results)
+    except OSError as exc:
+        logging.getLogger("infernix_eval").warning("summary.md was not updated: %s", exc)
+    return payload
+
+
+def _write_markdown(
+    run_dir: Path, run_id: str, status: str, payload: dict[str, Any], results: list[DatasetResult]
+) -> None:
     lines = [
         f"# Evaluation Summary: {run_id}",
         "",
@@ -79,8 +93,10 @@ def write_summary(
             f"{result.counts.failed} | {result.duration_seconds:.1f}s |"
         )
     lines.append("")
-    (run_dir / "summary.md").write_text("\n".join(lines), encoding="utf-8")
-    return payload
+    path = run_dir / "summary.md"
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    tmp.replace(path)
 
 
 def _cell(value: Any) -> str:

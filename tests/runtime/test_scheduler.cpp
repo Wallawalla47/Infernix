@@ -787,8 +787,52 @@ void test_decision_is_last_victim() {
 
 } // namespace
 
+// DR RX-1038: lanes one grouped prefill unit served together did not wait for each other, so that unit ages only the
+// other prefilling lanes. A decision still goes ahead of lanes that merely shared units, and a real waiter becomes
+// overdue once the group's work passes twice its remaining prompt.
+void test_grouped_prefill_ages_only_nonmembers() {
+    Scheduler scheduler;
+    Slots slots{};
+    slots[0]            = request(1, Request::Phase::Prefill);
+    slots[1]            = request(2, Request::Phase::Prefill);
+    slots[2]            = request(3, Request::Phase::Prefill);
+    slots[3]            = decision(4, Request::Phase::Prefill);
+    slots[0]->remaining = slots[1]->remaining = 40;
+    slots[2]->remaining                       = 100;
+    slots[3]->remaining                       = 1000;
+    const auto unit = [&] {
+        scheduler.prefill_executed(0, 4, slots, 16, false, 0b0011U);
+        scheduler.prefill_executed(1, 4, slots, 16, false, 0b0011U);
+    };
+    for (int i = 0; i < 6; ++i) { unit(); } // members: 0 waited; lane 2 waited 192 < 2 x 100
+    require(scheduler.next_prefill(slots, 4) == 3u,
+            "co-served lanes aged each other past their bound and went ahead of a decision");
+    unit(); // lane 2 has now waited 224 > 200
+    require(scheduler.next_prefill(slots, 4) == 2u, "a lane that really waited did not become overdue");
+}
+
+// DR RX-1303: a pressure turn opened by the owner's own shortage has no other request contending, so after its slice
+// with nothing paused the pressure ends; another request's shortage during the turn still rotates it.
+void test_own_shortage_does_not_contend() {
+    Scheduler scheduler;
+    auto a = request(1), b = request(2);
+    admit(scheduler, a);
+    admit(scheduler, b);
+    scheduler.require_progress(a->id);
+    scheduler.served(a->id, Scheduler::service_quantum_ns);
+    require(scheduler.advance_service(false, false) && !scheduler.progress_owner(),
+            "the owner's own shortage extended pressure to another request's turn");
+    scheduler.require_progress(a->id);
+    scheduler.require_progress(b->id); // another request contends
+    scheduler.served(a->id, Scheduler::service_quantum_ns);
+    require(scheduler.advance_service(false, false) && scheduler.progress_owner() == b->id,
+            "real contention no longer rotates the turn");
+}
+
 int main() {
     try {
+        test_grouped_prefill_ages_only_nonmembers();
+        test_own_shortage_does_not_contend();
         test_fifo_bypass_survives_pressure();
         test_scan_progress_and_waiter_barrier();
         test_scan_keeps_unexamined_candidates();

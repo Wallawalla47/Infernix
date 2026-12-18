@@ -52,8 +52,9 @@ ExpertStore::ExpertStore(const artifact::StreamSource& source, std::span<const a
         for (std::uint32_t e = 0; e < experts_; ++e) {
             const auto pieces = source.segments(banks[l], stride * e, stride);
             Record& record    = records_[static_cast<std::size_t>(l) * experts_ + e];
-            if (pieces.empty() || pieces.size() > 2) {
-                throw artifact::ArtifactError("streamed expert record spans more than two files");
+            if (pieces.empty() || pieces.size() > record.segments.size()) {
+                throw artifact::ArtifactError("streamed expert record spans more than " +
+                                              std::to_string(record.segments.size()) + " files");
             }
             for (const auto& piece : pieces) {
                 if (piece.offset % kAlignment != 0 || piece.bytes % kAlignment != 0) {

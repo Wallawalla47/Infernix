@@ -371,6 +371,48 @@ json aggregate_json(const ScoreAggregate& value) {
                 {"perplexity_overflow", overflow}};
 }
 
+// A file by name, size and modification time (a file replaced under its name is another model): the identity the
+// certify tool records for what it scored (RX-1258).
+json file_identity(const std::filesystem::path& file) {
+    std::error_code error;
+    const std::uintmax_t bytes = std::filesystem::file_size(file, error);
+    const auto modified        = std::filesystem::last_write_time(file, error);
+    return json{{"name", file.filename().string()},
+                {"bytes", error ? json(nullptr) : json(bytes)},
+                {"modified", error ? json(nullptr) : json(modified.time_since_epoch().count())}};
+}
+
+// The files the Engine opened for the artifact: its entry and every continuation file its directory declares.
+json artifact_files_json(const std::filesystem::path& artifact) {
+    json files = json::array();
+    try {
+        const infernix::artifact::Reader reader(artifact);
+        for (std::size_t file = 0; file < reader.directory().files.size(); ++file) {
+            files.push_back(file_identity(reader.file_path(file)));
+        }
+    } catch (const std::exception&) {
+        files = json::array({file_identity(artifact)});
+    }
+    return files;
+}
+
+// The n-gram volume the Engine read: --ngram-volume, else a Qwen4 artifact's own sidecar beside it
+// (models::qwen4::default_ngram_volume); null: none.
+json ngram_volume_json(const Options& options, const infernix::LoadSummary& load) {
+    std::filesystem::path volume;
+    if (options.ngram_volume) {
+        volume = *options.ngram_volume;
+    } else if (load.architecture.starts_with("Qwen4")) {
+        volume = options.artifact;
+        volume += ".ngram";
+    }
+    std::error_code error;
+    if (volume.empty() || !std::filesystem::is_regular_file(volume, error)) { return nullptr; }
+    json identity = file_identity(volume);
+    identity["path"] = std::filesystem::absolute(volume).lexically_normal().string();
+    return identity;
+}
+
 struct EvaluationStream {
     infernix::perplexity::CorpusStream source;
     std::vector<infernix::TokenId> tokens;
@@ -387,12 +429,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         const auto given = [](const char* role, const std::optional<std::filesystem::path>& path) {
             return infernix::perplexity::NamedPath{role, path.value_or(std::filesystem::path{})};
         };
-        std::vector<infernix::perplexity::NamedPath> outputs{given("--save-top-tokens", options.save_top_tokens),
-                                                             given("--save-tokens", options.save_tokens)};
-        // The files written through (<path>.tmp) and, in a named output directory, the report's own.
-        for (const std::optional<std::filesystem::path>* path : {&options.save_top_tokens, &options.save_tokens}) {
-            if (*path) { outputs.push_back({"a staging file of an output", path->value().string() + ".tmp"}); }
-        }
+        // The exports and the files written through (<path>.tmp) and, in a named output directory, the report's own.
+        std::vector<infernix::perplexity::NamedPath> outputs =
+            infernix::perplexity::export_files(options.save_top_tokens, options.save_tokens);
         if (options.output) {
             for (infernix::perplexity::NamedPath& file : infernix::perplexity::report_files(*options.output)) {
                 outputs.push_back(std::move(file));
@@ -462,10 +501,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                                  : infernix::perplexity::load_custom_text(*options.text);
     // No output may be a document of the corpus either (candidates DR-476): the documents are named by the manifest.
     {
-        std::vector<infernix::perplexity::NamedPath> outputs;
-        for (const auto* path : {&options.save_top_tokens, &options.save_tokens}) {
-            if (*path) { outputs.push_back({path == &options.save_tokens ? "--save-tokens" : "--save-top-tokens", **path}); }
-        }
+        // The staging files too (candidates RX-751): a document named like an export's `<path>.tmp` is truncated.
+        const std::vector<infernix::perplexity::NamedPath> outputs =
+            infernix::perplexity::export_files(options.save_top_tokens, options.save_tokens);
         const std::vector<infernix::perplexity::NamedPath> documents = infernix::perplexity::corpus_documents(corpus);
         infernix::perplexity::refuse_output_collisions(outputs, documents);
     }
@@ -497,10 +535,19 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                  infernix::product::format_pretty_duration(preflight_seconds));
 
     const std::filesystem::path output_directory = prepare_output_directory(options, load, corpus);
-    const infernix::perplexity::ReferenceHeader reference_header{.corpus_id = corpus.corpus_id,
-                                                                .mode      = corpus.mode,
-                                                                .context   = options.context,
-                                                                .stride    = options.stride};
+    // The model's vocabulary, which a top-token reference's ids are read under (RX-1255): only with a reference to
+    // write, compare or hand to the FP64 tool (--save-tokens), as it reads every token's spelling.
+    const std::string vocabulary =
+        options.save_top_tokens || options.kl_reference || options.save_tokens
+            ? infernix::perplexity::vocabulary_fingerprint(
+                  engine.model_metadata().vocab_size,
+                  [&](infernix::TokenId id) { return engine.detokenize_bytes(std::span<const infernix::TokenId>(&id, 1)); })
+            : std::string();
+    const infernix::perplexity::ReferenceHeader reference_header{.corpus_id  = corpus.corpus_id,
+                                                                .mode       = corpus.mode,
+                                                                .context    = options.context,
+                                                                .stride     = options.stride,
+                                                                .vocabulary = vocabulary};
     // --kl-reference is read and checked before --save-top-tokens is created (open_reference_files).
     infernix::perplexity::ReferenceFiles reference_files =
         infernix::perplexity::open_reference_files(options.save_top_tokens, options.kl_reference, reference_header);
@@ -701,6 +748,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                                                      {"mode", corpus.mode},
                                                      {"context", options.context},
                                                      {"stride", options.stride},
+                                                     {"vocabulary", vocabulary},
                                                      {"windows", std::move(saved_windows)}}
                                                     .dump());
     }
@@ -725,7 +773,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"architecture", load.architecture},
           {"name", load.model_name},
           {"prefill_signature", load.prefill_signature},
-          {"formats", load.weight_formats}}},
+          {"formats", load.weight_formats},
+          {"files", artifact_files_json(options.artifact)},
+          {"ngram_volume", ngram_volume_json(options, load)}}},
         {"corpus",
          {{"id", corpus.corpus_id},
           {"mode", corpus.mode},
@@ -747,7 +797,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"loop_adapter", load.loop_adapter.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.loop_adapter)},
           {"ablate_sidecar",
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
-          {"q8_weights", options.q8_weights},
+          {"q8_weights", engine.options().q8_weights}, // resolved: --a8-activations implies it (Inkling 2)
+          {"q8_weights_requested", options.q8_weights},
           // The loop evaluation settings (they change the score): the Engine's resolved values.
           {"loop_passes", engine.options().loop_passes},
           {"loop_default_passes", engine.options().loop_default_passes},

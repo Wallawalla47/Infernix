@@ -5,6 +5,7 @@ resource, and the drafting resources (the MTP's proposal head over a tekken rank
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from math import prod
@@ -69,8 +70,13 @@ def _checkpoint(root: Path, *, scale=None, pattern=PATTERN) -> dict:
     index = {"metadata": {}, "weight_map": {name: shard for name in tensors}}
     (root / "consolidated.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
     (root / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    # 8 specials (rank 3 unnamed: the engine spells it <SPECIAL_3>), then 56 single-byte ordinary tokens.
+    specials = [{"rank": r, "token_str": name, "is_control": True}
+                for r, name in enumerate(["<unk>", "<s>", "</s>", None, "[INST]", "[/INST]", "[THINK]", "[/THINK]"])
+                if name is not None]
+    vocab = [{"rank": r, "token_bytes": base64.b64encode(bytes([r])).decode(), "token_str": None} for r in range(56)]
     tekken = {"config": {"pattern": "", "default_vocab_size": 64, "default_num_special_tokens": 8, "version": "v15"},
-              "vocab": [], "special_tokens": []}
+              "vocab": vocab, "special_tokens": specials}
     (root / "tekken.json").write_text(json.dumps(tekken), encoding="utf-8")
     return tensors
 
@@ -264,12 +270,35 @@ def _object(artifact: Artifact, name: str):
     return artifact.object(artifact.directory.bindings[name]["object"])
 
 
+def _tekken_ranking(tmp_path: Path, counts, *, change: str | None = None) -> Path:
+    """PREFIX.counts.i64 with its manifest bound to the source's tekken.json (bind_ranking), or to a tekken.json that
+    differs in one special token's name ("special") or swaps two ordinary tokens' bytes ("ordinary")."""
+    from tools.freq_corpus.bind_ranking import bind
+
+    tekken = tmp_path / "source" / "tekken.json"
+    if change is not None:
+        other = json.loads(tekken.read_text(encoding="utf-8"))
+        if change == "special":
+            other["special_tokens"][-1]["token_str"] = "<renamed>"
+        else:
+            vocab = other["vocab"]
+            vocab[10]["token_bytes"], vocab[11]["token_bytes"] = vocab[11]["token_bytes"], vocab[10]["token_bytes"]
+        tekken = tmp_path / "other" / "tekken.json"
+        tekken.parent.mkdir()
+        tekken.write_text(json.dumps(other), encoding="utf-8")
+    ranking = tmp_path / "ranking.counts.i64"
+    np.array([counts], dtype="<i8").tofile(ranking)
+    manifest = tmp_path / "ranking.manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    bind(manifest, tekken)
+    return ranking
+
+
 def test_the_proposal_head_and_the_screens_convert(tmp_path):
     _checkpoint(tmp_path / "source")
     # Token t counts (37 t) mod 64 (a permutation, so no ties): the shortlist is not the ids' order.
     counts = [(37 * t) % 64 for t in range(64)]
-    ranking = tmp_path / "ranking.i64"
-    np.array([counts], dtype="<i8").tofile(ranking)
+    ranking = _tekken_ranking(tmp_path, counts)
     out = tmp_path / "tiny.infernix"
     main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,mtp", "--proposal",
           "--proposal-rows", "16", "--ranking", str(ranking), "--screen-heads", "--out", str(out), "--device", "cpu"])
@@ -293,16 +322,20 @@ def test_the_proposal_head_and_the_screens_convert(tmp_path):
 
 
 @pytest.mark.parametrize(("components", "ranking", "message"), [
-    ("text", True, "MTP drafter"),
-    ("text,mtp", False, "tekken vocabulary"),
+    ("text", "bound", "MTP drafter"),
+    # The default ranking counts Qwen's vocabulary; another tekken vocabulary differs in one special token's name or
+    # in the order of two ordinary tokens.
+    ("text,mtp", "default", "another vocabulary"),
+    ("text,mtp", "special", "another vocabulary"),
+    ("text,mtp", "ordinary", "another vocabulary"),
 ])
-def test_a_proposal_without_its_drafter_or_with_qwens_ranking_is_refused(tmp_path, components, ranking, message):
+def test_a_proposal_without_its_drafter_or_with_another_vocabularys_ranking_is_refused(tmp_path, components, ranking,
+                                                                                     message):
     _checkpoint(tmp_path / "source")
     args = ["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", components,
             "--proposal", "--out", str(tmp_path / "x.infernix"), "--device", "cpu"]
-    if ranking:
-        path = tmp_path / "ranking.i64"
-        np.arange(64, dtype="<i8").tofile(path)
+    if ranking != "default":
+        path = _tekken_ranking(tmp_path, range(64), change=None if ranking == "bound" else ranking)
         args += ["--ranking", str(path)]
     with pytest.raises(ValueError, match=message):
         main(args)

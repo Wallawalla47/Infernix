@@ -35,7 +35,32 @@ struct ReferenceHeader {
     std::uint32_t context = 0;
     std::uint32_t stride  = 0;
     std::uint32_t top_k   = kReferenceTopTokens;
+    // vocabulary_fingerprint() of the scoring model's vocabulary (version 2, RX-1255): the stored top ids and the input
+    // fingerprints mean the same tokens only under the same vocabulary, which the input hash alone does not show (a
+    // tokenizer with the corpus's tokens at the same ids but other spellings elsewhere would compare other tokens).
+    std::string vocabulary;
 };
+
+// The fingerprint of a vocabulary of `size` token ids: FNV-1a 64 over each id's spelling as `spell(id)` gives its bytes
+// (Engine::detokenize_bytes of that one id), each preceded by its length (four little-endian bytes), as 16 hex digits.
+template <class Spell>
+[[nodiscard]] std::string vocabulary_fingerprint(std::uint64_t size, Spell&& spell) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto mix     = [&](unsigned char byte) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    };
+    for (std::uint64_t id = 0; id < size; ++id) {
+        const std::string bytes = spell(static_cast<TokenId>(id));
+        const auto length       = static_cast<std::uint32_t>(bytes.size());
+        for (int shift = 0; shift < 32; shift += 8) { mix(static_cast<unsigned char>(length >> shift)); }
+        for (const char c : bytes) { mix(static_cast<unsigned char>(c)); }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i, hash >>= 4) { out[static_cast<std::size_t>(i)] = kHex[hash & 0xF]; }
+    return out;
+}
 
 // One scored window: its stream, target range and input fingerprint, then per scored position
 // the target token's log-probability and the top_k most probable tokens, most probable first.
@@ -90,7 +115,8 @@ public:
     // marker throws if any byte follows it. Every row is checked
     // before it is returned: a finite target log-probability, finite top scores most probable first (equal scores
     // kept in their stored order), and distinct non-negative ids; a bad row throws naming the file, window and
-    // position (candidates RX-74). Token ids are not checked against a vocabulary, which the file does not record.
+    // position (candidates RX-74). The ids are the vocabulary's whose fingerprint the header records (version 2); a
+    // version-1 reference, which records none, is refused: it is regenerated (RX-1255).
     [[nodiscard]] std::optional<ReferenceWindow> try_next();
     // Throws unless every window has been read and the end marker is the end of the file (a missing marker, more
     // windows and trailing bytes are told apart). A caller that stops early on purpose does not call it.

@@ -42,6 +42,11 @@ public:
     [[nodiscard]] const std::optional<VisionOverlayLayout>& vision_overlay_layout() const;
     [[nodiscard]] const artifact::ParameterReference& parameter(WeightId id) const;
     [[nodiscard]] std::span<const WeightUse> uses(WeightId id) const;
+    // Every bound weight (parameter() and uses() take the ids [0, weight_count())), and the stored geometry of the
+    // parent each part of a weight lies in, from the artifact's directory: what the Model's views read after
+    // materialization, known before anything is uploaded (fast_path_configuration(LoadPlan)). Empty for an unbound id.
+    [[nodiscard]] std::size_t weight_count() const;
+    [[nodiscard]] std::vector<WeightGeometry> stored_geometries(WeightId id) const;
 
 private:
     struct Impl;

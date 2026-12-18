@@ -3,6 +3,7 @@
 #include "parser.h"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,7 @@ class parser {
     struct macro_use {
         bool varargs = false;
         bool kwargs  = false;
+        bool caller  = false;
     };
     std::vector<macro_use> macro_uses_;
 
@@ -238,14 +240,20 @@ private:
             }
 
         } else if (name == "with") {
-            std::vector<std::string> names;
+            // each target is a name or a (nested) tuple of names: {% with a, (b, c) = x, y %}
+            statements targets;
             statements values;
+            const std::function<bool(const statement_ptr&)> names_only =
+                [&names_only](const statement_ptr& target) {
+                    if (dynamic_cast<const identifier*>(target.get())) return true;
+                    const auto* tuple = dynamic_cast<const tuple_literal*>(target.get());
+                    return tuple && std::all_of(tuple->val.begin(), tuple->val.end(), names_only);
+                };
             while (!is(token::close_statement)) {
-                const auto target = parse_primary_expression();
-                const auto* id    = dynamic_cast<const identifier*>(target.get());
-                if (!id) throw std::runtime_error("Expected a name in with");
+                auto target = parse_assign_target();
+                if (!names_only(target)) throw std::runtime_error("Expected a name in with");
                 expect(token::equals, "Expected = in with");
-                names.push_back(id->val);
+                targets.push_back(std::move(target));
                 values.push_back(parse_expression());
                 if (is(token::comma)) ++current;
             }
@@ -255,7 +263,7 @@ private:
             expect(token::open_statement, "Expected {%");
             expect_identifier("endwith");
             expect(token::close_statement, "Expected %}");
-            result = mk_stmt<with_statement>(start_pos, std::move(names), std::move(values),
+            result = mk_stmt<with_statement>(start_pos, std::move(targets), std::move(values),
                                              std::move(body));
 
         } else if (name == "generation" || name == "endgeneration") {
@@ -356,6 +364,7 @@ private:
                                               std::move(body));
         macro->uses_varargs = uses.varargs;
         macro->uses_kwargs  = uses.kwargs;
+        macro->uses_caller  = uses.caller;
         return macro;
     }
 
@@ -712,6 +721,7 @@ private:
             if (!macro_uses_.empty()) {
                 if (t.value == "varargs") macro_uses_.back().varargs = true;
                 if (t.value == "kwargs") macro_uses_.back().kwargs = true;
+                if (t.value == "caller") macro_uses_.back().caller = true;
             }
             return mk_stmt<identifier>(start_pos, t.value);
         case token::open_paren: {

@@ -14,6 +14,7 @@
 //   returns its error (candidates RX-319).
 
 #include "artifact/reader.h"
+#include "runtime/engine/instance_common.h"
 #include "runtime/engine/model_shelf.h"
 
 #include <atomic>
@@ -120,6 +121,24 @@ int main(int argc, char** argv) {
             if (failures == 0) { std::cout << "model shelf: lease gate and allocation-free give-back hold\n"; }
             return failures == 0 ? 0 : 1;
         }
+        if (argc == 4 && std::string_view(argv[1]) == "--cwd-read") {
+            // DR RX-935: a reader opened by a relative path reads a continuation part after the working directory
+            // changed (argv[2] names the entry relative to the current directory, argv[3] the directory to move to).
+            const infernix::artifact::Reader reader(argv[2]);
+            std::filesystem::current_path(argv[3]);
+            const auto bytes = reader.read_range(0, reader.directory().payload_bytes);
+            std::cout << "read " << bytes.size() << '\n';
+            return bytes.size() == reader.directory().payload_bytes ? 0 : 1;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--beside") {
+            // DR RX-1160: the artifacts the companion search offers beside argv[2] (it accepts every directory here).
+            for (const auto& path : infernix::runtime::artifacts_beside(argv[2], [](const infernix::artifact::Directory&) {
+                     return true;
+                 })) {
+                std::cout << path.filename().string() << '\n';
+            }
+            return 0;
+        }
         if (argc < 3 || std::string_view(argv[1]) != "--key") {
             std::cerr << "usage: infernix_model_shelf_test --key PRIMARY [COMPANION] [--lora PATH --lora-weights W "
                          "--lora-config C] | --self (run by model_shelf_interop.py)\n";
@@ -155,6 +174,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             std::cout << '\n';
         }
+        std::cout << "draft_model " << key.load.draft_model.string() << '\n'; // DR RX-1158: spelling-independent
         std::cout << "lora_config_sha256 " << key.lora_config_sha256 << '\n';
         return 0;
     } catch (const std::exception& error) {

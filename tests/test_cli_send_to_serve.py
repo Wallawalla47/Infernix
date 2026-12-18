@@ -135,6 +135,84 @@ def test_a_standard_file_uri_with_an_encoded_name_is_read(tmp_path: Path) -> Non
     assert sent["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
 
 
+@pytest.mark.parametrize("part", [
+    {"type": "image", "text": "caption"},
+    {"type": "text", "image": "p.png"},
+    {"type": "video_url", "image_url": "p.png"},
+    {"type": "audio", "text": "x"},
+    {"type": ["text"], "text": "x"},
+])
+def test_a_part_whose_type_contradicts_its_fields_is_refused(tmp_path: Path, part: dict) -> None:
+    (tmp_path / "p.png").write_bytes(PNG)
+    result = dry_run(tmp_path, [{"role": "user", "content": [part]}])
+    assert result.returncode == 2, result.stderr.decode()
+    assert "Traceback" not in result.stderr.decode()
+
+
+def test_a_generated_tool_call_id_never_repeats_an_explicit_one(tmp_path: Path) -> None:
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"name": "a", "arguments": {}},                      # no id: positional call_1_0
+            {"id": "call_1_0", "name": "b", "arguments": {}}]},  # explicit id equal to that
+        {"role": "assistant", "content": "", "tool_calls": [{"name": "c", "arguments": {}}]},
+    ]
+    sent = request(dry_run(tmp_path, messages))["messages"]
+    ids = [call["id"] for message in sent[1:] for call in message["tool_calls"]]
+    assert len(ids) == len(set(ids)) == 3
+    assert sent[1]["tool_calls"][1]["id"] == "call_1_0"  # the explicit one is kept
+
+
+def test_an_explicit_tool_call_id_repeated_in_one_message_is_refused(tmp_path: Path) -> None:
+    calls = [{"id": "x", "name": "a", "arguments": {}}, {"id": "x", "name": "b", "arguments": {}}]
+    result = dry_run(tmp_path, [{"role": "assistant", "content": "", "tool_calls": calls}])
+    assert result.returncode == 2 and "repeats tool call id" in result.stderr.decode()
+
+
+def test_a_messages_file_that_is_not_utf8_is_an_input_error(tmp_path: Path) -> None:
+    result = dry_run(tmp_path, None, raw=b'[{"role": "user", "content": "\xff\xfe"}]')
+    assert result.returncode == 2
+    assert "not valid UTF-8" in result.stderr.decode() and "Traceback" not in result.stderr.decode()
+
+
+def test_a_json_response_that_is_not_a_chat_completion_is_not_published(tmp_path: Path, monkeypatch) -> None:
+    messages = tmp_path / "messages.json"
+    messages.write_text(json.dumps([{"role": "user", "content": "hi"}]), encoding="utf-8")
+    output = tmp_path / "out.json"
+    output.write_text("earlier", encoding="utf-8")
+
+    class Http:
+        error, status, body = None, 200, b'{"object": "list", "data": []}'
+
+    class Result:
+        http, error_message = Http(), None
+
+    class Client:
+        def __init__(self, *args): pass
+        def prepare(self, request): return self
+        def execute(self): return Result()
+
+    monkeypatch.setattr(send, "InfernixServeClient", Client)
+    monkeypatch.setattr(sys, "argv", ["send_to_serve", str(messages), "--model", "m", "--output", str(output)])
+    assert send.main() == 1
+    assert output.read_text(encoding="utf-8") == "earlier"
+    Http.body = b'{"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]}'
+    assert send.main() == 0
+    assert "choices" in output.read_text(encoding="utf-8")
+
+
+def test_file_uri_spellings_naming_this_machine_are_read(tmp_path: Path) -> None:
+    # RX-919: `file:` is a case-insensitive scheme, `localhost` a case-insensitive authority, and `file:/path` the
+    # same file as `file:///path`, as the native CLI reads them.
+    (tmp_path / "p.png").write_bytes(PNG)
+    uri = (tmp_path / "p.png").resolve().as_uri()  # file:///C:/.../p.png
+    assert uri.startswith("file:///")
+    for spelling in (uri.replace("file:///", "FILE:///", 1), uri.replace("file:///", "file://LOCALHOST/", 1),
+                     uri.replace("file:///", "file:/", 1)):
+        sent = request(dry_run(tmp_path, [{"role": "user", "content": [{"image": spelling}]}]))
+        assert sent["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,"), spelling
+
+
 def test_a_file_uri_naming_another_host_is_refused(tmp_path: Path) -> None:
     result = dry_run(tmp_path, [{"role": "user", "content": [{"image": "file://otherhost/x.png"}]}])
     assert result.returncode == 2 and "must name this machine" in result.stderr.decode()

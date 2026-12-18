@@ -70,7 +70,14 @@ public:
         continuation_ = continuation;
         runs_         = 0;
         continuations_ = 0;
+        hold_          = false;
+        finished_      = 0;
     }
+
+    // The next request's generation ends only once its client has left (or after 5 s), then still answers normally:
+    // the Engine committed an outcome before the stream's sink noticed the disconnect.
+    void hold_until_client_leaves() { hold_ = true; }
+    [[nodiscard]] int finished_runs() const { return finished_.load(); }
 
     [[nodiscard]] int runs() const { return runs_.load(); }
     [[nodiscard]] int continuations() const { return continuations_.load(); }
@@ -90,6 +97,9 @@ public:
         }
         PreparedRequest prepared;
         prepared.prompt_tokens = 8;
+        // A continuation resolves other sampling than the first generation did (a rendered reasoning mode can
+        // change a preset): the Response's reported sampling is still the first generation's (RX-1217).
+        prepared.sampling.temperature = 0.25F;
         return prepared;
     }
 
@@ -101,21 +111,28 @@ public:
                 start.prompt.prompt_tokens = static_cast<std::uint32_t>(prepared.prompt_tokens);
                 sink->on_start(start);
             }
-            if (sink->on_reasoning && !outcome.reasoning.empty()) { sink->on_reasoning(outcome.reasoning); }
-            if (sink->on_content && !outcome.text.empty()) { sink->on_content(outcome.text); }
+            // (A held generation writes nothing more once the stream is open: its client leaves on the first bytes.)
+            if (!hold_ && sink->on_reasoning && !outcome.reasoning.empty()) { sink->on_reasoning(outcome.reasoning); }
+            if (!hold_ && sink->on_content && !outcome.text.empty()) { sink->on_content(outcome.text); }
             for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
-                if (sink->on_tool_call) {
+                if (!hold_ && sink->on_tool_call) {
                     sink->on_tool_call(infernix::ToolCallDelta{.index     = static_cast<std::uint32_t>(index),
                                                                .name      = outcome.tool_calls[index].name,
                                                                .arguments = outcome.tool_calls[index].arguments_json,
                                                                .complete  = true});
                 }
             }
+            for (int waited = 0; hold_ && waited < 500 && !(sink->is_cancelled && sink->is_cancelled()); ++waited) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
+        ++finished_;
         return outcome;
     }
 
 private:
+    std::atomic<bool> hold_{false};
+    mutable std::atomic<int> finished_{0};
     std::function<GenerationOutcome(int)> outcome_;
     Continuation continuation_ = Continuation::Prepare;
     mutable std::atomic<int> runs_{0};
@@ -211,6 +228,28 @@ int check_cancelled_stream(ScriptedBackend& backend, const test::LoopbackServer&
     return check(backend.runs() == 1 && backend.continuations() == 0 && !streamed && !frames.empty() &&
                      text.find(result) == std::string::npos && !ended,
                  api + ": a streamed cancelled generation holding a search " + text.substr(0, 400));
+}
+
+// RX-1384: a streamed client that leaves after the Engine committed a normal outcome holding a search: the server
+// runs no lookup for it and prepares no continuation.
+int check_client_left_before_search(ScriptedBackend& backend, const test::LoopbackServer& server, const char* path,
+                                    Json body, const infernix::GeneratedToolCall& search, const std::string& api) {
+    backend.script([search](int n) { return n == 0 ? generation({search}) : generation({}, "late"); });
+    backend.hold_until_client_leaves();
+    body["stream"] = true;
+    httplib::Client client("127.0.0.1", server.port());
+    client.set_read_timeout(std::chrono::seconds(30));
+    // The client takes the first bytes of the stream and goes.
+    (void)client.Post(path, httplib::Headers{}, body.dump(), "application/json",
+                      [](const char*, std::size_t) { return false; });
+    for (int waited = 0; backend.finished_runs() == 0 && waited < 700; ++waited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    return check(backend.finished_runs() == 1 && backend.continuations() == 0 && backend.runs() == 1,
+                 api + ": a search ran for a client that had left (finished " + std::to_string(backend.finished_runs()) +
+                     ", runs " + std::to_string(backend.runs()) +
+                     ", continuations " + std::to_string(backend.continuations()) + ")");
 }
 
 // ---- Anthropic Messages ---------------------------------------------------------------------------
@@ -374,6 +413,8 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
                       "anthropic: a cancelled generation holding a search " + answer.dump());
     failures += check_cancelled_stream(backend, server, "/v1/messages", anthropic_body(), kAnthropicSearch, "anthropic",
                                        {"message_stop", "error"}, "tool_search_tool_result");
+    failures += check_client_left_before_search(backend, server, "/v1/messages", anthropic_body(), kAnthropicSearch,
+                                                "anthropic");
 
     // Streamed: the search's round is sent as it completes, then the answer; the stream ends with message_stop.
     backend.script([](int n) { return n == 0 ? generation({kAnthropicSearch}) : generation({}, "Sunny."); });
@@ -437,6 +478,8 @@ int test_responses(ScriptedBackend& backend, const test::LoopbackServer& server)
                           count(items, "tool_search_call") == 1 && count(items, "tool_search_output") == 1 &&
                           !items.empty() && items.back() == "message",
                       "responses: a search followed by an answer " + answer.dump());
+    failures += check(answer.contains("temperature") && answer["temperature"].get<double>() == 0.0,
+                      "responses: an aggregate Response reported a continuation's sampling " + answer.dump());
 
     backend.script([](int) { return generation({kResponsesSearch, kResponsesClient}); });
     answer = request("search_and_client", responses_body());
@@ -501,6 +544,8 @@ int test_responses(ScriptedBackend& backend, const test::LoopbackServer& server)
     failures += check_cancelled_stream(backend, server, "/v1/responses", responses_body(), kResponsesSearch, "responses",
                                        {"response.completed", "response.failed", "response.incomplete"},
                                        "tool_search_output");
+    failures += check_client_left_before_search(backend, server, "/v1/responses", responses_body(), kResponsesSearch,
+                                                "responses");
 
     backend.script([](int n) { return n == 0 ? generation({kResponsesSearch}) : generation({}, "Two orders."); });
     Json body      = responses_body();

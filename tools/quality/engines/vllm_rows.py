@@ -75,7 +75,17 @@ def engine_kwargs(args) -> dict:
     return kwargs
 
 
+def require_in_process(environ) -> None:
+    """The hooks below change this process's Python objects: a vLLM engine running in a separate process would
+    generate without them (or fail to serialize them), so a caller's explicit multiprocessing setting is refused."""
+    if environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "0") != "0":
+        raise SystemExit("VLLM_ENABLE_V1_MULTIPROCESSING is set to "
+                         f"{environ['VLLM_ENABLE_V1_MULTIPROCESSING']!r}: the logits hook needs the engine in this "
+                         "process (unset it or set it to 0)")
+
+
 def main(argv: list[str] | None = None) -> int:
+    require_in_process(os.environ)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", required=True)
     parser.add_argument("--model", required=True)

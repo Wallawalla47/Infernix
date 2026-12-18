@@ -14,6 +14,12 @@ struct ContextResourceUsage {
     friend bool operator==(ContextResourceUsage, ContextResourceUsage) noexcept = default;
 };
 
+// How Program::reserve_units finds the pages a unit needs. Reclaim (the default): it may evict cached blocks, grow the
+// KV pool and wait for in-flight transfers to land, as a resident's own unit does. FreeOnly: only the pages free now; a
+// shortage is reported with nothing evicted, grown or awaited. A prefill companion (engine-architecture "Prefill
+// order") reserves FreeOnly, so a join never costs the primary's cache or time (RX-1218).
+enum class ReserveMode : std::uint8_t { Reclaim, FreeOnly };
+
 struct ResourceReservation {
     bool reserved = false;
     ContextResourceUsage shortage;

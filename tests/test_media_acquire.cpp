@@ -88,6 +88,26 @@ void test_data_uris() {
           "a data URI past the decoded byte limit was accepted");
 }
 
+// RX-760: the decoding passes over a large inline payload poll the request's cancellation as they go, so a client
+// that left stops the work within about a mebibyte of it rather than after the whole decode.
+void test_inline_cancellation() {
+    const std::string payload(std::size_t{12} << 20, 'A');
+    int polls = 0;
+    media::Policy policy;
+    policy.is_cancelled = [&polls] { return ++polls > 3; };
+    check(acquired(data("data:image/png;base64," + payload), policy).find("cancelled") != std::string::npos,
+          "a cancelled large inline payload was decoded to its end");
+    // The cancel came after three polls, long before the 12 MiB were all passed over (the old code polled once
+    // before and once after each stage, so it ran every pass to completion first).
+    check(polls == 4, "the large payload's decode did not stop at the first poll that cancelled");
+    polls = 0;
+    media::Policy waiting;
+    waiting.is_cancelled = [&polls] { ++polls; return false; };
+    check(acquired(data("data:image/png;base64," + payload), waiting).size() == (payload.size() / 4) * 3,
+          "a large inline payload that is not cancelled was not decoded whole");
+    check(polls >= 20, "the decode of a large inline payload did not poll as it went");
+}
+
 void test_paths() {
     const fs::path root = fs::temp_directory_path() /
                           ("infernix-media-acquire-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -206,6 +226,7 @@ void test_http_failover() {
 
 int main() {
     test_data_uris();
+    test_inline_cancellation();
     test_paths();
     test_http();
     test_http_failover();

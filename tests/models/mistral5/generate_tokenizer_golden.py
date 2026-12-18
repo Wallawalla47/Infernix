@@ -1,8 +1,9 @@
 """Golden token ids for the Mistral 5 tokenizer differential test (text/tokenizer.cpp's Tekken pipeline).
 
 Encodes a corpus with mistral-common's Tekkenizer (no BOS or EOS, as the chat encoder's text runs are encoded) from
-the checkpoint's tekken.json and writes the corpus, its ids and the tekken.json SHA-256 they belong to. The C++ test
-(test_tokenizer_golden_real.cpp) loads the same tekken.json.
+the checkpoint's tekken.json and writes the corpus, its ids, the vocabulary fingerprint of mistral-common's spelling
+of every id and the tekken.json SHA-256 they belong to. The C++ test (test_tokenizer_golden_real.cpp) loads the same
+tekken.json.
 
 The corpus is the shared one (tests/text/tokenizer_corpus.py) plus what tekken's Split pattern distinguishes: number
 runs grouped in threes from the right (every length to 13, other number classes, separators), the letter-run case
@@ -31,6 +32,7 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY / "tests" / "text"))
 
 import mistral_common  # noqa: E402
+from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy  # noqa: E402
 from mistral_common.tokens.tokenizers.tekken import Tekkenizer  # noqa: E402
 
 from tokenizer_corpus import corpus  # noqa: E402
@@ -111,6 +113,18 @@ def sweep(pieces: list[bytes]) -> list[str]:
     return list(dict.fromkeys(text for text in out if text))
 
 
+def vocabulary_fingerprint(tokenizer: Tekkenizer) -> str:
+    """apps/perplexity vocabulary_fingerprint over mistral-common's spelling of every id (a special token by its name):
+    FNV-1a 64 over each id's bytes, each preceded by its length (u32 little-endian), as 16 hex digits. A token ranking
+    binds to the vocabulary by it (tools/freq_corpus/bind_ranking.py)."""
+    value = 14695981039346656037
+    for token_id in range(tokenizer.n_words):
+        data = tokenizer.id_to_byte_piece(token_id, SpecialTokenPolicy.KEEP)
+        for byte in len(data).to_bytes(4, "little") + data:
+            value = ((value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--sweep", action="store_true")
@@ -127,6 +141,7 @@ def main() -> int:
         "tekken_json_bytes": len(payload),
         "tekken_json_sha256": hashlib.sha256(payload).hexdigest(),
         "mistral_common_version": mistral_common.__version__,
+        "vocabulary_fingerprint": vocabulary_fingerprint(tokenizer),
         "cases": cases,
     }
     # One case per line, so a regenerated file diffs by case; nothing is written before every case is encoded.

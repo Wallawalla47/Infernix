@@ -15,6 +15,7 @@ set(infernix_op_tests
   layer_norm
   embedding
   argmax
+  logits_validity
   gdn_gating
   gdn_gating_proj
   rope
@@ -51,6 +52,7 @@ set(infernix_op_family_causal_conv1d_silu recurrent)
 set(infernix_op_family_layer_norm elementwise)
 set(infernix_op_family_embedding elementwise)
 set(infernix_op_family_argmax sampling)
+set(infernix_op_family_logits_validity sampling)
 set(infernix_op_family_gdn_gating recurrent)
 set(infernix_op_family_gdn_gating_proj recurrent)
 set(infernix_op_family_rope elementwise)

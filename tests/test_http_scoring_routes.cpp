@@ -127,6 +127,7 @@ public:
                             infernix::GenerationObservationOptions observation,
                             std::function<bool()> cancelled) const override {
         question_deadlines.push_back(request.pending_deadline);
+        first_token_observed.push_back(static_cast<bool>(observation.first_token));
         for (const ChatTurn& turn : request.messages) {
             for (const ContentPart& part : turn.content) {
                 if (part.kind == ContentKind::Image) { images.push_back(part.source); }
@@ -135,8 +136,13 @@ public:
         return LoopbackBackend::prepare(request, mode, std::move(observation), std::move(cancelled));
     }
 
-    GenerationOutcome run(PreparedRequest&, const StreamSink*, std::function<bool()>) override { return {}; }
+    GenerationOutcome run(PreparedRequest&, const StreamSink*, std::function<bool()>) override {
+        std::this_thread::sleep_for(run_delay);
+        return {};
+    }
 
+    std::chrono::milliseconds run_delay{0};
+    mutable std::vector<bool> first_token_observed;
     mutable int resolutions = 0;
     mutable std::vector<infernix::product::media_acquire::Source> images;
     mutable std::chrono::steady_clock::time_point evidence_deadline{};
@@ -184,6 +190,13 @@ void test_scoring_server() {
               "/v1/messages answers an Anthropic error naming --causal-scoring");
     }
     check(backend.generations == 0, "a scoring server ran no generation");
+    {
+        // RX-1178: no generation lanes to report, so no fabricated idle slots.
+        httplib::Client client("127.0.0.1", server.port());
+        const httplib::Result slots = client.Get("/slots");
+        check(slots && slots->status == 501 && slots->body.find("slots_not_supported") != std::string::npos,
+              "a scoring server's /slots did not refuse");
+    }
 
     const httplib::Result scored = server.post("/v1/score", score_body());
     const Json answer            = body_of(scored);
@@ -223,6 +236,7 @@ void test_scoring_server() {
 
 void test_decide_reads_evidence_once() {
     EvidenceBackend backend;
+    backend.run_delay = std::chrono::milliseconds(60);
     const LoopbackServer server(backend);
     Json body;
     body["model"] = kModel;
@@ -244,12 +258,21 @@ void test_decide_reads_evidence_once() {
                source.value == "http://127.0.0.1:9/image.png";
     }
     check(same, "the questions did not all carry the one read of the image URL");
-    // DR-665: the evidence reads and every question's pending wait share the decision's one deadline.
-    bool one_deadline = backend.question_deadlines.size() == 3 && backend.evidence_deadline != std::chrono::steady_clock::time_point{};
-    for (const auto& deadline : backend.question_deadlines) {
-        one_deadline = one_deadline && deadline == backend.evidence_deadline;
-    }
-    check(one_deadline, "the decision's questions did not share its evidence deadline");
+    // DR-665: the evidence reads and the first question's pending wait share the decision's deadline.
+    check(backend.question_deadlines.size() == 3 && backend.evidence_deadline != std::chrono::steady_clock::time_point{} &&
+              backend.question_deadlines[0] == backend.evidence_deadline,
+          "the decision's first question did not share its evidence deadline");
+    // RX-731: a later question waited for its siblings' execution in this server, not in the Engine's queue; its
+    // pending window starts with its wave (the one lane runs the questions one wave each).
+    check(backend.question_deadlines.size() == 3 && backend.question_deadlines[0] && backend.question_deadlines[1] &&
+              backend.question_deadlines[2] &&
+              *backend.question_deadlines[1] >= *backend.question_deadlines[0] + backend.run_delay &&
+              *backend.question_deadlines[2] >= *backend.question_deadlines[1] + backend.run_delay,
+          "a later question's pending deadline did not start after the earlier questions ran");
+    // RX-866: every question reports its first committed token to the TTFT histogram.
+    check(backend.first_token_observed.size() == 3 && backend.first_token_observed[0] && backend.first_token_observed[1] &&
+              backend.first_token_observed[2],
+          "a decision's questions did not install the first-token observer");
 }
 
 // RX-57's selection: the media parts whose sources name something are read, once each; a text part (whose source is

@@ -93,6 +93,24 @@ def test_store_reads_stored_rows(tmp_path):
         assert np.array_equal(store.plain("f"), np.arange(10, dtype=np.float64))
 
 
+def test_a_tiny_norm_scale_cannot_become_a_zero_scale_through_its_offset(tmp_path):
+    """RX-759: 2^-60 - 1 rounds to -1 in binary64 (BF16 exact), and the runtime's offset + 1 would give 0."""
+    from tools.convert.sources.gguf_logical import plain
+
+    path = tmp_path / "norm.gguf"
+    writer = gguf.GGUFWriter(str(path), "test")
+    writer.add_tensor("ok", np.array([1.0, 1.5, 0.5, 2.0], dtype=np.float32))
+    writer.add_tensor("tiny", np.array([1.0, 2.0**-60], dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with GgufStore([path]) as store:
+        assert plain(store, "ok", (4,), minus_one=True).values().tolist() == [0.0, 0.5, -0.5, 1.0]
+        with pytest.raises(ValueError, match="too small"):
+            plain(store, "tiny", (2,), minus_one=True).values()
+
+
 def test_plain_source_shape_must_match_up_to_unit_dimensions(tmp_path):
     from tools.convert.sources.gguf_logical import plain
 
@@ -284,7 +302,7 @@ def test_tiles16_layout_is_a_block_permutation():
         ggml_tiles16_geometry("ggml_iq4_nl", (16, 256))
 
 
-_VISION = {"depth": 1, "hidden_size": 8, "intermediate_size": 12, "num_heads": 2, "patch_size": 2,
+_VISION = {"depth": 1, "hidden_size": 1152, "intermediate_size": 12, "num_heads": 16, "patch_size": 2,
            "temporal_patch_size": 2, "spatial_merge_size": 2, "num_position_embeddings": 4}
 
 
@@ -348,8 +366,8 @@ def test_mmproj_vision_tower_is_exact(tmp_path):
         source = vision_source(mmproj, _VISION)
         qkv = source.read_flat("model.visual.blocks.0.attn.qkv.weight")
         assert torch.equal(qkv, torch.from_numpy(tensors["v.blk.0.attn_qkv.weight"]).reshape(-1))
-        assert source.describe("model.visual.blocks.0.attn.qkv.weight").shape == (24, 8)
-        kernel = source.read_flat("model.visual.patch_embed.proj.weight").reshape(8, 3, 2, 2, 2)
+        assert source.describe("model.visual.blocks.0.attn.qkv.weight").shape == (3 * 1152, 1152)
+        kernel = source.read_flat("model.visual.patch_embed.proj.weight").reshape(1152, 3, 2, 2, 2)
         assert torch.equal(kernel[:, :, 0], torch.from_numpy(tensors["v.patch_embd.weight"]))
         assert torch.equal(kernel[:, :, 1], torch.from_numpy(tensors["v.patch_embd.weight.1"]))
         assert torch.equal(source.read_flat("model.visual.merger.norm.bias"), torch.from_numpy(tensors["v.post_ln.bias"]))

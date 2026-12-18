@@ -36,7 +36,15 @@ struct Reader::Impl {
     mutable std::vector<std::unique_ptr<InputFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
 
-    explicit Impl(const std::filesystem::path& path) : entry(path) {
+    // The entry is anchored at open: a continuation opened later (lazily) resolves beside this file even after the
+    // process's working directory changed (DR RX-935).
+    static std::filesystem::path anchored(const std::filesystem::path& path) {
+        std::error_code error;
+        std::filesystem::path absolute = std::filesystem::absolute(path, error);
+        return error ? path : absolute;
+    }
+
+    explicit Impl(const std::filesystem::path& path) : entry(anchored(path)) {
         auto file = std::make_unique<InputFile>(entry);
         std::array<std::byte, kHeaderBytes> header{};
         file->read_exact(0, header);

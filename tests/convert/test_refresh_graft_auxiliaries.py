@@ -247,6 +247,73 @@ def test_refresh_refuses_a_refreshed_component_whose_configuration_changed(tmp_p
         _refresh_with(existing, tmp_path / "out.infernix", _model(existing))  # the same configuration refreshes
 
 
+def test_refresh_compares_uses_as_records_not_as_member_order(tmp_path):
+    """RX-771: the same Use records with their members in another order are equal, whatever order sorts them."""
+    path = tmp_path / "existing.infernix"
+    specs = [TensorSpec("w_text", (2, 2), *BF16), TensorSpec("w_mtp", (2, 2), *BF16),
+             TensorSpec("div_a", (2,), "fp32", "contiguous_le_v1"), TensorSpec("div_b", (2,), "fp32", "contiguous_le_v1")]
+    uses = [
+        {"parameter": "mtp/w", "input": "mtp/x1", "auxiliaries": {"activation_input_divisor": {"object": "div_b"}}},
+        {"parameter": "mtp/w", "input": "mtp/x2", "auxiliaries": {"activation_input_divisor": {"object": "div_a"}}},
+    ]
+    with ArtifactWriter(path, specs, components={"text": {"config": {}}, "mtp": {"config": {}}},
+                        bindings={"text/w": {"object": "w_text"}, "mtp/w": {"object": "w_mtp"}}, uses=uses) as writer:
+        for name in ("w_text", "w_mtp"):
+            writer.write_object(name, OLD_WEIGHT)
+        writer.write_object("div_a", struct.pack("<2f", 1.0, 3.0))
+        writer.write_object("div_b", struct.pack("<2f", 5.0, 7.0))
+    with Artifact(path) as existing:
+        reordered = [{key: use[key] for key in ("auxiliaries", "input", "parameter")} for use in existing.directory.uses]
+
+        job = SimpleNamespace(spec=TensorSpec("w_mtp", (2, 2), *BF16),
+                              prepared=PreparedMethod(lambda out: out.write_bytes(0, NEW_WEIGHT)), parameters=("mtp/w",),
+                              sources=(), method_name="stub", method_parameters={})
+        prepared = SimpleNamespace(
+            weights=(job,), bindings={"mtp/w": {"object": "w_mtp"}, "text/w": {"object": "w_text"}}, uses=tuple(reordered),
+            auxiliaries=tuple((TensorSpec(n, (2,), "fp32", "contiguous_le_v1"), struct.pack("<2f", 0.0, 0.0))
+                              for n in ("div_a", "div_b")))
+        model = SimpleNamespace(components=existing.directory.components, parameters={"mtp/w": 0, "text/w": 0}, resources={})
+        refresh(model, SimpleNamespace(prepare=lambda **_: prepared), existing, tmp_path / "out.infernix",
+                components=["mtp"], sources={})
+
+
+def test_refresh_refuses_one_side_of_the_text_head_and_the_fold_derived_from_it(tmp_path):
+    """RX-1386: DSpark's Fold and FoldBias are derived from the text unembedding."""
+    old = SimpleNamespace(components={"text": {}, "dspark": {}}, bindings={"dspark/markov/fold": {}, "text/w": {}},
+                          uses=[])
+    existing = SimpleNamespace(directory=old)
+    model = SimpleNamespace(components=old.components)
+    for components in (["text"], ["dspark"]):
+        with pytest.raises(ValueError, match="derive from the text head"):
+            refresh(model, None, existing, tmp_path / "out.infernix", components=components, sources={})
+    # Both together pass this check (and then fail later, on what this stub lacks); an artifact without the Fold does
+    # not care.
+    with pytest.raises(Exception) as raised:
+        refresh(model, None, existing, tmp_path / "out.infernix", components=["text", "dspark"], sources={})
+    assert "derive from the text head" not in str(raised.value)
+    plain = SimpleNamespace(directory=SimpleNamespace(components={"text": {}, "dspark": {}}, bindings={}, uses=[]))
+    with pytest.raises(Exception) as raised:
+        refresh(model, None, plain, tmp_path / "out.infernix", components=["text"], sources={})
+    assert "derive from the text head" not in str(raised.value)
+
+
+def test_refresh_refuses_a_one_sided_execution_setting(tmp_path):
+    """RX-770: an expert_a4_activations only one side states changes the runtime's activation default."""
+    path = _existing(tmp_path, text_config={"ngram_table": {"rows": 4, "volume_id": "aa" * 16}})
+    with Artifact(path) as existing:
+        model = _model(existing, {("text", "expert_a4_activations"): "optional"})
+        with pytest.raises(ValueError, match="expert_a4_activations"):
+            _refresh_with(existing, tmp_path / "out.infernix", model)
+        assert not (tmp_path / "out.infernix").exists()
+    other = tmp_path / "other"
+    other.mkdir()
+    path = _existing(other, text_config={"expert_a4_activations": "optional"})
+    with Artifact(path) as existing:
+        with pytest.raises(ValueError, match="expert_a4_activations"):
+            _refresh_with(existing, other / "out.infernix", _model(existing, {("text", "expert_a4_activations"): None}))
+        _refresh_with(existing, other / "out.infernix", _model(existing))  # both state it: refreshes
+
+
 def test_refresh_keeps_a_configuration_the_converter_has_since_extended(tmp_path, capsys):
     """A field the current converter adds (an artifact converted before it existed) is not a changed value: the
     refresh keeps the artifact's record and says so (the Qwen4-35B MTP refresh route)."""

@@ -1,6 +1,7 @@
 #include "models/qwen3_5/load.h"
 
 #include "artifact/formats.h"
+#include "artifact/layouts.h"
 #include "artifact/reader.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/load/bindings.h"
@@ -108,6 +109,19 @@ const artifact::ParameterReference& LoadPlan::parameter(WeightId id) const {
 
 std::span<const WeightUse> LoadPlan::uses(WeightId id) const {
     return impl_->pending.at(id.index).uses;
+}
+
+std::size_t LoadPlan::weight_count() const { return impl_->pending.size(); }
+
+std::vector<WeightGeometry> LoadPlan::stored_geometries(WeightId id) const {
+    std::vector<WeightGeometry> out;
+    if (id.index >= impl_->pending.size()) { return out; } // an unbound id (a model without that projection)
+    const artifact::Directory& directory = impl_->materialization.source->directory();
+    for (const auto& part : impl_->pending[id.index].reference.binding.parts) {
+        const auto& tensor = directory.tensor(part.object);
+        out.push_back(artifact::describe_tensor(tensor));
+    }
+    return out;
 }
 
 namespace {

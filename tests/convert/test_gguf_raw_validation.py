@@ -3,6 +3,7 @@ the alignment or run past the file."""
 
 from __future__ import annotations
 
+import os
 import struct
 
 import pytest
@@ -61,3 +62,14 @@ def test_a_file_replaced_after_its_header_was_read_is_refused_when_it_is_mapped(
         other.replace(path)
         with pytest.raises(ValueError, match="changed after its header was read"):
             store.raw("a")
+
+
+def test_a_file_edited_in_place_between_chunks_is_refused_under_a_warm_map(tmp_path):
+    """RX-733: the identity is checked on every chunk, not only when the map is made."""
+    path = _gguf(tmp_path / "model.gguf")
+    with GgufStore([path]) as store:
+        assert store.raw("a").shape[0] == 1  # the map is now cached
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 5_000_000_000))
+        with pytest.raises(ValueError, match="changed after its header was read"):
+            store.raw("b")

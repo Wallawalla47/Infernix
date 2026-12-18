@@ -73,7 +73,7 @@ void Metrics::first_token(const GenerationFirstTokenObservation& observation) {
     requests_.ttft.observe(observation.prepare_seconds + observation.elapsed_since_submit_seconds);
 }
 
-void Metrics::done(const GenerationOutcome& outcome) {
+void Metrics::done(const GenerationOutcome& outcome, std::optional<double> wall_seconds) {
     std::lock_guard lock(mutex_);
     if (outcome.finish_reason == FinishReason::Cancelled) {
         ++requests_.cancelled;
@@ -96,6 +96,7 @@ void Metrics::done(const GenerationOutcome& outcome) {
     requests_.tool_required_arguments_missing += outcome.tool_call_parse.required_arguments_missing;
     requests_.tool_notation_calls += outcome.tool_call_parse.notation_calls;
     requests_.duration.observe(outcome.timings.total_seconds);
+    if (wall_seconds) { requests_.wall.observe(*wall_seconds); }
     // A response of several generations (server-side tools) carries their summed queue wait.
     requests_.queue.observe(outcome.engine_timing.queue_wait_seconds);
     if (outcome.timings.max_output_gap_seconds) {
@@ -426,6 +427,9 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
               "Preparation through first committed token; observed once, before completion.");
     histogram("request_duration_seconds", requests.duration,
               "Generation request duration through settlement, including cancellation.");
+    histogram("request_wall_seconds", requests.wall,
+              "Whole wall time of settled generation requests, from the server taking the request to its "
+              "settlement, hosted-tool waits and the gaps between a response's generations included.");
     histogram("request_queue_seconds", requests.queue,
               "Initial Engine queue wait of settled generation requests.");
     histogram("output_pause_max_seconds", requests.output_pause,

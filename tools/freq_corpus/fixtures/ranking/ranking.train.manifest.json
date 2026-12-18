@@ -679,5 +679,6 @@
     "tokens_forwarded": 70865184
   },
   "vocab": 248320,
+  "vocabulary_fingerprint": "1b31e04b1fb632e3",
   "weights": "out/qwen3_6_27b.q5090_w4g64_mixed_v3_mtp_w8g32.qus"
 }

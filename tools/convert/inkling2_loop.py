@@ -918,6 +918,10 @@ def build_model(
     selected = set(components)
     if "text" not in selected or selected - {"text", "dspark", "vision"}:
         raise ValueError("Inkling2Loop: select text and optionally dspark and vision")
+    if "sampling.json" in (resource_overrides or {}):
+        # The Inkling frontend uses fixed presets and its loader binds no sampling resource: an override would look
+        # effective and be ignored.
+        raise ValueError("Inkling2Loop does not read a sampling.json resource; --resource sampling.json has no effect")
     layers = base.config.get("text_config", {}).get("num_hidden_layers")
     if type(layers) is not int or layers <= 0:
         raise ValueError("Inkling2Loop config: text_config.num_hidden_layers is missing")
@@ -930,7 +934,8 @@ def build_model(
     if "vision" in selected:
         records["vision"] = {"config": vision_config(base.config, config), "target": "text"}
     refs, resources, count, special = load_resources(
-        base.root, vocab_size=config["vocab_size"], overrides=resource_overrides, qwen_normalizers=False
+        base.root, vocab_size=config["vocab_size"], overrides=resource_overrides, qwen_normalizers=False,
+        required_stop_token="<|content_model_end_sampling|>",
     )
     if count != config["vocab_size"]:
         raise ValueError(f"the tokenizer's {count} public tokens differ from the model's {config['vocab_size']} rows")

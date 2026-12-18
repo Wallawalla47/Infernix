@@ -1634,7 +1634,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                         " configures the prefix cache and cannot be combined "
                                         "with --no-prefix-reuse");
         }
-    } else {
+    } else if (!options.causal_scoring) {
+        // (A scoring start runs without the prefix cache, so its cache options are left as given and named unused by
+        // the Engine: their directories and files are not checked, a path nothing will use cannot fail the start,
+        // RX-1170.)
         std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
         if (file.empty() && options.context_cache.hybrid.persistent_save_interval.count() != 0) {
             throw std::invalid_argument("--prefix-cache-save-mins saves to --prefix-cache-file, which is not set");

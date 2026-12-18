@@ -257,14 +257,16 @@ void count_tree_row(SpeculativeStats& stats, std::optional<TreeWidthController>&
 // The row's round, pending its commit: `produced` tokens from the execution and ledger frontiers it began at. The
 // round's time is the row's decode time (`share`: the row's part of the batch's).
 void pend_speculative_round(RequestControl& request, std::uint32_t base_E, std::uint32_t base_S,
-                            std::int32_t produced, std::uint32_t verify_drafts, double seconds, double share) {
+                            std::int32_t produced, std::uint32_t verify_drafts, bool tree_acceptance, double seconds,
+                            double share) {
     request.pending   = PendingCandidate{
-          .kind          = PendingKind::Speculative,
-          .base_E        = base_E,
-          .base_S        = base_S,
-          .prompt_tokens = 0,
-          .produced      = static_cast<std::uint32_t>(produced),
-          .verify_drafts = verify_drafts,
+          .kind            = PendingKind::Speculative,
+          .base_E          = base_E,
+          .base_S          = base_S,
+          .prompt_tokens   = 0,
+          .produced        = static_cast<std::uint32_t>(produced),
+          .verify_drafts   = verify_drafts,
+          .tree_acceptance = tree_acceptance,
     };
     request.lifecycle = Lifecycle::Pending;
     request.timings.decode_seconds += seconds;
@@ -1149,7 +1151,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                       static_cast<std::uint32_t>(matches[row].tokens.size()));
             }
             count_ngram_round(request.speculative_stats, matches[row], pcur, accepted_i);
-            pend_speculative_round(request, base_E, base_S, count_i, verify_drafts, seconds, share);
+            pend_speculative_round(request, base_E, base_S, count_i, verify_drafts, tree_round || ngram_tree_round,
+                                   seconds, share);
         }
         // Automatic trees time every all-neural round at its width: a tree, or the window's chain.
         if (tree_controller && !any_ngram && (tree_round || width == neural_draft_window + 1U)) {
@@ -1611,7 +1614,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                "DFlash batch returned invalid row metadata");
             }
             sequence.dflash_context_frontier = base_E;
-            pend_speculative_round(request, base_E, base_S, count_i, verify_drafts, seconds, share);
+            pend_speculative_round(request, base_E, base_S, count_i, verify_drafts, tree_round || ngram_tree_round,
+                                   seconds, share);
         }
         // A block round's time is the chain's only at the chain's width; a plain batch round's
         // never is (its chain is the batch length).

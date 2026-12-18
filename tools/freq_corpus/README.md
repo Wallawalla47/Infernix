@@ -40,6 +40,19 @@ turns that open with it. The earlier turns are history in a form the model never
 mostly the end of the turn. On six test conversations this took the Qwen3.6 35B's agreement with the text from 30 % to
 77 %, and left the counts of the Qwen3.8 27B, Flash-Next and Inkling 2 unchanged.
 
+Bind the counts to the vocabulary they were measured under. `python -m tools.convert --proposal` refuses a ranking
+whose manifest records no `vocabulary_fingerprint`, or one that differs from the artifact's final tokenizer:
+
+```powershell
+py -3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --tokenizer tokenizer.json
+```
+
+A Mistral 5 ranking binds to the checkpoint's `tekken.json` the same way (`--tokenizer tekken.json`, read alone).
+It checks the manifest's `top_tokens` against the tokenizer first, then records the fingerprint (FNV-1a 64 over each token
+id's bytes with their u32 lengths, the rule of the perplexity tool's vocabulary fingerprint). The shipped `fixtures/ranking`
+manifests were bound with the Qwen3.8-27B tokenizer resources (all 128 top tokens agree; the Qwen3.6-27B directory they were
+measured from is not available, and the Qwen3.8-27B, Qwen4-35B-A3B and q27 resources give the same fingerprint).
+
 ## 3. Build the rank order
 
 ```powershell

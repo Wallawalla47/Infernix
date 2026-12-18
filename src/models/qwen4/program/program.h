@@ -790,7 +790,9 @@ public:
     // ---- execution units (design §19.3.13): a binding reserves the KV pages of its prompt (or
     // replay) plus one round; a decode or control unit grows the lane's pages to its next round, and
     // a shortage the Engine cannot reclaim pauses a resident (Scheduler::preemption_victim) ----
-    [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
+    // FreeOnly (a prefill companion's): the pages free now; no cache eviction, KV growth or transfer wait (RX-1218).
+    [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units,
+                                                             runtime::ReserveMode mode = runtime::ReserveMode::Reclaim);
     void release_units(std::span<const SequenceHandle>) noexcept {}
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
 

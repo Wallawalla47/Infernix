@@ -124,6 +124,9 @@ def encode_row_split(
         raise TypeError(f"scales must be float16 with shape {expected_scales}")
     if codes.device != scales.device:
         raise ValueError("codes and scales must be on the same device")
+    if scales.numel() and not bool(torch.isfinite(scales).all()):
+        # A NaN or infinite scale would dequantize its whole group to nonfinite values (signed and zero scales are fine).
+        raise ValueError(f"{spec.name} scales must be finite")
     if spec.bits < 8 and codes.numel():
         # Packing keeps the low bits: +8 in a signed 4-bit code would store -8 and decode as another weight.
         low, high = -(1 << (spec.bits - 1)), (1 << (spec.bits - 1)) - 1
@@ -332,6 +335,14 @@ def assemble_row_planes(
     return bytes(payload)
 
 
+def _f16_words(plane: torch.Tensor) -> torch.Tensor:
+    """A byte plane's binary16 scale words. A contiguous slice of a larger byte buffer may start at an odd storage
+    offset, which a float16 view cannot (the same bytes alone work): copy it to an aligned buffer first."""
+    if plane.storage_offset() % 2:
+        plane = plane.clone()
+    return plane.view(torch.float16)
+
+
 def _plane_tensor(plane: Plane, device: torch.device) -> torch.Tensor:
     if isinstance(plane, torch.Tensor):
         _plane_length(plane)
@@ -395,7 +406,7 @@ def _unpack_codes(
     assert isinstance(planes.high, torch.Tensor)
     assert isinstance(planes.scale, torch.Tensor)
     groups = geometry.n * geometry.groups_per_row
-    scales = planes.scale.view(torch.float16).reshape(
+    scales = _f16_words(planes.scale).reshape(
         geometry.n, geometry.groups_per_row
     )
     if spec.bits == 8:
@@ -456,7 +467,7 @@ def decode_row_split_codes(
 
 
 def _scales(scale: torch.Tensor) -> torch.Tensor:
-    return scale.view(torch.float16).reshape(-1, 1).float()
+    return _f16_words(scale).reshape(-1, 1).float()
 
 
 def _low_g64(base: torch.Tensor, groups: int) -> torch.Tensor:

@@ -2918,6 +2918,36 @@ void test_gpu_order() {
     check(gpu_listing_order({}).empty() && gpu_listing_order({gpu(0, "NVIDIA GeForce RTX 5090", 32)}) ==
                                                std::vector<std::size_t>{0},
           "no GPU or one GPU");
+
+    // RX-778: the GPU a configuration computes on is its --device under its CUDA_VISIBLE_DEVICES, not always the
+    // inference GPU the figures were once taken from. A listing is in gpu_listing_order: the 5090 (NVML 1) first.
+    const std::vector<GpuReading> two{gpu(1, "NVIDIA GeForce RTX 5090", 32), gpu(0, "NVIDIA GeForce RTX 3060", 12)};
+    const auto where = [&](const std::vector<GpuReading>& listing, const Args& args, const EnvVars& env) {
+        return effective_gpu_position(listing, device_selection(args, env));
+    };
+    check(where(two, {}, {}) == std::optional<std::size_t>(0), "no --device and no environment: the inference GPU");
+    check(where(two, {"--device", "0"}, {}) == std::optional<std::size_t>(0), "--device 0 is the inference GPU");
+    check(where(two, {"--device=1"}, {}) == std::optional<std::size_t>(1), "--device 1 of two GPUs is the other one");
+    check(where(two, {"--device", "2"}, {}) == std::nullopt, "--device past the devices is unknown");
+    check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", "1"}}) == std::optional<std::size_t>(1),
+          "CUDA_VISIBLE_DEVICES=1 puts the other GPU first: the figures are its, not the inference GPU's");
+    check(where(two, {}, {{"cuda_visible_devices", "1,0"}}) == std::optional<std::size_t>(1),
+          "the environment name compares case-insensitively and reorders the ordinals");
+    check(where(two, {"--device", "1"}, {{"CUDA_VISIBLE_DEVICES", "1,0"}}) == std::optional<std::size_t>(0),
+          "--device 1 of the visible list 1,0 is ordinal 0");
+    check(where(two, {"--device", "1"}, {{"CUDA_VISIBLE_DEVICES", "1"}}) == std::nullopt,
+          "--device past the visible devices is unknown");
+    check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", "GPU-0123"}}) == std::nullopt, "a UUID is unknown");
+    check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", ""}}) == std::nullopt, "no visible device is unknown");
+    check(where(two, {}, {{"CUDA_VISIBLE_DEVICES", "1"}, {"CUDA_DEVICE_ORDER", "PCI_BUS_ID"}}) ==
+              std::optional<std::size_t>(0),
+          "PCI_BUS_ID numbers by NVML index: ordinal 1 is NVML device 1, the 5090 listed first");
+    const std::vector<GpuReading> three{gpu(2, "NVIDIA GeForce RTX 5090", 32), gpu(0, "NVIDIA T400", 2),
+                                        gpu(1, "NVIDIA GeForce RTX 3060", 12)};
+    check(where(three, {}, {}) == std::optional<std::size_t>(0), "three GPUs: the default is the inference GPU");
+    check(where(three, {"--device", "1"}, {}) == std::nullopt,
+          "three GPUs: a non-default CUDA ordinal cannot be placed (CUDA orders the others by speed)");
+    check(where({}, {}, {}) == std::nullopt, "no GPU is unknown");
 }
 
 // /v1/models carries its page under data and again as a top-level models (Codex CLI's catalog).

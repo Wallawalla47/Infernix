@@ -8,7 +8,8 @@ With `--expert-stripe` the SSD expert tier reads each record's head from the art
 from the stripe at the same time, so a record that misses RAM crosses two drives in parallel. The
 artifact keeps every record whole; the stripe holds a copy of the tails only. The format (v1) is
 defined in src/runtime/expert_offload/expert_store.h; the stripe names the artifact's id, so it serves only
-that artifact. A stripe is written to `<out>.partial` and renamed once complete.
+that artifact. A stripe is written to a stage of its own beside it (`<out>.<pid>.<id>.partial`, created
+exclusively, so two writers never share one) and renamed over `<out>` once complete.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import secrets
 import struct
 import sys
 import time
@@ -107,14 +109,21 @@ def header_bytes(artifact_id: bytes, banks: list[Bank]) -> bytes:
 
 def read_header(path: Path) -> tuple[bytes, list[Bank]]:
     with open(path, "rb") as file:
-        fixed = file.read(FIXED.size)
-        if len(fixed) != FIXED.size:
-            raise ArtifactError(f"{path}: shorter than its header")
-        magic, version, layers, experts, size, artifact_id = FIXED.unpack(fixed)
-        if magic != MAGIC or version != VERSION:
-            raise ArtifactError(f"{path}: not an expert stripe v1 (or not completely written)")
-        rows = file.read(LAYER.size * layers)
-        file_bytes = os.fstat(file.fileno()).st_size
+        return parse_header(file, path)
+
+
+def parse_header(file, path: Path) -> tuple[bytes, list[Bank]]:
+    """The header of the stripe open as `file` (from its start): a caller that goes on to read tails from the same
+    descriptor reads one generation of the file, whatever replaces `path` meanwhile."""
+    file.seek(0)
+    fixed = file.read(FIXED.size)
+    if len(fixed) != FIXED.size:
+        raise ArtifactError(f"{path}: shorter than its header")
+    magic, version, layers, experts, size, artifact_id = FIXED.unpack(fixed)
+    if magic != MAGIC or version != VERSION:
+        raise ArtifactError(f"{path}: not an expert stripe v1 (or not completely written)")
+    rows = file.read(LAYER.size * layers)
+    file_bytes = os.fstat(file.fileno()).st_size
     # The runtime's structural rules (read_expert_stripe): a stripe it would refuse is not a stripe to verify.
     if (layers == 0 or experts == 0 or size % ALIGN or len(rows) != LAYER.size * layers
             or size < FIXED.size + LAYER.size * layers):
@@ -137,14 +146,23 @@ def read_header(path: Path) -> tuple[bytes, list[Bank]]:
 
 def write(artifact_path: Path, out: Path, tail_fraction: float) -> dict:
     started = time.monotonic()
-    partial = out.with_name(out.name + ".partial")
+    # A stage of this invocation's own, created exclusively: another writer's stage (or a leftover) is never opened,
+    # truncated or renamed here. The stripe itself is replaced whole by the last writer to finish.
+    partial = out.with_name(f"{out.name}.{os.getpid()}.{secrets.token_hex(4)}.partial")
     # Neither the stripe nor its staging file may be the artifact's entry or one of its continuation files.
     check_report_path(out, [artifact_path])
     check_report_path(partial, [artifact_path])
+    try:
+        return _write(artifact_path, out, partial, tail_fraction, started)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _write(artifact_path: Path, out: Path, partial: Path, tail_fraction: float, started: float) -> dict:
     with Artifact(artifact_path) as artifact:
         banks = plan(artifact, tail_fraction)
         written = 0
-        with open(partial, "wb") as file:
+        with open(partial, "xb") as file:
             # The header goes last, so a file cut short has no magic.
             file.write(bytes(banks[0].tail_offset))
             for layer, bank in enumerate(banks):
@@ -173,24 +191,25 @@ def write(artifact_path: Path, out: Path, tail_fraction: float) -> dict:
 
 def verify(artifact_path: Path, stripe: Path) -> dict:
     started = time.monotonic()
-    artifact_id, banks = read_header(stripe)
     mismatches = 0
-    with Artifact(artifact_path) as artifact:
+    # One descriptor for the header and every tail: the identity and offsets checked are those of the bytes compared,
+    # whatever replaces the path meanwhile.
+    with open(stripe, "rb") as file, Artifact(artifact_path) as artifact:
+        artifact_id, banks = parse_header(file, stripe)
         if artifact_id != artifact.artifact_id:
             raise ArtifactError(f"{stripe}: belongs to artifact {artifact_id.hex()}, not {artifact.artifact_id.hex()}")
         expected = plan(artifact, 0.5)  # offsets and strides; the split comes from the stripe
         if len(expected) != len(banks):
             raise ArtifactError(f"{stripe}: {len(banks)} layers, the artifact has {len(expected)}")
-        with open(stripe, "rb") as file:
-            for layer, (bank, actual) in enumerate(zip(banks, expected)):
-                if bank.stride != actual.stride or bank.experts != actual.experts:
-                    raise ArtifactError(f"{stripe}: layer {layer} has another geometry than the artifact")
-                file.seek(bank.tail_offset)
-                for expert in range(bank.experts):
-                    record = actual.offset + expert * bank.stride
-                    if file.read(bank.tail) != artifact.read_range(record + bank.head, bank.tail):
-                        mismatches += 1
-                print(f"layer {layer}: verified", file=sys.stderr, flush=True)
+        for layer, (bank, actual) in enumerate(zip(banks, expected)):
+            if bank.stride != actual.stride or bank.experts != actual.experts:
+                raise ArtifactError(f"{stripe}: layer {layer} has another geometry than the artifact")
+            file.seek(bank.tail_offset)
+            for expert in range(bank.experts):
+                record = actual.offset + expert * bank.stride
+                if file.read(bank.tail) != artifact.read_range(record + bank.head, bank.tail):
+                    mismatches += 1
+            print(f"layer {layer}: verified", file=sys.stderr, flush=True)
     return {"stripe": str(stripe), "records": sum(b.experts for b in banks), "mismatches": mismatches,
             "seconds": round(time.monotonic() - started, 1)}
 

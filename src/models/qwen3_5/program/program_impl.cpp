@@ -642,6 +642,16 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
         text_kv_addresses->ensure_mapped_to_tokens(*address, predictor_count, device.stream);
         std::int32_t* const unpackable = decoder->text_kv.unpackable(0); // packed BF16 KV (unpackable_flags)
         if (unpackable != nullptr) { *unpackable = 0; }
+        if (io.loop_lane_omega.data != nullptr) {
+            // LoopCD-Hidden as generation runs it (write_loop_lane): a templated prompt rendered with thinking off runs
+            // without it. A prompt that is not a chat rendering keeps the model's weight (RX-1237).
+            float& omega = loop_lane_omega_host_.at(0);
+            omega        = options.prompt_templated && !options.prompt_thinking
+                               ? 0.0F
+                               : parameters.model.config().text.loop->cd_omega;
+            CUDA_CHECK(cudaMemcpyAsync(io.loop_lane_omega.data, &omega, sizeof(float), cudaMemcpyHostToDevice,
+                                       device.stream));
+        }
 
         const std::int32_t state_slot = state_store->physical_slot(*state);
         const auto flush              = [&] {
