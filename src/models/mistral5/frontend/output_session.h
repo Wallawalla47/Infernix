@@ -82,6 +82,9 @@ public:
         // The reply's rules (calls, names, tolerance, a prompt-opened reasoning); `calls` only with split output.
         std::shared_ptr<const ReplyRules> rules;
         std::shared_ptr<text::GrammarSession> grammar; // the turn's matcher, or null
+        // The prompt ended with the empty [THINK][/THINK] (PromptOptions::open_answer, /v1/decide): the turn is its
+        // answer, and [THINK] takes no probability.
+        bool answer_opened = false;
     };
 
     OutputSession() noexcept;

@@ -1696,8 +1696,7 @@ Tests taken from bugs other engines found on related Ops:
     refused: there is no template). Marks what the model writes (each assistant message, `[THINK]` through `</s>`).
     Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
     withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
-  - **Refused until later slices:** images; the answer opener, so `/v1/decide`, until its slice builds it with the
-    empty-`[THINK]` prefill (owner decision 2026-12-18, under Thinking controls below).
+  - **Refused until later slices:** images.
   - **Response formats (2026-12-18).** `PromptOptions::response_format` carries a JSON object or JSON schema format
     (serving's `translate.cpp` copies it from the request's constraint; other constraints leave it unset), and the
     frontend renders it as the `json_schema` setting. Other families' prompts do not change. The constraint itself is
@@ -1752,9 +1751,16 @@ Tests taken from bugs other engines found on related Ops:
     reasoning length within a supported effort.
   - **`/v1/decide` uses the empty-`[THINK]` prefill (owner decision 2026-12-18).** A decision needs the prompt to end
     inside the answer (`PromptOptions::open_answer`), and the model writes its reasoning first, so the answer opener
-    is `[THINK][/THINK]` after `[/INST]`: the reply's next token is the answer's first. Built with the `/v1/decide`
-    slice; that slice's quality row measures the decisions it gives against the same labels read after the model's
-    own reasoning, and the result is disclosed.
+    is `[THINK][/THINK]` after `[/INST]`: the reply's next token is the answer's first. The decision's quality row
+    measures the decisions it gives against the same labels read after the model's own reasoning, and the result is
+    disclosed.
+  - **Built (2026-12-18, frontend).** `open_answer` appends `[THINK][/THINK]` to a new turn's prompt (prompt text, not
+    model-written); `/v1/decide`'s thinking off (`enable_thinking` false, or "none") is accepted there at the setting
+    `low`, an explicit effort kept; the summary's reasoning is over (no thinking controls); the session bans
+    `[THINK]` for the turn; an output constraint or tool policy beside it is refused (as Inkling 2); a continued
+    message is refused. Frontend test: the opener's ids at low and at an explicit max, the ban, a session reading
+    an answer, the refusals; mutations caught (no opener: 2 checks; no ban). Not yet: `/v1/decide` through the
+    Engine and its quality row (no Program).
   - Budgets with `--thinking-budget-message`, end-in-thinking, the reasoning-loop guard, restore and preserve
     thinking, all per the serving docs.
 - **Tools and constraints.**
@@ -1931,7 +1937,7 @@ Tests taken from bugs other engines found on related Ops:
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Chat, responses, messages endpoints | yes | schema-conformant | Reuse | schema tests + real requests | Pending |
-| `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families; `/v1/decide`'s answer opener is the empty `[THINK][/THINK]` (owner 2026-12-18, §15) | Reuse; Build the opener | schema tests; decide quality row | Pending |
+| `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families; `/v1/decide`'s answer opener is the empty `[THINK][/THINK]` (owner 2026-12-18, §15) | Reuse; Build the opener | schema tests; decide quality row | Opener built 2026-12-18 (frontend test); Engine-level and quality row pending |
 | Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Parser, session and policies built 2026-12-18 (§15); custom tools and the Engine-level `tools` test pending |

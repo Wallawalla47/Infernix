@@ -418,8 +418,9 @@ runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     const State& state     = impl_->committed;
     const bool reasoning   = state.parser.phase() == Phase::Reasoning;
     const OutputMarkers& k = impl_->s.markers;
-    // A used-up budget holds for the whole turn: [THINK] may not open another, uncapped, reasoning block.
-    if (impl_->s.thinking.budget && (state.applied || state.spent) && !reasoning) {
+    // A used-up budget holds for the whole turn: [THINK] may not open another, uncapped, reasoning block; nor may it
+    // after an opened answer, whose empty block ended the reasoning.
+    if (((impl_->s.thinking.budget && (state.applied || state.spent)) || impl_->s.answer_opened) && !reasoning) {
         return {.close = k.think, .ends = {k.think, -1}, .withheld = -1};
     }
     if (impl_->s.thinking.end_turn_in_thinking || !reasoning) { return {}; }

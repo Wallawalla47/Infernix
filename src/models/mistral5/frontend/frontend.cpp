@@ -107,6 +107,10 @@ Effort resolve_effort(const PromptOptions& options) {
             }
         }
     }
+    // An opened answer's empty [THINK] block is how /v1/decide turns reasoning off (owner decision 2026-12-18): its
+    // setting is then low, the fastest effort.
+    const bool off = thinking == false || effort == ReasoningEffort::None;
+    if (options.open_answer && off) { return Effort::Low; }
     if (thinking == false) { refuse_reasoning_off(); }
     return effort ? model_effort(*effort) : Effort::High;
 }
@@ -154,9 +158,8 @@ struct Frontend::Impl {
                                  bool whole_chat = false) const {
         check_control(control, "prompt preparation");
         const PromptOptions& options = input.options;
-        if (options.open_answer) {
-            throw std::invalid_argument("Mistral 5 cannot open the answer (/v1/decide): the model writes its reasoning "
-                                        "first and has no reasoning-off form");
+        if (options.open_answer && options.continuation != PromptContinuationMode::NewAssistantTurn) {
+            throw std::invalid_argument("Mistral 5 opens the answer of a new assistant turn only");
         }
         for (const ChatMessage& message : input.messages) {
             for (const MessagePart& part : message.parts) {
@@ -213,6 +216,12 @@ struct Frontend::Impl {
             }
             out.ids.resize(end + 1);
             out.generated.resize(end + 1);
+        }
+        if (options.open_answer) {
+            // The answer's opener (owner decision 2026-12-18): the reply's reasoning, empty and closed, is prompt text,
+            // so the next token is the answer's first.
+            out.ids.insert(out.ids.end(), {tokens.think, tokens.think_end});
+            out.generated.insert(out.generated.end(), 2, std::uint8_t{0});
         }
         return out;
     }
@@ -331,8 +340,9 @@ struct Frontend::Impl {
 PromptSummary PreparedPrompt::summary() const {
     if (!data_) { throw std::logic_error("prepared prompt is empty"); }
     // The model writes its own [THINK] at every effort; a continued message holding reasoning alone starts in it.
+    // An opened answer's reasoning is over: the turn's thinking controls have nothing to bound.
     return PromptSummary{.starts_in_reasoning = data_->reasoning_opened,
-                         .opens_reasoning     = true,
+                         .opens_reasoning     = !data_->answer_opened,
                          .prompt_tokens       = static_cast<std::uint32_t>(data_->token_ids.size())};
 }
 
@@ -356,7 +366,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     check_control(&control, "prompt preparation");
     if (encoded.ids.size() > impl_->max_context) { context_exceeded(encoded.ids.size(), impl_->max_context); }
     auto data = std::make_unique<PreparedPromptData>();
-    data->tools = impl_->tool_names(input.options);
+    data->tools         = impl_->tool_names(input.options);
+    data->answer_opened = input.options.open_answer;
     const bool continued = input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     if (continued) {
         // The continued message's reasoning is open when its last [THINK] has no [/THINK] after it.
@@ -428,6 +439,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     const std::vector<DeclaredTool> none;
     const std::optional<ToolPolicy> policy = select_tool_policy(tools != nullptr ? tools->tools : none, tool_choice);
     std::shared_ptr<text::GrammarSession> matcher;
+    if ((constraint || policy) && prompt.data().answer_opened) {
+        // The grammars frame a whole turn, reasoning first; an opened answer (/v1/decide) takes token constraints only.
+        throw std::invalid_argument("a prompt that opens the answer takes no output constraint or tool policy");
+    }
     if (constraint || policy) {
         const RequestErrorKind kind =
             policy ? RequestErrorKind::InvalidToolConstraint : text::constraint_error_kind(constraint->kind);
@@ -464,6 +479,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.thinking_control = impl_->thinking_control;
     settings.rules            = std::move(rules);
     settings.grammar          = std::move(matcher);
+    settings.answer_opened    = prompt.data().answer_opened;
     return OutputSession(std::move(settings));
 }
 

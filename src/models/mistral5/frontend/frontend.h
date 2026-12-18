@@ -7,11 +7,11 @@
 // This slice prepares text conversations (system/developer, user, assistant with reasoning and tool calls, tool results)
 // for a new assistant turn, a continued final assistant message, or the next turn's history (the Engine's idle
 // prefill), with listed, deferred, withdrawn and client-kept tool names; tool calls free or under a tool policy, and
-// output under a content constraint (constraints.h). It refuses what later slices add, rather than running without
-// it: images (the vision frontend) and the answer opener (/v1/decide: the model has no reasoning-off form to open an
-// answer with). A JSON response format (PromptOptions::response_format) also becomes the prompt's json_schema model
-// setting (chat_encoding.h). preserve_thinking and loop_passes select nothing here: the encoding renders the reasoning
-// the history carries, and the model has no loop adapter.
+// output under a content constraint (constraints.h); and the answer opener of /v1/decide (PromptOptions::open_answer:
+// the prompt ends with an empty [THINK][/THINK], owner decision 2026-12-18, so the reply's next token is the answer's).
+// It refuses images until the vision frontend. A JSON response format (PromptOptions::response_format) also becomes
+// the prompt's json_schema model setting (chat_encoding.h). preserve_thinking and loop_passes select nothing here: the
+// encoding renders the reasoning the history carries, and the model has no loop adapter.
 
 #include "infernix/types.h"
 #include "models/mistral5/frontend/chat_encoding.h"
@@ -46,7 +46,8 @@ struct FrontendOptions {
 // low, medium and high -> high, xhigh and max -> max; unset -> high, the model's default. The same names are taken
 // from chat_template_kwargs (reasoning_effort, a string; the typed field wins), whose only other key is
 // enable_thinking. "none" and thinking off (enable_thinking false) throw std::invalid_argument: the model has no
-// reasoning-off mode, and the message names low, its fastest effort.
+// reasoning-off mode, and the message names low, its fastest effort. With an opened answer (open_answer, /v1/decide,
+// whose empty [THINK] block is how its reasoning is off) they take the setting low.
 [[nodiscard]] Effort resolve_effort(const PromptOptions& options);
 
 // The tools a prompt makes callable: the listed ones the conversation did not withdraw, then the deferred ones.
@@ -68,6 +69,8 @@ struct PreparedPromptData {
     // The prompt ends inside an open [THINK] (a continued final message holding reasoning alone): the turn starts in
     // reasoning.
     bool reasoning_opened = false;
+    // The prompt ends with the empty [THINK][/THINK] (PromptOptions::open_answer): the reply is its answer.
+    bool answer_opened = false;
     PromptPreparationStats stats;
 };
 

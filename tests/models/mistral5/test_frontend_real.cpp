@@ -242,9 +242,46 @@ int main() {
 
         // Refusals of what later slices build, and the context limit.
         {
-            check(!refusal([&] { (void)frontend.prepare(PromptInput{.messages = hi, .options = {.open_answer = true}}); })
-                       .empty(),
-                  "the answer opener is refused");
+            // The answer opener (/v1/decide; owner decision 2026-12-18): the empty [THINK][/THINK] ends the prompt;
+            // thinking off is accepted there, at the setting low.
+            const auto opened = frontend.prepare(
+                PromptInput{.messages = hi, .options = {.enable_thinking = false, .open_answer = true}});
+            std::vector<TokenId> expected = ids_at(m5::Effort::Low);
+            expected.insert(expected.end(), {t.think, t.think_end});
+            check(std::vector<TokenId>(opened.token_ids().begin(), opened.token_ids().end()) == expected,
+                  "an opened answer: the low setting, then [THINK][/THINK]");
+            check(!opened.summary().opens_reasoning && !opened.summary().starts_in_reasoning,
+                  "an opened answer's reasoning is over");
+            std::vector<TokenId> at_max = ids_at(m5::Effort::Max);
+            at_max.insert(at_max.end(), {t.think, t.think_end});
+            check(frontend.encode(PromptInput{.messages = hi,
+                                              .options  = {.reasoning_effort = ReasoningEffort::XHigh, .open_answer = true}})
+                          .ids == at_max,
+                  "an opened answer keeps an explicit effort");
+            check(!refusal([&] {
+                       (void)frontend.prepare(PromptInput{
+                           .messages = {msg(ChatRole::User, "q"), msg(ChatRole::Assistant, "A")},
+                           .options  = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant,
+                                        .open_answer  = true}});
+                   }).empty(),
+                  "an opened answer of a continued message is refused");
+            check(!refusal([&] {
+                       (void)frontend.make_output_session(opened, {}, {}, {}, infernix::OutputConstraint::json_object(),
+                                                          {.constraints = infernix::ToolConstraintMode::Automatic});
+                   }).empty(),
+                  "an output constraint beside an opened answer is refused");
+            auto session = frontend.make_output_session(opened, {});
+            const auto ban = session.reasoning_ban();
+            check(ban.close == t.think && ban.ends[0] == t.think, "an opened answer bans [THINK]");
+            std::vector<TokenId> answer = frontend.tokenize_text("Yes");
+            answer.push_back(t.eos);
+            const auto decision = session.preview_model(answer, 100, infernix::FinishReason::OutputLimit);
+            std::string content, reasoning;
+            for (const auto& delta : session.commit_preview()) {
+                (delta.channel == infernix::OutputChannel::Content ? content : reasoning) += delta.text;
+            }
+            check(decision.finish_reason == infernix::FinishReason::StopToken && content == "Yes" && reasoning.empty(),
+                  "an opened answer's reply is its answer");
             ChatMessage image = msg(ChatRole::User, "see");
             image.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Media});
             check(!refusal([&] { (void)frontend.prepare(PromptInput{.messages = {image}}); }).empty(), "images are refused");
