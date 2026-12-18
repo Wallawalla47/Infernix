@@ -1377,13 +1377,65 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
-- **Claimed (2026-12-18, Codex)** — WS2 graph handoff from FP8 index preparation
-  and selection through sparse MQA, with independent KV and index tables and
-  speculative suffix replacement. Op integration test only, Program remains open.
+- **Built (2026-12-18, Codex)** — WS2 selector and sparse MQA graph handoff.
+  Claim `826b0a9b9`, test `11f681048` in `tests/ops/test_qsa.cpp`. Two sequences of
+  width 8 or 9 cross 2,048 and 8,192 keys at totals of 16 and 18 columns. Each
+  graph prepares FP8 index queries and keys, appends one-head BF16 K and FP16 V,
+  selects and passes the IDs to attention. Index and KV tables differ. One
+  guarded workspace is reused in stream order. Replay swaps sequence order,
+  retains two and zero proposals and writes opposite-sign replacement values.
+  - **Checks** on the machine and commands in the one-head append bullet below
+    (`infernix_ops_attention_test.exe qsa --part mqa` and source checks).
+    Passed all four graph cases and all 66 MQA cases. IDs, counts, unused
+    dense slots and guards exact. Against FP64 attention the four graph cases
+    had relative L2 0.001839–0.001904, max absolute error 0.21873317. All 280
+    over-cap elements per graph case were nearest BF16. Worst relative L2 over
+    the original 66 cases was 0.002247 (FP8 first token).
+  - **Mutations.** Replacing the index table with the KV table changed both IDs
+    and outputs at each width. Restoring the table recovered both bitwise.
+    No Program commit, cancellation, eviction, allocator, logits or model-level
+    reproducibility test. The graph uses supplied normalized index keys.
 
-- **Claimed (2026-12-18, Codex)** — WS2 one-head D256 paged KV writes for sparse MQA.
-  Direct, masked and batched append for the existing formats, including codec and
-  untouched-page tests. Leaves FP8-blocked and Program integration open.
+- **Built (2026-12-18, Codex)** — WS2 paged D256 one-head KV append. Claim
+  `47d0d2754`, implementation `43837a009`. Files `include/infernix/ops/kv_cache_append.h`,
+  `src/ops/kv_cache/append/{geometry.cuh,kv_cache_append.cpp,launch.cu,bf16p_launch.cu,k8v4_launch.cu,nvfp4_launch.cu,vq2_launch.cu}`
+  and `tests/ops/{test_kv_cache_append.cpp,test_kv_cache_bf16p.cpp,test_kv_cache_vq.cu}`.
+  - Direct, whole-batch and internal masked appends select the actual 1/2/4-head
+    specialization. One-head batches use the existing multi-row kernels, without
+    per-sequence host dispatch. No extra scratch. Prefix and cyclic Ops remain separate.
+  - **Checks** for this change, the §13 reference row and the graph test above ran
+    together on the shared Windows RTX 5090, SM120a, CUDA 13.4, MSVC Release.
+    From the worktree root under the GPU and build locks, using the venv and
+    cuobjdump settings in the sparse MQA check below, run
+
+    ```powershell
+    .\build_native_target.bat infernix_ops_attention_test
+    $test = '.\build-windows\tests\Release\infernix_ops_attention_test.exe'
+    foreach ($op in 'kv_cache_append','kv_cache_vq','kv_cache_bf16p','qsa_mqa_fp8_cache','qsa_index_fp8','qsa_index_select_fp8') { & $test $op }
+    & $test qsa --part mqa
+    $base = 'build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release'
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check "$base/kv_cache/append/launch.cu.obj" "$base/qsa/qsa_index_fp8.cu.obj" "$base/qsa/qsa_mqa_fp8_cache.cu.obj" --cuobjdump $dump
+    ```
+
+    The first build failed before testing (MSVC C2039, wrong namespace for
+    DeviceBuffer in the new reference test). Corrected to infernix::DeviceBuffer.
+    Rebuild passed. `Get-Item` confirmed the shared build already had the KV
+    launch, FP8 cache and index objects from 11:23:35, 11:32:13 and 11:32:14.
+    All seven test invocations passed. PDL found zero early loads or unreviewed
+    origins among 21 waiting kernels in the three objects. The successful GPU
+    window ran 11:40:48–11:42:24 and released both locks.
+    All three append suites passed. Direct checks compare independent codec
+    results, including rotated INT8 K codes and scales, BF16 packing failures,
+    VQ sinks, wraps and 1,100-token writes with automatic and forced 1/2/8 splits.
+    Whole and masked calls matched separate direct appends byte for byte across
+    eight formats at (width,batch) = (1,1), (9,3), (129,3). The comparison includes
+    shuffled tables, zero and partial lengths, untouched pages, scales and guards.
+  - **Mutations.** Swapping the first two device table rows changed the K plane
+    in all 16 multi-sequence cases. No kernel source mutant. No one-head append
+    timings, Engine binding or allocator qualification.
+  - **Source checks** for all three changes. Scoped `git diff --check` and
+    `git diff --cached --check` on the listed sources and design passed. The inline
+    PowerShell local-link, anchor and table-width check passed (55 local links).
 
 - **Built (2026-12-18, Codex)** — WS2 sparse MQA. Claim `5f7812b46`, implementation
   `abdf3ce4d`. Files `include/infernix/ops/qsa.h`, `src/ops/qsa/{qsa.cu,qsa_prompt.cu}`,
@@ -2033,9 +2085,31 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
-- **Claimed (2026-12-18, Codex)** — O14 / WS2 reference FP8-blocked KV row writer
-  and BF16 gather, including exact 528-byte interleaved cache rows, slot maps and
-  codec oracles. Leaves direct attention loads, Engine storage selection and R1 open.
+- **Built (2026-12-18, Codex)** — O14 / WS2 reference FP8-blocked writer and
+  BF16 gather. Claim `d72aa36ea`, implementation `225fd065f`. Files
+  `include/infernix/ops/qsa_mqa_fp8_cache.h`, `src/ops/qsa/{qsa_mqa_fp8_cache.cu,fp8_group.cuh,qsa_index_fp8.cu,sources.cmake}`,
+  `tests/ops/{test_qsa_mqa_fp8_cache.cpp,tests.cmake}`.
+  - Matched the layout in the local fork's `mistral_large5/nvidia/sparse_mqa_fp8_cache.py`
+    and the prefill gather in `sparse_mqa_triton.py`. Each unrotated token stores
+    K then V then four FP32 scales, in K0, K1, V0, V1 order. The two Ops take
+    device slot maps with negative entries skipped. Each CTA handles one row,
+    four warps of 128 values. The encoder is shared with the FP8 indexer.
+    Gather reads repeated slots into caller-provided BF16 [512,T] (1,024 B per
+    row). No internal scratch. This is an explicit gather for reference checks.
+  - **Checks** on the shared RTX 5090, CUDA 13.4, Windows MSVC Release. See the
+    §9.6 one-head append bullet for the complete build, test, PDL and source
+    commands. `infernix_ops_attention_test.exe qsa_mqa_fp8_cache` passed.
+    Two graph replays at each of T = 1, 16, 129, 8,160 (floor zero), 17 (0.125)
+    and 65 (0.126). The first 8,160-row pass covers all 32,640 finite BF16
+    absolute maxima. Independent FP64 lattice search and stored-scale decoding
+    check every cache byte and BF16 word, including skipped slots and guards.
+    Indexer regression tests `qsa_index_fp8` and `qsa_index_select_fp8` passed.
+  - **Mutations.** Replacing V1's scale with K0's zero changed exactly the
+    predicted gather values. Rejected negative and nonfinite floors, short
+    output and a 516-byte cache. No compiled source mutant.
+  - **Open** — no direct blocked attention loader, Program storage or CLI binding,
+    performance measurement or head-to-head R1 comparison. The eight existing
+    formats and the reference default remain separate integration work.
 
 - **Sparse-MQA KV.** All eight storages through QSA's `KVTile` loaders (K and V 256, one KV head). Hadamard-rotated keys
   for INT8/FP8/NVFP4/K8V4/VQ carry over unchanged (they do not depend on RoPE). `bf16` V is FP16 except under
