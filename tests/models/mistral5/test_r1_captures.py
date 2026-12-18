@@ -6,6 +6,7 @@ import unittest
 import numpy as np
 
 from tools.mistral5.reference.capture_checks import NativeWideReads, check_captures
+from tools.mistral5.upstream_check import FORK, compare
 
 
 class TestCaptureChecks(unittest.TestCase):
@@ -80,6 +81,40 @@ class TestCaptureChecks(unittest.TestCase):
         self.assertEqual(gate.calls, 1)
         self.assertFalse(envs.VLLM_BATCH_INVARIANT)
         self.assertIs(gate.other, envs.other)
+
+    def test_engine_pair(self):
+        prompt, generated = [0, 1, 3], [2, 3]
+        # Three 1-wide streams. Decode diverges at the first step, but
+        # every distribution after it is still compared by forced history.
+        for snapshot in (self.first, self.second, self.repeat):
+            snapshot["blocks"] = [(i, h[:, :3]) for i, h in snapshot["blocks"]]
+        self.params.update(dim=1, streams=3)
+        manifest = {"layout": "served", "vocab": 4, "sha256": "source"}
+        ref = dict(ids=prompt, generated=generated, first=self.first, second=self.second, repeat=self.repeat)
+        report = dict(slice_manifest=manifest, fork_commit=FORK, blocks=["gdp", "mqa"], generated=generated,
+                      prompt_tokens=3, finite=True, comparison=self.report(), kv_cache_dtype="bfloat16",
+                      native_wide_reads=False, native_gate_checks=0)
+        engine = dict(slice_manifest=manifest, route="served-a16-bf16kv", layers=2, prompt=prompt,
+                      generated=generated, free=[3, 2], positions=[0, 2, 3], native_wide_reads=False,
+                      decode_equals_scoring=True)
+        bits = (np.stack([h for _, h in self.second["blocks"]]).view("<u4") >> 16).astype("<u2")
+        bits[1, 3, 2] ^= 1
+        logits = np.eye(4, dtype=np.float32)[[0, 2, 3]] * 4
+        logits[2, 0] = 5
+
+        def pair(**changes):
+            return compare(report, ref, engine | changes, bits, logits, bits, logits[-2:], vocab=4, dim=1)
+
+        result = pair()
+        self.assertEqual(result["first_greedy_difference"]["output_index"], 0)
+        self.assertEqual(result["logits_vs_prefill"]["max_kl_position"], 3)
+        self.assertEqual(result["logits_vs_decode"]["top1_matches"], 1)
+        self.assertTrue(result["blocks_vs_prefill"][1][2]["repeat_vs_prefill"]["exceeded"])
+        for change in (dict(positions=[0, 1, 3]), dict(prompt=[0, 2, 3]), dict(generated=[1, 3]),
+                       dict(native_wide_reads=True), dict(route="default"), dict(slice_manifest={}),
+                       dict(decode_equals_scoring=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                pair(**change)
 
 
 if __name__ == "__main__":

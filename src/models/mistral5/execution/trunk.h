@@ -34,6 +34,9 @@ struct TrunkCall {
     // readout) at one input column, for score_tokens hidden readout.
     Tensor readout;
     int readout_column = -1;
+    // Qualification only. After each complete block, copy all three
+    // post-write residual streams to BF16 [9216,T,layers].
+    Tensor block_streams;
     DeviceFault fault;
 };
 

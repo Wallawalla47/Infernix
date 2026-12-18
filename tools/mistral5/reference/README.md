@@ -59,6 +59,35 @@ Pass mixer positions in execution order. For the dense FFN check, build in a sep
 `--positions 0,4,5`. The pattern becomes `M-M*E`. The dense FFN has its own tensor position (1), while
 the shortcut MoE moves with its mixer from position 5 to 3. Both suffixes occupy a DSA sharing slot.
 
+## Diagnose the served A16 route
+
+Use the same full-vocabulary slice for conversion and R1. Run the opt-in
+Engine test in the checkout containing the native build. With the shell
+variables above, one example on Linux is
+
+```bash
+export INFERNIX_TEST_MISTRAL5_SLICE="$out/m1.infernix"
+export INFERNIX_TEST_MISTRAL5_R1="$out/R1-SB"
+export INFERNIX_TEST_MISTRAL5_TRACE="$out/engine-sb"
+build/tests/infernix_mistral5_pair_real_test
+python3.11 -m tools.mistral5.upstream_check --source "$out/served" \
+    --r1 "$INFERNIX_TEST_MISTRAL5_R1" --engine "$INFERNIX_TEST_MISTRAL5_TRACE" \
+    --out "$out/served-a16-vs-sb.json"
+```
+
+Repeat with R1-SB-native and fresh trace and result paths. The test
+requires a repeat capture. It compares the public scoring logits to a
+block-by-block run and to forced decoding. The reader checks the slice
+digest, verifies the artifact against the source and reports the first
+free-running mismatch. It continues comparing logits on the frozen
+history after that point. Positions include the two sides of the
+2,048-key transition when present.
+
+This diagnostic uses the serving weight set with A16 activations.
+R1 uses MXFP8 activations on selected projections. Treat every envelope
+exceedance as a finding requiring attribution. This does not qualify
+the design reference, the lossless route or full-model quality.
+
 ## Historical spike
 
 The 2026-12-17 spike used a vocabulary prefix. Its logits have a different softmax denominator.

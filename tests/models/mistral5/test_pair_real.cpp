@@ -1,0 +1,217 @@
+// Opt-in diagnostic on the very slice the pinned reference used. The
+// Engine and a block-tapped pass must agree before comparing to R1.
+#include "infernix/engine.h"
+#include "models/mistral5/execution/trunk.h"
+#include "models/mistral5/program/state.h"
+#include "real_matrix.h"
+
+#include <nlohmann/json.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <numeric>
+
+namespace {
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+constexpr int H = 3072, V = 262144, chunk = 128;
+
+Json read_json(const fs::path& path) {
+    std::ifstream input(path);
+    if (!input) { throw std::runtime_error("missing " + path.string()); }
+    return Json::parse(input);
+}
+
+template<class T>
+void save(const fs::path& path, const std::vector<T>& values) {
+    std::ofstream file(path, std::ios::binary);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(T));
+    file.close();
+}
+
+// One independent native pass, attention and GDP state carried across
+// chunks. Consume only the same N+G-1 inputs as CausalScoring.
+int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>& tokens,
+          const std::vector<std::uint32_t>& selected, const std::vector<float>& expected, int prompt = 0) {
+    artifact::Reader reader(file);
+    DeviceContext device;
+    auto model = m::load_trunk(reader, m::plan_trunk(reader, m::WeightSet::Served), &device);
+    const auto layers = static_cast<int>(model.layers.size());
+    check(model.head.n == V, "full vocabulary required");
+    const int count = static_cast<int>(tokens.size() - 1);
+    const int pages = (count + 63) / 64;
+    auto layout = m::plan_state(model.config, {1, 1, static_cast<unsigned>(pages), 0, KvCacheStorage::BFloat16});
+    DeviceBuffer state(layout.bytes);
+    state.fill();
+    auto views = layout.bind({state.p, state.bytes});
+    const auto bytes = m::trunk_workspace_bytes(model, std::min(chunk, count), count + 1, KvCacheStorage::BFloat16);
+    WorkspaceArena main(bytes.main), expert(bytes.experts);
+    CudaCompletionEvent ready(device), done(device);
+    auto ids = t::to_device(tokens);
+    std::vector<int> numbers(count);
+    std::iota(numbers.begin(), numbers.end(), 0);
+    auto index = t::to_device(numbers);
+    const Tensor table(index.p, DType::I32, {pages, 1}), zero(index.p, DType::I32, {1});
+    auto missing = t::to_device(std::vector<int>(512, -1));
+    DeviceBuffer staging(32 * 3342336);
+    std::vector<ops::MoeExpertSource> sources(model.config.ffns_of(m::Ffn::Moe));
+    for (auto& source : sources) {
+        source.frames = static_cast<int*>(missing.p);
+        source.staging_base = static_cast<Byte*>(staging.p);
+        source.staging_slots = 32;
+    }
+    DeviceBuffer output(H * chunk * 2), scores(V * 4), streams(3 * H * chunk * layers * 2ULL);
+    std::vector<Word> all(static_cast<std::size_t>(layers) * count * 3 * H);
+    std::size_t next = 0;
+    bool match = true;
+    for (int start = 0; start < count;) {
+        const bool decode = prompt && start >= prompt;
+        const int n = decode ? 1 : std::min(chunk, (prompt ? prompt : count) - start);
+        const Tensor pos(static_cast<int*>(index.p) + start, DType::I32, {n});
+        const Tensor input(static_cast<int*>(ids.p) + start, DType::I32, {n});
+        Tensor hidden(output.p, DType::BF16, {H, n});
+        m::TrunkCall call{.recurrent = views.recurrent, .attention = views.attention, .residency = sources};
+        if (decode) { call.source_slots = call.destination_slots = zero; }
+        call.sparse = {.batch = {.block_tables = table, .table_rows = zero, .positions = pos,
+                                  .batch = 1, .width = n},
+                       .index_tables = table, .index_slots = pos, .max_context = count + 1};
+        call.block_streams = Tensor(streams.p, DType::BF16, {3 * H, n, layers});
+        m::trunk_forward(model, input, call, hidden, nullptr, main, expert, device.execution_view(),
+                         {device.transfer_stream, ready, done});
+        device.synchronize();
+        for (int i = 0; i < layers; ++i) {
+            streams.copy_to_host(all.data() + (std::size_t(i) * count + start) * 3 * H,
+                                 6ULL * H * n, 6ULL * H * n * i);
+        }
+        while (next < selected.size() && selected[next] < static_cast<unsigned>(start + n)) {
+            Tensor logits(scores.p, DType::FP32, {V, 1});
+            m::vocabulary_logits(model.head, hidden.slice(1, static_cast<int>(selected[next]) - start, 1),
+                                 logits, device.stream);
+            device.synchronize();
+            const auto values = t::from_device<float>(scores, V);
+            match &= std::equal(values.begin(), values.end(), expected.begin() + next * V);
+            ++next;
+        }
+        start += n;
+    }
+    check(next == selected.size(), "missing selected logits");
+    save(out / (prompt ? "decode-streams.bf16" : "streams.bf16"), all);
+    check(match, "tap changed logits");
+    return layers;
+}
+
+void pair(const fs::path& file, const fs::path& reference, const fs::path& out) {
+    const auto report = read_json(reference / "report.json");
+    const auto artifact_id = artifact::Reader(file).artifact_id();
+    const auto& manifest = report.at("slice_manifest");
+    check(manifest.at("layout") == "served" && manifest.at("vocab") == V &&
+          report.at("kv_cache_dtype") == "bfloat16" && report.at("finite").get<bool>() &&
+          report.at("comparison").contains("repeat_vs_prefill"), "need full served R1-SB with repeat");
+    const auto prompt = read_json(reference / "ids.json").get<std::vector<TokenId>>();
+    const auto generated = report.at("generated").get<std::vector<TokenId>>();
+    check(!prompt.empty() && !generated.empty() && generated.size() <= 64 &&
+          report.at("prompt_tokens") == prompt.size() && prompt.size() + generated.size() <= 8192, "pair extent");
+    std::vector<TokenId> tokens = prompt;
+    tokens.insert(tokens.end(), generated.begin(), generated.end());
+    check(std::all_of(tokens.begin(), tokens.end(), [](int id) { return id >= 0 && id < V; }), "bad ID");
+    check(fs::create_directories(out), "capture needs a fresh directory");
+    EngineOptions opts;
+    opts.artifact_path = file;
+    opts.max_context = static_cast<unsigned>(tokens.size());
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    opts.prefill_chunk = chunk;
+    opts.mistral5_weights = Mistral5Weights::Served;
+    opts.kv_cache = KvCacheStorage::BFloat16;
+    opts.fast_paths = opts.use_cuda_graph = opts.context_cache.enabled = false;
+    opts.purpose = EnginePurpose::CausalScoring;
+    ScoreOptions query;
+    const auto first = static_cast<std::uint32_t>(prompt.size() - 1);
+    for (std::uint32_t i = 0; i + 1 < tokens.size(); ++i) {
+        if (i == 0 || i == 2047 || i == 2048 || i >= first) { query.logits_positions.push_back(i); }
+    }
+    std::vector<float> logits;
+    {
+        Engine engine(opts);
+        const auto& load = engine.load_summary();
+        check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == "served" &&
+              load.prefill_signature == "mistral5-a16", "unexpected arithmetic");
+        logits = engine.score_tokens(tokens, 1, query).logits;
+        check(logits.size() == query.logits_positions.size() * V && std::all_of(logits.begin(), logits.end(),
+              [](float x) { return std::isfinite(x); }), "bad scoring logits");
+    }
+    save(out / "logits.f32", logits);
+    const int layers = trace(file, out, tokens, query.logits_positions, logits);
+    opts.purpose = EnginePurpose::Generation;
+    auto engine = std::make_unique<Engine>(opts);
+    RequestOptions request;
+    request.execution.sampling.temperature = 0.0F;
+    request.execution.requested_output_tokens = static_cast<std::uint32_t>(generated.size());
+    request.stop.include_model_defaults = false;
+    request.output.raw = true;
+    const auto free = engine->generate(engine->prepare_tokens(prompt), request);
+    check(free.generated_token_ids.size() == generated.size(), "incomplete free decode");
+    for (auto id : generated) { request.execution.constraint.steps.push_back({id}); }
+    request.execution.constraint.capture_logits = true;
+    const auto forced = engine->generate(engine->prepare_tokens(prompt), request);
+    engine.reset();
+    check(forced.generated_token_ids == generated && forced.constrained_draws.size() == generated.size(),
+          "history mismatch");
+    std::vector<float> decoded;
+    bool equal = true;
+    for (std::size_t i = 0; i < generated.size(); ++i) {
+        const auto& row = forced.constrained_draws[i].logits;
+        const auto at = logits.end() - (generated.size() - i) * V;
+        check(row.size() == V && std::all_of(row.begin(), row.end(), [](float x) { return std::isfinite(x); }),
+              "bad forced logits");
+        decoded.insert(decoded.end(), row.begin(), row.end());
+        const auto mismatch = std::mismatch(row.begin(), row.end(), at);
+        if (mismatch.first != row.end()) {
+            equal = false;
+            int diff = 0;
+            float worst = 0;
+            for (int j = 0; j < V; ++j) {
+                diff += row[j] != at[j];
+                worst = std::max(worst, std::abs(row[j] - at[j]));
+            }
+            std::printf("position %u: %d differences, max %g, first at %lld: %g vs %g\n",
+                        first + static_cast<unsigned>(i), diff, worst,
+                        static_cast<long long>(mismatch.first - row.begin()), *mismatch.first, *mismatch.second);
+        }
+    }
+    save(out / "decode.f32", decoded);
+    std::vector<std::uint32_t> tail(generated.size());
+    std::iota(tail.begin(), tail.end(), first);
+    trace(file, out, tokens, tail, decoded, static_cast<int>(prompt.size()));
+    std::vector<unsigned> identity;
+    for (auto b : artifact_id) { identity.push_back(std::to_integer<unsigned>(b)); }
+    Json result{{"route", "served-a16-bf16kv"}, {"artifact", fs::absolute(file).string()},
+                {"decode_equals_scoring", equal},
+                {"artifact_id", identity}, {"layers", layers},
+                {"slice_manifest", manifest}, {"prompt", prompt}, {"generated", generated},
+                {"free", free.generated_token_ids}, {"positions", query.logits_positions},
+                {"native_wide_reads", report.at("native_wide_reads")}};
+    std::ofstream marker(out / "engine.json");
+    marker.exceptions(std::ios::failbit | std::ios::badbit);
+    marker << result.dump(2);
+    marker.close();
+    check(equal, "decode disagrees with scoring");
+    std::printf("PASS %d layers, %zu inputs, %zu vocabulary rows, %zu forced steps\n",
+                layers, tokens.size() - 1, query.logits_positions.size(), generated.size());
+}
+} // namespace
+
+int main() {
+    const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_SLICE");
+    const auto* reference = std::getenv("INFERNIX_TEST_MISTRAL5_R1");
+    const auto* out = std::getenv("INFERNIX_TEST_MISTRAL5_TRACE");
+    if (!file || !*file || !reference || !*reference || !out || !*out) { return 77; }
+    try {
+        pair(file, reference, out);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

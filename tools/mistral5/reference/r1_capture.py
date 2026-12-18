@@ -23,6 +23,7 @@ usage (in the fork's environment): python r1_capture.py SLICE_DIR OUT_DIR (--ids
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -184,6 +185,11 @@ def main():
     with open(os.path.join(args.slice, "params.json"), encoding="utf-8") as f:
         params = json.load(f)
         vocab = params["vocab_size"]
+    with open(os.path.join(args.slice, "slice.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    with open(os.path.join(args.slice, "consolidated.safetensors"), "rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != manifest["sha256"]:
+            raise ValueError("staged checkpoint does not match slice.json")
     if args.corpus and not args.tokenizer:
         parser.error("--corpus needs --tokenizer")
     ids = prompt_ids(args, vocab)
@@ -215,10 +221,9 @@ def main():
         llm.generate([TokensPrompt(prompt_token_ids=ids + generated[:-1])], prefill, use_tqdm=False)
         third = snapshot()
 
-    manifest = os.path.join(args.slice, "slice.json")
     report = {
         "slice": args.slice,
-        "slice_manifest": json.load(open(manifest, encoding="utf-8")) if os.path.exists(manifest) else None,
+        "slice_manifest": manifest,
         "fork_commit": fork_commit(),
         "kv_cache_dtype": args.kv_cache_dtype,
         "patches": PATCHES,

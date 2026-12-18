@@ -137,6 +137,10 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if constexpr (run) {
             finish_block(layer.wide, ffn, streams, update, layer.latent ? &routed : nullptr, reads(i + 1), work,
                          stream, layer.latent ? &experts->done : nullptr);
+            if (call.block_streams.data) {
+                auto* dst = static_cast<std::byte*>(call.block_streams.data) + i * streams.bytes();
+                CUDA_CHECK(cudaMemcpyAsync(dst, streams.data, streams.bytes(), cudaMemcpyDeviceToDevice, stream));
+            }
             if (call.readout.data) {
                 const auto& from = i + 1 == trunk.layers.size() ? hidden : x;
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint16_t*>(call.readout.data) + i * 3072,
@@ -183,6 +187,12 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
     const auto& cfg = trunk.config;
     const auto& batch = call.sparse.batch;
     const int n = ids.ne[0];
+    const auto& capture = call.block_streams;
+    if (capture.data && (capture.dtype != DType::BF16 || !capture.is_contiguous() || capture.ne[0] != 9216 ||
+                         capture.ne[1] != n || capture.ne[2] != static_cast<int>(trunk.layers.size()) ||
+                         capture.ne[3] != 1)) {
+        throw std::invalid_argument("Mistral 5 block stream capture geometry");
+    }
     if (call.readout.data && (call.readout_column < 0 || call.readout_column >= n ||
         call.readout.dtype != DType::BF16 || !call.readout.is_contiguous() || call.readout.ne[0] != 3072 ||
         call.readout.ne[1] != static_cast<int>(trunk.layers.size()))) {
