@@ -115,6 +115,14 @@ int main() {
                 mistral5::ChatRequest request{.messages = messages, .tool_jsons = tool_jsons,
                                               .continue_final = item.value("continue", false)};
                 if (item.contains("effort")) { request.effort = mistral5::effort_from_name(item.at("effort").get<std::string>()); }
+                if (item.contains("response_format")) {
+                    const Json& format = item.at("response_format");
+                    if (format.at("type") == "json_object") {
+                        request.json_schema = std::string(mistral5::kJsonObjectSchema);
+                    } else if (format.at("type") == "json_schema") {
+                        request.json_schema = format.at("schema_text").get<std::string>();
+                    }
+                }
                 actual = mistral5::encode_chat(tokenizer, tokens, request);
             } catch (const mistral5::ChatEncodingError& e) {
                 error = e.what();

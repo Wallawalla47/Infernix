@@ -1676,10 +1676,15 @@ Tests taken from bugs other engines found on related Ops:
     conversations (35 encoded, 8 refused, both as mistral-common 2.0.0rc1 does) and 679 JSON texts against Python's
     `json.loads`/`dumps` (tricky literals, 300 random binary64 values, 300 random decimal literals; 29 refused):
     0 differences. Mutations caught: repr's fixed-notation bound (5 texts), unsorted tool results (1 conversation).
-  - **Not ported:** the Draft 7 validation of tool parameter schemas (an invalid schema is rendered, not refused),
-    the `json_schema` model setting (response formats), images, and nesting between 990 levels and CPython's
-    recursion limit. A tool declaration without `parameters` renders `{}`, which mistral-common's `Function` cannot
-    express. A mid-conversation system message after an assistant turn is refused, as the reference refuses it.
+  - **The `json_schema` model setting (2026-12-18).** `ChatRequest::json_schema` renders before `reasoning_effort`
+    by Python's `json`: a json_schema response format's own schema (strict or not), `kJsonObjectSchema` (any object
+    or array) for json_object, nothing for text. A schema that is not a JSON object is refused. Golden: 6 response
+    format cases (key order, Python number spellings, with tools, a refused array); mutation caught (the setting's
+    key order).
+  - **Not ported:** the Draft 7 validation of tool parameter and response schemas (an invalid schema is rendered,
+    not refused), images, and nesting between 990 levels and CPython's recursion limit. A tool declaration without
+    `parameters` renders `{}`, which mistral-common's `Function` cannot express. A mid-conversation system message
+    after an assistant turn is refused, as the reference refuses it.
 - **Output session.**
   - `[THINK]…[/THINK]` reasoning channel. A stray `[/THINK]` is absorbed. `[TOOL_CALLS]` from reasoning ends it.
   - Tool calls `[TOOL_CALLS]name[ARGS]{json}`, repeated for parallel calls. The arguments must be one JSON object;

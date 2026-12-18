@@ -350,7 +350,18 @@ class Encoder {
 public:
     Encoder(const text::Tokenizer& tokenizer, const ChatTokens& tokens) : tokenizer_(tokenizer), t_(tokens) {}
 
-    std::vector<int> run(const std::vector<Message>& messages, std::span<const std::string> tool_jsons, Effort effort) {
+    std::vector<int> run(const std::vector<Message>& messages, std::span<const std::string> tool_jsons, Effort effort,
+                         const std::optional<std::string>& json_schema) {
+        // The settings object, its keys sorted ("json_schema" before "reasoning_effort"), by Python's json.
+        std::string settings = "{";
+        if (json_schema) {
+            const auto schema = python_json::loads(*json_schema);
+            if (!schema || schema->kind != python_json::Value::Kind::Object) {
+                refuse("the response format's schema must be a JSON object");
+            }
+            settings += "\"json_schema\": " + python_json::dumps(*schema) + ", ";
+        }
+        settings += "\"reasoning_effort\": \"" + std::string(effort_name(effort)) + "\"}";
         out_ = {t_.bos};
         std::size_t first_user = messages.size();
         for (std::size_t i = 0; i < messages.size(); ++i) {
@@ -370,7 +381,7 @@ public:
                         out_.push_back(t_.tools_end);
                     }
                     out_.push_back(t_.settings);
-                    text("{\"reasoning_effort\": \"" + std::string(effort_name(effort)) + "\"}");
+                    text(settings);
                     out_.push_back(t_.settings_end);
                 }
                 out_.push_back(t_.inst);
@@ -476,7 +487,7 @@ Effort effort_from_name(std::string_view name) {
 std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens, const ChatRequest& request) {
     const std::vector<Message> messages = normalize(convert(request));
     validate(messages);
-    return Encoder(tokenizer, tokens).run(messages, request.tool_jsons, request.effort);
+    return Encoder(tokenizer, tokens).run(messages, request.tool_jsons, request.effort, request.json_schema);
 }
 
 } // namespace infernix::models::mistral5

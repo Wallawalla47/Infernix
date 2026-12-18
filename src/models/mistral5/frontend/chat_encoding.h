@@ -33,6 +33,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix::models::mistral5 {
@@ -62,12 +63,20 @@ enum class Effort : std::uint8_t { Low, High, Max };
 // throws ChatEncodingError, as the reference's settings builder refuses it.
 [[nodiscard]] Effort effort_from_name(std::string_view name);
 
+// The `json_schema` model setting of a JSON object response format (the reference's _JSON_OBJECT_OR_ARRAY_SCHEMA): any
+// object or array.
+inline constexpr std::string_view kJsonObjectSchema = R"({"anyOf": [{"type": "object"}, {"type": "array"}]})";
+
 struct ChatRequest {
     std::span<const ChatMessage> messages;
     std::span<const std::string> tool_jsons;
     Effort effort = Effort::High;
     // The final message is an assistant message the reply continues (the reference's prefix=True).
     bool continue_final = false;
+    // The `json_schema` model setting, as JSON text: a json_schema response format's schema (strict or not: the
+    // setting always carries the client's schema), kJsonObjectSchema for json_object, none for text. Rendered by Python's
+    // json (its key order and number spellings); it must be a JSON object. Not validated as Draft 7 (as tool schemas).
+    std::optional<std::string> json_schema;
 };
 
 [[nodiscard]] std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens,

@@ -3368,6 +3368,427 @@
     }
    ],
    "refused": "InvalidMessageStructureException: Conversation must start with a user message or system message"
+  },
+  {
+   "name": "format text",
+   "response_format": {
+    "type": "text"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "hi"
+     ]
+    }
+   ],
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "name": "format json_object",
+   "response_format": {
+    "type": "json_object"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "hi"
+     ]
+    }
+   ],
+   "tokens": [
+    1,
+    36,
+    3745,
+    7928,
+    90526,
+    1557,
+    6333,
+    3146,
+    5644,
+    1557,
+    80322,
+    4999,
+    1557,
+    1418,
+    6692,
+    10274,
+    6333,
+    4999,
+    1557,
+    1418,
+    4744,
+    171811,
+    2424,
+    1418,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "name": "format schema strict, key order kept",
+   "effort": "low",
+   "response_format": {
+    "type": "json_schema",
+    "strict": true,
+    "schema_text": "{\"type\": \"object\", \"properties\": {\"b\": {\"type\": \"integer\"}, \"a\": {\"type\": \"string\", \"description\": \"caf\\u00e9 \\\"q\\\"\"}}, \"required\": [\"b\", \"a\"]}"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "hi"
+     ]
+    }
+   ],
+   "tokens": [
+    1,
+    36,
+    3745,
+    7928,
+    90526,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    1098,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    37375,
+    10274,
+    1418,
+    1097,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    2352,
+    61989,
+    5975,
+    1113,
+    1893,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    1098,
+    1588,
+    1418,
+    1097,
+    6230,
+    2424,
+    1418,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "name": "format schema non-strict, Python numbers",
+   "effort": "max",
+   "response_format": {
+    "type": "json_schema",
+    "strict": false,
+    "schema_text": "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":1.0,\"maximum\":1e5,\"multipleOf\":0.1}}}"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "hi"
+     ]
+    }
+   ],
+   "tokens": [
+    1,
+    36,
+    3745,
+    7928,
+    90526,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    1120,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    12944,
+    1588,
+    1418,
+    113747,
+    1557,
+    1032,
+    1049,
+    1046,
+    1048,
+    1044,
+    1418,
+    105661,
+    1557,
+    1032,
+    2270,
+    1860,
+    1046,
+    1048,
+    1044,
+    1418,
+    106309,
+    5644,
+    1557,
+    1032,
+    1048,
+    1046,
+    1049,
+    3500,
+    2424,
+    1418,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "name": "format schema with tools",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "response_format": {
+    "type": "json_schema",
+    "schema_text": "{\"type\": \"object\"}"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    }
+   ],
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    29317,
+    1320,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    10274,
+    1418,
+    10860,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    1099,
+    1588,
+    1418,
+    1102,
+    6230,
+    29147,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    7928,
+    90526,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    10274,
+    1418,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4
+   ]
+  },
+  {
+   "name": "format schema not an object refused",
+   "response_format": {
+    "type": "json_schema",
+    "schema_text": "[1]"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "hi"
+     ]
+    }
+   ],
+   "refused": "ValidationError: 1 validation error for JsonSchema\nschema\n  Input should be a valid dictionary [type=dict_type]\n    For further information visit https://errors.pydantic.dev/2.14/v/dict_type"
   }
  ],
  "json": [

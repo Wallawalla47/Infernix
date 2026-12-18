@@ -33,7 +33,7 @@ import mistral_common
 from mistral_common.exceptions import MistralCommonException
 from mistral_common.protocol.instruct.chunk import TextChunk, ThinkChunk
 from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
-from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.request import ChatCompletionRequest, JsonSchema, ResponseFormat, ResponseFormats
 from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.protocol.instruct.validator import ValidationMode
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
@@ -143,6 +143,25 @@ CASES: list[dict] = [
     {"name": "bad call name refused", "tools": [WEATHER],
      "messages": [user("q"), assistant(calls=[("abc123def", "get weather", "{}")]), tool("abc123def", "ok")]},
     {"name": "tool first refused", "messages": [tool("abc123def", "ok"), user("q")]},
+    # Response formats: the json_schema model setting (schemas as JSON text: their key order is the client's).
+    {"name": "format text", "response_format": {"type": "text"}, "messages": [user("hi")]},
+    {"name": "format json_object", "response_format": {"type": "json_object"}, "messages": [user("hi")]},
+    {"name": "format schema strict, key order kept", "effort": "low",
+     "response_format": {"type": "json_schema", "strict": True,
+                         "schema_text": '{"type": "object", "properties": {"b": {"type": "integer"}, '
+                                        '"a": {"type": "string", "description": "caf\\u00e9 \\"q\\""}}, '
+                                        '"required": ["b", "a"]}'},
+     "messages": [user("hi")]},
+    {"name": "format schema non-strict, Python numbers", "effort": "max",
+     "response_format": {"type": "json_schema", "strict": False,
+                         "schema_text": '{"type":"object","properties":{"x":{"type":"number","minimum":1.0,'
+                                        '"maximum":1e5,"multipleOf":0.1}}}'},
+     "messages": [user("hi")]},
+    {"name": "format schema with tools", "tools": [WEATHER],
+     "response_format": {"type": "json_schema", "schema_text": '{"type": "object"}'},
+     "messages": [user("q")]},
+    {"name": "format schema not an object refused",
+     "response_format": {"type": "json_schema", "schema_text": "[1]"}, "messages": [user("hi")]},
 ]
 
 
@@ -211,8 +230,16 @@ def request(case: dict) -> ChatCompletionRequest:
                                         parameters=t["function"].get("parameters", {}),
                                         strict=t["function"].get("strict", False)))
                  for t in case["tools"]]
+    extra = {}
+    if fmt := case.get("response_format"):
+        if fmt["type"] == "json_schema":
+            extra["response_format"] = ResponseFormat(
+                type=ResponseFormats.json_schema,
+                json_schema=JsonSchema(name="answer", schema=json.loads(fmt["schema_text"]), strict=fmt.get("strict", False)))
+        else:
+            extra["response_format"] = ResponseFormat(type=ResponseFormats(fmt["type"]))
     return ChatCompletionRequest(model="mistral5", messages=messages, tools=tools,
-                                 reasoning_effort=case.get("effort"))
+                                 reasoning_effort=case.get("effort"), **extra)
 
 
 def main() -> None:
