@@ -59,7 +59,7 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
                                cudaMemcpyDeviceToDevice, stream));
 }
 
-void Program::propose(const SparseMqaCall& target) {
+int Program::propose(const SparseMqaCall& target) {
     const int batch = target.batch.batch;
     const int width = target.batch.width, drafts = width - 1, columns = batch * width;
     const int vocab = model_.head.n;
@@ -99,7 +99,19 @@ void Program::propose(const SparseMqaCall& target) {
         // verifier consumes all proposals of row b contiguously.
         const bool strided = batch > 1 && drafts > 1;
         token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
-        ops::argmax(proposal, token, vocab, stream);
+        if (batch == 1 && plan_.draft_min_p > 0) {
+            // The candidate is always the greedy head winner, including
+            // with a sampled target. No target draw feeds this cut.
+            auto confidence = plan_.confidence.bind(backing_);
+            WorkspaceArena work(plan_.sample.bind(backing_));
+            ops::argmax_with_probability(proposal, token, confidence, vocab, work, stream);
+            float probability = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&probability, confidence.data, sizeof(probability), cudaMemcpyDeviceToHost, stream));
+            sync();
+            if (!(probability >= plan_.draft_min_p)) { return i; }
+        } else {
+            ops::argmax(proposal, token, vocab, stream);
+        }
         if (strided) {
             CUDA_CHECK(cudaMemcpy2DAsync(static_cast<int*>(offered.data) + i, drafts * sizeof(int),
                                          token.data, sizeof(int), sizeof(int), batch, cudaMemcpyDeviceToDevice, stream));
@@ -110,11 +122,12 @@ void Program::propose(const SparseMqaCall& target) {
         auto verify = ids.view({width, batch});
         ops::speculative_prepare_verify_ids(anchors, offered.view({drafts, batch}), extents, verify, stream);
     }
+    return drafts;
 }
 
 PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider) {
     const int batch = static_cast<int>(rows.size());
-    const int width = drafts + 1, columns = batch * width;
+    int width = drafts + 1, columns = batch * width;
     const auto stream = device_.stream;
     const int vocab = model_.head.n;
     std::array<int, kMaxLanes> slots{}, bad{};
@@ -173,11 +186,23 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         auto previous = plan_.previous.bind(backing_).slice(1, 0, batch);
         ops::gather_listed_columns(plan_.carry.bind(backing_), std::span(slots).first(batch), previous, stream);
     }
+    if (batch == 1) { upload_pinned(ids.data, &params[2], sizeof(int), stream); }
+    if (batch == 1 && plan_.draft_min_p > 0) {
+        const int kept = propose(page_call(rows, 0, width, true));
+        if (!kept) {
+            run(rows, 1, true, true);
+            return draw(rows, true, provider);
+        }
+        if (kept < drafts) {
+            drafts = kept;
+            columns = width = kept + 1;
+            upload_pinned(data.data, &drafts, sizeof(int), stream);
+        }
+    }
     auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    if (batch == 1) { upload_pinned(ids.data, &params[2], sizeof(int), stream); }
     run(rows, width, true, true, true);
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});

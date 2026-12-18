@@ -187,7 +187,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     const int batch = sparse.batch.batch, width = sparse.batch.width;
     const int n = batch * width;
     const bool verify = decode && width > 1;
-    if (verify) { propose(sparse); }
+    // With a one-row confidence cut the proposals are already
+    // materialized and the selected graph verifies just their prefix.
+    if (verify && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
     const auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
     for (auto& cache : state_.attention) {
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }

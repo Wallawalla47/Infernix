@@ -474,6 +474,7 @@ void test_library() {
                   nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
             const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
             check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
+            check(supports_option(serve_table(), nano, "--spec-min-p"), "Nano explicit MTP confidence gate");
             for (const char* option : {"--expert-ram-mib", "--expert-ram-layout", "--expert-pin-mib", "--expert-stripe"}) {
                 check(supports_option(serve_table(), nano, option), "Nano expert tier options");
             }

@@ -56,6 +56,8 @@ struct ProgramLayout {
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     LayoutRegion sample;
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
+    TensorRegion confidence;
+    float draft_min_p = 0.0F;
     TensorRegion image_cells;
     GdnReplayRecordLayout replay;
     int drafts = 0;
@@ -175,7 +177,7 @@ private:
     Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound);
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
-    void propose(const SparseMqaCall& target);
+    int propose(const SparseMqaCall& target);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
     PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);

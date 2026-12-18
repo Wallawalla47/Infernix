@@ -351,6 +351,8 @@ INFERNIX_OP_TEST(argmax) {
             }
         }
     }
+    failures += probability_case(make_draft_logits(262144, 262144, 1), 262144, 262144, 1,
+                                 "Nano full MTP head FP32", DType::FP32);
     std::cout << (failures ? "FAIL" : "OK") << " argmax\n";
     return failures ? 1 : 0;
 }

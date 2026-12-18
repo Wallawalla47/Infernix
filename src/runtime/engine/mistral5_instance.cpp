@@ -78,6 +78,12 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         o.speculative.backend = single_draft ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
     }
     const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
+    if (!scoring && o.speculative.backend == SpeculativeBackend::None && o.speculative.draft_min_p) {
+        throw std::invalid_argument("Mistral 5 --spec-min-p requires --spec mtp");
+    }
+    if (const auto p = o.speculative.draft_min_p; p && !scoring && mtp && !(*p >= 0.0F && *p <= 1.0F)) {
+        throw std::invalid_argument("Mistral 5 --spec-min-p must be in [0,1]");
+    }
     if (o.reference) {
         if (!o.mistral5_reference_experts) { o.mistral5_reference_experts = Mistral5ReferenceExperts::Mxfp8; }
         if (o.mistral5_reference_experts != Mistral5ReferenceExperts::Mxfp8 &&
@@ -156,13 +162,13 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         }
         if (mtp) {
             auto& spec = o.speculative;
-            if (spec.draft_tokens > m::kMaxDrafts || spec.draft_min_p.value_or(0) != 0 ||
+            if (spec.draft_tokens > m::kMaxDrafts ||
                 spec.proposal_head == ProposalHead::Optimized ||
                 std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; }) ||
                 (o.kv_cache != KvCacheStorage::BFloat16 && o.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
                  o.kv_cache != KvCacheStorage::Fp8Blocked && o.kv_cache != KvCacheStorage::Int8Group64)) {
                 throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full head, no tree, "
-                                            "no min-p gate and bf16, fp8, fp8-blocked or int8 KV");
+                                            "and bf16, fp8, fp8-blocked or int8 KV");
             }
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
                 const auto depth = single_draft ? 1U : 3U;

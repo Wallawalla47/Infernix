@@ -146,7 +146,7 @@ constexpr std::array kRules = {
     // Speculative decoding: DFlash2 companions (Flash-Next, Qwen4-35B-A3B, Inkling 2) and DSpine (the dense 27B); one
     // drafter's min-p cut on the Qwen families; the refusal gate (Inkling 2, the dense 27B, the Qwen4 family).
     OptionRule{"--draft-model", kDense | kQwen4Models | kInkling, 0, "", nullptr},
-    OptionRule{"--spec-min-p", kQwenModels, 0, "", nullptr},
+    OptionRule{"--spec-min-p", kQwenModels | kMistral5, 0, "", nullptr},
     OptionRule{"--dynamic-ablation", kDense | kQwen4Models | kInkling, 0, "", nullptr},
     // infernix-serve's own (thinking and tools): Inkling 2's template has an effort instead of preserve_thinking, its
     // output session has no loop guard or tolerant tool-call parsing, and its constrained tool route has no

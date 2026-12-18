@@ -1,5 +1,6 @@
 #include "models/mistral5/program/program.h"
 
+#include "infernix/ops/argmax.h"
 #include "infernix/ops/logits_validity.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/vocabulary_filter.h"
@@ -101,6 +102,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "input embeddings");
         }
         if (trunk.draft) {
+            plan.draft_min_p = options.speculative.draft_min_p.value_or(0.0F);
+            if (plan.draft_min_p > 0) {
+                plan.confidence = b.add_tensor(DType::FP32, {1}, 256, "one-row MTP head confidence");
+                sample = std::max(sample, ops::argmax_with_probability_workspace_bytes(DType::FP32, vocab, vocab, 1));
+            }
             // Only the active rows and the current depth are packed,
             // without padding to the configured depth.
             plan.draft_ids = b.add_tensor(DType::I32, {plan.drafts * lanes}, 256, "proposal IDs");

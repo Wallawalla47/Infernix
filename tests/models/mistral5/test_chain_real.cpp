@@ -66,6 +66,55 @@ void verify_penalties(Engine& engine, const Trial& t) {
     std::printf("penalty %.6f: one count %d, two counts %d\n", penalty, choose(1), choose(2));
 }
 
+void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
+    options.speculative.draft_tokens = 3;
+    for (float p : {-0.1F, 1.01F, std::numeric_limits<float>::quiet_NaN()}) {
+        options.speculative.draft_min_p = p;
+        bool rejected = false;
+        try { (void)Engine::plan(options); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "invalid proposal probability");
+    }
+    struct Totals {
+        std::uint64_t offered = 0, accepted = 0, ordinary = 0;
+        bool operator==(const Totals&) const = default;
+    };
+    auto run = [&](float p, bool graph) {
+        options.speculative.draft_min_p = p;
+        options.use_cuda_graph = graph;
+        Engine engine(options);
+        check(engine.options().speculative.draft_min_p == p && engine.options().use_cuda_graph == graph,
+              "confidence gate discarded at startup");
+        Totals totals;
+        for (const auto& t : cases) {
+            const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
+            check(got.generated_token_ids == t.plain && got.finish_reason == t.reason,
+                  "gated verification changed plain IDs or termination");
+            if (!t.request.execution.constraint.empty()) {
+                check(!got.speculative.rounds, "forced token entered gated MTP");
+                continue;
+            }
+            totals.offered += got.speculative.drafted_tokens;
+            totals.accepted += got.speculative.accepted_tokens;
+            totals.ordinary += got.speculative.fallback_steps;
+        }
+        check(!engine.runtime_stats().device_main_kv_occupied_pages, "gated MTP leaked pages");
+        std::printf("gate %.3f graph=%d drafts %llu accepted %llu ordinary %llu\n", p, graph,
+                    static_cast<unsigned long long>(totals.offered),
+                    static_cast<unsigned long long>(totals.accepted),
+                    static_cast<unsigned long long>(totals.ordinary));
+        return totals;
+    };
+    const auto all = run(0, true);
+    const auto some = run(0.5F, true);
+    const auto eager = run(0.5F, false);
+    const auto strict = run(1, false);
+    check(eager == some && all.offered > some.offered && some.offered > strict.offered &&
+          some.accepted && strict.ordinary > some.ordinary && some.ordinary > all.ordinary,
+          "threshold failed to shorten the verified chain");
+    std::puts("PASS confidence cuts and uncapped target draws");
+}
+
 void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
     options.kv_cache = KvCacheStorage::Int8Group64;
     options.max_concurrency = 1;
@@ -315,6 +364,10 @@ void test(const char* path) {
     }
     opts.speculative.backend = SpeculativeBackend::Mtp;
     opts.max_concurrency = 1;
+    if (std::getenv("INFERNIX_TEST_MISTRAL5_GATE")) {
+        confidence_cut(opts, cases);
+        return;
+    }
     for (const auto depth : {1U, 3U, 7U}) {
         opts.speculative.draft_tokens = depth;
         const auto plan = Engine::plan(opts);
