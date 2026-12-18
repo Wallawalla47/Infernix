@@ -49,6 +49,8 @@ void packed_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto* tile_data = packed_segments ? static_cast<const PackedAttentionTile*>(tiles->data) : nullptr;
     if (q.ne[0] == 64) {
         launch_flash<64, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream);
+    } else if (q.ne[0] == 128) {
+        launch_flash<128, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream);
     } else {
         launch_flash<72, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream);
     }
@@ -100,6 +102,8 @@ void packed_attention_uniform_launch_with_tile(const Tensor& q, const Tensor& k,
     const std::int32_t query_tiles = segments * ((segment_length + tile_size - 1) / tile_size);
     if (q.ne[0] == 64) {
         uniform_launch<64>(q, k, v, segment_length, tile_size, query_tiles, out, stream);
+    } else if (q.ne[0] == 128) {
+        uniform_launch<128>(q, k, v, segment_length, tile_size, query_tiles, out, stream);
     } else {
         uniform_launch<72>(q, k, v, segment_length, tile_size, query_tiles, out, stream);
     }

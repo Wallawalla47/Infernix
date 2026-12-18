@@ -298,6 +298,11 @@ infernix_add_family_op_test(infernix_dspine_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine.cpp"
   LIBRARIES infernix_ops)
 
+infernix_add_family_op_test(infernix_vision_rope_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_rope.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_vision_rope_test PROPERTIES SKIP_RETURN_CODE 77)
+
 infernix_add_family_op_test(infernix_softmax_attention_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
