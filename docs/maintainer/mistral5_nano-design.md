@@ -1060,6 +1060,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.5 Per-token sparse indexer (D8)
 
+- **Claimed (2026-12-18, Codex)** — WS2 `qsa_index_select_fp8` only. Implement and test
+  paged FP8 SIMT scoring, signed shard top-2,048 and the deterministic winner merge
+  (§25.2 item 5). Leaves the tensor-core screen, sparse MQA and Program wiring open.
+
 - **Built (2026-12-18, Codex)** — WS2 FP8 index preparation, commit `cabba8e9e`. Source and
   tests are committed. **Device tests passed in Claude's 06:41 review (§9.4, `5b832bb38`).** Files include the
   [Op contract](../../include/infernix/ops/qsa_index_fp8.h), [four CUDA variants](../../src/ops/qsa/qsa_index_fp8.cu),
