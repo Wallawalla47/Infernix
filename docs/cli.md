@@ -30,6 +30,9 @@ one lane, plain generation and one-token MTP try a 4,096-token prefill
 chunk. The planner steps down when the workspace would crowd out the
 KV pool and expert cache. Other configurations use up to 128 tokens by
 default. Set `--prefill-chunk` to override the selection, up to 4,096.
+Single-lane generation with default weights and INT8 KV can also request
+up to 16,384. Larger chunks increase workspace and may reduce the
+expert cache.
 
 The startup log reports how many BF16 parameters were converted to MXFP8
 with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.

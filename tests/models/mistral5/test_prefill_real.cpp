@@ -15,7 +15,7 @@
 namespace {
 using namespace infernix;
 
-std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& ids, int length) {
+std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& ids, int length, bool timed = false) {
     RequestOptions request;
     request.execution.requested_output_tokens = 3;
     request.execution.sampling.temperature = 0.0F;
@@ -27,6 +27,15 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
     }
     const std::vector<TokenId> prompt(ids.begin(), ids.begin() + length);
     const auto result = engine.generate(engine.prepare_tokens(prompt), request);
+    if (timed) {
+        if (!result.expert_cache) { throw std::runtime_error("missing wide request hit counters"); }
+        const auto& cache = *result.expert_cache;
+        std::printf("width %u prompt %d first %.5f s prefill %.2f tok/s hits %llu/%llu\n",
+                    engine.options().prefill_chunk, length, result.timings.first_token_seconds,
+                    length / result.timings.prefill_seconds,
+                    static_cast<unsigned long long>(cache.hits - cache.decode_hits),
+                    static_cast<unsigned long long>(cache.routed - cache.decode_routed));
+    }
     if (result.constrained_draws.size() != 3) { throw std::runtime_error("incomplete draws"); }
     std::vector<std::uint32_t> words;
     for (const auto& draw : result.constrained_draws) {
@@ -37,6 +46,81 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
         }
     }
     return words;
+}
+
+void wide_test(const char* path, const char* corpus, bool draft) {
+    std::ifstream input(corpus);
+    std::vector<TokenId> ids(16384);
+    for (auto& id : ids) {
+        if (!(input >> id)) { throw std::runtime_error("need 16384 Tekken IDs"); }
+    }
+    EngineOptions opts;
+    opts.artifact_path = path;
+    opts.max_context = 16388;
+    opts.kv_cache = KvCacheStorage::Int8Group64;
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    opts.context_cache.enabled = opts.use_cuda_graph = opts.fast_paths = false;
+    if (draft) {
+        opts.speculative.backend = SpeculativeBackend::Mtp;
+        opts.speculative.draft_tokens = 1;
+    }
+    opts.prefill_chunk = 16384;
+    auto invalid = opts;
+    const auto reject = [](const EngineOptions& options) {
+        try { (void)Engine::plan(options); }
+        catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("invalid wide profile admitted");
+    };
+    invalid.prefill_chunk = 16385;
+    reject(invalid);
+    invalid.prefill_chunk = 8192;
+    invalid.max_concurrency = 2;
+    invalid.speculative = {};
+    reject(invalid);
+    const auto widest = Engine::plan(opts);
+    if (!widest.fits || !widest.vram.expert_frames.value_or(0)) { throw std::runtime_error("wide plan"); }
+    const auto fixed = [](const EnginePlan& p) {
+        return p.vram.planned_bytes - p.vram.expert_cache_bytes.value();
+    };
+    std::vector<std::uint32_t> reference[2];
+    std::vector<TokenId> generated;
+    for (const auto width : {4096U, 8192U, 16384U}) {
+        opts.prefill_chunk = width;
+        opts.vram_headroom_bytes.reset();
+        const auto natural = Engine::plan(opts);
+        if (!natural.fits || fixed(natural) > fixed(widest)) { throw std::runtime_error("wide fixed bytes"); }
+        opts.vram_headroom_bytes = widest.vram.headroom_bytes + (fixed(widest) - fixed(natural));
+        const auto plan = Engine::plan(opts);
+        Engine engine(opts);
+        const auto memory = engine.memory_summary();
+        if (!memory.expert_cache) { throw std::runtime_error("missing wide cache memory summary"); }
+        const auto frames = memory.expert_cache->frames;
+        std::printf("chunk %u natural %u planned %u actual %u workspace %llu planned bytes %llu\n", width,
+                    natural.vram.expert_frames.value(), plan.vram.expert_frames.value(), frames,
+                    static_cast<unsigned long long>(plan.vram.workspace_bytes.value()),
+                    static_cast<unsigned long long>(plan.vram.planned_bytes));
+        if (!plan.fits || engine.options().prefill_chunk != width || frames != plan.vram.expert_frames.value()) {
+            throw std::runtime_error("wide load and plan differ");
+        }
+        for (int i = 0; i < 2; ++i) {
+            auto words = capture(engine, ids, i ? 8193 : 16384, true);
+            if (reference[i].empty()) { reference[i] = words; }
+            if (reference[i] != words) { throw std::runtime_error("wide prefill logits or successors"); }
+        }
+        if (draft) {
+            RequestOptions request;
+            request.execution.requested_output_tokens = 7;
+            request.execution.sampling.temperature = 0.0F;
+            request.stop.include_model_defaults = false;
+            request.output.raw = true;
+            auto result = engine.generate(engine.prepare_tokens(std::vector<TokenId>(ids.begin(), ids.end() - 7)), request);
+            if (generated.empty()) { generated = result.generated_token_ids; }
+            if (generated.size() != 7 || generated != result.generated_token_ids || !result.speculative.rounds) {
+                throw std::runtime_error("wide MTP frontier");
+            }
+        }
+    }
+    std::puts("PASS wide call logits and successors");
 }
 
 void test(const char* path, const char* corpus) {
@@ -100,7 +184,11 @@ int main() {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
         const auto* corpus = std::getenv("INFERNIX_TEST_MISTRAL5_CORPUS");
         if (!path || !*path || !corpus || !*corpus) { return 77; }
-        test(path, corpus);
+        if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
+            wide_test(path, corpus, *mode == '1');
+        } else {
+            test(path, corpus);
+        }
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

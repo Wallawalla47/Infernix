@@ -10,7 +10,7 @@
 
 namespace infernix::models::mistral5 {
 
-inline constexpr int kMaxPrefillChunk = 4096;
+inline constexpr int kMaxPrefillChunk = 16384;
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
     return {banks, 512, 10, lossless ? 0U : 512U};
