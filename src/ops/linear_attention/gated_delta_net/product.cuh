@@ -7,6 +7,7 @@
 // reproduces the verify block's bits.
 
 #include "infernix/ops/gated_delta_product.h"
+#include "ops/kernel/gdn_gate_values.cuh"
 #include "ops/linear_attention/gated_delta_net/recurrent.cuh"
 
 #include <cstdint>
@@ -52,12 +53,11 @@ template <class Access>
 __device__ __forceinline__ GdpTokenInputs load_gdp_token(const Access& access, const RecurrentCoordinates& coord,
                                                          std::int32_t token) {
     GdpTokenInputs in;
-    in.g = access.decay(coord, token);
+    access.gates(coord, token, in.g, in.beta);
 #pragma unroll
     for (int j = 0; j < kGdpSteps; ++j) {
         in.key[j]   = load_raw_qk_lane(access.key_ptr(coord, token, j), coord.dqk_base);
         in.value[j] = load_value_lane(access.value_ptr(coord, token, j), coord.lane, coord.dv_base);
-        in.beta[j]  = access.beta(coord, token, j);
     }
     return in;
 }
@@ -103,8 +103,6 @@ struct GdpColumnAccess {
     const __nv_bfloat16* q;
     const __nv_bfloat16* k;
     const __nv_bfloat16* v;
-    const float* g;
-    const float* beta_values;
     __nv_bfloat16* out;
     head_map heads;
 
@@ -122,12 +120,6 @@ struct GdpColumnAccess {
                                                              int step) const {
         return v + (value_row(column, coord) * kGdpSteps + step) * kGdpValueDim;
     }
-    __device__ __forceinline__ float decay_at(std::int64_t column, const RecurrentCoordinates& coord) const {
-        return g[value_row(column, coord)];
-    }
-    __device__ __forceinline__ float beta_at(std::int64_t column, const RecurrentCoordinates& coord, int step) const {
-        return beta_values[value_row(column, coord) * kGdpSteps + step];
-    }
     __device__ __forceinline__ const __nv_bfloat16* query_at(std::int64_t column,
                                                              const RecurrentCoordinates& coord) const {
         return q + qk_row(column, coord) * kGdpKeyDim;
@@ -137,9 +129,41 @@ struct GdpColumnAccess {
     }
 };
 
+// gdp_gating's gates (the direct form): g FP32 [H,C], beta FP32 [3,H,C].
+struct GdpStoredGates {
+    const float* g;
+    const float* beta_values;
+
+    __device__ __forceinline__ void at(std::int64_t column, const RecurrentCoordinates& coord, std::int32_t heads,
+                                       float& decay, float (&beta)[kGdpSteps]) const {
+        const std::int64_t row = column * heads + coord.value_head;
+        decay                  = g[row];
+#pragma unroll
+        for (int j = 0; j < kGdpSteps; ++j) { beta[j] = beta_values[row * kGdpSteps + j]; }
+    }
+};
+
+// The gating projection's rows (GdpGating), evaluated in place with gdp_gating's arithmetic (the batch update).
+struct GdpRawGates {
+    const __nv_bfloat16* decay;
+    const __nv_bfloat16* beta_logits;
+    std::int64_t decay_ld;
+    std::int64_t beta_ld;
+    const float* a_log;
+    const float* dt_bias;
+
+    __device__ __forceinline__ void at(std::int64_t column, const RecurrentCoordinates& coord, float& g,
+                                       float (&beta)[kGdpSteps]) const {
+        const std::uint32_t h = coord.value_head;
+        gdp_gate_values<kGdpSteps>(decay[column * decay_ld + h], beta_logits + column * beta_ld + h * kGdpSteps,
+                                   a_log[h], dt_bias[h], g, beta);
+    }
+};
+
 // The direct form: one sequence, column t is token t; grid (H, 1, kGdpStateTiles).
 struct GdpDirectAccess {
     GdpColumnAccess columns;
+    GdpStoredGates stored;
     const float* state_read;
     float* state_write;
     float scale;
@@ -161,11 +185,9 @@ struct GdpDirectAccess {
                                                               int step) const {
         return columns.value_at(token, coord, step);
     }
-    __device__ __forceinline__ float decay(const RecurrentCoordinates& coord, std::int32_t token) const {
-        return columns.decay_at(token, coord);
-    }
-    __device__ __forceinline__ float beta(const RecurrentCoordinates& coord, std::int32_t token, int step) const {
-        return columns.beta_at(token, coord, step);
+    __device__ __forceinline__ void gates(const RecurrentCoordinates& coord, std::int32_t token, float& g,
+                                          float (&beta)[kGdpSteps]) const {
+        stored.at(token, coord, columns.heads.H_v, g, beta);
     }
     __device__ __forceinline__ const __nv_bfloat16* query_ptr(const RecurrentCoordinates& coord,
                                                               std::int32_t token) const {
@@ -180,6 +202,7 @@ struct GdpDirectAccess {
 // (H, B, kGdpStateTiles).
 struct GdpBatchUpdateAccess {
     GdpColumnAccess columns;
+    GdpRawGates raw;
     const float* states_read;
     float* states_write;
     const std::int32_t* source_state_slots;
@@ -206,11 +229,9 @@ struct GdpBatchUpdateAccess {
                                                               int step) const {
         return columns.value_at(coord.batch, coord, step);
     }
-    __device__ __forceinline__ float decay(const RecurrentCoordinates& coord, std::int32_t) const {
-        return columns.decay_at(coord.batch, coord);
-    }
-    __device__ __forceinline__ float beta(const RecurrentCoordinates& coord, std::int32_t, int step) const {
-        return columns.beta_at(coord.batch, coord, step);
+    __device__ __forceinline__ void gates(const RecurrentCoordinates& coord, std::int32_t, float& g,
+                                          float (&beta)[kGdpSteps]) const {
+        raw.at(coord.batch, coord, g, beta);
     }
     __device__ __forceinline__ const __nv_bfloat16* query_ptr(const RecurrentCoordinates& coord, std::int32_t) const {
         return columns.query_at(coord.batch, coord);

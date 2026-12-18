@@ -2,8 +2,11 @@
 // FP64 oracle gdn_ref.h at the model's shape: 24 heads, keys 128, values 64, three steps a token. The kernels read the
 // checkpoint's head-major rows (a head's three keys, values and betas together); the oracle takes step-major arrays,
 // so the inputs are translated here, every (head, step) with its own values and every step its own beta, which a
-// transposed or reordered index cannot match. Also: a token's bits do not depend on how calls split the tokens or on
-// the form, the batch rows leave other slots alone, repeat runs are bit-identical, and the refusals.
+// transposed or reordered index cannot match. The gates come from the gating projection's raw rows (decay, then a
+// head's three beta logits): gdp_gating prepares them for the direct form, the batch update evaluates them in place,
+// and the oracle evaluates them in FP64. Also: gdp_gating against its own oracle at both column strides, a token's
+// bits do not depend on how calls split the tokens or on the form, the batch rows leave other slots alone, repeat
+// runs are bit-identical, and the refusals.
 //
 // The output criterion is the gated delta rule's recurrent profile (test_gated_delta_net.cpp): the same FP32 SIMT
 // arithmetic, BF16 output. The layout is the checkpoint's as the reference model reads it (the fork's
@@ -45,6 +48,10 @@ const float kScale   = 1.0f / std::sqrt(static_cast<float>(kKey));
 // most 7.5e-7 (weak decay, T = 33), so its limit is 1e-5.
 constexpr ReductionCriterion kOutCriterion{4.1e-3, 5.0e-6, 5.5e-3};
 constexpr ReductionCriterion kStateCriterion{1.0e-5, 1.0e-5, 3.9e-3};
+// gdp_gating's FP32 gates: gdn_gating's criterion, the same arithmetic (test_gdn_gating.cpp).
+constexpr PointwiseCriterion kGateCriterion{/*absolute=*/1.0e-7, /*relative=*/2.2e-7};
+// The gating projection's rows a column: 24 decay rows, then 72 beta logits (rows h*3 + j).
+constexpr int kGatingRows = kHeads + kSteps * kHeads;
 
 enum class Pattern { Ordinary, StrongDecay, WeakDecay, UnitBeta, NearCollinearKeys, ZeroState, LargeState };
 
@@ -61,11 +68,11 @@ const char* name(Pattern pattern) {
     return "?";
 }
 
-// Inputs in the kernels' layouts (innermost first): q [128,H,C], k [384,H,C], v [192,H,C], g [H,C], beta [3,H,C] over
-// C columns (tokens or batch rows), state [128,64,H] a sequence.
+// Inputs in the kernels' layouts (innermost first): q [128,H,C], k [384,H,C], v [192,H,C] and the gating rows [96,C]
+// over C columns (tokens or batch rows), A_log and dt_bias [H]; state [128,64,H] a sequence.
 struct Inputs {
     int columns = 0;
-    std::vector<float> q, k, v, g, beta;
+    std::vector<float> q, k, v, gating, a_log, dt_bias;
 };
 
 float uniform(std::mt19937& rng, float low, float high) {
@@ -79,8 +86,9 @@ Inputs make_inputs(int columns, Pattern pattern, std::uint32_t seed) {
     in.q.resize(static_cast<std::size_t>(kKey) * kHeads * columns);
     in.k.resize(static_cast<std::size_t>(kSteps) * kKey * kHeads * columns);
     in.v.resize(static_cast<std::size_t>(kSteps) * kValue * kHeads * columns);
-    in.g.resize(static_cast<std::size_t>(kHeads) * columns);
-    in.beta.resize(static_cast<std::size_t>(kSteps) * kHeads * columns);
+    in.gating.resize(static_cast<std::size_t>(kGatingRows) * columns);
+    in.a_log.resize(kHeads);
+    in.dt_bias.resize(kHeads);
     for (float& x : in.q) { x = uniform(rng, -1.0f, 1.0f); }
     for (float& x : in.v) { x = uniform(rng, -1.0f, 1.0f); }
     for (std::size_t row = 0; row < in.k.size() / kKey; ++row) {
@@ -93,12 +101,21 @@ Inputs make_inputs(int columns, Pattern pattern, std::uint32_t seed) {
                     : uniform(rng, -1.0f, 1.0f);
         }
     }
-    for (float& x : in.g) {
-        x = pattern == Pattern::StrongDecay ? uniform(rng, -8.0f, -4.0f)
-            : pattern == Pattern::WeakDecay ? uniform(rng, -1.0e-3f, 0.0f)
-                                            : uniform(rng, -2.0f, -0.01f);
+    // g = -exp(A_log) softplus(decay + dt_bias): about -0.02 .. -4 ordinarily, -2 .. -10 strong, under 1e-3 weak. The
+    // unit-beta logits round to sigmoid 1 in FP32.
+    for (float& x : in.a_log) { x = uniform(rng, -0.4f, 0.4f); }
+    for (float& x : in.dt_bias) { x = uniform(rng, -0.5f, 0.5f); }
+    for (std::size_t row = 0; row < in.gating.size(); ++row) {
+        float& x = in.gating[row];
+        if (row % kGatingRows < static_cast<std::size_t>(kHeads)) {
+            x = pattern == Pattern::StrongDecay ? uniform(rng, 3.0f, 6.0f)
+                : pattern == Pattern::WeakDecay ? uniform(rng, -12.0f, -8.0f)
+                                                : uniform(rng, -3.0f, 2.0f);
+        } else {
+            x = pattern == Pattern::UnitBeta ? 40.0f : uniform(rng, -3.0f, 3.0f);
+        }
     }
-    for (float& x : in.beta) { x = pattern == Pattern::UnitBeta ? 1.0f : uniform(rng, 0.05f, 0.95f); }
+    round_to_bf16(in.gating);
     round_to_bf16(in.q);
     round_to_bf16(in.k);
     round_to_bf16(in.v);
@@ -113,8 +130,21 @@ std::vector<float> make_state(int heads_slots, Pattern pattern, std::uint32_t se
     return state;
 }
 
-// The oracle over columns [first, first + count) of `in` as one sequence from `state`: the kernels' head-major rows
-// translated to gdn_ref's step-major arrays.
+double softplus(double value) { return std::max(value, 0.0) + std::log1p(std::exp(-std::abs(value))); }
+
+// The gates in FP64 from the represented inputs.
+double log_decay(const Inputs& in, int column, int head) {
+    const double decay = in.gating[static_cast<std::size_t>(column) * kGatingRows + head];
+    return -std::exp(static_cast<double>(in.a_log[head])) * softplus(decay + in.dt_bias[head]);
+}
+
+double beta_of(const Inputs& in, int column, int head, int step) {
+    const double logit = in.gating[static_cast<std::size_t>(column) * kGatingRows + kHeads + head * kSteps + step];
+    return 1.0 / (1.0 + std::exp(-logit));
+}
+
+// The oracle over columns [first, first + count) of `in` as one sequence from `state`: the gates evaluated, and the
+// kernels' head-major rows translated to gdn_ref's step-major arrays.
 gdn_ref::Result oracle(const Inputs& in, int first, int count, const std::vector<float>& state) {
     gdn_ref::Inputs ref;
     ref.key_dim = kKey;
@@ -128,13 +158,13 @@ gdn_ref::Result oracle(const Inputs& in, int first, int count, const std::vector
         const int c = first + t;
         for (int h = 0; h < kHeads; ++h) {
             const std::size_t head = static_cast<std::size_t>(c) * kHeads + h;
-            ref.g.push_back(in.g[head]);
+            ref.g.push_back(log_decay(in, c, h));
             for (int d = 0; d < kKey; ++d) { ref.q.push_back(in.q[head * kKey + d]); }
         }
         for (int j = 0; j < kSteps; ++j) {
             for (int h = 0; h < kHeads; ++h) {
                 const std::size_t row = (static_cast<std::size_t>(c) * kHeads + h) * kSteps + j;
-                ref.beta.push_back(in.beta[row]);
+                ref.beta.push_back(beta_of(in, c, h, j));
                 for (int d = 0; d < kKey; ++d) { ref.k.push_back(in.k[row * kKey + d]); }
             }
             for (int h = 0; h < kHeads; ++h) {
@@ -175,11 +205,49 @@ int compare_state(const std::string& label, const std::vector<double>& got, cons
     return failures;
 }
 
+// Rows [first, first + count) of every gating column, as one contiguous [count,C] block.
+std::vector<float> gating_rows(const Inputs& in, int first, int count) {
+    std::vector<float> rows;
+    for (int c = 0; c < in.columns; ++c) {
+        const auto base = in.gating.begin() + static_cast<std::ptrdiff_t>(c) * kGatingRows;
+        rows.insert(rows.end(), base + first, base + first + count);
+    }
+    return rows;
+}
+
+// The device inputs: the gating rows as the projection writes them ([96,C], decay first) and as two contiguous
+// tensors (decay [24,C], beta logits [72,C]); g and beta are gdp_gating's from the projection's rows.
 struct Device {
-    DeviceBuffer q, k, v, g, beta;
+    DeviceBuffer q, k, v, gating, decay, beta_logits, a_log, dt_bias, g, beta;
     explicit Device(const Inputs& in)
-        : q(to_device_bf16(in.q)), k(to_device_bf16(in.k)), v(to_device_bf16(in.v)), g(to_device_f32(in.g)),
-          beta(to_device_f32(in.beta)) {}
+        : q(to_device_bf16(in.q)), k(to_device_bf16(in.k)), v(to_device_bf16(in.v)),
+          gating(to_device_bf16(in.gating)), decay(to_device_bf16(gating_rows(in, 0, kHeads))),
+          beta_logits(to_device_bf16(gating_rows(in, kHeads, kSteps * kHeads))), a_log(to_device_f32(in.a_log)),
+          dt_bias(to_device_f32(in.dt_bias)), g(static_cast<std::size_t>(kHeads) * in.columns * 4),
+          beta(static_cast<std::size_t>(kSteps) * kHeads * in.columns * 4) {
+        const Views views(*this, 0, in.columns, false);
+        Tensor gt(g.p, DType::FP32, {kHeads, in.columns});
+        Tensor bt(beta.p, DType::FP32, {kSteps, kHeads, in.columns});
+        ops::gdp_gating(views.gating(), gt, bt, nullptr);
+    }
+
+    // The gating rows of columns [first, first + count): row slices of the projection output (column stride 96), or with
+    // `separate` the two contiguous tensors (strides 24 and 72).
+    struct Views {
+        Tensor all, decay, beta_logits, a_log, dt_bias;
+        Views(const Device& device, int first, int count, bool separate)
+            : all(static_cast<char*>(device.gating.p) + static_cast<std::size_t>(first) * kGatingRows * 2, DType::BF16,
+                  {kGatingRows, count}),
+              decay(separate ? Tensor(static_cast<char*>(device.decay.p) + static_cast<std::size_t>(first) * kHeads * 2,
+                                      DType::BF16, {kHeads, count})
+                             : all.slice(0, 0, kHeads)),
+              beta_logits(separate ? Tensor(static_cast<char*>(device.beta_logits.p) +
+                                                static_cast<std::size_t>(first) * kSteps * kHeads * 2,
+                                            DType::BF16, {kSteps * kHeads, count})
+                                   : all.slice(0, kHeads, kSteps * kHeads)),
+              a_log(device.a_log.p, DType::FP32, {kHeads}), dt_bias(device.dt_bias.p, DType::FP32, {kHeads}) {}
+        ops::GdpGating gating() const { return {decay, beta_logits, a_log, dt_bias}; }
+    };
 };
 
 // The direct form over columns [first, first + count) of `device` (C columns in all), state_in -> state_out, out
@@ -259,12 +327,11 @@ int check_split_and_form_invariance(std::uint32_t seed) {
         Tensor k(static_cast<char*>(device.k.p) + c * kSteps * kKey * 2, DType::BF16, {kSteps * kKey, kHeads, 1, 1});
         Tensor v(static_cast<char*>(device.v.p) + c * kSteps * kValue * 2, DType::BF16,
                  {kSteps * kValue, kHeads, 1, 1});
-        Tensor g(static_cast<char*>(device.g.p) + c * 4, DType::FP32, {kHeads, 1, 1});
-        Tensor beta(static_cast<char*>(device.beta.p) + c * kSteps * 4, DType::FP32, {kSteps, kHeads, 1, 1});
+        const Device::Views gates(device, t, 1, false);
         Tensor o(static_cast<char*>(batch_out.p) + c * kValue * 2, DType::BF16, {kValue, kHeads, 1, 1});
         Tensor states(batch_states.p, DType::FP32, {kKey, kValue, kHeads, 1});
         Tensor slots(slot.p, DType::I32, {1});
-        ops::gated_delta_product_batch_update(q, k, v, g, beta, kScale, states, slots, slots, o, nullptr);
+        ops::gated_delta_product_batch_update(q, k, v, gates.gating(), kScale, states, slots, slots, o, nullptr);
     }
     cuda_synchronize();
 
@@ -285,10 +352,12 @@ int check_split_and_form_invariance(std::uint32_t seed) {
 
 // B rows over a pool of 20 slots: rows 0 and 3 in place, the others from one slot to another; no destination is
 // another row's source. Each row's out and destination state against the oracle from its source, every other slot
-// unchanged bit for bit, and each row's bits equal to the direct form's for that token.
-int check_batch_update(int batch, Pattern pattern, std::uint32_t seed) {
+// unchanged bit for bit, and each row's bits equal to the direct form's for that token. `separate`: the gating rows as
+// two contiguous tensors rather than the projection's row slices.
+int check_batch_update(int batch, Pattern pattern, bool separate, std::uint32_t seed) {
     constexpr int kSlots = 20;
-    const std::string label = "batch B=" + std::to_string(batch) + " " + name(pattern);
+    const std::string label =
+        "batch B=" + std::to_string(batch) + " " + name(pattern) + (separate ? " separate gating rows" : "");
     const Inputs in = make_inputs(batch, pattern, seed);
     const std::vector<float> pool = make_state(kHeads * kSlots, pattern, seed + 1);
     std::vector<int> sources, destinations;
@@ -313,13 +382,12 @@ int check_batch_update(int batch, Pattern pattern, std::uint32_t seed) {
     Tensor q(device.q.p, DType::BF16, {kKey, kHeads, 1, batch});
     Tensor k(device.k.p, DType::BF16, {kSteps * kKey, kHeads, 1, batch});
     Tensor v(device.v.p, DType::BF16, {kSteps * kValue, kHeads, 1, batch});
-    Tensor g(device.g.p, DType::FP32, {kHeads, 1, batch});
-    Tensor beta(device.beta.p, DType::FP32, {kSteps, kHeads, 1, batch});
+    const Device::Views gates(device, 0, batch, separate);
     Tensor o(out.p, DType::BF16, {kValue, kHeads, 1, batch});
     Tensor pool_tensor(states.p, DType::FP32, {kKey, kValue, kHeads, kSlots});
     Tensor src(source_slots.p, DType::I32, {batch}), dst(destination_slots.p, DType::I32, {batch});
     const auto launch = [&] {
-        ops::gated_delta_product_batch_update(q, k, v, g, beta, kScale, pool_tensor, src, dst, o, nullptr);
+        ops::gated_delta_product_batch_update(q, k, v, gates.gating(), kScale, pool_tensor, src, dst, o, nullptr);
     };
     launch();
     cuda_synchronize();
@@ -369,6 +437,44 @@ int check_batch_update(int batch, Pattern pattern, std::uint32_t seed) {
     return failures;
 }
 
+// gdp_gating over C columns against the FP64 gates, from the projection's row slices and from the two contiguous
+// tensors (the same bits), its inputs unchanged.
+int check_gating(int columns, Pattern pattern, std::uint32_t seed) {
+    const std::string label = "gdp_gating C=" + std::to_string(columns) + " " + name(pattern);
+    const Inputs in = make_inputs(columns, pattern, seed);
+    const Device device(in);
+    DeviceBuffer g2(device.g.bytes), beta2(device.beta.bytes);
+    {
+        const Device::Views views(device, 0, columns, true);
+        Tensor gt(g2.p, DType::FP32, {kHeads, columns});
+        Tensor bt(beta2.p, DType::FP32, {kSteps, kHeads, columns});
+        ops::gdp_gating(views.gating(), gt, bt, nullptr);
+    }
+    cuda_synchronize();
+    std::vector<double> want_g, want_beta;
+    for (int c = 0; c < columns; ++c) {
+        for (int h = 0; h < kHeads; ++h) {
+            want_g.push_back(log_decay(in, c, h));
+            for (int j = 0; j < kSteps; ++j) { want_beta.push_back(beta_of(in, c, h, j)); }
+        }
+    }
+    int failures = 0;
+    failures += verify_pointwise(label + " g", from_device_f32(device.g, want_g.size()), want_g, kGateCriterion);
+    failures += verify_pointwise(label + " beta", from_device_f32(device.beta, want_beta.size()), want_beta,
+                                 kGateCriterion);
+    failures += verify_exact((label + " g, separate rows").c_str(), from_device<std::uint32_t>(g2, want_g.size()),
+                             from_device<std::uint32_t>(device.g, want_g.size()));
+    failures += verify_exact((label + " beta, separate rows").c_str(),
+                             from_device<std::uint32_t>(beta2, want_beta.size()),
+                             from_device<std::uint32_t>(device.beta, want_beta.size()));
+    const std::vector<double> gating = from_device_bf16(device.gating, in.gating.size());
+    if (gating != to_double(in.gating)) {
+        std::cerr << label << ": the gating rows changed\n";
+        ++failures;
+    }
+    return failures;
+}
+
 int expect_refusal(const char* label, const std::function<void()>& call) {
     try {
         call();
@@ -392,7 +498,39 @@ int check_refusals() {
     Tensor square(p, DType::FP32, {kKey, kKey, kHeads});               // GDN's state
     Tensor slots(p, DType::I32, {9});
     Tensor q9(p, DType::BF16, {kKey, kHeads, 1, 9});
+    // Gating rows in a buffer of their own (gdp_gating refuses outputs that overlap them).
+    DeviceBuffer rows_buffer(std::size_t{1} << 16);
+    Tensor rows(rows_buffer.p, DType::BF16, {kGatingRows, kTokens}), parameters(rows_buffer.p, DType::FP32, {kHeads});
+    Tensor decay = rows.slice(0, 0, kHeads), logits = rows.slice(0, kHeads, kSteps * kHeads);
+    Tensor one_beta = rows.slice(0, kHeads, kHeads); // one beta a head: the gated delta rule's
+    const ops::GdpGating gating{decay, logits, parameters, parameters};
+    const ops::GdpGating gdn_gating{decay, one_beta, parameters, parameters};
+    Tensor rows48(rows_buffer.p, DType::BF16, {2 * kGatingRows, kTokens});
+    Tensor decay48 = rows48.slice(0, 0, 2 * kHeads), logits48 = rows48.slice(0, 2 * kHeads, 2 * kSteps * kHeads);
+    Tensor parameters48(rows_buffer.p, DType::FP32, {2 * kHeads});
+    const ops::GdpGating gating48{decay48, logits48, parameters48, parameters48};
+    Tensor g48(p, DType::FP32, {2 * kHeads, kTokens}), beta48(p, DType::FP32, {kSteps, 2 * kHeads, kTokens});
     int failures = 0;
+    failures += expect_refusal("gdp_gating: one beta a head", [&] { ops::gdp_gating(gdn_gating, g, beta, nullptr); });
+    failures += expect_refusal("gdp_gating: 48 heads", [&] { ops::gdp_gating(gating48, g48, beta48, nullptr); });
+    failures += expect_refusal("gdp_gating: g over its rows", [&] {
+        Tensor over(rows_buffer.p, DType::FP32, {kHeads, kTokens});
+        ops::gdp_gating(gating, over, beta, nullptr);
+    });
+    failures += expect_refusal("gdp_gating: rows at a stride under their count", [&] {
+        Tensor packed = rows.view({kHeads, 4 * kTokens}).slice(1, 0, kTokens); // decay rows only: no room for betas
+        const ops::GdpGating short_stride{packed, logits, parameters, parameters};
+        ops::gdp_gating(short_stride, g, beta, nullptr);
+    });
+    failures += expect_refusal("batch update: one beta a head", [&] {
+        Tensor states(p, DType::FP32, {kKey, kValue, kHeads, 1});
+        Tensor one(p, DType::I32, {1});
+        Tensor q1(p, DType::BF16, {kKey, kHeads, 1, 1}), k1(p, DType::BF16, {kSteps * kKey, kHeads, 1, 1});
+        Tensor v1(p, DType::BF16, {kSteps * kValue, kHeads, 1, 1}), o1(p, DType::BF16, {kValue, kHeads, 1, 1});
+        Tensor d1 = rows.slice(0, 0, kHeads).slice(1, 0, 1), b1 = rows.slice(0, kHeads, kHeads).slice(1, 0, 1);
+        const ops::GdpGating gdn1{d1, b1, parameters, parameters};
+        ops::gated_delta_product_batch_update(q1, k1, v1, gdn1, kScale, states, one, one, o1, nullptr);
+    });
     failures += expect_refusal("one key a token", [&] {
         ops::gated_delta_product(q, gdn_k, v, g, beta, kScale, state, state, out, nullptr);
     });
@@ -408,11 +546,11 @@ int check_refusals() {
     failures += expect_refusal("batch update over two tokens", [&] {
         Tensor states(p, DType::FP32, {kKey, kValue, kHeads, 1});
         Tensor one(p, DType::I32, {1});
-        ops::gated_delta_product_batch_update(q, k, v, g, beta, kScale, states, one, one, out, nullptr);
+        ops::gated_delta_product_batch_update(q, k, v, gating, kScale, states, one, one, out, nullptr);
     });
     failures += expect_refusal("batch of nine", [&] {
         Tensor states(p, DType::FP32, {kKey, kValue, kHeads, 1});
-        ops::gated_delta_product_batch_update(q9, k, v, g, beta, kScale, states, slots, slots, out, nullptr);
+        ops::gated_delta_product_batch_update(q9, k, v, gating, kScale, states, slots, slots, out, nullptr);
     });
     return failures;
 }
@@ -432,9 +570,14 @@ INFERNIX_OP_TEST(gated_delta_product) {
         failures += check_direct(33, pattern, false, seed++);
     }
     failures += check_direct(19, Pattern::Ordinary, true, seed++);
+    for (const int columns : {1, 8, 257}) { failures += check_gating(columns, Pattern::Ordinary, seed++); }
+    for (const Pattern pattern : {Pattern::StrongDecay, Pattern::WeakDecay, Pattern::UnitBeta}) {
+        failures += check_gating(33, pattern, seed++);
+    }
     failures += check_split_and_form_invariance(seed++);
-    for (const int batch : {1, 3, 8}) { failures += check_batch_update(batch, Pattern::Ordinary, seed++); }
-    failures += check_batch_update(8, Pattern::NearCollinearKeys, seed++);
+    for (const int batch : {1, 3, 8}) { failures += check_batch_update(batch, Pattern::Ordinary, false, seed++); }
+    failures += check_batch_update(8, Pattern::NearCollinearKeys, false, seed++);
+    failures += check_batch_update(5, Pattern::Ordinary, true, seed++);
     failures += check_refusals();
     if (failures == 0) { std::cout << "gated_delta_product: all checks passed\n"; }
     return failures == 0 ? 0 : 1;

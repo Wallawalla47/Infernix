@@ -949,8 +949,37 @@ the code before it the cases fail (an unregistered profile).
     above a power of two. The first run's failure was a correctly rounded 8.0308 → 8; the other forms allow 2.8e-3.
   - Mutants caught: normalizing before the gate, and one weight row for every head.
 
-- **Parent.** One projection writes [q | k | v | z] (3072 + 9216 + 4608 + 1536 = 18,432 rows). The β/decay rows
-  [72 + 24] are a separate BF16 GEMV, as in the reference: a new `gdn_gating_proj` profile [96, 3072].
+**Built (2026-12-18, Claude): the GDP gates** (`gdp_gating`, `gdp_gate_values`). They follow Flash-Next's GDN split.
+- **Decode.** `gated_delta_product_batch_update` evaluates the gates itself from the gating projection's BF16 rows
+  (`GdpGating`: the decay rows, then the β logits h·3 + j), so decode needs no gating launch. It measures the same as
+  reading stored gates: 5.47 and 9.57 µs at B = 1 and 8, against 4.93-5.47 and 9.57 (cold L2, RTX 5090).
+- **Verification and prefill.** The direct form reads FP32 g [24, T] and β [3, 24, T] from `gdp_gating` (3.2-3.4 µs a
+  call at C = 1-1,024). Its output bits and times are unchanged: the same FNV-1a hashes, 1,110.6 µs at T = 1,024.
+- **Rejected: gates evaluated inside the direct form.** Each thread then evaluates every token's gates on the
+  per-token chain.
+  - It measured +19 % at T = 8 (12.9 → 15.4 µs) and +26 % at T = 1,024 (1,111 → 1,399 µs). Evaluating the next
+    token's gates during the current one recovered 1.5 %.
+  - Those baselines exclude producing g and β, which `gdp_gating` adds at 3.3 µs a call.
+  - The diff is kept at `.local/nemochonk/rejected-gdp-inkernel-gating.diff`.
+- **Same bits on both routes.** `gdp_gating` and the batch update share `gdp_gate_values` (`gdn_gating`'s
+  arithmetic). A batch row's bits therefore equal the direct form's for that token with `gdp_gating`'s gates, and the
+  test checks this.
+- **The [96, 3072] projection** becomes a registered BF16 `linear` problem, as Flash-Next's a/b rows are
+  (`n96_k2560`), not a `gdn_gating_proj` profile.
+  - That family pairs one β row with each decay row in every schedule.
+  - In-place evaluation removes the fused epilogue's only gain at decode.
+- **Checks.** `infernix_gated_delta_product_test` checks `gdp_gating` against FP64 gates under `gdn_gating`'s
+  criterion (1e-7 absolute, 2.2e-7 relative).
+  - It covers C = 1-257 plus strong decay, weak decay and unit β, at both column strides (the projection's 96, and
+    separate tensors), with the same bits either way.
+  - Every recurrence case now takes its gates from raw rows.
+  - Mutants caught: β logits of steps 1 and 2 swapped; the batch update's decay read at the β stride; `gdp_gating`
+    with the next head's `A_log`; the decay and β blocks swapped. The recurrence's five mutants are also caught,
+    including stored β read step-major.
+
+- **Parent.** One projection writes [q | k | v | z] (3072 + 9216 + 4608 + 1536 = 18,432 rows). The decay/β rows
+  [24 + 72] (the converter's order) are a separate BF16 GEMV, as in the reference: a registered BF16 `linear` problem
+  [96, 3072] (see the gates record above).
   - The parent becomes a registered `gdn_input_proj` problem (Q8 under `default`; BF16 or `bf16_p12` under `served` and `exact`).
   - Its epilogue writes the conv's inputs in the recurrence's layouts.
   - Two variants exist: the exact epilogue conv (bit-identical to composed) and the FP32-tap `gdn-conv-fused` fast
@@ -1606,7 +1635,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | Op | Shape | Calls a token | Default kernel → tuned entry | Floor 8-bit (µs) | Status |
 |---|---|---:|---|---:|---|
 | GDP parent q\|k\|v\|z | [18432, 3072] Q8 | 32 | Q8 stream / three-stage GEMV → new `gdn_input_proj` problem with conv epilogue | 36.5 | instantiate + register |
-| GDP β\|decay | [96, 3072] BF16 | 32 | `gdn_gating_proj` → new profile | ~1.8 | register |
+| GDP decay\|β | [96, 3072] BF16 | 32 | BF16 `linear` → new `n96_k3072` shape; gates evaluated in the batch update | ~1.8 | register |
 | GDP recurrence (3 steps) | 24 heads, 128 × 64 | 32 | `recurrent_batch_update` → template K/V/steps | ~3-4 | template |
 | GDP gate-norm + wo | 1536 → [3072, 1536] Q8 | 32 | rmsnorm GateFirst + Q8 GEMV | 4.3 + ~1.5 | new epilogue + register |
 | Sparse-MQA parent q\|k\|v | [4608, 3072] MXFP8 | 8 | MXFP8 W8A16 GEMV → new shape | ~9.9 | register (**done**, exact route) |
@@ -1705,7 +1734,7 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 **Grep list for Phase 3** (literals keyed on another model's geometry):
 - `kStateDim`, `kKeyDim` and `value_tile` thresholds; `replay.cpp:107-108`;
-- `CausalConvSplitGeometry`; `gdn_gating_proj` profiles;
+- `CausalConvSplitGeometry`;
 - `qsa_select` ratio and bitmap; `qsa.cu` `require_geometry` and `launch_storage`;
 - `kSelectExperts = 256`; `ExpertShape` registry; `kUnitBytes`;
 - `mxfp8_shapes.h`; `screened_head_width`; `projection_fp32_q8_mma.cu kK`;
