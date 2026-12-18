@@ -116,7 +116,7 @@ unless named.
 | Indexer (per sparse-MQA block, own key cache) | - query: LayerNorm(+bias, eps 1e-6) of the normed input, then `wq_b` [512 = 4 × 128]<br>- key: `wk` [128] of the normed input, then LayerNorm(+bias, eps 1e-6)<br>- `weights_proj` [4]<br>- score = Σ_h w_h · ReLU(q_h · k) · 128^-1/2 · 4^-1/2 with FP8 q and k (§3.4 SQ2)<br>- top-2,048 over positions 0..t, own token included |
 | Wide residual | - 3 BF16 streams, each initialised to the embedding<br>- read: x = RMSNorm(Σ_s σ(r_s) X_s)<br>- write: X_s ← γ_s X_s + 2σ(w_s) U, with γ_s = 1 − 0.1 σ(−ρ_s)<br>- final readout: RMSNorm(Σ_s σ(r̂_s) X_s) |
 | MoE (28 blocks) | - router [512, 3072] FP32 logits<br>- selection top-10 of σ(l) + b (bias F32 [512], score space)<br>- weights σ(l) / Σσ(l) × 3.16 (no ε)<br>- **routed branch reads the block input** (`shortcut_moe_reader`, `shortcut_moe_pre_norm`): down-projection 3072 → 768 once a token, experts `w1` [4096, 768] → clamped ReLU² → `w2` [768, 4096] in latent space, weighted sum, RMSNorm(768), up-projection 768 → 3072<br>- shared expert 3072 → 4096 → 3072 reads after the mixer's write (`ffn_norm`)<br>- routed and shared outputs summed before one write |
-| Activation | Clamped ReLU²: relu(16·tanh(x/16))² (clamp, then ReLU, then square); experts, shared experts and dense FFNs (3072 → 12288 → 3072) |
+| Activation | Clamped ReLU²: relu(16·tanh(x/16))² (clamp, then ReLU, then square); experts, shared experts and dense FFNs (3072 → 12288 → 3072). Two rounding points (SQ5, §9.8): the routed experts round the clamp to BF16 before squaring (`moe.py:195-199`); the shared experts and dense FFNs square in FP32 and round once (`mlp.py:33-39`); they differ on 448 of the 65,536 BF16 inputs |
 | MTP | - one block reused for 3 draft steps<br>- e = RMSNorm_e(embed(token)), h = RMSNorm_h(final normed hidden); x = `mtp_linear`([e ; h]) [3072, 6144]<br>- the block: plain residual; sparse MQA with its own indexer; shortcut MoE with its own 512 MXFP4 experts; `mtp_norm`<br>- shared embedding and FP32 head |
 | Vision | - Pixtral tower: 30 layers × 2,048, 16 heads of 128, SwiGLU 6,144, RMSNorm 1e-5<br>- 2-D RoPE on interleaved pairs (rows on even frequencies, columns on odd), patch 14, ≤ 1,540 px<br>- `pre_mm_projector_norm`; 2×2 merger 8,192 → 2,048 (channel-major); adapter 2,048 → 3,072 → 3,072 with GELU-tanh<br>- prompt: per merged row `ncols × [IMG]` then `[IMG_BREAK]`, the last replaced by `[IMG_END]` |
 | Norm epsilons | RMSNorm 1e-5 everywhere; indexer LayerNorms 1e-6; GDP q/k L2 norm 1e-6 |
@@ -975,6 +975,23 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
   one A8/A4 block of h. `w2` is 768 rows at K 4,096, so it needs a K split (6.4× Flash-Next's down K).
 - **Activation.** The clamped ReLU² as a 65,536-entry BF16-indexed table (Inkling's `Workspace::swiglu` lesson: the
   branchy form cost 43 % of a gate/up kernel), or branch-free `tanh_fast`; the op bench decides.
+  - **Definition (2026-12-18, `src/ops/mxfp4/mxfp4_exact.h` `expert_relu2_bf16`).** The reference's routed experts
+    (`moe.py:195-199` `clamped_relu2`, "with its BF16 rounding point") compute c = bf16(16·tanh(u/16)) in binary32,
+    then h = bf16(relu(c)²); the square of a BF16 value is exact in binary32, so h is rounded once from it. The exact
+    routes use `canon::softcap_c` for the clamp. NaN stays the canonical NaN, -inf, zeros and negatives give +0, +inf
+    gives 256.
+  - **Evidence.** Over all 65,536 BF16 inputs the table equals the fork's own function on torch CPU and a correctly
+    rounded clamp; the shared experts' single-rounding form (`mlp.py`) differs on 448 inputs, so §9.9's `linear_relu2`
+    keeps its own function (`.local/nemochonk/scripts/relu2_compare.py`).
+- **Exact arithmetic (2026-12-18, `mxfp4_exact.h`).** A weight is c2·2^(e−128) (c2 the doubled E2M1 code, |c2| ≤ 12;
+  e the UE8M0 word) and an A16 column value X·2^(emax−147). A 32-element block's P_b = Σ c2·X is exact in int32
+  (|P_b| < 2^30); a row's R = Σ over live blocks of P_b·2^(e_b − e_ref), e_ref the smallest live scale word, is exact in
+  int128 for spreads ≤ 90 at K ≤ 4,096; y = bf16(fl32(R·2^(e_ref + emax − 275))). Every route must return these bits;
+  int64 against int128 sums and the reference exponent are a kernel's speed choices, not semantics.
+  `infernix_mxfp4_exact_test` checks every output against a bignum sum of table-decoded weights (spreads 0-90, rows
+  whose top blocks cancel through int128, dead blocks at scale words 3 and 246, wide-range, zero and non-finite
+  columns) and, with `INFERNIX_MXFP4_MATRIX_FIXTURE`, layer 5's expert 74 (all 768 down rows, 279 above spread 26, and
+  its 4,096 up rows).
 - **(a) Narrow decode/verify, exact A16.**
   - Mainly the register-resident row kernel (`narrow_rows_a16.cuh`) re-derived for 24 K32-units per row group
     (gate/up) and 128 (down). Its warp ratios change, and down uses 1-2 row groups a CTA to fill 170 SMs.

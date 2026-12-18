@@ -605,6 +605,11 @@ infernix_add_family_op_test(infernix_offloaded_moe_a4r_cpu_test FAMILY offloaded
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_cpu_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_ggml_cpu.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)
+# The exact MXFP4 W4A16 arithmetic and the routed experts' clamped ReLU² (Mistral 5) against a bignum oracle; real
+# checkpoint rows with INFERNIX_MXFP4_MATRIX_FIXTURE; host-only.
+infernix_add_family_op_test(infernix_mxfp4_exact_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp4_exact.cpp"
+  LIBRARIES infernix_offloaded_moe_cpu)
 # The CPU route's 8-bit activation functions (--a8-activations): every ISA bit-equal to scalar, scalar
 # within its bound of a binary64 oracle; host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_a8_cpu_test FAMILY offloaded_moe
