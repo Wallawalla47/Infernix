@@ -16,6 +16,7 @@ def chat_request(
     *,
     stream: bool = True,
     tools: Sequence[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
 ) -> ProtocolRequest:
     if max_output_tokens <= 0:
         raise ValueError("Chat max_output_tokens must be positive")
@@ -24,9 +25,12 @@ def chat_request(
         "messages": list(messages),
         "max_completion_tokens": max_output_tokens,
         "temperature": 0,
-        "enable_thinking": False,
         "stream": stream,
     }
+    if reasoning_effort is None:
+        payload["enable_thinking"] = False
+    else:
+        payload["reasoning_effort"] = reasoning_effort
     if stream:
         payload["stream_options"] = {"include_usage": True}
     if tools is not None:
