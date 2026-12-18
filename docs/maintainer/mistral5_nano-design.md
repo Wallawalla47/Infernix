@@ -1419,6 +1419,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.10 Vision tower (D14)
 
+- **In progress (2026-12-18, Codex)** — WS7 packed BF16 attention at head dimension 128 and
+  two-axis interleaved vision RoPE, with standalone Op tests. The vision Program, frontend and
+  end-to-end tower check remain with the model implementation.
+
 - **Attention.** Packed dense attention (`softmax_attention/dense/packed/kernel.cuh`, templated on D) gets
   `PackedAttentionDim<128>`, its dispatch and its contract: Br = Bc = 64, 128 threads, 2 CTAs/SM. PV is 16 n-tiles,
   so the spill check matters.
