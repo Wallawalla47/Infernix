@@ -1,5 +1,6 @@
 // Public-Op benchmark for QSA attention (Qwen4 geometry: 24/2 heads, or 16/2 with --heads 16; D 256, Di 128,
-// R 4, B 2048).
+// R 4, B 2048). With --heads 16 --kv-heads 1, measure per-token sparse MQA
+// alone over precomputed selections instead.
 // One row of W columns at the end of a C-token context, KV in the requested storage. Each case
 // times one public qsa_attention() call (selection, attention, merge) and the selection alone
 // (detail::qsa_select); their difference is the attention and merge. Every measurement is a
@@ -30,11 +31,11 @@ using namespace infernix;
 
 namespace {
 
-constexpr int kD = 256, kKvHeads = 2, kDi = 128, kIndexHeads = 4, kR = 4, kBudget = 2048;
+constexpr int kD = 256, kDi = 128, kIndexHeads = 4, kR = 4, kBudget = 2048;
 constexpr int kPage           = 64;
 constexpr std::size_t kFlush  = std::size_t{256} << 20;
 ops::QsaGeometry kGeometry{.heads          = 24,
-                                 .kv_heads       = kKvHeads,
+                                 .kv_heads       = 2,
                                  .head_dim       = kD,
                                  .index_heads    = kIndexHeads,
                                  .index_head_dim = kDi,
@@ -60,6 +61,7 @@ struct Options {
     bool digest = false;
     // Query heads (24: Qwen3.8-Flash-Next; 16: Qwen4-35B-A3B).
     int heads = 24;
+    int kv_heads = 2;
     // The prompt kernels timed per case at 8 heads a KV head, in order (-1 the default: the 8-head kernels where
     // they serve; 0 the per-column kernel; e.g. 0,-1,-1,0 for an in-process ABBA).
     std::vector<int> shared{-1};
@@ -140,6 +142,8 @@ Options parse_options(int argc, char** argv) {
             o.digest = std::atoi(value().data()) != 0;
         } else if (arg == "--heads") {
             o.heads = std::atoi(value().data());
+        } else if (arg == "--kv-heads") {
+            o.kv_heads = std::atoi(value().data());
         } else if (arg == "--shared") {
             o.shared = ints(value());
         } else if (arg == "--max-context") {
@@ -155,7 +159,8 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--help") {
             std::printf("infernix_qsa_attention_bench [--storage bf16,bf16p,int8,fp8,nvfp4,k8v4,vq2,k4v2] "
                         "[--contexts 8192,131072] [--widths 1,5] [--warmup N] [--repeat N] [--prompt-v2 0,1,1,0] "
-                        "[--unpack 0|1] [--digest 0|1] [--heads 24|16] [--shared -1,0] [--iq-mix 0..1]\n"
+                        "[--unpack 0|1] [--digest 0|1] [--heads 24|16] [--kv-heads 2|1] [--shared -1,0] [--iq-mix 0..1]\n"
+                        "  --heads 16 --kv-heads 1 times sparse MQA over precomputed token IDs, excluding selection\n"
                         "  --shared: at 16 heads, the prompt kernels timed per case in this order (-1 the default, "
                         "the 8-head kernels; 0 the per-column kernel)\n"
                         "  --iq-mix: index-query overlap between columns (0 independent, 1 identical)\n"
@@ -169,6 +174,13 @@ Options parse_options(int argc, char** argv) {
         } else {
             throw std::invalid_argument("unknown option " + std::string(arg));
         }
+    }
+    if (o.kv_heads != 2 && (o.kv_heads != 1 || o.heads != 16)) {
+        throw std::invalid_argument("MQA needs --heads 16 --kv-heads 1");
+    }
+    if (o.kv_heads == 1 && (o.select_only || o.warm || o.digest || o.bound || o.max_context || !o.unpack ||
+                            o.iq_mix != 0 || o.prompt_v2 != std::vector<int>{-1} || o.shared != std::vector<int>{-1})) {
+        throw std::invalid_argument("MQA accepts only storage, context, width, warmup and repeat controls");
     }
     return o;
 }
@@ -198,12 +210,13 @@ __global__ void packed_fixture(std::uint8_t* rows, std::uint8_t* sides, unsigned
 }
 
 Tensor plane(const DeviceBuffer& b, DType dtype, int leading, int pages) {
-    return Tensor(b.p, dtype, {leading, kPage, kKvHeads, pages});
+    return Tensor(b.p, dtype, {leading, kPage, kGeometry.kv_heads, pages});
 }
 
 struct Case {
     int width, context, pages;
     DeviceBuffer k, v, ks, vs, pooled, q, iq, tables, positions, rows, slots, workspace, out;
+    DeviceBuffer selected, counts;
     DeviceBuffer call_k, call_v, window_k, window_v, window_ks, window_vs, window_tags; // vq2, k4v2
     std::size_t workspace_bytes = 0;
     ops::QsaKVLayer layer;
@@ -216,6 +229,10 @@ struct Case {
 
     Case(KvCacheStorage storage, int width_, int context_, bool unpack, int max_context_ = 0, bool bound = false)
         : width(width_), context(context_) {
+        const int kKvHeads = kGeometry.kv_heads;
+        if (kKvHeads == 1 && (width <= 0 || width > context || context > (1 << 20))) {
+            throw std::invalid_argument("MQA requires 1 <= width <= context <= 1048576");
+        }
         pages                = (context + kPage - 1) / kPage;
         max_context          = std::max(max_context_, pages * kPage);
         const auto layout    = paged_kv_storage_layout(storage, kD);
@@ -247,10 +264,12 @@ struct Case {
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaDeviceSynchronize());
         }
-        pooled             = bench::make_bf16(static_cast<std::size_t>(kDi / kR) * kPage * pages, 15);
-        layer.pooled_pages = Tensor(pooled.p, DType::BF16, {kDi / kR, kPage, 1, pages});
+        if (kKvHeads != 1) {
+            pooled = bench::make_bf16(static_cast<std::size_t>(kDi / kR) * kPage * pages, 15);
+            layer.pooled_pages = Tensor(pooled.p, DType::BF16, {kDi / kR, kPage, 1, pages});
+            iq = bench::make_bf16(static_cast<std::size_t>(kDi) * kIndexHeads * width, 17);
+        }
         q                  = bench::make_bf16(static_cast<std::size_t>(kD) * kGeometry.heads * width, 16);
-        iq                 = bench::make_bf16(static_cast<std::size_t>(kDi) * kIndexHeads * width, 17);
         if (g_iq_mix > 0.0F) {
             const unsigned n = static_cast<unsigned>(kDi * kIndexHeads) * static_cast<unsigned>(width);
             mix_columns<<<(n + 255) / 256, 256>>>(static_cast<__nv_bfloat16*>(iq.p), kDi * kIndexHeads, n, g_iq_mix);
@@ -298,16 +317,38 @@ struct Case {
                                                 .tags     = Tensor(window_tags.p, DType::I32, {2, slots_n, kKvHeads, 1}),
                                                 .slots    = Tensor(rows.p, DType::I32, {1})};
         }
-        workspace_bytes = ops::qsa_attention_workspace_bytes(kGeometry, width, max_context, storage);
+        if (kKvHeads == 1) {
+            // Ascending token IDs sampled across the causal span, including self.
+            std::vector<int> ids(static_cast<std::size_t>(width) * kBudget, -1), sizes(width, -1);
+            for (int j = 0; j < width; ++j) {
+                if (position[j] < kBudget) { continue; }
+                sizes[j] = kBudget;
+                for (int i = 0; i < kBudget; ++i) {
+                    ids[static_cast<std::size_t>(j) * kBudget + i] = i * position[j] / (kBudget - 1);
+                }
+            }
+            selected = upload(ids);
+            counts = upload(sizes);
+            workspace_bytes = ops::qsa_mqa_workspace_bytes(width, storage);
+        } else {
+            workspace_bytes = ops::qsa_attention_workspace_bytes(kGeometry, width, max_context, storage);
+        }
         workspace       = DeviceBuffer(workspace_bytes);
         out             = DeviceBuffer(static_cast<std::size_t>(kD) * kGeometry.heads * width * 2);
-        if (storage == KvCacheStorage::Bf16Packed && unpack) {
+        if (kKvHeads != 1 && storage == KvCacheStorage::Bf16Packed && unpack) {
             unpacked = DeviceBuffer(ops::qsa_attention_unpack_bytes(kGeometry, pages * kPage));
         }
     }
 
     void attention(cudaStream_t s) {
         Tensor o(out.p, DType::BF16, {kD, kGeometry.heads, width});
+        if (kGeometry.kv_heads == 1) {
+            ops::qsa_mqa_attention(Tensor(q.p, DType::BF16, {kD, 16, width}),
+                                   Tensor(selected.p, DType::I32, {kBudget, width}),
+                                   Tensor(counts.p, DType::I32, {width}), layer, batch, workspace.p,
+                                   workspace_bytes, o, s, vq ? &append : nullptr);
+            return;
+        }
         ops::qsa_attention(Tensor(q.p, DType::BF16, {kD, kGeometry.heads, width}),
                            Tensor(iq.p, DType::BF16, {kDi, kIndexHeads, width}), layer, batch, kGeometry,
                            1.0F / 16.0F, pages * kPage, workspace.p, workspace_bytes, o, s, vq ? &append : nullptr,
@@ -370,7 +411,24 @@ int main(int argc, char** argv) {
         bench::L2FlushBuffer flush(kFlush);
         std::printf("%s\n", temporary_switches::describe(temporary_switches::Scope::Qwen4).c_str());
         kGeometry.heads = options.heads;
+        kGeometry.kv_heads = options.kv_heads;
         g_iq_mix        = options.iq_mix;
+        if (options.kv_heads == 1) {
+            std::printf("MQA 16/1, preselected IDs, median of %d cold L2 graph replays\n", options.repeat);
+            for (const auto storage : options.storages) {
+                for (int context : options.contexts) {
+                    for (int width : options.widths) {
+                        Case data(storage, width, context, false);
+                        const auto result = time(flush, stream, options.warmup, options.repeat,
+                                                 [&](cudaStream_t s) { data.attention(s); });
+                        std::printf("mqa %s context %d width %d workspace %zu bytes median_us %.2f\n",
+                                    storage_name(storage), context, width, data.workspace_bytes, result.median_us);
+                    }
+                }
+            }
+            CUDA_CHECK(cudaStreamDestroy(stream));
+            return 0;
+        }
         std::printf("heads %d, iq mix %.2f\n", kGeometry.heads, static_cast<double>(g_iq_mix));
         std::printf("storage context width v2 sh   total_us  select_alone_us  (median of %d, cold L2, graph; the "
                     "difference is not the attention's time)\n",

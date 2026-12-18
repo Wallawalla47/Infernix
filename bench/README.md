@@ -1022,6 +1022,12 @@ cmake --build build --parallel --target infernix_qsa_attention_bench
   --contexts 8192,131072 --widths 1,5,8,256
 ```
 
+For sparse MQA, add `--heads 16 --kv-heads 1`. This times `qsa_mqa_attention` with
+precomputed IDs evenly spaced across each visible prefix, including the query's
+position. The median includes the VQ append where applicable and excludes FP8
+selection. Widths through 16 exercise split decode and wider calls exercise prompt
+attention. The reported workspace capacity also covers narrower calls.
+
 The bandwidth and FLOP fields are semantic useful-work models. They do not infer private scratch
 traffic, launch decomposition, or selected implementation from kernel names; physical traffic and
 instruction utilization require a profiler capture of the complete public call.

@@ -265,4 +265,26 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                    std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
                    Tensor& out, cudaStream_t stream, const QsaAppend* append = nullptr, void* unpack = nullptr);
 
+/// Sparse MQA over the per-token selection returned by qsa_index_select_fp8.
+/// BF16 q and out [256,16,T], T = batch.batch * batch.width. No rotation, norm,
+/// pooling or tail. One KV head. Each query head returns softmax(q K^T / 16) V
+/// over positions 0..p for p < 2048 (counts[t] = -1), otherwise over the 2048
+/// distinct ascending logical positions in [0,p] in selected[:,t] (counts[t] =
+/// 2048). selected I32 [2048,T], counts I32 [T]. Dense columns ignore their IDs.
+/// The caller supplies valid positions, IDs and KV block tables per QsaBatch.
+/// Only positions, block_tables, table_rows, batch and width are used. The KV
+/// tables may differ from the index tables. layer.pooled_pages is unused.
+///
+/// Same paged formats, append and window rules as qsa_attention, with unrotated
+/// input K. Tensors contiguous, naturally aligned, q and KV planes 16-byte aligned.
+/// Output, inputs and 256-byte aligned workspace disjoint. Capacity covers all
+/// calls through max_columns. Decode/verify through 16 columns use fixed FP32
+/// splits. Wider calls use the tensor-core prompt reduction.
+[[nodiscard]] std::size_t qsa_mqa_workspace_bytes(std::int32_t max_columns, KvCacheStorage storage);
+
+void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
+                       const QsaKVLayer& layer, const QsaBatch& batch, void* workspace,
+                       std::size_t workspace_bytes, Tensor& out, cudaStream_t stream,
+                       const QsaAppend* append = nullptr);
+
 } // namespace infernix::ops

@@ -43,6 +43,8 @@ constexpr int kHeadDim      = 256;
 constexpr int kIndexDim     = 128;
 constexpr int kMaxGroup     = 16; // query heads per KV head
 constexpr int kTokenTile    = 64;
+constexpr int kMqaDecodeColumns = 16;
+constexpr QsaGeometry kMqa{.heads = 16, .kv_heads = 1, .head_dim = kHeadDim, .budget = 2048, .ratio = 1};
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("qsa: ") + message); }
@@ -491,11 +493,11 @@ constexpr int kAttentionThreads = 512;
 // each dimension one thread for all the heads (score tokens 8 warps at a time): the same arithmetic, so the same bits.
 template <KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1, int Threads = kAttentionThreads>
 __global__ void __launch_bounds__(Threads, MinBlocks)
-    attention_kernel(const bf16* __restrict__ q, int heads, int kv_heads, PagedKVLayerView kv, QsaPageSpaces spaces,
-                     const std::int32_t* __restrict__ tables, int table_stride,
-                     const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
-                     int width, int ratio, const std::int32_t* __restrict__ selected,
-                     const std::int32_t* __restrict__ counts, int top_blocks, int splits, float scale,
+    attention_kernel(const bf16* q, int heads, int kv_heads, PagedKVLayerView kv, QsaPageSpaces spaces,
+                     const std::int32_t* tables, int table_stride,
+                     const std::int32_t* table_rows, const std::int32_t* positions,
+                     int width, int ratio, const std::int32_t* selected,
+                     const std::int32_t* counts, int top_blocks, int splits, float scale,
                      float* __restrict__ partial, bf16* __restrict__ out, detail::QsaVqWindow vq) {
     using Tile   = KVTile<Storage>;
     using Shared = AttentionShared<Storage, Group, Stages>;
@@ -503,12 +505,17 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
     constexpr int kThreads = Threads, kWarps = Threads / 32, kDimensionThreads = Threads / kHeadDim;
     static_assert(Group % kDimensionThreads == 0, "a dimension's threads split the heads evenly");
     constexpr int kOwnHeads = Group / kDimensionThreads; // the heads a thread folds in the value phase
+    // Inputs can come from the preceding graph node. Keep their loads
+    // coherent: restrictive pointers let ptxas lift reads above this wait.
     pdl::enter();
     const int split = blockIdx.x, kv_head = blockIdx.y, t = blockIdx.z;
     const int group = Exact ? Group : heads / kv_heads;
     const int p = positions[t];
     const int count = counts[t];
-    const int total = attended_count(count, ratio, p);
+    // Only the exact 16/1 instance reads a per-token list. Fold out both
+    // the quotient and the open-block tail, including in the gather below.
+    constexpr bool per_token = Exact && Group == 16;
+    const int total = attended_count(count, per_token ? 1 : ratio, p);
     const int per_split = (total + splits - 1) / splits;
     const int begin = split * per_split, end = min(total, begin + per_split);
     const int tiles = begin < end ? (end - begin + kTokenTile - 1) / kTokenTile : 0;
@@ -531,7 +538,7 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
     const auto prepare = [&](int i, int buf) {
         const int first = begin + i * kTokenTile;
         if (threadIdx.x < min(kTokenTile, end - first)) {
-            const int token          = attended_token(first + threadIdx.x, count, list, ratio, p);
+            const int token = attended_token(first + threadIdx.x, count, list, per_token ? 1 : ratio, p);
             tokens[buf][threadIdx.x] = token;
             ids[buf][threadIdx.x]    = table[token >> kPagedKVPageShift];
         }
@@ -1038,6 +1045,9 @@ int multiprocessors() {
 }
 
 int attention_splits(int columns, const QsaGeometry& g) {
+    // Fixed tile order for every decode/verification batch. A full
+    // prompt tile uses all sixteen MMA rows even for a single KV head.
+    if (g.ratio == 1) { return columns <= kMqaDecodeColumns ? kMqa.budget / kTokenTile : 1; }
     const int attended = g.budget + g.ratio - 1;
     if (columns <= kSmallCallColumns) { return (attended + kTokenTile - 1) / kTokenTile; }
     const int splits = std::clamp(multiprocessors() / (columns * g.kv_heads), 1, 48);
@@ -1072,9 +1082,10 @@ Workspace carve(void* base, const QsaGeometry& g, int columns, int max_context, 
                 std::size_t& bytes) {
     auto align = [](std::size_t v) { return (v + 255) / 256 * 256; };
     const int top_blocks = g.budget / g.ratio;
-    const std::size_t selected = align(sizeof(std::int32_t) * top_blocks * static_cast<std::size_t>(columns));
-    const std::size_t counts   = align(sizeof(std::int32_t) * static_cast<std::size_t>(columns));
-    const std::size_t select   = align(detail::qsa_select_scratch_bytes(g, columns, max_context));
+    const bool pooled = g.ratio != 1;
+    const std::size_t selected = pooled ? align(sizeof(std::int32_t) * top_blocks * static_cast<std::size_t>(columns)) : 0;
+    const std::size_t counts   = pooled ? align(sizeof(std::int32_t) * static_cast<std::size_t>(columns)) : 0;
+    const std::size_t select   = pooled ? align(detail::qsa_select_scratch_bytes(g, columns, max_context)) : 0;
     const int splits           = attention_splits(columns, g);
     const std::size_t partial  = splits > 1 ? align(sizeof(float) * static_cast<std::size_t>(columns) * splits *
                                                     g.heads * (kHeadDim + 2))
@@ -1123,11 +1134,12 @@ PreparedRope index_rope(const QsaGeometry& g) {
                         {g.yarn_factor, static_cast<std::uint32_t>(g.original_positions)});
 }
 
-void require_batch(const QsaBatch& b, int columns) {
-    require(b.batch > 0 && b.width > 0 && b.batch * b.width == columns && contiguous(b.positions, DType::I32) &&
+void require_batch(const QsaBatch& b, int columns, bool pooled = true) {
+    require(b.batch > 0 && b.width > 0 && static_cast<std::int64_t>(b.batch) * b.width == columns &&
+                contiguous(b.positions, DType::I32) &&
                 b.positions.numel() == columns && contiguous(b.table_rows, DType::I32) &&
                 b.table_rows.numel() == b.batch && contiguous(b.block_tables, DType::I32) &&
-                contiguous(b.tail_slots, DType::I32) && b.tail_slots.numel() == b.batch,
+                (!pooled || (contiguous(b.tail_slots, DType::I32) && b.tail_slots.numel() == b.batch)),
             "batch description is invalid");
 }
 
@@ -1225,16 +1237,17 @@ std::size_t qsa_attention_unpack_bytes(const QsaGeometry& geometry, std::int32_t
     return 2 * unpack_plane_bytes(geometry, max_context) + sizeof(std::int32_t) * unpack_pages(max_context);
 }
 
-void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
-                   const QsaBatch& batch, const QsaGeometry& geometry, float scale,
-                   std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
-                   Tensor& out, cudaStream_t stream, const QsaAppend* append, void* unpack) {
-    require_geometry(geometry);
+namespace {
+
+void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
+               const QsaBatch& batch, const QsaGeometry& geometry, float scale,
+               std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
+               Tensor& out, cudaStream_t stream, const QsaAppend* append, void* unpack,
+               const std::int32_t* selected, const std::int32_t* counts) {
     const int columns = q.ne[2];
-    require_batch(batch, columns);
+    require_batch(batch, columns, geometry.ratio != 1);
     require(contiguous(q, DType::BF16) && q.ne[0] == kHeadDim && q.ne[1] == geometry.heads &&
-                contiguous(index_q, DType::BF16) && index_q.ne[0] == kIndexDim &&
-                index_q.ne[1] == geometry.index_heads && index_q.ne[2] == columns && contiguous(out, DType::BF16) &&
+                contiguous(out, DType::BF16) &&
                 out.ne[0] == kHeadDim && out.ne[1] == geometry.heads && out.ne[2] == columns,
             "attention shapes disagree");
     require(layer.kv.num_kv_heads == geometry.kv_heads && layer.kv.head_dim == kHeadDim, "KV geometry differs");
@@ -1296,15 +1309,17 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     const int stride     = batch.block_tables.ne[0];
     const auto* rows     = static_cast<const std::int32_t*>(batch.table_rows.data);
     const auto* pos      = static_cast<const std::int32_t*>(batch.positions.data);
-    if (batch.context_bound > 0 && batch.context_bound / geometry.ratio <= top_blocks) {
-        // Every column attends densely (candidates RX-188): the selector would write count -1 for each, as it does
-        // wherever (position + 1) / ratio <= budget / ratio, and the host's bound on position + 1 shows that holds for
-        // all. One fill of the counts replaces its key-norm, screen and select launches. Only an eager call knows
-        // such a bound (context_bound), so no reusable graph depends on its first positions.
-        CUDA_CHECK(cudaMemsetAsync(ws.counts, 0xFF, sizeof(std::int32_t) * static_cast<std::size_t>(columns), stream));
-    } else {
-        detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
-                           {ws.selected, ws.counts}, stream, layer.spaces);
+    if (geometry.ratio != 1) {
+        selected = ws.selected;
+        counts   = ws.counts;
+        if (batch.context_bound > 0 && batch.context_bound / geometry.ratio <= top_blocks) {
+            // The eager bound proves every column dense (RX-188). A reusable graph
+            // cannot assume its initial positions and runs selection instead.
+            CUDA_CHECK(cudaMemsetAsync(ws.counts, 0xFF, sizeof(std::int32_t) * static_cast<std::size_t>(columns), stream));
+        } else {
+            detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
+                               {ws.selected, ws.counts}, stream, layer.spaces);
+        }
     }
     // Calls this kernel would run unsplit take the Tensor Core prompt route (qsa_prompt.h): the same
     // width-invariance class, so a column's bits still do not depend on its call's width there.
@@ -1330,11 +1345,11 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
             QsaBatch identity     = batch;
             identity.block_tables = Tensor(scratch.table, DType::I32, {pages, 1});
             identity.table_rows   = Tensor(scratch.table, DType::I32, {1}); // entry 0 is 0
-            detail::qsa_prompt_attention(q, unpacked, identity, geometry, scale, ws.selected, ws.counts, out, stream,
+            detail::qsa_prompt_attention(q, unpacked, identity, geometry, scale, selected, counts, out, stream,
                                          vq_args);
             return;
         }
-        detail::qsa_prompt_attention(q, layer, batch, geometry, scale, ws.selected, ws.counts, out, stream,
+        detail::qsa_prompt_attention(q, layer, batch, geometry, scale, selected, counts, out, stream,
                                      vq_args);
         commit();
         return;
@@ -1359,7 +1374,7 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         const cudaError_t error = pdl::launch_consumer(
             {grid, dim3(Threads), bytes, stream}, kernel, static_cast<const bf16*>(q.data), geometry.heads,
             geometry.kv_heads, layer.kv, layer.spaces, tables, stride, rows, pos, batch.width, geometry.ratio,
-            static_cast<const std::int32_t*>(ws.selected), static_cast<const std::int32_t*>(ws.counts), top_blocks,
+            selected, counts, top_blocks,
             splits, scale, ws.partial, static_cast<bf16*>(out.data), vq_args);
         if (error != cudaSuccess) { throw std::runtime_error(std::string("qsa attention: ") + cudaGetErrorString(error)); }
     };
@@ -1404,10 +1419,12 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         }
         launch.template operator()<Storage, Group, Exact, 1>();
     };
-    // Qwen3.8-Flash-Next's 24 / 2 = 12 and Qwen4-35B-A3B's 16 / 2 = 8 query heads per KV head take their exact
-    // instances; any other group up to 16 the bounded one.
+    // Per-token MQA always has 16 heads and one tile per split. Pooled
+    // QSA uses exact groups of 12 and 8 or the bounded instance.
     const auto launch_storage = [&]<KvCacheStorage Storage>() {
-        if (geometry.heads / geometry.kv_heads == 12) {
+        if (geometry.ratio == 1) {
+            launch.template operator()<Storage, 16, true, 1>();
+        } else if (geometry.heads / geometry.kv_heads == 12) {
             launch_stages.template operator()<Storage, 12, true>();
         } else if (geometry.heads / geometry.kv_heads == 8) {
             launch_stages.template operator()<Storage, 8, true>();
@@ -1454,6 +1471,65 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         if (error != cudaSuccess) { throw std::runtime_error(std::string("qsa merge: ") + cudaGetErrorString(error)); }
     }
     commit();
+}
+
+} // namespace
+
+void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
+                   const QsaBatch& batch, const QsaGeometry& geometry, float scale,
+                   std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
+                   Tensor& out, cudaStream_t stream, const QsaAppend* append, void* unpack) {
+    require_geometry(geometry);
+    require(contiguous(index_q, DType::BF16) && index_q.ne[0] == kIndexDim &&
+                index_q.ne[1] == geometry.index_heads && index_q.ne[2] == q.ne[2],
+            "index query shapes disagree");
+    attention(q, index_q, layer, batch, geometry, scale, max_context, workspace, workspace_bytes,
+              out, stream, append, unpack, nullptr, nullptr);
+}
+
+std::size_t qsa_mqa_workspace_bytes(std::int32_t max_columns, KvCacheStorage storage) {
+    require(max_columns > 0, "MQA requires positive columns");
+    // Only decode needs partials and only wide VQ prompts need staging.
+    std::size_t narrow = 0, wide = 0;
+    (void)carve(nullptr, kMqa, std::min(max_columns, kMqaDecodeColumns), 0, false, narrow);
+    if (staged_call(storage, true, max_columns)) {
+        (void)carve(nullptr, kMqa, max_columns, 0, true, wide);
+    }
+    return std::max(narrow, wide);
+}
+
+void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
+                       const QsaKVLayer& layer, const QsaBatch& batch, void* workspace,
+                       std::size_t workspace_bytes, Tensor& out, cudaStream_t stream,
+                       const QsaAppend* append) {
+    const int columns = q.ne[2];
+    const auto matrix = [](const Tensor& t, int n, int m) {
+        return contiguous(t, DType::I32) && t.ne[0] == n && t.ne[1] == m && t.ne[2] == 1 && t.ne[3] == 1 &&
+               reinterpret_cast<std::uintptr_t>(t.data) % alignof(std::int32_t) == 0;
+    };
+    require(columns > 0 && matrix(selected, kMqa.budget, columns) && matrix(counts, columns, 1) &&
+                matrix(batch.positions, columns, 1) && matrix(batch.table_rows, batch.batch, 1) &&
+                batch.block_tables.ne[0] > 0 && batch.block_tables.ne[1] > 0 &&
+                matrix(batch.block_tables, batch.block_tables.ne[0], batch.block_tables.ne[1]) &&
+                q.ne[3] == 1 && out.ne[3] == 1 && reinterpret_cast<std::uintptr_t>(q.data) % 16 == 0,
+            "invalid MQA selection or batch");
+    require(reinterpret_cast<std::uintptr_t>(workspace) % 256 == 0, "misaligned MQA workspace");
+    const auto& kv = layer.kv;
+    const auto layout = paged_kv_storage_layout(kv.storage, kHeadDim);
+    const int pages = kv.k_pages.ne[3];
+    const auto plane = [pages](const Tensor& t, DType type, int leading) {
+        return contiguous(t, type) && t.ne[0] == leading && t.ne[1] == kPagedKVPageSize &&
+               t.ne[2] == 1 && t.ne[3] == pages && reinterpret_cast<std::uintptr_t>(t.data) % 16 == 0;
+    };
+    const auto valid = [&](const PagedKVVectorLayout& format, const Tensor& data, const Tensor& scales) {
+        return plane(data, format.data_dtype, format.data_leading_extent) &&
+               (!format.has_scale() || plane(scales, format.scale_dtype, format.scale_leading_extent));
+    };
+    require(pages > 0 && valid(layout.key, kv.k_pages, kv.k_scale_pages) &&
+                valid(layout.value, kv.v_pages, kv.v_scale_pages), "invalid MQA KV planes");
+    attention(q, {}, layer, batch, kMqa, 1.0F / 16.0F, 0, workspace, workspace_bytes, out, stream,
+              append, nullptr, static_cast<const std::int32_t*>(selected.data),
+              static_cast<const std::int32_t*>(counts.data));
 }
 
 } // namespace infernix::ops

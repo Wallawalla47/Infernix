@@ -39,6 +39,7 @@
 //     more escapes than a packed row keeps sets its sequence's flag, as kv_cache_append_batch does.
 #include "ops/op_family.h"
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_storage.h"
 #include "infernix/ops/attention_geometry.h"
@@ -67,6 +68,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -87,7 +89,7 @@ constexpr int kPage             = 64;  // positions per KV page
 constexpr int kD                = 256; // attention head dimension
 // Query heads under test: Qwen3.8-Flash-Next's 24, or Qwen4-35B-A3B's 16 (run_storage_part's second pass).
 int kHeads                      = 24;
-constexpr int kKvHeads          = 2;
+int kKvHeads                    = 2; // one for the separate MQA suite
 constexpr int kIndexHeads       = 4;
 constexpr int kRotary           = 64;
 constexpr int kBudget           = 2048;
@@ -1030,6 +1032,164 @@ int vq_code(const std::uint8_t* row, bool q4, int i) {
     return ((signs >> (i % 8)) & 1U) != 0 ? -magnitude : magnitude;
 }
 
+// A BF16 output near a power of two can be half a step (up to 2^-8
+// relative) from FP64 even when correctly rounded. Keep the QSA L2
+// bound on the actual outputs. For every element outside its gross
+// bound require the nearest BF16 itself, with no extra error allowance.
+bool mqa_passes(const std::string& tag, const std::vector<double>& got, const std::vector<double>& ref) {
+    const auto n = static_cast<std::int64_t>(ref.size());
+    if (n == 0 || got.size() != ref.size()) { return false; }
+    const auto stats = t::compute_reduction_stats(got.data(), ref.data(), n);
+    const double limit = t::gross_error_limit(stats, kAttentionCriterion);
+    int rounded = 0, violations = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        if (std::abs(got[i] - ref[i]) <= limit) { continue; }
+        if (got[i] == from_bf16(to_bf16(ref[i]))) {
+            ++rounded;
+        } else {
+            if (violations == 0 && !tag.empty()) {
+                std::printf("%s at %zu got %.12g ref %.12g nearest %.12g\n", tag.c_str(), i, got[i], ref[i],
+                            from_bf16(to_bf16(ref[i])));
+            }
+            ++violations;
+        }
+    }
+    if (!tag.empty()) {
+        std::printf("%s L2=%.8g max=%.8g cap=%.8g nearest=%d violations=%d\n", tag.c_str(), stats.relative_l2,
+                    stats.maximum_absolute_error, limit, rounded, violations);
+    }
+    return stats.first_non_finite < 0 && stats.relative_l2 <= kAttentionCriterion.relative_l2 && violations == 0;
+}
+
+// Construct per-token input lists independently of the indexer. Leave
+// dense IDs poisoned and sample individual tokens across scattered pages.
+struct TokenSelection {
+    std::vector<int> ids, counts;
+    std::vector<double> prefix_mutant;
+
+    explicit TokenSelection(const std::vector<int>& positions)
+        : ids(positions.size() * kBudget, -1), counts(positions.size(), -1) {
+        std::mt19937 rng(1907);
+        for (std::size_t t = 0; t < positions.size(); ++t) {
+            if (positions[t] < kBudget) { continue; }
+            std::vector<int> order(positions[t] + 1);
+            std::iota(order.begin(), order.end(), 0);
+            std::shuffle(order.begin(), order.end(), rng);
+            order.resize(kBudget);
+            std::sort(order.begin(), order.end());
+            std::copy(order.begin(), order.end(), ids.begin() + t * kBudget);
+            counts[t] = kBudget;
+        }
+    }
+
+    std::vector<std::vector<char>> mask(int row, int width, int start) const {
+        std::vector<std::vector<char>> result(width, std::vector<char>(start + width));
+        for (int j = 0; j < width; ++j) {
+            const int t = row * width + j;
+            if (counts[t] < 0) {
+                std::fill_n(result[j].begin(), start + j + 1, 1);
+            } else {
+                for (int i = 0; i < kBudget; ++i) { result[j][ids[t * kBudget + i]] = 1; }
+            }
+        }
+        return result;
+    }
+
+    void run(const DeviceBuffer& dq, ops::QsaKVLayer layer, ops::QsaBatch batch, Tensor& out,
+             const ops::QsaAppend* append = nullptr) {
+        const int n = static_cast<int>(counts.size());
+        const Tensor q(dq.p, DType::BF16, {kD, 16, n});
+        layer.pooled_pages = {};
+        batch.tail_slots = {};
+        auto di = upload(ids), dc = upload(counts);
+        const Tensor list(di.p, DType::I32, {kBudget, n}), sizes(dc.p, DType::I32, {n});
+        const auto bytes = ops::qsa_mqa_workspace_bytes(n, layer.kv.storage);
+        t::GuardedDeviceBuffer workspace(bytes);
+        const auto call = [&](const Tensor& tokens, std::size_t capacity, cudaStream_t stream) {
+            ops::qsa_mqa_attention(q, tokens, sizes, layer, batch, workspace.data(), capacity, out, stream, append);
+        };
+        if (n == 1) {
+            for (bool short_list : {true, false}) {
+                try {
+                    call(short_list ? Tensor(di.p, DType::I32, {kBudget - 1, n}) : list,
+                         short_list ? bytes : bytes - 1, nullptr);
+                    expect(false, "MQA accepted short selection or workspace");
+                } catch (const std::invalid_argument&) {}
+            }
+        }
+        // VQ rewrites the call's paged rows, and a wide commit can
+        // displace an earlier slot needed by the next repetition.
+        const auto& window = layer.kv.window;
+        std::vector<std::pair<Tensor, DeviceBuffer>> initial;
+        if (append) {
+            for (const Tensor& plane : {layer.kv.k_pages, layer.kv.v_pages, layer.kv.k_scale_pages,
+                                        layer.kv.v_scale_pages, window.k_codes, window.v_codes,
+                                        window.k_scales, window.v_scales, window.tags}) {
+                if (!plane.data) { continue; }
+                auto& saved = initial.emplace_back(plane, DeviceBuffer(plane.bytes())).second;
+                t::cuda_check(cudaMemcpy(saved.p, plane.data, plane.bytes(), cudaMemcpyDeviceToDevice), "save MQA KV");
+            }
+        }
+        const auto repeat = [&] {
+            for (const auto& [plane, saved] : initial) {
+                t::cuda_check(cudaMemcpyAsync(plane.data, saved.p, saved.bytes, cudaMemcpyDeviceToDevice, nullptr),
+                              "restore MQA KV");
+            }
+            call(list, bytes, nullptr);
+        };
+        g_failures += t::verify_repeatable("MQA", 2, nullptr, repeat, {{out.data, out.bytes()}});
+        if (!append && (n == 16 || n == 17)) {
+            // Replay both dispatch classes, checking every bit. The last
+            // decode column must also agree with an isolated one-column call.
+            const auto expected = t::from_device<std::uint16_t>(out.data, out.numel());
+            cudaStream_t stream = nullptr;
+            t::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "MQA stream");
+            {
+                infernix::DecodeGraphDefinition def;
+                infernix::DecodeGraphExecutable graph;
+                def.capture(stream, [&] { call(list, bytes, stream); });
+                graph.instantiate(def);
+                // A reader ignoring the sparse IDs would simply attend to
+                // the first 2048 tokens. Require the oracle to detect this.
+                auto prefix = ids;
+                for (int j = 0; j < n; ++j) {
+                    if (counts[j] > 0) { std::iota(prefix.begin() + j * kBudget, prefix.begin() + (j + 1) * kBudget, 0); }
+                }
+                di.copy_from_host(prefix.data(), di.bytes);
+                graph.launch(stream);
+                t::cuda_synchronize(stream);
+                const auto wrong = t::from_device<std::uint16_t>(out.data, out.numel());
+                for (auto x : wrong) { prefix_mutant.push_back(from_bf16(x)); }
+                di.copy_from_host(ids.data(), di.bytes);
+                t::cuda_check(cudaMemsetAsync(out.data, 0xff, out.bytes(), stream), "MQA poison");
+                graph.launch(stream);
+                t::cuda_synchronize(stream);
+            }
+            t::cuda_check(cudaStreamDestroy(stream), "MQA stream destroy");
+            expect(t::from_device<std::uint16_t>(out.data, out.numel()) == expected, "MQA replay bits");
+            if (n == 16) {
+                const int last = n - 1;
+                batch.table_rows = Tensor(static_cast<int*>(batch.table_rows.data) + batch.batch - 1, DType::I32, {1});
+                batch.positions = Tensor(static_cast<int*>(batch.positions.data) + last, DType::I32, {1});
+                batch.width = batch.batch = 1;
+                DeviceBuffer single(kD * 16 * 2);
+                Tensor one(single.p, DType::BF16, {kD, 16, 1});
+                ops::qsa_mqa_attention(Tensor(static_cast<std::uint16_t*>(dq.p) + last * 16 * kD, DType::BF16, {kD, 16, 1}),
+                                       Tensor(static_cast<int*>(di.p) + last * kBudget, DType::I32, {kBudget, 1}),
+                                       Tensor(static_cast<int*>(dc.p) + last, DType::I32, {1}),
+                                       layer, batch, workspace.data(), bytes, one, nullptr);
+                synchronize("MQA single");
+                const auto actual = download<std::uint16_t>(single, kD * 16);
+                expect(std::equal(actual.begin(), actual.end(), expected.begin() + last * kD * 16),
+                       "MQA single and batched bits");
+            }
+        }
+        expect(download<int>(di, ids.size()) == ids && download<int>(dc, counts.size()) == counts,
+               "MQA preserves selection");
+        g_failures += workspace.verify_guards("MQA workspace");
+    }
+};
+
 struct VqCase {
     const char* name;
     int width;
@@ -1152,13 +1312,19 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
                               .width        = width};
     const ops::QsaAppend append{.k = Tensor(dck.p, DType::BF16, {kD, kKvHeads, width, rows}),
                                 .v = Tensor(dcv.p, DType::BF16, {kD, kKvHeads, width, rows})};
-    const std::size_t workspace_bytes = ops::qsa_attention_workspace_bytes(kGeometry, columns, max_context, storage);
-    DeviceBuffer workspace(workspace_bytes), dout(static_cast<std::size_t>(kD) * kHeads * columns * 2);
+    DeviceBuffer dout(static_cast<std::size_t>(kD) * kHeads * columns * 2);
     Tensor out(dout.p, DType::BF16, {kD, kHeads, columns});
-    ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads, columns}),
-                       Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, batch, kGeometry, 1.0F / 16.0F,
-                       max_context, workspace.p, workspace_bytes, out, nullptr, &append);
-    synchronize("vq attention");
+    std::optional<TokenSelection> tokens;
+    if (kKvHeads == 1) {
+        tokens.emplace(positions).run(dq, layer, batch, out, &append);
+    } else {
+        const auto bytes = ops::qsa_attention_workspace_bytes(kGeometry, columns, max_context, storage);
+        DeviceBuffer workspace(bytes);
+        ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads, columns}),
+                           Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, batch, kGeometry, 1.0F / 16.0F,
+                           max_context, workspace.p, bytes, out, nullptr, &append);
+        synchronize("vq attention");
+    }
     const auto got = t::from_device_bf16(dout, static_cast<std::size_t>(kD) * kHeads * columns);
     // The stored state after the call: paged rows, and the window holding the call's exact rows.
     const auto kc_after  = download<std::uint8_t>(dk, kc.size());
@@ -1190,7 +1356,8 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
                 }
             }
         }
-        const auto attended = attended_tokens(r, width, start, iq, pooled, [&](int token) { return page_of(r, token); });
+        const auto attended = tokens ? tokens->mask(r, width, start) :
+                                       attended_tokens(r, width, start, iq, pooled, [&](int token) { return page_of(r, token); });
         std::vector<double> kx(kD), vx(kD);
         for (int j = 0; j < width; ++j) {
             const int p = start + j;
@@ -1244,7 +1411,8 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
                 });
         }
     }
-    g_failures += t::verify_reduction(tag, got, ref, kAttentionCriterion);
+    if (tokens) { expect(mqa_passes(tag, got, ref), tag); }
+    else { g_failures += t::verify_reduction(tag, got, ref, kAttentionCriterion); }
 }
 
 // The output bits of a call over the bf16 storage holding a packed layer's K and V (K as BF16, V as FP16), with
@@ -1349,22 +1517,27 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
                               .tail_slots   = Tensor(dslots.p, DType::I32, {rows}),
                               .batch        = rows,
                               .width        = width};
+    const bool mqa = kKvHeads == 1;
+    std::optional<TokenSelection> tokens;
     const std::size_t workspace_bytes =
-        ops::qsa_attention_workspace_bytes(kGeometry, columns, max_context, storage);
+        mqa ? 0 : ops::qsa_attention_workspace_bytes(kGeometry, columns, max_context, storage);
     DeviceBuffer workspace(workspace_bytes),
         dout(static_cast<std::size_t>(kD) * kHeads * columns * 2);
     Tensor out(dout.p, DType::BF16, {kD, kHeads, columns});
-    ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads, columns}),
-                       Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, batch,
-                       kGeometry, 1.0F / 16.0F, max_context, workspace.p, workspace_bytes, out,
-                       nullptr);
-    synchronize("attention");
+    if (mqa) {
+        tokens.emplace(positions).run(dq, layer, batch, out);
+    } else {
+        ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads, columns}),
+                           Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, batch,
+                           kGeometry, 1.0F / 16.0F, max_context, workspace.p, workspace_bytes, out, nullptr);
+        synchronize("attention");
+    }
     const auto got = t::from_device_bf16(dout, static_cast<std::size_t>(kD) * kHeads * columns);
     const std::string tag = std::string("qsa_attention ") + storage_name(storage) + " " + c.name;
     // An eager call's bound on position + 1 (candidates RX-188): a call whose columns all attend densely fills the
     // counts instead of selecting, and every call gives the same bits with its bound as without, over a workspace
     // poisoned first (stale counts cannot pass).
-    {
+    if (!mqa) {
         ops::QsaBatch bounded = batch;
         bounded.context_bound = *std::max_element(positions.begin(), positions.end()) + 1;
         t::cuda_check(cudaMemset(workspace.p, 0x5A, workspace_bytes), "poison the workspace");
@@ -1380,7 +1553,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     }
     // The prompt kernel's split stage and its combined gather give the same bits (calls off the one-stage
     // prompt route run the same kernel either way).
-    {
+    if (!mqa) {
         const OtherPromptVariant other(storage);
         DeviceBuffer dother(static_cast<std::size_t>(kD) * kHeads * columns * 2);
         Tensor other_out(dother.p, DType::BF16, {kD, kHeads, columns});
@@ -1392,7 +1565,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
         expect(download<std::uint16_t>(dother, n) == download<std::uint16_t>(dout, n),
                tag + ": the prompt kernel's split stage and combined gather give the same bits");
     }
-    if (storage == KvCacheStorage::Bf16Packed) {
+    if (!mqa && storage == KvCacheStorage::Bf16Packed) {
         const std::size_t n = static_cast<std::size_t>(kD) * kHeads * columns;
         expect(bf16_twin_output(layer, key_plane, value_plane, pages, dq, diq, batch, max_context) ==
                    download<std::uint16_t>(dout, n),
@@ -1404,7 +1577,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     // (also unsplit) give the same bits; the prefix cache resumes rely on it. The last 93 too: the two
     // sub-calls start at different offsets from the 8-column groups of the shared-stage prompt kernel.
     for (const int kSub : {100, 93}) {
-        if (rows != 1 || width < 186) { break; }
+        if (mqa || rows != 1 || width < 186) { break; }
         const int first    = width - kSub;
         const ops::QsaBatch sub{.block_tables = Tensor(dtables.p, DType::I32, {pages_per_row, rows}),
                                 .table_rows   = Tensor(drows.p, DType::I32, {1}),
@@ -1433,7 +1606,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     // Width invariance of decode and verification calls (at most 8 columns): the last row alone gives
     // the bits it gives beside the other rows, so concurrent sequences decode as they do alone (the
     // preemption and prefix-cache resumes rely on it).
-    if (rows > 1 && columns <= 8) {
+    if (!mqa && rows > 1 && columns <= 8) {
         const int r     = rows - 1;
         const int first = r * width;
         const ops::QsaBatch sub{.block_tables = Tensor(dtables.p, DType::I32, {pages_per_row, rows}),
@@ -1464,7 +1637,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     // against the same oracle below for the record (its error beside the shared kernel's). Before the page spaces,
     // which zero pool pages.
     std::vector<double> per_column;
-    if (ops::detail::qsa_prompt_shared_supported(layer, kGeometry) && columns * kKvHeads >= 86) {
+    if (!mqa && ops::detail::qsa_prompt_shared_supported(layer, kGeometry) && columns * kKvHeads >= 86) {
         ops::detail::qsa_prompt_shared_force(0);
         DeviceBuffer dold(static_cast<std::size_t>(kD) * kHeads * columns * 2);
         Tensor old_out(dold.p, DType::BF16, {kD, kHeads, columns});
@@ -1479,7 +1652,7 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
     // Page spaces (design §19.3.11): the same KV with every page whose id is 1 mod 3 in a mapped host
     // plane and every page 2 mod 3 in a separate device ("lent") plane, their pool copies zeroed so
     // only the translated reads can find them; selection and attention must give the same bits.
-    {
+    if (!mqa) {
         const std::size_t k_page = key_plane.data_page_bytes(), v_page = value_plane.data_page_bytes();
         const std::size_t ks_page = key_plane.scale_page_bytes(), vs_page = value_plane.scale_page_bytes();
         const std::size_t pool_page = static_cast<std::size_t>(kSlotWidth) * kPage * 2;
@@ -1592,7 +1765,8 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
                     std::copy(v.begin(), v.end(), value.begin() + static_cast<std::ptrdiff_t>(i) * kD);
                 }
             });
-        const auto attended = attended_tokens(r, width, c.starts[r], iq, pooled, page_of);
+        const auto attended = tokens ? tokens->mask(r, width, c.starts[r]) :
+                                       attended_tokens(r, width, c.starts[r], iq, pooled, page_of);
         t::naive_dense_softmax_attention(
             ops::AttentionHeadGeometry{.head_dim = kD, .query_heads = kHeads, .kv_heads = kKvHeads},
             width, keys, 1.0 / 16.0,
@@ -1612,7 +1786,11 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
             },
             t::threads_for_rows(width * kKvHeads));
     }
-    g_failures += t::verify_reduction(tag, got, ref, kAttentionCriterion);
+    if (tokens) { expect(mqa_passes(tag, got, ref), tag); }
+    else { g_failures += t::verify_reduction(tag, got, ref, kAttentionCriterion); }
+    if (tokens && !tokens->prefix_mutant.empty()) {
+        expect(!mqa_passes({}, tokens->prefix_mutant, ref), tag + " must detect prefix in place of selected IDs");
+    }
     if (!per_column.empty()) {
         g_failures += t::verify_reduction(tag + " (per-column kernel)", per_column, ref, kAttentionCriterion);
     }
@@ -2547,10 +2725,39 @@ void run_vq_part(KvCacheStorage storage) {
     for (const auto& c : vq_cases) { test_vq_attention(storage, c, seed++); }
 }
 
+void run_mqa_part() {
+    kHeads = 16;
+    kKvHeads = 1;
+    std::uint32_t seed = 730;
+    for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed,
+                         KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                         KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value}) {
+        test_attention(storage, {"MQA decode", 1, {4096}}, seed++);
+        test_attention(storage, {"MQA first token", 1, {0}}, seed++);
+        test_attention(storage, {"MQA verify 15", 15, {2041}}, seed++);
+        test_attention(storage, {"MQA mixed verify", 2, {0, 62, 64, 2047, 2048, 2101, 3012, 4095}}, seed++);
+        test_attention(storage, {"MQA prompt boundary", 17, {2040}}, seed++);
+        test_attention(storage, {"MQA partial wave", 169, {0}}, seed++);
+        test_attention(storage, {"MQA wave boundary", 170, {61}}, seed++);
+        test_attention(storage, {"MQA full wave", 171, {2601}}, seed++);
+    }
+    for (auto storage : {KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+        test_vq_attention(storage, {"MQA decode", 1, {4051}, false}, seed++);
+        test_vq_attention(storage, {"MQA verify window", 8, {2045, 2300}, true}, seed++);
+        test_vq_attention(storage, {"MQA prompt codes", 17, {2040}, false}, seed++);
+        for (int width : {84, 85, 86, 255, 256}) {
+            test_vq_attention(storage, {"MQA inline window", width, {0}, true}, seed++);
+        }
+        test_vq_attention(storage, {"MQA staged window", 257, {2079}, true}, seed++);
+    }
+    kHeads = 24;
+    kKvHeads = 2;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(qsa) {
-    // --part selects one independent part, so CTest runs them concurrently: `index` (index queries,
+    // --part selects one independent part: mqa (16/1 over token lists), `index` (index queries,
     // pooled keys, the YaRN prepare), one KV storage (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`:
     // attention and the fused prepare) or one vector-quantized storage (`vq2`, `k4v2`). Each case
     // keeps its seed, so the parts together run exactly the cases of one unsharded invocation.
@@ -2559,7 +2766,7 @@ INFERNIX_OP_TEST(qsa) {
         part = argv[2];
     } else if (argc != 1) {
         std::fprintf(stderr,
-                     "usage: infernix_qsa_test [--part index|bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2]\n");
+                     "usage: infernix_qsa_test [--part index|mqa|bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2]\n");
         return 2;
     }
     const std::array<std::pair<const char*, KvCacheStorage>, 6> scalar_storages{{
@@ -2570,7 +2777,7 @@ INFERNIX_OP_TEST(qsa) {
         {"k8v4", KvCacheStorage::Fp8KeyNvfp4Value},
         {"bf16p", KvCacheStorage::Bf16Packed},
     }};
-    const bool known = part == "all" || part == "index" || part == "vq2" || part == "k4v2" ||
+    const bool known = part == "all" || part == "index" || part == "mqa" || part == "vq2" || part == "k4v2" ||
                        std::any_of(scalar_storages.begin(), scalar_storages.end(),
                                    [&](const auto& entry) { return part == entry.first; });
     if (!known) {
@@ -2591,6 +2798,7 @@ INFERNIX_OP_TEST(qsa) {
         }
         if (selected("vq2")) { run_vq_part(KvCacheStorage::Vq2); }
         if (selected("k4v2")) { run_vq_part(KvCacheStorage::Q4KeyVq2Value); }
+        if (selected("mqa")) { run_mqa_part(); }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

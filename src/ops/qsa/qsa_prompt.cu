@@ -283,13 +283,13 @@ using PartTag = std::integral_constant<Part, P>;
 // i's P x V is done, so every gather overlaps the rest of a tile's arithmetic instead of waiting in
 // front of it; the first tile's gather is issued before the query rows. The arithmetic, the tile
 // partition and the merge are the unsplit kernel's, so the bits are too.
-template <KvCacheStorage Storage, int Stages, bool Split>
+template <KvCacheStorage Storage, int Stages, bool Split, bool Mqa>
 __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 ? 2 : 1)
-    qsa_prompt_kernel(const bf16* __restrict__ q, int heads, int kv_heads, const void* __restrict__ k_pages,
+    qsa_prompt_kernel(const bf16* __restrict__ q, int query_heads, int cache_heads, const void* __restrict__ k_pages,
                       const void* __restrict__ v_pages, const void* __restrict__ k_scales,
                       const void* __restrict__ v_scales, const std::int32_t* __restrict__ tables,
                       int table_stride, const std::int32_t* __restrict__ table_rows,
-                      const std::int32_t* __restrict__ positions, int width, int ratio,
+                      const std::int32_t* __restrict__ positions, int width, int block_size,
                       const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
                       int top_blocks, float scale, bf16* __restrict__ out, QsaPageSpaces spaces, QsaVqWindow vq) {
     using Shape                 = PromptShape<Storage>;
@@ -306,6 +306,10 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     const int t = static_cast<int>(blockIdx.x), kv_head = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int gid = lane >> 2, lid = lane & 3;
+    // No padded rows or pooled-block addressing in the 16/1 specialization.
+    const int heads = Mqa ? kRows : query_heads;
+    const int kv_heads = Mqa ? 1 : cache_heads;
+    const int ratio = Mqa ? 1 : block_size;
     const int group = heads / kv_heads;
     const int p     = positions[t];
     const int count = counts[t];
@@ -1043,21 +1047,28 @@ template <KvCacheStorage Storage>
 void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, const QsaGeometry& g, float scale,
             const std::int32_t* selected, const std::int32_t* counts, Tensor& out, cudaStream_t stream,
             const QsaVqWindow& vq) {
-    const auto run = [&]<int Stages, bool Split>() {
+    const auto dispatch = [&]<int Stages, bool Split, bool Mqa>() {
         constexpr int bytes = prompt_smem_bytes<Storage, Stages>();
         static_assert(bytes <= 99 * 1024, "one CTA's shared memory on sm_120");
         static const cudaError_t configured = cudaFuncSetAttribute(
-            qsa_prompt_kernel<Storage, Stages, Split>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+            qsa_prompt_kernel<Storage, Stages, Split, Mqa>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         require(configured == cudaSuccess, "cannot reserve the kernel's shared memory");
         const int columns = q.ne[2];
         const dim3 grid(static_cast<unsigned>(columns), static_cast<unsigned>(g.kv_heads));
-        qsa_prompt_kernel<Storage, Stages, Split><<<grid, PromptShape<Storage>::Warps * 32, bytes, stream>>>(
+        qsa_prompt_kernel<Storage, Stages, Split, Mqa><<<grid, PromptShape<Storage>::Warps * 32, bytes, stream>>>(
             static_cast<const bf16*>(q.data), g.heads, g.kv_heads, layer.kv.k_pages.data, layer.kv.v_pages.data,
             layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
             static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
             static_cast<const std::int32_t*>(batch.table_rows.data),
             static_cast<const std::int32_t*>(batch.positions.data), batch.width, g.ratio, selected, counts,
             g.budget / g.ratio, scale, static_cast<bf16*>(out.data), layer.spaces, vq);
+    };
+    const auto run = [&]<int Stages, bool Split>() {
+        if (g.ratio == 1) {
+            dispatch.template operator()<Stages, Split, true>();
+        } else {
+            dispatch.template operator()<Stages, Split, false>();
+        }
     };
     // One stage where two CTAs fit an SM and the call fills a wave: the second CTA's warps hide each
     // tile's gather better than a second stage does (26-41 % faster at 86-512 columns, design
@@ -1094,6 +1105,7 @@ void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, con
 } // namespace
 
 bool qsa_prompt_supported(const QsaKVLayer& layer, const QsaGeometry& geometry) {
+    if (geometry.ratio == 1 && (geometry.heads != kRows || geometry.kv_heads != 1)) { return false; }
     switch (layer.kv.storage) {
     case KvCacheStorage::BFloat16:
     case KvCacheStorage::Bf16Packed:
