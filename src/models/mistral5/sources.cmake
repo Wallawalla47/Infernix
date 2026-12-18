@@ -6,6 +6,7 @@ target_sources(infernix_model_loading PRIVATE
 # Frontend: the v15 chat encoding (a native port of mistral-common's), the Python JSON it renders tool calls with, and
 # the reply parser (channels and calls of a generated turn) and the output session around it.
 target_sources(infernix_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/execution/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/constraints.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/frontend.cpp"
