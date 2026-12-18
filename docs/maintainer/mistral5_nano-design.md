@@ -3808,6 +3808,31 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   tier release and regrowth. Verify with pressure readouts and
   exact continuations after moves.
 
+- **Built (2026-12-18, Codex)** — `e2d9e0a59`, claim `6ce942fa8`.
+  Extracted Inkling 2's host-tier resize controller, including its
+  injectable RAM reading, into
+  `src/runtime/expert_offload/{prefix_pressure.cpp,prefix_pressure.h,sources.cmake}`.
+  Replaced `src/models/inkling2/program/ram_pressure.cpp`, adjusted
+  `src/models/inkling2/{sources.cmake,program/{program_impl.h,test_taps.cpp,test_taps.h}}`
+  and `tests/models/inkling2/test_prefix_cache_real.cpp`. Each Program
+  owns its monitor and joins the worker before destroying its cache.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release. §13's artifact
+    paths as for `8456c66f6`. First built with §9.9's MX repeat
+    command, then the graph regression window used
+    ```powershell
+    build_native_target.bat infernix_ops_attention_test infernix_option_matrix_test infernix_mistral5_prefix_cache_real_test infernix_mistral5_prefill_real_test infernix_inkling2_prefix_cache_real_test infernix-serve infernix infernix_bench
+    .\build-windows\tests\Release\infernix_inkling2_prefix_cache_real_test.exe
+    ```
+    Both builds and Inkling 2 passed. Mutated reported available
+    RAM, shrank 4096→1024 MiB, reused 3499 tokens across the move,
+    grew to 4096 MiB. SSD 3899 reused, one promotion, zero failures,
+    1258.29 MB written and 314.573 MB read. Restart reused 2299.
+    In both windows the Nano MTP pressure case also passed,
+    402526208→67018752→402526208 bytes with 193-token reuse and
+    full-vocabulary equality. The separate Nano restart and SSD
+    test failures in these windows are tracked below. No compiled
+    mutant or system-wide pressure claim.
+
 - **Claimed (2026-12-18, Codex)** — Wire O14 `fp8-blocked` from
   KV option parsing and validation to Nano planning, scoring, plain
   generation and MTP. Keep BF16 draft storage, the unrotated
@@ -3815,6 +3840,27 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   `--lossless`. Compare the served reference on R1-S8. Check
   default selection, refusal on other families, page addressing,
   split and batched invariance, and packed-byte accounting.
+
+- **Built (2026-12-18, Codex)** — `0a6a13825`, claim `73b85d5f0`.
+  `include/infernix/ops/qsa_mqa_fp8_cache.h`,
+  `src/ops/qsa/qsa_mqa_fp8_cache.cu` and
+  `tests/ops/test_qsa_mqa_fp8_cache.cpp`. The design reference can
+  expand one sequence's visible 528-byte rows into logical BF16
+  K and V pages and an identity map for exact attention. The Op
+  allocates nothing. The caller supplies 1024 bytes per token rounded
+  to whole pages plus four bytes per page. Production FP8 attention
+  still reads packed rows directly.
+  - RTX 5090 sm_120a, CUDA 13.4.92, MSVC Release. §13's graph
+    regression build and `build-windows\tests\Release\infernix_ops_attention_test.exe qsa_mqa_fp8_cache`
+    passed. Two graph replays with shuffled physical pages, swapped
+    lane selectors and changed terminal positions. Every expanded
+    BF16 word, untouched suffix, identity entry and guard matched
+    independent code/scale decoding for W/B 1/1, 8/2, 9/2 and 17/1
+    through position 8191. Refused invalid output layout. Existing
+    V1-scale and prefix replacement mutations passed. Direct attention
+    relative L2 0.001596/0.001342/0.001650/0.001642, maximum errors
+    0.003314/0.015602/0.018179/0.006698. No compiled mutant or
+    speed claim. Engine integration and R1-S8 comparison pending.
 
 - **Built (2026-12-18, Codex)** — `865f13b23`, claim `73b85d5f0`.
   `tools/mistral5/upstream_check.py`,
