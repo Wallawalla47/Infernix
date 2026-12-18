@@ -40,8 +40,8 @@ It gives the Q8 head separately, both payload sizes and wall time for the
 conversion, including reading and transferring those matrices.
 
 Generation uses 16-bit activations and FP32 logits. The engine captures
-CUDA graphs for target decode and verification at startup. The prompt,
-MTP proposal, sampling and commit steps run eagerly. Use `--no-cuda-graph`
+CUDA graphs for target decode and combined MTP proposal and verification
+at startup. Prompt, sampling and commit steps run eagerly. Use `--no-cuda-graph`
 for eager execution throughout. Scoring and exact arithmetic use eager
 execution regardless of this setting.
 Generation uses spare VRAM after KV allocation for a process-local cache

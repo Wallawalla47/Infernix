@@ -516,7 +516,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             resolved.planned_slack_bytes -= extra;
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 captured %u target graphs, %.2f MiB measured, %.2f MiB allowance",
+                           "Mistral 5 captured %u decode graphs including active draft steps, %.2f MiB measured, %.2f MiB allowance",
                            graphs, measured / 1048576.0, graph_allowance / 1048576.0);
     }
     out.instance->program->start_prefix_pressure(o, automatic_host);

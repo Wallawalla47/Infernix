@@ -67,8 +67,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         const int lanes = plan.lanes, vocab = trunk.head.n;
         plan.rows = b.add_tensor(DType::I32, {lanes}, 256, "execution rows");
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
-        plan.locations = b.add_tensor(DType::I32, {columns}, 256, "positions");
-        plan.append = b.add_tensor(DType::I32, {columns}, 256, "append slots");
+        // A verification call also carries a step-major draft map.
+        const auto mapped = std::max(columns, lanes * (2 * plan.drafts + 1));
+        plan.locations = b.add_tensor(DType::I32, {mapped}, 256, "positions");
+        plan.append = b.add_tensor(DType::I32, {mapped}, 256, "append slots");
         const auto outputs = lanes * (plan.drafts + 1);
         plan.logits = b.add_tensor(DType::FP32, {vocab, outputs}, 256, "logits");
         plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), lanes}, 256, "draws");

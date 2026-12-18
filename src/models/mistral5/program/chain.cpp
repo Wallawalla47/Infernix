@@ -58,6 +58,59 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
                                cudaMemcpyDeviceToDevice, stream));
 }
 
+void Program::propose(const SparseMqaCall& target) {
+    const int batch = target.batch.batch;
+    const int width = target.batch.width, drafts = width - 1, columns = batch * width;
+    const int vocab = model_.head.n;
+    const auto stream = device_.stream;
+    const auto data = plan_.acceptance.bind(backing_);
+    const auto extents = data.slice(0, 0, batch), anchors = data.slice(0, 2 * batch, batch);
+    const auto positions = plan_.locations.bind(backing_);
+    const auto physical = plan_.append.bind(backing_);
+    const bool identity = plan_.lanes == 1 && !prefix_;
+    const auto pages = identity ? plan_.positions.bind(backing_).slice(0, 0, plan_.pages_per_lane)
+                                               .view({plan_.pages_per_lane, 1})
+                                : target.batch.block_tables;
+    auto previous = plan_.lanes == 1 ? plan_.carry.bind(backing_)
+                                     : plan_.previous.bind(backing_).slice(1, 0, batch);
+    auto ids = plan_.ids.bind(backing_).slice(0, 0, columns);
+    auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, batch);
+    auto next = plan_.draft_hidden.bind(backing_);
+    auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
+    auto proposal = logits.slice(1, 0, batch);
+    auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
+    auto offered = batch == 1 ? ids.slice(0, 1, drafts)
+                              : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
+    auto token = anchors;
+    for (int i = 0; i < drafts; ++i) {
+        ops::embedding(token, model_.embedding, embedding, stream);
+        auto hidden = next.slice(1, i % 2 * batch, batch);
+        const auto location = positions.slice(0, columns + i * batch, batch);
+        const auto slots = identity ? location : physical.slice(0, columns + i * batch, batch);
+        const SparseMqaCall step{
+            .batch = {.block_tables = pages, .table_rows = target.batch.table_rows, .positions = location,
+                      .batch = batch, .width = 1, .context_bound = target.batch.context_bound},
+            .index_tables = pages, .index_slots = slots, .max_context = plan_.context};
+        draft_forward(*model_.draft, embedding, previous, *state_.draft, step,
+                      model_.expert_activation, hidden, main_, stream);
+        vocabulary_logits(model_, hidden, proposal, main_, stream);
+        // Argmax returns one packed column per active row. The
+        // verifier consumes all proposals of row b contiguously.
+        const bool strided = batch > 1 && drafts > 1;
+        token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
+        ops::argmax(proposal, token, vocab, stream);
+        if (strided) {
+            CUDA_CHECK(cudaMemcpy2DAsync(static_cast<int*>(offered.data) + i, drafts * sizeof(int),
+                                         token.data, sizeof(int), sizeof(int), batch, cudaMemcpyDeviceToDevice, stream));
+        }
+        previous = hidden;
+    }
+    if (batch > 1) {
+        auto verify = ids.view({width, batch});
+        ops::speculative_prepare_verify_ids(anchors, offered.view({drafts, batch}), extents, verify, stream);
+    }
+}
+
 PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider) {
     const int batch = static_cast<int>(rows.size());
     const int width = drafts + 1, columns = batch * width;
@@ -116,42 +169,15 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     auto lengths = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
     auto licensed = data.slice(0, 3 * batch, batch), accepted = data.slice(0, 4 * batch, batch);
     auto ids = plan_.ids.bind(backing_).slice(0, 0, columns);
-    auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, batch);
-    auto next = plan_.draft_hidden.bind(backing_);
-    const auto carry = plan_.carry.bind(backing_);
-    auto previous = carry.slice(1, slots[0], 1);
-    if (batch > 1) {
-        previous = plan_.previous.bind(backing_).slice(1, 0, batch);
-        ops::gather_listed_columns(carry, std::span(slots).first(batch), previous, stream);
+    if (plan_.lanes > 1) {
+        auto previous = plan_.previous.bind(backing_).slice(1, 0, batch);
+        ops::gather_listed_columns(plan_.carry.bind(backing_), std::span(slots).first(batch), previous, stream);
     }
     auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
-    auto proposal = logits.slice(1, 0, batch);
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    auto token = anchors;
     if (batch == 1) { upload_pinned(ids.data, &params[2], sizeof(int), stream); }
-    for (int i = 0; i < drafts; ++i) {
-        ops::embedding(token, model_.embedding, embedding, stream);
-        auto hidden = next.slice(1, i % 2 * batch, batch);
-        draft_forward(*model_.draft, embedding, previous, *state_.draft, draft_call(rows, i - 1, 1),
-                      model_.expert_activation, hidden, main_, stream);
-        vocabulary_logits(model_, hidden, proposal, main_, stream);
-        // Argmax returns one packed column per active row. The
-        // verifier consumes all proposals of row b contiguously.
-        const bool strided = batch > 1 && drafts > 1;
-        token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
-        ops::argmax(proposal, token, vocab, stream);
-        if (strided) {
-            CUDA_CHECK(cudaMemcpy2DAsync(static_cast<int*>(offered.data) + i, drafts * sizeof(int),
-                                         token.data, sizeof(int), sizeof(int), batch, cudaMemcpyDeviceToDevice, stream));
-        }
-        previous = hidden;
-    }
-    if (batch > 1) {
-        auto verify = ids.view({width, batch});
-        ops::speculative_prepare_verify_ids(anchors, offered.view({drafts, batch}), extents, verify, stream);
-    }
     run(rows, width, true, true, true);
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});

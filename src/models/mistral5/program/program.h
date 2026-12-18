@@ -142,7 +142,8 @@ private:
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots);
     DecodeGraphExecutable& graph(int batch, int width, int bound);
-    SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width);
+    SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
+    void propose(const SparseMqaCall& target);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false);
     PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);
