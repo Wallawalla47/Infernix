@@ -250,6 +250,62 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
+- **Built (2026-12-18, Codex)** — `9f33fb540` public text scoring, `ac4c8f4c4`
+  perplexity. `include/infernix/types.h`, `src/models/registry.{h,cpp}`,
+  `src/models/mistral5/{sources.cmake,load/projection.h,execution/trunk.*,program/score.*}`,
+  `src/runtime/{CMakeLists.txt,engine/engine.cpp,engine/mistral5_instance.*}`,
+  `tests/models/mistral5/{tests.cmake,test_engine_real.cpp}`,
+  `apps/perplexity/main.cpp`, `docs/perplexity.md`. The common CausalScoreCore
+  owns the worker. Tekken, one window, all pinned expert banks, staged GPU
+  misses, A16 and FP32 head. Only score requested rows. Return log probabilities,
+  candidates, top-k, selected full logits and optional next-mixer features.
+  - Windows RTX 5090 sm_120a, MSVC Release, CUDA 13.4. Shared protocol.
+    ```powershell
+    build_native_target.bat infernix-perplexity infernix_mistral5_engine_real_test
+    .\build-windows\apps\Release\infernix-perplexity.exe --help
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    .\build-windows\tests\Release\infernix_mistral5_engine_real_test.exe
+    ```
+    Build and help passed twice. Initially the API memory check failed at
+    context 65. The Program omitted the page-rounded capacity, now reports
+    128 tokens. After fixing, all five runs passed. FP64 recomputation over
+    returned logits on four scored positions, worst absolute log-probability
+    error default chunks 2 and 5 both 5.23e-7, served 8.01e-7 and exact
+    8.63e-7 at 5 (BF16 KV), default FP8 KV chunk 32 at 5.73e-7. Top-three
+    IDs, argmax, selected and candidate scores, 40 hidden rows, invalid
+    candidate rejection, repeat after reset, chunk invariance and an FP8
+    67-token window crossing the 64-token boundary passed. Two page groups
+    cost 1,183,744 B BF16 or 663,552 B FP8. Measured workspace capacities
+    matched plan from 70,705,664 to 139,465,984 B.
+  - The regression and CLI window used the same machine and locks.
+    ```powershell
+    build_native_target.bat infernix-perplexity infernix_engine_plan_test infernix_engine_options_test infernix_perplexity_evaluation_test
+    .\build-windows\tests\Release\infernix_engine_plan_test.exe
+    .\build-windows\tests\Release\infernix_engine_options_test.exe
+    .\build-windows\tests\Release\infernix_perplexity_evaluation_test.exe
+    $base='E:\Infernix\.local\nemochonk\codex-score-1218'
+    .\build-windows\apps\Release\infernix-perplexity.exe $env:INFERNIX_TEST_MISTRAL5_FULL --text "$base\sample.txt" --context 16 --stride 8 --weights served --kv-dtype bf16 --output "$base\served" --save-top-tokens "$base\served.top"
+    ```
+    All passed. PowerShell `Get-Content "$base\served\report.json"`
+    and `Get-Item "$base\served.top"` confirmed served weights, 21 targets
+    over two windows and a 43,227 B top-token file. The log called 7.88 GiB
+    of H2D transfers GPU weights. Corrected the label in
+    `src/product/logging/startup_log.cpp` and `tests/test_pretty_logging.cpp`,
+    added separate residency figures to the Mistral 5 instance and reran:
+    ```powershell
+    build_native_target.bat infernix-perplexity infernix_pretty_logging_test
+    .\build-windows\tests\Release\infernix_pretty_logging_test.exe
+    .\build-windows\apps\Release\infernix-perplexity.exe $env:INFERNIX_TEST_MISTRAL5_FULL --text "$base\sample.txt" --context 16 --stride 8 --weights served --kv-dtype bf16 --output "$base\served-repeat" --kl-reference "$base\served.top"
+    ```
+    Passed. 6.70 GiB resident, 46.12 GiB pinned, 7.88 GiB uploaded.
+    Both runs PPL 49.913777, zero measured KL, 100% top-1 agreement.
+    Smoke runs logged 26.9 and 26.5 scored tokens/s respectively. This
+    repeat on one short sample does not establish a performance change.
+  - Scoped `git diff --check`, `git diff --cached --check`, PowerShell local
+    links/anchors and table widths passed. Generation, constraints on generation,
+    adapters, vision, lossless and the R1 arithmetic pairing are not available
+    through this route. No throughput or corpus-quality claim.
+
 - **Built (2026-12-18, Codex)** — `19527294e` claim, `540ec8e92` native text trunk.
   `src/models/mistral5/{load,execution}/trunk.{h,cpp}` and
   `tests/models/mistral5/{test_trunk_real.cpp,test_prefix_real.cpp}`.
