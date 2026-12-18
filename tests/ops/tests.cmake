@@ -303,6 +303,11 @@ infernix_add_family_op_test(infernix_vision_rope_test FAMILY attention
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_vision_rope_test PROPERTIES SKIP_RETURN_CODE 77)
 
+infernix_add_family_op_test(infernix_pixtral_layout_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pixtral_layout.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_pixtral_layout_test PROPERTIES SKIP_RETURN_CODE 77)
+
 infernix_add_family_op_test(infernix_softmax_attention_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"

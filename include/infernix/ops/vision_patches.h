@@ -28,4 +28,20 @@ inline constexpr std::int32_t kStillPatchSamples = 3 * 16 * 16;
  */
 void vision_expand_still_patches(const std::uint8_t* samples, Tensor& out, cudaStream_t stream);
 
+// Pixtral. One normalized, finite planar FP32 image [28*C,28*R,3]
+// for 1..55 merged rows R and columns C. Store BF16 [640,4*R*C] in
+// raw patch raster order. Features are [channel][14][14] rounded
+// once, ties to even, then 52 positive zeros. I32 [2,4*R*C] gives
+// each raw patch's (row, column) within this image. Contiguous
+// disjoint tensors, 8-byte aligned image and positions, 4-byte
+// aligned patch rows. No scratch.
+void pixtral_patches(const Tensor& image, Tensor& patches, Tensor& positions, cudaStream_t stream);
+
+// BF16 [2048,2*C,2*R] after the pre-projector norm. Unfold 2x2
+// neighborhoods into BF16 [8192,C,R] in raster order, feature
+// 4*d + 2*y + x holding channel d at local offset (y,x). Preserve
+// every bit. Contiguous disjoint tensors, input aligned to 4 bytes,
+// output to 16. Same grid limits as pixtral_patches. No scratch.
+void pixtral_merge(const Tensor& features, Tensor& cells, cudaStream_t stream);
+
 } // namespace infernix::ops
