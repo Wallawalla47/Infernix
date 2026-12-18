@@ -4126,6 +4126,18 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     test failures in these windows are tracked below. No compiled
     mutant or system-wide pressure claim.
 
+- **Built (2026-12-18, Codex)** — `f19830f40` embeds the `aafe0c8da`
+  controls in `apps/launcher/assets/index.html.gz`. Windows, existing
+  node_modules, Vite 6.3.5. `npm.cmd --prefix apps/launcher/web run build`
+  passed in the `--vision` window, 877054→877118 compressed bytes.
+  Node warned about deprecated module registration. The licence
+  script reported 18 packages without licence files, with no diff
+  to THIRD_PARTY_LICENSES.txt. `python.exe -B -` (Windows venv 3.11,
+  gzip vs dist/index.html) matched all 2488086 bytes and found the
+  value, support flag and label absent from HEAD. The native launcher
+  rebuild and launcher test passed. No UI interaction or source
+  mutation in this check.
+
 - **Built (2026-12-18, Codex)** — `aafe0c8da`, claim `73b85d5f0`.
   O14 FP8-blocked, 528 bytes per K/V plus separate index. The CLI
   and perplexity evaluator select it for Nano `--reference` without
