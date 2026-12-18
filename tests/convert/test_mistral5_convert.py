@@ -245,6 +245,34 @@ def test_the_independent_verifier_accepts_the_artifact(tmp_path):
     assert result["unconverted"] == {"mtp": 25 + 8 + 4 * 4, "vision": 6 + 2 * 9}
 
 
+def test_verifier_bounds_bank_reads_and_checks_the_last_expert(tmp_path, monkeypatch):
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path)
+    with Artifact(out) as artifact:
+        bank = artifact.object(artifact.directory.bindings["text/blocks/1/moe/experts"]["object"])
+    stride = bank.bytes // bank.shape[0]
+    read_range = Artifact.read_range
+    seen = []
+
+    def bounded(self, offset, length):
+        if bank.offset <= offset < bank.offset + bank.bytes:
+            assert length <= stride
+            seen.append((offset, length))
+        return read_range(self, offset, length)
+
+    monkeypatch.setattr(Artifact, "read_range", bounded)
+    verify(tmp_path / "source", out)
+    assert seen == [(bank.offset + i * stride, stride) for i in range(bank.shape[0])]
+
+    def corrupt(tensors):
+        tensors["layers.2.experts.3.w2.weight_scale"].view(-1)[-1] ^= 1
+
+    _rewrite(tmp_path / "source", corrupt)
+    with pytest.raises(AssertionError, match=r"down_scales differs.*layers\.2\.experts\.3\.w2\.weight_scale"):
+        verify(tmp_path / "source", out)
+
+
 def test_the_mtp_converts_to_its_drafting_forms(tmp_path):
     from tools.convert.verify_mistral5 import verify
 

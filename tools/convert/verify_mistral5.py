@@ -40,7 +40,7 @@ import torch
 
 from tools.artifact.codecs.mxfp4_expert import decode_mxfp4, decode_mxfp4_expert_bank_words
 from tools.artifact.codecs.row_split import dequantize_row_split, split_row_planes
-from tools.artifact.layouts import row_split_geometry
+from tools.artifact.layouts import mxfp4_expert_geometry, row_split_geometry
 from tools.artifact.reader import Artifact
 
 _DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "U8": torch.uint8}
@@ -218,13 +218,20 @@ def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, 
         raise AssertionError(f"{name}: stored as {obj.format}/{obj.layout}")
     moe = params["moe"]
     shape = (moe["num_experts"], moe["expert_latent_dim"], moe["expert_hidden_dim"])
-    words = decode_mxfp4_expert_bank_words(artifact.read_object(binding["object"]), shape)
-    x = f"layers.{position}.experts."
-    for key, matrix, leaf in (("up_codes", "w1", "weight"), ("up_scales", "w1", "weight_scale"),
-                              ("down_codes", "w2", "weight"), ("down_scales", "w2", "weight_scale")):
-        expected = torch.stack([ck.get(f"{x}{e}.{matrix}.{leaf}") for e in range(shape[0])])
-        if not torch.equal(words[key], expected):
-            raise AssertionError(f"{name}: {key} differs from the checkpoint's {x}*.{matrix}.{leaf}")
+    geometry = mxfp4_expert_geometry(obj.format, shape)
+    if tuple(obj.shape) != shape or obj.bytes != geometry.payload_bytes:
+        raise AssertionError(f"{name}: bank geometry differs from {shape}")
+    # One complete record, including its alignment tail. read_range follows the
+    # artifact's file segments even when a record straddles a part boundary.
+    for e in range(shape[0]):
+        record = artifact.read_range(obj.offset + e * geometry.record_stride, geometry.record_stride)
+        words = decode_mxfp4_expert_bank_words(record, (1, *shape[1:]))
+        for key, matrix, leaf in (("up_codes", "w1", "weight"), ("up_scales", "w1", "weight_scale"),
+                                  ("down_codes", "w2", "weight"), ("down_scales", "w2", "weight_scale")):
+            source = f"layers.{position}.experts.{e}.{matrix}.{leaf}"
+            if not torch.equal(words[key][0], ck.get(source)):
+                raise AssertionError(f"{name}: {key} differs from the checkpoint's {source}")
+        del words, record
 
 
 # A drafting form's decoded values against its own source, as ||decoded - source||_F / ||source||_F: a Q8 g32 absmax
