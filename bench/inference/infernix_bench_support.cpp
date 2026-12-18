@@ -112,12 +112,13 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (text == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "vq2") { return KvCacheStorage::Vq2; }
     if (text == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, or k4v2");
+    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2, or k4v2");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -556,7 +557,7 @@ std::string usage_text(std::string_view program) {
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: 16384 for Qwen3.8-Flash-Next, 1024 otherwise)\n"
-        << "  --kv-dtype <bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
+        << "  --kv-dtype <bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
         << "  --kv-window-dtype <auto|bf16|bf16p|int8>  Inkling 2's sliding windows (default auto:\n"
         << "                              bf16 under --kv-dtype bf16, bf16p under bf16p, else int8)\n"
         << "  --logits-dtype <fp32|bf16>  the head's logits (default: fp32; bf16 rounds each once,\n"
@@ -1728,6 +1729,8 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "int8-group64";
     case KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     case KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:

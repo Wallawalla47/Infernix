@@ -137,6 +137,10 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             inkling2_companions = runtime::inkling2_dflash2_companions_beside(engine_options.artifact_path, reader.directory());
         }
     } catch (const std::exception&) {}
+    if (engine_options.reference_kv_auto) {
+        if (engine_options.reference && mistral5) { engine_options.kv_cache = KvCacheStorage::Fp8Blocked; }
+        engine_options.reference_kv_auto = false;
+    }
     if (mistral5) {
         architecture = models::Architecture::Mistral5;
         return runtime::normalize_mistral5_options(std::move(engine_options), mistral5_q2_draft);

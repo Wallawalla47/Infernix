@@ -244,6 +244,11 @@ void test(const char* path) {
     opts.context_cache.enabled = false;
     opts.use_cuda_graph = false;
     opts.fast_paths = false;
+    if (std::getenv("INFERNIX_TEST_MISTRAL5_BLOCKED")) {
+        concurrent_chain(opts, KvCacheStorage::Fp8Blocked, 2);
+        std::puts("PASS blocked FP8, eight-lane graphed MTP vs plain");
+        return;
+    }
     std::vector<Trial> cases;
     const auto plain_plan = Engine::plan(opts);
     {

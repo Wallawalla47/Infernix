@@ -256,7 +256,16 @@ and [the R1 comparisons](mistral5_nano-design.md#144-model-level-quality). The f
 No vision, drafting, noise injection or activation override on the lossless route.
 
 The separate text design reference uses the same correctly rounded operations
-with explicit weight and activation choices. It currently takes BF16 KV.
+with explicit weight and activation choices. Its Nano KV step defaults
+to `fp8-blocked` in the CLI and offline evaluator. Split each 256-element
+BF16 key and value into consecutive 128-element groups. For each group
+use the least normal power of two covering its absolute peak at 448,
+zero for an all-zero group. Encode unrotated E4M3FN with ties to even.
+Store the four FP32 scales after the 512 codes. The reference decodes
+these rows to BF16 with one rounding before exact attention, one sequence
+at a time. This adds at most one context of BF16 pages to transient
+scratch. `--kv-dtype bf16` skips the codec and retains BF16 K and V.
+Plain `--lossless` always requires BF16 KV.
 Use `--reference --weights served --reference-experts bf16` for the SM120
 comparison. The default expert input precision on `--reference` is MXFP8.
 For the scaled dense matrices loaded as MXFP8, the activation has 32 values

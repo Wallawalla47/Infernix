@@ -82,7 +82,7 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
     else { upload_pinned(positions.data, absolute.data(), mapped_bytes, stream); }
     return {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
                       .batch = batch, .width = width, .context_bound = bound},
-            .index_tables = pages, .index_slots = append, .max_context = plan_.context};
+            .index_tables = pages, .index_slots = append, .blocked_slots = append, .max_context = plan_.context};
 }
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,

@@ -248,12 +248,14 @@ cannot be deleted.
 ## Configure a model
 
 For a local [Mistral 5 Nano artifact](cli.md#mistral-5-nano-text-generation),
-the launcher starts with two lanes, 8,192 tokens of context per request,
-a shared BF16 KV pool and drafting off. **Mistral 5 weights** selects the
+the launcher starts with one lane, 8,192 tokens of context, prompt reuse
+and INT8 KV. With bundled MTP it requests automatic drafting. The model
+can also use **FP8 blocked** for its unrotated reference KV format.
+**Mistral 5 weights** selects the
 default, served or exact set. On the full Nano artifact, the GPU weights
 take about 4.16, 6.70 or 7.81 GiB respectively, before the KV pool,
-workspace and expert frames. For an artifact with an MTP component,
-set concurrency to one before selecting MTP. Vision remains unavailable.
+workspace, drafter and expert frames. For multiple lanes, select MTP
+explicitly to use it. Vision remains unavailable.
 
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes

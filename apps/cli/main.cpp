@@ -106,6 +106,8 @@ std::string format_kv_cache(infernix::KvCacheStorage storage) {
         return "int8-group64";
     case infernix::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case infernix::KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     case infernix::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:

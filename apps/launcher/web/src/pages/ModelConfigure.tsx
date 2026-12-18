@@ -1073,7 +1073,12 @@ export function ModelConfigurePage() {
   // What this model takes is the launcher's table (option_support), the same one its launches apply.
   const shown = (flag: string) => available(flag) && !model.option_support.unsupported.includes(flag);
   const formSections = FORM_SECTIONS.map((section) => {
-      const controls = section.controls.filter((control) => shown(control.flag));
+      const controls = section.controls.filter((control) => shown(control.flag)).map((control) => {
+        if (control.flag !== "--kv-dtype" || control.kind !== "select" || model.option_support.fp8_blocked) {
+          return control;
+        }
+        return { ...control, options: control.options.filter((option) => option.value !== "fp8-blocked") };
+      });
       const fields = (section.fields ?? []).filter(shown);
       const flags = [...fields, ...controls.map((control) => control.flag)];
       return { section, controls, fields, setCount: flags.filter((flag) => hasFlag(args, flag, takesValue)).length };

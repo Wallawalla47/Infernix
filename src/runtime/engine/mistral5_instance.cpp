@@ -51,7 +51,7 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
 } // namespace
 
 EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
-    validate_common_engine_options(o, /*reference_generation=*/true);
+    validate_common_engine_options(o, /*mistral5=*/true);
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
@@ -85,9 +85,10 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
     if (o.lossless && !o.reference && o.mistral5_weights != Mistral5Weights::Exact) {
         throw std::invalid_argument("Mistral 5 --lossless requires exact weights");
     }
-    if (o.lossless && (o.kv_cache != KvCacheStorage::BFloat16 || mtp || o.expert_a16_activations)) {
-        throw std::invalid_argument("Mistral 5 --lossless and --reference require bf16 KV, "
-                                    "no --a16-activations and no speculation");
+    const bool reference_cache = o.reference && o.kv_cache == KvCacheStorage::Fp8Blocked;
+    if (o.lossless && ((o.kv_cache != KvCacheStorage::BFloat16 && !reference_cache) || mtp || o.expert_a16_activations)) {
+        throw std::invalid_argument("Mistral 5 --lossless requires bf16 KV and --reference accepts bf16 or fp8-blocked "
+                                    "KV. Both require no --a16-activations and no speculation");
     }
     if (o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
         o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
@@ -143,9 +144,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
                 spec.proposal_head == ProposalHead::Optimized ||
                 std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; }) ||
                 (o.kv_cache != KvCacheStorage::BFloat16 && o.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
-                 o.kv_cache != KvCacheStorage::Int8Group64)) {
+                 o.kv_cache != KvCacheStorage::Fp8Blocked && o.kv_cache != KvCacheStorage::Int8Group64)) {
                 throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full head, no tree, "
-                                            "no min-p gate and bf16, fp8 or int8 KV");
+                                            "no min-p gate and bf16, fp8, fp8-blocked or int8 KV");
             }
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
                 const auto depth = single_draft ? 1U : 3U;
@@ -400,6 +401,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         ? (bf16_experts ? "mistral5-reference-bf16" : "mistral5-reference-mxfp8")
         : o.lossless ? "mistral5-lossless" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
+    if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     summary.fast_paths_disabled = true;
     summary.request_invariant = true;
     const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
@@ -408,8 +410,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
                        "%.2f GiB pinned (MXFP4 experts and embedding), %s, FP32 logits",
                        set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0,
-                       o.reference ? (bf16_experts ? "reference, BF16 expert inputs and KV"
-                                                   : "reference, MXFP8 expert inputs and BF16 KV")
+                       o.reference ? (o.kv_cache == KvCacheStorage::Fp8Blocked
+                                         ? (bf16_experts ? "reference, BF16 expert inputs and FP8-blocked KV"
+                                                         : "reference, MXFP8 expert inputs and FP8-blocked KV")
+                                         : (bf16_experts ? "reference, BF16 expert inputs and KV"
+                                                         : "reference, MXFP8 expert inputs and BF16 KV"))
                                    : o.lossless ? "lossless, BF16 K and V" : "A16");
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {

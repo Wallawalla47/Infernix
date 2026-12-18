@@ -17,8 +17,11 @@ reserve). They use 16-bit activations and FP32 logits. Exact selects stored
 weights only. For experimental lossless text scoring use
 `--lossless --kv-dtype bf16` with `--weights exact` or omit the
 weight selection. This also preserves BF16 values in the KV cache.
-The experimental `--reference` route accepts BF16 KV and all three
-weight sets. It uses MXFP8 activations for checkpoint-scaled matrices
+The experimental `--reference` route accepts all three weight sets.
+For Nano its KV default is `fp8-blocked` (four scales per unrotated
+K/V pair). Use `--kv-dtype bf16` for the BF16 control. The ordinary
+`fp8` codec uses other scaling and rotation. The reference uses
+MXFP8 activations for checkpoint-scaled matrices
 loaded as MXFP8. Routed expert inputs default to MXFP8. Use
 `--weights served --reference-experts bf16` with `--reference` for
 the pinned Mistral fork's SM120 arithmetic. The report includes the

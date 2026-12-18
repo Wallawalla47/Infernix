@@ -169,6 +169,9 @@ std::vector<std::string> strip_unsupported_options(const OptionTable& table, Arg
             ++i;
         }
     }
+    if (model_kind(model) != ModelKind::Mistral5 && flag_value(args, "--kv-dtype") == "fp8-blocked") {
+        drop("--kv-dtype");
+    }
     if (const std::optional<std::string> spec = flag_value(args, "--spec")) {
         const std::vector<std::string> values = spec_values(model);
         if (std::find(values.begin(), values.end(), *spec) == values.end()) { drop("--spec"); }
@@ -191,7 +194,9 @@ nlohmann::json option_support_json(const OptionTable& table, const ScannedModel&
     for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) {
         note(flag);
     }
-    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)}, {"context_auto", supports_context_auto(model)}};
+    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)},
+            {"fp8_blocked", model_kind(model) == ModelKind::Mistral5},
+            {"context_auto", supports_context_auto(model)}};
 }
 
 } // namespace infernix::launcher

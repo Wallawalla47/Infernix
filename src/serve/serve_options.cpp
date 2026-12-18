@@ -286,6 +286,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "bf16") { return KvCacheStorage::BFloat16; }
     if (value == "int8") { return KvCacheStorage::Int8Group64; }
     if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (value == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (value == "vq2") { return KvCacheStorage::Vq2; }
@@ -643,7 +644,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             with --reproducible. Default off; Strata's\n"
            "                             default is 7\n"
            "  --kv-dtype T               KV storage: bf16 (default) | bf16p | int8 | fp8 | nvfp4 |\n"
-           "                             k8v4 | vq2 | k4v2; bf16 stores K as BF16 and V as FP16\n"
+           "                             k8v4 | vq2 | k4v2 | fp8-blocked (Mistral 5 only)\n"
+           "                             bf16 stores K as BF16 and V as FP16\n"
            "                             (exact for 2^-17 <= |v| < 2^16), with --lossless V as\n"
            "                             BF16; bf16p stores bf16's values in 23 % fewer bytes (12\n"
            "                             bits a value; same output as bf16; a request with a KV\n"

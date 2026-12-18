@@ -70,6 +70,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--ram-resize", "off"},
     {"--embedding-host"},
     {"--prefill-split-workspace-mib", "512"},
+    {"--kv-dtype", "fp8-blocked"},
     {"--kv-dtype", "int8", "--use-original-int8-prefill-kernel"},
     {"--kv-dtype", "nvfp4", "--use-original-nvfp4-prefill-kernel"},
     {"--rope-yarn-factor", "2"},

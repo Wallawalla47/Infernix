@@ -119,7 +119,8 @@ void run(const m::SparseMqaOperands& p, int width, bool blocked, bool transition
         layer.num_kv_heads = 1;
         layer.head_dim = 256;
     }
-    const auto capacity = m::sparse_mqa_workspace_bytes(p, n, stride * 64, KvCacheStorage::BFloat16);
+    const auto capacity = m::sparse_mqa_workspace_bytes(p, n, stride * 64,
+        blocked ? KvCacheStorage::Fp8Blocked : KvCacheStorage::BFloat16);
     t::GuardedDeviceBuffer scratch(capacity), output(n * H * 2);
     WorkspaceArena work(DeviceSpan{scratch.data(), capacity});
     DeviceBuffer dx(n * H * 2);
@@ -214,6 +215,9 @@ int main() {
             std::puts("Lossless sparse mixer");
             run(exact, width, false);
             run(exact, 2, false, true);
+            exact.reference = true;
+            run(exact, width, true);
+            run(exact, 2, true, true);
         }
     }
     return 0;

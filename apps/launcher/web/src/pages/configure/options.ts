@@ -38,6 +38,7 @@ import type { Control } from "./controls";
 export const KV_OPTIONS = [
   { value: "int8", label: "INT8 (recommended)" },
   { value: "fp8", label: "FP8" },
+  { value: "fp8-blocked", label: "FP8 blocked (Mistral reference)" },
   { value: "nvfp4", label: "NVFP4" },
   { value: "k8v4", label: "K8V4" },
   { value: "vq2", label: "VQ2 (2-bit, 3-4x context)" },

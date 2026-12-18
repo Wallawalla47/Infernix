@@ -132,7 +132,9 @@ void graph_test(const char* path, const char* corpus) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 4100;
-    opts.kv_cache = KvCacheStorage::Int8Group64;
+    const bool blocked = std::getenv("INFERNIX_TEST_MISTRAL5_BLOCKED") != nullptr;
+    opts.kv_cache = blocked ? KvCacheStorage::Fp8Blocked : KvCacheStorage::Int8Group64;
+    if (blocked) { opts.prefill_chunk = 4096; }
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.context_cache.enabled = opts.fast_paths = false;
     std::vector<std::uint32_t> reference[2];

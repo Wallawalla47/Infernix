@@ -70,6 +70,7 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (text == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "vq2") { return KvCacheStorage::Vq2; }
@@ -209,7 +210,7 @@ std::string usage_text(const char* argv0) {
            " <model.infernix> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
+           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8]\n"
            "       [--spec auto|off|mtp|dflash|dflash2|dspark|dspine --draft-tokens "
            "N|auto]\n"
@@ -315,7 +316,8 @@ std::string usage_text(const char* argv0) {
            "                           expert cache (auto: 1024 with a display on the\n"
            "                           GPU, else 256)\n"
            "  --kv-dtype T             bf16 (default) | bf16p | int8 | fp8 | nvfp4 | k8v4 | vq2 |\n"
-           "                           k4v2; bf16 stores K as BF16 and V as FP16 (exact for\n"
+           "                           k4v2 | fp8-blocked (Mistral 5 only)\n"
+           "                           bf16 stores K as BF16 and V as FP16 (exact for\n"
            "                           2^-17 <= |v| < 2^16), with --lossless V as BF16; bf16p\n"
            "                           stores bf16's values in 23 % fewer bytes (12 bits a\n"
            "                           value; same output as bf16; a request with a KV row it\n"
@@ -406,7 +408,8 @@ std::string usage_text(const char* argv0) {
            "                           --a16-activations keeps its 16-bit-class routes)\n"
            "  --weights SET            Mistral 5 trunk: default (8-bit), served or exact\n"
            "                           (--lossless requires exact and selects it if omitted)\n"
-           "  --reference              Mistral 5 text reference, BF16 KV, no drafts\n"
+           "  --reference              Mistral 5 text reference, fp8-blocked KV by default\n"
+           "                           or --kv-dtype bf16, no drafts\n"
            "  --reference-experts SET  routed inputs for --reference: mxfp8 (default) or bf16\n"
            "  --q8-weights             8-bit weights where they measured faster: Inkling 2's\n"
            "                           attention input and output projections and head become\n"
@@ -554,6 +557,7 @@ std::string usage_text(const char* argv0) {
 
 Options parse_options(int argc, char** argv) {
     Options options;
+    bool kv_explicit = false;
     if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
@@ -685,6 +689,7 @@ Options parse_options(int argc, char** argv) {
             }
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value(arg));
+            kv_explicit = true;
         } else if (arg == "--kv-window-dtype") {
             options.kv_window_cache = product::parse_kv_window_dtype(value(arg));
         } else if (arg == "--logits-dtype") {
@@ -849,6 +854,7 @@ Options parse_options(int argc, char** argv) {
         1)
         throw std::invalid_argument("select only one of --grammar-file, --json-object, "
                                     "--json-schema-file, --regex or --choice");
+    if (options.reference && !kv_explicit) { options.kv_cache = KvCacheStorage::Fp8Blocked; }
     if (!options.kv_capacity_explicit) {
         // An automatic context takes the KV pool it sizes.
         options.kv_capacity = options.max_context_auto ? KvCapacityPolicy::automatic()

@@ -45,11 +45,11 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
     const int count = static_cast<int>(tokens.size() - 1);
     const int pages = (count + 1 + 63) / 64;
     auto layout = m::plan_state(model.config, {1, 1, static_cast<unsigned>(pages), 0,
-                                              KvCacheStorage::BFloat16, opts.lossless});
+                                              opts.kv_cache, opts.lossless && opts.kv_cache == KvCacheStorage::BFloat16});
     DeviceBuffer state(layout.bytes);
     state.fill();
     auto views = layout.bind({state.p, state.bytes});
-    const auto bytes = m::trunk_workspace_bytes(model, std::min(chunk, count), count + 1, KvCacheStorage::BFloat16);
+    const auto bytes = m::trunk_workspace_bytes(model, std::min(chunk, count), count + 1, opts.kv_cache);
     WorkspaceArena main(bytes.main), expert(bytes.experts);
     CudaCompletionEvent ready(device), done(device);
     auto ids = t::to_device(tokens);
@@ -90,7 +90,7 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
         if (decode) { call.source_slots = call.destination_slots = zero; }
         call.sparse = {.batch = {.block_tables = table, .table_rows = zero, .positions = pos,
                                   .batch = 1, .width = n},
-                       .index_tables = table, .index_slots = pos, .max_context = count + 1};
+                       .index_tables = table, .index_slots = pos, .blocked_slots = pos, .max_context = count + 1};
         call.block_streams = Tensor(streams.p, DType::BF16, {3 * H, n, layers});
         if (probe) { call.first_gdp_trace = Tensor(gdp->p, DType::BF16, {m::kGdpTraceWidth, count}); }
         if (sparse) {
@@ -140,11 +140,14 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     const auto layout = manifest.at("layout").get<std::string>();
     const bool exact = layout == "exact";
     check(!lossless || exact, "lossless comparison requires R1-EB");
-    check(!serving || !exact, "served reference requires R1-SB");
+    check(!serving || !exact, "served reference requires R1-SB or R1-S8");
+    const bool blocked = report.at("kv_cache_dtype") == "fp8_ds_mla";
+    check(!blocked || (serving && !lossless && !report.value("probe_sparse", false)),
+          "R1-S8 needs served reference arithmetic without the BF16-only V probe");
     const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Served;
     check((exact || layout == "served") && manifest.at("vocab") == V &&
-          report.at("kv_cache_dtype") == "bfloat16" && report.at("finite").get<bool>() &&
-          report.at("comparison").contains("repeat_vs_prefill"), "need full R1-SB or R1-EB with repeat");
+          (blocked || report.at("kv_cache_dtype") == "bfloat16") && report.at("finite").get<bool>() &&
+          report.at("comparison").contains("repeat_vs_prefill"), "need full R1-SB, R1-S8 or R1-EB with repeat");
     const auto prompt = read_json(reference / "ids.json").get<std::vector<TokenId>>();
     const auto generated = report.at("generated").get<std::vector<TokenId>>();
     check(!prompt.empty() && !generated.empty() && generated.size() <= 64 &&
@@ -162,7 +165,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     opts.lossless = lossless || serving;
     opts.reference = serving;
     if (serving) { opts.mistral5_reference_experts = Mistral5ReferenceExperts::Bf16; }
-    opts.kv_cache = KvCacheStorage::BFloat16;
+    opts.kv_cache = blocked ? KvCacheStorage::Fp8Blocked : KvCacheStorage::BFloat16;
     opts.fast_paths = opts.use_cuda_graph = opts.context_cache.enabled = false;
     if (!artifact::Reader(file).directory().components.contains("mtp")) {
         auto plain = opts;
@@ -186,7 +189,8 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
         Engine engine(opts);
         const auto& load = engine.load_summary();
         check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == layout &&
-              load.prefill_signature == (serving ? "mistral5-reference-bf16" :
+              load.prefill_signature == (blocked ? "mistral5-reference-bf16-fp8-blocked" :
+                                         serving ? "mistral5-reference-bf16" :
                                          lossless ? "mistral5-lossless" : "mistral5-a16"), "unexpected arithmetic");
         logits = engine.score_tokens(tokens, 1, query).logits;
         check(logits.size() == query.logits_positions.size() * V && std::all_of(logits.begin(), logits.end(),
@@ -203,7 +207,8 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
             other.prefill_chunk = width;
             Engine engine(other);
             check(engine.options().mistral5_reference_experts == Mistral5ReferenceExperts::Mxfp8 &&
-                  engine.load_summary().prefill_signature == "mistral5-reference-mxfp8", "expert default");
+                  engine.load_summary().prefill_signature == (blocked ? "mistral5-reference-mxfp8-fp8-blocked"
+                                                                    : "mistral5-reference-mxfp8"), "expert default");
             const auto result = engine.score_tokens(tokens, 1, query);
             check(result.logits.size() == logits.size() && result.logits != logits &&
                   std::all_of(result.logits.begin(), result.logits.end(), [](float v) { return std::isfinite(v); }),
@@ -263,7 +268,8 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     trace(file, out, tokens, tail, decoded, weights, opts, static_cast<int>(prompt.size()));
     std::vector<unsigned> identity;
     for (auto b : artifact_id) { identity.push_back(std::to_integer<unsigned>(b)); }
-    Json result{{"route", layout + (serving ? "-reference-bf16experts-bf16kv" :
+    Json result{{"route", layout + (blocked ? "-reference-bf16experts-fp8blockedkv" :
+                                   serving ? "-reference-bf16experts-bf16kv" :
                                    lossless ? "-lossless-bf16kv" : "-a16-bf16kv")},
                 {"artifact", fs::absolute(file).string()},
                 {"decode_equals_scoring", equal},

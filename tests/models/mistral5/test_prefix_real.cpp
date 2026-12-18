@@ -165,9 +165,9 @@ void exercise(const artifact::Reader& reader, m::WeightSet set, DeviceContext& d
 
 void state_sizes(const m::TextConfig& cfg) {
     using K = KvCacheStorage;
-    struct Case { std::optional<K> type; std::size_t row_bytes; };
+    struct Case { K type; std::size_t row_bytes; };
     constexpr Case cases[] = {{K::BFloat16, 1024}, {K::Bf16Packed, 784}, {K::Int8Group64, 528},
-                              {K::Fp8E4M3Row256, 516}, {std::nullopt, 528}, {K::Nvfp4Group16, 288},
+                              {K::Fp8E4M3Row256, 516}, {K::Fp8Blocked, 528}, {K::Nvfp4Group16, 288},
                               {K::Fp8KeyNvfp4Value, 402}, {K::Q4KeyVq2Value, 196}, {K::Vq2, 132}};
     for (const auto& c : cases) {
         // Three main pages and a distinct one-page draft pool. Two
@@ -190,7 +190,8 @@ void state_sizes(const m::TextConfig& cfg) {
               "state block count");
         for (const auto& a : views.attention) {
             check(a.index_codes.ne[3] == 3 && a.layer.kv.window.present() == window &&
-                  bool(a.blocked.data) == !c.type && bool(a.layer.kv.unpackable) == (c.type == K::Bf16Packed),
+                  bool(a.blocked.data) == (c.type == K::Fp8Blocked) &&
+                  bool(a.layer.kv.unpackable) == (c.type == K::Bf16Packed),
                   "codec side planes");
         }
         const auto end = window ? layout.windows.back().tags.region : layout.draft->planes.back().storage.region;

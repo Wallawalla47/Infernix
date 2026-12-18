@@ -1037,6 +1037,10 @@ struct EngineOptions {
     // them.
     std::vector<FastPath> fast_path_exclusions;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    // For a design reference with no KV override, choose the model's
+    // own codec where specified (Nano's blocked FP8). Otherwise retain
+    // the caller's kv_cache. Cleared on resolution.
+    bool reference_kv_auto = false;
     // Inkling 2's sliding-window rings (--kv-window-dtype): BFloat16, Bf16Packed or Int8Group64. Empty (auto): BFloat16
     // under kv_cache BFloat16, Bf16Packed under Bf16Packed, Int8Group64 under every other format. Other artifacts
     // refuse a value.

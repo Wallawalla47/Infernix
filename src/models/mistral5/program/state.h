@@ -17,7 +17,7 @@ struct StateSpec {
     int rows;                   // execution table rows
     std::uint32_t main_pages;   // physical groups, including tails
     std::uint32_t draft_pages;  // independent, zero disables the drafter
-    std::optional<KvCacheStorage> storage; // absent selects FP8-blocked
+    KvCacheStorage storage;
     bool lossless = false; // BF16 value words in addition to BF16 keys
 };
 

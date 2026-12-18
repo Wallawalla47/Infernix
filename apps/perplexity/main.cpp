@@ -71,6 +71,7 @@ struct Options {
     std::optional<std::uint32_t> prefill_chunk;
     int device                          = 0;
     infernix::KvCacheStorage kv           = infernix::KvCacheStorage::Fp8E4M3Row256;
+    bool kv_explicit = false;
     std::optional<infernix::KvCacheStorage> kv_window; // EngineOptions::kv_window_cache (empty: auto)
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
@@ -99,7 +100,8 @@ std::string usage_text() {
            "        the Engine's: 16384 with offloaded experts, 4096 on Inkling 2 and on Qwen4-35B-A3B\n"
            "        with resident experts, up to 128 on Mistral 5 and 1024 otherwise)\n"
            "       [--rope-yarn-factor F] (startup-fixed, finite [1,4], default 1; ceiling only)\n"
-           "       [--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] (default fp8)\n"
+           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2] (default fp8,\n"
+           "        fp8-blocked for the Mistral 5 design reference)\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
            "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, bf16\n"
@@ -130,7 +132,7 @@ std::string usage_text() {
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--weights default|served|exact] (Mistral 5, --lossless selects and requires exact)\n"
-           "       [--reference-experts mxfp8|bf16] (Mistral 5 --reference with BF16 KV, default mxfp8)\n"
+           "       [--reference-experts mxfp8|bf16] (Mistral 5 --reference, default mxfp8)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--reproducible] (score the reproducible route; by default the qualified fast\n"
@@ -248,12 +250,15 @@ Options parse_options(int argc, char** argv) {
             out.fast_path_exclusions.push_back(*path);
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
+            out.kv_explicit = true;
             if (dtype == "bf16") {
                 out.kv = infernix::KvCacheStorage::BFloat16;
             } else if (dtype == "int8") {
                 out.kv = infernix::KvCacheStorage::Int8Group64;
             } else if (dtype == "fp8") {
                 out.kv = infernix::KvCacheStorage::Fp8E4M3Row256;
+            } else if (dtype == "fp8-blocked") {
+                out.kv = infernix::KvCacheStorage::Fp8Blocked;
             } else if (dtype == "nvfp4") {
                 out.kv = infernix::KvCacheStorage::Nvfp4Group16;
             } else if (dtype == "k8v4") {
@@ -265,7 +270,7 @@ Options parse_options(int argc, char** argv) {
             } else if (dtype == "bf16p") {
                 out.kv = infernix::KvCacheStorage::Bf16Packed;
             } else {
-                usage_error("--kv-dtype must be bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, or k4v2");
+                usage_error("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2, or k4v2");
             }
         } else if (option == "--kv-window-dtype") {
             try {
@@ -309,6 +314,8 @@ std::string kv_name(infernix::KvCacheStorage value) {
         return "int8-g64";
     case infernix::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-r256";
+    case infernix::KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     case infernix::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
@@ -428,7 +435,7 @@ struct EvaluationStream {
     std::vector<WindowPlan> windows;
 };
 
-int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
+int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
         infernix::product::StartupLogRenderer& startup_log,
         const std::shared_ptr<infernix::product::TerminalProgress>& progress) {
     const Clock::time_point total_started = Clock::now();
@@ -481,6 +488,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.rope_yarn_factor  = options.rope_yarn_factor;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     engine_options.kv_cache         = options.kv;
+    engine_options.reference_kv_auto = options.reference && !options.kv_explicit;
     engine_options.kv_window_cache  = options.kv_window;
     engine_options.logits_dtype     = options.logits_dtype;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
@@ -502,6 +510,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer = infernix::product::engine_diagnostic_observer(logger);
     infernix::Engine engine(std::move(engine_options));
+    options.kv = engine.options().kv_cache;
     const infernix::LoadSummary load = engine.load_summary();
     startup_log.engine_ready(load);
 

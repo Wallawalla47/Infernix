@@ -69,11 +69,14 @@ For the experimental Mistral fork comparison, use `--reference --weights served
 activation quantization on checkpoint-scaled dense matrices and keeps
 the routed expert inputs in BF16. Omitting `--reference-experts` instead
 uses MXFP8 for routed inputs too. The two settings model different GPU
-implementations. The reference route is for numerical checks and currently
-requires BF16 KV. It is available in the CLI and offline scoring.
+implementations. The reference route is available in the CLI and offline
+scoring. Omitting `--kv-dtype` with `--reference` selects `fp8-blocked`.
+This stores unrotated K and V in E4M3FN with four FP32 power-of-two
+scales per token. Explicit `bf16` keeps both K and V in BF16 for the
+reference. The ordinary `fp8` codec is a separate format.
 
 For the bundled MTP component, try `--spec mtp --draft-tokens 1` with
-BF16, INT8 or FP8 KV. The experimental chain supports one to eight
+BF16, INT8, FP8 or FP8-blocked KV. The experimental chain supports one to eight
 lanes with one to seven drafts using the full vocabulary head. Automatic selection
 uses one draft with one lane, INT8 KV, default weights and a bundled Q2
 drafter. This improved aggregate decode rate on the paired chat sample

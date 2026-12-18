@@ -159,6 +159,13 @@ flash-next	--prefill-split-workspace-mib 512	ok
 qwen4-moe	--prefill-split-workspace-mib 512	ok
 inkling2	--prefill-split-workspace-mib 512	refused: Inkling 2: --prefill-split-workspace-mib sizes the Qwen3.5 prompt-attention split; Inkling 2's prompt attention takes no split workspace
 mistral5	--prefill-split-workspace-mib 512	ok
+qwen35-dense	--kv-dtype fp8-blocked	refused: --kv-dtype fp8-blocked requires Mistral 5
+qwen35-moe	--kv-dtype fp8-blocked	refused: --kv-dtype fp8-blocked requires Mistral 5
+qwen35-moe-offloaded	--kv-dtype fp8-blocked	refused: --kv-dtype fp8-blocked requires Mistral 5
+flash-next	--kv-dtype fp8-blocked	refused: --kv-dtype fp8-blocked requires Mistral 5
+qwen4-moe	--kv-dtype fp8-blocked	refused: --kv-dtype fp8-blocked requires Mistral 5
+inkling2	--kv-dtype fp8-blocked	refused: --kv-dtype fp8-blocked requires Mistral 5
+mistral5	--kv-dtype fp8-blocked	ok
 qwen35-dense	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 qwen35-moe	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 qwen35-moe-offloaded	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
@@ -256,7 +263,7 @@ qwen35-moe-offloaded	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 flash-next	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen4-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 inkling2	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
-mistral5	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Mistral 5 MTP requires 1-7 drafts, full head, no tree, no min-p gate and bf16, fp8 or int8 KV
+mistral5	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Mistral 5 MTP requires 1-7 drafts, full head, no tree, no min-p gate and bf16, fp8, fp8-blocked or int8 KV
 qwen35-dense	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only

@@ -59,11 +59,11 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
     };
     if (model_kind(model) == ModelKind::Mistral5) {
         add("--max-context", "8192");
-        add("--max-concurrency", "2");
+        add("--max-concurrency", "1");
         add("--kv-capacity", "auto");
-        add("--kv-dtype", "bf16");
-        add("--spec", "off");
-        add("--no-prefix-reuse");
+        add("--kv-dtype", "int8");
+        add("--spec", model.has_mtp ? "auto" : "off");
+        if (model.has_mtp) { add("--draft-tokens", "auto"); }
         add("--pending-timeout-ms", "900000");
         return args;
     }

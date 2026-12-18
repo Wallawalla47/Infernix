@@ -20,6 +20,9 @@ enum class KvCacheStorage : std::uint8_t {
     // (ops/kv_cache/bf16p_codec.cuh): 23 % fewer bytes than BFloat16; a request appending a row with no
     // packed form fails.
     Bf16Packed,
+    // Mistral 5 sparse MQA. Unrotated K and V, four 128-value E4M3FN
+    // groups with FP32 power-of-two scales in one 528-byte row.
+    Fp8Blocked,
 };
 
 [[nodiscard]] inline const char* kv_cache_cli_name(KvCacheStorage storage) noexcept {
@@ -40,6 +43,8 @@ enum class KvCacheStorage : std::uint8_t {
         return "k4v2";
     case KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     }
     return "unknown";
 }

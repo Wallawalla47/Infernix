@@ -14,7 +14,9 @@ automatic speculation selects one MTP draft. Use `--spec off` for
 plain generation. Other configurations default to plain.
 With a bundled MTP component, `--spec mtp --draft-tokens 1` enables
 experimental chain verification for one to eight lanes with BF16, INT8
-or FP8 KV. Each row commits its own accepted prefix. The shortest
+or FP8 KV. Nano also accepts `--kv-dtype fp8-blocked`, with four
+power-of-two scales per unrotated trunk K/V pair. The drafter
+retains its own BF16 profile. Each row commits its own accepted prefix. The shortest
 remaining output budget bounds draft depth for a batch. If a row
 needs plain sampling the whole batch takes one ordinary step.
 Single-lane INT8 serving with default weights and plain or depth-one

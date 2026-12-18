@@ -44,7 +44,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     }
     const int columns = plan.columns();
     plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
-                                           plan.drafts ? physical_pages : 0, options.kv_cache, trunk.lossless});
+                                           plan.drafts ? physical_pages : 0, options.kv_cache,
+                                           trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
@@ -157,7 +158,7 @@ MemorySummary Program::memory_summary() const {
     m.device = device_.device;
     m.max_context = plan_.context;
     m.kv_capacity = plan_.state.spec.main_pages * kPagedKVPageSize;
-    m.kv_cache = *plan_.state.spec.storage;
+    m.kv_cache = plan_.state.spec.storage;
     m.kv_payload_bytes = plan_.state.main.payload_bytes();
     m.cuda_graph_allowance_bytes = graph_allowance_;
     m.cuda_graph_measured_bytes = graph_bytes_;
@@ -238,7 +239,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},
-                           .index_tables = pages, .index_slots = pos, .max_context = plan_.context};
+                           .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context};
             if (!features.empty() && start <= begin && begin < start + width) {
                 call.readout = plan_.readout.bind(backing_);
                 call.readout_column = begin - start;

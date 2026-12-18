@@ -31,8 +31,9 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     require_matrix(p.qkv, 4608, 3072);
     require_matrix(p.output, 3072, 4096);
     require_matrix(p.index_query, 512, 3072);
-    if (p.lossless && (storage != KvCacheStorage::BFloat16 || cache.blocked.data ||
-                       (run && cache.layer.kv.v_pages.dtype != DType::BF16))) {
+    const bool blocked = storage == KvCacheStorage::Fp8Blocked;
+    if (p.lossless && !(p.reference && blocked) &&
+        (storage != KvCacheStorage::BFloat16 || (run && cache.layer.kv.v_pages.dtype != DType::BF16))) {
         throw std::invalid_argument("lossless Mistral 5 needs BF16 K and V");
     }
     const bool separate = p.index_weights.n != 0;
@@ -130,26 +131,52 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
         const auto& batch = call.batch;
         Tensor mask;
         if (p.lossless && bound > 2048) { mask = work.alloc(DType::I32, {(bound + 31) / 32, n}); }
+        Tensor expanded_k, expanded_v, identity;
+        if (p.lossless && blocked) {
+            // One bounded scratch row shared across sequences. Persist
+            // only the actual 528 bytes per token, even for the reference.
+            const int pages = (bound + 63) / 64;
+            expanded_k = work.alloc(DType::BF16, {256, 64, 1, pages});
+            expanded_v = work.alloc(DType::BF16, {256, 64, 1, pages});
+            identity = work.alloc(DType::I32, {pages});
+        }
         const auto bytes = p.lossless
             ? ops::lossless_paged_attention_workspace_bytes(16, 1, run ? batch.width : n,
                                                              run ? batch.batch : std::min(8, n), context)
-            : std::max(ops::qsa_mqa_workspace_bytes(n, storage), ops::qsa_mqa_fp8_workspace_bytes(n));
+            : blocked ? ops::qsa_mqa_fp8_workspace_bytes(n) : ops::qsa_mqa_workspace_bytes(n, storage);
         const auto temp = work.alloc_bytes(bytes);
         if constexpr (run) {
             Tensor a = attended.view({256, 16, n});
             const Tensor query = q.view({256, 16, n});
-            if (p.lossless) {
+            if (blocked) {
+                ops::qsa_mqa_fp8_write(k, v, call.blocked_slots, cache.blocked, cache.scale_floor, stream);
+            }
+            if (p.lossless && mask.data) { ops::lossless_qsa_index_mask(ids, counts, mask, stream); }
+            if (p.lossless && blocked) {
+                const PagedKVBatchLayerView pages{.k_pages = expanded_k, .v_pages = expanded_v,
+                    .block_tables = identity, .head_dim = 256, .num_kv_heads = 1, .storage = KvCacheStorage::BFloat16};
+                for (int b = 0; b < batch.batch; ++b) {
+                    const int first = b * batch.width;
+                    const auto positions = batch.positions.slice(0, first, batch.width);
+                    ops::qsa_mqa_fp8_expand(cache.blocked, batch.block_tables, batch.table_rows.slice(0, b, 1),
+                                           positions.slice(0, batch.width - 1, 1), expanded_k, expanded_v, identity, stream);
+                    auto output = a.slice(2, first, batch.width);
+                    const auto* bits = mask.data ? static_cast<const std::uint32_t*>(mask.data) +
+                                                    std::size_t(first) * mask.ne[0] : nullptr;
+                    ops::lossless_paged_attention(query.slice(2, first, batch.width), positions, 1,
+                                                  identity.slice(0, 0, 1), pages, bound, bound,
+                                                  output, temp.data, stream, bits, mask.ne[0], 1);
+                }
+            } else if (p.lossless) {
                 const auto& kv = cache.layer.kv;
                 const PagedKVBatchLayerView pages{.k_pages = kv.k_pages, .v_pages = kv.v_pages,
                     .block_tables = batch.block_tables, .head_dim = 256, .num_kv_heads = 1, .storage = storage};
                 ops::lossless_kv_append(k.view({256, 1, n}), v.view({256, 1, n}), batch.positions,
                                         batch.batch, batch.table_rows, pages, stream);
-                if (mask.data) { ops::lossless_qsa_index_mask(ids, counts, mask, stream); }
                 ops::lossless_paged_attention(query, batch.positions, batch.batch, batch.table_rows, pages,
                                               bound, context, a, temp.data, stream,
                                               static_cast<const std::uint32_t*>(mask.data), mask.ne[0], 1);
-            } else if (cache.blocked.data) {
-                ops::qsa_mqa_fp8_write(k, v, call.blocked_slots, cache.blocked, cache.scale_floor, stream);
+            } else if (blocked) {
                 ops::qsa_mqa_fp8_attention(query, ids, counts, cache.blocked, batch, temp.data, bytes, a, stream);
             } else {
                 const auto& kv = cache.layer.kv;
@@ -226,7 +253,8 @@ void sparse_mqa(const SparseMqaOperands& p, const Tensor& x, SparseMqaCache& cac
         static_cast<std::int64_t>(call.batch.width) * call.batch.batch != n) {
         throw std::invalid_argument("Mistral 5 sparse mixer batch");
     }
-    mixer(p, n, call.max_context, cache.layer.kv.storage, work, x, cache, call, out, stream);
+    const auto storage = cache.blocked.data ? KvCacheStorage::Fp8Blocked : cache.layer.kv.storage;
+    mixer(p, n, call.max_context, storage, work, x, cache, call, out, stream);
 }
 
 } // namespace infernix::models::mistral5

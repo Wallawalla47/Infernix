@@ -473,9 +473,20 @@ void test_library() {
                   nano.hidden_size == 3072 && nano.num_experts == 512 && nano.vocab_size == 262144 &&
                   nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
             const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
-            check(flag_value(defaults, "--spec") == "off" && flag_value(defaults, "--kv-capacity") == "auto" &&
+            check(flag_value(defaults, "--spec") == "auto" && flag_value(defaults, "--kv-capacity") == "auto" &&
+                  flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
+                  flag_value(defaults, "--draft-tokens") == "auto" &&
+                  !has_flag(defaults, "--no-prefix-reuse") &&
                   flag_value(defaults, "--max-context") == "8192" && !supports_context_auto(nano) &&
-                  supports_option(serve_table(), nano, "--weights"), "Nano plain defaults");
+                  supports_option(serve_table(), nano, "--weights"), "Nano automatic draft defaults");
+            auto plain = nano;
+            plain.has_mtp = false;
+            check(flag_value(default_args(serve_table(), LibraryScan{}, plain), "--spec") == "off",
+                  "Nano without MTP");
+            Args blocked{"--kv-dtype", "fp8-blocked", "--no-cuda-graph", "--host-context-mib", "384",
+                         "--expert-state", "off", "--prefix-cache-file", "history"};
+            check(option_support_json(serve_table(), nano).at("fp8_blocked").get<bool>() &&
+                  strip_unsupported_options(serve_table(), blocked, nano).empty(), "Nano cache options");
             Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights"};
             (void)strip_unsupported_options(serve_table(), saved, nano);
             check(saved == Args{"--weights", "served", "--spec", "mtp"}, "Nano MTP available, no vision");
@@ -493,6 +504,10 @@ void test_library() {
     check(model.family == "qwen3.8-flash-next" && model.architecture == "Qwen4ExpForCausalLM", "Flash-Next family");
     check(model.needs_ngram_volume && model.accepts_draft_model && model.offloaded_experts, "Flash-Next needs");
     check(model.has_proposal && model.has_vision && model.has_mtp && !model.has_dflash2, "components");
+    Args nano_only{"--kv-dtype", "fp8-blocked"};
+    (void)strip_unsupported_options(serve_table(), nano_only, model);
+    check(nano_only.empty() && !option_support_json(serve_table(), model).at("fp8_blocked").get<bool>(),
+          "Nano blocked KV on another family");
     // 1,600 NVFP4 parameters in 900 bytes outnumber 1,000 FP8 ones in more bytes; FP32 norms are not named.
     check(model.quantization == "NVFP4 + FP8", "quantization names the formats holding most parameters");
     check(model.recipe == "qwen3_8_flash_next_dense8", "recipe from provenance");

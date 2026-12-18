@@ -216,6 +216,8 @@ export interface ModelArtifact {
     unsupported: string[];
     /** The --spec values it takes. */
     spec_values: string[];
+    /** The Mistral sparse cache with four scales per key/value pair. */
+    fp8_blocked: boolean;
     /** Whether it takes --max-context auto. */
     context_auto: boolean;
   };
