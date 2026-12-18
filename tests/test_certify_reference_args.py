@@ -79,6 +79,26 @@ with tempfile.TemporaryDirectory() as name:
     check(result.returncode != 0 and "different artifact files or settings" in result.stderr,
           f"parts of one path but different files were joined ({result.returncode}: {result.stderr.strip()})")
 
+    # A single Nano file contains several weight sets. Its reference
+    # arithmetic is independent of its choice of stored matrices.
+    def nano(name, weights="served", experts="bf16", stored=None):
+        settings = {"weights": weights, "reference_experts": experts}
+        return reference(directory, name, manifest, route="design", kv_dtype="fp8-blocked",
+                         load={"prefill_signature": "sig", "mistral5": settings},
+                         identity={**identity, "route": "design", "kv_dtype": "fp8-blocked",
+                                   "mistral5": stored or settings})
+
+    served = nano("nano")
+    for part in (nano("exact", weights="exact"), nano("mxfp8", experts="mxfp8")):
+        result = verify(directory, [served, part])
+        check(result.returncode != 0 and "different artifacts or settings" in result.stderr,
+              f"joined incompatible Mistral 5 settings: {result.stderr}")
+    result = verify(directory, [nano("bad", stored={"weights": "default", "reference_experts": "bf16"})])
+    check(result.returncode != 0 and "disagree with the recorded identity" in result.stderr,
+          f"ignored Mistral 5 weight identity: {result.stderr}")
+    result = verify(directory, [served], "--weights", "default")
+    check(result.returncode != 0 and "--weights" in result.stderr, "verify accepted a weight override")
+
     # RX-174: a noisy reference without its noise units and scale.
     noisy = reference(directory, "noisy", manifest, noise_seed=5)
     result = verify(directory, [noisy])

@@ -61,6 +61,32 @@ finite logit `--round-logits bf16` carried past BF16's largest) and one whose lo
 llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats, possible only where the largest logit is
 32,768 or more in magnitude), naming the row.
 
+For Mistral 5 Nano, `infernix-certify reference` uses exact weights and BF16 KV on
+the lossless route. With `--design`, it defaults to the default weight set,
+FP8-blocked KV and MXFP8 expert inputs. Use `--design --weights served` to
+measure the checkpoint's served matrices. `--reference-experts bf16` selects the
+expert arithmetic used by the patched upstream run on this machine.
+`--kv-dtype bf16` selects the uncompressed control. The effective weight set
+and reference expert arithmetic are recorded in the reference identity and
+load report. `verify` restores these settings from the reference. Different
+weight or arithmetic selections cannot be joined as parts of a single
+reference. A prefill or decode arm can choose its own `--weights` and KV
+storage. Exact prefill comparisons use `--lossless`, plus `--design` when
+measuring the design reference. A forced decode trace only measures MTP
+verification when its report shows actual draft and verification work.
+For a KV design disclosure, `fp8-blocked` uses the same 8-bit ceilings
+as `fp8`. Isolate KV changes by keeping the weight set and activation
+arithmetic fixed across the two sides of that comparison.
+
+Nano renders IQS chat windows with its native encoder. The corpus's
+thinking-off requests use low effort because the checkpoint has no
+off mode. For histories without call IDs, the evaluator assigns
+non-rendered IDs in call and result order. The surplus tool messages
+in IQS-1 `tools-5` have no corresponding calls. For Nano the evaluator
+ends the input at the preceding assistant and requires that this
+prefix already covers all 4,096 requested positions. It never pads
+the window. Pair references by their rendered token fingerprints.
+
 Perplexity scoring runs prefill only; decode kernels, speculative verification and n-gram drafting
 need the decode tools. The generator uses only Engine API that NInfer also has, so the
 same source builds in an NInfer checkout for a like-for-like comparison.

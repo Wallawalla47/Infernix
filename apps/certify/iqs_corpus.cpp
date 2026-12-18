@@ -73,6 +73,50 @@ PromptInput chat_input(const std::string& text, const std::filesystem::path& pat
     return input;
 }
 
+// IQS stores ordered calls without IDs. Tekken validates the pairs
+// but does not emit the IDs. Supply them only for id-less calls and
+// their ordered responses, preserving every payload. Nano has no
+// thinking-off prompt, so use its lowest effort for those documents.
+void prepare_nano_chat(PromptInput& input) {
+    if (input.options.enable_thinking == false) {
+        input.options.enable_thinking.reset();
+        input.options.reasoning_effort = ReasoningEffort::Low;
+    }
+    // Explicit IDs are already the publisher's contract. In
+    // particular, their results may arrive out of call order.
+    for (const auto& message : input.messages) {
+        if (!message.tool_call_id.empty()) { return; }
+        for (const auto& call : message.tool_calls) {
+            if (!call.id.empty()) { return; }
+        }
+    }
+    std::vector<std::string> pending;
+    std::size_t next = 0, assistant_end = 0;
+    for (std::size_t i = 0; i < input.messages.size(); ++i) {
+        auto& message = input.messages[i];
+        if (message.role == ChatRole::Assistant) {
+            assistant_end = i + 1;
+            pending.clear();
+            next = 0;
+            for (auto& call : message.tool_calls) {
+                call.id = "iqs-" + std::to_string(i) + "-" + std::to_string(pending.size());
+                pending.push_back(call.id);
+            }
+        } else if (message.role == ChatRole::Tool) {
+            if (next == pending.size()) {
+                // IQS-1 tools-5 contains extra replies beyond the
+                // scored prefix. End at the last assistant. The
+                // window length check below still requires every
+                // scored position, without padding or joining turns.
+                if (!assistant_end) { throw std::runtime_error("IQS tool result without a call"); }
+                input.messages.resize(assistant_end);
+                break;
+            }
+            message.tool_call_id = pending[next++];
+        }
+    }
+}
+
 } // namespace
 
 Corpus load_corpus(const std::filesystem::path& manifest, const std::string& set_name) {
@@ -131,7 +175,9 @@ std::vector<Window> load_windows(const Engine& engine, const Corpus& corpus) {
             tokens = engine.tokenize_text(text);
             generated.assign(tokens.size(), 1);
         } else {
-            ChatTokens chat = engine.tokenize_chat(chat_input(text, document.path));
+            auto input = chat_input(text, document.path);
+            if (engine.load_summary().weights_converted_at_load) { prepare_nano_chat(input); }
+            ChatTokens chat = engine.tokenize_chat(std::move(input));
             if (!chat.generated_marked) {
                 throw std::runtime_error(document.id + ": the artifact's chat template does not show where its "
                                                        "assistant turns are, so the chat's own tokens cannot be scored");

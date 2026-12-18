@@ -82,6 +82,7 @@ LABELS = {"mean_kl": "C1 mean KL", "flip_rate": "C2 flip rate", "p999_kl": "C3 p
 KV_CLASSES = {
     "int8": ("8-bit", 1.36e-3, 0.0233),
     "fp8": ("8-bit", 1.36e-3, 0.0233),
+    "fp8-blocked": ("8-bit", 1.36e-3, 0.0233),
     "k8v4": ("mixed", 5.45e-3, 0.0397),
     "nvfp4": ("4-bit and VQ", 1.5e-2, 0.04),
     "k4v2": ("4-bit and VQ", 1.5e-2, 0.04),
@@ -260,6 +261,7 @@ PART_IDENTITY = {"artifact": lambda m: m.get("artifact"), "arm": lambda m: m.get
                  # path are other arms, whatever route and KV format they are named for.
                  "execution": lambda m: json.dumps(
                      {"fast_paths": (m.get("load") or {}).get("fast_paths"),
+                      "mistral5": (m.get("load") or {}).get("mistral5"),
                       "fast_path_configuration": (m.get("load") or {}).get("fast_path_configuration"),
                       "prefill_signature": (m.get("load") or {}).get("prefill_signature"),
                       "request_invariant": (m.get("load") or {}).get("request_invariant"),

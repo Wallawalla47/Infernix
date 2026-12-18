@@ -167,6 +167,10 @@ def test_kv_disclosure_uses_its_class(tmp_path: Path) -> None:
     assert iqs.disclose(arm, "vq2", FAST)["passed"]
     int8 = iqs.load_arm(write_arm(tmp_path, "int8", *data, windows=16, route="design", kv="int8"))
     assert not iqs.disclose(int8, "int8", FAST)["passed"]
+    blocked = iqs.load_arm(write_arm(tmp_path, "blocked", *data, windows=16, route="design", kv="fp8-blocked"))
+    assert not iqs.disclose(blocked, "fp8-blocked", FAST)["passed"]
+    with pytest.raises(iqs.Unusable, match="ran KV fp8-blocked"):
+        iqs.disclose(blocked, None, FAST)
 
 
 def test_a_disclosure_is_held_to_the_class_the_arm_ran(tmp_path: Path) -> None:
@@ -542,6 +546,20 @@ def test_parts_that_ran_another_execution_path_are_not_one_arm(tmp_path: Path) -
         edit_meta(other, **{"prefill_chunk": 4096, **change})
         with pytest.raises(iqs.Unusable, match="execution"):
             iqs.load_arm([a, other])
+
+
+def test_nano_parts_require_matching_weights_and_expert_inputs(tmp_path: Path) -> None:
+    rng = np.random.default_rng(32)
+    a = write_arm(tmp_path, "first", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8)
+    b = write_arm(tmp_path, "last", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=8)
+    route = {"weights": "served", "reference_experts": "mxfp8"}
+    for part in (a, b):
+        edit_meta(part, load={"mistral5": route})
+    assert iqs.load_arm([a, b]).window.size == 16 * 50
+    for change in ({"weights": "exact"}, {"reference_experts": "bf16"}):
+        edit_meta(b, load={"mistral5": {**route, **change}})
+        with pytest.raises(iqs.Unusable, match="execution"):
+            iqs.load_arm([a, b])
 
 
 def test_a_mask_of_another_corpus_or_window_is_refused(tmp_path: Path) -> None:
