@@ -199,12 +199,16 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=8)
     parser.add_argument("--repeat", action="store_true", help="run the extended prefill again (run-to-run spread)")
     parser.add_argument("--native-wide-reads", action="store_true", help="isolate native residual rounding")
+    parser.add_argument("--native-wide-norm", action="store_true",
+                        help="also force the fork's native IR RMSNorm on the wide reads only")
     parser.add_argument("--probe-gdp", action="store_true", help="record first GDP boundaries in both prefills")
     args = parser.parse_args()
     if args.prompt_tokens < 1 or args.max_tokens < 1:
         parser.error("token limits must be positive")
     if args.probe_gdp and not args.repeat:
         parser.error("--probe-gdp requires --repeat")
+    if args.native_wide_norm and not args.native_wide_reads:
+        parser.error("--native-wide-norm requires --native-wide-reads")
     os.makedirs(args.out, exist_ok=True)
 
     patch_sparse_mqa_capability()
@@ -221,6 +225,20 @@ def main():
         native = NativeWideReads(wide_residual.envs)
         wide_residual.envs = native
         PATCHES.append("wide_residual.wide_reads only: select native write/read/norm branch")
+    if args.native_wide_norm:
+        from vllm.ir.ops.layernorm import rms_norm
+
+        ir_norm = rms_norm.impls["native"].impl_fn
+
+        def native_norm(readout, streams, norm):
+            nonlocal norm_calls
+            norm_calls += 1
+            x = readout.read(streams).to(norm.weight.dtype)
+            return ir_norm(x, norm.weight, norm.variance_epsilon, norm.variance_size_override)
+
+        norm_calls = 0
+        wide_residual.WideResidualReadout.read_normed = native_norm
+        PATCHES.append("WideResidualReadout.read_normed only: native IR rms_norm")
 
     with open(os.path.join(args.slice, "params.json"), encoding="utf-8") as f:
         params = json.load(f)
@@ -246,6 +264,7 @@ def main():
     load_seconds = time.time() - start
     kinds = llm.apply_model(install_hooks)[0]
     methods = llm.apply_model(quant_methods)[0]
+    norm_calls = 0
     if native:
         native.calls = 0  # exclude model load and warmup
 
@@ -276,11 +295,15 @@ def main():
         "prompt_tokens": len(ids),
         "generated": generated,
         "native_wide_reads": native is not None,
+        "native_wide_norm": args.native_wide_norm,
+        "native_norm_calls": norm_calls,
         "probe_gdp": args.probe_gdp,
         "native_gate_checks": native.calls if native else 0,
     }
     if native and not native.calls:
         raise RuntimeError("native wide-read gate never evaluated during capture")
+    if args.native_wide_norm and not norm_calls:
+        raise RuntimeError("native IR norm never evaluated during capture")
     report["comparison"] = check_captures(
         first, second, third, prompt=len(ids), generated=len(generated), layers=len(kinds),
         dim=params["dim"], streams=params["residual"]["wide_residual"]["num_residuals"], vocab=vocab)

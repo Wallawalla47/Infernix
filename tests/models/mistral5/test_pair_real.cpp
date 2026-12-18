@@ -236,6 +236,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
                 {"artifact_id", identity}, {"layers", layers},
                 {"slice_manifest", manifest}, {"prompt", prompt}, {"generated", generated},
                 {"free", free.generated_token_ids}, {"positions", query.logits_positions},
+                {"native_wide_norm", report.value("native_wide_norm", false)},
                 {"native_wide_reads", report.at("native_wide_reads")}};
     std::ofstream marker(out / "engine.json");
     marker.exceptions(std::ios::failbit | std::ios::badbit);

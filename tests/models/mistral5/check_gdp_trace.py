@@ -1,9 +1,9 @@
 """Check a GDP-first R1 pair at the first differences using the exact CPU Op oracles.
 
 Run after upstream_check on the same verified slice and capture. Each
-operation consumes the actual Engine inputs. Check every input feature and
-a sample of projections including
-the first difference and worst absolute error, and one recurrent head from
+operation consumes the actual Engine inputs. Check every input feature,
+all parent and gate differences if the inputs agree (otherwise sample
+the first and largest differences), and one recurrent head from
 the empty state through its first differing readout. No model inference.
 """
 from __future__ import annotations
@@ -104,6 +104,14 @@ def run(source, r1, engine):
         check("input", t, 0, answer)
         single_cast_differences += int(np.count_nonzero(
             (np.asarray(control, "<u4") << 16).view("<f4") != np.asarray(expected["input"][t])))
+    # With matching inputs, re-evaluate every differing dot at the
+    # next boundary. Keep the other controls sampled downstream of
+    # the known norm difference.
+    if not stats["input"][2]:
+        for key in ("qkvz", "gates"):
+            represented = (blocks[key].astype("<u4") << 16).view("<f4")
+            rows, cols = np.nonzero(represented != np.asarray(expected[key]))
+            selected[key] = sorted(set(selected[key]).union(zip(rows.tolist(), cols.tolist())))
     for key, matrices in (("qkvz", ("wq", "wk", "wv", "wo_gate")), ("gates", ("w_decay", "w_beta")),
                           ("output", ("wo",))):
         x = blocks["normalized" if key == "output" else "input"]
@@ -137,7 +145,7 @@ def run(source, r1, engine):
     readout, _ = op.gdp_slots(*convolved, g, beta, 1, width, 1, [0] * (128 * 64), [0], [0])
     for t in range(width):
         check("readout", t, head * 64, readout[64 * t:64 * (t + 1)])
-    print(json.dumps({"positions": selected, "head": head, "through": width - 1,
+    print(json.dumps({"positions": {k: v[:4] for k, v in selected.items()}, "head": head, "through": width - 1,
                       "input_single_cast_vs_fork": single_cast_differences,
                       "checked_engine_mismatches_fork_differences": stats}))
     if any(row[1] for row in stats.values()):

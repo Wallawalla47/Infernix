@@ -120,6 +120,13 @@ the count checked, bit differences from the Engine, and numerical
 differences from the fork. The alternate RMSNorm cast order is a
 diagnostic control only.
 
+The fork can still dispatch a fused RMSNorm inside its native wide
+reads. Add `--native-wide-norm` to `--native-wide-reads --repeat --probe-gdp`
+in a fresh capture for the separate `-native-norm` control. Only the
+wide readout calls the pinned fork's IR native RMSNorm implementation.
+It casts to the gain dtype before multiplication. Keep the original
+controls and their own histories and repeat envelopes.
+
 The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify

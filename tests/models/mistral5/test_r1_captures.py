@@ -165,6 +165,17 @@ class TestCaptureChecks(unittest.TestCase):
         self.assertEqual(result["reference"], "R1-EB")
         self.assertTrue(result["diagnostic_only"])
         self.assertEqual(pair(route="exact-lossless-bf16kv")["reference"], "R1-EB")
+        report.update(native_wide_reads=True, native_gate_checks=1, native_wide_norm=True)
+        flags = dict(route="exact-lossless-bf16kv", native_wide_reads=True)
+        with self.assertRaises(ValueError):
+            pair(**flags, native_wide_norm=True)
+        report["native_norm_calls"] = 1
+        with self.assertRaises(ValueError):
+            pair(**flags)
+        self.assertEqual(pair(**flags, native_wide_norm=True)["reference"], "R1-EB-native-norm")
+        report.update(native_wide_reads=False, native_gate_checks=0)
+        with self.assertRaises(ValueError):
+            pair(route=flags["route"], native_wide_norm=True)
 
 
 if __name__ == "__main__":

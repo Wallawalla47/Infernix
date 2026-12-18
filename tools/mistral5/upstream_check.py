@@ -95,6 +95,10 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
     native = report["native_wide_reads"]
     if native != engine["native_wide_reads"] or native != (report["native_gate_checks"] > 0):
         raise ValueError("mixed residual controls")
+    precast = report.get("native_wide_norm", False)
+    if (precast != engine.get("native_wide_norm", False) or precast != (report.get("native_norm_calls", 0) > 0)
+            or (precast and not native)):
+        raise ValueError("mixed or inactive norm control")
     if (not report["finite"] or reference["repeat"] is None or
             "repeat_vs_prefill" not in report["comparison"]):
         raise ValueError("need a complete repeat envelope")
@@ -154,7 +158,8 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
     divergence = next((i for i, (x, y) in enumerate(zip(generated, free, strict=True)) if x != y), None)
     return {
         "route": engine["route"],
-        "reference": ("R1-SB" if layout == "served" else "R1-EB") + ("-native" if native else ""),
+        "reference": ("R1-SB" if layout == "served" else "R1-EB") + (
+            "-native-norm" if precast else "-native" if native else ""),
         "slice_sha256": manifest["sha256"], "diagnostic_only": True,
         "first_greedy_difference": None if divergence is None else {
             "output_index": divergence, "position": start + divergence,
