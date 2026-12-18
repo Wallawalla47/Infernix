@@ -3720,6 +3720,47 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Claimed (2026-12-18, Codex)** — Inspect the 4,5 slice's
+  first sparse block. Compare actual top-ten route sets and V
+  values, including a counterfactual FP16 store, on the native
+  norm controls. Keep original snapshots and label probes.
+  Check for associations with individual stream errors.
+
+- **Built (2026-12-18, Codex)** — Paired four-domain pilot before
+  the GDP MMA trial. Lossless `583d94939`, serving reference
+  `9ba3165e3`, build after `dbe8f538c`. Same §12 varied-chat
+  build, machine, artifact and `apps/perplexity/main.cpp`.
+  Python 3.11 `-B -` read the first 2048 Unicode characters of
+  each quick stream from `eval/corpora/perplexity-1m/manifest.json`
+  (wikitext, pg19, zhwiki, ninfer in that order), wrote these
+  under `$base\pilot-2048` preserving relative paths, and limited
+  both modes to those IDs, corpus ID `nano-projection-screen-2048chars`.
+  No filtering on results, no arithmetic mutations. The quick and full standard evaluations are still pending.
+  ```powershell
+  $folder="$base\pilot-2048"
+  $exe='.\build-windows\apps\Release\infernix-perplexity.exe'
+  $p=@($env:INFERNIX_TEST_MISTRAL5_FULL,'--corpus',"$folder\manifest.json",'--context','1024','--stride','512','--prefill-chunk','512','--kv-dtype','bf16')
+  & $exe @p --lossless --save-top-tokens "$folder\lossless.top" --output "$folder\lossless"
+  & $exe @p --reference --weights served --kl-reference "$folder\lossless.top" --save-top-tokens "$folder\reference.top" --output "$folder\reference"
+  foreach ($ref in 'lossless','reference') {
+      & $exe @p --weights default --kl-reference "$folder\$ref.top" --output "$folder\default-1-vs-$ref"
+  }
+  ```
+  - All four passed, 3404 scored positions across six windows.
+    Lossless 7.714073 PPL, serving MXFP8 7.722372, default
+    7.726530 both times. Scoring only 50.27/164.62/14.35/14.35 s.
+    Against lossless, serving ΔNLL +0.001075 and reported
+    top-256 KL mean/median/p99/max 0.006201/0.003007/0.050090/
+    0.234801, top-1 agreement 95.86%. Domain ΔNLL −0.000445,
+    −0.000056, +0.002363, −0.000141.
+  - Default vs lossless +0.001614, KL 0.003398/0.001606/0.024785/
+    0.233023, agreement 97.03%. Default vs serving +0.000538,
+    KL 0.004534/0.002210/0.038869/0.138842, agreement 96.50%.
+    Domain ΔNLL vs lossless −0.000409/+0.001277/+0.002543/
+    +0.001032. Against serving +0.000036/+0.001333/+0.000180/
+    +0.001173. These two references are internal. No full-depth
+    independent engine check or release qualification here.
+
 - **Built (2026-12-18, Codex)** — `71f2c8044`, claim
   `87d0c20d3`. Fork-native IR RMSNorm selected only inside
   native wide reads, counted after warmup, separately identified
