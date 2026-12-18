@@ -31,6 +31,12 @@ infernix_add_test(infernix_mistral5_constraints_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_constraints_real.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json)
 set_tests_properties(infernix_mistral5_constraints_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The image encoder against mistral-common's ImageEncoder with OpenCV: grids, tokens and processed images bit for bit
+# (CPU only, fixture in the tree; generate_image_golden.py writes it).
+infernix_add_test(infernix_mistral5_image_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_image.cpp"
+  LIBRARIES infernix_model_runtime infernix::json
+  NEEDS_SOURCE_DIR)
 # The v15 chat encoding against mistral-common's ids, and its Python JSON against Python's (CPU only): skips without
 # INFERNIX_TEST_MISTRAL5_TEKKEN (generate_chat_golden.py writes the golden).
 infernix_add_test(infernix_mistral5_chat_encoding_golden_real_test CPU

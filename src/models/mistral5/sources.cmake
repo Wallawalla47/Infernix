@@ -9,7 +9,14 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/constraints.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/frontend.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/image.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_session.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/python_json.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/reply_parser.cpp"
 )
+# The image encoder reproduces OpenCV's float arithmetic bit for bit: no fused multiply-adds (MSVC's /fp:precise
+# makes none).
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/frontend/image.cpp" PROPERTIES COMPILE_OPTIONS
+                              "-ffp-contract=off")
+endif()

@@ -187,7 +187,7 @@ unless named.
 | SQ6 | Top-k ties in the indexer (reference: atomic order) and the router (reference Triton: lower id) | **Settled:** lower id everywhere, deterministic (D16) | – |
 | SQ7 | MTP hidden input: the target's final normed hidden at depth 1, the draft's own `mtp_norm` output afterwards [P, partly read] | Provisional | Draft acceptance on R1 against Infernix at depth 1-3 |
 | SQ8 | `reasoning_effort` "none" (tekken `accepts_none: true`) and how v15 encodes `[MODEL_SETTINGS]` | **Settled 2026-12-18** (mistral-common 2.0.0rc1 source and goldens). `accepts_none` means an unset effort resolves to the default `high`; the allowed values are `low`, `high`, `max`, so "none" (and "medium") are refused. Every request carries `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` before its first `[INST]` (after `[AVAILABLE_TOOLS]`), top-level keys sorted. Infernix's other effort names map as the owner decided (2026-12-18): minimal → low, medium → high, xhigh → max; "none" and thinking off are refused (the model has no reasoning-off mode, §15) | `infernix_mistral5_chat_encoding_golden_real_test` (§15) |
-| SQ9 | Image resize and normalisation constants (mistral-common `ImageEncoder`) | **Settled by source 2026-12-18** (mistral-common 2.0.0rc1 `tokens/tokenizers/image.py`; tekken.json `image`: patch 14, max side 1540, merge 2, so 28-pixel cells, at most 55 a side). RGB: other modes go through RGBA composited over white. A side past 1540 scales both by `max(h, w)/1540`, rounded half to even (Python `round`), at least 1. Grid `(side - 1) // 28 + 1` cells each way; the image is resized to exactly `cells × 28` with OpenCV `INTER_AREA` on float32 RGB (area averaging when shrinking; OpenCV's linear-style area weights when enlarging or mixed), then `/255` in float32, minus the CLIP mean `(0.48145466, 0.4578275, 0.40821073)`, over the std `(0.26862954, 0.26130258, 0.27577711)`, channel-first. Tokens: each row `[IMG]`×w then `[IMG_BREAK]`, the last replaced by `[IMG_END]` | Goldens from mistral-common with OpenCV (`opencv-python-headless`, not installed yet): the grid and tokens exact; the resize exact or within a stated bound against `cv2.resize` |
+| SQ9 | Image resize and normalisation constants (mistral-common `ImageEncoder`) | **Settled by source 2026-12-18** (mistral-common 2.0.0rc1 `tokens/tokenizers/image.py`; tekken.json `image`: patch 14, max side 1540, merge 2, so 28-pixel cells, at most 55 a side). RGB: other modes go through RGBA composited over white. A side past 1540 scales both by `max(h, w)/1540`, rounded half to even (Python `round`), at least 1. Grid `(side - 1) // 28 + 1` cells each way; the image is resized to exactly `cells × 28` with OpenCV `INTER_AREA` on float32 RGB (area averaging when shrinking; OpenCV's linear-style area weights when enlarging or mixed), then `/255` in float32, minus the CLIP mean `(0.48145466, 0.4578275, 0.40821073)`, over the std `(0.26862954, 0.26130258, 0.27577711)`, channel-first. Tokens: each row `[IMG]`×w then `[IMG_BREAK]`, the last replaced by `[IMG_END]` | **Built 2026-12-18, bit-exact** (`frontend/image.{h,cpp}`, §15): `infernix_mistral5_image_test`, 23 of 23 goldens (mistral-common with OpenCV 5.1.0) bit-equal |
 | SQ10 | Whether `mtp_linear`'s `qscale_weight` is applied by the reference (the mapping routes it through the MXFP8 loader) | Provisional: yes, MXFP8 | R1 |
 
 ---
@@ -1696,7 +1696,19 @@ Tests taken from bugs other engines found on related Ops:
     refused: there is no template). Marks what the model writes (each assistant message, `[THINK]` through `</s>`).
     Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
     withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
-  - **Refused until later slices:** images.
+  - **Refused until later slices:** images (the tower and the prompt's image spans are not built).
+  - **Image encoder built (2026-12-18, `frontend/image.{h,cpp}`; SQ9).** The grid and tokens, Pillow's compositing over
+    white (its DIV255 rounding), OpenCV 5.1's `INTER_AREA` on float32 ported as its CPU code computes it (area tables
+    when both sides shrink, whole-factor sums, the area mode's linear weights otherwise; separate multiplies and adds,
+    as its SIMD and scalar code both do, and `-ffp-contract=off` on GCC/Clang), and the normalisation, each in float32.
+    Evidence: `infernix_mistral5_image_test` against `generate_image_golden.py`'s goldens (mistral-common 2.0.0rc1,
+    opencv-python-headless 5.1.0): 23 images (every resize regime, the cap with a half-to-even tie that decides 18 or
+    19 rows, whole factors 2 and 3, extreme aspects, RGBA, L, LA, a palette with a transparent index) bit-equal by a
+    weighted checksum of every value and by stored values or samples. Five mutations caught (half away from zero at
+    the cap; a fused multiply-add in the linear and in the area paths; no compositing rounding; division in the
+    whole-factor path). Departures, open: the media decoder applies EXIF orientation (mistral-common's `Image.open`
+    does not); an RGB PNG's tRNS colour becomes transparency (Pillow leaves an RGB image as it is); 16-bit and CMYK
+    sources follow the decoder; `OwnedMedia`'s long-side cap and resize policy are not applied yet.
   - **Response formats (2026-12-18).** `PromptOptions::response_format` carries a JSON object or JSON schema format
     (serving's `translate.cpp` copies it from the request's constraint; other constraints leave it unset), and the
     frontend renders it as the `json_schema` setting. Other families' prompts do not change. The constraint itself is
