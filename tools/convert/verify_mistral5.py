@@ -264,7 +264,9 @@ def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Che
         values = decode_mxfp4(ck.get(source + "weight"), ck.get(source + "weight_scale")).to(torch.float32)
     else:
         shape, words = ck.info(source)["shape"], (source, source.removesuffix(".weight") + ".qscale_weight")
-        values = ck.get(source).to(torch.float32)
+        values = ck.get(source).to(torch.float64)
+        if words[1] in ck.header:  # a scaled matrix's values are its words times their blocks' scales
+            values = values * ck.get(words[1]).to(torch.float64).repeat_interleave(32, dim=1)
     if "object" in binding and list(artifact.object(binding["object"]).shape) != list(shape):
         raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {shape}")
     decoded = torch.cat([payloads.rows(part, shape[1]) for part in binding.get("parts", [binding])])

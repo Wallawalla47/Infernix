@@ -259,6 +259,19 @@ def test_the_mtp_converts_to_its_drafting_forms(tmp_path):
         assert head == {"text/final_hidden": ["q8_g32_canonical_v1"], "mtp/final_hidden": ["q8_g32_canonical_v1"]}
 
 
+def test_the_verifier_judges_the_drafter_against_its_scaled_values(tmp_path):
+    # A scaled projection's values are its words times their blocks' scales: the verifier accepts the drafter converted
+    # from them and refuses it once the checkpoint's stem scales differ.
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path, components="text,mtp")
+    assert set(verify(tmp_path / "source", out)["unconverted"]) == {"vision"}  # the tower is not converted
+    _rewrite(tmp_path / "source",
+             lambda t: t.__setitem__("mtp_linear.qscale_weight", t["mtp_linear.qscale_weight"] * 2))
+    with pytest.raises(AssertionError, match="mtp/stem: decoded values differ"):
+        verify(tmp_path / "source", out)
+
+
 def test_an_mtp_expert_reads_as_its_exact_values(tmp_path):
     # Any element range, row-aligned or not, is the FP64 decode of the stored words.
     tensors = _checkpoint(tmp_path / "source")

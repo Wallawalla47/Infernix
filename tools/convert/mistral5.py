@@ -527,17 +527,24 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
     return model
 
 
-def _add_entries(model: Model, base: SafetensorsSource, entries: list[Entry], residency: str) -> None:
+def _add_entries(model: Model, base: SafetensorsSource, entries: list[Entry], residency: str, *,
+                 scaled_values: bool = False) -> None:
     """Each entry as a parameter read from its checkpoint tensor, whose dtype and shape (its own where the entry views
-    it otherwise) must be the declared ones."""
+    it otherwise) must be the declared ones. ``scaled_values``: a checkpoint-scaled matrix reads as its words times
+    their scales (``scaled_matrix_values``, the MTP's, which are re-quantized), not as its words (the trunk's, whose
+    scales its Uses carry as planes)."""
     for entry in entries:
-        info = base.describe(entry.tensor)
-        stored = entry.stored or entry.shape
-        if tuple(info.shape) != stored or info.dtype != entry.dtype:
-            raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(stored)}, got {info.dtype} "
-                             f"{list(info.shape)}")
-        model.add(Parameter(entry.name, entry.shape, tensor_source(base, entry.tensor, entry.shape, source_shape=stored),
-                            None, entry.inputs, "fp32" if entry.dtype == "F32" else "bf16", residency=residency))
+        if scaled_values and entry.qscale:
+            source = scaled_matrix_values(base, entry.tensor, entry.qscale, entry.shape)
+        else:
+            info = base.describe(entry.tensor)
+            stored = entry.stored or entry.shape
+            if tuple(info.shape) != stored or info.dtype != entry.dtype:
+                raise ValueError(f"{entry.tensor}: expected {entry.dtype} {list(stored)}, got {info.dtype} "
+                                 f"{list(info.shape)}")
+            source = tensor_source(base, entry.tensor, entry.shape, source_shape=stored)
+        model.add(Parameter(entry.name, entry.shape, source, None, entry.inputs,
+                            "fp32" if entry.dtype == "F32" else "bf16", residency=residency))
 
 
 def mxfp4_matrix_values(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> LogicalSource:
@@ -566,12 +573,13 @@ def mxfp4_matrix_values(store: SafetensorsSource, prefix: str, shape: tuple[int,
 
 
 def _add_mtp(model: Model, base: SafetensorsSource, params: Mapping) -> None:
-    """The MTP drafter (design §6.1, §9.12): its dense parameters as stored, and its routed experts per expert as the
-    row ranges of two parents (every up, then every down), read through their exact values."""
+    """The MTP drafter (design §6.1, §9.12): its dense parameters as stored, its checkpoint-scaled projections as the
+    values the reference multiplies by (words times scales), and its routed experts per expert as the row ranges of
+    two parents (every up, then every down), read through their exact values."""
 
     model.components["mtp"] = {"config": {"architectures": [MTP_ARCHITECTURE]}, "target": "text"}
     entries, groups = mtp_entries(params)
-    _add_entries(model, base, entries, "mtp")
+    _add_entries(model, base, entries, "mtp", scaled_values=True)
     e, h, i = expert_shape(params)
     ups, downs = [], []
     for expert in range(e):
@@ -591,18 +599,55 @@ _Q8_AT_LOAD = ("/gdp/query", "/gdp/key", "/gdp/value", "/gdp/gate", "/gdp/output
                "/moe/latent_up")
 
 
-def scale_plane(store: SafetensorsSource, name: str, shape: tuple[int, int]) -> AuxiliaryValue:
-    """A checkpoint-scaled matrix's ``qscale_weight`` (F32 powers of two, one a 32 of a row) as its exact BF16
-    ``weight_scale`` plane, refusing a scale that is not a positive power of two whose UE8M0 word lies in [3, 246]."""
-    info = store.describe(name)
-    if info.dtype != "F32" or tuple(info.shape) != shape:
-        raise ValueError(f"{name}: expected F32 {list(shape)}, got {info.dtype} {list(info.shape)}")
-    bits = store.read_flat(name).contiguous().view(torch.int32)
+def _scale_bits(store: SafetensorsSource, name: str, begin: int = 0, end: int | None = None) -> torch.Tensor:
+    """FP32 words of a ``qscale_weight`` range, refusing a scale that is not a positive power of two whose UE8M0 word
+    lies in [3, 246]."""
+    bits = store.read_flat(name, begin, end).contiguous().view(torch.int32)
     exponent = (bits >> 23) & 0xFF
     if bool(((bits & 0x807FFFFF) != 0).any()) or bool(((exponent < 3) | (exponent > 246)).any()):
         raise ValueError(f"{name}: every scale must be a positive power of two 2^(e-127) with e in [3, 246]")
-    words = (bits >> 16).to(torch.int16)  # exact: the low 16 bits of a power of two are zero
+    return bits
+
+
+def _require_scale_tensor(store: SafetensorsSource, name: str, shape: tuple[int, int]) -> None:
+    info = store.describe(name)
+    if info.dtype != "F32" or tuple(info.shape) != shape:
+        raise ValueError(f"{name}: expected F32 {list(shape)}, got {info.dtype} {list(info.shape)}")
+
+
+def scale_plane(store: SafetensorsSource, name: str, shape: tuple[int, int]) -> AuxiliaryValue:
+    """A checkpoint-scaled matrix's ``qscale_weight`` (F32 powers of two, one a 32 of a row) as its exact BF16
+    ``weight_scale`` plane, refusing a scale that is not a positive power of two whose UE8M0 word lies in [3, 246]."""
+    _require_scale_tensor(store, name, shape)
+    words = (_scale_bits(store, name) >> 16).to(torch.int16)  # exact: the low 16 bits of a power of two are zero
     return AuxiliaryValue("bf16", shape, words.numpy().tobytes())
+
+
+def scaled_matrix_values(store: SafetensorsSource, weight: str, qscale: str, shape: tuple[int, int]) -> LogicalSource:
+    """The values (binary64) of one checkpoint-scaled matrix: its BF16 words ``weight`` [N, K], each times its block's
+    ``qscale`` (F32 [N, K/32], a power of two, as ``scale_plane`` checks), the matrix the reference multiplies by
+    (design §3.3: the scales are 2^ceil(log2(amax/448)) of words held in E4M3's range). The MTP's scaled projections are
+    re-quantized from these; every product is exact in binary64. A read decodes only its rows."""
+
+    n, k = shape
+    info = store.describe(weight)
+    if info.dtype != "BF16" or tuple(info.shape) != shape:
+        raise ValueError(f"{weight}: expected BF16 {list(shape)}, got {info.dtype} {list(info.shape)}")
+    if k % GROUP:
+        raise ValueError(f"{weight}: a scaled matrix's rows hold whole blocks of {GROUP}")
+    _require_scale_tensor(store, qscale, (n, k // GROUP))
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return torch.empty(0, dtype=torch.float64)
+        first, last = begin // k, -(-end // k)
+        words = store.read_flat(weight, first * k, last * k).reshape(last - first, k).to(torch.float64)
+        scales = _scale_bits(store, qscale, first * (k // GROUP), last * (k // GROUP)).view(torch.float32)
+        flat = (words * scales.to(torch.float64).reshape(last - first, k // GROUP).repeat_interleave(GROUP, dim=1))
+        start = begin - first * k
+        return flat.reshape(-1)[start:start + end - begin]
+
+    return LogicalSource((n, k), f"{store.path}:{weight}*{qscale}", read)
 
 
 def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
