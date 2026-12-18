@@ -3710,6 +3710,14 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
+- **Claimed (2026-12-18, Codex)** — Wire O14 `fp8-blocked` from
+  KV option parsing and validation to Nano planning, scoring, plain
+  generation and MTP. Keep BF16 draft storage, the unrotated
+  528-byte trunk row plus separate index, and exact BF16 KV for
+  `--lossless`. Compare the served reference on R1-S8. Check
+  default selection, refusal on other families, page addressing,
+  split and batched invariance, and packed-byte accounting.
+
 - **Claimed (2026-12-18, Codex)** — Bind the content-addressed
   prefix cache to Mistral generation. Share the paged transfer
   implementation with Inkling 2 and keep per-model state images,
