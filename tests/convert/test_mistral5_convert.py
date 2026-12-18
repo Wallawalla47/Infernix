@@ -26,11 +26,11 @@ FIXTURE = Path(__file__).parents[1] / "fixtures" / "mistral5" / "params.json"
 PATTERN = "M-*EME"  # GDP + dense FFN, sparse MQA + MoE, GDP + MoE
 
 
-def _params() -> dict:
+def _params(pattern=PATTERN) -> dict:
     p = copy.deepcopy(json.loads(FIXTURE.read_text(encoding="utf-8")))
-    p.update(dim=64, head_dim=32, hidden_dim=128, n_heads=2, vocab_size=64, hybrid_layer_pattern=PATTERN,
-             n_layers=len(PATTERN))
-    p["dsa"].update(n_heads=2, head_dim=32, sharing=",".join("full" if c == "*" else "off" for c in PATTERN))
+    p.update(dim=64, head_dim=32, hidden_dim=128, n_heads=2, vocab_size=64, hybrid_layer_pattern=pattern,
+             n_layers=len(pattern))
+    p["dsa"].update(n_heads=2, head_dim=32, sharing=",".join("full" if c == "*" else "off" for c in pattern))
     # The latent width is a whole q2_g64_fp16 group: the MTP experts' drafting form needs K in groups of 64.
     p["moe"].update(num_experts=4, num_experts_per_tok=2, expert_hidden_dim=64, expert_latent_dim=64)
     p["gdp"].update(n_qk_heads=2, n_v_heads=2, qk_head_dim=32, v_head_dim=32)
@@ -40,8 +40,8 @@ def _params() -> dict:
     return p
 
 
-def _checkpoint(root: Path, *, scale=None) -> dict:
-    params = _params()
+def _checkpoint(root: Path, *, scale=None, pattern=PATTERN) -> dict:
+    params = _params(pattern)
     g = torch.Generator().manual_seed(11)
     tensors = {}
     entries = text_entries(params)[0] + mtp_entries(params)[0] + vision_entries(params)[0]
@@ -96,6 +96,66 @@ def _convert(tmp_path, components="text", **kwargs):
     main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", components, "--out",
           str(out), "--device", "cpu"])
     return tensors, out
+
+
+@pytest.mark.parametrize(("args", "pattern", "positions"), [
+    ([], "M*E", {4: 0, 5: 1}),  # M1 defaults
+    (["--positions", "2,4,5"], "M-M*E", {2: 0, 3: 1, 4: 2, 5: 3}),  # dense FFN moves from 3 to 1
+    (["--positions", "5,0"], "*EM-", {5: 0, 0: 2, 1: 3}),  # MoE consumes two pattern slots
+])
+def test_reference_slices_preserve_complete_blocks_and_convert(tmp_path, args, pattern, positions):
+    from safetensors.torch import load_file
+
+    from tools.convert.verify_mistral5 import verify
+    from tools.mistral5.reference.build_slices import main as slice_checkpoint
+
+    source = tmp_path / "source"
+    tensors = _checkpoint(source, pattern="M-M-M*E")
+    slice_checkpoint([str(source), str(tmp_path), "--source", str(source), *args])
+    expected = {name: tensors[name] for name in ("tok_embeddings.weight", "output.weight", "norm.weight",
+                                                  "wide_residual_readout.read_logit")}
+    for old, new in positions.items():
+        for name, value in tensors.items():
+            if name.startswith(f"layers.{old}."):
+                expected[f"layers.{new}." + name.split(".", 2)[2]] = value
+
+    for layout in ("served", "exact"):
+        root = tmp_path / layout
+        params = json.loads((root / "params.json").read_text(encoding="utf-8"))
+        assert params["hybrid_layer_pattern"] == pattern and params["n_layers"] == len(pattern)
+        assert params["dsa"]["sharing"] == ",".join("full" if c == "*" else "off" for c in pattern)
+        assert params["vocab_size"] == 64
+        assert (root / "tekken.json").read_bytes() == (source / "tekken.json").read_bytes()
+        kept = {k: v for k, v in expected.items() if layout == "served" or not k.endswith(".qscale_weight")}
+        actual = load_file(str(root / "consolidated.safetensors"))
+        index = json.loads((root / "consolidated.safetensors.index.json").read_text(encoding="utf-8"))
+        assert index["weight_map"] == {name: "consolidated.safetensors" for name in kept}
+        assert actual.keys() == kept.keys()
+        for name, tensor in kept.items():
+            assert (actual[name].shape, actual[name].dtype) == (tensor.shape, tensor.dtype)
+            assert _words(actual[name]) == _words(tensor), name
+
+    out = tmp_path / "text.infernix"
+    main(["--model", str(tmp_path / "served"), "--recipe", "mistral5_nano", "--components", "text",
+          "--out", str(out), "--device", "cpu"])
+    assert verify(tmp_path / "served", out)["unconverted"] == {}
+
+
+def test_reference_vocabulary_prefix_is_for_the_fork_only(tmp_path):
+    from safetensors.torch import load_file
+
+    from tools.mistral5.reference.build_slices import main as slice_checkpoint
+
+    source = tmp_path / "source"
+    tensors = _checkpoint(source, pattern="M-M-M*E")
+    slice_checkpoint([str(source), str(tmp_path), "--source", str(source), "--vocab", "32"])
+    for layout in ("served", "exact"):
+        root = tmp_path / layout
+        assert not (root / "tekken.json").exists()
+        assert json.loads((root / "params.json").read_text(encoding="utf-8"))["vocab_size"] == 32
+        actual = load_file(str(root / "consolidated.safetensors"))
+        for name in ("tok_embeddings.weight", "output.weight"):
+            assert torch.equal(actual[name], tensors[name][:32])
 
 
 def test_every_word_converts_and_every_use_declares_its_load_forms(tmp_path):
