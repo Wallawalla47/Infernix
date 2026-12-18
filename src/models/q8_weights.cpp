@@ -127,22 +127,27 @@ struct LoadSlot {
 } // namespace
 
 void LoadMatrixPlan::add(const artifact::Reader& reader, std::span<const artifact::Use* const> uses,
-                         artifact::LoadForm form) {
+                         artifact::LoadForm form, const artifact::Use* bf16_prefix) {
     LoadMatrix item;
     std::uint64_t cursor = 0;
     const bool mx = form == artifact::LoadForm::Mxfp8Stored;
+    const auto append = [&](const artifact::Use& use) {
+        const auto& binding = reader.directory().bindings.at(use.parameter);
+        for (const auto& part : binding.parts) {
+            if (!cursor) { item.object = part.object; }
+            if (item.object != part.object || cursor != part.begin) {
+                throw artifact::ArtifactError(use.parameter + ": expected consecutive rows of one parent");
+            }
+            cursor = part.end;
+        }
+    };
+    if (bf16_prefix) { append(*bf16_prefix); }
+    const auto prefix = cursor;
     for (const auto* use : uses) {
         if (!use || std::find(use->load_forms.begin(), use->load_forms.end(), form) == use->load_forms.end()) {
             throw artifact::ArtifactError("load form not declared for every projection");
         }
-        const auto& binding = reader.directory().bindings.at(use->parameter);
-        for (const auto& part : binding.parts) {
-            if (!cursor) { item.object = part.object; }
-            if (item.object != part.object || cursor != part.begin) {
-                throw artifact::ArtifactError(use->parameter + ": expected consecutive rows of one parent");
-            }
-            cursor = part.end;
-        }
+        append(*use);
         if (mx) {
             const auto& aux = use->auxiliaries.at(std::string(artifact::kLoadFormScaleRole));
             for (const auto& part : aux.parts) {
@@ -151,26 +156,32 @@ void LoadMatrixPlan::add(const artifact::Reader& reader, std::span<const artifac
             }
         }
     }
-    if (!cursor) { throw artifact::ArtifactError("load form: empty matrix"); }
+    if (cursor == prefix) { throw artifact::ArtifactError("load form: empty matrix"); }
     const auto& g = reader.geometry(item.object);
     if (g.format != QType::BF16 || g.layout != QuantLayout::Contiguous || g.shape.size() != 2 ||
         cursor != g.elements || g.shape[1] % 32 || g.shape[1] > std::numeric_limits<int>::max()) {
         throw artifact::ArtifactError("load form: expected a complete group-aligned BF16 parent");
     }
-    item.geometry = mx ? weight_geometry(QType::FP8_E4M3FN_G32_E8M0, QuantLayout::G32ScaleRows16, g.shape)
-                       : q8_geometry(g, Q8Order::Rows);
+    if (prefix % g.shape[1]) { throw artifact::ArtifactError("load form: partial prefix row"); }
+    item.prefix_bytes = 2 * prefix;
+    const std::array<std::uint64_t, 2> shape{(cursor - prefix) / g.shape[1], g.shape[1]};
+    item.geometry = mx ? weight_geometry(QType::FP8_E4M3FN_G32_E8M0, QuantLayout::G32ScaleRows16, shape)
+                       : weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, shape);
     for (const auto& existing : matrices) {
         if (existing.object == item.object) { throw artifact::ArtifactError("duplicate load-form parent"); }
     }
     const auto rows = rows_per_tile(item.geometry);
     const auto need = rows * (2 * g.shape[1] + (mx ? g.shape[1] / 16 : 0));
-    item.offset = bytes;
+    const auto before = align_256(item.prefix_bytes);
     const auto size = align_256(item.geometry.bytes);
-    if (size < item.geometry.bytes || bytes > std::numeric_limits<std::size_t>::max() - size) {
+    const auto limit = std::numeric_limits<std::size_t>::max();
+    if (before < item.prefix_bytes || size < item.geometry.bytes || bytes > limit - before ||
+        bytes + before > limit - size) {
         throw artifact::ArtifactError("load form: allocation overflow");
     }
+    item.offset = bytes + before;
     matrices.push_back(std::move(item));
-    bytes += size;
+    bytes += before + size;
     slot_bytes = std::max<std::size_t>(slot_bytes, need);
 }
 
@@ -189,6 +200,13 @@ LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPla
         auto& parent = out.parents[item.object.index];
         parent.geometry = item.geometry;
         parent.data = parent.device = base + item.offset;
+        if (item.prefix_bytes) {
+            auto& prefix = out.prefixes[item.object.index];
+            const auto k = item.geometry.shape[1];
+            const std::array<std::uint64_t, 2> shape{item.prefix_bytes / 2 / k, k};
+            prefix.geometry = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
+            prefix.data = prefix.device = parent.data - align_256(item.prefix_bytes);
+        }
     }
     if (!device) { return out; }
 
@@ -197,6 +215,13 @@ LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPla
     status.fill();
     auto stream = device->stream;
     int next = 0;
+    const auto acquire = [&]() -> LoadSlot& {
+        check_stop();
+        auto& slot = slots[next];
+        next ^= 1;
+        if (slot.busy) { slot.done.synchronize(); }
+        return slot;
+    };
     try {
         for (const auto& item : plan.matrices) {
             const auto& source = reader.directory().tensor(item.object);
@@ -204,16 +229,22 @@ LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPla
             const int k = static_cast<int>(g.shape[1]);
             const bool mx = g.format == QType::FP8_E4M3FN_G32_E8M0;
             const auto step = rows_per_tile(g);
+            for (std::size_t at = 0; at < item.prefix_bytes; at += plan.slot_bytes) {
+                auto& slot = acquire();
+                auto* host = static_cast<std::byte*>(slot.host.data());
+                const auto count = std::min<std::size_t>(plan.slot_bytes, item.prefix_bytes - at);
+                reader.read_into(source.offset + at, {host, count});
+                upload_pinned(base + item.offset - align_256(item.prefix_bytes) + at, host, count, stream);
+                slot.done.record(stream);
+                slot.busy = true;
+            }
             for (std::size_t row = 0; row < g.shape[0]; row += step) {
-                check_stop();
-                auto& slot = slots[next];
-                next ^= 1;
-                if (slot.busy) { slot.done.synchronize(); }
+                auto& slot = acquire();
                 const auto n = std::min<std::size_t>(step, g.shape[0] - row);
                 const auto bytes = 2 * n * k;
                 const auto scales = mx ? bytes / 32 : 0;
                 auto* host = static_cast<std::byte*>(slot.host.data());
-                reader.read_into(source.offset + row * k * 2, {host, bytes});
+                reader.read_into(source.offset + item.prefix_bytes + row * k * 2, {host, bytes});
                 if (mx) { read_scales(reader, item.scales, row * k / 32, {host + bytes, scales}); }
                 upload_pinned(slot.device.p, host, bytes + scales, stream);
                 const auto* src = static_cast<const std::uint16_t*>(slot.device.p);

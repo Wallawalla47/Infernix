@@ -55,6 +55,7 @@ struct LoadMatrix {
     artifact::ObjectHandle object;
     WeightGeometry geometry;
     std::vector<artifact::Part> scales;
+    std::uint64_t prefix_bytes = 0; // unchanged BF16 rows before the encoded region
     std::uint64_t offset = 0;
 };
 
@@ -63,16 +64,17 @@ struct LoadMatrixPlan {
     std::uint64_t bytes = 0;
     std::size_t slot_bytes = 0; // two slots each on host and device
 
-    // The Uses must cover the complete parent, in row order. The caller
-    // chooses the form, this checks every Use permits it.
+    // Optional stored prefix followed by the converted Uses must cover
+    // one complete parent in row order. Only converted Uses need the form.
     void add(const artifact::Reader& reader, std::span<const artifact::Use* const> uses,
-             artifact::LoadForm form);
+             artifact::LoadForm form, const artifact::Use* bf16_prefix = nullptr);
 };
 
 struct LoadedMatrices {
     DeviceBuffer storage;
     std::unique_ptr<AddressReservation> reservation;
     std::unordered_map<std::size_t, WeightParent> parents;
+    std::unordered_map<std::size_t, WeightParent> prefixes;
 };
 
 // device == nullptr is geometry only. The resulting parents are backed
