@@ -2261,6 +2261,26 @@ the code before it the cases fail (an unregistered profile).
   forced logits and generated IDs under RAM pressure with the full
   bank. Keep SSD traffic, startup and steady state costs separate.
 
+- **Built (2026-12-18, Codex)** — `44dbdfa07`, part of `277235955`.
+  `tools/flash_next/expert_stripe.py`, `tests/test_expert_stripe.py`.
+  Emit the existing stripe v1 with the routed blocks of the Nano
+  hybrid pattern in MoE ordinal order. Use the native MXFP4 record
+  stride and exclude the separate drafter.
+  - Windows i9-13900K CPU, 3.11 CUDA environment, `python -m py_compile`
+    on both files passed. `python -B -m pytest -p no:cacheprovider -q
+    tests/test_expert_stripe.py` first hit eight sandbox temporary
+    rename denials. Same command outside the sandbox with
+    `--tb=short` passed 8/8 twice, including after handling missing
+    config. Reversed binding order produced the correct bytes.
+    Moving the second MoE from block 3 to block 2 was rejected.
+    Damaged tail and wrong identity controls passed.
+  - `python -B` with `Artifact(file)` and `plan(artifact, .5)`
+    on M1 and the full two-part file found 1 and 28 banks, all
+    4 KiB aligned, 512 × 3,342,336 B per bank. Predicted tail
+    bytes 855,638,016 and 23,957,864,448. Header-only check.
+    `git diff --cached --check`, local links and table widths passed.
+    Runtime demand reads and two-drive speed remain unverified.
+
 - **Built (2026-12-18, Codex)** — CPU-assisted MXFP4 decode trial `657f98049`
   (claim `9a83df4af`). In `src/models/mistral5/{sources.cmake,program/{program.h,
   cpu_assist.cpp,experts.cpp,generation.cpp,lanes.cpp,score.cpp}}`,
