@@ -420,7 +420,9 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   `pixtral` config carrying `params.json`'s `vision_encoder` (refused unless the patch merger, pre-projector norm,
   bias-free GELU-tanh adapter, 3 channels and 2 x 2 merge the design implements). Converted and verified on a tiny
   checkpoint.
-- Not built yet: the proposal head, the screens and the report hook.
+- Not built yet: the proposal head and the tekken frequency ranking it needs, the screens, the report hook, the
+  calibrated expert order (`route_trace`), §6.1's tokenizer and settings resources beyond `tekken.json`, `--refresh
+  mtp=`/`vision=`, `--rebuild-component`, and the Linux allowlist entries for the MXFP8 shapes.
 
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when
@@ -932,7 +934,12 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
     (`MistralLarge5ForCausalLMConfig`, `fp8_scales.py`) adds every module stored without `qscale_weight` (the whole
     GDP mixer and both latent projections) to the MXFP8 config's `exclude_modules`, so they are BF16 linears that read
     the BF16 normed shortcut, as the router does. The latent projections' A16-only Uses and the router|latent down
-    group stand. R1's log should show the hook's "Serving ... in BF16" line.
+    group stand. R1's log should show the hook's "Serving ... in BF16" line. The
+    config class was traced as well: with `qscale_weight` tensors present, `drop_trunk_quantization_without_scales`
+    keeps the MXFP8 block (`transformers_utils/config.py:634-642`, `configs/mistral.py:285-313`), and
+    `packed_mxfp4_routed_experts` selects `MistralModelOptMxfp4Mxfp8RoutedExpertsConfig`
+    (`mxfp4_routed_experts.py:449-510`). That is a `ModelOptMxFp8Config`, not the BF16-trunk subclass the hook skips,
+    and its linears honour `exclude_modules` through the base `get_quant_method`.
   - **The fusion and D4(b) conflict.** The fused launch reads BF16 weights, so it keeps the latent down-projection in
     BF16 (4.72 MB a layer read against Q8's 2.51 MB: +2.2 MB, 62 MB a token over 28 layers). D4(b) instead stores that projection in Q8
     for a separate Q8 GEMV. The Phase 1 op bench compares fused BF16 against a BF16 router plus a Q8 down GEMV, and
