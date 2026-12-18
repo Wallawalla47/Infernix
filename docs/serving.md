@@ -7,6 +7,13 @@ Anthropic-compatible HTTP endpoints over one resident Infernix Engine.
 
 See [CUDA synchronization](cli.md#cuda-synchronization) for the shared `INFERNIX_CUDA_SYNC` setting.
 
+For [Mistral 5 Nano text generation](cli.md#mistral-5-nano-text-generation),
+use `--spec off --kv-capacity auto` and choose `--weights default|served|exact`.
+The plain route reserves a full context per lane, including decision lanes.
+An explicit capacity must cover exactly that number of 64-token pages.
+Each request starts at the root. Use `--plan FILE` to check memory before
+loading the model. Explicit prefix persistence and vision are unavailable.
+
 ```bash
 ./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer \
   --host 127.0.0.1 \

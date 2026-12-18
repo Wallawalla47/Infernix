@@ -442,6 +442,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.expert_a16_activations   = options.expert_a16_activations;
     engine_options.a8_activations           = options.a8_activations;
     engine_options.q8_weights               = options.q8_weights;
+    engine_options.mistral5_weights         = options.weights;
     engine_options.embedding_host           = options.embedding_host;
     engine_options.head_screens             = options.head_screens;
     engine_options.max_concurrency          = options.max_concurrency + options.decision_lanes;

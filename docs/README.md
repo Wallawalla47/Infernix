@@ -9,6 +9,7 @@ run the CLI or HTTP server.
 |---|---|
 | [Launcher](launcher.md) | the web interface and model-switching endpoint: downloads, model folders, model configurations, dashboard, chat, usage, updates, connecting coding tools |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
+| [Mistral 5 Nano](cli.md#mistral-5-nano-text-generation) | development text route, [weight selection and scoring](perplexity.md#mistral-5-nano), RAM requirements and limitations |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | requirements, conversion (recipes A and B, the GSQ-RCO IQ3_S GGUF import), recommended flags, the n-gram table in RAM, measured speed and quality of the offloaded-expert model |
 | [Qwen4-35B-A3B](qwen4-35b-a3b.md) | Qwen4's 35B MoE resident on one RTX 5090 (in progress): conversion from RadixArk's NVFP4 with the MTP and DFlash2 drafters and the vision tower bundled, running, drafting, what is not supported yet |

@@ -7,6 +7,7 @@
 #include "artifact/reader.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/weights_options.h"
 #include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
 #include "infernix/engine.h"
@@ -213,11 +214,7 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--q8-weights") {
             out.q8_weights = true;
         } else if (option == "--weights") {
-            const std::string_view form = value("--weights");
-            if (form == "default") { out.weights = infernix::Mistral5Weights::Default; }
-            else if (form == "served") { out.weights = infernix::Mistral5Weights::Served; }
-            else if (form == "exact") { out.weights = infernix::Mistral5Weights::Exact; }
-            else { throw std::invalid_argument("--weights expects default, served or exact"); }
+            out.weights = infernix::product::parse_mistral5_weights(value("--weights"));
         } else if (option == "--ngram-volume") {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
         } else if (option == "--lora") {

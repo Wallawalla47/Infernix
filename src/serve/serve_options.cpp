@@ -3,6 +3,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/weights_options.h"
 #include "product/loop_options.h"
 #include "product/speculative_options.h"
 
@@ -75,6 +76,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--a16-activations", false},
     ServeOptionArity{"--a8-activations", false},
     ServeOptionArity{"--q8-weights", false},
+    ServeOptionArity{"--weights"},
     ServeOptionArity{"--embedding-host", false},
     ServeOptionArity{"--context-cost-presets"},
     ServeOptionArity{"--ablate"},
@@ -439,6 +441,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             a route refuse it (default: off; on for Qwen4-35B-A3B\n"
            "                             Dense8, whose default route takes it; --a16-activations\n"
            "                             keeps its 16-bit-class routes)\n"
+           "  --weights SET              Mistral 5 trunk: default (8-bit), served or exact\n"
            "  --q8-weights               8-bit weights where they measured faster: Inkling 2's\n"
            "                             attention input and output projections and head become\n"
            "                             int8 with an FP16 scale per 32 values at load\n"
@@ -1043,6 +1046,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         };
         if (find_option(arg) == nullptr) { throw std::invalid_argument("unknown argument: " + arg); }
         // Options parsed outside the chain below: MSVC refuses an if/else-if chain nested more than 128 deep (C1061).
+        if (arg == "--weights") {
+            options.weights = product::parse_mistral5_weights(require_value("--weights"));
+            continue;
+        }
         if (arg == "--cpu-rates") {
             const std::string mode = require_value("--cpu-rates");
             if (mode != "saved" && mode != "measure") { throw std::invalid_argument("--cpu-rates must be saved or measure"); }

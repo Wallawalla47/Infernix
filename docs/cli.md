@@ -5,6 +5,30 @@ download an artifact using the [project README](../README.md) before following t
 
 The examples use Qwen3.8-27B NVFP4 with FP8 KV storage.
 
+## Mistral 5 Nano text generation
+
+For a converted Nano artifact, use the plain text route:
+
+```bash
+./build/apps/infernix models/mistral5-nano.infernix \
+  --prompt "Name the capital of France." --max-context 256 \
+  --weights served --spec off --greedy --max-new 64 \
+  --reasoning-effort low --thinking-budget 5
+```
+
+`--weights default` uses the checkpoint scales for MXFP8 and converts eligible
+unscaled weights to Q8. `served` leaves those unscaled matrices in BF16.
+`exact` uses the stored BF16 matrices. Every mode keeps the original routed
+MXFP4 experts. Exact describes the weights, independent of arithmetic precision.
+The embedding and all expert banks need about 46.12 GiB of page-locked system
+memory plus staging and the RAM reserve. See [perplexity](perplexity.md)
+for offline scoring.
+
+This initial route uses 16-bit activations, FP32 logits and eager execution.
+It has no persistent expert frames or prefix reuse. Automatic drafting is
+off. Explicit speculation, vision, adapters, lossless and reference execution
+are unavailable.
+
 ## Text input
 
 ```bash

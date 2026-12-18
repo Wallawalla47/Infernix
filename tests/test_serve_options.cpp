@@ -430,6 +430,8 @@ int main() {
     failures += check(parse({"infernix-serve", "model.ninfer", "--q8-weights"}).q8_weights &&
                           !parse({"infernix-serve", "model.ninfer"}).q8_weights,
                       "--q8-weights did not parse (default off)");
+    failures += check(make_engine_options(parse({"infernix-serve", "model.infernix", "--weights", "served"}))
+                          .mistral5_weights == infernix::Mistral5Weights::Served, "Mistral 5 served weight selection");
     failures += check(parse({"infernix-serve", "model.ninfer", "--embedding-host"}).embedding_host &&
                           !parse({"infernix-serve", "model.ninfer"}).embedding_host,
                       "--embedding-host did not parse (default off)");

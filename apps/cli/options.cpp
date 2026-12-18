@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/weights_options.h"
 #include "product/loop_options.h"
 #include "product/speculative_options.h"
 
@@ -159,6 +160,7 @@ constexpr std::array kCliOptions{
     CliOption{"--a16-activations", false},
     CliOption{"--a8-activations", false},
     CliOption{"--q8-weights", false},
+    CliOption{"--weights", true},
     CliOption{"--embedding-host", false},
     CliOption{"--stop-token-id", true, true},
     CliOption{"--stop", true, true},
@@ -221,6 +223,7 @@ std::string usage_text(const char* argv0) {
            "       [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
            "       [--a8-activations] [--q8-weights]\n"
+           "       [--weights default|served|exact]\n"
            "       [--embedding-host]\n"
            "       [--no-head-screens]\n"
            "       [--ram-free-mib N] [--expert-ram-mib N|auto] [--expert-ram-layout exclusive|full]\n"
@@ -399,6 +402,7 @@ std::string usage_text(const char* argv0) {
            "                           artifacts without such a route refuse it (default: off;\n"
            "                           on for Qwen4-35B-A3B Dense8, whose default takes it;\n"
            "                           --a16-activations keeps its 16-bit-class routes)\n"
+           "  --weights SET            Mistral 5 trunk: default (8-bit), served or exact\n"
            "  --q8-weights             8-bit weights where they measured faster: Inkling 2's\n"
            "                           attention input and output projections and head become\n"
            "                           int8 with an FP16 scale per 32 values at load\n"
@@ -784,6 +788,8 @@ Options parse_options(int argc, char** argv) {
             options.a8_activations = true;
         } else if (arg == "--q8-weights") {
             options.q8_weights = true;
+        } else if (arg == "--weights") {
+            options.weights = product::parse_mistral5_weights(value(arg));
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--stop-token-id") {
