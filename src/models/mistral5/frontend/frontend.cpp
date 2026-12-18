@@ -168,6 +168,16 @@ struct Frontend::Impl {
                             .tool_jsons = options.tool_jsons,
                             .effort     = resolve_effort(options),
                             .whole_chat = whole_chat};
+        // The json_schema model setting: a JSON schema format's own schema, or any object or array for a JSON object.
+        if (const auto& format = options.response_format) {
+            if (format->kind == OutputConstraintKind::JsonSchema) {
+                request.json_schema = format->source;
+            } else if (format->kind == OutputConstraintKind::JsonObject) {
+                request.json_schema = std::string(kJsonObjectSchema);
+            } else {
+                throw std::invalid_argument("a response format is a JSON object or a JSON schema");
+            }
+        }
         std::vector<ChatMessage> probed;
         const bool history = options.continuation == PromptContinuationMode::NextTurnHistory;
         if (options.continuation == PromptContinuationMode::ContinueFinalAssistant) {

@@ -372,6 +372,10 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.open_tool_names           = request.open_tool_names;
     input.options.declared_parameter_names  = semantics.declared_parameter_names;
     input.options.open_answer               = request.open_answer;
+    if (request.constraint && (request.constraint->kind == infernix::OutputConstraintKind::JsonObject ||
+                               request.constraint->kind == infernix::OutputConstraintKind::JsonSchema)) {
+        input.options.response_format = request.constraint; // a prompt that states the format (Mistral 5)
+    }
     // Listed tools render in the prompt's tool section in request order; deferred ones only join
     // the output contract, so declaring one never changes the prompt. So do a conversation's later changes to a
     // listed tool (withdrawn_tool_names, and a redefinition among the deferred declarations).

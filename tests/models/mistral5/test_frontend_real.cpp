@@ -135,6 +135,22 @@ int main() {
                       .find("takes reasoning_effort and enable_thinking only") != std::string::npos,
               "an unknown kwargs key is refused");
 
+        // A JSON response format is the prompt's json_schema setting (the client's schema text, its key order kept).
+        {
+            const auto with_schema = [&](std::optional<std::string> schema) {
+                const std::vector<int> ids =
+                    m5::encode_chat(*tokenizer, t, {.messages = hi, .json_schema = std::move(schema)});
+                return std::vector<TokenId>(ids.begin(), ids.end());
+            };
+            const std::string schema = R"({"type":"object","properties":{"b":{"type":"integer"},"a":{"type":"string"}}})";
+            check(ids_for({.response_format = infernix::OutputConstraint::json_object()}) ==
+                      with_schema(std::string(m5::kJsonObjectSchema)),
+                  "a JSON object format: any object or array");
+            check(ids_for({.response_format = infernix::OutputConstraint::json_schema(schema)}) == with_schema(schema) &&
+                      with_schema(schema) != with_schema(std::nullopt),
+                  "a JSON schema format: its schema");
+        }
+
         // What the model writes: each assistant message, its [THINK] through its </s>.
         const std::vector<ChatMessage> turns{msg(ChatRole::User, "weather?"), call_reply("abc123def", "get_weather"),
                                              tool_result("abc123def", "sunny"), msg(ChatRole::Assistant, "Sunny.", "ok")};

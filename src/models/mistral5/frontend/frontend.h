@@ -9,10 +9,10 @@
 // prefill), with listed, deferred, withdrawn and client-kept tool names and free tool calls. It refuses what later
 // slices add, rather than running without it: images (the vision frontend); output constraints and tool policies (the
 // constrained route: a content constraint, or a required, named, non-parallel, strict or ToolConstraintMode::Basic tool
-// choice); and the answer opener (/v1/decide: the model has no reasoning-off form to open an answer with). The
-// json_schema model setting a response format adds (chat_encoding.h) is not passed yet: PromptOptions does not carry
-// the response format. preserve_thinking and loop_passes select nothing here: the encoding renders the reasoning the
-// history carries, and the model has no loop adapter.
+// choice); and the answer opener (/v1/decide: the model has no reasoning-off form to open an answer with). A JSON
+// response format (PromptOptions::response_format) becomes the prompt's json_schema model setting (chat_encoding.h);
+// its constraint is refused with the other constraints until the constrained route. preserve_thinking and loop_passes
+// select nothing here: the encoding renders the reasoning the history carries, and the model has no loop adapter.
 
 #include "infernix/types.h"
 #include "models/mistral5/frontend/chat_encoding.h"

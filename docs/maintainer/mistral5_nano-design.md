@@ -1699,8 +1699,11 @@ Tests taken from bugs other engines found on related Ops:
   - **Refused until later slices:** images; output constraints and tool policies (required, named, non-parallel,
     strict, or `ToolConstraintMode::Basic` calls: the constrained route); the answer opener, so `/v1/decide` (the model
     writes its reasoning first; the owner set the empty-`[THINK]` prefill aside, 2026-12-18).
-  - **Open:** passing a response format's `json_schema` setting into the prompt (`PromptOptions` does not carry the
-    response format; serving fills it); a system message after an assistant turn (refused as the reference does;
+  - **Response formats (2026-12-18).** `PromptOptions::response_format` carries a JSON object or JSON schema format
+    (serving's `translate.cpp` copies it from the request's constraint; other constraints leave it unset), and the
+    frontend renders it as the `json_schema` setting. Other families' prompts do not change. The constraint itself is
+    refused until the constrained route. Mutation caught: the format ignored.
+  - **Open:** a system message after an assistant turn (refused as the reference does;
     lowering it to a user turn would serve Anthropic's mid-conversation system messages); the Program's sampler must
     apply min_p 0.005 over the whole vocabulary at top-k 0 (Inkling's whole-vocabulary path requires min_p 0).
   - **Evidence:** `infernix_mistral5_frontend_real_test` on the checkpoint's tekken.json (every effort's ids against
