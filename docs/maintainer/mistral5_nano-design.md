@@ -2009,11 +2009,25 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.7 Router and latent projections
 
-- **Claimed (2026-12-18, Codex)** — Correctly rounded FP32
-  sigmoid routing and exact top-ten weight denominator. Exact sum of
-  rounded products, BF16 cast, exact RMS reduction and BF16 gain for
-  the latent expert branch. Check biased ties, mixed magnitudes,
-  masking and activation boundaries against a rational/decimal oracle.
+- **Built (2026-12-18, Codex)** — `a47967811`, claim `8d8157cec`.
+  `include/infernix/ops/latent_moe.h`,
+  `src/ops/{offloaded_sparse_moe/cuda/latent.cu,lossless/lossless_ops.cu}`,
+  `tests/ops/{test_lossless_ops.cu,lossless_ops_oracle.py}`. Correct
+  sigmoid rounding with bias only in ranking and exact top-ten
+  denominator. Exact sum of rounded FP32 products, BF16 boundary,
+  exact RMS reduction and BF16 gain.
+  - §9.11 commands and setup. `python.exe -B -` importing
+    `lossless_ops_oracle.latent_cases` from tests/ops verified
+    351,383,415,447,479,511,0,1,2,3 for the tied first column and
+    1,536 masked zeros. Sequential FP32 lost the term
+    0.3160000145435333 between the large opposite products,
+    returning zero. GPU exact oracle matched 4,734/4,734 outputs
+    including IDs, gates, weights and six 768-wide rows. The
+    ordinary latent regression at T=1/8/17/256 had max weight error
+    7.39e-8, relative L2 0.001526–0.001663. Real mixed, BF16
+    and draft L2 0.001644/0.001648/0.001625, largest absolute
+    error 0.09866 on draft (reference peak 63.07). The direct
+    exact reduction checks do not qualify a model route.
 
 - **Built (2026-12-18, Codex)** — `19527294e` claim, `9b3c22b21` Ops and
   `e232d91ef` load-form split and `540ec8e92` integration. `include/infernix/ops/latent_moe.h`,
@@ -2518,10 +2532,34 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.11 Lossless and reproducible counterparts (every Op)
 
-- **Claimed (2026-12-18, Codex)** — Correctly rounded shared and
-  dense clamped ReLU². Check the FP32 tanh and square boundaries over
-  every finite BF16 input, distinguish the routed clamp cast and
-  validate both widths with the lossless oracle.
+- **Built (2026-12-18, Codex)** — `a47967811`, claim `b27757758`.
+  `include/infernix/ops/clamped_relu2.h`, `src/ops/lossless/lossless_ops.cu`,
+  `tests/ops/{lossless_ops_oracle.py,test_lossless_ops.cu}`. Shared
+  and dense ReLU² with correctly rounded binary32 tanh and square,
+  followed by BF16. Separate routed cast in §9.8.
+  - Windows Python 3.11.15 `-m py_compile tests/ops/lossless_ops_oracle.py`
+    passed twice, before and after adding §9.7. `python.exe -B -`
+    importing the oracle, testing ±0, least subnormal and both
+    extremes, then trying both a BF16 clamp cast and omitting tanh
+    from 0x3f80 upwards. Both mutants give 0x3f80 instead of
+    0x3f7f on the first word. Endpoint checks passed.
+  - Windows 5090, CUDA 13.4.92, MSVC Release. Built and ran the
+    commands in §9.8, then the following in a fresh window.
+    ```powershell
+    build_native_target.bat infernix_launcher_test
+    $t='.\build-windows\tests\Release'
+    & "$t\infernix_launcher_test.exe"
+    # §9.9 PDL audit and mxfp8_activation, §9.8 offloaded_moe_mxfp4 and lossless_linear
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tests/ops/lossless_ops_oracle.py "$t\infernix_ops_lossless_test.exe" lossless_ops build-windows/tests/oracle-cache
+    & "$t\infernix_mistral5_gdp_real_test.exe"
+    & "$t\infernix_mistral5_ffn_real_test.exe"
+    & "$t\infernix_mistral5_latent_test.exe"
+    ```
+    All passed. Launcher now tests legal MTP and lossless saved
+    settings separately. Lossless 85 cases passed, including 65,536
+    and 12,288 activation words against the rational and decimal
+    oracle. Includes all finite BF16 values. See §9.7 for routing.
+    No throughput claim.
 
 - **Built (2026-12-18, Codex)** — `24d606f01`, same files and GPU
   commands as §9.5. Lossless FP8 selection rounds a complete dot
@@ -2548,11 +2586,28 @@ the code before it the cases fail (an unregistered profile).
     bytes. Still internal. No codec-cache or long full-model
     lossless qualification.
 
-- **Claimed (2026-12-18, Codex)** — Integrate the lossless projection,
-  convolution, gates, GDP and gate-first norm sequence and slot paths
-  plus dense and shared FFNs. Compare real layer outputs and state
-  against the existing FP64 model oracles and require identical full
-  versus split state. Speculative lossless replay is separate.
+- **Built (2026-12-18, Codex)** — `a47967811`, claim `b27757758`.
+  `src/models/mistral5/execution/{gdp,ffn}.{h,cpp}`,
+  `tests/models/mistral5/{test_gdp_real.cpp,test_ffn_real.cpp}`.
+  Lossless linears, convolution, GDP gates and recurrence,
+  gate-first normalization, shared and dense feed-forward layers.
+  §9.11 commands with the §2 full artifact.
+  - Real GDP vs FP64, state/output relative L2 Q8
+    9.71e-8/0.001690, ordinary BF16 9.84e-8/0.001661, lossless
+    8.65e-8/0.001661. Reversing taps failed as intended
+    (1.523–1.525). Source state survived fan-out and the
+    out-of-place run. Two-row split decode matched sequence
+    outputs, history and final state. Ordinary replay prefixes
+    0–4 passed. Peak/planned 307200/454656/2505216 bytes for
+    Q8/BF16/lossless respectively. Lossless replay not offered.
+  - FFN relative L2 at block 0 ordinary BF16/served/lossless
+    0.001681/0.001621/0.001681, block 3
+    0.001657/0.001652/0.001657, draft 0.001662.
+    Both exact split-column cases passed. Workspace 73728→1918976
+    and 24576→945920 bytes from ordinary to lossless. Both
+    ordinary activation fixtures had zero wrong words and caught
+    448 early-cast differences. The FP64 projection checks cover
+    composition, exact Op evidence is separate.
 
 - **Claimed (2026-12-18, Codex)** — Compose the lossless text
   trunk from exact stored weights through head logits, with separate
