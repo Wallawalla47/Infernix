@@ -2087,11 +2087,44 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Compare serial vs forked
-  direct landing in the same generation, MTP, K0/K1, pp4096 and
-  trace runs. Require identical outcomes and acceptance, report
-  every repetition separately and keep the faster measured schedule
-  per workload with no hidden acceleration flags.
+- **Claimed (2026-12-18, Codex)** — Reuse MXFP4 records staged
+  across multiple prefill passes in free frames. Keep every pass
+  disjoint, respect rejected columns and capacity. Compare cold
+  and warm TTFT, pp4096, K0/K1, pressure and exact logits to
+  `9ba3165e3` plus the six-boundary GDP diagnostic. No additional
+  prefetch traffic or visibility before settlement.
+
+- **Built (2026-12-18, Codex)** — `9ba3165e3`, supersedes the
+  forked schedule in `583d94939` below. Direct landing on the
+  existing expert stream, no separate miss stream or join events.
+  `src/models/mistral5/program/{experts.cpp,program.h}`,
+  `include/infernix/ops/offloaded_sparse_moe.h` and
+  `src/ops/offloaded_sparse_moe/cuda/moe_layer.cu`.
+  - Windows RTX 5090, MSVC Release, CUDA 13.4.92. §14.4 M1 build,
+    same full artifact and both real test commands immediately
+    below. Both passed including nonfinite failure injection,
+    cancellation, exact forced draws, 21 greedy/sampled chain
+    cases and concurrent rows. Same cold/repeat hits, promotions,
+    landed and frames as forked. 382-frame pressure 6934
+    promotions, 23537 hits (+6), serial comparison passed.
+  - Same §11 pp4096 width 4096 and pp512/tg32 Nsight commands under
+    `prefill-5`, §12 pp128+tg128 K0/K1 under `chain-4`. Compare
+    `prefill-4` and `chain-3` below. Three pp4096 runs slightly
+    slower, 913.56/923.70/931.04 tok/s (−0.05 to −0.19%), same
+    1207818240 B workspace and 0/0/280 hits per 12332. SQLite
+    kernel span 1651.72 ms pp512, 340.19 ms tg32, 19465 tg32
+    launches. Staging 143.61 ms on 14, 23.82 ms simultaneous
+    with stream 13, none with resident experts. Same copy bytes
+    and CPU context-switch warning. Tracing overhead included.
+  - K0 prompt 384.24/432.62/499.99, decode 143.40/143.77/142.30
+    tok/s, wall 1.229/1.189/1.158 s. K1 prompt 383.72/432.71/500.92,
+    decode 220.60/220.77/221.01, wall 0.919/0.881/0.841 s. Same
+    frames and 100% decode hits, 59/69 accepted. Prompt rates mixed
+    (worst −0.37%), every decode and total time better than the
+    fork, median decode +11.1%/+6.6%. Against `chain-2`, K0
+    third decode still −1.9%. Kept serial for both. One repeated
+    prompt, one warmup. Miss-heavy and varied-prompt acceptance,
+    multi-lane performance and broader quality still open.
 
 - **Built (2026-12-18, Codex)** — `583d94939`, claim `b27757758`,
   shared settlement `0ff596c98`.
@@ -2967,11 +3000,31 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
-- **Claimed (2026-12-18, Codex)** — Resolve a wider default chunk
-  on single-lane default INT8 generation with plain or K1 decode
-  and at least 4096 context. Retain explicit choices. Fit against
-  the planned page pool and cache space. Test both normal and
-  constrained budgets and repeat the bitwise full-width gate.
+- **Built (2026-12-18, Codex)** — `9ba3165e3`,
+  `src/runtime/engine/mistral5_instance.{h,cpp}`,
+  `tests/models/mistral5/test_prefill_real.cpp`,
+  `docs/{cli,serving}.md`. For one-lane default weight INT8 KV
+  generation, context ≥4096 with plain or K1, choose the largest
+  of 4096/2048/1024/512 that leaves table and one cache chunk
+  after one sequence's pages, else 128. Explicit widths win.
+  See measured workspace, lost frames and TTFT below.
+  - Same Windows RTX 5090 setup as §14.4, full artifact and
+    `r1-4096.ids` in the two prefill test environment variables
+    below. Built with the GDP diagnostic present but inactive.
+    ```powershell
+    .\build_native_target.bat infernix_mistral5_prefill_real_test infernix_mistral5_engine_real_test infernix infernix-perplexity infernix-serve infernix_bench infernix_launcher_test infernix_serve_options_test infernix_engine_options_test infernix_bench_support_test
+    foreach ($name in 'launcher','serve_options','engine_options','bench_support','mistral5_prefill_real') {
+        & ".\build-windows\tests\Release\infernix_${name}_test.exe"
+    }
+    ```
+    All passed including launcher corrupt-store recovery. Removing
+    512 MiB beyond cache and slack forced a smaller fitting plan,
+    fixed 4096 reported no fit. Normal auto resolved to 4096 on
+    plan and load. At 2047 and 4096 input tokens, three forced
+    draws each, zero differences in 1572864 FP32 words per width
+    against 128 for 512/1024/2048/auto. No constrained-budget
+    generation or recommendation for longer chunks from this.
+    Pressure changes the workspace, no model arithmetic changes.
 
 - **Built (2026-12-18, Codex)** — `583d94939`, TTFT plan
   `8d8157cec`. Reused §2's TTFT campaign with four temporary
@@ -3510,12 +3563,85 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — M1 with BF16 KV, served
-  weights and explicitly selected BF16 expert inputs. Add the
-  public reference route and test the MXFP8 expert alternative,
-  declaration checks, forced decode and scoring. Repeat R1-SB
-  and native on their frozen histories and investigate the first
-  block outside the matched envelope.
+- **Claimed (2026-12-18, Codex)** — Probe the first GDP in the
+  4,5 slice. Compare input, parent projection, decay and beta,
+  readout, gated norm and output to an instrumented prefill and
+  repeat. Verify the tapped and untapped histories match.
+
+- **Built (2026-12-18, Codex)** — `9ba3165e3`. Public M1 route for
+  generation and scoring with BF16 KV and BF16 expert inputs.
+  MXFP8 expert inputs are the separate default reference. Files
+  `include/infernix/types.h`, `src/product/weights_options.h`,
+  `apps/{cli/{main.cpp,options.cpp,options.h},perplexity/main.cpp}`,
+  `src/runtime/engine/{engine.cpp,model_instance.*,mistral5_instance.*}`,
+  `src/models/mistral5/{load,execution}/{projection,ffn,sparse_mqa,trunk}.*`,
+  `src/ops/offloaded_sparse_moe/{cpu/w4a4_expert.h,cuda/{moe_layer.cu,wide_expert.*,lossless_expert.cuh}}`,
+  `tests/{test_cli_options.cpp,ops/test_offloaded_moe_mxfp4.cu,models/mistral5/{test_pair_real.cpp,test_r1_captures.py}}`,
+  `tools/mistral5/{upstream_check.py,reference/README.md}`,
+  `docs/{cli,perplexity,maintainer/lossless-route}.md`.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release, Python 3.11.15.
+    Variables as in R1-SB below. All passed, including the CLI
+    and option matrix, 24 expert cases plus analytic 10-expert
+    two-column signed powers with a sub-quantum input, and six
+    CPU tests including bad arithmetic labels. Also passed
+    `git diff --check` on owned paths.
+    ```powershell
+    .\build_native_target.bat infernix_bench infernix-serve infernix_mistral5_generation_real_test infernix_mistral5_chain_real_test infernix_ops_offloaded_moe_test infernix infernix-perplexity infernix_cli_options_test infernix_mistral5_pair_real_test infernix_mistral5_engine_real_test infernix_option_matrix_test
+    .\build-windows\tests\Release\infernix_cli_options_test.exe
+    .\build-windows\tests\Release\infernix_option_matrix_test.exe
+    .\build-windows\tests\Release\infernix_ops_offloaded_moe_test.exe offloaded_moe_mxfp4
+    & $py -B -m unittest discover -s tests/models/mistral5 -p test_r1_captures.py -v
+    & $py -m py_compile tools/mistral5/reference/build_slices.py tools/mistral5/upstream_check.py tests/models/mistral5/test_r1_captures.py
+    $env:INFERNIX_TEST_MISTRAL5_REFERENCE='1'
+    foreach ($case in 'R1-SB','R1-SB-native') {
+        $env:INFERNIX_TEST_MISTRAL5_R1="$slice\$case"
+        $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-$case-m1"
+        .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+        & $py -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$case" --engine "$slice\engine-$case-m1" --out "$slice\compare-$case-m1.json"
+    }
+    ```
+    On both 71-input histories, two tapped blocks and full 262144
+    logits, no internal differences (prefill vs forced, tapped vs
+    public). Omitted expert override selected MXFP8, changed
+    logits and repeated exactly at chunks 128 and 17. Expert
+    override outside reference rejected.
+  - **External gate open.** Free and forced winners 8/8 vs fork
+    decode in each. Prefill 8/9 original and 9/9 native. Prefill
+    KL max/mean and max absolute logit difference 0.00090410/
+    0.00015377/0.23772 and 0.00089550/0.00014077/0.23404.
+    Decode 0.00092041/0.00016642/0.21490 and 0.00092367/
+    0.00015537/0.21301. Maxima at position 70. Worst GDP stream
+    relative L2 0.006389/0.006315, sparse 0.214382/0.242524
+    vs prefill. 6/6 and 5/6 streams exceed their repeat maxima,
+    5/6 and 4/6 exceed decode vs prefill. Native GDP third stream
+    matches exactly. No full-depth R1, FP8 KV reference, HTTP
+    reference or model-level qualification from these comparisons.
+  - Same machine, §11 auto build plus inactive GDP hooks.
+    Both fresh CLI processes resolved the named expert route on
+    the slice. Five full 40-block PPL smoke runs on the same
+    21 targets passed. The slice CLI check only verifies dispatch.
+    ```powershell
+    foreach ($mode in 'bf16','mxfp8') {
+        .\build-windows\apps\Release\infernix.exe "$slice\m1.infernix" --prompt 'Name the capital of France.' --max-context 128 --reference --weights served --reference-experts $mode --spec off --kv-dtype bf16 --greedy --max-new 8 --reasoning-effort low --thinking-budget 5
+    }
+    $exe='.\build-windows\apps\Release\infernix-perplexity.exe'
+    $folder="$base\reference-ppl-1"
+    $arg=@($env:INFERNIX_TEST_MISTRAL5_FULL,'--text',"$base\sample.txt",'--context','16','--stride','8','--kv-dtype','bf16')
+    & $exe @arg --lossless --save-top-tokens "$folder\exact.top" --output "$folder\lossless"
+    $arg+=@('--kl-reference',"$folder\exact.top")
+    & $exe @arg --weights served --reference --reference-experts bf16 --output "$folder\served-bf16"
+    & $exe @arg --weights served --reference --output "$folder\served-mxfp8"
+    & $exe @arg --weights default --output "$folder\default"
+    & $exe @arg --weights served --output "$folder\served"
+    ```
+    `$base` is `E:\Infernix\.local\nemochonk\codex-score-1218`.
+    PPL in command order 49.59763, 49.20146, 48.32977, 50.57622,
+    49.91378. Signed mean ΔNLL vs lossless −0.00802, −0.02590,
+    +0.01954 and +0.00635. Mean reported top-token KL 0.011045,
+    0.010160, 0.0064122, 0.0067580. Each variant agreed on
+    20/21 winners. Scoring 19.4/17.1/13.6/32.9/33.1 tok/s.
+    Two tiny windows, no estimate of corpus quality or sustained
+    throughput.
 
 - **Built (2026-12-18, Codex)** — `583d94939`, harness `f1bb68a19`.
   `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`,
