@@ -28,6 +28,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/graphs.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/experts.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/cpu_assist.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/expert_tier.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/chain.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/lanes.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefix.cpp"

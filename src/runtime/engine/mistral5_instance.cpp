@@ -36,6 +36,9 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
                              m::cpu_rate_path(o)};
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         if (outputs[i].empty()) { continue; }
+        if (!o.expert_stripe_path.empty() && same(outputs[i], o.expert_stripe_path)) {
+            throw std::invalid_argument("Mistral 5 output path overlaps the expert stripe");
+        }
         for (std::size_t j = 0; j < i; ++j) {
             if (!outputs[j].empty() && same(outputs[i], outputs[j])) {
                 throw std::invalid_argument("Mistral 5 trace, expert state and prefix files must be distinct");
@@ -107,9 +110,10 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         throw std::invalid_argument("Mistral 5 route tracing requires generation");
     }
     if (!scoring && o.route_trace_path.empty()) { o.route_trace_path = expert_offload::testing::route_trace(); }
-    if (o.expert_ram_bytes || o.expert_ram_layout || o.expert_csf || o.expert_pin_bytes ||
-        !o.expert_stripe_path.empty()) {
-        throw std::invalid_argument("Mistral 5 uses full pinned MXFP4 expert banks");
+    if (o.expert_csf) { throw std::invalid_argument("Mistral 5 MXFP4 records do not use NVFP4 CSF"); }
+    if (o.expert_ram_layout && o.expert_ram_layout != ExpertRamLayout::Full &&
+        o.expert_ram_layout != ExpertRamLayout::Exclusive) {
+        throw std::invalid_argument("invalid Mistral 5 expert RAM layout");
     }
     if (o.mistral5_weights != Mistral5Weights::Default && o.mistral5_weights != Mistral5Weights::Served &&
         o.mistral5_weights != Mistral5Weights::Exact) {
@@ -198,7 +202,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
     cache.hybrid.tool_call_hold = std::chrono::milliseconds{0};
     cache.host_growth_capacity_bytes.reset();
     // A later change of working directory must not redirect shutdown saves.
-    for (auto* path : {&cache.hybrid.persistent_file, &cache.ssd_directory, &o.expert_state_path, &o.route_trace_path}) {
+    for (auto* path : {&cache.hybrid.persistent_file, &cache.ssd_directory, &o.expert_state_path,
+                       &o.route_trace_path, &o.expert_stripe_path}) {
         if (!path->empty()) { *path = std::filesystem::absolute(*path).lexically_normal(); }
     }
     if (scoring) { o.enable_vision = false; }
@@ -216,10 +221,15 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
-    auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
-                              o.lossless, o.mistral5_reference_experts,
-                              o.enable_vision ? std::optional(o.vision_offload) : std::nullopt);
-    plan.direct.host_reserve_bytes = o.ram_free_bytes;
+    const auto bind = [&](bool streamed) {
+        auto p = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
+                               o.lossless, o.mistral5_reference_experts,
+                               o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed);
+        p.direct.host_reserve_bytes = o.ram_free_bytes;
+        if (streamed) { p.expert_stripe = o.expert_stripe_path; }
+        return p;
+    };
+    auto plan = bind(false);
     const auto weights = plan.device_bytes();
     WeightConversionSummary conversion;
     conversion.weight_set = o.mistral5_weights == Mistral5Weights::Default ? "default"
@@ -237,17 +247,39 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             conversion.q8_projection_parameters += count;
         }
     }
-    const auto pinned = plan.direct.pinned_capacity_bytes;
-    const bool assist = m::cpu_assist_requested(o) && plan.config.ffns_of(m::Ffn::Moe);
-    const auto channel = assist ? m::cpu_channel_bytes() : 0;
-    plan.direct.later_pinned_bytes += channel;
     const auto host = host_memory_snapshot();
     auto readings = open_vram_budget_source(device.device, o.vram_past_budget);
     const auto vram = readings->query();
+    auto& cache = o.context_cache;
+    const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
+    const auto keys = static_cast<std::uint64_t>(plan.config.ffns_of(m::Ffn::Moe)) * 512;
+    const bool assist = m::cpu_assist_requested(o) && keys;
+    const bool exclusive = keys && o.purpose == EnginePurpose::Generation &&
+                           o.expert_ram_layout == ExpertRamLayout::Exclusive && !o.expert_ram_bytes;
+    const auto bank_bytes = keys * stride;
+    auto demand = expert_ram_demand(o, {.expert_banks = bank_bytes,
+        .other_pinned = plan.direct.pinned_capacity_bytes - bank_bytes, .experts_in_ram = keys != 0},
+        cache.enabled ? cache.host_capacity_bytes.value_or(0) : 0, vram);
+    demand.load_staging += plan.direct.later_pinned_bytes;
+    const bool automatic_host = !cache.host_capacity_bytes;
+    if (cache.enabled && automatic_host) {
+        const auto host_tier = auto_host_tier(o, host, demand, !planned);
+        demand.prefix_cache = host_tier.bytes;
+        cache.host_capacity_bytes = host_tier.bytes;
+        if (host_tier.ceiling > host_tier.bytes) { cache.host_growth_capacity_bytes = host_tier.ceiling; }
+    }
+    const auto ledger = expert_offload::plan_host_memory(host, demand);
+    const bool streamed = keys && (exclusive || !o.expert_stripe_path.empty() ||
+                                    ledger.placement == expert_offload::ExpertPlacement::Tier);
+    if (streamed) { plan = bind(true); }
+    const auto pinned = plan.direct.pinned_capacity_bytes;
+    const auto channel = (assist ? m::cpu_channel_bytes() : streamed ? sizeof(std::uint32_t) : 0) +
+                         (streamed ? m::fetch_channel_bytes() : 0);
+    plan.direct.later_pinned_bytes += channel;
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
-    const auto allocations = std::array<std::uint64_t, 4>{plan.direct.device_capacity_bytes, plan.converted.bytes,
-                                                         plan.constant_bytes(), assist ? sizeof(std::uint32_t) : 0};
+    const auto allocations = std::array<std::uint64_t, 5>{plan.direct.device_capacity_bytes, plan.converted.bytes,
+        plan.constant_bytes(), assist ? sizeof(std::uint32_t) : 0, streamed ? sizeof(std::uint32_t) : 0};
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
     const auto after = planned_free_after_weights(free, required);
@@ -303,7 +335,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     const auto pages = layout.state.spec.main_pages;
     const auto payload = layout.state.main.payload_bytes();
-    const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     std::uint32_t frames = 0;
     std::uint64_t tables = 0, frame_bytes = 0;
     expert_offload::GrowthLimit limit{};
@@ -311,7 +342,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         if (!layout.generation || !shape.layers || layout.bytes >= budget) { return; }
         // Size after the requested KV pool. One uniform-pitch pool with
         // full host mirrors, fixed until shutdown. No dependence on hits.
-        const auto bytes = Cache::table_bytes(shape, layout.columns());
+        const auto bytes = Cache::table_bytes(shape, layout.columns()) +
+                           (streamed ? keys * sizeof(const std::uint8_t*) : 0);
         const auto sizing = expert_offload::size_expert_frames(vram, {
             .headroom = headroom, .graphs = graphs, .fixed = required + layout.bytes + bytes,
             .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
@@ -349,17 +381,36 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (!frames && !o.route_trace_path.empty() && reason.empty()) {
         reason = "Mistral 5 route tracing needs expert frames";
     }
-    std::uint64_t context_bytes = 0;
-    auto& cache = o.context_cache;
-    const bool automatic_host = !cache.host_capacity_bytes;
-    if (cache.enabled && reason.empty()) {
-        if (!cache.host_capacity_bytes) {
-            const auto demand = resident_weights_ram_demand(o, ram + tables, false, vram);
-            const auto tier = auto_host_tier(o, host, demand, !planned);
-            cache.host_capacity_bytes = tier.bytes;
-            if (tier.ceiling > tier.bytes) { cache.host_growth_capacity_bytes = tier.ceiling; }
-            if (!planned) { reserve_expert_working_set(o, demand); }
+    std::optional<m::ExpertTierPlan> tier;
+    std::uint64_t tier_pins = 0, tier_pageable = 0;
+    if (streamed && reason.empty()) {
+        // A frameless scorer still needs per-layer addresses and
+        // a round boundary for the fetch ring at every chunk.
+        if (!frames) { tables = Cache::table_bytes(shape, layout.columns()) + keys * sizeof(const std::uint8_t*); }
+        if (layout.bytes + tables > budget) { reason = "Mistral 5 SSD expert tables exceed available VRAM"; }
+        if (reason.empty()) { reason = expert_ram_refusal(o, ledger); }
+        if (reason.empty()) {
+            const auto memory = plan_expert_ram(o, demand, host, true);
+            auto room = memory.expert_ram_bytes;
+            if (exclusive && frames) {
+                // Leave a quarter of the frames' worth of RAM as
+                // shadows for loans and unseeded frames. Always
+                // allow the initial fill to seed the planned VRAM.
+                const auto slots = std::max<std::uint64_t>(frames, keys - frames + (frames + 3) / 4);
+                const auto lists = m::tier_list_slots();
+                room = std::min<std::uint64_t>(room, (slots + lists) * stride);
+            }
+            try {
+                tier = m::plan_expert_tier(*geometry.expert_store, room, memory.expert_unpinned_bytes,
+                                           memory.later_pinned_bytes, exclusive);
+                tier_pins = tier->options.slots * stride;
+                tier_pageable = tier->options.unpinned * stride;
+            } catch (const std::invalid_argument& e) { reason = e.what(); }
         }
+    }
+    if (!planned && (streamed || (cache.enabled && automatic_host))) { reserve_expert_working_set(o, demand); }
+    std::uint64_t context_bytes = 0;
+    if (cache.enabled && reason.empty()) {
         const auto host_layout = runtime::paged_prefix::plan_prefix_host_layout(
             layout.state.page_bundle().spec.geometry, layout.prefix_image_bytes(), *cache.host_capacity_bytes);
         context_bytes = std::uint64_t(host_layout.slabs) * host_layout.slab_bytes;
@@ -393,12 +444,14 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             v.expert_cache_bytes = frame_bytes;
         }
         v.headroom_bytes = headroom;
-        v.left_bytes = budget > layout.bytes ? budget - layout.bytes - tables - frame_bytes : 0;
-        planned->ram.pinned_bytes = pinned + tables + context_bytes + channel;
+        const auto occupied = layout.bytes + tables + frame_bytes;
+        v.left_bytes = budget > occupied ? budget - occupied : 0;
+        planned->ram.pinned_bytes = pinned + tables + context_bytes + channel + tier_pins;
         if (cache.enabled) { planned->ram.host_context_bytes = context_bytes; }
-        planned->ram.experts_bytes = pinned - geometry.pinned_weights();
-        planned->ram.tier = EnginePlanExpertTier::Full;
-        plan_ram_totals(*planned, ram + tables + context_bytes);
+        planned->ram.experts_bytes = streamed ? tier_pins + tier_pageable : pinned - geometry.pinned_weights();
+        planned->ram.tier = streamed ? EnginePlanExpertTier::Ssd : EnginePlanExpertTier::Full;
+        planned->ram.expert_ram_layout = exclusive ? ExpertRamLayout::Exclusive : ExpertRamLayout::Full;
+        plan_ram_totals(*planned, ram + tables + context_bytes + tier_pins + tier_pageable);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
         if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
         planning.complete();
@@ -479,6 +532,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     // Encoded weight payloads exclude arena padding and the derived activation LUT.
     for (const auto& item : plan.direct.device_objects) { metadata.weight_bytes += item.bytes; }
     for (const auto& item : plan.direct.pinned_objects) { metadata.weight_bytes += item.bytes; }
+    for (const auto object : plan.direct.streamed_objects) { metadata.weight_bytes += reader.geometry(object).bytes; }
     for (const auto& item : plan.converted.matrices) { metadata.weight_bytes += item.prefix_bytes + item.geometry.bytes; }
     metadata.weight_bytes += plan.constants.size() * (4 * 16896 * 2 + 48 * 4 + 1536 * 2);
     StartupPhaseScope materialize(o.startup_observer, StartupPhase::WeightsMaterialize);
@@ -506,7 +560,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     StartupPhaseScope init(o.startup_observer, StartupPhase::ProgramInitialize);
     out.instance.reset(new Mistral5Instance{std::move(trunk), std::move(frontend), resolution, nullptr});
     out.instance->program = std::make_unique<m::Program>(out.instance->model, std::move(layout), device);
-    if (frames) {
+    if (frames || streamed) {
         auto& program = *out.instance->program;
         program.start_cache(frames, *readings, limit);
         const auto total = program.expert_cache_totals().value_or(ExpertCacheTotals{});
@@ -514,12 +568,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                            "Mistral 5 MXFP4 cache %u of %u planned frames, %llu bytes per record",
                            total.frames, frames, static_cast<unsigned long long>(stride));
         const auto memory = program.memory_usage();
-        const auto extra = memory.device.experts + memory.host.staging;
+        const auto extra = memory.device.experts + memory.host.staging + (streamed ? keys * sizeof(const std::uint8_t*) : 0);
         auto& resolved = out.instance->kv_capacity_resolution;
         // The service sequence is device staging, precharged as a
         // separate allocation in required. Its mapped host buffers
         // never count towards the VRAM reservation.
-        resolved.runtime_reservation_bytes += extra + (assist ? sizeof(std::uint32_t) : 0);
+        resolved.runtime_reservation_bytes += extra + (assist ? sizeof(std::uint32_t) : 0) +
+                                             (streamed ? sizeof(std::uint32_t) : 0);
         resolved.planned_slack_bytes -= extra;
     }
     std::string artifact_identity;
@@ -543,10 +598,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                            "Mistral 5 prefix cache, %.2f GiB host storage, exact lane state",
                            context_bytes / 1073741824.0);
     }
-    if (frames && (assist || !o.expert_state_off || !o.route_trace_path.empty())) {
+    if (streamed || (frames && (assist || !o.expert_state_off || !o.route_trace_path.empty()))) {
         // The sidecar contains only popularity and rank, never payloads.
         // The actual MXFP4 records always come from this artifact's banks.
-        out.instance->program->start_expert_history(o, "mistral5-mxfp4-g32-v1;" + artifact_identity);
+        out.instance->program->start_expert_history(o, "mistral5-mxfp4-g32-v1;" + artifact_identity,
+                                                   tier ? &*tier : nullptr, &summary);
     }
     if (graphs) {
         auto& program = *out.instance->program;

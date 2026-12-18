@@ -369,7 +369,7 @@ const EXPERTS: FormSection = {
       kind: "select",
       flag: "--expert-ram-layout",
       label: "Expert RAM layout",
-      help: "exclusive keeps in RAM only the experts VRAM does not hold; full keeps a RAM copy of every expert. Same output either way. Default: exclusive on Qwen3.8-Flash-Next, full on the Qwen3.5-122B-A10B.",
+      help: "Exclusive reduces duplication of experts between RAM and VRAM. Full keeps a RAM copy of every expert when possible. Flash-Next defaults to exclusive. The 122B and Mistral 5 Nano default to full.",
       usage: "exclusive saves RAM: 4-6 GiB on Flash-Next Dense8 and IQ3_S at the same speed, 3.9 GiB on the 122B at about 1 % slower decode after long prompts. Ignored with Expert RAM set to a number.",
       options: [
         { value: "exclusive", label: "exclusive" },
@@ -1067,7 +1067,7 @@ const ROUTES: FormSection = {
       flag: "--weights",
       label: "Mistral 5 weights",
       help: "The default converts eligible weights to MXFP8 or Q8. Served keeps unscaled matrices in BF16. Exact keeps all stored BF16 weights. Every set uses the same MXFP4 experts.",
-      usage: "Nano's GPU weights take about 4.16 GiB by default, 6.70 GiB with served and 7.81 GiB with exact. Allow 46.12 GiB of pinned RAM plus staging and reserve. Check the fit plan for this artifact.",
+      usage: "Nano's GPU weights take about 4.16 GiB by default, 6.70 GiB with served and 7.81 GiB with exact. The full banks and embedding use 46.12 GiB of pinned RAM plus staging and reserve. Lower expert RAM budgets can require disk reads. Check the fit plan for this artifact.",
       options: [
         { value: "default", label: "MXFP8 and Q8" },
         { value: "served", label: "Served · MXFP8 and BF16" },

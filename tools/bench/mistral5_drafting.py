@@ -6,6 +6,7 @@ then the same requests repeat without prefix reuse. No staging of weights.
 --compare-graphs pairs each depth with eager execution, alternating run order.
 --compare-seed pairs cold and calibrated starts with graphs. Each seeded
 start gets a new sidecar path, so no earlier request can train its seed.
+--compare-layout pairs full and exclusive expert RAM with fresh calibrated starts.
 """
 from __future__ import annotations
 
@@ -53,8 +54,8 @@ def generate(model, prompt, sampled):
         client.close()
 
 
-def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False):
-    arm = "seed-" if seeded else "eager-" if eager else ""
+def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False, layout=None):
+    arm = f"{layout}-" if layout else "seed-" if seeded else "eager-" if eager else ""
     prefix = folder / f"{arm}k{depth}"
     log = prefix.with_suffix(".jsonl")
     state = prefix.with_suffix(".expert-state")
@@ -64,6 +65,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
                "--kv-dtype", "int8", "--weights", "default", "--no-prefix-reuse",
                "--default-thinking-budget", "5", "--prefill-chunk", "512",
                "--expert-state", str(state) if seeded else "off"]
+    if layout:
+        options.extend(["--expert-ram-layout", layout])
     if not sampled:
         options.append("--greedy")
     if eager:
@@ -80,6 +83,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
                 timings, elapsed = generate(artifact.stem, prompt, sampled)
                 rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready))
     observed = server_log.read_text(encoding="utf-8", errors="replace")
+    if layout and (layout == "exclusive") != ("Mistral 5 SSD expert tier" in observed):
+        raise ValueError("layout comparison requires a full pinned control and an exclusive tier")
     if seeded != ("routed experts from the calibrated order" in observed):
         raise ValueError("unexpected expert startup policy")
     with log.open(encoding="utf-8") as f:
@@ -137,6 +142,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compare-graphs", action="store_true")
     mode.add_argument("--compare-seed", action="store_true")
+    mode.add_argument("--compare-layout", action="store_true")
     parser.add_argument("--sample", action="store_true", help="use the model's own sampling preset with seed 9017")
     parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
     args = parser.parse_args()
@@ -145,22 +151,25 @@ def main():
     plain = {}
     for depth in range(args.max_depth + 1):
         arms = {}
-        for variant in ((depth % 2 == 0, depth % 2 != 0) if args.compare_graphs or args.compare_seed else (False,)):
+        paired = args.compare_graphs or args.compare_seed or args.compare_layout
+        for variant in ((depth % 2 == 0, depth % 2 != 0) if paired else (False,)):
             eager = variant and args.compare_graphs
-            seeded = variant and args.compare_seed
+            seeded = args.compare_layout or (variant and args.compare_seed)
+            layout = ("exclusive" if variant else "full") if args.compare_layout else None
             rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth,
-                           eager=eager, seeded=seeded, sampled=args.sample)
+                           eager=eager, seeded=seeded, sampled=args.sample, layout=layout)
             arms[variant] = rows
             if not depth:
                 plain[variant] = rows
-            label = "calibrated" if seeded else "eager" if eager else "graph"
+            label = layout or ("calibrated" if seeded else "eager" if eager else "graph")
             print(label, f"K{depth}", "ready", rows[0]["ready"], "first TTFT ms", 1000 * rows[0]["ttft"],
                   "ready + requests", rows[0]["ready"] + sum(row["wall"] for row in rows), flush=True)
             for result in compare(plain[variant], rows):
                 print(label, f"K{depth}", json.dumps(result), flush=True)
-        if args.compare_seed:
+        if args.compare_seed or args.compare_layout:
             for result in compare(arms[False], arms[True], same_depth=True):
-                print("calibrated vs cold", f"K{depth}", json.dumps(result), flush=True)
+                comparison = "exclusive vs full" if args.compare_layout else "calibrated vs cold"
+                print(comparison, f"K{depth}", json.dumps(result), flush=True)
         if args.compare_graphs:
             for result in compare(arms[True], arms[False], same_depth=True):
                 print("graph vs eager", f"K{depth}", json.dumps(result), flush=True)

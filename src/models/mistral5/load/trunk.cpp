@@ -12,10 +12,10 @@ namespace {
 
 constexpr std::size_t kReluWords = 65536;
 
-artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block, bool mx) {
+artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block, bool mx, bool stream) {
     const auto a = "text/blocks/" + std::to_string(block.index) + "/moe/";
-    const auto ref = binder.parameter(a + "experts", {512, 768, 4096}, artifact::Residency::HostPinned,
-                                      QType::MXFP4_E2M1_G32_E8M0);
+    const auto location = stream ? artifact::Residency::Streamed : artifact::Residency::HostPinned;
+    const auto ref = binder.parameter(a + "experts", {512, 768, 4096}, location, QType::MXFP4_E2M1_G32_E8M0);
     const auto& use = binder.use(ref.name, a + "latent_input");
     if (mx && use.activation_policy != artifact::ActivationPolicy::AllowA8) {
         throw artifact::ArtifactError(a + "MXFP8 expert inputs require an AllowA8 use");
@@ -41,7 +41,8 @@ std::size_t TrunkPlan::device_bytes() const {
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, bool lossless,
-                     std::optional<Mistral5ReferenceExperts> reference, std::optional<VisionOffload> vision) {
+                     std::optional<Mistral5ReferenceExperts> reference, std::optional<VisionOffload> vision,
+                     bool stream_experts) {
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
     if ((lossless && ((!reference && set != WeightSet::Exact) || draft)) || (reference && !lossless)) {
         throw std::invalid_argument("invalid Mistral 5 exact arithmetic configuration");
@@ -49,6 +50,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
     artifact::Binder binder(reader);
     TrunkPlan plan;
     plan.lossless = lossless;
+    plan.stream_experts = stream_experts;
     plan.reference = reference;
     auto& cfg = plan.config;
     cfg = parse_text_config(reader.directory().components.at("text").config);
@@ -80,7 +82,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
         }
         if (block.ffn == Ffn::Moe) {
             layer.latent = bind_latent(binder, plan.converted, block.index, set, cfg);
-            layer.bank = expert_bank(binder, block, reference == Mistral5ReferenceExperts::Mxfp8);
+            layer.bank = expert_bank(binder, block, reference == Mistral5ReferenceExperts::Mxfp8, stream_experts);
         }
     }
     if (draft) {
@@ -148,6 +150,8 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     trunk.readout = wide_read(plan.readout, trunk.backing);
     if (plan.draft) { trunk.draft = draft_operands(*plan.draft, trunk.backing, trunk.converted); }
     std::size_t i = 0;
+    std::vector<artifact::ObjectHandle> banks;
+    std::vector<std::uint64_t> strides;
     for (const auto& binding : plan.layers) {
         auto& layer = trunk.layers.emplace_back();
         layer.wide = wide_block(binding.wide, trunk.backing);
@@ -170,7 +174,24 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
             layer.latent = latent_operands(*binding.latent, trunk.backing, trunk.converted);
             layer.latent->lossless = trunk.lossless;
             layer.mxfp8_experts = plan.reference == Mistral5ReferenceExperts::Mxfp8;
-            layer.bank = expert_bank_planes(trunk.backing.pinned_parent(*binding.bank));
+            if (plan.stream_experts) {
+                // MXFP4 carries all exponents in the record itself.
+                const auto& parent = trunk.backing.streamed_parent(*binding.bank);
+                layer.bank = expert_bank_layout(parent.geometry, nullptr);
+                banks.push_back(*binding.bank);
+                strides.push_back(layer.bank->record_stride);
+            } else {
+                layer.bank = expert_bank_planes(trunk.backing.pinned_parent(*binding.bank));
+            }
+        }
+    }
+    if (plan.stream_experts) {
+        namespace eo = runtime::expert_offload;
+        trunk.expert_store.emplace(trunk.backing.stream_source(), banks, std::move(strides), 512,
+                                   std::vector<std::vector<float>>(banks.size()));
+        if (!plan.expert_stripe.empty()) {
+            const auto stripe = eo::read_expert_stripe(plan.expert_stripe);
+            trunk.expert_store = eo::with_stripe(*trunk.expert_store, stripe, reader.artifact_id());
         }
     }
     if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }

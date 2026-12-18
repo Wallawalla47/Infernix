@@ -9,6 +9,7 @@
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_state.h"
+#include "runtime/expert_offload/host_expert_tier.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/prefix_cache/paged_cache.h"
@@ -23,6 +24,17 @@ inline constexpr int kMaxPrefillChunk = 16384;
 [[nodiscard]] bool cpu_assist_requested(const EngineOptions& options);
 [[nodiscard]] std::uint64_t cpu_channel_bytes();
 [[nodiscard]] std::filesystem::path cpu_rate_path(const EngineOptions& options);
+
+struct ExpertTierPlan {
+    runtime::expert_offload::HostExpertTier::Options options;
+    bool exclusive = false;
+};
+
+[[nodiscard]] ExpertTierPlan plan_expert_tier(const runtime::expert_offload::ExpertStore& store,
+                                             std::uint64_t pinned, std::uint64_t pageable,
+                                             std::uint64_t reserve, bool exclusive);
+[[nodiscard]] std::uint64_t fetch_channel_bytes();
+[[nodiscard]] std::uint32_t tier_list_slots();
 
 // Short contexts need no query scoring or selection. Longer models
 // also capture the sparse path with device positions and validity.
@@ -63,7 +75,8 @@ class Program {
 public:
     Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device);
     void start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit);
-    void start_expert_history(const EngineOptions& options, std::string identity);
+    void start_expert_history(const EngineOptions& options, std::string identity,
+                              const ExpertTierPlan* tier = nullptr, LoadSummary* load = nullptr);
     void start_graphs(VramBudgetSource& vram, std::uint64_t allowance);
     void start_prefix(const ContextCacheOptions& options);
     void start_prefix_pressure(const EngineOptions& options, bool automatic);
@@ -140,8 +153,15 @@ public:
     std::uint64_t engine_thread_cpus() const noexcept { return 0; }
 
 private:
+    std::vector<std::uint32_t> start_tier(const ExpertTierPlan& plan,
+        const runtime::expert_offload::expert_cache::SavedState* seed);
+    void finish_tier(std::span<const std::uint32_t> order, LoadSummary& load);
+    void close_tier_round() noexcept;
+    void start_expert_status();
+    [[nodiscard]] std::uint64_t host_expert_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t channel_staging() const noexcept;
     void start_cpu_assist(const EngineOptions& options, const std::string& identity);
-    void check_cpu_assist() const;
+    void check_expert_status() const;
     Lane& lane(SequenceHandle);
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
@@ -200,8 +220,12 @@ private:
     std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
     std::vector<Lane> lanes_;
     std::vector<ops::MoeExpertSource> sources_;
+    // Tear down the CPU worker and residency before the tier and
+    // its responder. The immutable Model owns the record locations.
+    std::unique_ptr<ops::offloaded_moe::FetchChannel> fetch_;
+    std::unique_ptr<runtime::expert_offload::HostExpertTier> tier_;
     std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
-    std::unique_ptr<PinnedHostBuffer> cpu_error_;
+    std::unique_ptr<PinnedHostBuffer> expert_error_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_;
     std::filesystem::path expert_file_;
     std::string expert_identity_;

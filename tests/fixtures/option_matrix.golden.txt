@@ -74,28 +74,28 @@ qwen35-moe-offloaded	--expert-ram-mib 1024	ok
 flash-next	--expert-ram-mib 1024	ok
 qwen4-moe	--expert-ram-mib 1024	ok
 inkling2	--expert-ram-mib 1024	refused: Inkling 2: --expert-ram-mib applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--expert-ram-mib 1024	refused: Mistral 5 uses full pinned MXFP4 expert banks
+mistral5	--expert-ram-mib 1024	ok
 qwen35-dense	--expert-ram-layout exclusive	ok
 qwen35-moe	--expert-ram-layout exclusive	ok
 qwen35-moe-offloaded	--expert-ram-layout exclusive	ok
 flash-next	--expert-ram-layout exclusive	ok
 qwen4-moe	--expert-ram-layout exclusive	ok
 inkling2	--expert-ram-layout exclusive	refused: Inkling 2: --expert-ram-layout applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--expert-ram-layout exclusive	refused: Mistral 5 uses full pinned MXFP4 expert banks
+mistral5	--expert-ram-layout exclusive	ok
 qwen35-dense	--expert-csf	ok
 qwen35-moe	--expert-csf	ok
 qwen35-moe-offloaded	--expert-csf	ok
 flash-next	--expert-csf	ok
 qwen4-moe	--expert-csf	ok
 inkling2	--expert-csf	refused: Inkling 2: --expert-csf applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--expert-csf	refused: Mistral 5 uses full pinned MXFP4 expert banks
+mistral5	--expert-csf	refused: Mistral 5 MXFP4 records do not use NVFP4 CSF
 qwen35-dense	--expert-pin-mib 1024	ok
 qwen35-moe	--expert-pin-mib 1024	ok
 qwen35-moe-offloaded	--expert-pin-mib 1024	ok
 flash-next	--expert-pin-mib 1024	ok
 qwen4-moe	--expert-pin-mib 1024	ok
 inkling2	--expert-pin-mib 1024	refused: Inkling 2: --expert-pin-mib applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--expert-pin-mib 1024	refused: Mistral 5 uses full pinned MXFP4 expert banks
+mistral5	--expert-pin-mib 1024	ok
 qwen35-dense	--expert-state off	ok
 qwen35-moe	--expert-state off	ok
 qwen35-moe-offloaded	--expert-state off	ok
@@ -116,7 +116,7 @@ qwen35-moe-offloaded	--expert-stripe stripe.bin	ok
 flash-next	--expert-stripe stripe.bin	ok
 qwen4-moe	--expert-stripe stripe.bin	ok
 inkling2	--expert-stripe stripe.bin	refused: Inkling 2: --expert-stripe applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--expert-stripe stripe.bin	refused: Mistral 5 uses full pinned MXFP4 expert banks
+mistral5	--expert-stripe stripe.bin	ok
 qwen35-dense	--expert-tail-skip 1	refused: --expert-tail-skip applies to artifacts with offloaded experts only
 qwen35-moe	--expert-tail-skip 1	refused: --expert-tail-skip applies to artifacts with offloaded experts only
 qwen35-moe-offloaded	--expert-tail-skip 1	ok

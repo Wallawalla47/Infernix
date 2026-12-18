@@ -85,17 +85,17 @@ constexpr std::array kRules = {
     // (validate_engine_options).
     OptionRule{"--expert-tail-skip", kOffload, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return o.expert_tail_skip != 0; }},
-    OptionRule{"--expert-ram-mib", kOffload, kInkling, kResidentExperts,
+    OptionRule{"--expert-ram-mib", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return o.expert_ram_bytes.has_value(); }},
-    OptionRule{"--expert-ram-layout", kOffload, kInkling, kResidentExperts,
+    OptionRule{"--expert-ram-layout", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return o.expert_ram_layout.has_value(); }},
     OptionRule{"--expert-csf", kOffload, kInkling, kResidentExperts, [](const EngineOptions& o) { return o.expert_csf; }},
-    OptionRule{"--expert-pin-mib", kOffload, kInkling, kResidentExperts,
+    OptionRule{"--expert-pin-mib", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return o.expert_pin_bytes.has_value(); }},
     // --expert-state FILE cannot be told from infernix-serve's and the CLI's default path in Engine options: the
     // server refuses it (serve::refuse_unsupported_options).
     OptionRule{"--expert-state", kOffload | kMistral5, kInkling, kResidentExperts, [](const EngineOptions& o) { return o.expert_state_off; }},
-    OptionRule{"--expert-stripe", kOffload, kInkling, kResidentExperts,
+    OptionRule{"--expert-stripe", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return !o.expert_stripe_path.empty(); }},
     OptionRule{"--route-trace", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return !o.route_trace_path.empty(); }},

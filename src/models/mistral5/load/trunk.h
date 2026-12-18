@@ -7,6 +7,7 @@
 #include "models/mistral5/load/sparse_mqa.h"
 #include "models/mistral5/load/vision.h"
 #include "models/mistral5/load/wide.h"
+#include "runtime/expert_offload/expert_store.h"
 
 #include <variant>
 
@@ -22,6 +23,8 @@ struct LayerBinding {
 
 struct TrunkPlan {
     bool lossless = false;
+    bool stream_experts = false;
+    std::filesystem::path expert_stripe;
     std::optional<Mistral5ReferenceExperts> reference;
     TextConfig config;
     artifact::MaterializationPlan direct;
@@ -54,6 +57,7 @@ struct TextTrunk {
     bool lossless = false;
     TextConfig config;
     artifact::MaterializedArtifact backing;
+    std::optional<runtime::expert_offload::ExpertStore> expert_store;
     LoadedMatrices converted;
     double conversion_seconds = 0;
     DeviceBuffer constants;
@@ -75,7 +79,7 @@ struct TextTrunk {
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false,
                                    bool lossless = false,
                                    std::optional<Mistral5ReferenceExperts> reference = {},
-                                   std::optional<VisionOffload> vision = {});
+                                   std::optional<VisionOffload> vision = {}, bool stream_experts = false);
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

@@ -21,7 +21,9 @@ using Mode = temporary_switches::OffloadSwitches::LinkShare;
 constexpr int kJobs = 16;
 constexpr int kWorkers = 6;
 
-eo::CpuRateReading measure(std::span<const Service::Layer> layers, const eo::CpuPlacement& placement, float clamp) {
+using ProbeRecords = std::span<const std::uint8_t* const>;
+
+eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placement, float clamp) {
     // Use the same expert code, team and placement as the live
     // service. Cycle through distinct records at each width.
     using Clock = std::chrono::steady_clock;
@@ -37,9 +39,7 @@ eo::CpuRateReading measure(std::span<const Service::Layer> layers, const eo::Cpu
     auto batch = [&](int iteration, int width) {
         for (int j = 0; j < kJobs; ++j) {
             auto& job = jobs[j];
-            const auto& bank = layers[(iteration * kJobs + j) % layers.size()];
-            const int id = (iteration * 131 + j * 37) % 512;
-            job.record = bank.records + id * bank.record_stride;
+            job.record = records[(iteration * 131 + j * 37) % records.size()];
             job.ncols = width;
             for (int c = 0; c < width; ++c) {
                 job.x[c] = x.data() + hidden * c;
@@ -68,7 +68,7 @@ eo::CpuRateReading measure(std::span<const Service::Layer> layers, const eo::Cpu
 }
 
 eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
-                          const eo::CpuPlacement& placement, std::span<const Service::Layer> layers, float clamp) {
+                          const eo::CpuPlacement& placement, ProbeRecords records, float clamp) {
     const auto path = cpu_rate_path(options);
     std::string key = eo::cpu_rate_machine_key() + " | " + identity + "|a16-team=" + std::to_string(placement.workers);
     for (auto mask : placement.cpus) { key += "," + std::to_string(mask); }
@@ -83,7 +83,7 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
     // retains the full settling interval between probes.
     std::function<void()> pause;
     if (options.cpu_rates_saved) { pause = [] {}; }
-    const auto result = eo::settle_cpu_rates([&] { return measure(layers, placement, clamp); },
+    const auto result = eo::settle_cpu_rates([&] { return measure(records, placement, clamp); },
                                              pause, prior ? &*prior : nullptr);
     if (!path.empty() && !eo::overlapped_engine(engines)) { eo::save_cpu_rate_reference(path, key, result); }
     return result;
@@ -110,6 +110,14 @@ std::filesystem::path cpu_rate_path(const EngineOptions& o) {
     return path;
 }
 
+void Program::start_expert_status() {
+    expert_error_ = std::make_unique<PinnedHostBuffer>(sizeof(std::uint32_t));
+    *static_cast<std::uint32_t*>(expert_error_->data()) = 0;
+    void* error = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&error, expert_error_->data(), 0));
+    for (auto& src : sources_) { src.error = static_cast<std::uint32_t*>(error); }
+}
+
 void Program::start_cpu_assist(const EngineOptions& options, const std::string& identity) {
     auto switches = temporary_switches::offload();
     if (switches.link_share == Mode::kDivisor) { switches.link_share = Mode::kAuto; }
@@ -127,19 +135,28 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     }
     const auto stride = layers.front().record_stride;
     const auto staging = plan_.staging.bind(backing_);
-    const auto link = measure_h2d_bytes_per_second(layers.front().records, staging.data, staging.bytes, 3);
-    const auto cpu = rates(options, identity, placement, layers, clamp);
+    std::vector<const std::uint8_t*> records;
+    if (tier_) {
+        for (std::uint32_t key = 0; key < tier_->keys(); ++key) {
+            if (auto* p = tier_->record(key)) { records.push_back(p); }
+        }
+    } else {
+        for (const auto& layer : layers) {
+            for (int e = 0; e < 512; ++e) { records.push_back(layer.records + e * stride); }
+        }
+    }
+    if (records.empty()) { throw std::runtime_error("no resident records for MXFP4 calibration"); }
+    // A tier slot may be the last in its allocation. The full bank
+    // is contiguous for at least the staging window.
+    const auto link = measure_h2d_bytes_per_second(records.front(), staging.data,
+                                                   tier_ ? stride : staging.bytes, 3);
+    const auto cpu = rates(options, identity, placement, records, clamp);
     const auto share = eo::link_share_256(switches, link, cpu.experts, static_cast<double>(stride));
-    cpu_error_ = std::make_unique<PinnedHostBuffer>(sizeof(std::uint32_t));
-    *static_cast<std::uint32_t*>(cpu_error_->data()) = 0;
-    void* error = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&error, cpu_error_->data(), 0));
     cpu_ = std::make_unique<Service>(std::move(layers), Service::Options{
         .workers = static_cast<int>(placement.workers), .max_jobs = kJobs, .max_columns = kMaxVerifyColumns,
         .pcie_share = share, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
-        .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape});
+        .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .records = tier_.get()});
     cpu_->set_reference_rates(cpu.experts, cpu.columns);
-    for (auto& src : sources_) { src.error = static_cast<std::uint32_t*>(error); }
     char msg[320];
     std::snprintf(msg, sizeof(msg), "Mistral 5 CPU decode assist, %u workers, %.1f GB/s PCIe, %.0f experts/s, "
                   "%.0f columns/s, %d/256 link share, %s", placement.workers, link / 1.e9, cpu.experts,
@@ -147,11 +164,12 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     expert_diagnostic(DiagnosticLevel::Info, msg + cpu.readings_text());
 }
 
-void Program::check_cpu_assist() const {
-    const auto code = *static_cast<const std::uint32_t*>(cpu_error_->data());
+void Program::check_expert_status() const {
+    const auto code = *static_cast<const std::uint32_t*>(expert_error_->data());
     if (code) {
-        const auto reason = cpu_->failure();
-        throw std::runtime_error("Mistral 5 CPU expert failure at bank " + std::to_string(code >> 16) +
+        auto reason = cpu_ ? cpu_->failure() : std::string{};
+        if (tier_) { reason += " " + tier_->failure(); }
+        throw std::runtime_error("Mistral 5 expert service failure at bank " + std::to_string(code >> 16) +
                                  ", code " + std::to_string(code & 65535) + " " + reason);
     }
 }

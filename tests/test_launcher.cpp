@@ -474,6 +474,10 @@ void test_library() {
                   nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
             const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
             check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
+            for (const char* option : {"--expert-ram-mib", "--expert-ram-layout", "--expert-pin-mib", "--expert-stripe"}) {
+                check(supports_option(serve_table(), nano, option), "Nano expert tier options");
+            }
+            check(!supports_option(serve_table(), nano, "--expert-csf"), "NVFP4-only compression on Nano");
             check(flag_value(defaults, "--spec") == "auto" && flag_value(defaults, "--kv-capacity") == "auto" &&
                   flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
                   flag_value(defaults, "--draft-tokens") == "auto" &&

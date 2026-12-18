@@ -48,7 +48,7 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
 void Program::sync() {
     const auto start = Clock::now();
     device_.synchronize();
-    if (cpu_) { check_cpu_assist(); }
+    if (expert_error_) { check_expert_status(); }
     wait_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 }
 
@@ -360,7 +360,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             settle_experts(std::span(live).first(decisions.size() * pending.width_));
         } else if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
         else if (live[0]) { settle_experts(); }
-        else { route_columns_ = 0; }
+        else { close_tier_round(); route_columns_ = 0; }
     }
     if (pending.width_ > 1) {
         // Rows of the replay planes are compact, state slots are
@@ -426,6 +426,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
 
 DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
     if (!pending_ || pending.owner_ != this || pending.serial_ != pending_) { return {}; }
+    close_tier_round();
     route_columns_ = 0;
     pending_ = 0;
     pending.owner_ = nullptr;
@@ -458,6 +459,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
 }
 
 void Program::fail_all_cleanup() noexcept {
+    close_tier_round();
     route_columns_ = 0;
     pending_ = 0;
     binding_.reset();
@@ -475,7 +477,7 @@ bool Program::recover_after_failure() noexcept {
     // A failed service or a missed heartbeat poisons its shared
     // channel. Do not admit another round on that instance.
     return a == cudaSuccess && b == cudaSuccess &&
-           (!cpu_error_ || !*static_cast<const std::uint32_t*>(cpu_error_->data()));
+           (!expert_error_ || !*static_cast<const std::uint32_t*>(expert_error_->data()));
 }
 
 PhysicalUsage Program::physical_usage() const noexcept {
@@ -508,13 +510,12 @@ MemoryUsage Program::memory_usage() const noexcept {
         // The frame, route and landing tables have identical host mirrors.
         usage.host.staging = cache_->pinned_bytes();
         usage.device.staging += cache_->pinned_bytes();
-        if (cpu_) {
-            usage.host.staging += cpu_channel_bytes();
-            usage.device.staging += sizeof(std::uint32_t);
-        }
+        usage.host.staging += channel_staging();
+        if (cpu_) { usage.device.staging += sizeof(std::uint32_t); }
+        if (fetch_) { usage.device.staging += sizeof(std::uint32_t); }
     }
     usage.host.weights = model_.pinned_weights();
-    usage.host.experts = model_.backing.stats().pinned_bytes - usage.host.weights;
+    usage.host.experts = host_expert_bytes();
     usage.host.expert_records = sources_.size() * 512;
     if (prefix_) {
         const auto stats = hybrid_stats();

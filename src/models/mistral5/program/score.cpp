@@ -210,8 +210,8 @@ MemorySummary Program::memory_summary() const {
             .frames = cache_->frames(), .startup_frames = cache_->frames(),
             .routed_experts = sources_.size() * 512, .frame_bytes = cache_->frame_bytes(),
             .staging_bytes = plan_.staging.bytes + cache_->pinned_bytes() +
-                             (cpu_ ? sizeof(std::uint32_t) : 0),
-            .host_ram_bytes = model_.backing.stats().pinned_bytes - model_.pinned_weights()};
+                             (cpu_ ? sizeof(std::uint32_t) : 0) + (fetch_ ? sizeof(std::uint32_t) : 0),
+            .ssd_tier = static_cast<bool>(tier_), .host_ram_bytes = host_expert_bytes()};
     }
     return m;
 }
@@ -281,8 +281,20 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 call.readout_column = begin - start;
             }
             Tensor hidden = plan_.hidden.bind(backing_).slice(1, 0, width);
+            if (tier_) {
+                cache_->before_round(stream, false);
+                call.route_log = cache_->route_log();
+                call.route_stride = cache_->route_stride();
+            }
             trunk_forward(model_, token_ids.slice(0, start, width), call, hidden, nullptr, main_, expert_,
                           device_.execution_view(), {device_.transfer_stream, ready_, done_});
+            if (tier_) {
+                // Scoring has no resident frames. Retire one chunk's
+                // fetch tickets before the same banks are called again.
+                cache_->enqueue_route_download(stream, width);
+                sync();
+                cache_->after_round(stream, width, 0);
+            }
             for (int at = std::max(start, begin); at < start + width; at += kTile) {
                 const int columns = std::min(kTile, start + width - at);
                 const std::size_t offset = at - begin;
@@ -325,6 +337,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         // A failure may interrupt the fork before its join.
         (void)cudaStreamSynchronize(device_.transfer_stream);
         (void)cudaStreamSynchronize(stream);
+        close_tier_round();
         throw;
     }
     if (failed) { throw std::runtime_error("Mistral 5 produced invalid logits"); }

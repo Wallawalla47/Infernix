@@ -9,7 +9,7 @@
 namespace infernix::models::mistral5 {
 
 void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit) {
-    if (!frames || sources_.empty() || !plan_.generation || cache_) {
+    if ((!model_.expert_store && (!frames || !plan_.generation)) || sources_.empty() || cache_) {
         throw std::logic_error("invalid Mistral 5 frame cache start");
     }
     const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
@@ -18,7 +18,7 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
     for (const auto& layer : model_.layers) {
         if (!layer.bank) { continue; }
         const auto& bank = *layer.bank;
-        if (!bank.records || bank.experts != shape.experts || bank.record_stride != stride) {
+        if ((!bank.records && !model_.expert_store) || bank.experts != shape.experts || bank.record_stride != stride) {
             throw std::logic_error("Mistral 5 frame and pinned record geometry differ");
         }
         banks.push_back(reinterpret_cast<const std::uint8_t*>(bank.records));
@@ -32,7 +32,7 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         (!grown.frames || cache->lend_capacity_bytes() < plan_.vision_required)) {
         throw std::runtime_error("Mistral 5 expert pool cannot lend the planned Pixtral workspace");
     }
-    if (!grown.frames) { return; } // the pinned bank still serves every miss
+    if (!grown.frames && !model_.expert_store) { return; }
     const auto slots = runtime::expert_offload::ExpertResidency::landing_stride(shape);
     for (std::uint32_t i = 0; i < shape.layers; ++i) {
         auto& source = sources_[i];
@@ -54,7 +54,8 @@ void Program::expert_diagnostic(DiagnosticLevel level, const std::string& messag
     } catch (...) {}
 }
 
-void Program::start_expert_history(const EngineOptions& o, std::string identity) {
+void Program::start_expert_history(const EngineOptions& o, std::string identity,
+                                   const ExpertTierPlan* tier, LoadSummary* summary) {
     namespace eo = runtime::expert_offload;
     if (!cache_) {
         if (!o.route_trace_path.empty()) { throw std::runtime_error("Mistral 5 route tracing needs expert frames"); }
@@ -62,24 +63,33 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity)
     }
     const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
     expert_observer_ = o.diagnostic_observer;
+    const bool history = plan_.generation && !o.expert_state_off;
+    auto load = eo::expert_cache::choose_warm_start(
+        o.expert_state_path, identity, shape.layers * shape.experts, history, calibration::order(shape));
+    std::vector<std::uint32_t> order;
+    if (cpu_assist_requested(o) || tier) { start_expert_status(); }
+    if (tier) {
+        if (!model_.expert_store || !summary) { throw std::logic_error("missing expert store or load summary"); }
+        order = start_tier(*tier, load.state ? &*load.state : nullptr);
+        if (load.state) { eo::expert_cache::continue_ranking(*load.state, order); }
+    }
     if (cpu_assist_requested(o)) { start_cpu_assist(o, identity); }
-    if (!o.expert_state_off) {
+    if (history) {
         expert_file_ = o.expert_state_path;
         expert_identity_ = std::move(identity);
-        const auto load = eo::expert_cache::choose_warm_start(
-            expert_file_, expert_identity_, shape.layers * shape.experts, true, calibration::order(shape));
         if (!load.message.empty()) {
             expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 expert state not used, " + load.message);
         }
         if (load.state) {
             const bool prior = load.source == eo::expert_cache::WarmStartSource::Calibrated;
-            const auto slots = prior ? (cache_->frames() + 1) / 2 : cache_->frames();
+            const auto slots = prior && !(tier && tier->exclusive) ? (cache_->frames() + 1) / 2 : cache_->frames();
             const auto loaded = cache_->warm_start(*load.state, 16, slots, device_.stream);
             expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 seeded " + std::to_string(loaded) +
                               " routed experts from " + (prior ? "the calibrated order" : expert_file_.string()));
         }
         expert_schedule_.mark_clean(std::chrono::steady_clock::now(), cache_->stats().routed);
     }
+    if (tier) { finish_tier(order, *summary); }
     if (!o.route_trace_path.empty()) {
         const eo::RouteTraceSetup setup{
             .layers = shape.layers, .experts = shape.experts, .top_k = shape.top_k, .frames = cache_->frames(),
