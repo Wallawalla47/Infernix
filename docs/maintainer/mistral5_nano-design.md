@@ -9,7 +9,11 @@ The owner authorized implementation phase by phase (§17) and adopted O1–O16 (
   (§14.4). The coupling review chose a new Program on the shared expert runtime (§5.1).
 - **Components in progress.** The real text, MTP and vision conversion passed independent verification (§6.2).
   The configuration readers, frontend and expert kernels have component-level coverage (§§9.8, 15, 16).
-  Both load-time encoders passed their GPU checks (§6.3). Loader integration is pending.
+  Both load-time encoders passed their GPU checks (§6.3). The public Engine
+  now loads all three weight sets. Plain text generation and teacher-forced
+  scoring have real-artifact tests (§5.1), including shared KV capacity
+  (§13) and constrained chat on loopback (§15). These are integration
+  checks. The R1-SB pairing and release gates remain open.
   The artifact still lacks the proposal head and screens. The precision and schedule choices await the probes
   and in-graph measurements (§§9.0, 10).
 - **Next integration check.** [M1](#17-milestones-and-schedule) compares plain decode and scoring through the public
@@ -903,6 +907,9 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
     The converter writes the same bytes with the same Python encoders, so no work is lost.
 
 ### 6.4 Disclosure (owner requirement)
+
+- **Claimed (2026-12-18, Codex)** — Conversion disclosure for the three
+  weight sets in LoadSummary, the startup log and the server plan.
 
 - **Load log, Info.** One line at the point of conversion, for example:
 
@@ -2175,6 +2182,16 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.11 Lossless and reproducible counterparts (every Op)
 
+- **Claimed (2026-12-18, Codex)** — Exact affine indexer LayerNorm with
+  bias for 3,072-wide queries and 128-wide keys, including pitch 132.
+  BF16 inputs. Round the exact mean once to FP32. Round the centered
+  difference and its square individually to FP32, then the exact mean
+  of those squares once to FP32. Add FP32 1e-6 and take the correctly
+  rounded reciprocal square root. Separate FP32 rounds at normalization,
+  gain and bias. One BF16 output cast. Require identical output bits
+  against the rational and correctly rounded rsqrt oracle. This is a
+  component contract pending the complete lossless model route.
+
 - **Reproducible.** Column-invariant schedules: the fixed sparse-MQA split count, MXFP8 FP32 chains in K order, the Q8
   SIMT pair, the exact A16 expert routes, GDP on the 16-token call grid. No value atomics; deterministic top-k.
 - **Lossless.** New exact kernels:
@@ -3192,10 +3209,10 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | Recipe `mistral5_nano` | one artifact (D3) | converter writes the checkpoint's bytes, UE8M0 scales, MXFP4 records, Uses | Build | conversion + artifact contract tests; real conversion | Text, MTP and vision converted and independently verified (§6.2). Remaining resources tracked below |
 | MXFP4 import and record codec | yes | exact; refuses out-of-range exponents and row spreads | Built 2026-12-17: `mxfp4_e2m1_g32_e8m0` + `mxfp4_expert_rg16_v1` (Python codec, C++ geometry and registry, docs) | `tests/artifact/test_mxfp4_expert.py`, `test_reader.cpp`; the checkpoint census (every expert's scales; layer 5 round trip) | Codec **passed**. Import enforces the live spread limit of 90 (`test_mistral5_experts.py`), all 28 real banks verified (§6.2) |
-| Load-time codec, `--weights default` | yes (default) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Device encoders built (§6.3). Integrate with `q8_weights` | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Both CUDA encoders passed the Op and sampled checkpoint checks (§6.3). Loader and Engine checks pending |
+| Load-time codec, `--weights default` | yes (default) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Device encoders built (§6.3). Integrate with `q8_weights` | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Both CUDA encoders passed the Op and sampled checkpoint checks (§6.3). Text loads and scoring passed (§5.1). Artifact-wide digest and failure gates remain open |
 | `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Pending |
-| `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Pending |
-| `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Pending |
+| `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Full text scoring and CLI generation passed (§5.1, §15). R1 pending |
+| `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Full text scoring with zero conversions passed (§5.1). Lossless arithmetic pending |
 | `--lossless` with `--weights default` or `served` | refused | error naming `--weights exact` | Build | refusal test | Pending |
 | `--refresh` splice | Preview re-publication | re-published objects spliced | Reuse | refresh test on a changed object | Pending |
 | `.conversion.json` report | yes | as other families | Reuse | conversion test | Pending |
@@ -3230,7 +3247,7 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Pending |
+| Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Two and eight lanes tested concurrently, outputs matched solo (§13). Wider workload coverage pending |
 | Decision lanes (`/v1/decide` priority) | yes | as `qwen4` | Reuse | `decide` | Pending |
 | FIFO with bypass | yes | as `qwen4` | Reuse | scheduler tests | Pending |
 | Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Pending |
@@ -3243,7 +3260,7 @@ Tests taken from bugs other engines found on related Ops:
 | `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Pending |
 | `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Pending |
 | `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Pending |
-| `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Pending |
+| `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Scoring plans matched KV and workspace (§5.1). Explicit and automatic generation pools tested (§13). Budget overrides not fully verified |
 | RAM plan, `--ram-free-mib`, `--ram-resize` | yes | as Flash-Next | Instantiate | RAM plan test | Pending |
 | Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | as `qwen4`, keyed by effective execution identity (§13) | Reuse; StateImage geometry and identity key Build | `prefix_cache`, `fork_route`; A→A restore, A→B refusal, refresh/rebuild refusal, boundary resume, cold fallback | Pending |
 | `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Pending |
@@ -3304,14 +3321,14 @@ Tests taken from bugs other engines found on related Ops:
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Parser, session and policies built 2026-12-18 (§15); custom tools and the Engine-level `tools` test pending |
 | `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
-| Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Frontend route built 2026-12-18 (mask walks, §15); Engine-level pending |
+| Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Frontend route built 2026-12-18 (mask walks, §15); Engine and loopback choice passed (§5.1, §15). Other Engine grammar forms pending |
 | `reasoning_effort` mapping | yes | low/high/max; none and thinking off refused (SQ8, owner 2026-12-18) | Build | goldens | Built 2026-12-18 (encoder goldens; frontend test: each effort's ids at its mapped setting) |
-| Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Pending |
+| Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Short budgets applied in Engine and CLI (§5.1, §15). Remaining controls pending |
 | Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
 | Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Pending |
 | `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Pending |
 | `--claude-code-prompt` | yes | as other families | Instantiate | real test | Pending |
-| `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | Pending |
+| `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | All three weight sets through Engine, short served CLI sample and KL repeat passed (§5.1). Corpus quality pending |
 | `infernix-certify` | yes | certify config row | Instantiate | certify plan | Pending |
 | Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | – | Pending |
 
@@ -3325,6 +3342,9 @@ Tests taken from bugs other engines found on related Ops:
 | `--loop-adapter` | none published | refused | N/A (input) | refusal | Pending |
 
 ### 16.9 Launcher, docs, comparison
+
+- **Claimed (2026-12-18, Codex)** — Launcher family detection and weight
+  selector, serving option table, plain text defaults and coverage.
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
