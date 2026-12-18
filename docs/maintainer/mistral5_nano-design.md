@@ -2081,6 +2081,33 @@ the code before it the cases fail (an unregistered profile).
   Compare cold and repeated pp128+tg128 with drafting off and depth
   one, and inspect a CUDA timeline before retaining the schedule.
 
+- **Built (2026-12-18, Codex)** — `0ff596c98` fixes the shared
+  controller's live mask when admitting staged records. Files
+  `src/runtime/expert_offload/expert_residency.cpp`,
+  `tests/{cmake/RuntimeTests.cmake,runtime/test_expert_landing.cpp}`.
+  Staging can finish before verification. Discard records used only
+  by rejected rows. Keep a record if any accepted row used it.
+  This affects placement for any shared-controller user with
+  landings and rejected rows, including Qwen4. Other families'
+  end-to-end performance has not been measured.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release. The §9.5 pre-fix
+    build and `infernix_expert_landing_test.exe` reproduced the
+    failure (discarded rows admitted experts). Rebuilt with the
+    filter. This build is also used by the lossless and cache checks.
+    ```powershell
+    build_native_target.bat infernix infernix-serve infernix-launcher infernix-perplexity infernix_bench infernix_ops_linear_test infernix_ops_lossless_test infernix_ops_offloaded_moe_test infernix_mistral5_gdp_real_test infernix_mistral5_ffn_real_test infernix_mistral5_latent_test infernix_mistral5_engine_real_test infernix_mistral5_pair_real_test infernix_mistral5_generation_real_test infernix_mistral5_chain_real_test infernix_mistral5_prefill_real_test infernix_expert_landing_test infernix_cli_options_test infernix_serve_options_test infernix_engine_options_test infernix_bench_support_test infernix_option_matrix_test infernix_launcher_test infernix_plan_report_test
+    $t='.\build-windows\tests\Release'
+    foreach($name in 'cli_options','serve_options','engine_options','bench_support','option_matrix','launcher','plan_report','expert_landing') {
+        & "$t\infernix_${name}_test.exe"
+    }
+    ```
+    Build passed. Abandoned, all rejected, partly accepted and
+    shared-key cases passed. Before/after is the missing-filter
+    mutation. Matrix matched its golden. All other supporting checks
+    passed except one launcher test whose old assertion required
+    stripping lossless. Split the MTP and lossless settings into
+    separate legal cases and retest with the lossless changes.
+
 - **Claimed (2026-12-18, Codex)** — Decode MXFP4 expert records
   directly in the lossless tiled linear Op. Exercise full BF16 inputs,
   wide fallback, dispatch and the separate routed BF16 clamp boundary
