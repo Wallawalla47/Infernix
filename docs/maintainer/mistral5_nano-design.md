@@ -1358,13 +1358,72 @@ form, and `gdn_replay_fold`'s GDP geometry).
 
 ### 9.3 GDP parent projection, conv and output
 
-- **Claimed (2026-12-18, Codex)** — Measure the GDP Q8
-  [18432,3072] parent through the real split entry at decode,
-  verification and prefill widths. Compare the current invariant
-  SIMT route with fixed-reduction MMA, retaining only a measured
-  improvement subject to the independent Op oracle, bitwise
-  request invariance and real-model gates. Recheck prefill,
-  K0/K1 decode and quality if arithmetic changes.
+- **Built (2026-12-18, Codex)** — `b551fcde1`, claim
+  `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
+  BF16-output column-invariant path in
+  `src/ops/linear/q8/{q8_dispatch.cpp,q8_shapes.h,shapes/n18432_k3072.cu}`,
+  `tests/ops/test_gdn_input_proj.cpp`,
+  `docs/maintainer/model-quality.md` §6.8. Tensor-core BF16
+  decoded weights, four fixed K partitions, same FP32 reduction
+  across 8/16/32 tokens and all slices. **Reproducible bits can
+  change across builds.** Lossless uses its own projection.
+  - Windows RTX 5090, Release MSVC CUDA 13.4.92. All passed.
+    ```powershell
+    .\build_native_target.bat infernix_ops_recurrent_test infernix_mistral5_gdp_real_test infernix_mistral5_chain_real_test infernix_mistral5_generation_real_test infernix_mistral5_prefill_real_test infernix-serve infernix_bench infernix-perplexity infernix_gdn_input_proj_bench
+    .\build-windows\tests\Release\infernix_ops_recurrent_test.exe gdn_input_proj
+    foreach ($name in 'gdp','generation','chain','prefill') {
+        & ".\build-windows\tests\Release\infernix_mistral5_${name}_real_test.exe"
+    }
+    ```
+    §2 full artifact, same variables as §9.8, owned diff check
+    passed. Independent decoded Q8 oracle and exact linear vs
+    split at 1/2/4/8/9/16/17/32/33/65/512. Matched nine solitary
+    columns and interior 13 of 71 exactly. GDP state/output
+    relative L2 Q8 9.714e−8/0.0016904, stored 9.840e−8/0.0016612,
+    lossless 8.649e−8/0.0016612. Reversing taps failed all three
+    (L2 >1.52). Peak 307200/454656/2505216 B, as planned. Verified
+    prefixes 0–4. 8211 frames, hits 1113/2555 then 2555/2555,
+    1442 landed and no promotions. 382-frame pressure 6798
+    promotions, 23661 hits. Passed eight lanes, cancellation,
+    penalties, constraints, 21 MTP cases and nonfinite failures
+    with retries. K1 acceptance for the one-token chain fixture
+    changed 5/15→4/16. All five §11 chunks 0/1572864 unequal.
+  - Repeated the projection command below with `invariant` and
+    `q8-parent-2-invariant.csv`. Compared all 26 points to
+    `q8-parent-1-invariant.csv`. Min/median/p95 times all fell
+    (ranges 5.60–80.59% / 6.47–80.41% / 6.46–80.22%).
+    Cold/warm medians µs T1 37.47/20.70, T2 37.47/22.59,
+    T512 623/588 and T4096 5250/5389. Zero workspace.
+    Ordinary A16 at T4096 remains almost twice as fast but mixes
+    reductions. No claim that every workload improves.
+  - Same §9.8 profile and timing commands as `dbe8f538c`, under
+    `prefill-7` and `chain-6`. Compared with 6 and 5 respectively.
+    pp4096 1048.39/1496.21/1475.74 tok/s (+14.5/+22.5/+21.8%),
+    same workspace, 0/7868/7604 hits of 12344 (+12 routes).
+    Nsight kernel spans pp512/tg32 1587.37/317.70 ms. pp512
+    sliced GDP 32 launches 20.60 ms vs the prior 64 SIMT launches
+    100.64 ms including output. Same copy bytes and CPU warning.
+    Early SQLite reads before export failed, retried on completion.
+  - K0 pp 1546.14/1645.71/1676.35, tg 154.91/149.69/152.37,
+    wall 0.912/0.936/0.920 s. K1 pp 1472.69/1597.68/1660.33,
+    tg 236.68/237.60/238.66, wall 0.633/0.624/0.619 s.
+    Same frames and all hits, 35840/29669 routes and 59/69
+    acceptance. K0 decode +2.1/−2.0/−0.7%, **median −0.2%**.
+    K1 +0.1/+1.0/+2.3%. All six wall times fell. Kept for
+    prefill gains, subject to broader workload qualification.
+  - Repeated §14.4 pilot's two default commands, changing only
+    output to `default-2-vs-$ref`. 13.71/13.70 s scoring. PPL
+    7.727727 (+0.001197). Against lossless ΔNLL +0.001769,
+    top-256 KL mean/median/p99/max 0.003333/0.001623/0.026547/
+    0.133575, agreement 96.56%. Against serving +0.000693,
+    0.004497/0.002192/0.036406/0.127354, 96.27%. Mean KL fell
+    vs both. **Agreement fell 0.47/0.24 percentage points** and
+    lossless p99 KL rose. In pilot domain order ΔNLL vs lossless
+    +0.000395/+0.001054/+0.002848/+0.000618, vs serving
+    +0.000840/+0.001109/+0.000485/+0.000759. Worse on wikitext
+    and zhwiki, better on pg19 and code, versus the prior default.
+    Full standard corpus, long-context and model release gates
+    remain open.
 
 - **Built (2026-12-18, Codex)** — `e66712fb6`, claim
   `87d0c20d3`. Added `--format q8-gdp` to
@@ -3087,6 +3146,15 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 11. Decode pipeline and prefill
+
+- **Claimed (2026-12-18, Codex)** — Test the wide-call
+  incumbent at 4096/8192/16384 with one lane and explicit chunk
+  choices. Only that lane can be scheduled. No concurrent decode
+  step may be delayed behind these wider calls, so keep the
+  existing 4096 bound for multiple lanes. Compare matched expert
+  budgets, partial pages, full logits and successors before
+  considering a default change. The tiled span, CPU and multi-lane
+  service gates below remain separate.
 
 - **Built (2026-12-18, Codex)** — `9ba3165e3`,
   `src/runtime/engine/mistral5_instance.{h,cpp}`,
