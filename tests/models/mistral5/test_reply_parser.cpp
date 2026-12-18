@@ -58,7 +58,7 @@ struct Outcome {
     infernix::ToolCallParseDiagnostics diagnostics;
 };
 
-Outcome run(const m5::ReplyRules& rules, const std::vector<Tok>& tokens, bool bytewise) {
+Outcome run(const m5::ReplyRules& rules, const std::vector<Tok>& tokens, bool bytewise, bool turn_ended = true) {
     m5::ReplyParser parser(std::make_shared<const m5::ReplyRules>(rules));
     m5::ReplyText out;
     for (const Tok& t : tokens) {
@@ -68,7 +68,7 @@ Outcome run(const m5::ReplyRules& rules, const std::vector<Tok>& tokens, bool by
             parser.step(t.kind, t.bytes, out);
         }
     }
-    parser.finish(out);
+    parser.finish(out, turn_ended);
     Outcome o{std::move(out.deltas), {}, parser.diagnostics()};
     for (const auto& c : parser.calls()) { o.calls.push_back({c.name, c.arguments_json}); }
     return o;
@@ -200,6 +200,18 @@ int main() {
            {"", "Hi [TOOL_CALLS]a[ARGS]{}[THINK]x"});
     expect("a valid call then a text one", tools, {CALLS, T("a"), ARGS, T("{}"), CALLS, T("b"), ARGS, T("{x")},
            {"", "[TOOL_CALLS]b[ARGS]{x", {{"a", "{}"}}, Reason::MalformedStructure});
+
+    // A turn cut by a limit or a cancellation: an open call is text, even a complete one; held text still publishes.
+    {
+        const Outcome cut = run(tools, {T("Hi "), CALLS, T("a"), ARGS, T("{\"x\": 1}")}, false, false);
+        check(cut.calls.empty() && channel_text(cut, OutputChannel::Content) == "Hi [TOOL_CALLS]a[ARGS]{\"x\": 1}" &&
+                  cut.diagnostics.fallback_reason == Reason::MalformedStructure,
+              "dep a call cut by a limit is text");
+        const Outcome reasoning = run(tools, {T("Hi "), THINK, T("r ")}, false, false);
+        check(channel_text(reasoning, OutputChannel::Reasoning) == "r" &&
+                  channel_text(reasoning, OutputChannel::Content) == "Hi ",
+              "a limit in reasoning publishes held content");
+    }
 
     // The helpers.
     check(m5::python_strip(" \t\xE3\x80\x80x y\xC2\x85\n") == "x y", "python_strip");

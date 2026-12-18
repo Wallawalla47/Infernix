@@ -272,14 +272,18 @@ void ReplyParser::step(ReplyToken kind, std::string_view bytes, ReplyText& out) 
     }
 }
 
-void ReplyParser::finish(ReplyText& out) {
+void ReplyParser::finish(ReplyText& out, bool turn_ended) {
     switch (phase_) {
     case Phase::Reasoning:
         end_reasoning(out);
         break;
     case Phase::Name:
     case Phase::Args:
-        close_call(out);
+        if (turn_ended) {
+            close_call(out);
+        } else {
+            fall_back(std::exchange(call_, Call{}), ToolCallParseFallbackReason::MalformedStructure, out);
+        }
         break;
     case Phase::Content:
     case Phase::Text:
