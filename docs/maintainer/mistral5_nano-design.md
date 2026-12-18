@@ -2762,6 +2762,30 @@ the code before it the cases fail (an unregistered profile).
   identity of the processed pixels. Check the exact transforms first,
   then compare the tower against the pinned fork and include the
   temporary working set in admission.
+- **Built (2026-12-18, Codex)** — `973e21a13`,
+  `include/infernix/ops/vision_patches.h`, `src/ops/{kernel/rmsnorm.cuh,vision_patches/pixtral.cu}`,
+  `src/models/mistral5/execution/vision.cpp`, `tests/ops/test_pixtral_layout.cpp`.
+  Use the fork's BF16 intermediate before RMSNorm gain throughout
+  the tower. Existing 2048-wide kernel with a separate epilogue.
+  RTX 5090, sm_120a, CUDA 13.4.92 MSVC Release. Built with
+  `build_native_target.bat infernix_option_matrix_test infernix_launcher_test infernix_bench_support_test infernix_cli_options_test infernix_engine_options_test infernix_serve_options_test infernix_ops_attention_test infernix_mistral5_sparse_mqa_test infernix_mistral5_prefix_real_test infernix_mistral5_pair_real_test infernix_mistral5_chain_real_test infernix_mistral5_generation_real_test infernix_mistral5_prefix_cache_real_test infernix_mistral5_prefill_real_test infernix-serve infernix infernix_bench infernix-launcher infernix-perplexity infernix_mistral5_vision_real_test infernix_ops_elementwise_test`.
+  `build-windows\tests\Release\infernix_ops_elementwise_test.exe pixtral_layout`
+  passed the grids below and all BF16 outputs for the FP64 RMS
+  oracle over 4/84/12100 rows at epsilon 1e−5. Omitting the first
+  rounding in the control changed 1843/39055/5610608 words.
+  Zero epsilon and a short gain rejected. Spatial swap detected.
+  Repeated `cfc57b02c`'s full native vision command and `88ff7c327`'s
+  fork comparison below with only `pixtral-device-1` changed to
+  `pixtral-device-2`. Each command passed. Same peak bytes, both
+  placements bitwise equal, fork repeats exact, same optional decoder
+  warning. **Still fails to demonstrate parity**. New relative L2 /
+  worst cell relative L2 / minimum cosine in the same order
+  .01448/.01448/.99990, .02887/.06052/.99852,
+  .03214/.15305/.98917, .04710/.41999/.95872,
+  .08881/2.17410/.72693. Overall L2 worse on 7×3 and 2×55,
+  worst cell worse on 2×55 and 55×55. Maximum absolute errors
+  .00537/.03906/.05859/.11914/.41211. Keep the reference cast,
+  isolate the remaining numerical drift. No latency comparison.
 - **Built (2026-12-18, Codex)** — `88ff7c327`,
   `tools/mistral5/reference/vision_capture.py` loads the 276 original
   BF16 tensors into the pinned fork's own Pixtral modules and calls
