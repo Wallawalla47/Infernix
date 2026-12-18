@@ -13,10 +13,11 @@ of ``hybrid_layer_pattern`` and its own inverse of every name.
 - The text component's config carries ``params.json`` and its tokenizer resource is ``tekken.json`` byte for byte;
   the components carry the reference's own names (owner decision O1).
 - The MTP drafter (``mtp``): its BF16 tensors bit for bit; its drafting forms (those the artifact records as
-  ``mtp_forms``, else Q8 projections and Q2 experts; a scaled projection's values are its words times their scales)
-  by format, shape and decoded values within the format's error of each matrix's own values (so a swapped or
-  misplaced expert, or a missing scale, fails); A16-only Uses, and its Use on the trunk's head. The report gives the
-  largest error per format.
+  ``mtp_forms``, else Q8 projections and Q2 experts) by format, shape and decoded values within the format's error
+  of each matrix's own values (so a swapped or misplaced expert fails); A16-only Uses, and its Use on the trunk's
+  head. A scaled projection's values are its BF16 words: its ``qscale_weight`` is the step MXFP8 would quantize
+  them with (2^ceil(log2(amax/448)) of each block's words), which the drafting forms do not use. The report gives
+  the largest error per format.
 - The Pixtral tower (``vision``): every tensor bit for bit, the patch convolution as its [hidden, 3 x 14 x 14]
   matrix, and a config carrying ``params.json``'s ``vision_encoder``.
 
@@ -230,7 +231,7 @@ def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, 
 # matrix is far inside 2 %, a Q2 g64 MSE matrix inside 75 % (about 0.4 on Gaussian or MXFP4 values); another matrix's
 # rows (a swapped, misplaced or transposed source) give about 1.4.
 # A Q4 g64 matrix lands near 0.1 on Gaussian values; BF16 holds every drafter value exactly (an MXFP4 value, or a
-# BF16 word times a power of two), so its bound is equality.
+# BF16 word), so its bound is equality.
 _DRAFT_ERROR = {"bf16": 0.0, "q8_g32_fp16": 0.02, "q4_g64_fp16": 0.4, "q2_g64_fp16": 0.75}
 # The forms the pre-upload trial may store each part in (design §9.12); the artifact records its own (provenance
 # ``mtp_forms``), and an artifact without that record holds the starting forms.
@@ -270,9 +271,8 @@ class _Payloads:
 def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, source: str,
                           payloads: _Payloads, errors: dict, forms: dict[str, str]) -> None:
     """An MTP matrix stored in its drafting form: the form the artifact declares for its part, the matrix's logical
-    shape, and its decoded values within the format's error of its own values (the checkpoint's BF16 words, times
-    their blocks' scales for a scaled matrix, or an expert's exact MXFP4 values), so a same-shape swap, a wrong source
-    object or a missing scale fails."""
+    shape, and its decoded values within the format's error of its own values (the checkpoint's BF16 words, or an
+    expert's exact MXFP4 values), so a same-shape swap or a wrong source object fails."""
     expected = forms["experts" if name.startswith("mtp/moe/experts/") else "projections"]
     formats = {artifact.object(p["object"]).format for p in binding.get("parts", [binding])}
     if formats != {expected}:
@@ -283,9 +283,7 @@ def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Che
         values = decode_mxfp4(ck.get(source + "weight"), ck.get(source + "weight_scale")).to(torch.float32)
     else:
         shape, words = ck.info(source)["shape"], (source, source.removesuffix(".weight") + ".qscale_weight")
-        values = ck.get(source).to(torch.float64)
-        if words[1] in ck.header:  # a scaled matrix's values are its words times their blocks' scales
-            values = values * ck.get(words[1]).to(torch.float64).repeat_interleave(32, dim=1)
+        values = ck.get(source).to(torch.float32)
     if "object" in binding and list(artifact.object(binding["object"]).shape) != list(shape):
         raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {shape}")
     decoded = torch.cat([payloads.rows(part, shape[1]) for part in binding.get("parts", [binding])])

@@ -414,22 +414,20 @@ def test_a_component_rebuild_changes_the_mtp_forms_alone(tmp_path):
 
 
 def test_the_bf16_mtp_forms_are_the_drafters_exact_values(tmp_path):
-    # An expert's exact MXFP4 values, and a scaled projection's words times their blocks' scales (the values the
-    # reference multiplies by; each product is a BF16 value, so the BF16 form holds it exactly).
+    # An expert's exact MXFP4 values, and a scaled projection's BF16 words as stored: the words are the weights, and
+    # the scale beside them is the step MXFP8 would quantize them with (on the real checkpoint every scale is
+    # 2^ceil(log2(amax/448)) of its block's words), which no drafting form applies.
     tensors = _checkpoint(tmp_path / "source")
     out = tmp_path / "control.infernix"
     _main(tmp_path, out, "--mtp-forms", "projections=bf16,experts=bf16", components="text,mtp")
     params = _params()
     e, h, i = expert_shape(params)
     stem = next(entry for entry in mtp_entries(params)[0] if entry.name == "mtp/stem")
-    assert stem.qscale is not None
-    scaled = (tensors[stem.tensor].double() * tensors[stem.qscale].double().repeat_interleave(32, dim=1))
-    assert not torch.equal(scaled, tensors[stem.tensor].double())
+    assert stem.qscale is not None and not torch.all(tensors[stem.qscale] == 1)
     with SafetensorsSource(str(tmp_path / "source")) as store, Artifact(out) as artifact:
         exact = mxfp4_matrix_values(store, "mtp_layers.0.experts.2.w2.", (h, i)).values().to(torch.bfloat16)
         assert _bound(artifact, artifact.directory.bindings["mtp/moe/experts/2/down"]) == _words(exact)
-        assert torch.equal(scaled.to(torch.bfloat16).double(), scaled)
-        assert _bound(artifact, artifact.directory.bindings["mtp/stem"]) == _words(scaled.to(torch.bfloat16))
+        assert _bound(artifact, artifact.directory.bindings["mtp/stem"]) == _words(tensors[stem.tensor])
 
 
 def _changed_use_recipe(tmp_path, parameter, source_input):
@@ -488,19 +486,6 @@ def test_unknown_or_repeated_mtp_forms_are_refused(tmp_path, forms):
     _checkpoint(tmp_path / "source")
     with pytest.raises(ValueError, match="--mtp-forms"):
         _main(tmp_path, tmp_path / "x.infernix", "--mtp-forms", forms, components="text,mtp")
-
-
-def test_the_verifier_judges_the_drafter_against_its_scaled_values(tmp_path):
-    # A scaled projection's values are its words times their blocks' scales: the verifier accepts the drafter converted
-    # from them and refuses it once the checkpoint's stem scales differ.
-    from tools.convert.verify_mistral5 import verify
-
-    _, out = _convert(tmp_path, components="text,mtp")
-    assert set(verify(tmp_path / "source", out)["unconverted"]) == {"vision"}  # the tower is not converted
-    _rewrite(tmp_path / "source",
-             lambda t: t.__setitem__("mtp_linear.qscale_weight", t["mtp_linear.qscale_weight"] * 2))
-    with pytest.raises(AssertionError, match="mtp/stem: decoded values differ"):
-        verify(tmp_path / "source", out)
 
 
 def test_an_mtp_expert_reads_as_its_exact_values(tmp_path):

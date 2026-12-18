@@ -420,8 +420,7 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   - 1,346 tensors bit for bit (the 1,056 text parameters, the MTP's 14 BF16 tensors, the tower's 276);
   - all 28 banks' codes and scale words exact;
   - the 1,035 MTP drafting matrices each within its format's error of its own source (largest 0.0088 for Q8,
-    0.366 for Q2; none near-dead). **Void for the eight scaled projections:** the converter and this verifier both
-    read them without their scales (fixed 2026-12-18, below), so this artifact's drafter is wrong until rebuilt;
+    0.366 for Q2; none near-dead);
   - every Use as designed: 104 MXFP8 with exact scale planes, 218 Q8 (the head's text and MTP Uses among them), 322
     as stored, 1,037 A16-only MTP Uses.
 
@@ -432,15 +431,14 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   experts `q2_g64_fp16` (`grouped_mse` over their exact MXFP4 values), +0.99 GB prepared. Converted and verified on a
   tiny checkpoint; the verifier decodes each drafting matrix from its own rows against its own source (§25.2 item 6,
   `445b67a6d`).
-  - **Defect fixed (2026-12-18, Claude; from `d4b478dae`):** the eight checkpoint-scaled projections (`mtp_linear`,
-    attention q/k/v/o, indexer `wq_b`, shared expert up/down) were re-quantized from their BF16 words without their
-    `qscale_weight`, and the verifier compared against the same words, so the two agreed. The reference multiplies
-    by word × scale (§3.3: the scales are 2^⌈log₂(amax/448)⌉, words 61-126, so 2⁻⁶⁶ to 2⁻¹), and those drafting
-    matrices were too large by 2 to 2⁶⁶. Both now read word × scale, exact in FP64 (`scaled_matrix_values`). A test
-    shows the verifier accepts the drafter converted so and refuses it once the checkpoint's stem scales change.
-    Output was never at risk: the trunk verifies every drafted token, and no engine has run this drafter yet. The
-    real artifact `.local/nemochonk/out/mistral5-nano-full-20261218.infernix` keeps its text and vision objects; its
-    drafter needs `--rebuild-component mtp=` and a fresh verification (not yet run).
+  - **A scaled projection's words are its weights (checked 2026-12-18 on the real drafter).** The eight scaled
+    projections' block maxima span 5e-19 to 5.7, nowhere in E4M3's (224, 448], and their `qscale_weight` spans 2⁻⁶⁹
+    to 2⁻⁶ (words 58-121), equal to 2^⌈log₂(amax/448)⌉ of the block's words on all 2,260,992 blocks
+    (`.local/nemochonk/scripts/check_mtp_qscales.py`; §3.3 found the same in the trunk): the scale is the step
+    MXFP8 would quantize the words with. The drafting forms therefore quantize the words, as built. `58f85a791`
+    multiplied the scales in, on the opposite reading, and is reverted; its tiny fixture's random scales could not
+    tell. The BF16 control test now pins the stem's words (it fails on that commit's code). The real artifact's
+    drafter and its verification stand.
 - **Vision component** (`--components text,...,vision`): the Pixtral tower's 276 tensors bit for bit under
   `vision/` (q|k|v and SwiGLU gate|up grouped), the patch convolution as its [2048, 588] matrix (the same bytes), and a
   `pixtral` config carrying `params.json`'s `vision_encoder` (refused unless the patch merger, pre-projector norm,
