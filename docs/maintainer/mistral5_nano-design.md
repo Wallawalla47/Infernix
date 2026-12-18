@@ -4633,6 +4633,41 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Built (2026-12-18, Codex)** — `393688c68`,
+  `tools/mistral5/reference/{r1_capture.py,README.md}` and
+  `tests/models/mistral5/check_sparse_trace.py`. Extended
+  `--probe-sparse` with the fork's BF16 gate inputs and actual
+  512 FP32 routing logits. Machine, source, tools and variables
+  as in the original 2048-token run below. Ran
+  ```powershell
+  $py='E:\Infernix\.local\venv311-cuda\Scripts\python.exe'
+  & $py -m py_compile tests/models/mistral5/check_sparse_trace.py tools/mistral5/reference/r1_capture.py
+  $tag='R1-SB-2048-gate'
+  wsl.exe --exec timeout -k 10s 315s bash "$code/run_r1.sh" "$linux/served" "$linux/$tag" --ids "$linux/prompt-2048.json" --prompt-tokens 2048 --kv-cache-dtype bfloat16 --repeat --probe-sparse
+  $engine="$slice\engine-R1-SB-2048"
+  $env:OMP_NUM_THREADS='2'
+  & $py -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$tag" --engine $engine --out "$slice\compare-$tag.json"
+  & $py -B tests/models/mistral5/check_sparse_trace.py --source "$slice\served" --r1 "$slice\$tag" --engine $engine
+  ```
+  Passed. Same prompt, generated history and Engine trace. Compared
+  JSON rows in order against `d8f6e8306` below, zero changes to
+  the 114 exchanges, control and either original oracle's IDs.
+  R1 prefill/decode winners 9/9 and 8/8, mean KL .00007126/.00007343
+  (changed slightly), max .00013857 at 2047. Worst stream relative
+  L2 still .30450 at 1368. Replay on the fork's recorded gate inputs
+  and separately on its logits reproduced all 115 ordered top tens.
+  Exact dot vs recorded logits max absolute 1.91e−6.
+  - Substituting **only** a single post-gain BF16 cast on the fork
+    streams reproduced all 353280 observed gate words and all 115
+    ordered top tens. Native double rounding on these same streams
+    differed in 93529 words across 115/115 rows (567–1247 per row)
+    and 37 expert sets. Thus the upstream streams plus this local
+    rounding difference suffice to reproduce the observed choices.
+    This is a diagnostic of the fused Triton implementation. Retain
+    the native SQ5 rounding contract (§9.4, §14.1 and lossless-route
+    §2c) for Engine execution. It does not explain all GDP drift or
+    qualify the complete model. No production arithmetic changed.
+
 - **Built (2026-12-18, Codex)** — Extended the `8f1e73860` check
   using `tests/models/mistral5/check_sparse_trace.py` from
   `ca69e0fa3` and the original R1-SB-2048 capture below. No new
