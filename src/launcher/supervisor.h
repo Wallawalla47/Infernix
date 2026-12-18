@@ -120,6 +120,9 @@ public:
         std::function<void(const Json&)> metrics;      // a /metrics?format=json snapshot
         std::function<WatchdogConfig()> watchdog;      // read at every poll; none: defaults
         std::function<void(const std::string&)> notice; // something the event log should say
+        // An attached server's model card (its first /v1/models entry) as it reads now, for the instance: a server
+        // restarted on the same port under the same id may advertise another artifact, context or modalities.
+        std::function<void(std::uint32_t instance, const Json& card)> attached_card;
     };
 
     Supervisor(LogBuffer& logs, Callbacks callbacks);
@@ -144,6 +147,8 @@ public:
 
     [[nodiscard]] InstanceSnapshot snapshot() const;
     [[nodiscard]] Json metrics() const;
+    // The instance and the metrics reading taken under one lock, so the reading belongs to that instance.
+    [[nodiscard]] std::pair<InstanceSnapshot, Json> snapshot_with_metrics() const;
     [[nodiscard]] std::optional<std::string> serve_build() const;
     // A record of the current instance's output (startup milestones become the phase line).
     void observe(const LogRecord& record);

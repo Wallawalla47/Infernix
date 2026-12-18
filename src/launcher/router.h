@@ -205,6 +205,7 @@ private:
     std::uint32_t unloaded_through_ = 0; // every instance up to this one was unloaded
     std::string loading_key_;
     bool load_cancelled_         = false; // set while loading_key_ is: the load should end
+    bool unload_during_load_     = false; // an unload was asked for since the load in progress began
     std::map<std::uint32_t, int> leases_; // running requests per server instance
     bool unload_requested_       = false;
     bool stopping_               = false;

@@ -40,16 +40,8 @@ std::uint64_t Launcher::activity_begin(const Request& request, const ApiCall& ca
         activity_.push_back(std::move(record));
         // The oldest finished record goes first: one still running keeps its place, so its usage is still attributed
         // to its model and client when it ends (up to a hard bound).
-        while (activity_.size() > kActivityLimit) {
-            const auto finished = std::find_if(activity_.begin(), activity_.end(), [](const ProxyRecord& r) {
-                return r.state != "running" && r.state != "waiting";
-            });
-            if (finished == activity_.end() || activity_.size() > kActivityHardLimit) {
-                activity_.pop_front();
-            } else {
-                activity_.erase(finished);
-            }
-        }
+        evict_oldest_finished(activity_, kActivityLimit, kActivityHardLimit,
+                              [](const ProxyRecord& r) { return r.state == "running" || r.state == "waiting"; });
     }
     publish("activity", activity_json());
     return id;

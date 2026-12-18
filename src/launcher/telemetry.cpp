@@ -1,7 +1,10 @@
 #include "launcher/telemetry.h"
 
+#include "launcher/args.h"
+
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -552,23 +555,32 @@ struct Telemetry::Sources {
 #endif
     }
 
-    void memory(std::uint64_t& total_bytes, std::uint64_t& available_bytes) {
+    // True when the available figure was read (a real 0 is a reading; a failed query or a /proc/meminfo without
+    // MemAvailable is not).
+    bool memory(std::uint64_t& total_bytes, std::uint64_t& available_bytes) {
 #ifdef _WIN32
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
         if (GlobalMemoryStatusEx(&status)) {
             total_bytes     = status.ullTotalPhys;
             available_bytes = status.ullAvailPhys;
+            return true;
         }
+        return false;
 #else
         std::ifstream meminfo("/proc/meminfo");
         std::string key;
         std::uint64_t kib = 0;
         std::string unit;
+        bool available    = false;
         while (meminfo >> key >> kib >> unit) {
             if (key == "MemTotal:") { total_bytes = kib * 1024; }
-            if (key == "MemAvailable:") { available_bytes = kib * 1024; }
+            if (key == "MemAvailable:") {
+                available_bytes = kib * 1024;
+                available       = true;
+            }
         }
+        return available;
 #endif
     }
 
@@ -639,6 +651,10 @@ Json to_json(const SystemReading& r) {
             {"server", server}};
 }
 
+bool ram_below_floor(const SystemReading& reading, const std::uint64_t floor) {
+    return reading.ram_total != 0 && reading.ram_available_known && reading.ram_available < floor;
+}
+
 std::vector<std::size_t> gpu_listing_order(const std::vector<GpuReading>& gpus) {
     std::vector<std::size_t> order(gpus.size());
     for (std::size_t i = 0; i < order.size(); ++i) { order[i] = i; }
@@ -650,6 +666,95 @@ std::vector<std::size_t> gpu_listing_order(const std::vector<GpuReading>& gpus) 
     std::rotate(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(inference),
                 order.begin() + static_cast<std::ptrdiff_t>(inference) + 1);
     return order;
+}
+
+namespace {
+
+std::optional<std::size_t> parse_ordinal(std::string_view text) {
+    if (text.empty() || text.size() > 9) { return std::nullopt; }
+    std::size_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') { return std::nullopt; }
+        value = value * 10 + static_cast<std::size_t>(c - '0');
+    }
+    return value;
+}
+
+std::string_view trimmed(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) { text.remove_prefix(1); }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) { text.remove_suffix(1); }
+    return text;
+}
+
+} // namespace
+
+DeviceSelection device_selection(const std::vector<std::string>& args,
+                                 const std::vector<std::pair<std::string, std::string>>& env) {
+    DeviceSelection selection;
+    selection.device = flag_value(args, "--device");
+    const auto lookup = [&](std::string_view name) {
+        std::optional<std::string> found;
+        for (const auto& [key, value] : env) {
+            if (key.size() == name.size() &&
+                std::equal(key.begin(), key.end(), name.begin(), [](char a, char b) {
+                    return std::toupper(static_cast<unsigned char>(a)) == std::toupper(static_cast<unsigned char>(b));
+                })) {
+                found = value;
+            }
+        }
+        return found;
+    };
+    selection.visible_devices = lookup("CUDA_VISIBLE_DEVICES");
+    selection.device_order    = lookup("CUDA_DEVICE_ORDER");
+    return selection;
+}
+
+std::optional<std::size_t> effective_gpu_position(const std::vector<GpuReading>& listing, const DeviceSelection& selection) {
+    const std::size_t count = listing.size();
+    if (count == 0) { return std::nullopt; }
+    // The CUDA ordinals the process sees, in order (nullopt: a device the launcher cannot name by number).
+    std::vector<std::optional<std::size_t>> visible;
+    if (!selection.visible_devices) {
+        for (std::size_t i = 0; i < count; ++i) { visible.emplace_back(i); }
+    } else {
+        std::string_view rest = *selection.visible_devices;
+        while (true) {
+            const std::size_t comma    = rest.find(',');
+            const std::string_view one = trimmed(rest.substr(0, comma));
+            if (one.starts_with("GPU-") || one.starts_with("MIG-")) {
+                visible.emplace_back(std::nullopt);
+            } else if (const std::optional<std::size_t> ordinal = parse_ordinal(one)) {
+                visible.emplace_back(*ordinal);
+            } else {
+                break; // CUDA ends the list at the first entry it cannot read
+            }
+            if (comma == std::string_view::npos) { break; }
+            rest.remove_prefix(comma + 1);
+        }
+    }
+    std::size_t device = 0;
+    if (selection.device) {
+        const std::optional<std::size_t> parsed = parse_ordinal(trimmed(*selection.device));
+        if (!parsed) { return std::nullopt; }
+        device = *parsed;
+    }
+    if (device >= visible.size() || !visible[device]) { return std::nullopt; }
+    const std::size_t ordinal = *visible[device];
+    bool pci_order            = false;
+    if (selection.device_order) {
+        std::string order = *selection.device_order;
+        std::transform(order.begin(), order.end(), order.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        pci_order = order == "PCI_BUS_ID";
+    }
+    if (pci_order) { // CUDA's ordinals are NVML's indices
+        for (std::size_t i = 0; i < count; ++i) {
+            if (listing[i].index == ordinal) { return i; }
+        }
+        return std::nullopt;
+    }
+    if (ordinal == 0) { return 0; }                    // the fastest device, the inference GPU
+    if (ordinal == 1 && count == 2) { return 1; }      // the only other one
+    return std::nullopt;
 }
 
 Json to_json(const SystemFacts& f) {
@@ -766,7 +871,7 @@ Telemetry::Telemetry(ServerProbe server, Listener listener)
         if (sources_->nvml.driver_version(version, sizeof(version)) == kNvmlSuccess) { facts_.driver_version = version; }
     }
     std::uint64_t total = 0, available = 0;
-    sources_->memory(total, available);
+    (void)sources_->memory(total, available);
     facts_.ram_total = total;
     worker_          = std::thread([this] { run(); });
 }
@@ -813,7 +918,7 @@ void Telemetry::run() {
             SystemReading reading;
             reading.t         = now_ms();
             reading.cpu_usage = sources_->cpu_usage();
-            sources_->memory(reading.ram_total, reading.ram_available);
+            reading.ram_available_known = sources_->memory(reading.ram_total, reading.ram_available);
             Sources::CpuTemperature temperature = sources_->cpu_temperature();
             reading.cpu_temp_c      = temperature.celsius;
             reading.cpu_temp_source = std::move(temperature.source);

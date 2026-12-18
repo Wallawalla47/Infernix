@@ -133,12 +133,42 @@ def with_validation(progress: dict, argv: list[str], trials: list[int]) -> None:
         progress["best"] = next(r for r in front if r["trial"] == progress["best"]["trial"])
 
 
+def process_start_stamp(pid: int) -> int:
+    """The process's creation stamp as the tool records it (tools/ablate/ablatelib/platform_util.py): the launcher ends
+    a recorded engine, and waits for it, only when the stamp proves the id is still that engine's. Without it the
+    launcher left the engine to its job object's asynchronous end, and launcher_check sometimes saw it alive."""
+    if os.name == "nt":
+        import ctypes
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return 0
+        try:
+            times = [FileTime() for _ in range(4)]
+            if not kernel32.GetProcessTimes(ctypes.c_void_p(handle), *(ctypes.byref(t) for t in times)):
+                return 0
+            return (times[0].high << 32) | times[0].low
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    fields = text[text.rfind(")") + 1:].split()
+    return int(fields[19]) if len(fields) > 19 and fields[19].isdigit() else 0
+
+
 def start_engine(run: Path):
     """A stand-in engine (this Python sleeping, in a process group of its own) and its record, as the tool keeps one."""
     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"], **flags)
     record = run / "engines" / f"{engine.pid}.json"
-    write_json(record, {"pid": engine.pid, "executable": os.path.realpath(sys.executable), "purpose": "score"})
+    write_json(record, {"pid": engine.pid, "executable": os.path.realpath(sys.executable), "purpose": "score",
+                        "started": process_start_stamp(engine.pid)})
 
     def stop_engine() -> None:
         engine.terminate()

@@ -78,6 +78,7 @@ import {
   envRowProblem,
   freshestConfig,
   liveInstance,
+  rebaseDraft,
   sameEnv,
   samePath,
   useDeleteConfig,
@@ -1081,10 +1082,26 @@ export function ModelConfigurePage() {
   const sectionIds = ["serving", ...formSections.map((entry) => entry.section.id), "environment"];
   const envCount = (draft?.env ?? []).filter((row) => row.name.trim().length > 0).length;
   const textValue = textEditing ? text : argsToText(args, takesValue);
+  // The box holds text that cannot be read: the draft behind it still has the earlier parameters, so checks wait.
+  const textProblem = textEditing ? tokenize(text).error : null;
 
   const onSave = (then?: "load" | "restart") => {
     if (!draft) return;
-    const problem = envProblem(draft.env, envCaseless);
+    // What the box shows is what is saved and started: text still being edited is read now, and one that cannot be
+    // read stops the action (the draft behind it holds the earlier parameters).
+    let submitted = draft;
+    if (textEditing) {
+      const parsed = tokenize(text);
+      if (parsed.error !== null) {
+        setTextError(parsed.error);
+        toast.error(`Launch parameters: ${parsed.error}`);
+        return;
+      }
+      if (!sameArgs(parsed.args, submitted.args)) submitted = { ...submitted, args: parsed.args };
+      setDraft(submitted);
+      setTextEditing(false);
+    }
+    const problem = envProblem(submitted.env, envCaseless);
     if (problem) {
       toast.error(`Environment variables: ${problem}`);
       return;
@@ -1094,10 +1111,10 @@ export function ModelConfigurePage() {
     // written back from this page's older copy.)
     const base = baselineRef.current ?? config;
     const patch: ModelConfigPatch = {};
-    if (draft.listed !== base.listed) patch.listed = draft.listed;
-    if (!sameArgs(draft.args, base.args)) patch.args = draft.args;
-    if (!sameEnv(cleanEnv(draft.env), base.env)) patch.env = cleanEnv(draft.env);
-    if (draft.idle !== base.idle_unload_min) patch.idle_unload_min = draft.idle;
+    if (submitted.listed !== base.listed) patch.listed = submitted.listed;
+    if (!sameArgs(submitted.args, base.args)) patch.args = submitted.args;
+    if (!sameEnv(cleanEnv(submitted.env), base.env)) patch.env = cleanEnv(submitted.env);
+    if (submitted.idle !== base.idle_unload_min) patch.idle_unload_min = submitted.idle;
     save.mutate(
       { id: config.id, patch },
       {
@@ -1105,8 +1122,14 @@ export function ModelConfigurePage() {
           // Edits typed while the save ran stay in the draft (they are compared with the saved copy, so they still
           // count as unsaved); an untouched draft takes the saved copy.
           // (Text typed in the parameters box is not in the draft until the box is left: it is not replaced either.)
-          if (draftRef.current === draft && !textEditingRef.current) adopt(saved);
-          else baselineRef.current = saved;
+          if (draftRef.current === submitted && !textEditingRef.current) adopt(saved);
+          else {
+            baselineRef.current = saved;
+            // A field not touched since the save was sent takes the saved copy, which may carry another tab's change
+            // to it: kept as it was, the next save would send the old value as an edit and undo that change.
+            const rebased = draftRef.current;
+            if (rebased !== null) setDraft(rebaseDraft(rebased, submitted, fromConfig(saved)));
+          }
           if (then === "load") load(saved.id, saved.alias);
           else if (then === "restart") {
             // The model loaded may have changed (another browser) since this page asked: restart only this one.
@@ -1409,6 +1432,7 @@ export function ModelConfigurePage() {
                 args={args}
                 env={draft.env}
                 takesValue={takesValue}
+                blocked={textProblem}
                 onSetArgs={(next) => {
                   setArgs(next);
                   setTextEditing(false);

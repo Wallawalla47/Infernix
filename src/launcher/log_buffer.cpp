@@ -185,16 +185,41 @@ void LogBuffer::write_files() {
     if (file_.is_open()) { file_.flush(); }
 }
 
+namespace {
+
+// One line of a server's output as a record: the server's own format when it has one, else raw text, shown as an error
+// when it is a CUDA abort or another crash report (those have no record prefix).
+LogRecord server_line_record(std::uint32_t instance, const std::string& line) {
+    LogRecord record;
+    record.instance = instance;
+    record.source   = "server";
+    if (const std::optional<ParsedRecord> parsed = parse_serve_record(line)) {
+        record.t     = parsed->t;
+        record.level = parsed->level;
+        record.text  = parsed->message;
+        return record;
+    }
+    record.t     = now_ms();
+    record.level = "raw";
+    record.text  = line;
+    if (line.find("CUDA_CHECK") != std::string::npos || line.find("failed:") != std::string::npos ||
+        line.find("Assertion") != std::string::npos) {
+        record.level = "error";
+    }
+    return record;
+}
+
+} // namespace
+
 void LogBuffer::settle_partial_locked(std::vector<LogRecord>& emitted) {
     if (partial_.empty()) { return; }
-    LogRecord record;
-    record.instance = partial_instance_;
-    record.t        = now_ms();
-    record.level    = "raw";
-    record.source   = "server";
-    record.text     = strip_ansi(partial_);
+    // The unfinished last line of a server that died is classified like any other (a crash diagnostic without its
+    // final newline is still an error).
+    const std::string line = strip_ansi(partial_);
+    const std::uint32_t instance = partial_instance_;
     partial_.clear();
-    push_locked(std::move(record), emitted);
+    if (trim(line).empty()) { return; }
+    push_locked(server_line_record(instance, line), emitted);
 }
 
 void LogBuffer::settle_partial() {
@@ -238,24 +263,7 @@ void LogBuffer::append_output(std::uint32_t instance, std::string_view chunk) {
             const std::string line = strip_ansi(std::string_view(partial_).substr(start, newline - start));
             start                  = newline + 1;
             if (trim(line).empty()) { continue; }
-            LogRecord record;
-            record.instance = instance;
-            record.source   = "server";
-            if (const std::optional<ParsedRecord> parsed = parse_serve_record(line)) {
-                record.t     = parsed->t;
-                record.level = parsed->level;
-                record.text  = parsed->message;
-            } else {
-                record.t     = now_ms();
-                record.level = "raw";
-                record.text  = line;
-                // A CUDA abort or another crash report has no record prefix; show it as an error.
-                if (line.find("CUDA_CHECK") != std::string::npos || line.find("failed:") != std::string::npos ||
-                    line.find("Assertion") != std::string::npos) {
-                    record.level = "error";
-                }
-            }
-            push_locked(std::move(record), emitted);
+            push_locked(server_line_record(instance, line), emitted);
         }
         partial_.erase(0, start);
         if (partial_.size() > (1 << 20)) { partial_.clear(); }

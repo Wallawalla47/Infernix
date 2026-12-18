@@ -238,7 +238,7 @@ function ModelUpdateRow({ update }: { update: ModelUpdate }) {
   const changed = update.files.filter((file) => file.change === "changed").length;
   const added = update.files.length - changed;
   const apply = useMutation({
-    mutationFn: () => api.applyModelUpdate(update.job_id),
+    mutationFn: () => api.applyModelUpdate(update.job_id, update.latest_revision),
     onSuccess: () => {
       toast.success(`Downloading the changed files of ${update.repo}`);
       void queryClient.invalidateQueries({ queryKey: ["downloads"] });

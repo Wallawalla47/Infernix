@@ -64,5 +64,11 @@ std::vector<std::string> strip_managed_flags(Args& args, const TakesValue& takes
 // windows_quote'd, and quoted whenever it holds one of cmd's metacharacters; those the line's
 // inner quotes leave outside cmd's own quote state are caret-escaped. A batch file doubles % itself.
 [[nodiscard]] std::string batch_command_line(const std::vector<std::string>& argv);
+// A command line to paste into the host's shell (cmd on Windows, POSIX sh elsewhere): the variables set first, then the
+// program and its arguments quoted for that shell (on Windows with cmd's metacharacters escaped, not only for the
+// program's own argument parsing, so a path holding `&` stays one argument). The launcher itself starts the program
+// with a structured argv, which this does not change.
+[[nodiscard]] std::string runnable_command_line(const std::vector<std::pair<std::string, std::string>>& env,
+                                                const std::vector<std::string>& argv);
 
 } // namespace infernix::launcher

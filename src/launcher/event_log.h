@@ -74,7 +74,9 @@ private:
         bool failed             = false; // not opened or not written: tried again at retry_at
         std::int64_t retry_at   = 0;     // Unix ms
     };
-    void write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit, const std::string& line);
+    // Written; NotWritten (nothing reached the file: it is kept and retried); Failed (the write began and failed).
+    enum class Write { Written, NotWritten, Failed };
+    Write write_locked(File& file, const std::filesystem::path& path, std::uint64_t limit, const std::string& line);
     void write_pending_locked(); // file_mutex_ held
 
     // Lock order: file_mutex_, then mutex_.

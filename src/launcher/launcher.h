@@ -44,6 +44,11 @@ namespace infernix::launcher {
 // The router key of an attached server (Launcher::attach_server): "attached:<port>".
 [[nodiscard]] inline bool is_attach_key(std::string_view key) noexcept { return key.starts_with("attached:"); }
 
+// Whether a request naming `name` (the empty name: when `empty_matches`) is for the server the launcher is attached to
+// (read-only, ready or starting): its advertised id, or Claude Code's spelling of it. An explicit name that matches
+// takes precedence over the library, for requests and for /props alike.
+[[nodiscard]] bool names_attached_model(const InstanceSnapshot& instance, std::string_view name, bool empty_matches);
+
 struct LauncherOptions {
     std::filesystem::path data_dir;
     std::optional<std::string> host;
@@ -191,6 +196,10 @@ private:
     [[nodiscard]] bool port_retry_due(const InstanceSnapshot& snapshot) const;
     // While a model loads: ends the load when free RAM stays below Settings::load_ram_floor_mib.
     void guard_load_memory(const SystemReading& reading);
+    // The alias of the running server when it was started from the artifact file inside `folder`; empty when none runs
+    // or it runs from elsewhere. Judged by the path the process was started with, not by the copy a later scan
+    // prefers among duplicates of the same artifact.
+    [[nodiscard]] std::string loaded_from_folder(const std::filesystem::path& folder) const;
 
     // The event log.
     void event(const std::string& level, const std::string& category, const std::string& message,

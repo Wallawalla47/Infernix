@@ -186,8 +186,10 @@ void Launcher::register_settings_routes(const std::string& api) {
                     const Json patch           = body_json(q);
                     const Settings before      = store_.settings();
                     (void)store_.patch_settings(patch);
-                    router_->clear_holds(); // a load that failed may succeed now (the server port, say)
                     const Settings after = store_.settings();
+                    // A load that failed may succeed now (the server port, say): only when a setting that decides
+                    // how or whether a model loads changed, not for a cosmetic save.
+                    if (load_settings_changed(before, after)) { router_->clear_holds(); }
                     // Against what this process listens with, not the previous save: putting the old values back
                     // ends the warning.
                     restart_required_ = restart_needed(after);
@@ -331,6 +333,8 @@ void Launcher::register_config_routes(const std::string& api) {
                             const std::string alias     = trim(json_or<std::string>(patch, "alias", ""));
                             const std::string def_alias = config_default_alias(ref.id, m, scan);
                             if (alias.empty() || alias == def_alias) {
+                                // Back to the derived id: another configuration may have taken it meanwhile.
+                                if (stored.alias) { check_alias(def_alias, ref.id, scan); }
                                 stored.alias.reset();
                             } else {
                                 check_alias(alias, ref.id, scan);
@@ -436,10 +440,16 @@ void Launcher::register_config_routes(const std::string& api) {
                        publish_model_event("*", "models_reload");
                        send_json(s, {{"ok", true}});
                    }));
-    server_.Post(api + config_path + "/config/reset", admin([this, with_config, config_changed](const Request& q, Response& s) {
+    server_.Post(api + config_path + "/config/reset",
+                 admin([this, with_config, config_changed, check_alias](const Request& q, Response& s) {
                      Json config;
                      with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
                          const std::optional<StoredModelConfig> stored = store_.model_config(ref.id);
+                         // The default configuration returns to its derived model id, which another configuration
+                         // may use now that a custom id freed it.
+                         if (!is_named_config(ref.id) && stored && stored->alias) {
+                             check_alias(config_default_alias(ref.id, *ref.model, scan), ref.id, scan);
+                         }
                          StoredModelConfig reset;
                          reset.listed     = stored ? stored->listed : true;
                          reset.updated_at = now_ms();
@@ -661,15 +671,20 @@ void Launcher::register_update_routes(const std::string& api) {
     server_.Post(api + R"(/updates/([0-9a-f]+)/apply)", admin([this](const Request& q, Response& s) {
                      const std::optional<Json> update = model_updates_->update_for(q.matches[1].str());
                      if (!update) { throw std::invalid_argument("no update for that download"); }
+                     // The plan the page displayed: a later check may have replaced the plan under the same job id.
+                     const Json body = body_json(q);
+                     if (!body.contains("latest_revision") || !body["latest_revision"].is_string()) {
+                         throw std::invalid_argument("latest_revision (the revision the page shows) is required");
+                     }
+                     if (body["latest_revision"].get<std::string>() != update->value("latest_revision", "")) {
+                         send_error(s, 409, "update_changed",
+                                    "the update changed since it was shown: check for updates and review it again");
+                         return;
+                     }
                      // Files a running server has open cannot be replaced.
                      const std::string target = update->value("target_dir", "");
-                     const InstanceSnapshot instance = supervisor_->snapshot();
-                     if (instance.state != InstanceState::Idle && instance.state != InstanceState::Failed) {
-                         std::lock_guard lock(library_mutex_);
-                         if (const ScannedModel* loaded = library_.model(instance.artifact_key);
-                             loaded != nullptr && same_or_inside(loaded->path.parent_path(), utf8_path(target), 16)) {
-                             throw std::invalid_argument(instance.alias + " is loaded from that folder: unload it first");
-                         }
+                     if (const std::string alias = loaded_from_folder(utf8_path(target)); !alias.empty()) {
+                         throw std::invalid_argument(alias + " is loaded from that folder: unload it first");
                      }
                      Json files = Json::array();
                      for (const Json& file : update->value("files", Json::array())) { files.push_back(file.value("path", "")); }
@@ -1053,9 +1068,11 @@ void Launcher::register_usage_routes(const std::string& api) {
                     const std::string to    = q.has_param("to") ? q.get_param_value("to") : today;
                     const std::string from = q.has_param("from") ? q.get_param_value("from")
                                                                  : add_days(today, -29);
-                    if (!std::regex_match(from, day) || !std::regex_match(to, day)) {
-                        throw std::invalid_argument("from and to are YYYY-MM-DD");
+                    if (!std::regex_match(from, day) || !std::regex_match(to, day) || !is_valid_day(from) ||
+                        !is_valid_day(to)) {
+                        throw std::invalid_argument("from and to are real calendar days, YYYY-MM-DD");
                     }
+                    if (from > to) { throw std::invalid_argument("from is after to"); }
                     send_json(s, {{"from", from}, {"to", to}, {"today", today}, {"rows", usage_.rows(from, to)}});
                 }));
 }

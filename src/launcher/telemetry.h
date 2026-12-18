@@ -59,9 +59,14 @@ struct SystemReading {
     std::optional<std::string> cpu_temp_note;
     std::uint64_t ram_total     = 0;
     std::uint64_t ram_available = 0;
+    // Whether ram_available was read: a sampled 0 is the lowest real amount, an unread figure is unknown (both are 0).
+    bool ram_available_known = false;
     std::vector<GpuReading> gpus;
     std::optional<ServerReading> server;
 };
+
+// Whether a reading shows available RAM below `floor` bytes (an unknown or zero-total reading does not).
+[[nodiscard]] bool ram_below_floor(const SystemReading& reading, std::uint64_t floor);
 
 [[nodiscard]] Json to_json(const SystemReading& reading);
 
@@ -83,6 +88,27 @@ struct ProcStatCpu {
 // orders by PCI bus, so on a PC with a smaller second card that is infernix-serve's default
 // --device 0. Returns positions in `gpus`.
 [[nodiscard]] std::vector<std::size_t> gpu_listing_order(const std::vector<GpuReading>& gpus);
+
+// What decides the GPU one infernix-serve start computes on: its `--device` (a CUDA ordinal among the visible devices,
+// default 0) and the environment it runs in. Unset members are nullopt.
+struct DeviceSelection {
+    std::optional<std::string> device;          // --device
+    std::optional<std::string> visible_devices; // CUDA_VISIBLE_DEVICES
+    std::optional<std::string> device_order;    // CUDA_DEVICE_ORDER
+};
+
+// The selection a configuration's launch parameters and environment (the last value of a name wins; names compare
+// case-insensitively, as Windows does) make.
+[[nodiscard]] DeviceSelection device_selection(const std::vector<std::string>& args,
+                                               const std::vector<std::pair<std::string, std::string>>& env);
+
+// The position in `listing` (readings in gpu_listing_order, the inference GPU first) of the GPU `selection` computes
+// on, or nullopt when the launcher cannot tell (a UUID or malformed entry, an ordinal past the visible devices, or a
+// non-default CUDA ordinal whose device the launcher cannot place: CUDA numbers the fastest device first, which only
+// the first, or the other one of two, identifies). Figures taken from a GPU are the effective device's or unknown,
+// never another GPU's.
+[[nodiscard]] std::optional<std::size_t> effective_gpu_position(const std::vector<GpuReading>& listing,
+                                                                const DeviceSelection& selection);
 
 struct SystemFacts {
     std::string hostname;

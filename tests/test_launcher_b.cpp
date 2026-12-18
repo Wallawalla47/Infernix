@@ -10,6 +10,7 @@
 #include "launcher/load_advice.h"
 #include "launcher/model_defaults.h"
 #include "launcher/serve_help.h"
+#include "launcher/sha256.h"
 #include "launcher/sidecar_convert.h"
 #include "launcher/updates.h"
 #include "launcher/util.h"
@@ -537,6 +538,44 @@ void test_download_resume_and_commit() {
         } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "DR-346: ...and still tells an installed update from a new one");
         downloads.shutdown();
+    }
+    // RX-794: the installed record names what was there once; a same-size file that no longer matches it is not
+    // passed off as installed, so an explicit update repairs it.
+    {
+        const fs::path target = dir / "damaged-installed";
+        write_text(target / "d.json", "abd"); // damaged: the record and the Hub list the blob of "abc"
+        const std::string blob = git_blob_id("abc");
+        Downloads::Hooks hooks;
+        HfListing served = listing("rev1", {hf_file("d.json", 3, blob)});
+        hooks.list_files = [&](const std::string&, const std::string&) { return served; };
+        hooks.load_state = [&] {
+            return Json::array({Json{{"id", "earlier"}, {"repo", "org/model"}, {"state", "done"}, {"replace", true},
+                                     {"target_dir", path_utf8(target)}, {"finish_seq", 1},
+                                     {"files", Json::array({Json{{"path", "d.json"}, {"bytes", 3}, {"done", 3},
+                                                                 {"state", "done"}, {"git_blob", blob}}})}}});
+        };
+        Downloads downloads(hooks);
+        const Json request = {{"repo", "org/model"}, {"dest_dir", path_utf8(target)}, {"files", Json::array({"d.json"})},
+                              {"subfolder", false}, {"replace", true}};
+        check(downloads.estimate(request).value("unverified_bytes", 0u) == 3,
+              "RX-794: a preview lists a file it cannot vouch for without hashing as unverified");
+        bool refused = false;
+        Json created;
+        try {
+            created = downloads.create(request);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(!refused, "RX-794: a damaged same-size file is not reported as already installed");
+        if (!refused) { downloads.cancel(created.value("id", "")); }
+        downloads.shutdown();
+        // The same file undamaged is what the record says: nothing to do.
+        write_text(target / "d.json", "abc");
+        Downloads intact(hooks);
+        bool already = false;
+        try {
+            (void)intact.create(request);
+        } catch (const std::invalid_argument&) { already = true; }
+        check(already, "RX-794: an intact file is still reported as installed");
+        intact.shutdown();
     }
     // DR-838: a same-size file that is not the revision's is not skipped as already there; RX-713: nor is it replaced
     // outside a Replace job's transaction. The job stops before downloading, and the file stays as it was.

@@ -499,6 +499,13 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
               named_alias == default_alias + "-long-context" and not named["is_default"], str(named)[:200])
         status, clash = call(port, "PUT", f"/launcher/api/models/{named_id}/config", {"alias": "FAKE-MAIN"})
         check("two configurations cannot share a model id", status == 400, str(clash)[:120])
+        # The default configuration's own model id (fake-main) freed its derived id; a named one may take it, and
+        # restoring the default must then be refused rather than make two configurations share an id (RX-918).
+        status, taken = call(port, "PUT", f"/launcher/api/models/{named_id}/config", {"alias": default_alias})
+        status_reset, refused = call(port, "POST", f"{cfg}/config/reset", {})
+        check("restoring the default is refused while another configuration holds its derived id",
+              status == 200 and status_reset == 400, f"{status}/{status_reset} {str(refused)[:120]}")
+        call(port, "PUT", f"/launcher/api/models/{named_id}/config", {"alias": ""})
         ids = [m["id"] for m in call(port, "GET", "/v1/models")[1]["data"]]
         check("both configurations are listed", "fake-main" in ids and named_alias in ids, str(ids))
 
@@ -871,6 +878,9 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         rows = counted or usage_rows()
         total = sum(r["requests"] for r in rows)
         check("usage counts every request once", total == served, f"{total} counted, {served} served")
+        check("a nonexistent or reversed date range is refused (RX-829)",
+              call(port, "GET", "/launcher/api/usage?from=2026-02-30&to=2026-03-01")[0] == 400 and
+              call(port, "GET", "/launcher/api/usage?from=2026-03-02&to=2026-03-01")[0] == 400)
         by_key = {r["client"] for r in rows if r["config_id"] == named_id}
         check("...by configuration and client", {r["config_id"] for r in rows} == {key, named_id} and "check" in by_key and
               all(r["prompt_tokens"] > 0 and r["output_tokens"] > 0 for r in rows), str(sorted(by_key)))

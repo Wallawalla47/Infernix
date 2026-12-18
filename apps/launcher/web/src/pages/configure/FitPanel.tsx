@@ -261,6 +261,7 @@ export function FitCard({
   args,
   env,
   takesValue,
+  blocked = null,
   onSetArgs,
 }: {
   configId: string;
@@ -268,6 +269,8 @@ export function FitCard({
   args: string[];
   env: EnvVar[];
   takesValue: TakesValue;
+  /** Why the parameters on screen cannot be checked (text that cannot be read), or null. */
+  blocked?: string | null;
   onSetArgs: (args: string[]) => void;
 }) {
   const plan = usePlan();
@@ -281,7 +284,11 @@ export function FitCard({
     plan.mutate({ id: configId, ...body }, { onSuccess: (answer) => setChecked({ plan: answer, ...body }) });
   };
 
-  const stale = checked !== null && (!sameArgs(checked.args, args) || !sameEnv(checked.env, cleanEnv(env)));
+  // A check that failed, or one still running, leaves the earlier answer as an old one: it was made for the same
+  // parameters but not for the machine as it is now (a model loaded or unloaded since), so it is not offered as current.
+  const recheck = plan.isError || plan.isPending;
+  const changed = checked !== null && (!sameArgs(checked.args, args) || !sameEnv(checked.env, cleanEnv(env)));
+  const stale = checked !== null && (changed || recheck);
 
   // The vision tower takes VRAM the default context was sized without (a 27B's default context no
   // longer fits beside it), so turning it on checks at once and offers the context that fits.
@@ -335,12 +342,21 @@ export function FitCard({
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant={checked ? "outline" : "default"} disabled={plan.isPending} onClick={run}>
+          <Button
+            size="sm"
+            variant={checked ? "outline" : "default"}
+            disabled={plan.isPending || blocked !== null}
+            title={blocked !== null ? `The launch parameters cannot be read: ${blocked}` : undefined}
+            onClick={run}
+          >
             {plan.isPending ? <LoaderCircle className="animate-spin" /> : <Gauge />}
             {checked ? "Check again" : "Check fit"}
           </Button>
-          {stale && !plan.isPending ? (
+          {changed && !plan.isPending ? (
             <span className="text-xs text-warning">The parameters changed since this check.</span>
+          ) : null}
+          {!changed && plan.isError && !plan.isPending ? (
+            <span className="text-xs text-warning">The last check failed: the result below is from an earlier one.</span>
           ) : null}
         </div>
         {plan.isPending ? (

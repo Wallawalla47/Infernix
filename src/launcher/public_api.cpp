@@ -12,6 +12,17 @@
 #include <exception>
 
 namespace infernix::launcher {
+
+bool names_attached_model(const InstanceSnapshot& instance, const std::string_view name, const bool empty_matches) {
+    if (!is_attach_key(instance.model_key) ||
+        (instance.state != InstanceState::Ready && instance.state != InstanceState::Starting)) {
+        return false;
+    }
+    if (name.empty()) { return empty_matches; }
+    const std::optional<std::string> base = strip_claude_code(name);
+    return iequals(name, instance.alias) || (base && iequals(*base, instance.alias));
+}
+
 namespace {
 
 // The default output limit: --default-max-tokens, else infernix-serve's 8,192; at most the context.
@@ -328,7 +339,12 @@ void Launcher::handle_props(const Request& request, Response& response, ApiCall&
     const std::string name = request.get_param_value("model");
     std::optional<std::string> key;
     if (!name.empty()) {
-        key = resolve_model(name);
+        // The attached server's own id first, as requests resolve it (the library may hold a model of that alias too).
+        if (const InstanceSnapshot attached = supervisor_->snapshot(); names_attached_model(attached, name, false)) {
+            key = attached.model_key;
+        } else {
+            key = resolve_model(name);
+        }
         if (!key) {
             llamacpp_error(response, 400, "invalid_request_error", "model '" + name + "' not found");
             return;
@@ -609,13 +625,9 @@ std::optional<std::string> Launcher::route_request(const std::string& name, std:
     const Settings settings         = store_.settings();
     const InstanceSnapshot instance = supervisor_->snapshot();
     // An attached server (read-only, Launcher::attach_server) takes the requests that name its model or none.
-    if (is_attach_key(instance.model_key) &&
-        (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
-        const std::optional<std::string> base = strip_claude_code(name);
-        if (name.empty() || iequals(name, instance.alias) || (base && iequals(*base, instance.alias))) {
-            routed_by = "attached";
-            return instance.model_key;
-        }
+    if (names_attached_model(instance, name, true)) {
+        routed_by = "attached";
+        return instance.model_key;
     }
     // The loaded (or loading) model, else the default model.
     const auto loaded = [&]() -> std::optional<std::string> {

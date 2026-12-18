@@ -195,6 +195,24 @@ std::string batch_command_line(const std::vector<std::string>& argv) {
     return out;
 }
 
+std::string runnable_command_line(const std::vector<std::pair<std::string, std::string>>& env,
+                                  const std::vector<std::string>& argv) {
+    std::string out;
+    for (const auto& [name, value] : env) {
+#ifdef _WIN32
+        out += "set \"" + name + "=" + value + "\" && ";
+#else
+        out += name + "=" + shell_quote(value) + " ";
+#endif
+    }
+#ifdef _WIN32
+    out += batch_command_line(argv);
+#else
+    out += command_line_for_display(argv);
+#endif
+    return out;
+}
+
 std::string windows_quoted(std::string_view arg) {
     std::string out = "\"";
     std::size_t backslashes = 0;

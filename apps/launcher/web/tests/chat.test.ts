@@ -11,12 +11,15 @@ import {
   chatBytes,
   chatEntry,
   createDraft,
+  editAndResend,
   imageSupport,
+  jsonTextBytes,
   openChat,
   regenerate,
   reloadChat,
   removeChat,
   renameChat,
+  setChatModel,
   setChatSettings,
   sendMessage,
   sseData,
@@ -57,6 +60,8 @@ export async function run(): Promise<string[]> {
   let renames = 0;
   // Failures and delays a test switches on: GET/DELETE/PUT answering 500, and the delay of each rename's answer.
   const failing = { get: false, delete: false, put: 0 };
+  // Milliseconds a GET or a PUT of a chat takes to answer (a read or a save still in flight while the page acts).
+  const slow = { get: 0, put: 0 };
   const renameDelays: number[] = [];
   let renamesInFlight = 0;
   let maxRenamesInFlight = 0;
@@ -90,11 +95,15 @@ export async function run(): Promise<string[]> {
       return answer;
     }
     if (method === "GET") {
+      const snapshot = stored ? JSON.stringify(stored) : null; // what was stored when the read began
+      if (slow.get > 0) await sleep(slow.get);
+      if (snapshot !== null && !failing.get) return json(JSON.parse(snapshot));
       if (failing.get) return json({ error: { message: "unavailable" } }, 503);
       return stored ? json(stored) : json({ error: { message: "no chat", code: "not_found" } }, 404);
     }
     if (method === "PUT") {
       puts += 1;
+      if (slow.put > 0) await sleep(slow.put);
       if (failing.put > 0) {
         failing.put -= 1;
         return json({ error: { message: "disk full" } }, 500);
@@ -284,6 +293,74 @@ export async function run(): Promise<string[]> {
     await until(() => chatEntry(id)?.reply === null);
     await sleep(60);
     check(lastMessage(id)?.content === "answer two" && db.get(id)?.messages.at(-1)?.content === "answer two", "a regeneration that completes replaces the earlier reply");
+  }
+
+  // RX-725: an edit that gets no reply keeps the turns after it (page and store); one that gets a reply replaces them.
+  {
+    const id = createDraft();
+    script = () => sse([delta("a1"), finish, done]);
+    await converse(id, "q1");
+    script = () => sse([delta("a2"), finish, done]);
+    await converse(id, "q2");
+    const first = chatEntry(id)?.chat.messages[0].id ?? "";
+    script = () => json({ error: { message: "unavailable" } }, 503);
+    editAndResend(qc, id, first, "q1 edited");
+    await until(() => chatEntry(id)?.reply === null);
+    await sleep(80);
+    const page = chatEntry(id)?.chat.messages.map((message) => message.content).join("|");
+    const kept = db.get(id)?.messages.map((message) => message.content).join("|");
+    check(page === "q1|a1|q2|a2", `an edit refused with a 503 leaves the chat as it was (page ${page})`);
+    check(kept === "q1|a1|q2|a2", `...and the stored chat too (store ${kept})`);
+    script = () => sse([delta("new"), finish, done]);
+    editAndResend(qc, id, first, "q1 edited");
+    await until(() => chatEntry(id)?.reply === null);
+    await sleep(80);
+    const after = db.get(id)?.messages.map((message) => message.content).join("|");
+    check(after === "q1 edited|new", `an edit that is answered replaces the turns after it (store ${after})`);
+  }
+
+  // RX-726: the size is counted in the bytes of the stored JSON, not in characters.
+  {
+    const cjk = "字".repeat(1000);
+    const message = { content: cjk, reasoning: null, images: [] } as unknown as Parameters<typeof chatBytes>[0][number];
+    check(chatBytes([message]) >= 1024 + 3000, "CJK text counts 3 bytes a character");
+    check(jsonTextBytes("a\n\"\\") === 1 + 2 + 2 + 2 && jsonTextBytes("\u{1F600}") === 4 && jsonTextBytes("é") === 2, "escapes and astral characters are counted as the store writes them");
+  }
+
+  // RX-728: an edit made while the stored chat is being read is not replaced by it.
+  {
+    const id = createDraft();
+    script = () => sse([delta("x"), finish, done]);
+    await converse(id, "to reload");
+    slow.get = 100;
+    const reloading = reloadChat(qc, id);
+    await sleep(30);
+    setChatSettings(qc, id, { system_prompt: "typed during the reload" });
+    await reloading;
+    slow.get = 0;
+    check(
+      (chatEntry(id)?.chat as { system_prompt?: string } | undefined)?.system_prompt === "typed during the reload",
+      "a reload does not replace an edit made while it read the stored chat",
+    );
+    await sleep(900); // the edit's own save
+  }
+
+  // RX-729: a chat whose delete failed comes back with the revision a save in flight made.
+  {
+    const id = createDraft();
+    script = () => sse([delta("x"), finish, done]);
+    await converse(id, "to delete");
+    slow.put = 100;
+    setChatModel(qc, id, "m1");
+    await sleep(20);
+    failing.delete = true;
+    await removeChat(qc, id);
+    failing.delete = false;
+    slow.put = 0;
+    check(chatEntry(id)?.chat.revision === db.get(id)?.revision, `the restored chat has the stored revision (page ${chatEntry(id)?.chat.revision}, store ${db.get(id)?.revision})`);
+    setChatModel(qc, id, "m2");
+    await sleep(100);
+    check((db.get(id) as { model?: string | null } | undefined)?.model === "m2", "...so its next save is not refused as stale");
   }
 
   // DR-347: finish_reason "length" is kept with the reply (live and stored) and is no error; a cut stream has none.

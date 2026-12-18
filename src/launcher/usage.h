@@ -38,6 +38,8 @@ struct UsageSample {
 // The calendar day `days` after (or before, when negative) a "YYYY-MM-DD" day: calendar arithmetic, so a range of days
 // keeps its length across a daylight-saving change. Throws std::invalid_argument for a day of another form.
 [[nodiscard]] std::string add_days(const std::string& day, int days);
+// True for a real Gregorian calendar date written "YYYY-MM-DD" (not 2026-02-30 or 2026-13-01).
+[[nodiscard]] bool is_valid_day(const std::string& day);
 
 class UsageBook {
 public:
@@ -51,6 +53,9 @@ public:
     [[nodiscard]] Json rows(const std::string& from, const std::string& to) const;
     // Writes the file now when anything changed.
     void flush();
+    // Writes the file when something changed and the last write was at least `interval_ms` ago: the launcher's
+    // housekeeping thread calls it, so totals do not wait for later traffic to be saved.
+    void flush_if_due(std::int64_t interval_ms = 30000);
 
 private:
     struct Totals {

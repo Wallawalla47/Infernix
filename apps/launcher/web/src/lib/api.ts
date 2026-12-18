@@ -188,7 +188,8 @@ export const api = {
 
   modelUpdates: () => request<ModelUpdates>("GET", "updates"),
   checkModelUpdates: () => request<ModelUpdates>("POST", "updates/check"),
-  applyModelUpdate: (jobId: string) => request<DownloadJob>("POST", `updates/${enc(jobId)}/apply`),
+  applyModelUpdate: (jobId: string, latestRevision: string) =>
+    request<DownloadJob>("POST", `updates/${enc(jobId)}/apply`, { latest_revision: latestRevision }),
   infernixRelease: () => request<InfernixRelease>("GET", "infernix/release"),
   downloadInfernixUpdate: () => request<InfernixRelease>("POST", "infernix/update"),
   installInfernixUpdate: () => request<InfernixRelease>("POST", "infernix/install"),

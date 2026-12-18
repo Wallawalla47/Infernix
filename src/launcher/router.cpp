@@ -189,7 +189,9 @@ void Router::release(std::uint32_t instance) {
         if (const auto found = leases_.find(instance); found != leases_.end() && --found->second <= 0) {
             leases_.erase(found);
         }
-        touch_locked();
+        // Only the end of a request on the loaded instance is activity of the loaded model: a response of a stopped one
+        // that finishes later must not restart the replacement's idle clock.
+        if (instance == ready_instance_) { touch_locked(); }
     }
     cv_.notify_all();
     announce(hooks_.changed);
@@ -225,6 +227,9 @@ bool Router::queue_load(const std::string& key, bool force, std::optional<std::u
     {
         std::lock_guard lock(mutex_);
         if (stopping_ || (ended && *ended <= unloaded_through_)) { return false; }
+        // An unload asked for while a load was in progress ends the instance that load starts, whose number is not
+        // known until it returns: the only instance that can end now is that one (run() marks it when it returns).
+        if (ended && unload_during_load_ && !loading_key_.empty()) { return false; }
         holds_.erase(key);
         if (epochs_.empty() && !unload_requested_ && ready_key_ == key) { return true; }
         // A forced load of the model already queued (or loading) is that epoch's own: its waiters keep waiting for it
@@ -235,7 +240,10 @@ bool Router::queue_load(const std::string& key, bool force, std::optional<std::u
             if (same != epochs_.end()) { epoch = *same; }
         }
         if (!epoch) {
-            epoch = !epochs_.empty() && epochs_.back()->key == key ? epochs_.back() : push_epoch_locked(key);
+            // The watchdog's restart of an instance that ended before its own load returned: the epoch loading it ends
+            // with that instance's failure, so the restart gets an epoch of its own to survive it.
+            const bool loading_back = ended && !epochs_.empty() && loading_key_ == key && epochs_.back() == epochs_.front();
+            epoch = !epochs_.empty() && epochs_.back()->key == key && !loading_back ? epochs_.back() : push_epoch_locked(key);
         }
         epoch->forced    = epoch->forced || force;
         epoch->requested = true;
@@ -274,6 +282,7 @@ bool Router::unload_locked() {
     // A load in progress ends now rather than once it is ready (up to the load timeout).
     const bool cancel = !loading_key_.empty() && !load_cancelled_;
     load_cancelled_   = load_cancelled_ || !loading_key_.empty();
+    unload_during_load_ = unload_during_load_ || !loading_key_.empty();
     return cancel;
 }
 
@@ -458,6 +467,7 @@ void Router::run() {
         const std::string key = front->key;
         loading_key_          = key;
         load_cancelled_       = false;
+        unload_during_load_   = false;
         // The model that runs now, kept to be handed back when the load is refused before stopping it.
         const std::string previous_key          = ready_key_;
         const int previous_port                 = ready_port_;
@@ -473,14 +483,22 @@ void Router::run() {
         lock.lock();
         loading_key_.clear();
         load_cancelled_ = false;
+        // An unload asked for during the load stops the instance it returns next: that instance is unloaded, whatever
+        // ends it (a restart is refused for it), also when it never gets published as ready.
+        if (unload_during_load_ && loaded.instance != 0) { unloaded_through_ = std::max(unloaded_through_, loaded.instance); }
+        unload_during_load_ = false;
         if (!loaded.error && loaded.instance <= last_ended_) {
             loaded.error = "infernix-serve stopped as soon as it became ready (see the console)";
         }
         if (loaded.error) {
             front->failed = true;
             front->error  = *loaded.error;
-            // A cancelled load is no failure of the model: its next request loads it at once.
-            if (!loaded.cancelled) { holds_[key] = {Clock::now() + kFailedLoadHold, *loaded.error}; }
+            // A cancelled load is no failure of the model: its next request loads it at once. Nor is it held off when a
+            // restart of it is already queued (the watchdog's, for an instance that ended before this load returned).
+            const bool retry_queued = std::any_of(epochs_.begin(), epochs_.end(), [&](const std::shared_ptr<Epoch>& other) {
+                return other != front && other->key == key && other->requested && !other->failed;
+            });
+            if (!loaded.cancelled && !retry_queued) { holds_[key] = {Clock::now() + kFailedLoadHold, *loaded.error}; }
             if (!epochs_.empty() && epochs_.front() == front) { epochs_.pop_front(); }
             // Refused before the running server was stopped: it still serves, unless it ended meanwhile or an unload
             // was asked for (which stops it next).

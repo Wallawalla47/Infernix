@@ -341,6 +341,9 @@ export interface ChatReply {
   live: LiveStats;
   /** The replies this one regenerates: stored until the new reply completes, and restored if it fails with nothing. */
   previous: readonly ChatMessage[];
+  /** An edited message's earlier text, or null (the turn is a new one). Stored and restored with `previous`, so an edit
+   * that gets no reply leaves the chat as it was. */
+  superseded: { message: ChatMessage; title: string } | null;
 }
 
 export interface ChatEntry {
@@ -704,7 +707,15 @@ export function retryOpen(id: string): Promise<void> {
 // Saving
 
 const saveTimers = new Map<string, number>();
+/** Counts the edits the user made to a chat on this page (a changed setting, a turn sent), so that a reload of the
+ * stored chat can tell whether it would drop one made after it was asked for. */
+const editGeneration = new Map<string, number>();
+function noteEdit(id: string): void {
+  editGeneration.set(id, (editGeneration.get(id) ?? 0) + 1);
+}
 const saving = new Map<string, { again: boolean; done: Promise<void> }>();
+/** The page's copy of a chat being deleted, kept up to date with a save that finishes meanwhile (removeChat). */
+const pendingDeletes = new Map<string, ChatEntry>();
 /** Chats whose stored copy changed elsewhere (another tab or browser saved since this page read it): this page's
  * copy is not saved until it is reloaded, since a whole-chat save would replace the newer one. */
 const stale = new Set<string>();
@@ -728,6 +739,8 @@ function warnStale(qc: QueryClient, id: string): void {
 export async function reloadChat(qc: QueryClient, id: string): Promise<void> {
   stopReply(id);
   await saving.get(id)?.done;
+  // An edit made while the stored chat is read or the saves finish is newer than what was asked to be dropped.
+  const generation = editGeneration.get(id) ?? 0;
   let raw: Chat;
   try {
     raw = await api.chat(id);
@@ -737,6 +750,10 @@ export async function reloadChat(qc: QueryClient, id: string): Promise<void> {
   }
   cancelSaveTimer(id);
   await saving.get(id)?.done;
+  if ((editGeneration.get(id) ?? 0) !== generation) {
+    toast.error("The chat was edited while the saved one was loaded, so this copy is kept.");
+    return;
+  }
   stale.delete(id);
   failedSaves.delete(id);
   putEntry({ chat: normalizeChat(raw, id), saved: true, reply: null });
@@ -756,9 +773,12 @@ function cancelSaveTimer(id: string): void {
 function storedChat(entry: ChatEntry): Chat {
   if (entry.reply === null) return entry.chat;
   const streamingId = entry.reply.message_id;
-  const kept = entry.chat.messages.filter((message) => message.id !== streamingId);
-  // A regenerated reply replaces the old one only once it is complete: the old one stays stored meanwhile.
-  return { ...entry.chat, messages: [...kept, ...entry.reply.previous] };
+  const { superseded } = entry.reply;
+  const kept = entry.chat.messages
+    .filter((message) => message.id !== streamingId)
+    .map((message) => (superseded !== null && message.id === superseded.message.id ? superseded.message : message));
+  // A regenerated reply (or an edited turn) replaces the old one only once it is complete: the old one stays stored meanwhile.
+  return { ...entry.chat, title: superseded?.title ?? entry.chat.title, messages: [...kept, ...entry.reply.previous] };
 }
 
 function upsertSummary(qc: QueryClient, summary: ChatSummary): void {
@@ -792,8 +812,16 @@ function persist(qc: QueryClient, id: string): Promise<void> {
         if (!entry || (!entry.saved && entry.chat.messages.length === 0)) break;
         const chat = { ...storedChat(entry), updated_at: Date.now() };
         const answer = await api.saveChat(chat);
-        // Deleted meanwhile: removeChat deletes it once this save is done.
-        if (!store.entries[id]) break;
+        // Deleted meanwhile: removeChat deletes it once this save is done. If that delete fails the page's copy comes
+        // back, and it must be the one this save made (its revision), or its next save would be refused as stale.
+        if (!store.entries[id]) {
+          const removing = pendingDeletes.get(id);
+          if (removing) {
+            const stored = isSummary(answer) ? answer.revision : chat.revision;
+            pendingDeletes.set(id, { ...removing, saved: true, chat: { ...removing.chat, updated_at: chat.updated_at, revision: stored } });
+          }
+          break;
+        }
         failedSaves.delete(id);
         // The save made the stored chat one revision on: the next save is made from that one.
         const revision = isSummary(answer) ? answer.revision : chat.revision;
@@ -841,6 +869,7 @@ function updateChat(qc: QueryClient, id: string, change: (chat: Chat) => Chat, w
   if (!entry) return;
   const chat = change(entry.chat);
   if (chat === entry.chat) return;
+  noteEdit(id);
   putEntry({ ...entry, chat });
   if (chat.model !== entry.chat.model || chat.options !== entry.chat.options) rememberDefaults(chat);
   if (entry.saved) upsertSummary(qc, summaryOf({ ...storedChat({ ...entry, chat }), updated_at: Date.now() }));
@@ -929,12 +958,15 @@ export async function removeChat(qc: QueryClient, id: string): Promise<void> {
   stopReply(id);
   const hadPendingSave = saveTimers.has(id) || failedSaves.has(id);
   cancelSaveTimer(id);
-  const entry = store.entries[id];
+  const original = store.entries[id];
+  if (original) pendingDeletes.set(id, original);
   dropEntry(id);
   clearFailure(id);
   qc.setQueryData<ChatSummary[]>(CHATS_KEY, (list) => list?.filter((item) => item.id !== id));
   // A save still running would store it again after the delete.
   await saving.get(id)?.done;
+  const entry = pendingDeletes.get(id);
+  pendingDeletes.delete(id);
   if (entry && !entry.saved && entry.chat.messages.length === 0) return;
   try {
     await api.deleteChat(id);
@@ -970,11 +1002,28 @@ export function stopReply(id: string): void {
   controllers.get(id)?.abort();
 }
 
+/** The bytes a text takes in the store's JSON (UTF-8, with the escapes of quotes, backslashes and control characters). */
+export function jsonTextBytes(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x20) bytes += unit === 8 || unit === 9 || unit === 10 || unit === 12 || unit === 13 ? 2 : 6;
+    else if (unit === 0x22 || unit === 0x5c) bytes += 2;
+    else if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4; // a surrogate pair is one 4-byte character
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
 /** The size the launcher's chat store counts for a chat (its JSON; the data: URLs of the images dominate it). */
 export function chatBytes(messages: readonly ChatMessage[]): number {
   let total = 0;
   for (const message of messages) {
-    total += 1024 + message.content.length + (message.reasoning?.length ?? 0);
+    total += 1024 + jsonTextBytes(message.content) + (message.reasoning === null ? 0 : jsonTextBytes(message.reasoning));
     for (const image of message.images) total += image.length;
   }
   return total;
@@ -1032,7 +1081,14 @@ export function editAndResend(qc: QueryClient, id: string, messageId: string, te
     firstUser?.id === messageId && chat.title === autoTitle(old.content, old.images.length)
       ? autoTitle(text, old.images.length)
       : chat.title;
-  startReply(qc, { ...chat, title, messages: [...chat.messages.slice(0, index), { ...old, content: text, t: Date.now() }] });
+  // The turns after it stay stored (and come back) until the edited turn has a reply: a refusal or an empty answer
+  // must not cost the conversation that followed.
+  startReply(
+    qc,
+    { ...chat, title, messages: [...chat.messages.slice(0, index), { ...old, content: text, t: Date.now() }] },
+    chat.messages.slice(index + 1),
+    { message: old, title: chat.title },
+  );
 }
 
 type RequestContent = string | ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[];
@@ -1076,9 +1132,15 @@ function requestBody(chat: Chat, history: readonly ChatMessage[], model: string 
 
 /** Adds an empty assistant message to `chat` (the entry's new content), saves the user's turn and
  * streams the reply into it. */
-function startReply(qc: QueryClient, chat: Chat, previous: readonly ChatMessage[] = []): void {
+function startReply(
+  qc: QueryClient,
+  chat: Chat,
+  previous: readonly ChatMessage[] = [],
+  superseded: ChatReply["superseded"] = null,
+): void {
   const entry = store.entries[chat.id];
   if (!entry || entry.reply) return;
+  noteEdit(chat.id);
   const library = qc.getQueryData<Library>(["library"]);
   const history = chat.messages;
   const assistant: ChatMessage = {
@@ -1096,11 +1158,11 @@ function startReply(qc: QueryClient, chat: Chat, previous: readonly ChatMessage[
   putEntry({
     ...entry,
     chat: { ...chat, messages: [...history, assistant] },
-    reply: { message_id: assistant.id, live: tracker.live(), previous },
+    reply: { message_id: assistant.id, live: tracker.live(), previous, superseded },
   });
   rememberDefaults(chat);
-  // A regeneration changes nothing stored until its reply ends (the old reply stays stored meanwhile).
-  if (previous.length === 0) void persist(qc, chat.id);
+  // A regeneration or an edit changes nothing stored until its reply ends (the old turns stay stored meanwhile).
+  if (previous.length === 0 && superseded === null) void persist(qc, chat.id);
   void streamReply(qc, chat.id, assistant.id, tracker, requestBody(chat, history, requestModel(library, chat.model)));
 }
 
@@ -1194,14 +1256,11 @@ async function streamReply(
   const library = qc.getQueryData<Library>(["library"]);
   patchEntry(chatId, (entry) => {
     if (entry.reply?.message_id !== messageId) return entry;
-    // A regeneration that got nothing back leaves the earlier reply in place (and says why).
-    if (error !== null && tracker.empty && entry.reply.previous.length > 0) {
-      if (!controller.signal.aborted) toast.error(`The reply was not regenerated: ${error}`);
-      return {
-        ...entry,
-        reply: null,
-        chat: { ...entry.chat, messages: [...entry.chat.messages.filter((message) => message.id !== messageId), ...entry.reply.previous] },
-      };
+    // A regeneration or an edit that got nothing back leaves the earlier reply (or turns) in place (and says why).
+    const { superseded } = entry.reply;
+    if (error !== null && tracker.empty && (entry.reply.previous.length > 0 || superseded !== null)) {
+      if (!controller.signal.aborted) toast.error(`${superseded !== null ? "The edited message was not answered" : "The reply was not regenerated"}: ${error}`);
+      return { ...entry, reply: null, chat: storedChat(entry) };
     }
     const chosen = entry.chat.messages.find((message) => message.id === messageId)?.model ?? null;
     return {

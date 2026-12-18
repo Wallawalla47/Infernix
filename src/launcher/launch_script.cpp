@@ -80,7 +80,9 @@ std::string_view without_bom(std::string_view text) {
 // %NAME% from the variables the script set; %% a literal percent sign; %~dp0 (the script's folder)
 // dropped, leaving a path relative to it (`relative` says so); anything else left as written. One
 // pass: what a variable or %% yields is not expanded again.
-std::string expand_cmd(std::string_view line, const std::map<std::string, std::string>& vars, bool& relative) {
+// A variable whose value was built from %~dp0 (`relative_vars`, lower-case names) carries that provenance to what uses it.
+std::string expand_cmd(std::string_view line, const std::map<std::string, std::string>& vars,
+                       const std::set<std::string>& relative_vars, bool& relative) {
     std::string out;
     for (std::size_t i = 0; i < line.size(); ++i) {
         if (line[i] != '%') {
@@ -105,12 +107,53 @@ std::string expand_cmd(std::string_view line, const std::map<std::string, std::s
         const std::string name = lower(line.substr(i + 1, end - i - 1));
         if (const auto it = vars.find(name); it != vars.end()) {
             out += it->second;
+            if (relative_vars.contains(name)) { relative = true; }
             i = end;
         } else {
             out.push_back('%');
         }
     }
     return out;
+}
+
+// The parts of a batch line between its unquoted, unescaped command separators (& && | ||), as written (cmd's quoting:
+// every " toggles, and a ^ outside quotes escapes the next character).
+std::vector<std::string> split_cmd_segments(std::string_view line) {
+    std::vector<std::string> parts;
+    std::string current;
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '"') {
+            quoted = !quoted;
+        } else if (!quoted && c == '^' && i + 1 < line.size()) {
+            current.push_back(c);
+            current.push_back(line[++i]);
+            continue;
+        } else if (!quoted && (c == '&' || c == '|')) {
+            parts.push_back(std::move(current));
+            current.clear();
+            continue;
+        }
+        current.push_back(c);
+    }
+    parts.push_back(std::move(current));
+    return parts;
+}
+
+// Whether a batch line (trailing blanks removed) ends in a line continuation: a ^ outside quotes that escapes nothing
+// else, so a pair of carets (a literal caret) does not continue the line.
+bool cmd_continues(std::string_view line) {
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '"') {
+            quoted = !quoted;
+        } else if (!quoted && line[i] == '^') {
+            if (i + 1 == line.size()) { return true; }
+            ++i;
+        }
+    }
+    return false;
 }
 
 // cmd's pass first: a ^ outside cmd's quotes, which every " toggles, escapes the next character, and
@@ -533,7 +576,7 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
     for (std::string line : split_lines(text)) {
         if (cmd) {
             while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) { line.pop_back(); }
-            if (!line.empty() && line.back() == '^') {
+            if (cmd_continues(pending + line)) {
                 line.pop_back();
                 pending += line;
                 continue;
@@ -557,7 +600,13 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
     std::vector<ScriptCommand> commands;
     EnvVars env;                              // batch: the environment
     std::map<std::string, std::string> vars; // batch: the same, by lower-case name
-    std::vector<std::pair<EnvVars, std::map<std::string, std::string>>> scopes; // batch: setlocal
+    std::set<std::string> relative_vars;     // batch: the variables whose value starts at the script's folder (%~dp0)
+    struct Scope {
+        EnvVars env;
+        std::map<std::string, std::string> vars;
+        std::set<std::string> relative_vars;
+    };
+    std::vector<Scope> scopes; // batch: setlocal
     ShState sh;
     for (const std::string& raw : lines) {
         std::string line = trim(raw);
@@ -570,38 +619,54 @@ std::vector<ScriptCommand> parse_launch_script(std::string_view text, ScriptShel
             }
             // Variables set after setlocal are gone after endlocal.
             if (lowered == "setlocal" || lowered.starts_with("setlocal ")) {
-                scopes.emplace_back(env, vars);
+                scopes.push_back({env, vars, relative_vars});
                 continue;
             }
             if (lowered == "endlocal" || lowered.starts_with("endlocal ")) {
                 if (!scopes.empty()) {
-                    env  = std::move(scopes.back().first);
-                    vars = std::move(scopes.back().second);
+                    env           = std::move(scopes.back().env);
+                    vars          = std::move(scopes.back().vars);
+                    relative_vars = std::move(scopes.back().relative_vars);
                     scopes.pop_back();
                 }
                 continue;
             }
-            bool relative = false;
-            if (lowered.starts_with("set ") && !lowered.starts_with("set /")) {
-                std::string body = trim(std::string_view(line).substr(4));
-                if (body.size() >= 2 && body.front() == '"' && body.back() == '"') { body = body.substr(1, body.size() - 2); }
-                const std::size_t equals = body.find('=');
-                if (equals != std::string::npos && equals > 0) {
-                    const std::string name = body.substr(0, equals);
-                    vars[lower(name)]      = expand_cmd(body.substr(equals + 1), vars, relative);
-                    set_env(env, name, vars[lower(name)], true);
+            // cmd expands %VAR% once per line, before it runs any of the line's commands: a SET chained with
+            // `&`, `&&` or `|` changes the variables only for the next line. Each command of the line is handled
+            // on its own text (a SET's value ends at its separator).
+            const std::map<std::string, std::string> line_vars = vars;
+            const std::set<std::string> line_relative          = relative_vars;
+            for (std::string segment : split_cmd_segments(line)) {
+                segment = trim(segment);
+                while (segment.starts_with("@")) { segment.erase(0, 1); }
+                const std::string segment_lowered = lower(segment);
+                bool relative                     = false;
+                if (segment_lowered.starts_with("set ") && !segment_lowered.starts_with("set /")) {
+                    std::string body = trim(std::string_view(segment).substr(4));
+                    if (body.size() >= 2 && body.front() == '"' && body.back() == '"') { body = body.substr(1, body.size() - 2); }
+                    const std::size_t equals = body.find('=');
+                    if (equals != std::string::npos && equals > 0) {
+                        const std::string name = body.substr(0, equals);
+                        vars[lower(name)]      = expand_cmd(body.substr(equals + 1), line_vars, line_relative, relative);
+                        if (relative) {
+                            relative_vars.insert(lower(name));
+                        } else {
+                            relative_vars.erase(lower(name));
+                        }
+                        set_env(env, name, vars[lower(name)], true);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            line = expand_cmd(line, vars, relative);
-            for (const std::vector<std::string>& words : split_commands(tokenize_cmd(line))) {
-                const std::size_t at = cmd_command_position(words, server_name);
-                if (at == std::string::npos) { continue; }
-                ScriptCommand command =
-                    make_command(words[at], std::vector<std::string>(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end()),
-                                 env, takes_value);
-                command.script_relative = relative;
-                commands.push_back(std::move(command));
+                segment = expand_cmd(segment, line_vars, line_relative, relative);
+                for (const std::vector<std::string>& words : split_commands(tokenize_cmd(segment))) {
+                    const std::size_t at = cmd_command_position(words, server_name);
+                    if (at == std::string::npos) { continue; }
+                    ScriptCommand command = make_command(
+                        words[at], std::vector<std::string>(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end()),
+                        env, takes_value);
+                    command.script_relative = relative;
+                    commands.push_back(std::move(command));
+                }
             }
             continue;
         }

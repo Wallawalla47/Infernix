@@ -478,10 +478,23 @@ Json Downloads::plan(const Json& request, bool estimate_only) {
             // An update of a file that is already what the revision lists (a previewed update that has since been
             // installed): not fetched again.
             const std::optional<Json> known = installed_record(repo, job->target_dir, path);
-            const bool same =
+            bool same =
                 known && json_or<std::uint64_t>(*known, "bytes", 0) == it->size &&
                 ((it->sha256 && known->value("sha256", Json(nullptr)) == Json(*it->sha256)) ||
                  (!it->sha256 && it->git_blob && known->value("git_blob", Json(nullptr)) == Json(*it->git_blob)));
+            // The record says what was installed then: the bytes there now (damage of the same length, a file
+            // restored by hand) are checked before they stand in for the update. A preview does not hash; it
+            // lists the file as unverified, as a plain download's same-size files are.
+            if (same && (it->sha256 || it->git_blob) && (!hooks_.verify || hooks_.verify())) {
+                if (estimate_only) {
+                    unverified += it->size;
+                } else {
+                    const std::atomic<bool> never{false};
+                    const std::optional<std::string> digest =
+                        it->sha256 ? sha256_file(final_path, nullptr, never) : git_blob_id_file(final_path, never);
+                    same = digest && *digest == (it->sha256 ? *it->sha256 : *it->git_blob);
+                }
+            }
             if (same) {
                 up_to_date.push_back(path);
                 continue;
@@ -1030,6 +1043,15 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
     std::mutex save_mutex; // one record write at a time
     auto last_meta_save = std::chrono::steady_clock::now();
     const auto save_meta = [&](bool force) {
+        // One record at a time, from snapshot to publication: a snapshot taken earlier must not be written after a later
+        // one (an interruption before the next save would then forget finished chunks). A periodic save that finds
+        // another in progress leaves it to that one.
+        std::unique_lock save(save_mutex, std::defer_lock);
+        if (force) {
+            save.lock();
+        } else if (!save.try_lock()) {
+            return;
+        }
         Json indices = Json::array();
         {
             std::lock_guard lock(meta_mutex);
@@ -1041,8 +1063,7 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
             }
         }
         // The record names only chunks already on the disk: after a power cut it must not call
-        // the zeros of a preallocated file done. (An older record written last names fewer.)
-        std::lock_guard save(save_mutex);
+        // the zeros of a preallocated file done.
         if (!out.flush()) { return; }
         try {
             write_file_atomic(meta_path, Json{{"size", size}, {"chunk", kChunkBytes}, {"revision", job.revision},
