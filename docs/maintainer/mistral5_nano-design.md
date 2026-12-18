@@ -1129,7 +1129,9 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
       int64 alone does not suffice. `MXFP4_INT64_ROW_SPREAD = 26` and `MXFP4_MAX_ROW_SPREAD = 90`
       (`tools/artifact/codecs/mxfp4_expert.py`); the converter refuses only spreads above 90. A kernel with other x
       limbs must re-derive both.
-    - **WS3 decision (open):** how rows above 26 reach int128 sums, exactly and fast. Options: (1) int128 for every
+    - **WS3 decision (built as option (2) on 2026-12-18; the bench below measured the int128 sums 3.0-5.2 % slower
+      than int64, one run each, which is the per-row cost option (1) would add everywhere):**
+      how rows above 26 reach int128 sums, exactly and fast. Options: (1) int128 for every
       row, as the block-FP8 route accumulates; (2) per row, chosen in the kernel from the row's scale words (the
       all-blocks range is a safe selector, but it may flag more rows than the live range does); (3) per expert,
       flagged at conversion. The op bench measures (1) against (2) on layer 5, whose expert 74 is the test case.
