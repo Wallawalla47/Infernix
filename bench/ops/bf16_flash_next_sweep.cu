@@ -1,6 +1,6 @@
 // Tile sweep for the Qwen3.8-Flash-Next BF16 linear problems of the bit-exact (recipe A) artifact: the
 // dense projections NVIDIA stores in BF16 (Dense8 re-stores them in Q8) and the two BF16 groups both
-// recipes share; and Qwen4-35B-A3B's bit-exact artifact's BF16 projections (labels q35*).
+// recipes share; Qwen4-35B-A3B's bit-exact artifact's BF16 projections (labels q35*); and Mistral 5's (labels m5*).
 //
 // Decode widths (T = 1..8, the column-invariant skinny GEMV of the runtime-shape fallback): each shape's
 // time against its DRAM floor (weight bytes at --dram-gbps), so a shape whose skinny route is far from
@@ -175,6 +175,8 @@ constexpr Shape kShapes[] = {
     {"q35shgu", 1024, 2048, 4096},     // shared expert gate and up
     {"q35shdown", 2048, 512, 4096},    // shared expert down
     {"q35ple", 10240, 2048, 4096},     // per-layer embedding key and value
+    // Mistral 5 (H 3,072; prompt chunks of 4,096 columns).
+    {"m5gdpgate", 96, 3072, 4096},     // GDP decay and beta rows (gdp_gating's input)
 };
 
 const std::vector<int> kDefaultTs{9,   12,  16,  24,   32,   48,   64,   96,   100,  128, 192,

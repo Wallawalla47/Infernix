@@ -166,3 +166,15 @@ Measured with that sweep (RTX 5090, cold-L2 CUDA graphs, median of 7): `[13952,2
 45.5 us at T = 9, 5,473 -> 347 us at T = 1,024, 21,491 -> 1,229 us at T = 4,096 (17.5x), 85,492 ->
 4,836 us at T = 16,384; `[96,2560]` 222-443 us -> 6.8-36 us from T = 9 to 8,192 (the fallback's
 32x32 tiles leave most SMs idle at N = 96).
+
+## 7. BF16 text problems of Mistral 5
+
+The GDP decay and beta rows `[96,3072]` (`w_decay` then `w_beta`, BF16 in every weight set; the
+input of `gdp_gating`) are one registered problem. T <= 8 keeps the runtime-shape route's
+column-invariant skinny GEMV, so the problem keeps its `A16ColumnInvariant` route. Larger T routes
+per token interval to the fastest schedule of the same sweep (`--shape m5gdpgate`, within 2 % at
+each measured T).
+
+Measured 2026-12-18 (RTX 5090, cold-L2 CUDA graphs): from T = 9 to 256, 72-268 us -> 8.8 us
+(`sliced_r32t16w4`); from T = 384 to 4,096, 267-282 us -> 10.9-25.7 us. The skinny GEMV takes
+6.8-11 us at T = 1-8.

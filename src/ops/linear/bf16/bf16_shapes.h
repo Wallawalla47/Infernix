@@ -19,6 +19,8 @@ namespace infernix::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n256_k8192(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n8192_k256(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n96_k2560(std::int32_t tokens);
+// Mistral 5's GDP decay and beta rows (shapes/n96_k3072.cu).
+[[nodiscard]] Bf16Launch select_bf16_n96_k3072(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1664_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n256_k5120(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1152_k1536(std::int32_t tokens);

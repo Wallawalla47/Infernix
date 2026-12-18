@@ -968,6 +968,12 @@ the code before it the cases fail (an unregistered profile).
   (`n96_k2560`), not a `gdn_gating_proj` profile.
   - That family pairs one β row with each decay row in every schedule.
   - In-place evaluation removes the fused epilogue's only gain at decode.
+  - **Built:** `n96_k3072` ([linear tuning §7](linear-tuning.md#7-bf16-text-problems-of-mistral-5)). It takes
+    8.8 µs from T = 9 to 256, against the fallback's 72-268 µs, and 10.9-27.3 µs from T = 384 to 4,096. T ≤ 8 keeps
+    the column-invariant skinny GEMV (6.8-11 µs).
+  - `infernix_linear_bf16_a16_test` compares it with the FP64 oracle at every T up to 4,100, the selector's seams
+    included. That test also passes on the fallback, so the registration's own evidence is the sweep: the
+    registered route is within 0.88-1.06 of the best candidate at every measured T.
 - **Checks.** `infernix_gated_delta_product_test` checks `gdp_gating` against FP64 gates under `gdn_gating`'s
   criterion (1e-7 absolute, 2.2e-7 relative).
   - It covers C = 1-257 plus strong decay, weak decay and unit β, at both column strides (the projection's 96, and
@@ -1687,7 +1693,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | Op | Shape | Calls a token | Default kernel → tuned entry | Floor 8-bit (µs) | Status |
 |---|---|---:|---|---:|---|
 | GDP parent q\|k\|v\|z | [18432, 3072] Q8 | 32 | Q8 stream / three-stage GEMV → new `gdn_input_proj` problem with conv epilogue | 36.5 | instantiate + register |
-| GDP decay\|β | [96, 3072] BF16 | 32 | BF16 `linear` → new `n96_k3072` shape; gates evaluated in the batch update | ~1.8 | register |
+| GDP decay\|β | [96, 3072] BF16 | 32 | BF16 `linear` → new `n96_k3072` shape; gates evaluated in the batch update | ~1.8 | register (**done**: 6.8 µs at T = 1) |
 | GDP recurrence (3 steps) | 24 heads, 128 × 64 | 32 | `recurrent_batch_update` → template K/V/steps | ~3-4 | template |
 | GDP gate-norm + wo | 1536 → [3072, 1536] Q8 | 32 | rmsnorm GateFirst + Q8 GEMV | 4.3 + ~1.5 | new epilogue + register |
 | Sparse-MQA parent q\|k\|v | [4608, 3072] MXFP8 | 8 | MXFP8 W8A16 GEMV → new shape | ~9.9 | register (**done**, exact route) |

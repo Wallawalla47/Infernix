@@ -395,15 +395,17 @@ int run_vision_case(const DeviceWeight& weight, std::int32_t tokens,
 }
 
 // The BF16 vision tower projections of Qwen3.8-Flash-Next and Qwen3.5 (and Quasar's merger
-// [5120,4608]) and Flash-Next's BF16 text prefill projections are registered problems. Calls up to
-// T = 4100 compare every output with the FP64 oracle; T = 16384 and 65536 compare complete columns
-// at tile seams and both ends. [4304,1152] and [1152,4304] exercise the N and K tails of the
-// tail-capable TMA route, [96,2560] a problem narrower than one tile.
+// [5120,4608]), Flash-Next's BF16 text prefill projections and Mistral 5's GDP gating rows are
+// registered problems. Calls up to T = 4100 compare every output with the FP64 oracle; T = 16384
+// and 65536 compare complete columns at tile seams and both ends. [4304,1152] and [1152,4304]
+// exercise the N and K tails of the tail-capable TMA route, [96,2560] and [96,3072] problems
+// narrower than one tile.
 int run_vision_bf16_linear() {
     constexpr std::int32_t kFullTokens = 4100;
     const std::vector<std::pair<int, int>> shapes = {
         {13952, 2560}, // Flash-Next QSA query, gate, key, value and index projections (one group)
         {96, 2560},    // Flash-Next GDN a/b projections
+        {96, 3072},    // Mistral 5 GDP decay and beta rows
         {1152, 1536}, // patch embedding
         {3456, 1152}, // fused QKV
         {1152, 1152}, // attention output
@@ -433,6 +435,12 @@ int run_vision_bf16_linear() {
         }
         for (const std::int32_t tokens : {1, 9, 65, 1025, 4100}) {
             failures += run_vision_case(weight, tokens, first(tokens), oracle, true, context.stream);
+        }
+        // Mistral 5's [96,3072] seams the list above misses: its selector changes route after 1,536 and 3,072.
+        if (n == 96 && k == 3072) {
+            for (const std::int32_t tokens : {1535, 1536, 1537, 3071, 3072, 3073}) {
+                failures += run_vision_case(weight, tokens, first(tokens), oracle, false, context.stream);
+            }
         }
         for (const std::int32_t tokens : {16384, 65536}) {
             std::vector<std::int32_t> checked{0,    1,          127,          128,
