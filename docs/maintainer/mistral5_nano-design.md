@@ -274,9 +274,34 @@ weight sets).
   - **Open** — real weights, quantized drafter, other cache codecs at the
     model boundary, padded calls, Program transactions, lossless, timings and R1.
 
-- **Claimed (2026-12-18, Codex)** — Mistral 5 artifact binding and materialization
-  for the sparse mixer. Exact BF16 and stored-scale MXFP8 trunk, stored drafter
-  projections, checked against the converted local artifact.
+- **Built (2026-12-18, Codex)** — `f189418b2` claim, `4a85a0a2b` implementation.
+  `src/models/q8_weights.{h,cpp}` plans declared load forms over complete logical
+  parents, reads BF16 rows and scale parts through two bounded pinned/device slots
+  and encodes into final planes. Geometry-only plans reserve addresses.
+  `src/models/mistral5/load/sparse_mqa.{h,cpp}`, `sources.cmake`,
+  `tests/models/mistral5/{test_sparse_real.cpp,tests.cmake}` bind and check the
+  eight trunk mixers and the separately stored draft key and head weights.
+  - Header inspection with `E:\Infernix\.local\venv311-cuda\Scripts\python.exe -` (Python 3.11.15,
+    JSON directory of the artifact below) confirmed one [4608,3072] trunk QKV parent,
+    three auxiliary scale bindings and the split draft. The system `py -3.11` was
+    unavailable. The first GDP metadata lookup indexed the object list by ID,
+    corrected by mapping each entry's ID first.
+  - Windows MSVC Release, CUDA 13.4, RTX 5090, sm_120a.
+    `build_native_target.bat infernix_mistral5_sparse_real_test infernix_mistral5_sparse_mqa_test`
+    and `build-windows\tests\Release\infernix_mistral5_sparse_mqa_test.exe` passed
+    (six cases, planned peak equals observed through 8,915,200 B).
+    With `$env:INFERNIX_TEST_MISTRAL5_ARTIFACT='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'`,
+    `build-windows\tests\Release\infernix_mistral5_sparse_real_test.exe` passed.
+    Default/served 24 parents, 233,570,304 B, 16,760,832 B per slot, exact zero
+    conversions. Every served code and exponent matched independent CPU encoding.
+    First token, basis input 37, FP64 Wo over repeated cache-cast V, relative L2
+    0.001649 exact weights, 0.001661 served, 0.001672 draft. A repeat after extracting
+    the shared projection binder rejected cancellation and a final scale plane
+    redirected to BF16 weights, then passed a clean load and both tests with the
+    same errors. One earlier preflight found a foreign build and took no lock.
+  - `git diff --check`, staged whitespace and PowerShell local links/anchors
+    and table widths passed. Sparse-only proof, no load-time speed, full model,
+    lossless arithmetic or R1 claim. The Q8 conversion path needs the GDP check.
 
 - **Model (`src/models/mistral5/`, new).**
   - `config` reads `params.json` (the Mistral format) and the artifact config. It refuses keys whose semantics differ
@@ -1034,6 +1059,9 @@ form, and `gdn_replay_fold`'s GDP geometry).
 
 ### 9.3 GDP parent projection, conv and output
 
+- **Claimed (2026-12-18, Codex)** — Native GDP weight binding, direct sequence and
+  state-slot decode composition, workspace planning and a real-artifact state/output check.
+
 **Built (2026-12-18, Claude): the conv's GDP split profile** `Rows3072x9216x4608` over C = 16,896 (q, then each
 head's three keys, then each head's three values, as `gated_delta_product` reads them). It is registered in
 `causal_conv1d_silu`'s split, snapshot-split and from-states-split forms. `infernix_causal_conv1d_silu_test` checks it
@@ -1761,6 +1789,9 @@ the code before it the cases fail (an unregistered profile).
   - Bench: `offloaded_moe_wide_bench.cu`.
 
 ### 9.9 Dense projections, ReLU², head
+
+- **Claimed (2026-12-18, Codex)** — Single-rounding dense/shared ReLU² and
+  FFN projection composition, real dense and shared artifact checks.
 
 - **MXFP8 W8A16.** Six shapes are registered: (4096, 3072), (256, 3072), (3072, 4096), (512, 3072), (12288, 3072),
   (3072, 12288). The MTP stem `mtp_linear` [3072, 6144] runs in its drafting form (§9.12).
