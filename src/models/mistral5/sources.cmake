@@ -10,6 +10,7 @@ target_sources(infernix_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load/trunk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/mtp.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/sparse_mqa.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load/vision.cpp"
 )
 # Frontend: the v15 chat encoding (a native port of mistral-common's), the Python JSON it renders tool calls with, and
 # the reply parser (channels and calls of a generated turn) and the output session around it.
@@ -20,6 +21,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/latent.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/trunk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/mtp.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/vision.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/state.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/generation.cpp"
