@@ -978,6 +978,9 @@ form, and `gdn_replay_fold`'s GDP geometry).
   loads the same immutable slot selectors (`p+0x18`) before its wait as the three reviewed `[2048 | 2048 | N]`
   instantiations. That commit had not run this check; its allowlist entry is added here (Windows; the Linux entry is
   open with the other Linux lists).
+- **Speed is not measured.** That covers the record, tree walk and fold. The staged gates follow the direct form's
+  measurement (+19-26 % for gates in the chain), which was taken on another kernel. The GDP bench does not yet
+  have these forms.
 - **Open.** The record-with-conv form (convolution and gates evaluated in the record kernel: GDN's
   `record_conv`), and early state loads before the PDL wait. Both need the Program's verification graph to measure.
 

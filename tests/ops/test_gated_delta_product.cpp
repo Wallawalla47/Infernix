@@ -854,7 +854,7 @@ int check_fold(std::uint32_t seed) {
     LayoutBuilder record_builder;
     const GdnReplayRecordLayout record_layout =
         plan_gdn_replay_records(record_builder, {.layers          = kLayers,
-                                                 .record_capacity = kRows,
+                                                 .record_capacity = kRows + 1, // a row more than the fold uses
                                                  .width           = kWidth,
                                                  .conv_channels   = kChannels,
                                                  .qk_heads        = kHeads,
