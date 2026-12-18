@@ -35,7 +35,8 @@ void require(bool ok, const std::string& message) {
 }
 
 // All pre-norm products and three-term sums in these fixtures are exact in FP32
-// (multiples of 2^-19, magnitude below 16). Only the RMS reduction needs a bound.
+// (multiples of 2^-19, magnitude below 16), except one write whose FP32 sum lands on a
+// BF16 midpoint (Input). Only the RMS reduction needs a bound.
 const ops::WideResidualWrite write_coeff = {
     {f32_to_bf16(.9140625F), f32_to_bf16(.9765625F), f32_to_bf16(.94921875F)},
     {f32_to_bf16(.71875F), f32_to_bf16(1.34375F), f32_to_bf16(.40625F)}};
@@ -81,6 +82,13 @@ struct Input {
             x[3 * H] = f32_to_bf16(.0625F);
             u[H]     = f32_to_bf16(1.0F / 128);
             for (int d = 2 * H; d < 3 * H; ++d) { extra[d] = u[d] ^ 0x8000U; }
+            // Native addcmul's FP32 sum then BF16 cast against one BF16 rounding: on stream 1, u * scale =
+            // .875 * 1.34375 = 150.5/128 is a BF16 midpoint and the retained 2^-40-scale term is below
+            // FP32's ulp, so the native write ties to even (150/128) where a BF16 FMA rounds up (151/128).
+            constexpr int column = 3, stream = 1, feature = 5;
+            x[(3 * column + stream) * H + feature] = f32_to_bf16(0x1p-40F);
+            u[column * H + feature]                = f32_to_bf16(.875F);
+            extra[column * H + feature]            = 0;
         }
     }
 };

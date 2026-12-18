@@ -893,9 +893,20 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
   without a write. Every variant emits one or two independent contiguous `[3072, T]` BF16 outputs.
 - **SQ5.** Fold σ(r), γ and 2σ(w) in FP32 at load and pass their rounded BF16 words by value. With B
   denoting BF16 rounding, the native path in `wide_residual.py` forms `U = B(routed + shared)` for MoE
-  and `Y_s = B(B(γ_s X_s) + B(2σ(w_s)) U)` via addcmul. Each read forms `z = B(Σ_s B(σ(r_s)) Y_s)` in
-  stream order. The native `ir/ops/layernorm.py` then gives `B(weight · B(z / sqrt(mean(z²) + 1e-5)))`.
-  The kernel uses the stored-precision streams in registers, FP32 dot products and a fixed FP32 tree.
+  and `Y_s = B(F(B(γ_s X_s) + B(2σ(w_s)) U))` via addcmul, F rounding to FP32 (the product is exact).
+  Each read forms `z = B(Σ_s B(σ(r_s)) Y_s)` in stream order. The native `ir/ops/layernorm.py` then gives
+  `B(weight · B(z / sqrt(mean(z²) + 1e-5)))`. The kernel uses the stored-precision streams in registers,
+  FP32 dot products and a fixed FP32 tree.
+- **Write rounding fixed (2026-12-18, Claude, reviewing `b2b46d9d9`).** The commit's BF16 FMA rounded the
+  write once, straight to BF16. Native BF16 `addcmul` rounds to FP32 first, and the two differ where FP32
+  lands on a BF16 midpoint. A CPU torch probe (`.local/nemochonk/scripts/probe_addcmul_rounding.py`)
+  matched FP32-then-BF16 on all 400,000 random BF16 triples; one rounding differed on 6. The kernel now
+  adds in FP32 with an FMA and casts. The original fixtures kept every sum exact in FP32, so they could
+  not tell the two apart. The T=226 run now holds one midpoint write (`0.875 · 1.34375 = 150.5/128` plus
+  a retained term near `2⁻⁴⁰`), which `b2b46d9d9`'s write fails. **Verified on the device (2026-12-18
+  06:41, RTX 5090, CUDA 13):** `infernix_ops_elementwise_test` passes with the fix; with `b2b46d9d9`'s write
+  restored it fails at `T=226 mode=2`; on CUDA, torch's `addcmul` again matched FP32-then-BF16 on all
+  400,000 triples (6 differ from one rounding).
 - **Launch and traffic.** One 384-thread CTA per column, eight features per thread, one CTA barrier,
   no workspace. All global loads follow `pdl::enter()`. One update and one read move 48 KiB of
   activations per column (three streams in and out, update and output). Add 6 KiB each for an extra

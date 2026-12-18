@@ -91,12 +91,15 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         if constexpr (A == Action::Update || A == Action::AddUpdate) {
             const auto retention = broadcast(write.retention[s]);
-            const auto scale     = broadcast(write.scale[s]);
+            const float scale    = __bfloat162float(__ushort_as_bfloat16(write.scale[s]));
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                // Native addcmul sees the already rounded retained stream.
-                const auto retained = __hmul2_rn(x[s].pair(i), retention);
-                x[s].pair(i)        = __hfma2(u.pair(i), scale, retained);
+                // Native addcmul sees the already rounded retained stream and adds the exact product in FP32
+                // before its BF16 cast. A BF16 FMA rounds once instead and differs where FP32 lands on a midpoint.
+                const float2 retained = __bfloat1622float2(__hmul2_rn(x[s].pair(i), retention));
+                const float2 update   = __bfloat1622float2(u.pair(i));
+                x[s].pair(i)          = __floats2bfloat162_rn(__fmaf_rn(update.x, scale, retained.x),
+                                                              __fmaf_rn(update.y, scale, retained.y));
             }
         }
         if constexpr (A != Action::Read) { streams[offset] = x[s]; }

@@ -34,8 +34,9 @@ void wide_residual_expand(const Tensor& embedding, Tensor& streams, const WideRe
 void wide_residual_read(const Tensor& streams, const WideResidualRead& first,
                         const WideResidualRead* second, cudaStream_t stream);
 
-// In place, before either read, X_s = B(B(retention_s * X_s) + scale_s * U).
-// U = update, or B(update + extra) for two branches. A single read can feed the head.
+// In place, before either read, X_s = B(F(B(retention_s * X_s) + scale_s * U)), F rounding to FP32
+// (the product is exact), as native BF16 addcmul computes it. U = update, or B(update + extra) for two
+// branches. A single read can feed the head.
 void wide_residual_boundary(Tensor& streams, const WideResidualWrite& write, const Tensor& update,
                             const Tensor* extra, const WideResidualRead& first,
                             const WideResidualRead* second, cudaStream_t stream);
