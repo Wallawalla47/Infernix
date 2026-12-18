@@ -925,6 +925,10 @@ void ExpertResidency::route_round(std::int32_t first_column, std::int32_t column
                          static_cast<std::size_t>(top_k_) * static_cast<std::size_t>(first_column);
     auto* table        = static_cast<std::int32_t*>(table_host_.data());
     const std::size_t used = static_cast<std::size_t>(top_k_) * static_cast<std::size_t>(columns);
+    // Staging runs before verification and cancellation resolve. A
+    // landed miss may belong only to uncommitted columns. Preserve
+    // a record used by both a rejected and an accepted column.
+    const bool filtered = landing_per_layer_ && std::find(live.begin(), live.end(), 0) != live.end();
     ++round_;
     if (predictor_) { predictor_->observe(routes, route_stride_, columns, lanes, live); }
     if (tier_ != nullptr) { uses_.clear(); }
@@ -965,6 +969,7 @@ void ExpertResidency::route_round(std::int32_t first_column, std::int32_t column
                 const std::int32_t expert = landed[n];
                 const std::uint32_t key   = layer * experts_ + static_cast<std::uint32_t>(expert);
                 if (expert >= 0 && static_cast<std::uint32_t>(expert) < experts_ &&
+                    (!filtered || std::find(group_.begin(), group_.end(), key) != group_.end()) &&
                     pool.controller->adopt(key, frame, group_, round_, pool.commands)) {
                     table[key]   = static_cast<std::int32_t>(frame);
                     table_dirty_ = true;
