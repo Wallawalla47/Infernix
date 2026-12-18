@@ -2095,12 +2095,71 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Reuse MXFP4 records staged
-  across multiple prefill passes in free frames. Keep every pass
-  disjoint, respect rejected columns and capacity. Compare cold
-  and warm TTFT, pp4096, K0/K1, pressure and exact logits to
-  `9ba3165e3` plus the six-boundary GDP diagnostic. No additional
-  prefetch traffic or visibility before settlement.
+- **Built (2026-12-18, Codex)** — `dbe8f538c`, claim `b89fc22c3`.
+  Multi-pass prefill on Mistral 5. Each pass uses a disjoint
+  slice of the free frame table and leaves holes for resident
+  jobs. Reuse the existing fence, live mask and LFRU admission.
+  Reserve up to 512 entries per bank in this model only, keep 16
+  for decode reservations. At 28 banks this adds 111104 bytes
+  each of device and pinned tables. Files
+  `src/runtime/expert_offload/expert_residency.{h,cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `src/models/mistral5/program/{generation.cpp,experts.cpp,program.h}`,
+  `include/infernix/ops/offloaded_sparse_moe.h`,
+  `src/ops/offloaded_sparse_moe/cuda/moe_layer.cu`,
+  `tests/{ops/test_offloaded_moe_mxfp4.cu,models/mistral5/test_generation_real.cpp}`.
+  - Windows RTX 5090, MSVC Release CUDA 13.4.92, same artifact
+    and corpus variables. `git diff --check`, build and tests passed.
+    ```powershell
+    .\build_native_target.bat infernix_bench infernix-serve infernix_mistral5_generation_real_test infernix_mistral5_chain_real_test infernix_ops_offloaded_moe_test infernix_qwen4_expert_cache_test infernix_qwen4_expert_residency_shrink_test infernix_mistral5_prefill_real_test infernix_mistral5_pair_real_test
+    .\build-windows\tests\Release\infernix_qwen4_expert_cache_test.exe
+    .\build-windows\tests\Release\infernix_qwen4_expert_residency_shrink_test.exe
+    .\build-windows\tests\Release\infernix_ops_offloaded_moe_test.exe offloaded_moe_mxfp4
+    foreach ($name in 'generation','chain','prefill') {
+        & ".\build-windows\tests\Release\infernix_mistral5_${name}_real_test.exe"
+    }
+    ```
+    Synthetic Qwen4 grow/shrink included 1072→762 frames.
+    40 random experts, exact oracle all placements and repeat,
+    reversed reservations in 35 slots over three-job passes,
+    partial tail, mixed resident holes, out-of-range guard and
+    every logged payload checked. No deliberate bad kernel.
+    8211 frames, short first/repeat 1111/2561 hits each out of
+    2561 routes. 1450 landed, **zero** promotion copies. 382
+    frames under pressure 6818 promotions, 23600 hits. Same
+    concurrency, abort, fault and 21 chain checks passed. The
+    cumulative chain landing counter now includes prefill and
+    alone cannot establish verification landings. §11 prefill
+    gate still 0/1572864 different at every width.
+  - Same §11 pp4096 and Nsight commands as `9ba3165e3` below,
+    `prefill-6`. 915.56/1221.03/1211.26 tok/s (+0.2/+32.2/+30.1%),
+    0/7868/7604 hits per 12332. Third hit count **fell 264**
+    against second, no steady-state claim. Same workspace. SQLite
+    spans pp512 1648.28 ms, tg32 K1 322.68 ms, stage kernels
+    1278.51/125.92 ms. H2D explicit copy bytes 935854080 and
+    90243072→0, mapped reads still required. D2H **rose**
+    573452→630796 and 101200→1547344 from wider logs.
+    CPU context switches disabled as before.
+  - Same §12 pp128+tg128, `chain-5` vs `chain-4`, identical
+    frames, all decode routes hit, same K1 59/69. Prompt K0
+    1272.20/1341.50/1361.37, decode 151.79/152.67/153.47 tok/s,
+    wall 0.947/0.937/0.931 s. K1 1227.94/1311.76/1355.32,
+    236.54/235.28/233.29, 0.651/0.648/0.649. All faster,
+    median decode +6.5/+6.6%, but K1 decreased across repeats.
+    No attribution of that decode gain to a single kernel.
+  - §11 TTFT campaign repeated with both 4096 profiles under
+    `ttft-cache-2`, same 31/7675 prompts, prefix off. Comparator
+    `ttft-cache-1` was the forked schedule `583d94939`, so this
+    includes the serial change. All 12 requests passed, same IDs
+    via Python JSONL `result.generated_token_ids`. TTFT then
+    terminal milliseconds, first/repeat/repeat in each process.
+    K0 short 200/48/40 and 262/92/86, long 7148/6514/6380 and
+    7366/6672/6547. K1 short 203/51/43 and 259/91/83, long
+    7222/6575/6503 and 7398/6681/6614. TTFT −7.8% to −82.1%,
+    terminal −8.4% to −71.5% vs corresponding prior runs.
+    K1 had higher TTFT than K0 on every request and slower
+    long terminal times. One ordered sample per profile.
+    Unverified on SSD or a sustained mixed workload.
 
 - **Built (2026-12-18, Codex)** — `9ba3165e3`, supersedes the
   forked schedule in `583d94939` below. Direct landing on the
@@ -3209,6 +3268,13 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 12. Speculation (D11)
+
+- **Claimed (2026-12-18, Codex)** — Compare K0/K1/K2/K3 on
+  varied chat requests from the four decode corpus domains. Fix
+  chunk, context, greedy sampling and order. Use a fresh server for
+  each depth, compare first and repeated passes, verify all output
+  IDs against plain and report both aggregate and individual
+  prompt and decode times including slowdowns.
 
 - **Built (2026-12-18, Codex)** — Reran the §12 chain gate and
   K0/K1 pilot after `24d606f01` and `c8fe0ac0f`, before landing.
