@@ -2253,6 +2253,35 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Built (2026-12-18, Codex)** — `7633b3c76` layout timing
+  follow-up. Same Windows i9-13900K and RTX 5090, CUDA 13.4
+  Release. `build_native_target.bat infernix-certify infernix-serve`
+  passed, then `python -B -m tools.bench.mistral5_drafting --sample
+  --serve <Release/infernix-serve.exe> --artifact <full> --out
+  cpu-layout-1 --max-depth 1 --compare-layout` and Python 3.11
+  `compare(..., same_depth=True)` on the JSON. C1 INT8 graph,
+  context 1024, chunk 512, fresh state, no prefix reuse, eight
+  prompts twice × 128 tokens (seed 9017). Order exclusive/full
+  K0 then full/exclusive K1. All 64 responses matched IDs. K1
+  accepted 403/593 each pass. No source mutation. Exclusive starts
+  read all 14336 records and seeded 8175/7874 frames vs half
+  (4088/3938) for full. 8349/8575 pinned expert slots instead
+  of 14336. Changing both the layout and seed count confounds
+  attribution. Follow up with the same layout at both counts.
+  - Full → exclusive, first/repeat mean TTFT ms, aggregate prefill
+    and decode tok/s (1016 decode intervals per pass)
+    - K0 292.54/287.16 → 282.80/288.60, 500.27/509.40 →
+      518.08/506.31, 159.30/164.85 → 158.63/164.17 (combined
+      162.03 → 161.35). Ready 13.73 → 15.56 s, first request
+      TTFT 443.05 → 345.55 ms, ready plus requests 31.04 → 32.81 s.
+    - K1 309.41/294.83 → 298.64/294.67, 472.49/495.89 →
+      489.83/495.86, 175.20/190.72 → 170.88/186.97 (combined
+      182.63 → 178.57). Ready 13.83 → 16.09 s, first request
+      TTFT 463.00 → 365.17 ms, ready plus requests 29.90 → 32.37 s.
+    - Exclusive won 15/32 TTFT, 14/32 prefill, 12/32 decode,
+      13/32 wall. Worst +6.34%, −5.91%, −6.56%, +6.99%
+      respectively. Retain full by default. No two-drive claim.
+
 - **Built (2026-12-18, Codex)** — `7633b3c76` (claim `277235955`).
   Engine storage and execution for streamed native RG16 banks. Plan
   slots and ring with the shared RAM ledger. Generation uses the same
@@ -5022,11 +5051,43 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Run the IQS reference,
-  verification, prefill and decode arms with native Nano artifacts.
-  Preserve the effective weight set, expert arithmetic and KV type
-  in every comparison. Measure the independent corpus and report
-  any windows or routes that cannot be qualified.
+- **Built (2026-12-18, Codex)** — `98cf252fd`, claim `367c142b1`.
+  `apps/certify/{main,iqs_corpus}.cpp`, `tools/quality/iqs.py`,
+  `tests/{test_certify_reference_args,quality/test_iqs}.py`,
+  `docs/maintainer/model-quality.md`. IQS records effective Nano
+  weights and reference expert arithmetic. Verify restores both,
+  including explicit BF16 KV vs automatic FP8-blocked. The latter
+  uses 8-bit ceilings for KV-only disclosure. Native IQS chat
+  encoding maps unsupported thinking-off to low effort and adds
+  non-rendered IDs in order to anonymous calls and results. The
+  orphan results in tools-5 occur after the scored prefix. Its
+  preceding assistant already supplies the required 4096 tokens.
+  No input padding. These choices affect token identities.
+  - Windows i9-13900K, RTX 5090 CUDA 13.4 MSVC Release,
+    `build_native_target.bat infernix-certify infernix-serve` passed.
+    Python 3.11 `python -B tests/test_certify_{capture,reference,corpus}_args.py
+    <exe>` (expand separately) all passed. `python -m py_compile`
+    on the three Python files and `tools/bench/mistral5_drafting.py`,
+    `python -B -m pytest -p no:cacheprovider -q tests/quality/test_iqs.py`
+    passed 41/41. Mutated weight set, expert type, recorded
+    identity, override on verify and missing KV class all caught.
+  - `<exe>` = Release infernix-certify. Windows under
+    `codex-score-1218/quality-01`, `mini.json` = IQS en-ref-0,
+    128 tokens, eight forced tokens at 32 and 96. Ran
+    `<exe> reference <M1> --corpus mini.json --design --weights served
+    --reference-experts bf16 --out pilot.ref` and
+    `<exe> verify <M1> --reference pilot.ref` identical. Both
+    `<exe> {prefill,decode} <M1> --corpus mini.json --reference
+    pilot.ref --weights default --kv-dtype int8 --out <arm>` passed.
+    Python csv mean/max KL, flips and mean ΔNLL on all rows
+    prefill 3.1433e-5/4.4949e-4, 2/127, +.0011904,
+    decode 1.8728e-5/2.8321e-5, 0/16, −.0032643.
+    `<exe> reference <full> --corpus eval/corpora/iqs-1/manifest.json
+    --windows 0 --design --weights served --out main0.ref` passed.
+    All 64 main windows rendered to length. Only en-ref-0 scored,
+    49.984 s (60.884 s overall), MXFP8 experts and FP8-blocked
+    KV recorded. No broad quality verdict from this pilot.
+    `git diff --cached --check`, design links and tables passed.
 
 - **Built (2026-12-18, Codex)** — `ffd726964` (claim `7905bfe0a`).
   O17 exact 4,5 pilot, independent CPU engine, fixed inputs.
