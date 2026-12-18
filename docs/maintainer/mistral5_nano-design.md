@@ -1962,6 +1962,10 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
+- **Claimed (2026-12-18, Codex)** — O14 / WS2 reference FP8-blocked KV row writer
+  and BF16 gather, including exact 528-byte interleaved cache rows, slot maps and
+  codec oracles. Leaves direct attention loads, Engine storage selection and R1 open.
+
 - **Sparse-MQA KV.** All eight storages through QSA's `KVTile` loaders (K and V 256, one KV head). Hadamard-rotated keys
   for INT8/FP8/NVFP4/K8V4/VQ carry over unchanged (they do not depend on RoPE). `bf16` V is FP16 except under
   `--lossless`. The BF16 R1 comparison accounts for that conversion explicitly (§14.4).
