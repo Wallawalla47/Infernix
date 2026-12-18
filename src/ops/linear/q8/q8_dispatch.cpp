@@ -83,8 +83,8 @@ Q8Launch select_q8_generic_invariant(std::int32_t t) {
 }
 } // namespace
 
-// Every problem: the vocabulary head [248320, 5120] its own sliced family, the rest the runtime-shape
-// SIMT pair.
+// The vocabulary head and GDP parent have their own sliced families.
+// All other problems can use the runtime-shape SIMT pair.
 bool q8_column_invariant_route(std::int32_t n, std::int32_t k) noexcept { return n > 0 && k > 0; }
 
 Q8Launch select_q8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearRoutes routes) {
@@ -106,6 +106,7 @@ Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
         if (n <= 0 || k <= 0) throw std::invalid_argument("q8 linear: unsupported shape");
         if (n == Q8N248320K5120::kOutputRows && k == Q8N248320K5120::kInputRows)
             return select_q8_n248320_k5120_invariant(t);
+        if (n == 18432 && k == 3072) { return launch_q8_n18432_k3072_invariant; }
         return select_q8_generic_invariant(t);
     }
     return select_q8_a16_launch(n, k, t, routes);

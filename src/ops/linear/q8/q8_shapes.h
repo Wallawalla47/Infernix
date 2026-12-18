@@ -94,6 +94,7 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
 // shape, or under `column_invariant` its column-invariant route, so qkv and z hold the bits of linear's rows under the
 // same policy.
 [[nodiscard]] Q8Launch select_q8_n18432_k3072(std::int32_t tokens);
+void launch_q8_n18432_k3072_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 void launch_q8_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                   bool column_invariant, cudaStream_t stream);
 [[nodiscard]] Q8Launch select_q8_n324_k10240(std::int32_t tokens);

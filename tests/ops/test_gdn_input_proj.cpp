@@ -328,8 +328,8 @@ int run_q8_flash_next() {
 }
 
 // Mistral 5's GDP parent [18432,3072]: each route of the shape and its neighbours (the SIMT pair to 4 and to 8
-// columns, then the 32x64, 32x96 and 32x128 MMA tiles), and the column-invariant route (the SIMT pair, eight columns a
-// launch beyond eight), whose column bits must not depend on the call's width.
+// columns, then the 32x64, 32x96 and 32x128 MMA tiles), and the column-invariant route's
+// 8, 16 and 32-column tiles. Compare across widths and inside a partial final slice.
 int run_q8_mistral5_gdp() {
     DevicePackedWeight parent(
         quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 18432, 3072, 527U));
@@ -337,33 +337,48 @@ int run_q8_mistral5_gdp() {
     for (const std::int32_t tokens : {1, 2, 4, 5, 8, 9, 64, 65, 96, 97, 300}) {
         failures += run_parent_case(parent, kMistral5GdpParent, "Q8", tokens, ops::LinearRoutes::Exact);
     }
-    for (const std::int32_t tokens : {1, 4, 5, 13}) {
+    for (const std::int32_t tokens : {1, 2, 4, 8, 9, 16, 17, 32, 33, 65, 512}) {
         failures += run_parent_case(parent, kMistral5GdpParent, "Q8", tokens, ops::LinearRoutes::Exact,
                                     ops::LinearPolicy::A16ColumnInvariant);
     }
-    // Column 6 of a 13-column call against the same column alone.
-    constexpr std::int32_t kTokens = 13, kColumn = 6;
+    constexpr std::int32_t kTokens = 71;
     const std::vector<float> activation = make_bf16_activation(3072, kTokens, 529U);
     DeviceBuffer device_activation      = to_device(bf16_bits(activation));
     GuardedBf16Tensor wide_qkv(16896, kTokens), wide_z(1536, kTokens), one_qkv(16896, 1), one_z(1536, 1);
     Tensor x(device_activation.p, DType::BF16, {3072, kTokens});
-    const Tensor x_column = x.slice(1, kColumn, 1);
     Tensor wide_qkv_output = wide_qkv.tensor(), wide_z_output = wide_z.tensor();
     Tensor one_qkv_output = one_qkv.tensor(), one_z_output = one_z.tensor();
     WorkspaceArena workspace(256);
     ops::gdn_input_proj(x, parent.view(), wide_qkv_output, wide_z_output, ops::LinearPolicy::A16ColumnInvariant,
                         workspace, nullptr);
-    ops::gdn_input_proj(x_column, parent.view(), one_qkv_output, one_z_output, ops::LinearPolicy::A16ColumnInvariant,
-                        workspace, nullptr);
     cuda_synchronize();
     const std::vector<std::uint16_t> wide_qkv_bits = wide_qkv.bits(), wide_z_bits = wide_z.bits();
-    failures += verify_exact("gdn Q8 [18432,3072] column-invariant qkv: column 6 of 13 = alone",
-                             one_qkv.bits(),
-                             std::vector<std::uint16_t>(wide_qkv_bits.begin() + kColumn * 16896,
-                                                        wide_qkv_bits.begin() + (kColumn + 1) * 16896));
-    failures += verify_exact("gdn Q8 [18432,3072] column-invariant z: column 6 of 13 = alone", one_z.bits(),
-                             std::vector<std::uint16_t>(wide_z_bits.begin() + kColumn * 1536,
-                                                        wide_z_bits.begin() + (kColumn + 1) * 1536));
+    auto half_qkv = wide_qkv_output.slice(1, 0, 13);
+    auto half_z = wide_z_output.slice(1, 0, 13);
+    ops::gdn_input_proj(x.slice(1, 29, 13), parent.view(), half_qkv, half_z,
+                        ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+    cuda_synchronize();
+    const auto short_qkv = wide_qkv.bits(), short_z = wide_z.bits();
+    failures += verify_exact("gdn Q8 GDP interior slice qkv",
+                             std::vector<std::uint16_t>(short_qkv.begin(), short_qkv.begin() + 13 * 16896),
+                             std::vector<std::uint16_t>(wide_qkv_bits.begin() + 29 * 16896,
+                                                        wide_qkv_bits.begin() + 42 * 16896));
+    failures += verify_exact("gdn Q8 GDP interior slice z",
+                             std::vector<std::uint16_t>(short_z.begin(), short_z.begin() + 13 * 1536),
+                             std::vector<std::uint16_t>(wide_z_bits.begin() + 29 * 1536,
+                                                        wide_z_bits.begin() + 42 * 1536));
+    for (int col : {0, 7, 8, 15, 16, 31, 32, 63, 70}) {
+        ops::gdn_input_proj(x.slice(1, col, 1), parent.view(), one_qkv_output, one_z_output,
+                            ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+        cuda_synchronize();
+        const auto suffix = " column " + std::to_string(col) + " of 71 vs alone";
+        failures += verify_exact(("gdn Q8 GDP qkv" + suffix).c_str(), one_qkv.bits(),
+                                 std::vector<std::uint16_t>(wide_qkv_bits.begin() + col * 16896,
+                                                            wide_qkv_bits.begin() + (col + 1) * 16896));
+        failures += verify_exact(("gdn Q8 GDP z" + suffix).c_str(), one_z.bits(),
+                                 std::vector<std::uint16_t>(wide_z_bits.begin() + col * 1536,
+                                                            wide_z_bits.begin() + (col + 1) * 1536));
+    }
     return failures;
 }
 

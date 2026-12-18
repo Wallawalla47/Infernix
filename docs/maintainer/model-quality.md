@@ -1922,6 +1922,21 @@ prompts' texts are not compared). The default route's settings were re-timed the
 A change to exact-route bits (6.1) is recorded here with its gate, and so is the acceptance of a
 reference ([lossless route](lossless-route.md)).
 
+**Mistral 5 Nano Q8 GDP parent (2026-12-18, experimental).** The
+BF16-output 18432 × 3072 column-invariant projection, packed or split,
+now rounds decoded weights to BF16 for tensor cores and sums four fixed
+K partitions in FP32. This changes reproducible bits across builds. The
+lossless route uses a separate projection. The independent projection and
+GDP oracles passed on RTX 5090, as did solitary vs grouped columns, public
+split prefill, replay, plain vs drafted draws and eight-lane pressure.
+At 4096 prompt tokens, throughput rose 14–23% over SIMT. On the repeated
+128-token prompt, median plain decode fell 0.2% and K1 rose 1.0%.
+On 3404 scored targets with BF16 KV, PPL rose 7.72653 to 7.72773.
+Mean top-256 KL against lossless and the serving reference decreased by
+0.000066 and 0.000037, while top-1 agreement fell 0.47 and 0.24 percentage
+points. The [GDP projection checks](mistral5_nano-design.md#93-gdp-parent-projection-conv-and-output)
+give the trial details. This pilot leaves corpus qualification open.
+
 **Qwen3.8-Flash-Next precise reference (accepted 2026-10-20; the gate reference since, by the
 owner's decision).** Its three checks:
 1. *More precise:* on the official FP8 import's blocks, with identical inputs, the mean relative

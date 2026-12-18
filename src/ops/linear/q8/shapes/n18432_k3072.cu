@@ -2,6 +2,7 @@
 #include "ops/linear/q8/q8_mma_launch.cuh"
 #include "ops/linear/q8/q8_shapes.h"
 #include "ops/linear/q8/q8_simt_launch.cuh"
+#include "ops/linear/q8/q8_sliced_k_launch.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -21,13 +22,18 @@ void launch_routes(const Q8LinearOperands& operands, Output output, cudaStream_t
     launch_q8_a16_mma<q8_instances::MmaR32T128>(operands, output, epilogue, stream);
 }
 
-// A16ColumnInvariant: linear's column-invariant route for the shape (select_q8_generic_invariant), the SIMT pair at
-// every width, eight columns a launch beyond eight. Both widths reduce a column identically.
+// All tile widths use four identical K partitions and the same
+// ordered sum of FP32 partials. Larger calls slice only the token axis.
+template<int T>
+using GdpTile = Q8A16SlicedKMmaSchedule<T, 4, 2, 2, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
+                                       Q8ActivationStage::ActiveOnly, 3072>;
+
 template <class Output>
 void launch_invariant_routes(const Q8LinearOperands& operands, Output output, cudaStream_t stream) {
     const LinearIdentityEpilogue epilogue{};
-    if (operands.tokens <= 4) return launch_q8_a16_simt<q8_instances::SimtR8T4>(operands, output, epilogue, stream);
-    launch_q8_a16_simt<q8_instances::SimtR8T8>(operands, output, epilogue, stream);
+    if (operands.tokens <= 8) return launch_q8_a16_sliced_k_mma<GdpTile<8>>(operands, output, epilogue, stream);
+    if (operands.tokens <= 16) return launch_q8_a16_sliced_k_mma<GdpTile<16>>(operands, output, epilogue, stream);
+    launch_q8_a16_sliced_k_mma<GdpTile<32>>(operands, output, epilogue, stream);
 }
 
 void launch_linear(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
@@ -37,6 +43,11 @@ void launch_linear(const Tensor& x, const Weight& weight, Tensor& out, cudaStrea
 } // namespace
 
 Q8Launch select_q8_n18432_k3072(std::int32_t) { return launch_linear; }
+
+void launch_q8_n18432_k3072_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    launch_invariant_routes(q8_linear_operands(x, weight),
+                            LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]}, stream);
+}
 
 void launch_q8_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                   bool column_invariant, cudaStream_t stream) {
