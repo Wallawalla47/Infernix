@@ -1419,9 +1419,73 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.10 Vision tower (D14)
 
-- **In progress (2026-12-18, Codex)** — WS7 packed BF16 attention at head dimension 128 and
-  two-axis interleaved vision RoPE, with standalone Op tests. The vision Program, frontend and
-  end-to-end tower check remain with the model implementation.
+- **Built (2026-12-18, Codex)** — WS7 vision Ops, claim `3b5156a41`, implementation `a75f84427`.
+  - **D128 attention.** Use `softmax_attention` for one image, `packed_softmax_attention`
+    with equal segment lengths or a device prefix sum for several. Segments count raw patches.
+    All three accept contiguous or packed QKV views with 16-byte aligned bases and token strides.
+    D128 uses the existing tiled BF16 kernel with eight QK steps and sixteen PV tiles.
+    The descriptor path uses 64 × 64 tiles, 128 threads and 48 KiB dynamic shared memory per CTA.
+    Uniform calls use the existing 16, 32 or 64 tile policy. Files are
+    [softmax_attention.h](../../include/infernix/ops/softmax_attention.h),
+    [kernel.cuh](../../src/ops/softmax_attention/dense/packed/kernel.cuh),
+    [launch.cu](../../src/ops/softmax_attention/dense/packed/launch.cu),
+    [packed_softmax_attention.cpp](../../src/ops/softmax_attention/dense/packed/packed_softmax_attention.cpp)
+    and [plain_and_packed.cpp](../../tests/ops/softmax_attention/plain_and_packed.cpp).
+  - **Vision RoPE.** Upload `prepare_vision_rope()` once as immutable FP32 `[2,64,110]` (55 KiB).
+    Give `vision_rope` image-local I32 `[2,T]` coordinates in patch order, row then column.
+    The fork's `pixtral.py:964-1019` concatenates the even then odd frequency slices.
+    Within each 128-feature head, adjacent real/imaginary pairs 0–31 use row frequencies 0,2,…,62
+    and pairs 32–63 use column frequencies 1,3,…,63. One CTA rotates Q and K in place per patch.
+    V is untouched. Files are [vision_rope.h](../../include/infernix/ops/vision_rope.h),
+    [vision_rope.cu](../../src/ops/vision_patches/vision_rope.cu),
+    [sources.cmake](../../src/ops/vision_patches/sources.cmake),
+    [test_vision_rope.cpp](../../tests/ops/test_vision_rope.cpp) and [tests.cmake](../../tests/ops/tests.cmake).
+  - **CPU checks.** On the shared Windows machine, an inline Python 3.11 probe
+    (`& ../../.local/venv311-cuda/Scripts/python.exe -`) verified the checkpoint geometry,
+    the rounded attention scale and the uniform tile choices. All 7,040 pair locations on
+    `(r, (37r+13) mod 110)` matched the concatenated frequency formula. Swapping axes changed
+    7,040, leaving frequencies unsliced changed 6,758 and alternating axes changed 6,790.
+    These were CPU formula mutations. No production CUDA source was mutated.
+  - **Reproduce under the shared GPU and build protocol.** From the worktree root, use the native
+    Windows CUDA 13.4 environment and Python 3.11.
+
+    ```powershell
+    $env:VIRTUAL_ENV = (Resolve-Path ../../.local/venv311-cuda).Path
+    $env:Path = "$env:VIRTUAL_ENV\Scripts;$env:Path"
+    .\build_native_target.bat infernix_ops_attention_test
+    .\build-windows\tests\Release\infernix_ops_attention_test.exe vision_rope
+    .\build-windows\tests\Release\infernix_ops_attention_test.exe softmax_attention --non-causal-only
+    $base = 'build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release'
+    $rope = "$base/vision_patches/vision_rope.cu.obj"
+    $attn = "$base/softmax_attention/dense/packed/launch.cu.obj"
+    $dump = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check $rope $attn --cuobjdump $dump
+    & $dump --dump-resource-usage $rope
+    & $dump --dump-resource-usage $attn
+    ```
+  - **Results on the shared RTX 5090, MSVC Release, CUDA 13.4, sm_120a.** Both builds passed.
+    At 10:05 the RoPE test passed against FP64 at T = 1, 224 and 12,100, including all 110 × 110
+    coordinates, graph replay with axes swapped, packed V preservation, guards and pitch rejection.
+    The initial attention test failed three of eight D128 cases. At segment lengths 16 and 24
+    it returned −1.01562 and −1.02344 at the reported indices (FP64 −1.02022 and −1.01892).
+    The 512-token flat case gave 1.5078125 instead of 1.5.
+    A second inline `& ../../.local/venv311-cuda/Scripts/python.exe -` probe reproduced this at
+    score `128 × 108²`. The numerator used a BF16 probability of 1.0078125 against the denominator's
+    FP32 1.00402725. Adding the BF16 rounding remainder restored 1.5.
+  - **Fix and cost.** D128 now accumulates a second BF16 probability fragment times the same V
+    into FP32. This doubles PV MMA instructions for D128. At 10:08 the same attention command
+    passed all eight D128 cases, D64, D72 and context attention. The existing relative L2 limit
+    (0.0025) and absolute cap (0.001 + 0.0028 × peak reference magnitude) were unchanged.
+    The D128 suite covers FP64 comparison, two poisoned-output repeats under copy traffic, all
+    three tile sizes, ragged tails, segment isolation, a 24 × 24 grid and invalid scale and pitch.
+    Both PDL checks passed (one waiting kernel, zero early loads). RoPE used 32 registers.
+    D128 tiles 16/32/64 went from 158/176/188 to 162/180/192 registers per thread.
+    All reported zero stack and local bytes.
+  - **Source checks passed.** `clang-format --dry-run -Werror include/infernix/ops/vision_rope.h src/ops/vision_patches/vision_rope.cu tests/ops/test_vision_rope.cpp`,
+    `git diff --check` and `git diff --cached --check` on the selected paths, plus an inline PowerShell
+    link and table scan of this document. **Open** work includes model and frontend wiring,
+    a tower golden against R1, lossless qualification, Linux checks and timing. The FP32 table
+    comes from host double-precision trigonometry. Bit parity with PyTorch's FP32 table is unverified.
 
 - **Attention.** Packed dense attention (`softmax_attention/dense/packed/kernel.cuh`, templated on D) gets
   `PackedAttentionDim<128>`, its dispatch and its contract: Br = Bc = 64, 128 threads, 2 CTAs/SM. PV is 16 n-tiles,
