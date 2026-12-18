@@ -1378,9 +1378,73 @@ the code before it the cases fail (an unregistered profile).
   Direct, masked and batched append for the existing formats, including codec and
   untouched-page tests. Leaves FP8-blocked and Program integration open.
 
-- **Claimed (2026-12-18, Codex)** — WS2 group-16 sparse MQA decode/verify and prompt
-  attention over §9.5 token IDs, including the eight existing KV storages, Op tests and
-  bench entry. Leaves the ninth FP8-blocked cache codec and Program integration open.
+- **Built (2026-12-18, Codex)** — WS2 sparse MQA. Claim `5f7812b46`, implementation
+  `abdf3ce4d`. Files `include/infernix/ops/qsa.h`, `src/ops/qsa/{qsa.cu,qsa_prompt.cu}`,
+  `src/ops/kv_cache/append/{geometry.cuh,vq2_launch.cu}`, `tests/ops/{test_qsa.cpp,tests.cmake}`,
+  `bench/ops/qsa_attention_bench.cu` and `bench/README.md`.
+  - `qsa_mqa_attention` takes the §9.5 device IDs and counts directly with a separate KV
+    table. Dense through 2,048 visible tokens, then 2,048 individual positions. BF16 Q
+    and result, 16/1 heads, D256, scale 1/16. The dedicated entry omits pooled keys, RoPE
+    and tails. Pooled QSA retains its geometry checks. Through 16 columns the exact-size
+    SIMT kernel runs 32 fixed splits, one 64-token stage per split and an FP32 merge.
+    Wider calls use all 16 MMA rows. `qsa_mqa_workspace_bytes` covers narrower widths.
+    Partial storage is 528,384 B per decode column, up to 8,454,144 B. Wide windowed
+    VQ calls reuse this space for staging. Both VQ append and staged window commit
+    previously assumed two or four KV heads and now have one-head instances.
+  - **Checks** on the shared Windows RTX 5090, SM120a, CUDA 13.4, MSVC Release.
+    Reproduce from the worktree root under the shared GPU and build protocol.
+
+    ```powershell
+    $env:VIRTUAL_ENV = (Resolve-Path ../../.local/venv311-cuda).Path
+    $env:Path = "$env:VIRTUAL_ENV\Scripts;$env:Path"
+    .\build_native_target.bat infernix_ops_attention_test infernix_qsa_attention_bench
+    $test = '.\build-windows\tests\Release\infernix_ops_attention_test.exe'
+    foreach ($part in 'mqa','int8','vq2') { & $test qsa --part $part }
+    .\build-windows\bench\Release\infernix_qsa_attention_bench.exe --heads 16 --kv-heads 1 --storage bf16,int8 --contexts 8192 --widths 1,8,16,17,256 --warmup 3 --repeat 15
+    $base = 'build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release/qsa'
+    $dump = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check "$base/qsa.cu.obj" "$base/qsa_prompt.cu.obj" --cuobjdump $dump
+    foreach ($obj in 'qsa.cu.obj','qsa_prompt.cu.obj') { & $dump --dump-resource-usage "$base/$obj" }
+    ```
+
+    First build passed. Pooled INT8 and VQ2 passed. Four of 66 MQA cases exceeded the
+    original gross cap. PDL flagged one of 55 waiting kernels, group-16 decode with reads
+    from offsets 0x350 and 0x368 before the wait. Removed `__restrict__` on the kernel's
+    input pointers for coherent loads. No timing or resource dump on the failed run.
+    The rebuild, MQA and INT8 passed. The session lost the rest of that run's output,
+    so VQ2, PDL, timings and resources were rerun under a fresh lock. VQ2 passed.
+    The wait scan passed all 55 kernels in two objects. The resource dump showed 128
+    registers per thread in decode, 152 B stack for BF16 and packed BF16, zero for
+    NVFP4 and 176 B for the other five. The MQA prompt variants used 254–255 registers
+    and zero stack except the two-stage INT8 instance (16 B). All reported LOCAL 0.
+    Stack traffic and occupancy still warrant attention.
+  - **Numerics.** Independent stored-KV decoding and FP64 softmax over the supplied
+    masks. The MQA suite retains the finite check and relative L2 ≤ 0.0028 on raw
+    outputs. The original gross cap (0.001 + 0.0027 × maximum absolute reference)
+    can fall below half a BF16 step. Each element exceeding that cap must itself
+    equal the nearest BF16 to the FP64 answer, ties to even. Pooled tests retain
+    their original criterion. All 50 over-cap elements were correctly rounded.
+    BF16 mixed verify and partial wave each had 16 (max 0.015625), NVFP4 first
+    token had 16 (0.0078125), K8V4 partial wave had two (0.007773061). All 66
+    cases passed across the eight formats, including 15/16/17 columns, 2,048/2,049
+    visible keys, scattered pages, VQ window staging and poisoned repeats under contention.
+  - **Mutations.** On six scalar formats at 16 and 17 columns, replaying the graph with
+    prefix IDs in place of selected IDs failed the oracle in all 12 cases. Restoring the
+    IDs restored output bits. Isolated last-column and 16-column calls agreed on these
+    fixtures. Short ID lists and workspaces were rejected. No CUDA mutant compiled.
+  - **Op timings.** 8,192 tokens, preselected IDs, median of 15 cold-L2 graph replays.
+    Widths 1, 8, 16, 17 and 256 took 23.14, 52.35, 89.15, 111.74 and 127.58 µs
+    for BF16 and 23.17, 55.90, 93.31, 81.02 and 107.68 µs for INT8. Single-column
+    BF16 exceeded §10's ~12 µs estimate by 11.14 µs. BF16 slowed across the prompt
+    switch at 17 while INT8 sped up. These points use different widths, so they
+    cannot establish the better kernel at equal width. Use both head flags above.
+  - **Source checks.** `git diff --check` and `git show --check --format=%h abdf3ce4d`
+    on the listed paths, design `git diff --check` and `git diff --cached --check` passed, plus the inline PowerShell Markdown link, anchor and
+    table-width scan (55 local links).
+  - **Open** — Program and end-to-end selector handoff, direct FP8-blocked attention,
+    lossless and upstream parity, and a measured tensor-core decode comparison.
+    These tests supply the token lists and scalar cache planes independently.
+    No model-level performance or reproducibility qualification.
 
 - **Nearest kernels.**
   - Decode/verify: `qsa.cu` `attention_kernel` (FP32 SIMT, 512 threads, 64-token `cp.async` stages, fixed reduction
