@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/paged_kv_cache.h"
 #include "models/mistral5/frontend/frontend.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
@@ -33,6 +34,8 @@ struct RequestBasePlan {
 };
 
 struct Lane {
+    DeviceKVPageReservation permit;
+    std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;
     std::uint32_t prompt = 0, processed = 0, replay_end = 0;
     std::vector<TokenId> tokens;

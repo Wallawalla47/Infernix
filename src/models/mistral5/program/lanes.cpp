@@ -69,6 +69,15 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     if (pending_ || has_context_transaction() || lanes_.at(id.value).active) {
         throw std::logic_error("Mistral 5 overlapping binding");
     }
+    // The last draw is output only. Hold every page up to the last
+    // possible input so a neighbour can never force an arithmetic replay.
+    const auto extent = base.limits.prompt_tokens + std::max(1U, base.limits.effective_output_tokens) - 1;
+    const auto pages = (extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    auto permit = pool_->reserve(pages);
+    if (!permit) {
+        return {.capacity_possible = pages <= pool_->capacity_pages(),
+                .shortage = {.main_kv_pages = static_cast<std::uint32_t>(pages - pool_->available_pages())}};
+    }
     Lane next;
     if (resume) {
         next = std::move(resume->saved);
@@ -81,6 +90,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.tokens.reserve(next.prompt + base.limits.effective_output_tokens);
         next.draws.reserve(next.options.constraint.steps.size());
     }
+    next.pages.reserve(pages);
+    next.permit = std::move(*permit);
     reset_lane(id.value);
     next.epoch = ++epoch_;
     next.active = true;
@@ -104,7 +115,11 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
         auto& l = lane(*pause_);
-        if (result.published) { result.paused.emplace(ResumeState{std::move(l)}); }
+        if (result.published) {
+            l.pages.clear();
+            l.permit.release();
+            result.paused.emplace(ResumeState{std::move(l)});
+        }
         l = {};
         pause_.reset();
     } else {
@@ -143,7 +158,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
 runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode) {
     if (pending_) { throw std::logic_error("Mistral 5 pending output"); }
     for (const auto& u : units) { (void)lane(u.sequence); }
-    // The layout reserves one complete context per resident lane.
+    // The binding permit already covers every unit in the request.
     return {.reserved = true};
 }
 
@@ -300,12 +315,8 @@ PhysicalUsage Program::physical_usage() const noexcept {
     PhysicalUsage result;
     result.capacity.state_slots = plan_.lanes;
     result.capacity.main_kv_pages = plan_.state.spec.main_pages;
-    for (const auto& l : lanes_) {
-        if (l.active) {
-            ++result.occupied.state_slots;
-            result.occupied.main_kv_pages += (l.processed + 63) / 64;
-        }
-    }
+    if (pool_) { result.occupied.main_kv_pages = pool_->allocated_pages() + pool_->reserved_pages(); }
+    for (const auto& l : lanes_) { result.occupied.state_slots += l.active; }
     return result;
 }
 
@@ -315,7 +326,7 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.device.weights = memory_summary().weights.capacity_bytes;
     usage.device.kv = plan_.state.main.payload_bytes() + plan_.pages.region.bytes;
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *
-                           physical.occupied.main_kv_pages;
+                           (pool_ ? pool_->allocated_pages() : 0);
     usage.device.staging = plan_.staging.bytes;
     usage.device.workspace = plan_.main.bytes + plan_.experts.bytes + plan_.sample.bytes;
     usage.device.state = plan_.bytes - usage.device.kv - usage.device.staging - usage.device.workspace;

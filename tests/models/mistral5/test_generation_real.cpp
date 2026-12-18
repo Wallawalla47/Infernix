@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -14,6 +15,57 @@ using namespace infernix;
 
 void check(bool ok, const char* why) {
     if (!ok) { throw std::runtime_error(why); }
+}
+
+void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
+    opts.prefill_chunk = 67;
+    opts.max_concurrency = 8;
+    opts.kv_cache = KvCacheStorage::Fp8E4M3Row256;
+    const auto automatic = Engine::plan(opts);
+    check(automatic.fits && automatic.vram.kv_tokens == 1024, "automatic pool");
+    for (const auto invalid : {64U, 1025U}) {
+        opts.kv_capacity = KvCapacityPolicy::explicit_capacity(invalid);
+        bool refused = false;
+        try { refused = !Engine::plan(opts).fits; }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "out-of-range KV pool accepted");
+    }
+    // One request crosses page 64 during decode, the other seven fit
+    // a page each. Later, admit a prefill that spans the same boundary.
+    opts.kv_capacity = KvCapacityPolicy::explicit_capacity(513);
+    const auto plan = Engine::plan(opts);
+    check(plan.fits && plan.vram.kv_tokens == 576 && plan.vram.kv_bytes * 16 == automatic.vram.kv_bytes * 9,
+          "odd FP8 page count");
+    Engine engine(opts);
+    const auto memory = engine.memory_summary();
+    check(memory.kv_capacity == 576 && memory.kv_capacity_max_page_groups == 16 &&
+          memory.kv_payload_bytes == plan.vram.kv_bytes &&
+          memory.runtime_reservation_bytes == memory.sequence.capacity_bytes + memory.workspace.capacity_bytes,
+          "resolved KV memory");
+    RequestOptions request;
+    request.execution.requested_output_tokens = 12;
+    request.execution.sampling.temperature = 0.0F;
+    request.stop.include_model_defaults = false;
+    request.output.raw = true;
+    std::vector<GenerationHandle> jobs;
+    std::vector<std::vector<TokenId>> inputs;
+    for (int i = 0; i < 9; ++i) {
+        auto& ids = inputs.emplace_back(i == 0 ? 60 : i == 8 ? 67 : i + 4);
+        for (std::size_t j = 0; j < ids.size(); ++j) { ids[j] = prompt[(i + j) % prompt.size()]; }
+        jobs.push_back(engine.submit(engine.prepare_tokens(ids), request));
+    }
+    std::vector<std::vector<TokenId>> generated;
+    for (auto& job : jobs) { generated.push_back(job.wait().generated_token_ids); }
+    const auto stats = engine.runtime_stats();
+    std::printf("eight-row rounds %llu, preemptions %llu, occupied %u\n",
+                static_cast<unsigned long long>(stats.execution.decode_by_batch[7].count),
+                static_cast<unsigned long long>(stats.preemptions), stats.device_main_kv_occupied_pages);
+    check(stats.execution.decode_by_batch[7].count && !stats.preemptions, "eight-row generation");
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto solo = engine.generate(engine.prepare_tokens(inputs[i]), request);
+        check(generated[i].size() == 12 && generated[i] == solo.generated_token_ids, "shared KV changed output");
+    }
+    std::puts("PASS shared FP8 KV, eight lanes, odd pool, page crossing and serial comparison");
 }
 
 void test(const char* path) {
@@ -31,6 +83,7 @@ void test(const char* path) {
     {
         const auto plan = Engine::plan(opts);
         check(plan.fits && plan.vram.kv_tokens == 256, "generation plan");
+        opts.kv_capacity = KvCapacityPolicy::explicit_capacity(128);
         Engine engine(opts);
         prompt = engine.tokenize_text("The capital of France is");
         const auto other = engine.tokenize_text("The colour of the sky is");
@@ -84,6 +137,12 @@ void test(const char* path) {
         const auto capped = engine.generate(engine.prepare_tokens(boundary), request);
         check(capped.generated_token_ids.size() == 4 && capped.finish_reason == FinishReason::ContextCapacity,
               "terminal context boundary");
+        const auto pairs = engine.runtime_stats().execution.decode_by_batch[1].count;
+        auto full = engine.submit(engine.prepare_tokens(boundary), request);
+        auto waiting = engine.submit(engine.prepare_tokens(prompt), request);
+        check(full.wait().generated_token_ids == capped.generated_token_ids &&
+              waiting.wait().generated_token_ids == generated, "pool contention");
+        check(engine.runtime_stats().execution.decode_by_batch[1].count == pairs, "oversubscribed page pool");
         check(engine.generate(engine.prepare_tokens(prompt), request).generated_token_ids == generated, "lane reuse");
         runtime::testing::set_nonfinite_fault(2);
         bool rejected = false;
@@ -106,6 +165,8 @@ void test(const char* path) {
         std::puts("PASS generation, concurrent rows, cancellation, sampling and constrained draws");
     }
 
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    test_pool(opts, prompt);
     opts.purpose = EnginePurpose::CausalScoring;
     Engine scoring(opts);
     auto ids = prompt;

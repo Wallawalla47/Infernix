@@ -47,7 +47,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         o.mistral5_weights != Mistral5Weights::Exact) {
         throw std::invalid_argument("invalid Mistral 5 weights");
     }
-    if (o.prefill_chunk > 4096) { throw std::invalid_argument("Mistral 5 chunk exceeds 4096"); }
+    if (o.prefill_chunk > m::kMaxPrefillChunk) { throw std::invalid_argument("Mistral 5 chunk exceeds 4096"); }
     o.prefill_chunk = std::min(o.max_context, o.prefill_chunk ? o.prefill_chunk : 128U);
     if (scoring && (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
         o.speculative.backend != SpeculativeBackend::None || o.speculative.backend_auto ||
@@ -70,14 +70,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
             o.speculative.ngram_draft_tokens) {
             throw std::invalid_argument("Mistral 5 plain generation requires text and no explicit drafting or cache file");
         }
-        const auto tokens = ((o.max_context + 63) / 64) * 64 * o.max_concurrency;
+        const auto lane_pages = (o.max_context + 63) / 64;
+        const auto pages = (o.kv_capacity.explicit_tokens + 63ULL) / 64;
         if (o.kv_capacity.mode == KvCapacityMode::Explicit &&
-            (o.kv_capacity.explicit_tokens + 63ULL) / 64 != tokens / 64) {
-            throw std::invalid_argument("Mistral 5 plain generation reserves one full KV context per lane, use automatic capacity");
+            (pages < lane_pages || pages > lane_pages * o.max_concurrency)) {
+            throw std::invalid_argument("Mistral 5 KV capacity must cover one to max-concurrency contexts in pages");
         }
-        o.kv_capacity = KvCapacityPolicy::explicit_capacity(tokens);
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 plain generation, one private context per lane, eager execution without prefix reuse");
+                           "Mistral 5 plain generation, shared KV pool, eager execution without prefix reuse");
     }
     o.context_cache = ContextCacheOptions{.enabled = false};
     o.enable_vision = false;
@@ -110,11 +110,28 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     const auto budget = after > headroom ? after - headroom : 0;
     const auto ram = pinned + plan.direct.later_pinned_bytes;
     auto reason = artifact::pinned_shortfall(plan.direct, host.available_physical);
-    if (reason.empty() && host.available_commit < ram) { reason = "Mistral 5 scoring exceeds available host commit"; }
+    if (reason.empty() && host.available_commit < ram) { reason = "Mistral 5 execution exceeds available host commit"; }
     // Prepare native views at the same offsets as a load. Planning only
     // reads the small binding constants and never allocates the payloads.
     auto geometry = m::load_trunk(reader, m::TrunkPlan(plan), nullptr);
-    auto layout = m::plan_program(geometry, o);
+    const auto minimum = (o.max_context + 63) / 64;
+    const auto maximum = minimum * o.max_concurrency;
+    auto layout = m::plan_program(geometry, o, minimum);
+    const auto minimum_bytes = layout.bytes;
+    if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
+        const auto requested = (o.kv_capacity.explicit_tokens + 63) / 64;
+        if (requested != minimum) { layout = m::plan_program(geometry, o, requested); }
+    } else if (minimum < maximum && minimum_bytes <= budget) {
+        // A 64-token FP16 scale plane occupies 128 B, aligned to 256 B.
+        // Price the actual layouts rather than assuming a constant stride.
+        auto upper = maximum;
+        while (layout.state.spec.main_pages < upper) {
+            const auto mid = (layout.state.spec.main_pages + upper + 1) / 2;
+            auto candidate = m::plan_program(geometry, o, mid);
+            if (candidate.bytes <= budget) { layout = std::move(candidate); }
+            else { upper = mid - 1; }
+        }
+    }
     const auto pages = layout.state.spec.main_pages;
     const auto payload = layout.state.main.payload_bytes();
     if (planned) {
@@ -127,7 +144,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
         v.page_group_tokens = 64;
         v.bytes_per_page_group = payload / pages;
         v.workspace_bytes = layout.bytes - layout.state.bytes;
-        v.minimum_reservation_bytes = layout.bytes;
+        v.minimum_reservation_bytes = minimum_bytes;
         v.planned_bytes = required + layout.bytes;
         v.headroom_bytes = headroom;
         v.left_bytes = budget > layout.bytes ? budget - layout.bytes : 0;
@@ -136,7 +153,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
         planned->ram.tier = EnginePlanExpertTier::Full;
         plan_ram_totals(*planned, ram);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
-        if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 scoring exceeds available VRAM"); }
+        if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
         planning.complete();
         return {};
     }
@@ -144,6 +161,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 execution exceeds available VRAM"); }
     const SequenceCapacityCurve curve{64, pages, pages, layout.bytes, payload / pages};
     auto resolution = resolve_kv_capacity(o.kv_capacity, curve, budget, 0);
+    resolution.maximum_main_page_groups = maximum;
+    resolution.minimum_runtime_reservation_bytes = minimum_bytes;
     resolution.automatic_headroom_bytes = headroom;
     planning.complete();
     ConstructedMistral5 out;

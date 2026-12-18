@@ -21,7 +21,8 @@ void Program::count(int index, std::span<const TokenId> tokens) {
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
-    if (batch < 1 || batch > plan_.lanes || width < 1 || (decode ? width != 1 : batch != 1)) {
+    if (batch < 1 || batch > plan_.lanes || width < 1 || width > plan_.chunk ||
+        (decode ? width != 1 : batch != 1)) {
         throw std::logic_error("Mistral 5 generation batch");
     }
     const auto stream = device_.stream;
@@ -29,7 +30,11 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     auto selectors = plan_.rows.bind(backing_).slice(0, 0, batch);
     auto positions = plan_.locations.bind(backing_).slice(0, 0, n);
     auto append = plan_.append.bind(backing_).slice(0, 0, n);
-    std::array<int, kMaxLanes> slots{}, input{}, pos{}, physical{};
+    std::array<int, kMaxLanes> slots{}, input{}, pos{};
+    // Prefill can cross a logical page boundary into a non-adjacent
+    // physical group. KV and index writes share this exact slot list.
+    std::array<int, kMaxPrefillChunk> physical;
+    const auto pages = plan_.pages.bind(backing_);
     for (int i = 0; i < batch; ++i) {
         auto& l = lane(rows[i]);
         if (l.processed + width > l.tokens.size() || l.processed + width > plan_.context) {
@@ -38,21 +43,34 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         slots[i] = static_cast<int>(rows[i].lane);
         input[i] = l.tokens[l.processed];
         pos[i] = static_cast<int>(l.processed);
-        physical[i] = slots[i] * plan_.pages_per_lane * 64 + pos[i];
+        const auto needed = (l.processed + width + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        if (l.pages.size() < needed) {
+            const auto old = l.pages.size();
+            std::array<int, kMaxPrefillChunk / kPagedKVPageSize + 1> added;
+            while (l.pages.size() < needed) {
+                auto page = pool_->materialize_one(l.permit);
+                added[l.pages.size() - old] = static_cast<int>(pool_->page_number(page.handle()));
+                l.pages.push_back(std::move(page));
+            }
+            auto* row = static_cast<int*>(pages.data) + slots[i] * plan_.pages_per_lane;
+            upload_pinned(row + old, added.data(), (needed - old) * sizeof(int), stream);
+        }
+        for (int j = 0; j < width; ++j) {
+            const int logical = pos[i] + j;
+            const auto page = pool_->page_number(l.pages[logical / kPagedKVPageSize].handle());
+            physical[i * width + j] = static_cast<int>(page) * kPagedKVPageSize + logical % kPagedKVPageSize;
+        }
     }
     upload_pinned(selectors.data, slots.data(), selectors.bytes(), stream);
+    upload_pinned(append.data, physical.data(), append.bytes(), stream);
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
     if (decode) {
         upload_pinned(ids.data, input.data(), ids.bytes(), stream);
         upload_pinned(positions.data, pos.data(), positions.bytes(), stream);
-        upload_pinned(append.data, physical.data(), append.bytes(), stream);
     } else {
         upload_pinned(ids.data, lane(rows[0]).tokens.data() + pos[0], ids.bytes(), stream);
         positions = plan_.positions.bind(backing_).slice(0, pos[0], width);
-        std::vector<int> locations(width);
-        for (int i = 0; i < width; ++i) { locations[i] = physical[0] + i; }
-        upload_pinned(append.data, locations.data(), append.bytes(), stream);
         if (recurrent.size() > sequence.size()) { throw std::invalid_argument("too many Mistral 5 GDP layers"); }
         for (std::size_t i = 0; i < recurrent.size(); ++i) {
             sequence[i] = {recurrent[i].history.slice(2, slots[0], 1),
@@ -63,7 +81,6 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     for (auto& cache : state_.attention) {
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
     }
-    const auto pages = plan_.pages.bind(backing_);
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     call.sparse = {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
                               .batch = batch, .width = width},

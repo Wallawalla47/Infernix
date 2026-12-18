@@ -9,9 +9,12 @@ See [CUDA synchronization](cli.md#cuda-synchronization) for the shared `INFERNIX
 
 For [Mistral 5 Nano text generation](cli.md#mistral-5-nano-text-generation),
 use `--spec off --kv-capacity auto` and choose `--weights default|served|exact`.
-The plain route reserves a full context per lane, including decision lanes.
-An explicit capacity must cover exactly that number of 64-token pages.
-Each request starts at the root. Use `--plan FILE` to check memory before
+The plain route shares a pool of 64-token pages across all lanes. Automatic
+capacity fits up to one full context per lane. An explicit pool must fit
+at least one full context and cannot exceed that same maximum. At admission
+each request reserves space for its prompt and output budget. Requests
+wait when there is too little room, and each starts at the root.
+Use `--plan FILE` to check memory before
 loading the model. Explicit prefix persistence and vision are unavailable.
 
 ```bash

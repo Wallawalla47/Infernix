@@ -6,6 +6,8 @@
 
 namespace infernix::models::mistral5 {
 
+inline constexpr int kMaxPrefillChunk = 4096;
+
 struct ProgramLayout {
     StateLayout state;
     LayoutRegion main, experts, staging;
@@ -19,7 +21,8 @@ struct ProgramLayout {
     int chunk = 0, context = 0, staging_slots = 0;
 };
 
-[[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options);
+[[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
+                                         std::uint32_t physical_pages);
 
 // One Program per Engine. Scoring and generation share native forward storage.
 class Program {
@@ -92,7 +95,6 @@ private:
     void sync();
     void count(int lane, std::span<const TokenId> tokens);
 
-    std::vector<Lane> lanes_;
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
     std::optional<SequenceHandle> binding_, pause_;
     std::array<SequenceHandle, kMaxLanes> current_{};
@@ -109,6 +111,9 @@ private:
     CudaCompletionEvent ready_, done_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
+    // Destroy lane permits before the pool, and the pool before its backing.
+    std::optional<DeviceKVPagePool> pool_;
+    std::vector<Lane> lanes_;
     std::vector<ops::MoeExpertSource> sources_;
 };
 

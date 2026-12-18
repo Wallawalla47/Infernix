@@ -24,20 +24,19 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 
 } // namespace
 
-ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options) {
+ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options, std::uint32_t physical_pages) {
     ProgramLayout plan;
     plan.context = static_cast<int>(options.max_context);
     plan.chunk = static_cast<int>(options.prefill_chunk);
     if (plan.context < 2 || plan.context > trunk.config.max_position_embeddings ||
-        plan.chunk < 1 || plan.chunk > plan.context) {
+        plan.chunk < 1 || plan.chunk > kMaxPrefillChunk || plan.chunk > plan.context) {
         throw std::invalid_argument("Mistral 5 context or chunk exceeds its bounds");
     }
     plan.generation = options.purpose == EnginePurpose::Generation;
     plan.lanes = static_cast<int>(options.max_concurrency);
     plan.pages_per_lane = (plan.context + 63) / 64;
-    const int pages = plan.pages_per_lane * plan.lanes;
     const int columns = std::max(plan.lanes, plan.chunk);
-    plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, static_cast<unsigned>(pages), 0, options.kv_cache});
+    plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages, 0, options.kv_cache});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
@@ -87,7 +86,9 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     std::vector<int> sequence(std::max(plan_.context, plan_.lanes * plan_.pages_per_lane));
     std::iota(sequence.begin(), sequence.end(), 0);
     arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
-    arena_.copy_from_host(sequence.data(), plan_.pages.region.bytes, plan_.pages.region.offset);
+    if (!plan_.generation) {
+        arena_.copy_from_host(sequence.data(), plan_.pages.region.bytes, plan_.pages.region.offset);
+    }
     const std::vector<int> frames(512, -1);
     arena_.copy_from_host(frames.data(), plan_.missing.region.bytes, plan_.missing.region.offset);
     std::span<std::int32_t> flags;
@@ -100,6 +101,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
     state_ = plan_.state.bind(backing_, zero, flags);
     if (plan_.generation) {
+        pool_.emplace(backing_, plan_.state.main);
         lanes_.resize(plan_.lanes);
         masks_.resize(plan_.masks.region.bytes / 4);
     }
