@@ -2560,12 +2560,33 @@ the code before it the cases fail (an unregistered profile).
     MTP stem 0.001378. Q4, BF16, K/V split history and replacement
     checks passed. Full Engine width check in §11.
 
-- **Claimed (2026-12-18, Codex)** — Accelerate exact MXFP8
-  products for the reference by proving when every partial sum
-  fits in 64 bits. Keep wide accumulation outside this range.
-  Check exact results, cancellation across the cutoff and
-  bitwise repeat of the 3404-target serving reference. This
-  targets the cost of quality evaluation.
+- **Built (2026-12-18, Codex)** — `a1d5657f5`, claim `0086a85c8`.
+  `src/ops/linear/mxfp8/mxfp8_product.cu`,
+  `tests/ops/linear/test_mxfp8_activation.cpp`. Exact signed 64-bit
+  reduction when the combined scale span is at most 13 (E4M3FN ×
+  E4M3FN, K ≤ 12288) or 29 (E4M3FN × E2M1, K ≤ 4096). Otherwise
+  retain 19 limbs. Both finish with one exact BF16 rounding.
+  - §11's combined build and machine. Ran
+    `build-windows\tests\Release\infernix_ops_linear_test.exe mxfp8_activation`
+    and `build-windows\tests\Release\infernix_ops_offloaded_moe_test.exe offloaded_moe_mxfp4`.
+    Passed. Extreme cancellation and the two adjacent spans at
+    K 3072/4096/12288 dense and 768/4096 expert against exact FP64
+    values for both signs, eight eager/graph cases for both zero
+    modes. All widths and placements agreed with the exact expert
+    on 40 random records, zero checkpoint records in this Op test.
+  - Mutated the cutoff arithmetic in Python 3.11.15 (no compiled
+    mutant). Both one-bit increases changed the sign bit for the
+    max-code cases. Unshifted first group included. Command passed.
+    ```powershell
+    & 'E:\Infernix\.local\venv311-cuda\Scripts\python.exe' -B -c 'import sys
+    assert sys.version_info[:2] == (3,11)
+    for k,b,d in [(12288,448*512,13),(4096,12,29)]:
+     for shift in (d,d+1):
+      v=448*512*b*(32+((k-32)<<shift))
+      print(k,shift,v, v>=1<<63)
+      assert (v>=1<<63)==(shift>d) and v<1<<64'
+    ```
+    Full two-block repeat and 3404-target score comparison pending.
 
 - **Built (2026-12-18, Codex)** — `79c9d94f3`, claim
   `ae82d587e`. `include/infernix/ops/{mxfp8_activation,mxfp8_product}.h`,
@@ -3154,14 +3175,61 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
-- **Claimed (2026-12-18, Codex)** — Test the wide-call
-  incumbent at 4096/8192/16384 with one lane and explicit chunk
-  choices. Only that lane can be scheduled. No concurrent decode
-  step may be delayed behind these wider calls, so keep the
-  existing 4096 bound for multiple lanes. Compare matched expert
-  budgets, partial pages, full logits and successors before
-  considering a default change. The tiled span, CPU and multi-lane
-  service gates below remain separate.
+- **Built (2026-12-18, Codex)** — `5ae324d70`, claim `2bae50d9c`.
+  `src/models/mistral5/program/program.h`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/models/mistral5/test_prefill_real.cpp`, `docs/cli.md`.
+  Explicit chunks through 16384 for one-lane default-weight INT8 generation.
+  Automatic stays at most 4096 pending the natural frame trade-off.
+  - Shared RTX 5090, MSVC Release, CUDA 13.4.92, §5.1 full artifact.
+    Extracted a fixed mixed stream in WSL under the build lock with
+    `source "$HOME/nemochonk/venv/bin/activate" && python -B -c "$1"`,
+    passing this program (16384 ids, 4039 distinct).
+    ```python
+    from pathlib import Path; from mistral_common.tokens.tokenizers.tekken import Tekkenizer; t=Tekkenizer.from_file("/mnt/e/Infernix/.local/nemochonk/slices/codex-m1-1218/served/tekken.json"); src=Path("/mnt/e/Infernix/.local/wt-mistral5-design/eval/corpora/perplexity-1m/data"); ids=sum([t.encode((src/d/"00.txt").read_text(encoding="utf8"),bos=(d=="wikitext"),eos=False)[:4096] for d in ("wikitext","pg19","zhwiki","ninfer")],[]); assert len(ids)==16384 and 0<=min(ids)<=max(ids)<262144; print(len(ids),len(set(ids))); open("/mnt/e/Infernix/.local/nemochonk/codex-score-1218/mixed-16k.ids","x").write(" ".join(map(str,ids)))
+    ```
+    ```powershell
+    $t = 'infernix_mistral5_prefill_real_test','infernix_mistral5_chain_real_test','infernix-serve','infernix','infernix_bench','infernix-perplexity'
+    build_native_target.bat @t
+    build_native_target.bat infernix_ops_linear_test infernix_ops_offloaded_moe_test @t
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    $env:INFERNIX_TEST_MISTRAL5_CORPUS='E:\Infernix\.local\nemochonk\codex-score-1218\mixed-16k.ids'
+    foreach($mode in '0','1'){
+        $env:INFERNIX_TEST_MISTRAL5_WIDE=$mode
+        .\build-windows\tests\Release\infernix_mistral5_prefill_real_test.exe
+    }
+    ```
+    First build failed C2440/C4473 (optional workspace bytes in printf).
+    Unwrapped the value, rebuilt with C4244 and failed mode 0 with
+    bad optional access before the first request. Read frames from the
+    startup memory summary instead of first-request statistics, checked
+    hit-counter presence, used float zero for temperature. Combined build
+    passed without those warnings, including the pending C8 / cache work.
+    Both modes passed. Mutations 16385 and C2 at 8192 refused. Within
+    each mode all three 262144-logit FP32 draws at both lengths matched
+    4096 bit for bit across widths. K1 also matched seven greedy IDs at
+    16377 tokens with verification active. Load conversion 2.000–2.017 s.
+  - Once in order per process, cold 16384 then 8193 with retained
+    expert cache, no prefix reuse, context 16388. Adjusted headroom by
+    the non-frame byte delta. Plans and actuals agreed. Free VRAM varied,
+    leaving one or two extra frames at 4096, so this is approximate matching.
+    TTFT in seconds, prefill in tokens/s, distinct hits / routed records
+    summed across prompt calls and layers. Natural frames from planning only.
+
+  | Draft | Chunk | Natural / actual frames | Workspace bytes | 16384 TTFT / rate / hits | 8193 TTFT / rate / hits |
+  | --- | ---: | ---: | ---: | --- | --- |
+  | Off | 4096 | 7865 / 6875 | 1207918080 | 13.15021 / 1246.38 / 17296 of 43122 | 5.72573 / 1431.12 / 13335 of 21107 |
+  | Off | 8192 | 7534 / 6873 | 2306503168 | 11.42031 / 1435.49 / 6564 of 24816 | 5.11155 / 1603.30 / 7057 of 11806 |
+  | Off | 16384 | 6873 / 6873 | 4503673344 | 10.48186 / 1563.81 / 0 of 13771 | 5.39773 / 1519.42 / 5723 of 11527 |
+  | K1 | 4096 | 7545 / 6510 | 1264408064 | 13.29711 / 1232.65 / 16356 of 43122 | 5.83795 / 1403.63 / 12649 of 21107 |
+  | K1 | 8192 | 7199 / 6509 | 2413324800 | 11.52478 / 1422.42 / 6215 of 24816 | 5.20374 / 1574.65 / 6659 of 11806 |
+  | K1 | 16384 | 6509 / 6509 | 4711158272 | 10.54574 / 1554.14 / 0 of 13771 | 5.40103 / 1518.73 / 5437 of 11527 |
+
+  The 16K chunk won cold (20.3–20.7% less TTFT vs 4096) but cost
+  0.197–0.286 s more than 8192 on the shorter repeat. K1 raised
+  TTFT on all six inputs. No decode throughput, multi-lane latency,
+  CPU assist or tiled span claim. The strict matched-frame and larger
+  context gates below remain open.
 
 - **Built (2026-12-18, Codex)** — `9ba3165e3`,
   `src/runtime/engine/mistral5_instance.{h,cpp}`,
