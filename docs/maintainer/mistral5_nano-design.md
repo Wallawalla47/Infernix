@@ -1301,6 +1301,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
+- **Claimed (2026-12-18, Codex)** — WS2 group-16 sparse MQA decode/verify and prompt
+  attention over §9.5 token IDs, including the eight existing KV storages, Op tests and
+  bench entry. Leaves the ninth FP8-blocked cache codec and Program integration open.
+
 - **Nearest kernels.**
   - Decode/verify: `qsa.cu` `attention_kernel` (FP32 SIMT, 512 threads, 64-token `cp.async` stages, fixed reduction
     order, eight `KVTile<Storage>` loaders, split merge).
