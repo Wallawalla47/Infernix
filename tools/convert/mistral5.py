@@ -10,7 +10,7 @@ position; or nothing. The text config carries ``params.json`` verbatim, the one 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from typing import Mapping
@@ -497,6 +497,9 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
     records = {"text": {"config": config, "resources": {TOKENIZER: resource}}}
     model = Model(records, resources={resource: tekken}, token_count=vocab, special_token_ids=tuple(range(specials)))
     entries, groups = text_entries(params)
+    if "mtp" in components:  # the drafter's logits come from the trunk's head (as Qwen4's MTP reads it)
+        entries = [replace(e, inputs=e.inputs + ("mtp/final_hidden",)) if e.name == "text/output_head" else e
+                   for e in entries]
     _add_entries(model, base, entries, "text")
     shape = expert_shape(params)
     for block in validate_params(params):
@@ -605,7 +608,9 @@ def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
     entries, _ = text_entries(model.config["params"])
     for entry in entries:
         name = entry.name
-        for source_input in entry.inputs:
+        # The model's inputs, not the entry's: the head also has the MTP's Use when the drafter is converted, and a
+        # parameter's Uses declare the same load forms (artifact container §8).
+        for source_input in model.parameters[name].inputs:
             if entry.qscale:
                 plane = scale_plane(base, entry.qscale, (entry.shape[0], entry.shape[1] // 32))
                 recipe.use(name, source_input, activation_policy="AllowA8", load_forms=["mxfp8_stored_v1"],

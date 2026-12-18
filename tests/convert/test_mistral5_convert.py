@@ -194,6 +194,9 @@ def test_the_mtp_converts_to_its_drafting_forms(tmp_path):
         assert formats["mtp/stem"] == {"q8_g32_fp16"} and formats["mtp/moe/experts/3/down"] == {"q2_g64_fp16"}
         assert formats["mtp/moe/router"] == {"bf16"} and formats["mtp/attention/indexer/weights"] == {"bf16"}
         assert _bound(artifact, directory.bindings["mtp/moe/router"]) == _words(tensors["mtp_layers.0.gate.weight"])
+        # The drafter reads the trunk's head through its own Use, with the head's load form.
+        head = {u["input"]: u.get("load_forms") for u in directory.uses if u["parameter"] == "text/output_head"}
+        assert head == {"text/final_hidden": ["q8_g32_canonical_v1"], "mtp/final_hidden": ["q8_g32_canonical_v1"]}
 
 
 def test_an_mtp_expert_reads_as_its_exact_values(tmp_path):

@@ -290,9 +290,13 @@ def verify(model: Path, artifact_path: Path) -> dict:
         if (text["config"].get("architectures"), text["config"].get("model_type")) != (
                 ["MistralLarge5ForCausalLM"], "mistral_large5"):
             raise AssertionError("the text config does not name MistralLarge5ForCausalLM / mistral_large5")
-        if "mtp" in directory.components and \
-                directory.components["mtp"]["config"].get("architectures") != ["MistralLarge5MTP"]:
-            raise AssertionError("the mtp config does not name MistralLarge5MTP")
+        if "mtp" in directory.components:
+            if directory.components["mtp"]["config"].get("architectures") != ["MistralLarge5MTP"]:
+                raise AssertionError("the mtp config does not name MistralLarge5MTP")
+            # The drafter's logits come from the trunk's head: it needs its own Use there.
+            if not any(u["parameter"] == "text/output_head" and u["input"] == "mtp/final_hidden"
+                       for u in directory.uses):
+                raise AssertionError("the MTP has no Use on text/output_head")
         if "vision" in directory.components and directory.components["vision"]["config"] != {
                 "model_type": "pixtral", "vision_encoder": params["vision_encoder"]}:
             raise AssertionError("the vision config is not pixtral with params.json's vision_encoder")
