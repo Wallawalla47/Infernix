@@ -3188,6 +3188,50 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   Compare output bits, acceptance, TTFT and time per emitted
   token with eager mode, including short and sparse histories.
 
+- **Built (2026-12-18, Codex)** — `358b687ca`, claim `728008222`.
+  `tools/bench/{mistral5_drafting.py,ttft/profiles.py}`. Both Nano
+  HTTP campaigns explicitly disable persisted expert seeds. Added
+  `--compare-graphs` and `--max-depth` with alternating graph/eager
+  order, token/finish/acceptance matching, server TTFT, prefill
+  tokens/s, aggregate decode intervals/s and individual regressions.
+  - Windows Python 3.11.15 CPU, `python -m py_compile
+    tools/bench/mistral5_drafting.py tools/bench/ttft/profiles.py` passed.
+    `python -B -` with the following checks on §12's `varied-2` passed.
+    ```python
+    import json,math
+    from pathlib import Path
+    from tools.bench.mistral5_drafting import compare,prompts
+    from tools.bench.ttft.profiles import NANO_COMMON_ARGS
+    assert NANO_COMMON_ARGS[NANO_COMMON_ARGS.index("--expert-state")+1]=="off"
+    p=Path(r'E:\Infernix\.local\nemochonk\codex-score-1218\varied-2')
+    def read(k):
+     rows=json.loads((p/f"k{k}.json").read_text())
+     for r,m in zip(rows,[m for m in map(json.loads,(p/f"k{k}.jsonl").open(encoding="utf8")) if "result" in m],strict=True):
+      r.update({k:m["timings_seconds"][k] for k in ("ttft","prefill")})
+     assert [r['name'] for r in rows]==[k for k,_ in prompts()]*2
+     return rows
+    control=read(0)
+    for k in range(4):
+     rows=read(k)
+     for i,res in enumerate(compare(control,rows)):
+      phase=rows[i*8:i*8+8]
+      assert res['requests']==8 and math.isclose(res['ttft_ms'],sum(r['ttft']*125 for r in phase))
+      assert math.isclose(res['prefill_tps']*sum(r['prefill'] for r in phase),sum(r['timings']['prompt_n'] for r in phase))
+      print(k,i,round(res["ttft_ms"],2),round(res["prefill_tps"],2),round(res["decode_tps"],2))
+     assert len(list(compare(rows,rows,same_depth=True)))==2
+     for change in ({'ids':[]},{'phase':'stale'},{'accepted':-1},{'drafted':-1}):
+      try:list(compare(rows,[rows[0]|change,*rows[1:]],same_depth=True))
+      except ValueError:pass
+      else:raise AssertionError(change)
+    print('64 observed samples, 16 mutations passed')
+    ```
+    K0/1/2/3 mean TTFT in ms for first/repeat was 297.32/281.47,
+    309.94/289.37, 306.02/282.68, 307.35/282.36. Prefill tokens/s
+    491.50/519.44, 471.43/505.39, 477.82/517.39, 475.69/517.84.
+    The 16 mismatched IDs, phase, acceptance and draft-count cases
+    were all refused. These are earlier eager measurements, with
+    the graph trial pending.
+
 - **Built (2026-12-18, Codex)** — `5ae324d70`, claim `2bae50d9c`.
   `src/models/mistral5/program/program.h`,
   `src/runtime/engine/mistral5_instance.cpp`,
@@ -3736,6 +3780,17 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   `--lossless`. Compare the served reference on R1-S8. Check
   default selection, refusal on other families, page addressing,
   split and batched invariance, and packed-byte accounting.
+
+- **Built (2026-12-18, Codex)** — `865f13b23`, claim `73b85d5f0`.
+  `tools/mistral5/upstream_check.py`,
+  `tests/models/mistral5/test_r1_captures.py`. R1-S8 accepts only
+  served BF16-expert reference traces with blocked FP8 against the
+  fork's `fp8_ds_mla`. The original BF16 controls remain distinct.
+  Windows Python 3.11.15, CPU (one BLAS/OMP thread), `python -m
+  py_compile tools/mistral5/upstream_check.py tests/models/mistral5/test_r1_captures.py`
+  and `python -B -m unittest tests.models.mistral5.test_r1_captures`
+  passed, eight tests. Rejected both KV swaps, ordinary A16 and
+  MXFP8 expert mismatches. Full Engine pair still pending.
 
 - **Claimed (2026-12-18, Codex)** — Bind the content-addressed
   prefix cache to Mistral generation. Share the paged transfer
