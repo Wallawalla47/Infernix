@@ -6,6 +6,7 @@ The host oracle uses powers of two, nearest-even rounding and finite
 saturation, without any torch quantization, GPU code or swizzle helper.
 """
 
+import argparse
 import json
 
 import numpy as np
@@ -77,6 +78,12 @@ def probe(k):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-flush", action="store_true",
+                        help="check the SM120 signed zero convention and still report mathematical differences")
+    args = parser.parse_args()
     results = [probe(k) for k in (3072, 4096, 12288)]
     print(json.dumps(results, indent=2))
+    if args.expect_flush:
+        raise SystemExit(int(any(r["scales"] or r["flush_residual_codes"] for r in results)))
     raise SystemExit(int(any(r["mismatched_groups"] for r in results)))
