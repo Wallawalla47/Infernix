@@ -1696,9 +1696,8 @@ Tests taken from bugs other engines found on related Ops:
     refused: there is no template). Marks what the model writes (each assistant message, `[THINK]` through `</s>`).
     Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
     withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
-  - **Refused until later slices:** images; output constraints and tool policies (required, named, non-parallel,
-    strict, or `ToolConstraintMode::Basic` calls: the constrained route); the answer opener, so `/v1/decide`, until
-    its slice builds it with the empty-`[THINK]` prefill (owner decision 2026-12-18, under Thinking controls below).
+  - **Refused until later slices:** images; the answer opener, so `/v1/decide`, until its slice builds it with the
+    empty-`[THINK]` prefill (owner decision 2026-12-18, under Thinking controls below).
   - **Response formats (2026-12-18).** `PromptOptions::response_format` carries a JSON object or JSON schema format
     (serving's `translate.cpp` copies it from the request's constraint; other constraints leave it unset), and the
     frontend renders it as the `json_schema` setting. Other families' prompts do not change. The constraint itself is
@@ -1763,6 +1762,22 @@ Tests taken from bugs other engines found on related Ops:
     choice over the tekken vocabulary.
   - `--tolerant-tool-calls` gets Mistral-format recoveries taken from the reference parser's behaviour (the first JSON
     value; the `{` separator).
+  - **Constrained route built (2026-12-18, `src/models/mistral5/frontend/constraints.{h,cpp}`, Inkling 2's
+    structure).** A turn is reasoning (`[THINK]` blocks; a prompt-opened one starts inside), then the content
+    constraint's text, or free text and then calls, each `[TOOL_CALLS]NAME[ARGS]ARGS` (ARGS a strict tool's schema,
+    else any object; whitespace runs of at most 32), then `</s>`. The four markers are spelled 0xFF in the compiler's
+    vocabulary, so only token rules write them. Tool policies as Qwen's and Inkling's contract (auto, required,
+    named, none, parallel false; a JSON answer or calls); `ToolConstraintMode::Basic`, the default, protects every
+    call; Automatic leaves non-strict auto calls free. Custom stops, raw output and a non-JSON answer beside tools are
+    refused. Strict tool schemas keep their property order (the frontend's JSON is ordered).
+  - **Evidence:** `infernix_mistral5_constraints_real_test` on the checkpoint's tekken.json: seeded mask walks of ten
+    constrained turns (schema, regex, choice, required, named strict with parallel false, none, auto, a JSON answer
+    or calls, JSON under a thinking budget, a prompt-opened `[THINK]`), 3-6 of 6 walks a case reaching `</s>`, every
+    finished walk's output valid; first masks (only `[THINK]` of the markers before an answer, only `[/THINK]` inside
+    an opened block); out-of-mask tokens refused; four refusals. Mutations caught: parallel ignored (4 walks with 2-3
+    calls), the opened block ignored (first mask and 4 walks). The test's JSON oracle is Python's json (a number past
+    binary64's range is valid JSON, which nlohmann's parser refused: found under a mutation's other seeds).
+    Not yet: mask cost measurements, an Engine-level constrained run (no Program yet).
 - **APIs.** OpenAI chat and responses, Anthropic messages, `/v1/decide` (single-token labels in tekken), score,
   `/v1/models`, metrics, slots and monitor. These are generic.
 - **Frontend exit gate: protocol and replay parity.**
@@ -1919,10 +1934,10 @@ Tests taken from bugs other engines found on related Ops:
 | `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families; `/v1/decide`'s answer opener is the empty `[THINK][/THINK]` (owner 2026-12-18, §15) | Reuse; Build the opener | schema tests; decide quality row | Pending |
 | Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
-| Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Pending |
+| Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Parser, session and policies built 2026-12-18 (§15); custom tools and the Engine-level `tools` test pending |
 | `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
-| Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Pending |
-| `reasoning_effort` mapping | yes | low/high/max; none and thinking off refused (SQ8, owner 2026-12-18) | Build | goldens | Encoder built (chat golden); mapping decided, frontend not built |
+| Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Frontend route built 2026-12-18 (mask walks, §15); Engine-level pending |
+| `reasoning_effort` mapping | yes | low/high/max; none and thinking off refused (SQ8, owner 2026-12-18) | Build | goldens | Built 2026-12-18 (encoder goldens; frontend test: each effort's ids at its mapped setting) |
 | Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Pending |
 | Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
 | Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Pending |

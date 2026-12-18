@@ -253,13 +253,17 @@ int main() {
                        .empty(),
                   "a prompt past the context is refused");
             const auto prompt = frontend.prepare(PromptInput{.messages = hi, .options = {.tool_jsons = {kWeather}}});
-            check(!refusal([&] { (void)frontend.make_output_session(prompt, {}); }).empty(),
-                  "Basic-protected calls are refused until the constrained route");
-            check(!refusal([&] {
-                       (void)frontend.make_output_session(prompt, {}, {}, {}, infernix::OutputConstraint::json_object(),
-                                                          {.constraints = infernix::ToolConstraintMode::Automatic});
-                   }).empty(),
-                  "an output constraint is refused until the constrained route");
+            check(frontend.make_output_session(prompt, {}).constrained(),
+                  "Basic-protected calls (the default) take the constrained route");
+            check(frontend
+                      .make_output_session(prompt, {}, {}, {}, infernix::OutputConstraint::json_object(),
+                                           {.constraints = infernix::ToolConstraintMode::Automatic})
+                      .constrained(),
+                  "an output constraint takes the constrained route");
+            check(!frontend.make_output_session(prompt, {}, {}, {}, {},
+                                                {.constraints = infernix::ToolConstraintMode::Automatic})
+                       .constrained(),
+                  "Automatic calls of non-strict tools are free");
         }
 
         // Defaults: </s> stops; the card's sampling for every effort; the budget's close.

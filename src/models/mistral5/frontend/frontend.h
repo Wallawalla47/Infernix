@@ -6,16 +6,16 @@
 //
 // This slice prepares text conversations (system/developer, user, assistant with reasoning and tool calls, tool results)
 // for a new assistant turn, a continued final assistant message, or the next turn's history (the Engine's idle
-// prefill), with listed, deferred, withdrawn and client-kept tool names and free tool calls. It refuses what later
-// slices add, rather than running without it: images (the vision frontend); output constraints and tool policies (the
-// constrained route: a content constraint, or a required, named, non-parallel, strict or ToolConstraintMode::Basic tool
-// choice); and the answer opener (/v1/decide: the model has no reasoning-off form to open an answer with). A JSON
-// response format (PromptOptions::response_format) becomes the prompt's json_schema model setting (chat_encoding.h);
-// its constraint is refused with the other constraints until the constrained route. preserve_thinking and loop_passes
-// select nothing here: the encoding renders the reasoning the history carries, and the model has no loop adapter.
+// prefill), with listed, deferred, withdrawn and client-kept tool names; tool calls free or under a tool policy, and
+// output under a content constraint (constraints.h). It refuses what later slices add, rather than running without
+// it: images (the vision frontend) and the answer opener (/v1/decide: the model has no reasoning-off form to open an
+// answer with). A JSON response format (PromptOptions::response_format) also becomes the prompt's json_schema model
+// setting (chat_encoding.h). preserve_thinking and loop_passes select nothing here: the encoding renders the reasoning
+// the history carries, and the model has no loop adapter.
 
 #include "infernix/types.h"
 #include "models/mistral5/frontend/chat_encoding.h"
+#include "models/mistral5/frontend/constraints.h"
 #include "models/mistral5/frontend/output_session.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -38,6 +38,8 @@ struct FrontendOptions {
     std::uint32_t max_context = 2'048;
     // Thinking text injected before [/THINK] when a request reaches its thinking budget; empty injects [/THINK] alone.
     std::string thinking_budget_message;
+    // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
+    std::size_t grammar_cache_bytes = 0;
 };
 
 // The model setting of a request's thinking options (owner decision 2026-12-18): reasoning_effort minimal and low ->
@@ -50,8 +52,8 @@ struct FrontendOptions {
 // The tools a prompt makes callable: the listed ones the conversation did not withdraw, then the deferred ones.
 struct PromptTools {
     std::unordered_set<std::string> names;
-    bool open       = false; // the client keeps its own tools: any well-formed name is a call
-    bool any_strict = false; // a declaration sets strict (its calls need the constrained route)
+    std::vector<DeclaredTool> tools; // in declaration order (the constrained route's)
+    bool open = false;               // the client keeps its own tools: any well-formed name is a call
 };
 
 struct PreparedPromptData {
@@ -111,7 +113,8 @@ public:
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
     [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept { return {}; }
     [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
-    void warm_constraints() const noexcept {} // no constraint compiler yet
+    // Builds the constraint compiler's vocabulary index (the Engine runs it beside startup).
+    void warm_constraints() const;
 
     // The encoded ids and which of them the model writes (tests and tools).
     struct Encoded {

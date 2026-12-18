@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -17,7 +18,7 @@
 namespace infernix::models::mistral5 {
 namespace {
 
-using Json  = nlohmann::json;
+using Json  = nlohmann::ordered_json; // a tool's parameter schema keeps its order (the constrained route's)
 using Clock = std::chrono::steady_clock;
 
 [[noreturn]] void refuse_reasoning_off() {
@@ -120,7 +121,8 @@ struct Frontend::Impl {
     std::uint32_t max_context = 0;
 
     Impl(const FrontendResources& resources, const FrontendOptions& options)
-        : tokenizer(resources.tokenizer), max_context(options.max_context) {
+        : tokenizer(resources.tokenizer), max_context(options.max_context),
+          grammar_cache_bytes(options.grammar_cache_bytes) {
         if (tokenizer == nullptr) { throw std::invalid_argument("mistral5 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
         tokens  = mistral5::ChatTokens::of(*tokenizer);
@@ -262,6 +264,7 @@ struct Frontend::Impl {
     [[nodiscard]] static std::shared_ptr<const PromptTools> tool_names(const PromptOptions& options) {
         auto tools  = std::make_shared<PromptTools>();
         tools->open = options.open_tool_names;
+        std::size_t index = 0; // among every declaration, the deferred ones after the listed ones (error pointers)
         for (const auto* list : {&options.tool_jsons, &options.deferred_tool_jsons}) {
             const bool listed = list == &options.tool_jsons;
             for (const std::string& text : *list) {
@@ -271,18 +274,32 @@ struct Frontend::Impl {
                     throw std::invalid_argument("a tool declaration needs a string name");
                 }
                 const std::string name = fn.at("name").get<std::string>();
+                const std::size_t declaration = index++;
                 if (listed && std::find(options.withdrawn_tool_names.begin(), options.withdrawn_tool_names.end(), name) !=
                                   options.withdrawn_tool_names.end()) {
                     continue;
                 }
                 tools->names.insert(name);
-                tools->any_strict =
-                    tools->any_strict || (fn.contains("strict") && fn.at("strict").is_boolean() && fn.at("strict").get<bool>());
+                DeclaredTool declared{.name = name, .declaration_index = declaration};
+                if (fn.contains("parameters") && !fn.at("parameters").is_null()) { declared.parameters = fn.at("parameters").dump(); }
+                declared.strict = fn.contains("strict") && fn.at("strict").is_boolean() && fn.at("strict").get<bool>();
+                tools->tools.push_back(std::move(declared));
             }
         }
         if (tools->names.empty() && !tools->open) { return nullptr; }
         return tools;
     }
+
+    // The constraint compiler, built at its first use (warm_constraints builds it beside the Engine's startup).
+    [[nodiscard]] text::GrammarCompiler& grammars() const {
+        std::call_once(grammar_once, [&] {
+            grammar_compiler = make_grammar_compiler(*tokenizer, markers, defaults.token_ids, grammar_cache_bytes);
+        });
+        return *grammar_compiler;
+    }
+    std::size_t grammar_cache_bytes = 0;
+    mutable std::once_flag grammar_once;
+    mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
     [[nodiscard]] StopPolicy merge(const StopPolicy& caller) const {
         StopPolicy result;
@@ -406,22 +423,33 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
                                             const std::optional<OutputConstraint>& constraint,
                                             const ToolChoice& tool_choice) const {
     if (!prompt) { throw std::invalid_argument("output session needs a prepared prompt"); }
-    if (constraint) {
-        throw RequestError(text::constraint_error_kind(constraint->kind),
-                           "Mistral 5's constrained output is not built yet", {}, RequestErrorSource::OutputConstraint);
-    }
     const std::shared_ptr<const PromptTools>& tools = prompt.data().tools;
-    const bool declared = tools != nullptr && !tools->names.empty();
-    // The free route runs calls unconstrained; a policy that needs the constrained route is refused until it is built.
-    if (tool_choice.mode == ToolChoiceMode::Required || tool_choice.allowed_names ||
-        (declared && tool_choice.mode != ToolChoiceMode::None &&
-         (!tool_choice.parallel || tool_choice.constraints == ToolConstraintMode::Basic || tools->any_strict))) {
-        throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                           "Mistral 5's tool policies (required, named, non-parallel, strict or Basic-protected calls) "
-                           "are not built yet; ToolConstraintMode::Automatic runs free calls",
-                           {}, RequestErrorSource::Tools);
+    // The constrained route (constraints.h): a content constraint, a tool policy, or both.
+    const std::vector<DeclaredTool> none;
+    const std::optional<ToolPolicy> policy = select_tool_policy(tools != nullptr ? tools->tools : none, tool_choice);
+    std::shared_ptr<text::GrammarSession> matcher;
+    if (constraint || policy) {
+        const RequestErrorKind kind =
+            policy ? RequestErrorKind::InvalidToolConstraint : text::constraint_error_kind(constraint->kind);
+        const RequestErrorSource source = policy ? RequestErrorSource::Tools : RequestErrorSource::OutputConstraint;
+        // The grammar's end is the model's stop token, and its language the decoded text.
+        if (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() || !caller_stop.include_model_defaults ||
+            caller_stop.publish_stop_token || output.raw || output.preserve_special_tokens) {
+            throw RequestError(kind, "constraints require default EOS, text output, no custom stops, and one output language",
+                               {}, source);
+        }
+        try {
+            // A new grammar's token-mask compile runs beside the prefill (GrammarCompiler::Compile::Deferred).
+            matcher = compile_turn_grammar(impl_->grammars(), impl_->markers, constraint, policy ? &*policy : nullptr,
+                                           prompt.data().reasoning_opened, text::GrammarCompiler::Compile::Deferred);
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            throw RequestError(kind, error.what(), {}, source);
+        }
     }
     auto rules              = std::make_shared<ReplyRules>();
+    // tool_choice none: the turn makes no call (its grammar has none, or, free, a call is text).
     rules->calls            = tools != nullptr && tool_choice.mode != ToolChoiceMode::None && !output.raw;
     rules->any_name         = tools != nullptr && tools->open;
     rules->tolerant         = output.tolerant_tool_calls;
@@ -435,8 +463,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.thinking         = thinking;
     settings.thinking_control = impl_->thinking_control;
     settings.rules            = std::move(rules);
+    settings.grammar          = std::move(matcher);
     return OutputSession(std::move(settings));
 }
+
+void Frontend::warm_constraints() const { (void)impl_->grammars(); }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
 
