@@ -80,16 +80,22 @@ def read_range(source: str | None, shard: str, start: int, end: int) -> bytes:
     return data
 
 
-def write_safetensors(path: str, entries: list[tuple[str, str, list[int], bytes]]) -> str:
+def slice_header(entries) -> bytes:
+    """Encode the layout from names, dtypes, shapes and byte lengths."""
     header, offset = {}, 0
-    for name, dtype, shape, blob in entries:
-        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len(blob)]}
-        offset += len(blob)
+    for name, dtype, shape, size in entries:
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
     encoded = json.dumps(header, separators=(",", ":")).encode()
     encoded += b" " * (-len(encoded) % 8)
+    return struct.pack("<Q", len(encoded)) + encoded
+
+
+def write_safetensors(path: str, entries: list[tuple[str, str, list[int], bytes]]) -> str:
+    header = slice_header((name, dtype, shape, len(blob)) for name, dtype, shape, blob in entries)
     digest = hashlib.sha256()
     with open(path, "wb") as f:
-        for part in (struct.pack("<Q", len(encoded)), encoded, *(blob for *_, blob in entries)):
+        for part in (header, *(blob for *_, blob in entries)):
             f.write(part)
             digest.update(part)
     return digest.hexdigest()

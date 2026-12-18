@@ -34,10 +34,11 @@ void save(const fs::path& path, const std::vector<T>& values) {
 // One independent native pass, attention and GDP state carried across
 // chunks. Consume only the same N+G-1 inputs as CausalScoring.
 int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>& tokens,
-          const std::vector<std::uint32_t>& selected, const std::vector<float>& expected, int prompt = 0) {
+          const std::vector<std::uint32_t>& selected, const std::vector<float>& expected,
+          m::WeightSet weights, int prompt = 0) {
     artifact::Reader reader(file);
     DeviceContext device;
-    auto model = m::load_trunk(reader, m::plan_trunk(reader, m::WeightSet::Served), &device);
+    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights), &device);
     const auto layers = static_cast<int>(model.layers.size());
     check(model.head.n == V, "full vocabulary required");
     const int count = static_cast<int>(tokens.size() - 1);
@@ -106,9 +107,12 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
     const auto report = read_json(reference / "report.json");
     const auto artifact_id = artifact::Reader(file).artifact_id();
     const auto& manifest = report.at("slice_manifest");
-    check(manifest.at("layout") == "served" && manifest.at("vocab") == V &&
+    const auto layout = manifest.at("layout").get<std::string>();
+    const bool exact = layout == "exact";
+    const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Served;
+    check((exact || layout == "served") && manifest.at("vocab") == V &&
           report.at("kv_cache_dtype") == "bfloat16" && report.at("finite").get<bool>() &&
-          report.at("comparison").contains("repeat_vs_prefill"), "need full served R1-SB with repeat");
+          report.at("comparison").contains("repeat_vs_prefill"), "need full R1-SB or R1-EB with repeat");
     const auto prompt = read_json(reference / "ids.json").get<std::vector<TokenId>>();
     const auto generated = report.at("generated").get<std::vector<TokenId>>();
     check(!prompt.empty() && !generated.empty() && generated.size() <= 64 &&
@@ -122,7 +126,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
     opts.max_context = static_cast<unsigned>(tokens.size());
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.prefill_chunk = chunk;
-    opts.mistral5_weights = Mistral5Weights::Served;
+    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
     opts.kv_cache = KvCacheStorage::BFloat16;
     opts.fast_paths = opts.use_cuda_graph = opts.context_cache.enabled = false;
     opts.purpose = EnginePurpose::CausalScoring;
@@ -135,14 +139,14 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
     {
         Engine engine(opts);
         const auto& load = engine.load_summary();
-        check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == "served" &&
+        check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == layout &&
               load.prefill_signature == "mistral5-a16", "unexpected arithmetic");
         logits = engine.score_tokens(tokens, 1, query).logits;
         check(logits.size() == query.logits_positions.size() * V && std::all_of(logits.begin(), logits.end(),
               [](float x) { return std::isfinite(x); }), "bad scoring logits");
     }
     save(out / "logits.f32", logits);
-    const int layers = trace(file, out, tokens, query.logits_positions, logits);
+    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights);
     opts.purpose = EnginePurpose::Generation;
     auto engine = std::make_unique<Engine>(opts);
     RequestOptions request;
@@ -183,10 +187,10 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
     save(out / "decode.f32", decoded);
     std::vector<std::uint32_t> tail(generated.size());
     std::iota(tail.begin(), tail.end(), first);
-    trace(file, out, tokens, tail, decoded, static_cast<int>(prompt.size()));
+    trace(file, out, tokens, tail, decoded, weights, static_cast<int>(prompt.size()));
     std::vector<unsigned> identity;
     for (auto b : artifact_id) { identity.push_back(std::to_integer<unsigned>(b)); }
-    Json result{{"route", "served-a16-bf16kv"}, {"artifact", fs::absolute(file).string()},
+    Json result{{"route", layout + "-a16-bf16kv"}, {"artifact", fs::absolute(file).string()},
                 {"decode_equals_scoring", equal},
                 {"artifact_id", identity}, {"layers", layers},
                 {"slice_manifest", manifest}, {"prompt", prompt}, {"generated", generated},

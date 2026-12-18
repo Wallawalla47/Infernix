@@ -1,15 +1,35 @@
 """Tiny CPU-only R1 fixtures. Run from the repository root with unittest."""
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
 from tools.mistral5.reference.capture_checks import NativeWideReads, check_captures
-from tools.mistral5.upstream_check import FORK, compare
+from tools.mistral5.reference.build_slices import write_safetensors
+from tools.mistral5.upstream_check import FORK, compare, reference_digest
 
 
 class TestCaptureChecks(unittest.TestCase):
+    def test_stripped_reference_digest(self):
+        a = ("a", "BF16", [2], b"abcd")
+        b = ("b", "U8", [3], b"xyz")
+        scale = ("a.qscale_weight", "F32", [1], b"\x00\x00\x80\x3f")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "served"
+            full = write_safetensors(path, [a, scale, b])
+            stripped = write_safetensors(Path(tmp) / "exact", [a, b])
+            for layout, want in (("served", full), ("exact", stripped)):
+                with path.open("rb") as stream:
+                    self.assertEqual(reference_digest(stream, layout), want)
+            write_safetensors(path, [a, scale, (*b[:3], b"xyZ")])
+            with path.open("rb") as stream:
+                self.assertNotEqual(reference_digest(stream, "exact"), stripped)
+            with (Path(tmp) / "exact").open("rb") as stream, self.assertRaises(ValueError):
+                reference_digest(stream, "exact")
+
     def setUp(self):
         self.params = dict(prompt=3, generated=2, layers=2, dim=2, streams=2, vocab=4)
         hidden = np.arange(1, 17, dtype=np.float32).reshape(4, 4)
@@ -115,6 +135,13 @@ class TestCaptureChecks(unittest.TestCase):
                        dict(decode_equals_scoring=False)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 pair(**change)
+
+        manifest["layout"] = "exact"
+        with self.assertRaises(ValueError):
+            pair()
+        result = pair(route="exact-a16-bf16kv")
+        self.assertEqual(result["reference"], "R1-EB")
+        self.assertTrue(result["diagnostic_only"])
 
 
 if __name__ == "__main__":

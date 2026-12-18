@@ -83,8 +83,16 @@ free-running mismatch. It continues comparing logits on the frozen
 history after that point. Positions include the two sides of the
 2,048-key transition when present.
 
-This diagnostic uses the serving weight set with A16 activations.
-R1 uses MXFP8 activations on selected projections. Treat every envelope
+For the BF16 dense control, repeat the R1-SB and R1-SB-native commands
+with `"$out/exact"` as the fork input and R1-EB and R1-EB-native as
+the output directories. Point the test at each new capture with a fresh
+trace directory. Keep the same artifact and `--source "$out/served"`.
+The test selects exact weights from the capture layout. The reader
+hashes the served tensors after omitting only the scale entries and
+checks that the result equals the fork's scale-stripped checkpoint.
+
+Both diagnostics use A16 activations in Infernix. For R1-SB the fork
+uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify
 the design reference, the lossless route or full-model quality.
 

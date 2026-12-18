@@ -1,8 +1,8 @@
-"""Compare an A16 Infernix trace with one fixed Mistral 5 R1-SB capture on CPU.
+"""Compare an A16 Infernix trace with a fixed Mistral 5 R1-SB or R1-EB capture on CPU.
 
 The public Engine test already checked the tapped pass and forced decoding
 against public scoring. This comparison is diagnostic. The two engines use
-different activation arithmetic, so this cannot qualify the exact M1 row.
+different arithmetic, so this cannot qualify the exact M1 or lossless row.
 """
 
 from __future__ import annotations
@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
 
+from tools.mistral5.reference.build_slices import slice_header
 from tools.mistral5.reference.capture_checks import _blocks, _flatten, _logits, _prompt_logits, _rows, _spread
 
 FORK = "16916ca8d880553d3fa46e40715654c1b6d2f2c3"
@@ -21,12 +23,39 @@ VOCAB = 262144
 DIM = 3072
 
 
+def reference_digest(stream, layout):
+    """Reconstruct the fork's exact file digest directly from the verified served tensors."""
+    if layout == "served":
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+    if layout != "exact":
+        raise ValueError("unknown reference layout")
+    size, = struct.unpack("<Q", stream.read(8))
+    source = json.loads(stream.read(size))
+    kept = {name: entry for name, entry in source.items() if not name.endswith("qscale_weight")}
+    if not kept or len(kept) == len(source):
+        raise ValueError("expected served slice with scales")
+    header = slice_header((name, t["dtype"], t["shape"], t["data_offsets"][1] - t["data_offsets"][0])
+                          for name, t in kept.items())
+    digest = hashlib.sha256(header)
+    for t in kept.values():
+        begin, end = t["data_offsets"]
+        stream.seek(8 + size + begin)
+        while begin < end:
+            data = stream.read(min(end - begin, 1 << 20))
+            if not data:
+                raise ValueError("truncated served tensors")
+            digest.update(data)
+            begin += len(data)
+    return digest.hexdigest()
+
+
 def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_logits, *, vocab=VOCAB, dim=DIM):
     """Validate pairing before reading any error metrics."""
     manifest = report["slice_manifest"]
-    if (manifest != engine["slice_manifest"] or manifest["layout"] != "served" or
+    layout = manifest["layout"]
+    if (manifest != engine["slice_manifest"] or layout not in ("served", "exact") or
             manifest["vocab"] != vocab or report["fork_commit"] != FORK or
-            report["kv_cache_dtype"] != "bfloat16" or engine["route"] != "served-a16-bf16kv"):
+            report["kv_cache_dtype"] != "bfloat16" or engine["route"] != f"{layout}-a16-bf16kv"):
         raise ValueError("reference identity, slice or arithmetic mismatch")
     native = report["native_wide_reads"]
     if native != engine["native_wide_reads"] or native != (report["native_gate_checks"] > 0):
@@ -89,7 +118,8 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
         prompt_stats[key] = positions[prompt_stats[key]]
     divergence = next((i for i, (x, y) in enumerate(zip(generated, free, strict=True)) if x != y), None)
     return {
-        "route": engine["route"], "reference": "R1-SB-native" if native else "R1-SB",
+        "route": engine["route"],
+        "reference": ("R1-SB" if layout == "served" else "R1-EB") + ("-native" if native else ""),
         "slice_sha256": manifest["sha256"], "diagnostic_only": True,
         "first_greedy_difference": None if divergence is None else {
             "output_index": divergence, "position": start + divergence,
@@ -121,7 +151,7 @@ def main():
         if list(entry.artifact_id) != engine["artifact_id"]:
             raise ValueError("artifact changed after capture")
     with (args.source / "consolidated.safetensors").open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != report["slice_manifest"]["sha256"]:
+        if reference_digest(stream, report["slice_manifest"]["layout"]) != report["slice_manifest"]["sha256"]:
             raise ValueError("source differs from the R1 checkpoint")
     verification = verify(args.source, artifact)
     bits = np.memmap(args.engine / "streams.bf16", mode="r", dtype="<u2").reshape(engine["layers"], -1, 3 * DIM)
