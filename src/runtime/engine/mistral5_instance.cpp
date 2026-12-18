@@ -173,8 +173,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto minimum = (o.max_context + 63) / 64;
     const auto maximum = minimum * o.max_concurrency;
     using Cache = expert_offload::ExpertResidency;
-    const expert_offload::ExpertLayout shape{
-        static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), 512, 10};
+    const auto shape = m::expert_layout(static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), o.lossless);
     if (!o.prefill_chunk) {
         // A wider prompt shares each expert transfer across more
         // tokens but consumes more workspace. Use the measured C1

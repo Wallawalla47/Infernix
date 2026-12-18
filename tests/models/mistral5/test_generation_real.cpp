@@ -129,8 +129,12 @@ void test(const char* path) {
         const auto warm = engine.runtime_stats().expert_cache;
         check(again.generated_token_ids == generated && again.readout && again.readout->top_logprob == readout,
               "cached experts changed the greedy output or prompt readout");
-        check(cold && warm && cold->frames && cold->promotions && cold->landed && warm->hits > cold->hits &&
-              warm->hits < warm->routed && warm->routed == 2 * cold->routed, "missing frame hits or misses");
+        // With enough free frames, every miss of both prefill passes
+        // and plain decode is retained without a second PCIe copy.
+        check(cold && warm && cold->frames > cold->routed && cold->promotions == 0 &&
+              cold->landed > 0 && cold->landed + cold->hits == cold->routed &&
+              warm->hits - cold->hits == cold->routed && warm->routed == 2 * cold->routed &&
+              warm->landed == cold->landed, "incomplete cold landings or repeat misses");
         auto capture = request;
         for (const auto token : generated) { capture.execution.constraint.steps.push_back({token}); }
         capture.execution.constraint.capture_logits = true;

@@ -43,7 +43,7 @@ std::uint8_t* ExpertResidency::Pool::base() const noexcept {
 
 std::uint64_t ExpertResidency::table_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept {
     const std::uint64_t keys    = static_cast<std::uint64_t>(layout.layers) * layout.experts;
-    const std::uint64_t landing = 2ULL * layout.layers * kLandingSlots; // table + landed log
+    const std::uint64_t landing = 2ULL * layout.layers * landing_stride(layout); // table + landed log
     return (keys + landing) * sizeof(std::int32_t) + route_bytes(layout, max_columns);
 }
 
@@ -70,6 +70,9 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
     experts_ = layout.experts;
     layers_  = layout.layers;
     top_k_   = layout.top_k;
+    if (layout.prefill_landing_slots > experts_) {
+        throw std::invalid_argument("expert residency: too many prefill landing slots");
+    }
     if (banks_.size() != layers_) { throw std::invalid_argument("expert residency: one bank per layer"); }
     if (stride_ == 0) { throw std::invalid_argument("expert residency: empty records"); }
     if (host_strides_.empty()) { host_strides_.assign(layers_, stride_); }
@@ -111,7 +114,7 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
     route_stride_ = static_cast<std::size_t>(top_k_) * static_cast<std::size_t>(max_columns);
     route_device_ = DeviceBuffer(route_stride_ * layers_ * sizeof(std::int32_t));
     route_host_   = PinnedHostBuffer(route_stride_ * layers_ * sizeof(std::int32_t));
-    const std::size_t landing_bytes = static_cast<std::size_t>(layers_) * kLandingSlots * sizeof(std::int32_t);
+    const std::size_t landing_bytes = static_cast<std::size_t>(layers_) * landing_stride(layout_) * sizeof(std::int32_t);
     landing_host_   = PinnedHostBuffer(landing_bytes);
     landed_host_    = PinnedHostBuffer(landing_bytes);
     std::memset(landing_host_.data(), 0xFF, landing_bytes);
@@ -761,9 +764,11 @@ void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walk
     }
     release_reservations(); // a discarded round's
     std::uint32_t per_layer = 0;
-    if (landing && frames() > 0) {
+    const auto stride = landing_stride(layout_);
+    const auto limit = landing ? kLandingSlots : layout_.prefill_landing_slots;
+    if (!frozen_ && limit && frames() > 0) {
         // The same count for every layer: what the scarcest pool allows.
-        std::uint32_t want = kLandingSlots;
+        std::uint32_t want = limit;
         for (const auto& pool : pools_) {
             want = std::min<std::uint32_t>(want, pool.controller->free_frames() / static_cast<std::uint32_t>(pool.layers.size()));
         }
@@ -786,13 +791,13 @@ void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walk
         }
     }
     landing_per_layer_ = per_layer;
-    const std::size_t landing_bytes = static_cast<std::size_t>(layers_) * kLandingSlots * sizeof(std::int32_t);
+    const std::size_t landing_bytes = static_cast<std::size_t>(layers_) * stride * sizeof(std::int32_t);
     if (per_layer > 0 || landing_uploaded_) {
         auto* table = static_cast<std::int32_t*>(landing_host_.data());
-        std::fill_n(table, static_cast<std::size_t>(layers_) * kLandingSlots, -1);
+        std::fill_n(table, static_cast<std::size_t>(layers_) * stride, -1);
         for (std::uint32_t layer = 0; layer < layers_; ++layer) {
             for (std::uint32_t n = 0; n < per_layer; ++n) {
-                table[layer * kLandingSlots + n] = static_cast<std::int32_t>(reserved_[layer * per_layer + n]);
+                table[layer * stride + n] = static_cast<std::int32_t>(reserved_[layer * per_layer + n]);
             }
         }
         upload_pinned(landing_device_.p, landing_host_.data(), landing_bytes, compute);
@@ -858,7 +863,7 @@ void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t 
                                  layers_, cudaMemcpyDeviceToHost, compute));
     if (landing_per_layer_ > 0) {
         CUDA_CHECK(cudaMemcpyAsync(landed_host_.data(), landed_device_.p,
-                                   static_cast<std::size_t>(layers_) * kLandingSlots * sizeof(std::int32_t),
+                                   static_cast<std::size_t>(layers_) * landing_stride(layout_) * sizeof(std::int32_t),
                                    cudaMemcpyDeviceToHost, compute));
     }
 }
@@ -962,7 +967,7 @@ void ExpertResidency::route_round(std::int32_t first_column, std::int32_t column
         // frames return to the pool. With the adaptive tier the LFRU only counts.
         std::size_t budget = adaptive_ ? 0 : per_layer_budget;
         if (landing_per_layer_ > 0) {
-            const auto* landed = static_cast<const std::int32_t*>(landed_host_.data()) + layer * kLandingSlots;
+            const auto* landed = static_cast<const std::int32_t*>(landed_host_.data()) + layer * landing_stride(layout_);
             std::size_t adopted = 0;
             for (std::uint32_t n = 0; n < landing_per_layer_; ++n) {
                 const std::uint32_t frame = reserved_[layer * landing_per_layer_ + n];

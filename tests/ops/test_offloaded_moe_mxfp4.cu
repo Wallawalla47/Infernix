@@ -223,7 +223,12 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     int resident = 0;
     for (int e = 0; e < experts; e += 3) { frames[static_cast<std::size_t>(e)] = resident++; }
     std::uint8_t* d_frames_base = nullptr;
-    cuda_check(cudaMalloc(&d_frames_base, pitch * std::max(resident, 1)), "cudaMalloc");
+    constexpr int slots = 35; // 11 three-job passes and two slots of the next
+    cuda_check(cudaMalloc(&d_frames_base, pitch * (resident + slots)), "cudaMalloc");
+    std::vector<int> reservations(slots);
+    for (int i = 0; i < slots; ++i) { reservations[i] = resident + slots - 1 - i; }
+    auto* d_reservations = device_copy(reservations);
+    auto* d_log = device_copy(std::vector<int>(slots + 1, -1));
     for (int e = 0; e < experts; ++e) {
         if (frames[static_cast<std::size_t>(e)] >= 0) {
             cuda_check(cudaMemcpy(d_frames_base + frames[static_cast<std::size_t>(e)] * pitch, host + e * stride, stride,
@@ -324,9 +329,11 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
         bool cpu;
         const char* name;
         bool split = false; // a forked call's misses staged in two launches (MoeExpertSource::split_stream)
+        bool land = false;
     };
     const Config configs[] = {{0, false, false, "zero-copy"},
                               {3, false, false, "3 staging slots"},
+                              {3, false, false, "3 staging slots, partial landing", false, true},
                               {64, false, false, "64 staging slots"},
                               {64, true, false, "forked"},
                               {64, true, false, "forked, split staging", true},
@@ -338,6 +345,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             continue;
         }
         if (config.cpu && columns > 64) { continue; }                 // the service's max_columns
+        if (config.land && columns != 300) { continue; }
         infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
         cuda_check(cudaMemset(d_out, 0xFF, expected.size() * sizeof(std::uint16_t)), "cudaMemset");
         infernix::ops::MoeExpertSource source{.frame_base    = d_frames_base,
@@ -355,6 +363,11 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                                .down_format    = QType::MXFP4_E2M1_G32_E8M0,
                                .record_bytes   = record_bytes,
                                .relu2          = d_relu2};
+        if (config.land) {
+            source.landing = d_reservations;
+            source.landed = d_log;
+            source.landing_slots = slots;
+        }
         if (config.fork) {
             source.fork_stream    = fork_stream;
             source.fork_events[0] = fork_events[0];
@@ -375,6 +388,27 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
         const std::uint64_t served = service.served_experts();
         infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
         cuda_check(cudaDeviceSynchronize(), "moe_experts");
+        if (config.land) {
+            std::vector<int> log(slots + 1), jobs(experts);
+            int count = 0;
+            cuda_check(cudaMemcpy(log.data(), d_log, log.size() * sizeof(int), cudaMemcpyDeviceToHost), "log");
+            cuda_check(cudaMemcpy(&count, dispatch.job_count, sizeof(int), cudaMemcpyDeviceToHost), "count");
+            cuda_check(cudaMemcpy(jobs.data(), dispatch.jobs, jobs.size() * sizeof(int), cudaMemcpyDeviceToHost), "jobs");
+            check(count > slots && count <= experts, "exercise partial last landing and overflow passes");
+            std::vector<int> wanted(slots + 1, -1);
+            std::vector<std::uint8_t> copy(record_bytes);
+            for (int base = 0; base < std::min(count, slots); base += config.slots) {
+                int next = base;
+                for (int j = base; j < std::min(count, base + config.slots) && next < slots; ++j) {
+                    if (frames[jobs[j]] >= 0) { continue; }
+                    const int e = wanted[next] = jobs[j];
+                    cuda_check(cudaMemcpy(copy.data(), d_frames_base + pitch * reservations[next++], record_bytes,
+                                          cudaMemcpyDeviceToHost), "landed frame");
+                    check(std::memcmp(copy.data(), host + stride * e, record_bytes) == 0, "wrong landed record");
+                }
+            }
+            check(log == wanted, "landing log, resident holes or trailing guard");
+        }
         if (config.fork) {
             check(infernix::ops::testing::moe_forked_calls(columns) == forks + 1,
                   "mxfp4 experts at " + std::to_string(columns) + " columns, " + config.name + ": the call did not take the fork");
@@ -440,6 +474,8 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     cudaFree(d_scales);
     cudaFree(d_workspace);
     cudaFree(d_staging);
+    cudaFree(d_log);
+    cudaFree(d_reservations);
     cudaFree(d_x);
     cudaFree(d_dispatch);
     cudaFree(d_ids);
@@ -600,7 +636,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
             return 0;
         }
         lossless_bank();
-        const Bank bank = make_bank(24, rng);
+        const Bank bank = make_bank(40, rng);
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);

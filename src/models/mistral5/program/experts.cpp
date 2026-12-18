@@ -10,7 +10,7 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
     if (!frames || sources_.empty() || !plan_.generation || cache_) {
         throw std::logic_error("invalid Mistral 5 frame cache start");
     }
-    const runtime::expert_offload::ExpertLayout shape{static_cast<std::uint32_t>(sources_.size()), 512, 10};
+    const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
     std::vector<const std::uint8_t*> banks;
     const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     for (const auto& layer : model_.layers) {
@@ -25,7 +25,7 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         shape, std::move(banks), stride, plan_.columns(), device_.device);
     const auto grown = cache->resize(frames, device_.stream, vram, limit);
     if (!grown.frames) { return; } // the pinned bank still serves every miss
-    constexpr auto slots = runtime::expert_offload::ExpertResidency::kLandingSlots;
+    const auto slots = runtime::expert_offload::ExpertResidency::landing_stride(shape);
     for (std::uint32_t i = 0; i < shape.layers; ++i) {
         auto& source = sources_[i];
         source.frame_base = cache->frame_base(i);
@@ -34,7 +34,6 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         if (model_.lossless) { continue; }
         source.landing = cache->landing_table() + i * slots;
         source.landed = cache->landed_log() + i * slots;
-        source.landing_slots = slots;
     }
     cache_ = std::move(cache);
 }

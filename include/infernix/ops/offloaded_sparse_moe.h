@@ -383,11 +383,13 @@ struct MoeExpertSource {
     // stream is otherwise idle.
     cudaStream_t split_stream = nullptr;
     cudaEvent_t split_events[2] = {};
-    // Optional landing for forked calls and single-pass serial MXFP4 A16 calls (design §19.3.5 S4). The n-th
+    // Optional landing for forked calls and serial MXFP4 A16 calls (design §19.3.5 S4). The n-th
     // staged miss in job order (CPU-served misses excluded) is copied into frame landing[n]
     // (frame_base + landing[n] * record_stride) instead of a staging slot when n < landing_slots
     // and landing[n] >= 0, and stage block 0 writes landed[n] = its expert; other entries of
-    // `landed` are left as they are. Device arrays of landing_slots <= kMaxLandingSlots entries.
+    // `landed` are left as they are. Device arrays of landing_slots entries. At most kMaxLandingSlots
+    // per pass. Serial MXFP4 may use a larger table with up to 32 staging slots. Each pass takes
+    // its own slice starting at its first job index and counts misses from zero inside that slice.
     // The frames must be free (no expert, not read by this call); the caller adopts the landed
     // experts afterwards. Results are unchanged: a landed record is read exactly as a staged one.
     const std::int32_t* landing = nullptr;

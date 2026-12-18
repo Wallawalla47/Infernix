@@ -69,6 +69,9 @@ struct ExpertLayout {
     std::uint32_t layers  = 0;
     std::uint32_t experts = 0;
     std::uint32_t top_k   = 0;
+    // Serial passes may use additional free frames on prefill.
+    // Zero keeps landing exclusive to decode and verification.
+    std::uint32_t prefill_landing_slots = 0;
 };
 
 class ExpertResidency {
@@ -98,6 +101,9 @@ public:
     // decode or verification round, the round's forked MoE calls copy their first staged misses
     // into them instead of staging slots, and the round's settle adopts them as resident.
     static constexpr std::uint32_t kLandingSlots = 16;
+    static constexpr std::uint32_t landing_stride(const ExpertLayout& layout) noexcept {
+        return layout.prefill_landing_slots > kLandingSlots ? layout.prefill_landing_slots : kLandingSlots;
+    }
     // LFRU counts halve every this many ticks (layer calls, ~170 plain rounds; design §9.3): on
     // greedy decode traces of 14 mixed requests, 9-12 % fewer misses than never halving. A pool
     // ticks once per call of its layers, so its period is this share of its layers.
@@ -343,7 +349,9 @@ public:
     // experts: a step's layers once per chunk of the span. The tier answers the device's fetch
     // requests only while its round is open.
     void tier_step(cudaStream_t compute);
-    // The landing table and landed log, device I32 [layers][kLandingSlots] at fixed addresses.
+    // The landing table and landed log, device I32 [layers][landing_stride(layout)].
+    // Only the first reserved_per_layer() entries per layer may be used this round.
+    [[nodiscard]] std::uint32_t reserved_per_layer() const noexcept { return landing_per_layer_; }
     [[nodiscard]] const std::int32_t* landing_table() const noexcept {
         return static_cast<const std::int32_t*>(landing_device_.p);
     }

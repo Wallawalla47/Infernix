@@ -87,9 +87,10 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     if (cache_) {
-        // Only single-pass calls can land. Larger batches reuse the
-        // same staging slots over multiple passes.
-        cache_->before_round(stream, !model_.lossless && decode && n * 10 <= plan_.staging_slots);
+        cache_->before_round(stream, !model_.lossless && decode);
+        for (auto& source : sources_) {
+            source.landing_slots = static_cast<int>(cache_->reserved_per_layer());
+        }
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();
     }

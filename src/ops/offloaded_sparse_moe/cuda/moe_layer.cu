@@ -2186,7 +2186,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (!ggml && source.host_table != nullptr && source.host_csf == nullptr && source.staging_slots > 0 &&
                  moe::registered_shape(source.shape) && source.host_csf_pitch >= moe::wide::nvfp4_record_bytes(source.shape)),
             "experts: the SSD tier's CSF slots need an NVFP4 bank's host table and staging");
-    require(source.landing_slots >= 0 && source.landing_slots <= offloaded_moe::kMaxLandingSlots &&
+    const bool serial_landing = mxfp4 && source.fork_stream == nullptr && source.overlap_stream == nullptr &&
+                                !source.one_pass && source.staging_slots > 0 &&
+                                source.staging_slots <= offloaded_moe::kMaxLandingSlots;
+    require(source.landing_slots >= 0 && (serial_landing || source.landing_slots <= offloaded_moe::kMaxLandingSlots) &&
                 (source.landing_slots == 0 || (source.landing != nullptr && source.landed != nullptr)),
             "experts landing is incomplete");
     require(source.prefetched == nullptr || source.prefetch_base != nullptr, "experts prefetch table without its base");
@@ -2377,14 +2380,6 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                                   a16_nmma_call(source, static_cast<int>(x.ne[1]), layout), all_jobs);
         layout.x_entries_encoded = wide->x_all_entries; // the narrow passes then skip their x encode
     }
-    // MXFP4's single serial pass can land directly too. Multi-pass
-    // calls restart their miss index on each pass, so they cannot
-    // safely share a landing table.
-    MoeExpertSource staging = source;
-    if (!mxfp4 || max_jobs > pass_jobs) {
-        staging.landing = nullptr;
-        staging.landing_slots = 0;
-    }
     // An NVFP4 bank's call whose every job is narrow and every record readable where it is (resident experts read in
     // place: no staging, CPU jobs, fetch channel, host table or prefetch): the passes resolve each record themselves
     // (PassPhase::InPlace, the pointer the stage kernel would have stored), so the stage kernel and its step in the
@@ -2398,6 +2393,17 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
         if (!in_place) {
+            // Staging slots are reused, landing frames are not. A
+            // resident job may leave a hole at the end of this slice.
+            MoeExpertSource staging = source;
+            if (mxfp4 && base < source.landing_slots) {
+                staging.landing += base;
+                staging.landed += base;
+                staging.landing_slots = std::min(jobs, source.landing_slots - base);
+            } else {
+                staging.landing = nullptr;
+                staging.landing_slots = 0;
+            }
             CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
                                             stage_kernel, dispatch, staging, base, jobs, flags, job_records, fetch,
                                             StageBytes{}));
