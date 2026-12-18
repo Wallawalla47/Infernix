@@ -2253,6 +2253,14 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Claimed (2026-12-18, Codex)** — Integrate the existing CPU
+  MXFP4 miss service with Nano generation and verify the channel
+  and error path on the actual resident frame cache. Check greedy
+  and sampled ID equality, host and device accounting, and latency
+  with and without the team on cold expert traffic. Calibrate the
+  split from CPU and PCIe readings. Preserve GPU-only lossless
+  execution and scoring, and gate automatic use on measurements.
+
 - **Built (2026-12-18, Codex)** — `71821410a`, claim `4ed78b562`.
   Expert sidecars and routing records use the existing residency,
   state and route trace components. Files
