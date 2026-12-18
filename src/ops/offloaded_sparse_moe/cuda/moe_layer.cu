@@ -11,6 +11,8 @@
 // (wide_expert.h); these kernels skip them.
 
 #include "ops/offloaded_sparse_moe/cuda/pass_common.cuh"
+#include "infernix/ops/mxfp8_activation.h"
+#include "infernix/ops/mxfp8_product.h"
 
 namespace infernix::ops {
 namespace {
@@ -2375,9 +2377,14 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                                   a16_nmma_call(source, static_cast<int>(x.ne[1]), layout), all_jobs);
         layout.x_entries_encoded = wide->x_all_entries; // the narrow passes then skip their x encode
     }
-    MoeExpertSource unlanded = source; // landing is for forked calls only
-    unlanded.landing         = nullptr;
-    unlanded.landing_slots   = 0;
+    // MXFP4's single serial pass can land directly too. Multi-pass
+    // calls restart their miss index on each pass, so they cannot
+    // safely share a landing table.
+    MoeExpertSource staging = source;
+    if (!mxfp4 || max_jobs > pass_jobs) {
+        staging.landing = nullptr;
+        staging.landing_slots = 0;
+    }
     // An NVFP4 bank's call whose every job is narrow and every record readable where it is (resident experts read in
     // place: no staging, CPU jobs, fetch channel, host table or prefetch): the passes resolve each record themselves
     // (PassPhase::InPlace, the pointer the stage kernel would have stored), so the stage kernel and its step in the
@@ -2392,7 +2399,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         const int jobs = std::min(pass_jobs, max_jobs - base);
         if (!in_place) {
             CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
-                                            stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
+                                            stage_kernel, dispatch, staging, base, jobs, flags, job_records, fetch,
                                             StageBytes{}));
         }
         if (!wide || !wide->all_jobs) {
@@ -2425,8 +2432,9 @@ std::uint64_t moe_lost_forks(std::int32_t columns) noexcept {
 
 namespace offloaded_moe::wide {
 
-std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries) {
-    return carve_lossless(nullptr, shape, max_jobs, entries).bytes;
+std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries,
+                                   std::int32_t columns) {
+    return carve_lossless(nullptr, shape, max_jobs, entries, columns).bytes;
 }
 
 } // namespace offloaded_moe::wide

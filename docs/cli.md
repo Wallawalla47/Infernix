@@ -25,6 +25,12 @@ The embedding and all expert banks need about 46.12 GiB of page-locked system
 memory plus staging and the RAM reserve. See [perplexity](perplexity.md)
 for offline scoring.
 
+With default weights, INT8 KV, a context of at least 4,096 tokens and
+one lane, plain generation and one-token MTP try a 4,096-token prefill
+chunk. The planner steps down when the workspace would crowd out the
+KV pool and expert cache. Other configurations use up to 128 tokens by
+default. Set `--prefill-chunk` to override the selection, up to 4,096.
+
 The startup log reports how many BF16 parameters were converted to MXFP8
 with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.
 It gives the Q8 head separately, both payload sizes and wall time for the
@@ -35,14 +41,22 @@ Generation uses spare VRAM after KV allocation for a process-local cache
 of routed experts. Each GPU frame holds one 3,342,336-byte MXFP4 record.
 The engine fixes the frame budget at startup, retains all experts in
 pinned RAM and stages misses from there. Scoring uses staging alone.
-There is no prefix reuse or saved expert state. Vision, adapters and
-reference execution remain unavailable.
+There is no prefix reuse or saved expert state. Vision and adapters
+remain unavailable.
 
 For arithmetic checks the experimental text route accepts
 `--lossless --kv-dtype bf16 --spec off`. It uses the stored weights
 and BF16 for both keys and values. Omit `--weights` or select
 `--weights exact`. Explicit `default` and `served` are rejected.
 See [the operation definitions and qualification status](maintainer/lossless-route.md#2c-mistral-5-nano-operations-mistrallarge5forcausallm-draft-2026-12-18).
+
+For the experimental Mistral fork comparison, use `--reference --weights served
+--reference-experts bf16 --kv-dtype bf16 --spec off`. This enables MXFP8
+activation quantization on checkpoint-scaled dense matrices and keeps
+the routed expert inputs in BF16. Omitting `--reference-experts` instead
+uses MXFP8 for routed inputs too. The two settings model different GPU
+implementations. The reference route is for numerical checks and currently
+requires BF16 KV. It is available in the CLI and offline scoring.
 
 For the bundled MTP component, try `--spec mtp --draft-tokens 3` with
 one lane and BF16, INT8 or FP8 KV. The experimental chain supports

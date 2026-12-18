@@ -20,7 +20,7 @@ namespace infernix::runtime {
 namespace m = models::mistral5;
 
 EngineOptions normalize_mistral5_options(EngineOptions o) {
-    validate_common_engine_options(o);
+    validate_common_engine_options(o, /*reference_generation=*/true);
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
@@ -28,14 +28,25 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
     }
     if (o.mistral5_weights == Mistral5Weights::Automatic) {
-        o.mistral5_weights = o.lossless ? Mistral5Weights::Exact : Mistral5Weights::Default;
+        o.mistral5_weights = o.lossless && !o.reference ? Mistral5Weights::Exact : Mistral5Weights::Default;
     }
-    if (o.lossless && (o.mistral5_weights != Mistral5Weights::Exact ||
-                       o.kv_cache != KvCacheStorage::BFloat16 || mtp || o.expert_a16_activations)) {
-        throw std::invalid_argument("Mistral 5 --lossless requires exact weights, bf16 KV, "
-                                    "no activation override and no speculation");
+    if (o.reference) {
+        if (!o.mistral5_reference_experts) { o.mistral5_reference_experts = Mistral5ReferenceExperts::Mxfp8; }
+        if (o.mistral5_reference_experts != Mistral5ReferenceExperts::Mxfp8 &&
+            o.mistral5_reference_experts != Mistral5ReferenceExperts::Bf16) {
+            throw std::invalid_argument("invalid Mistral 5 reference expert arithmetic");
+        }
+    } else if (o.mistral5_reference_experts) {
+        throw std::invalid_argument("--reference-experts requires --reference");
     }
-    if (o.reference || o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
+    if (o.lossless && !o.reference && o.mistral5_weights != Mistral5Weights::Exact) {
+        throw std::invalid_argument("Mistral 5 --lossless requires exact weights");
+    }
+    if (o.lossless && (o.kv_cache != KvCacheStorage::BFloat16 || mtp || o.expert_a16_activations)) {
+        throw std::invalid_argument("Mistral 5 --lossless and --reference require bf16 KV, "
+                                    "no --a16-activations and no speculation");
+    }
+    if (o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
         o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
         !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
@@ -60,7 +71,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         throw std::invalid_argument("invalid Mistral 5 weights");
     }
     if (o.prefill_chunk > m::kMaxPrefillChunk) { throw std::invalid_argument("Mistral 5 chunk exceeds 4096"); }
-    o.prefill_chunk = std::min(o.max_context, o.prefill_chunk ? o.prefill_chunk : 128U);
+    o.prefill_chunk = std::min(o.max_context, o.prefill_chunk);
     if (scoring && (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
         o.speculative.backend != SpeculativeBackend::None || o.speculative.backend_auto ||
         !o.speculative.draft_model.empty() || o.speculative.ngram_draft_tokens)) {
@@ -115,13 +126,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
     return o;
 }
 
-ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& device, EnginePlan* planned) {
+ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, EnginePlan* planned) {
     const auto start = std::chrono::steady_clock::now();
     artifact::Reader reader(o.artifact_path);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
-    auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp, o.lossless);
+    auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
+                              o.lossless, o.mistral5_reference_experts);
     plan.direct.host_reserve_bytes = o.ram_free_bytes;
     const auto weights = plan.device_bytes();
     WeightConversionSummary conversion;
@@ -160,6 +172,27 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     auto geometry = m::load_trunk(reader, m::TrunkPlan(plan), nullptr);
     const auto minimum = (o.max_context + 63) / 64;
     const auto maximum = minimum * o.max_concurrency;
+    using Cache = expert_offload::ExpertResidency;
+    const expert_offload::ExpertLayout shape{
+        static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), 512, 10};
+    if (!o.prefill_chunk) {
+        // A wider prompt shares each expert transfer across more
+        // tokens but consumes more workspace. Use the measured C1
+        // schedule only if the requested context still fits with
+        // room for the expert tables and one cache allocation.
+        o.prefill_chunk = std::min(o.max_context, 128U);
+        if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_concurrency == 1 &&
+            o.max_context >= 4096 && o.mistral5_weights == Mistral5Weights::Default &&
+            o.kv_cache == KvCacheStorage::Int8Group64 &&
+            (o.speculative.backend == SpeculativeBackend::None || o.speculative.draft_tokens == 1)) {
+            for (const auto size : {4096U, 2048U, 1024U, 512U}) {
+                o.prefill_chunk = size;
+                const auto wide = m::plan_program(geometry, o, minimum);
+                if (wide.bytes + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }
+                o.prefill_chunk = 128;
+            }
+        }
+    }
     auto layout = m::plan_program(geometry, o, minimum);
     const auto minimum_bytes = layout.bytes;
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
@@ -178,9 +211,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     }
     const auto pages = layout.state.spec.main_pages;
     const auto payload = layout.state.main.payload_bytes();
-    using Cache = expert_offload::ExpertResidency;
-    const expert_offload::ExpertLayout shape{
-        static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), 512, 10};
     const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     std::uint32_t frames = 0;
     std::uint64_t tables = 0, frame_bytes = 0;
@@ -259,7 +289,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
                            o.speculative.draft_tokens, static_cast<int>(bank.size()), bank.data(),
                            plan.draft_weight_bytes / 1073741824.0);
     }
-    summary.prefill_signature = o.lossless ? "mistral5-lossless" : "mistral5-a16";
+    const bool bf16_experts = o.mistral5_reference_experts == Mistral5ReferenceExperts::Bf16;
+    summary.prefill_signature = o.reference
+        ? (bf16_experts ? "mistral5-reference-bf16" : "mistral5-reference-mxfp8")
+        : o.lossless ? "mistral5-lossless" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
     summary.fast_paths_disabled = true;
     summary.request_invariant = true;
@@ -269,7 +302,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
                        "%.2f GiB pinned (MXFP4 experts and embedding), %s, FP32 logits",
                        set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0,
-                       o.lossless ? "lossless, BF16 K and V" : "A16");
+                       o.reference ? (bf16_experts ? "reference, BF16 expert inputs and KV"
+                                                   : "reference, MXFP8 expert inputs and BF16 KV")
+                                   : o.lossless ? "lossless, BF16 K and V" : "A16");
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {
         upload += reader.geometry(item.object).bytes + (item.scales.empty() ? 0 : item.geometry.elements / 16);

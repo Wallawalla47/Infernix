@@ -16,7 +16,8 @@ struct SparseMqaBinding {
 };
 
 [[nodiscard]] SparseMqaBinding bind_sparse_mqa(artifact::Binder& binder, LoadMatrixPlan& plan,
-                                                std::optional<std::uint32_t> block, WeightSet set);
+                                                std::optional<std::uint32_t> block, WeightSet set,
+                                                bool reference = false);
 
 [[nodiscard]] SparseMqaOperands sparse_mqa_operands(const SparseMqaBinding& binding,
                                                     const artifact::MaterializedArtifact& backing,

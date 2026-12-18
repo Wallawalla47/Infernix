@@ -17,7 +17,12 @@ reserve). They use 16-bit activations and FP32 logits. Exact selects stored
 weights only. For experimental lossless text scoring use
 `--lossless --kv-dtype bf16` with `--weights exact` or omit the
 weight selection. This also preserves BF16 values in the KV cache.
-The separate `--reference` arithmetic remains unavailable.
+The experimental `--reference` route accepts BF16 KV and all three
+weight sets. It uses MXFP8 activations for checkpoint-scaled matrices
+loaded as MXFP8. Routed expert inputs default to MXFP8. Use
+`--weights served --reference-experts bf16` with `--reference` for
+the pinned Mistral fork's SM120 arithmetic. The report includes the
+resolved `reference_experts` choice for this route.
 The report's `weights` field records the selection. The offline Engine
 accepts one text window at a time, with a maximum prefill chunk of 4,096
 and a default of 128 or the context length if smaller. It uses the full

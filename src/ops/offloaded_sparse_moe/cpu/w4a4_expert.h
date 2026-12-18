@@ -250,7 +250,7 @@ enum class NarrowA16 : std::uint8_t { kExact, kA4Residual, kA8 };
 // none (the lossless route's x as stored), or a W4A4 bank's declared A4 inputs, each column quantized with
 // its expert's input scales (ExpertScales::input_*, beside the weights' multipliers in alpha_*): one x for
 // the gate and up rows when every expert's two scales are equal, else one per scale (kA4SeparateUp).
-enum class LosslessExpertDesign : std::uint8_t { kNone, kA4, kA4SeparateUp };
+enum class LosslessExpertDesign : std::uint8_t { kNone, kA4, kA4SeparateUp, kMxfp8 };
 
 enum class CpuIsa { kScalar, kAvx2, kAvxVnni, kAvx512Vnni };
 

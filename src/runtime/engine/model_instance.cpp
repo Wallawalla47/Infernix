@@ -51,7 +51,7 @@ using Clock = std::chrono::steady_clock;
 
 } // namespace
 
-void validate_common_engine_options(const EngineOptions& options) {
+void validate_common_engine_options(const EngineOptions& options, bool reference_generation) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -111,8 +111,9 @@ void validate_common_engine_options(const EngineOptions& options) {
     if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
-    // The design reference and the noise twin are the lossless route's causal scoring.
-    if (options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
+    // Mistral 5 also pairs reference generation against causal scoring.
+    if (options.reference && (!options.lossless ||
+                              (!reference_generation && options.purpose != EnginePurpose::CausalScoring))) {
         throw std::invalid_argument("the design reference (--reference) is the lossless route's causal scoring");
     }
     if (options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {

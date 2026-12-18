@@ -154,6 +154,8 @@ constexpr std::array kCliOptions{
     CliOption{"--use-original-nvfp4-prefill-kernel", false},
     CliOption{"--reproducible", false},
     CliOption{"--lossless", false},
+    CliOption{"--reference", false},
+    CliOption{"--reference-experts", true},
     CliOption{"--fast-path", true, true},
     CliOption{"--no-fast-path", true, true},
     CliOption{"--expert-a4-activations", false},
@@ -404,6 +406,8 @@ std::string usage_text(const char* argv0) {
            "                           --a16-activations keeps its 16-bit-class routes)\n"
            "  --weights SET            Mistral 5 trunk: default (8-bit), served or exact\n"
            "                           (--lossless requires exact and selects it if omitted)\n"
+           "  --reference              Mistral 5 text reference, BF16 KV, no drafts\n"
+           "  --reference-experts SET  routed inputs for --reference: mxfp8 (default) or bf16\n"
            "  --q8-weights             8-bit weights where they measured faster: Inkling 2's\n"
            "                           attention input and output projections and head become\n"
            "                           int8 with an FP16 scale per 32 values at load\n"
@@ -771,6 +775,10 @@ Options parse_options(int argc, char** argv) {
             options.fast_paths = false;
         } else if (arg == "--lossless") {
             options.lossless = true;
+        } else if (arg == "--reference") {
+            options.reference = options.lossless = true;
+        } else if (arg == "--reference-experts") {
+            options.reference_experts = product::parse_mistral5_reference_experts(value(arg));
         } else if (arg == "--fast-path") {
             const std::string name(value(arg));
             const std::optional<FastPath> path = parse_fast_path(name);

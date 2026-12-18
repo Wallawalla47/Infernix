@@ -8,6 +8,7 @@ struct FfnOperands {
     Weight up, down;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false;
+    bool reference = false;
 };
 
 [[nodiscard]] std::size_t ffn_workspace_bytes(const FfnOperands& p, int max_columns);

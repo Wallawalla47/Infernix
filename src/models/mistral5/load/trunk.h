@@ -21,6 +21,7 @@ struct LayerBinding {
 
 struct TrunkPlan {
     bool lossless = false;
+    std::optional<Mistral5ReferenceExperts> reference;
     TextConfig config;
     artifact::MaterializationPlan direct;
     LoadMatrixPlan converted;
@@ -37,6 +38,7 @@ struct TrunkPlan {
 };
 
 struct LayerParameters {
+    bool mxfp8_experts = false;
     WideBlock wide;
     std::variant<GdpOperands, SparseMqaOperands> mixer;
     std::optional<FfnOperands> ffn;
@@ -63,7 +65,8 @@ struct TextTrunk {
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false,
-                                   bool lossless = false);
+                                   bool lossless = false,
+                                   std::optional<Mistral5ReferenceExperts> reference = {});
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

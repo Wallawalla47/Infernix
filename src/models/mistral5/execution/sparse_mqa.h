@@ -20,6 +20,7 @@ struct SparseMqaOperands {
     ops::QsaIndexKeyNorm key_norm;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false; // requires the lossless BF16 K and V cache
+    bool reference = false;
 };
 
 struct SparseMqaCache {

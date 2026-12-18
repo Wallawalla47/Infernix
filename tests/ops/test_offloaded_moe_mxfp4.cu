@@ -192,6 +192,16 @@ void lossless_bank() {
     ops::moe_experts(Tensor(x.p, DType::BF16, {H, T}), dispatch, source, E, E, workspace.data(), y, nullptr);
     t::cuda_synchronize();
     check(expected == t::from_device<std::uint16_t>(output.data(), expected.size()), "lossless MXFP4 expert values");
+    // With declared MXFP8 inputs the small value rounds to zero in
+    // each group containing 1. Leave every larger entry unchanged.
+    for (auto& value : expected) {
+        if (value < 0x3f80) { value = 0; }
+    }
+    output.fill(0xff);
+    source.lossless_design = moe::LosslessExpertDesign::kMxfp8;
+    ops::moe_experts(Tensor(x.p, DType::BF16, {H, T}), dispatch, source, E, E, workspace.data(), y, nullptr);
+    t::cuda_synchronize();
+    check(expected == t::from_device<std::uint16_t>(output.data(), expected.size()), "MXFP4 x MXFP8 values");
     check(!workspace.verify_guards("lossless MXFP4") && !output.verify_guards("lossless MXFP4"), "lossless bounds");
 }
 

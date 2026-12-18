@@ -21,7 +21,7 @@ struct ConstructedMistral5 {
 };
 
 [[nodiscard]] EngineOptions normalize_mistral5_options(EngineOptions options);
-[[nodiscard]] ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceContext& device,
+[[nodiscard]] ConstructedMistral5 construct_mistral5(EngineOptions& options, DeviceContext& device,
                                                      EnginePlan* plan = nullptr);
 
 } // namespace infernix::runtime

@@ -429,6 +429,7 @@ enum class EnginePurpose : std::uint8_t {
 // weights and does not select correctly rounded execution. Automatic
 // resolves to Exact for lossless and Default for ordinary execution.
 enum class Mistral5Weights : std::uint8_t { Default, Served, Exact, Automatic };
+enum class Mistral5ReferenceExperts : std::uint8_t { Mxfp8, Bf16 };
 
 enum class KvCapacityMode : std::uint8_t {
     Explicit,
@@ -1003,6 +1004,9 @@ struct EngineOptions {
     // refuse it.
     bool q8_weights                    = false;
     Mistral5Weights mistral5_weights   = Mistral5Weights::Automatic;
+    // Explicit only with reference. The pinned SM120 fork uses BF16
+    // expert inputs. The declared Blackwell arithmetic uses MXFP8.
+    std::optional<Mistral5ReferenceExperts> mistral5_reference_experts;
     // Qwen3.5-family artifacts (--embedding-host): keep the token embedding in pinned host memory and
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.

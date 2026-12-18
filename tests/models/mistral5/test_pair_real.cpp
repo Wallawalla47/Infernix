@@ -35,16 +35,17 @@ void save(const fs::path& path, const std::vector<T>& values) {
 // chunks. Consume only the same N+G-1 inputs as CausalScoring.
 int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>& tokens,
           const std::vector<std::uint32_t>& selected, const std::vector<float>& expected,
-          m::WeightSet weights, bool lossless, int prompt = 0) {
+          m::WeightSet weights, const EngineOptions& opts, int prompt = 0) {
     artifact::Reader reader(file);
     DeviceContext device;
-    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, false, lossless), &device);
+    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, false, opts.lossless,
+                                                   opts.mistral5_reference_experts), &device);
     const auto layers = static_cast<int>(model.layers.size());
     check(model.head.n == V, "full vocabulary required");
     const int count = static_cast<int>(tokens.size() - 1);
     const int pages = (count + 1 + 63) / 64;
     auto layout = m::plan_state(model.config, {1, 1, static_cast<unsigned>(pages), 0,
-                                              KvCacheStorage::BFloat16, lossless});
+                                              KvCacheStorage::BFloat16, opts.lossless});
     DeviceBuffer state(layout.bytes);
     state.fill();
     auto views = layout.bind({state.p, state.bytes});
@@ -104,13 +105,14 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
     return layers;
 }
 
-void pair(const fs::path& file, const fs::path& reference, const fs::path& out, bool lossless) {
+void pair(const fs::path& file, const fs::path& reference, const fs::path& out, bool lossless, bool serving) {
     const auto report = read_json(reference / "report.json");
     const auto artifact_id = artifact::Reader(file).artifact_id();
     const auto& manifest = report.at("slice_manifest");
     const auto layout = manifest.at("layout").get<std::string>();
     const bool exact = layout == "exact";
     check(!lossless || exact, "lossless comparison requires R1-EB");
+    check(!serving || !exact, "served reference requires R1-SB");
     const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Served;
     check((exact || layout == "served") && manifest.at("vocab") == V &&
           report.at("kv_cache_dtype") == "bfloat16" && report.at("finite").get<bool>() &&
@@ -129,7 +131,9 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.prefill_chunk = chunk;
     opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
-    opts.lossless = lossless;
+    opts.lossless = lossless || serving;
+    opts.reference = serving;
+    if (serving) { opts.mistral5_reference_experts = Mistral5ReferenceExperts::Bf16; }
     opts.kv_cache = KvCacheStorage::BFloat16;
     opts.fast_paths = opts.use_cuda_graph = opts.context_cache.enabled = false;
     opts.purpose = EnginePurpose::CausalScoring;
@@ -143,13 +147,39 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
         Engine engine(opts);
         const auto& load = engine.load_summary();
         check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == layout &&
-              load.prefill_signature == (lossless ? "mistral5-lossless" : "mistral5-a16"), "unexpected arithmetic");
+              load.prefill_signature == (serving ? "mistral5-reference-bf16" :
+                                         lossless ? "mistral5-lossless" : "mistral5-a16"), "unexpected arithmetic");
         logits = engine.score_tokens(tokens, 1, query).logits;
         check(logits.size() == query.logits_positions.size() * V && std::all_of(logits.begin(), logits.end(),
               [](float x) { return std::isfinite(x); }), "bad scoring logits");
     }
     save(out / "logits.f32", logits);
-    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights, lossless);
+    if (serving && !report.at("native_wide_reads").get<bool>()) {
+        // Deliberately omit the expert override. This must resolve
+        // to the other arithmetic, never qualify as a paired R1-SB.
+        auto other = opts;
+        other.mistral5_reference_experts.reset();
+        std::vector<float> mx;
+        for (unsigned width : {128U, 17U}) {
+            other.prefill_chunk = width;
+            Engine engine(other);
+            check(engine.options().mistral5_reference_experts == Mistral5ReferenceExperts::Mxfp8 &&
+                  engine.load_summary().prefill_signature == "mistral5-reference-mxfp8", "expert default");
+            const auto result = engine.score_tokens(tokens, 1, query);
+            check(result.logits.size() == logits.size() && result.logits != logits &&
+                  std::all_of(result.logits.begin(), result.logits.end(), [](float v) { return std::isfinite(v); }),
+                  "inactive MXFP8 expert input quantization");
+            if (!mx.empty()) { check(result.logits == mx, "MXFP8 expert split mismatch"); }
+            mx = result.logits;
+        }
+        other.reference = false;
+        other.lossless = false;
+        other.mistral5_reference_experts = Mistral5ReferenceExperts::Bf16;
+        bool refused = false;
+        try { (void)Engine::plan(other); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "expert override without reference");
+    }
+    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights, opts);
     opts.purpose = EnginePurpose::Generation;
     auto engine = std::make_unique<Engine>(opts);
     RequestOptions request;
@@ -190,10 +220,11 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     save(out / "decode.f32", decoded);
     std::vector<std::uint32_t> tail(generated.size());
     std::iota(tail.begin(), tail.end(), first);
-    trace(file, out, tokens, tail, decoded, weights, lossless, static_cast<int>(prompt.size()));
+    trace(file, out, tokens, tail, decoded, weights, opts, static_cast<int>(prompt.size()));
     std::vector<unsigned> identity;
     for (auto b : artifact_id) { identity.push_back(std::to_integer<unsigned>(b)); }
-    Json result{{"route", layout + (lossless ? "-lossless-bf16kv" : "-a16-bf16kv")},
+    Json result{{"route", layout + (serving ? "-reference-bf16experts-bf16kv" :
+                                   lossless ? "-lossless-bf16kv" : "-a16-bf16kv")},
                 {"artifact", fs::absolute(file).string()},
                 {"decode_equals_scoring", equal},
                 {"artifact_id", identity}, {"layers", layers},
@@ -218,7 +249,9 @@ int main() {
     try {
         const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_LOSSLESS");
         check(!mode || std::string_view(mode) == "1", "lossless comparison flag must be 1 or unset");
-        pair(file, reference, out, mode != nullptr);
+        const auto* serving = std::getenv("INFERNIX_TEST_MISTRAL5_REFERENCE");
+        check(!serving || std::string_view(serving) == "1", "reference flag must be 1 or unset");
+        pair(file, reference, out, mode != nullptr, serving != nullptr);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

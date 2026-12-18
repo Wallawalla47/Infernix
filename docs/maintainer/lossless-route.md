@@ -253,7 +253,19 @@ The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), rea
 The experimental text route uses stored BF16 weights and the checkpoint's MXFP4 expert codes and scales.
 Qualification is in progress. See [the operation evidence](mistral5_nano-design.md#911-lossless-and-reproducible-counterparts-every-op)
 and [the R1 comparisons](mistral5_nano-design.md#144-model-level-quality). The full-model quality gate remains open.
-No vision, drafting, noise injection or activation override on this route.
+No vision, drafting, noise injection or activation override on the lossless route.
+
+The separate text design reference uses the same correctly rounded operations
+with explicit weight and activation choices. It currently takes BF16 KV.
+Use `--reference --weights served --reference-experts bf16` for the SM120
+comparison. The default expert input precision on `--reference` is MXFP8.
+For the scaled dense matrices loaded as MXFP8, the activation has 32 values
+per group, E4M3FN codes, and the least power of two that covers the peak at
+448. Scale byte zero yields signed zeros in the pinned SM120 quantizer.
+This convention is separate from treating byte zero as the minimum UE8M0
+power. Expert MXFP8 applies to the latent input and the post-activation
+values. Products keep the codes and their group scales through the exact
+sum. The SM100 expert path still requires hardware comparison.
 
 - **Matrices.** Decode weights exactly, sum products exactly and round to BF16, except the router and the
   vocabulary head which return FP32. In an MXFP4 expert unit each signed E2M1 code has the group's

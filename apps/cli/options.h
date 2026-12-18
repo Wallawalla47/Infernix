@@ -57,6 +57,8 @@ struct Options {
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
     Mistral5Weights weights        = Mistral5Weights::Automatic;
+    bool reference = false;
+    std::optional<Mistral5ReferenceExperts> reference_experts;
     bool embedding_host            = false; // EngineOptions::embedding_host
     bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::uint32_t prefill_chunk  = 0; // 0: the model's default (EngineOptions)

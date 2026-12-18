@@ -6,13 +6,6 @@
 
 namespace infernix::models::mistral5 {
 
-Program::ExpertFork::~ExpertFork() {
-    for (auto event : events) {
-        if (event) { (void)cudaEventDestroy(event); }
-    }
-    if (stream) { (void)cudaStreamDestroy(stream); }
-}
-
 void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit) {
     if (!frames || sources_.empty() || !plan_.generation || cache_) {
         throw std::logic_error("invalid Mistral 5 frame cache start");
@@ -32,10 +25,6 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         shape, std::move(banks), stride, plan_.columns(), device_.device);
     const auto grown = cache->resize(frames, device_.stream, vram, limit);
     if (!grown.frames) { return; } // the pinned bank still serves every miss
-    if (!model_.lossless) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&fork_.stream, cudaStreamNonBlocking));
-        for (auto& event : fork_.events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
-    }
     constexpr auto slots = runtime::expert_offload::ExpertResidency::kLandingSlots;
     for (std::uint32_t i = 0; i < shape.layers; ++i) {
         auto& source = sources_[i];
@@ -43,9 +32,6 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         source.frames = cache->table(i);
         source.frame_stride = cache->frame_pitch(i);
         if (model_.lossless) { continue; }
-        source.fork_stream = fork_.stream;
-        source.fork_events[0] = fork_.events[0];
-        source.fork_events[1] = fork_.events[1];
         source.landing = cache->landing_table() + i * slots;
         source.landed = cache->landed_log() + i * slots;
         source.landing_slots = slots;

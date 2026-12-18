@@ -57,7 +57,8 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
             manifest["vocab"] != vocab or report["fork_commit"] != FORK or
             report["kv_cache_dtype"] != "bfloat16" or
             (engine["route"] != f"{layout}-a16-bf16kv" and
-             not (layout == "exact" and engine["route"] == "exact-lossless-bf16kv"))):
+             not (layout == "exact" and engine["route"] == "exact-lossless-bf16kv") and
+             not (layout == "served" and engine["route"] == "served-reference-bf16experts-bf16kv"))):
         raise ValueError("reference identity, slice or arithmetic mismatch")
     native = report["native_wide_reads"]
     if native != engine["native_wide_reads"] or native != (report["native_gate_checks"] > 0):

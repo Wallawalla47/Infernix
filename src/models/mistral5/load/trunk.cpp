@@ -11,11 +11,14 @@ namespace {
 
 constexpr std::size_t kReluWords = 65536;
 
-artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block) {
+artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block, bool mx) {
     const auto a = "text/blocks/" + std::to_string(block.index) + "/moe/";
     const auto ref = binder.parameter(a + "experts", {512, 768, 4096}, artifact::Residency::HostPinned,
                                       QType::MXFP4_E2M1_G32_E8M0);
     const auto& use = binder.use(ref.name, a + "latent_input");
+    if (mx && use.activation_policy != artifact::ActivationPolicy::AllowA8) {
+        throw artifact::ArtifactError(a + "MXFP8 expert inputs require an AllowA8 use");
+    }
     const auto& part = ref.binding.parts.front();
     const auto& g = binder.reader().geometry(part.object);
     if (!use.activation_policy || ref.binding.parts.size() != 1 || part.begin || part.end != g.elements ||
@@ -35,14 +38,16 @@ std::size_t TrunkPlan::device_bytes() const {
     return direct.device_capacity_bytes + converted.bytes + constant_bytes();
 }
 
-TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, bool lossless) {
+TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, bool lossless,
+                     std::optional<Mistral5ReferenceExperts> reference) {
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
-    if (lossless && (set != WeightSet::Exact || draft)) {
-        throw std::invalid_argument("lossless Mistral 5 needs stored weights without a drafter");
+    if ((lossless && ((!reference && set != WeightSet::Exact) || draft)) || (reference && !lossless)) {
+        throw std::invalid_argument("invalid Mistral 5 exact arithmetic configuration");
     }
     artifact::Binder binder(reader);
     TrunkPlan plan;
     plan.lossless = lossless;
+    plan.reference = reference;
     auto& cfg = plan.config;
     cfg = parse_text_config(reader.directory().components.at("text").config);
     if (cfg.hidden != 3072 || cfg.blocks.empty() || cfg.dense_intermediate != 12288 ||
@@ -66,14 +71,14 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
             layer.mixer = bind_gdp(binder, plan.converted, block.index, set, cfg.norm_eps,
                                    plan.constants.emplace_back());
         } else {
-            layer.mixer = bind_sparse_mqa(binder, plan.converted, block.index, set);
+            layer.mixer = bind_sparse_mqa(binder, plan.converted, block.index, set, reference.has_value());
         }
         if (block.ffn != Ffn::None) {
-            layer.ffn = bind_ffn(binder, plan.converted, block, set, cfg.relu2_clamp);
+            layer.ffn = bind_ffn(binder, plan.converted, block, set, cfg.relu2_clamp, reference.has_value());
         }
         if (block.ffn == Ffn::Moe) {
             layer.latent = bind_latent(binder, plan.converted, block.index, set, cfg);
-            layer.bank = expert_bank(binder, block);
+            layer.bank = expert_bank(binder, block, reference == Mistral5ReferenceExperts::Mxfp8);
         }
     }
     if (draft) {
@@ -138,13 +143,18 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
             layer.mixer = sparse_mqa_operands(std::get<SparseMqaBinding>(binding.mixer), trunk.backing, trunk.converted);
         }
         std::visit([&](auto& p) { p.lossless = trunk.lossless; }, layer.mixer);
+        if (auto* sparse = std::get_if<SparseMqaOperands>(&layer.mixer)) {
+            sparse->reference = plan.reference.has_value();
+        }
         if (binding.ffn) {
             layer.ffn = ffn_operands(*binding.ffn, trunk.backing, trunk.converted);
             layer.ffn->lossless = trunk.lossless;
+            layer.ffn->reference = plan.reference.has_value();
         }
         if (binding.latent) {
             layer.latent = latent_operands(*binding.latent, trunk.backing, trunk.converted);
             layer.latent->lossless = trunk.lossless;
+            layer.mxfp8_experts = plan.reference == Mistral5ReferenceExperts::Mxfp8;
             layer.bank = expert_bank_planes(trunk.backing.pinned_parent(*binding.bank));
         }
     }

@@ -351,7 +351,8 @@ static_assert(a8_x_row_bytes(kFlashNextShape) <= A16Planes<FlashNextExperts>::kX
 // kLossless's region: per-job counts, the tile plan, records and column maps of every tile, and one
 // column chunk's gate/up and h planes with the projections' workspace, at the bank's geometry.
 inline constexpr int kLosslessChunkColumns = 2048;
-[[nodiscard]] std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries);
+[[nodiscard]] std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries,
+                                                 std::int32_t columns);
 
 // Bytes of a call's CPU bookkeeping (pass_common.cuh's CpuCall: two words and kMaxCpuJobs job indices).
 inline constexpr std::size_t kCpuCallBytes = 2304; // 2 words + 512 indices, rounded to 256

@@ -97,6 +97,12 @@ Unset it for A16. The fork's ordinary BF16 arithmetic can differ from
 correctly rounded operations. This comparison alone cannot establish
 correct rounding.
 
+For M1 set `INFERNIX_TEST_MISTRAL5_REFERENCE=1` and leave the
+lossless test switch unset. Use R1-SB and R1-SB-native in separate
+fresh directories. The public Engine and tapped calls must resolve
+to served weights, BF16 KV and explicitly selected BF16 expert inputs.
+The default MXFP8 expert activation route is a different comparison.
+
 The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify

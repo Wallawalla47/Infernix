@@ -39,7 +39,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     require_matrix(p.index_key, separate ? 128 : 132, 3072);
     if (separate) { require_matrix(p.index_weights, 4, 3072); }
     const auto project = [&](const Tensor& input, const Weight& w, Tensor& result) {
-        project_columns(input, w, result, n, p.policy, p.lossless, work, stream);
+        project_columns(input, w, result, n, p.policy, p.lossless, work, stream, p.reference);
     };
     auto frame = work.scope();
     Tensor attended = work.alloc(DType::BF16, {4096, n});

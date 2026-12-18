@@ -83,6 +83,7 @@ struct Options {
     bool a8_activations                 = false; // EngineOptions::a8_activations
     bool q8_weights                     = false; // EngineOptions::q8_weights
     infernix::Mistral5Weights weights    = infernix::Mistral5Weights::Automatic;
+    std::optional<infernix::Mistral5ReferenceExperts> reference_experts;
     bool fast_paths                     = true;
     std::vector<infernix::FastPath> fast_path_candidates;
     std::vector<infernix::FastPath> fast_path_exclusions;
@@ -129,6 +130,7 @@ std::string usage_text() {
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--weights default|served|exact] (Mistral 5, --lossless selects and requires exact)\n"
+           "       [--reference-experts mxfp8|bf16] (Mistral 5 --reference with BF16 KV, default mxfp8)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--reproducible] (score the reproducible route; by default the qualified fast\n"
@@ -215,6 +217,8 @@ Options parse_options(int argc, char** argv) {
             out.q8_weights = true;
         } else if (option == "--weights") {
             out.weights = infernix::product::parse_mistral5_weights(value("--weights"));
+        } else if (option == "--reference-experts") {
+            out.reference_experts = infernix::product::parse_mistral5_reference_experts(value("--reference-experts"));
         } else if (option == "--ngram-volume") {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
         } else if (option == "--lora") {
@@ -488,6 +492,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.a8_activations                = options.a8_activations;
     engine_options.q8_weights                    = options.q8_weights;
     engine_options.mistral5_weights              = options.weights;
+    engine_options.mistral5_reference_experts    = options.reference_experts;
     // The lossless route runs no fast path.
     engine_options.fast_paths           = options.fast_paths && !options.lossless;
     engine_options.fast_path_candidates = options.fast_path_candidates;
@@ -806,6 +811,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"q8_weights", engine.options().q8_weights}, // resolved: --a8-activations implies it (Inkling 2)
           {"q8_weights_requested", options.q8_weights},
           {"weights", load.weights_converted_at_load ? load.weights_converted_at_load->weight_set : "default"},
+          {"reference_experts", options.reference && load.weights_converted_at_load
+              ? json(options.reference_experts == infernix::Mistral5ReferenceExperts::Bf16 ? "bf16" : "mxfp8")
+              : json(nullptr)},
           // The loop evaluation settings (they change the score): the Engine's resolved values.
           {"loop_passes", engine.options().loop_passes},
           {"loop_default_passes", engine.options().loop_default_passes},

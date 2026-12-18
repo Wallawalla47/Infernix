@@ -52,6 +52,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             source.activation = moe::ExpertActivation::kA16;
             source.shape = moe::kMistral5Shape;
             source.wide_a16 = arithmetic;
+            if (layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
             source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
                            .record_bytes = bank.record_bytes, .relu2 = table};
             ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream);

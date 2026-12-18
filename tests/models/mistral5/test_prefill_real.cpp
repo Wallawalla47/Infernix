@@ -54,11 +54,32 @@ void test(const char* path, const char* corpus) {
     opts.context_cache.enabled = false;
     opts.use_cuda_graph = false;
     opts.fast_paths = false;
+    const auto automatic = Engine::plan(opts);
+    auto forced = opts;
+    forced.prefill_chunk = 4096;
+    const auto fixed = Engine::plan(forced);
+    if (!automatic.fits || !fixed.fits || automatic.vram.workspace_bytes != fixed.vram.workspace_bytes) {
+        throw std::runtime_error("expected full-width automatic prefill on the test GPU");
+    }
+    const auto room = automatic.vram.headroom_bytes + automatic.vram.left_bytes +
+                      automatic.vram.expert_cache_bytes.value_or(0);
+    // Leave 512 MiB less than the full-width workspace needs.
+    const auto pressure = room + (512ULL << 20);
+    auto limited = opts;
+    limited.vram_headroom_bytes = pressure;
+    forced.vram_headroom_bytes = pressure;
+    const auto smaller = Engine::plan(limited);
+    if (!smaller.fits || smaller.vram.workspace_bytes >= fixed.vram.workspace_bytes || Engine::plan(forced).fits) {
+        throw std::runtime_error("automatic vs explicit prefill under pressure");
+    }
     std::vector<std::uint32_t> reference;
     bool different = false;
     for (auto chunk : {128U, 512U, 1024U, 2048U, 4096U}) {
-        opts.prefill_chunk = chunk;
+        opts.prefill_chunk = chunk == 4096 ? 0 : chunk;
         Engine engine(opts);
+        if (engine.options().prefill_chunk != chunk || engine.load_summary().prefill_chunk != chunk) {
+            throw std::runtime_error("resolved chunk differs at load");
+        }
         std::vector<std::uint32_t> got;
         for (int length : {2047, 4096}) {
             const auto words = capture(engine, ids, length);

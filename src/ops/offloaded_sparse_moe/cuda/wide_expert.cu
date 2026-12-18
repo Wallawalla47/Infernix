@@ -223,7 +223,7 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     o.pass_tiles  = take((j + 2) * sizeof(std::int32_t));
     const ResidualTerms terms = activation == ExpertActivation::kA16 ? residual_terms(wide_a16) : ResidualTerms{};
     if (wide_a16 == WideA16::kLossless) {
-        o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries));
+        o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries, columns));
     } else if (b16) {
         // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
         // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.

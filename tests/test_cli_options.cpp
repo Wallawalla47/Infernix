@@ -96,6 +96,13 @@ int run_tests() {
                           infernix::Mistral5Weights::Exact &&
                           rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "hi", "--weights", "bad"}); }),
                       "Mistral 5 weight selection");
+    const auto reference = parse({"infernix", "model.infernix", "--prompt", "a", "--reference-experts", "bf16",
+                                  "--reference", "--weights", "served"});
+    failures += check(reference.reference && reference.lossless &&
+                      reference.reference_experts == infernix::Mistral5ReferenceExperts::Bf16 &&
+                      reference.weights == infernix::Mistral5Weights::Served &&
+                      rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "a",
+                                                "--reference-experts", "bad"}); }), "Mistral 5 reference options");
     failures += check(parse({"infernix", "model.infernix", "--prompt", "hello", "--lossless"}).weights ==
                           infernix::Mistral5Weights::Automatic &&
                       parse({"infernix", "model.infernix", "--prompt", "hello", "--weights", "default"}).weights ==

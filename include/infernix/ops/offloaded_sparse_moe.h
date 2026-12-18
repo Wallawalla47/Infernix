@@ -383,7 +383,7 @@ struct MoeExpertSource {
     // stream is otherwise idle.
     cudaStream_t split_stream = nullptr;
     cudaEvent_t split_events[2] = {};
-    // Optional landing for forked calls (design §19.3.5 S4; ignored by every other route): the n-th
+    // Optional landing for forked calls and single-pass serial MXFP4 A16 calls (design §19.3.5 S4). The n-th
     // staged miss in job order (CPU-served misses excluded) is copied into frame landing[n]
     // (frame_base + landing[n] * record_stride) instead of a staging slot when n < landing_slots
     // and landing[n] >= 0, and stage block 0 writes landed[n] = its expert; other entries of

@@ -137,6 +137,9 @@ class TestCaptureChecks(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 pair(**change)
 
+        self.assertEqual(pair(route="served-reference-bf16experts-bf16kv")["reference"], "R1-SB")
+        with self.assertRaises(ValueError):
+            pair(route="served-reference-mxfp8experts-bf16kv")
         manifest["layout"] = "exact"
         with self.assertRaises(ValueError):
             pair()
