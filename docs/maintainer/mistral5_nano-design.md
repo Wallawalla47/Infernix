@@ -2967,12 +2967,49 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
-- **Claimed (2026-12-18, Codex)** — Compare plain and K1 TTFT at
-  chunks 128 and 4096 after the cache changes. Same Nano campaign,
-  cold and two warm roles separately, one load per case, C1, 16K
-  INT8 KV, default weights and no prefix reuse. Check exact prompt
-  counts and response validity. Report time to first delta and
-  terminal time, including any tradeoff.
+- **Claimed (2026-12-18, Codex)** — Resolve a wider default chunk
+  on single-lane default INT8 generation with plain or K1 decode
+  and at least 4096 context. Retain explicit choices. Fit against
+  the planned page pool and cache space. Test both normal and
+  constrained budgets and repeat the bitwise full-width gate.
+
+- **Built (2026-12-18, Codex)** — `583d94939`, TTFT plan
+  `8d8157cec`. Reused §2's TTFT campaign with four temporary
+  profile files. Windows 5090, CUDA 13.4.92, MSVC Release.
+  ```powershell
+  $dir="$base\ttft-cache-1"
+  foreach ($point in '128-off','4096-off','4096-mtp','128-mtp') {
+      $w,$backend=$point.Split('-')
+      $common=@('--kv-dtype','int8','--greedy','--default-thinking-budget','5','--weights','default','--no-prefix-reuse','--prefill-chunk',$w,'--spec',$backend)
+      if ($backend -eq 'mtp') { $common+=@('--draft-tokens','1') }
+      @{common_args=$common;profiles=@{'nano-text'=@('--max-context','16384','--kv-capacity','auto','--max-concurrency','1')}} | ConvertTo-Json -Depth 5 | Set-Content "$dir\$point.json" -Encoding utf8
+      & $py -B tools/bench/run_serve_ttft_campaign.py --campaign mistral5 --samples 1 --serve .\build-windows\apps\Release\infernix-serve.exe --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --output-dir "$dir\$point" --startup-timeout-seconds 85 --request-timeout-seconds 165 --case-timeout-seconds 510 --profile-config "$dir\$point.json"
+  }
+  ```
+  All 24 requests passed, 31 input and 9 output or 7,675 input
+  and 20 output tokens throughout. Serve ready in 12.84–13.03 s,
+  outside request timings. TTFT / terminal ms from the raw request
+  JSON, each case a fresh process, cold then warm-1 and warm-2.
+
+  | Width, K | Case | Cold | Warm-1 | Warm-2 |
+  |---|---|---|---|---|
+  | 128, 0 | short | 345.1 / 445.4 | 262.8 / 315.5 | 223.6 / 274.9 |
+  | 4096, 0 | short | 344.2 / 444.4 | 263.1 / 317.8 | 223.2 / 275.9 |
+  | 128, 1 | short | 348.4 / 449.1 | 263.7 / 317.5 | 225.1 / 277.2 |
+  | 4096, 1 | short | 348.1 / 447.9 | 264.5 / 319.2 | 224.2 / 275.4 |
+  | 128, 0 | long | 15153 / 15420 | 9321 / 9567 | 9281 / 9527 |
+  | 4096, 0 | long | 7790 / 8082 | 7299 / 7461 | 7142 / 7301 |
+  | 128, 1 | long | 15631 / 15832 | 10051 / 10248 | 10008 / 10208 |
+  | 4096, 1 | long | 7837 / 8073 | 7336 / 7440 | 7161 / 7267 |
+
+  At 4096 the cold long TTFT fell 48.6% plain and 49.9% drafting.
+  Warm long TTFT fell 21.7–28.5%. For short inputs the wider
+  setting raised both warm-1 TTFTs, up to 0.87 ms, and three
+  terminal times, worst +2.25 ms. K1 at 4096 cost 19–47 ms
+  TTFT on the long prompt but finished 9–34 ms sooner. At 128,
+  K1 lost on long TTFT and completion in every repetition.
+  Single ordered triplets, no mutation, concurrency, steady-state
+  or statistical significance claim.
 
 - **Built (2026-12-18, Codex)** — Remeasured `24d606f01` and
   `c8fe0ac0f` together, registrations and commands in §9.5.
@@ -3472,6 +3509,13 @@ Tests taken from bugs other engines found on related Ops:
   - tensor-core sparse-MQA decode, fused single-rounding wide-residual write, dead-row skipping.
 
 ### 14.4 Model-level quality
+
+- **Claimed (2026-12-18, Codex)** — M1 with BF16 KV, served
+  weights and explicitly selected BF16 expert inputs. Add the
+  public reference route and test the MXFP8 expert alternative,
+  declaration checks, forced decode and scoring. Repeat R1-SB
+  and native on their frozen histories and investigate the first
+  block outside the matched envelope.
 
 - **Built (2026-12-18, Codex)** — `583d94939`, harness `f1bb68a19`.
   `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`,
