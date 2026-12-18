@@ -2275,11 +2275,39 @@ the code before it the cases fail (an unregistered profile).
     MTP stem 0.001378. Q4, BF16, K/V split history and replacement
     checks passed. Full Engine width check in §11.
 
-- **Claimed (2026-12-18, Codex)** — Probe the pinned SM120 R1
-  quantizer's actual MXFP8 activation codes and scale bytes. Implement
-  grouped BF16 input encoding for the reference path, check every
-  finite BF16 peak and signed E4M3 ties against an independent oracle,
-  distinguish any differences at extreme exponents from model quality.
+- **Built (2026-12-18, Codex)** — `0aa3647e0`, claim `b27757758`.
+  `include/infernix/ops/mxfp8_activation.h`, `src/ops/linear/mxfp8/{mxfp8_activation.cu,sources.cmake}`,
+  `tests/ops/linear/{test_mxfp8_activation.cpp,tests.cmake}`,
+  `tools/mistral5/reference/probe_mxfp8.py`. Dynamic activation
+  encoder, one UE8M0 scale per 32 BF16 values, E4M3FN nearest even.
+  - Windows Python 3.11.15 `python.exe -m py_compile tools/mistral5/reference/probe_mxfp8.py`
+    and `python.exe -B -` calling its `oracle` on 5 groups. Passed
+    finite endpoint, signed zeros, subnormal, midpoint, carry and
+    exponent boundaries. `inputs(4096)` first 128 and 1121 groups
+    had 1,583 and 22,369 nonzero codes, all scale byte zero, with
+    the next peak at byte one.
+  - Built as in §9.5. Windows RTX 5090, CUDA 13.4.92, MSVC Release.
+    `.\build-windows\tests\Release\infernix_ops_linear_test.exe mxfp8_activation`
+    passed eager and graph at [K,T] = [768,17], [3072,340],
+    [4096,1], [12288,129]. Each pass checked 408/32640/128/49536
+    groups against independent FP64 distances to the E4M3 lattice,
+    with every finite BF16 peak, opposite signs and changed inputs.
+    No guard or input change.
+  - Pinned vLLM `16916ca`, FlashInfer CUTLASS on all five scaled
+    R1-SB linears per `R1-SB/log.txt`. WSL command under GPU and
+    build locks, twice, the second with the flush diagnostic.
+    ```bash
+    source "$HOME/nemochonk/venv/bin/activate"
+    python -B /mnt/e/Infernix/.local/wt-mistral5-design/tools/mistral5/reference/probe_mxfp8.py
+    ```
+    **Both failed mathematical parity.** K=3072/4096/12288, zero
+    scale-byte mismatches in 36864/32768/49152 groups but
+    44738/23952/44738 unequal codes in 2240/1247/2240 groups.
+    Applying the signed-zero mutation only to groups of scale byte
+    zero accounts for every difference, zero other mismatches. Keep
+    this distinct from the mathematical minimum-power rule. Real
+    activation frequencies and the Blackwell expert path remain
+    unverified. No model speed or quality conclusion.
 
 - **Built (2026-12-18, Codex)** — `5204ec2e0` claim, `540ec8e92` implementation.
   `include/infernix/ops/clamped_relu2.h`, `src/ops/{CMakeLists.txt,clamped_relu2/}`,
