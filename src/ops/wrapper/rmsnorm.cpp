@@ -108,4 +108,36 @@ void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, RmsGa
                  execution.stream);
 }
 
+void gated_rmsnorm_gate_first(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
+                              DeviceExecutionView execution) {
+    const auto refuse = [](const char* what) {
+        throw std::invalid_argument(std::string("gated_rmsnorm_gate_first: ") + what);
+    };
+    const Tensor* const operands[] = {&x, &weight, &z, &out};
+    for (const Tensor* t : operands) {
+        if (t->dtype != DType::BF16 || !t->is_contiguous() || t->data == nullptr ||
+            reinterpret_cast<std::uintptr_t>(t->data) % 4 != 0) {
+            refuse("x, weight, z and out must be contiguous, non-null, four-byte aligned BF16");
+        }
+    }
+    if (x.ne[0] != 64) { refuse("rows of 64 elements are registered"); }
+    require_same_shape(x, z, "z");
+    require_same_shape(x, out, "out");
+    if (weight.ne[0] != 64 || weight.ne[1] <= 0 || weight.ne[2] != 1 || weight.ne[3] != 1) {
+        refuse("weight must be [64,P]");
+    }
+    if (!(eps > 0.0f) || !std::isfinite(eps)) { refuse("eps must be positive and finite"); }
+    const std::int64_t rows = numel_allow_zero(x, "x") / 64;
+    if (rows == 0) { return; }
+    if (rows % weight.ne[1] != 0) { refuse("the row count must be a multiple of the weight's rows"); }
+    if (rows > std::numeric_limits<int>::max()) { refuse("the row count exceeds the grid"); }
+    const auto overlap = [](const Tensor& a, const Tensor& b) {
+        const auto* a0 = static_cast<const char*>(a.data);
+        const auto* b0 = static_cast<const char*>(b.data);
+        return a0 < b0 + b.bytes() && b0 < a0 + a.bytes();
+    };
+    if (overlap(out, x) || overlap(out, z) || overlap(out, weight)) { refuse("out must not overlap an input"); }
+    detail::rmsnorm_gate_first_launch(x, weight, z, eps, out, execution.stream);
+}
+
 } // namespace infernix::ops

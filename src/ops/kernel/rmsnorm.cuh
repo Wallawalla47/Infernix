@@ -99,6 +99,35 @@ __launch_bounds__(Block) __global__
     }
 }
 
+// Implements: include/infernix/ops/gated_rmsnorm.h gated_rmsnorm_gate_first (Mistral 5's GDP output norm), D = 64.
+// One warp owns a row and a lane one pair. The gated values u = x * SiLU(z) stay FP32 from the product to the output
+// (the reference's one rounding); row r takes weight row r mod weight_rows (a head's own 64 weights).
+template <int Block>
+__launch_bounds__(Block) __global__
+    void rmsnorm_gate_first_d64_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
+                                       const __nv_bfloat162* z, __nv_bfloat162* out, std::int64_t rows,
+                                       std::int32_t weight_rows, float eps) {
+    pdl::enter();
+    static_assert(Block % kWarpSize == 0);
+    constexpr int kWarpsPerBlock = Block / kWarpSize;
+    constexpr int kPairsPerRow   = 32;
+    const int lane               = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp               = static_cast<int>(threadIdx.x) / kWarpSize;
+    const std::int64_t row       = static_cast<std::int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
+    if (row >= rows) { return; }
+
+    const std::int64_t pair = row * kPairsPerRow + lane;
+    const float2 xf         = __bfloat1622float2(x[pair]);
+    const float2 zf         = __bfloat1622float2(z[pair]);
+    const float2 wf         = __bfloat1622float2(weight[(row % weight_rows) * kPairsPerRow + lane]);
+    const float u0          = xf.x * silu(zf.x);
+    const float u1          = xf.y * silu(zf.y);
+    float sum               = warp_reduce_sum(u0 * u0 + u1 * u1);
+    float inv               = lane == 0 ? rsqrtf(sum * (1.0f / 64.0f) + eps) : 0.0f;
+    inv                     = __shfl_sync(kFullWarpMask, inv, 0);
+    out[pair]               = __floats2bfloat162_rn(u0 * inv * wf.x, u1 * inv * wf.y);
+}
+
 // Implements: include/infernix/ops/rmsnorm.h
 // Match: aligned contiguous BF16, plain epilogue, D=128, sm_120a.
 // Algorithm assumptions: exactly two BF16x2 values per lane; one warp owns one logical row.

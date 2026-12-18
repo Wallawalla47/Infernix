@@ -13,4 +13,8 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
                     const Tensor* z, bool sigmoid_gate, Tensor& out, std::int32_t multiprocessor_count,
                     cudaStream_t stream);
 
+// gated_rmsnorm_gate_first (validated by the caller): D = 64, weight [64, P].
+void rmsnorm_gate_first_launch(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
+                               cudaStream_t stream);
+
 } // namespace infernix::ops::detail

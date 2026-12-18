@@ -177,4 +177,17 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
     CUDA_CHECK(cudaGetLastError());
 }
 
+void rmsnorm_gate_first_launch(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
+                               cudaStream_t stream) {
+    constexpr int kBlock         = 128;
+    constexpr int kWarpsPerBlock = kBlock / kWarpSize;
+    const std::int64_t rows      = out.numel() / 64;
+    const auto blocks            = static_cast<unsigned int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    CUDA_CHECK(pdl::launch_consumer({dim3(blocks), dim3(kBlock), 0, stream}, rmsnorm_gate_first_d64_kernel<kBlock>,
+                                    static_cast<const __nv_bfloat162*>(x.data),
+                                    static_cast<const __nv_bfloat162*>(weight.data),
+                                    static_cast<const __nv_bfloat162*>(z.data), static_cast<__nv_bfloat162*>(out.data),
+                                    rows, weight.ne[1], eps));
+}
+
 } // namespace infernix::ops::detail

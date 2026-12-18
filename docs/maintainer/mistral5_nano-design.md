@@ -937,6 +937,18 @@ against the FP64 oracle across T 1-1,024, with aliased states and pair-offset de
 contiguous form bit for bit: decode at B = 8, a masked verification batch, and the small-W and sequence kernels. On
 the code before it the cases fail (an unregistered profile).
 
+**Built (2026-12-18, Claude): gate-then-norm** (`gated_rmsnorm_gate_first`, `rmsnorm_gate_first_d64_kernel`).
+- It computes u = x · SiLU(z), normalizes it over each head's 64 elements, and multiplies by that head's own
+  weights: o_norm [1536] read as [64, 24].
+- u stays FP32 to the output: the native RMSNormGated's product, rounded once.
+- It is a kernel of its own, not an epilogue of the warp-per-row kernel as planned above. A head's weight row is
+  `row mod 24`, which that kernel's signature cannot take without changing Qwen's kernels.
+- `infernix_gated_rmsnorm_test` checks [64, 24, T] for T 1-257 and near-zero rows against the FP64 oracle.
+  - Relative L2 is at most 1.70e-3; the limit is the other forms' 1.85e-3.
+  - The gross limit is 4.0e-3 of the largest reference, because half a BF16 step reaches 2^-8 of a value just
+    above a power of two. The first run's failure was a correctly rounded 8.0308 → 8; the other forms allow 2.8e-3.
+  - Mutants caught: normalizing before the gate, and one weight row for every head.
+
 - **Parent.** One projection writes [q | k | v | z] (3072 + 9216 + 4608 + 1536 = 18,432 rows). The β/decay rows
   [72 + 24] are a separate BF16 GEMV, as in the reference: a new `gdn_gating_proj` profile [96, 3072].
   - The parent becomes a registered `gdn_input_proj` problem (Q8 under `default`; BF16 or `bf16_p12` under `served` and `exact`).
