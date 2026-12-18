@@ -123,6 +123,24 @@ For Mistral 5 Nano, pass the artifact path to `--weights` and select the
 with `--weight-set`. The benchmark reports the resolved set in the table,
 CSV and JSON (`config.weight_set`, schema 32). Keep it fixed for timing
 comparisons. Measure user-facing TTFT with the HTTP campaign linked above.
+
+For a paired Nano drafting check, run from the repository root with a
+fresh output directory and the full default artifact with MTP.
+
+```bash
+python3.11 -m tools.bench.mistral5_drafting --serve build/apps/infernix-serve --artifact PATH.infernix --out profiles/bench/nano-drafting
+```
+
+Each depth (off, 1, 2, 3) starts a local server on port 18080 with one
+lane, greedy decoding, INT8 KV, a 512-token chunk and prefix reuse off.
+Eight requests use excerpts from the four decode corpus domains, then
+repeat in the same order. Only the first request starts with an empty
+expert cache. The check compares generated token IDs and stop reasons
+to plain decoding. Inspect the per-request JSON and logs as well as the
+summary. Decode rate divides total token intervals by total generation
+time. Prompt times include the first token. This measures drafting on a
+small chat sample and does not qualify model quality.
+
 For a model with offloaded experts, JSON also reports the number of
 GPU frames in `memory.expert_frames` and, where available, each row's
 `expert_cache_interval`. These are engine-wide lookup and hit deltas
