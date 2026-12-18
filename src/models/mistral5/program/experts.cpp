@@ -82,7 +82,13 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
         }
         if (load.state) {
             const bool prior = load.source == eo::expert_cache::WarmStartSource::Calibrated;
-            const auto slots = prior && !(tier && tier->exclusive) ? (cache_->frames() + 1) / 2 : cache_->frames();
+            // Single-lane INT8 K1 saved 97 ms on the first request
+            // at a cost of 0.87 s during startup. Elsewhere leave
+            // free frames to adopt staged records.
+            const bool full_prior = (tier && tier->exclusive) ||
+                (!tier && plan_.lanes == 1 && plan_.drafts == 1 && o.kv_cache == KvCacheStorage::Int8Group64 &&
+                 o.mistral5_weights == Mistral5Weights::Default);
+            const auto slots = prior && !full_prior ? (cache_->frames() + 1) / 2 : cache_->frames();
             const auto loaded = cache_->warm_start(*load.state, 16, slots, device_.stream);
             expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 seeded " + std::to_string(loaded) +
                               " routed experts from " + (prior ? "the calibrated order" : expert_file_.string()));
