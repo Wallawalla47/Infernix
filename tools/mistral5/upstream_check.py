@@ -55,6 +55,53 @@ def compare_gdp(reference, words, count):
     return result
 
 
+def compare_sparse(reference, engine_routes, value_bits, post_bits):
+    """Attribute on paired V and router rows without assuming equal upstream inputs."""
+    count = len(reference["ids"]) + len(reference["generated"]) - 1
+
+    def captured(key, width, stage="second"):
+        entries = reference[stage][key]
+        if len(entries) != 1:
+            raise ValueError(f"expected one {key} capture")
+        return _rows(entries[0], count, width, key)
+
+    def ordered(ids):
+        if ids.dtype.kind not in "iu" or ids.min() < 0 or ids.max() >= 512:
+            raise ValueError("invalid expert IDs")
+        rows = np.sort(ids, axis=1)
+        if np.any(rows[:, 1:] == rows[:, :-1]):
+            raise ValueError("duplicate expert IDs")
+        return rows
+
+    def storage(values):
+        with np.errstate(over="ignore"):
+            rounded = values.astype("<f2").astype("<f4")
+        return {"fp16_changes": int((rounded != values).sum()), "overflows": int((~np.isfinite(rounded)).sum())}
+
+    ids = ordered(_rows(engine_routes, count, 10, "engine routes"))
+    fork = ordered(captured("routes", 10))
+    repeat = ordered(captured("routes", 10, "repeat"))
+    common = np.sum((ids[:, :, None] == fork[:, None, :]).any(axis=2), axis=1)
+    original = captured("values", 256)
+    later = captured("values", 256, "repeat")
+    values = _rows((value_bits.astype("<u4") << 16).view("<f4"), count, 256, "engine V")
+    baseline = _blocks(reference["second"], [count], 2, 3 * DIM, "extended")[1][0]
+    post = _rows((post_bits.astype("<u4") << 16).view("<f4"), count, 3 * DIM, "post-sparse")
+    by_route = {}
+    for identical, label in ((True, "same"), (False, "changed")):
+        positions = np.flatnonzero((common == 10) == identical)
+        if len(positions):
+            streams = _spread(post[positions], baseline[positions], 3, 0)
+            for s in streams:
+                s["position"] = int(positions[s["position"]])
+            by_route[label] = {"rows": len(positions), "maxima": streams}
+    return {"reference_values": storage(original), "engine_values": storage(values),
+            "different_values": int((original != values).sum()), "repeat_values": int((original != later).sum()),
+            "repeat_route_changes": int(np.any(fork != repeat, axis=1).sum()), "grouped": by_route,
+            "exchanges": [{"position": int(t), "only_engine": np.setdiff1d(ids[t], fork[t]).tolist(),
+                           "only_fork": np.setdiff1d(fork[t], ids[t]).tolist()} for t in np.flatnonzero(common != 10)]}
+
+
 def reference_digest(stream, layout):
     """Reconstruct the fork's exact file digest directly from the verified served tensors."""
     if layout == "served":
@@ -204,6 +251,12 @@ def main():
             raise ValueError("GDP probe requires lossless or M1")
         result["first_gdp"] = compare_gdp(reference, np.fromfile(args.engine / "gdp.bf16", "<u2"), bits.shape[1])
     result["artifact_verification"] = verification
+    if report.get("probe_sparse"):
+        if engine["layers"] != 2 or engine["route"] not in ("exact-lossless-bf16kv", "served-reference-bf16experts-bf16kv"):
+            raise ValueError("sparse probe requires the two-block lossless or M1 pair")
+        result["sparse"] = compare_sparse(reference,
+                                          np.fromfile(args.engine / "routes.i32", "<i4").reshape(-1, 10),
+                                          np.fromfile(args.engine / "values.bf16", "<u2").reshape(-1, 256), bits[1])
     result["artifact_id"] = bytes(engine["artifact_id"]).hex()
     text = json.dumps(result, indent=2, allow_nan=False)
     with args.out.open("x", encoding="utf-8") as stream:

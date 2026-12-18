@@ -58,10 +58,15 @@ uses MXFP8 for routed inputs too. The two settings model different GPU
 implementations. The reference route is for numerical checks and currently
 requires BF16 KV. It is available in the CLI and offline scoring.
 
-For the bundled MTP component, try `--spec mtp --draft-tokens 3` with
+For the bundled MTP component, try `--spec mtp --draft-tokens 1` with
 one lane and BF16, INT8 or FP8 KV. The experimental chain supports
-one to seven drafts using the full vocabulary head. Without an explicit
-depth, MTP uses three. Automatic backend selection still runs plain.
+one to seven drafts using the full vocabulary head. Automatic selection
+uses one draft with one lane, INT8 KV, default weights and a bundled Q2
+drafter. This improved aggregate decode rate on the paired chat sample
+but increased mean prompt latency. Use `--spec off` for plain decoding.
+Other profiles resolve automatic backend selection to plain. Explicit
+MTP in those profiles defaults to three drafts. Automatic depth is fixed
+at startup and respects an explicit upper bound.
 Grammar masks, forced-token constraints and unbounded sampling use plain
 steps. The reproducible sampler uses position-keyed Gumbel draws, which
 can change sampled text from earlier development builds.

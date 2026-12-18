@@ -20,7 +20,7 @@ struct ConstructedMistral5 {
     ModelMetadata metadata;
 };
 
-[[nodiscard]] EngineOptions normalize_mistral5_options(EngineOptions options);
+[[nodiscard]] EngineOptions normalize_mistral5_options(EngineOptions options, bool q2_draft = false);
 [[nodiscard]] ConstructedMistral5 construct_mistral5(EngineOptions& options, DeviceContext& device,
                                                      EnginePlan* plan = nullptr);
 

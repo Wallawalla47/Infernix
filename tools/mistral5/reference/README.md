@@ -127,6 +127,14 @@ wide readout calls the pinned fork's IR native RMSNorm implementation.
 It casts to the gain dtype before multiplication. Keep the original
 controls and their own histories and repeat envelopes.
 
+For the 4,5 pair, add `--probe-sparse` to a fresh repeat capture.
+Run the same paired test and comparator. They report differences in
+the actual ten expert IDs as sets, stream errors grouped by agreement,
+and the effect of FP16 storage on each implementation's V values.
+The reference and lossless Nano paths both keep BF16 V. Treat the
+FP16 counts as a storage control, and the association between route
+changes and stream errors as observational.
+
 The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify

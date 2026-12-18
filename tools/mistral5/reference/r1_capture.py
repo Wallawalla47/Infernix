@@ -140,6 +140,33 @@ def install_gdp_probe(model):
     gdp.register_forward_hook(output)
 
 
+def install_sparse_probe(model):
+    """Observe the single sparse block and routed bank of the 4,5 pair."""
+    from vllm.models.mistral.mistral_large5.nvidia import moe
+
+    layers = model.model.layers
+    if len(layers) != 2 or layers[0].mlp is not None or layers[1].mlp is None:
+        raise RuntimeError("sparse probe needs the 4,5 pair")
+    CAPTURE["values"] = []
+    CAPTURE["routes"] = []
+
+    def qkv(module, args, result):
+        projected = result[0]
+        if projected.shape[1] != 4608 or projected.dtype != torch.bfloat16:
+            raise RuntimeError("unexpected QKV projection")
+        CAPTURE["values"].append(projected[:, -256:].detach().float().cpu())
+
+    original = moe.sigmoid_bias_topk
+
+    def routing(*args, **kwargs):
+        weights, ids = original(*args, **kwargs)
+        CAPTURE["routes"].append(ids.detach().cpu())
+        return weights, ids
+
+    layers[1].self_attn.qkv_proj.register_forward_hook(qkv)
+    moe.sigmoid_bias_topk = routing
+
+
 def quant_methods(model):
     rows = []
     for name, module in model.named_modules():
@@ -202,11 +229,14 @@ def main():
     parser.add_argument("--native-wide-norm", action="store_true",
                         help="also force the fork's native IR RMSNorm on the wide reads only")
     parser.add_argument("--probe-gdp", action="store_true", help="record first GDP boundaries in both prefills")
+    parser.add_argument("--probe-sparse", action="store_true", help="record projected V and selected experts on 4,5")
     args = parser.parse_args()
     if args.prompt_tokens < 1 or args.max_tokens < 1:
         parser.error("token limits must be positive")
     if args.probe_gdp and not args.repeat:
         parser.error("--probe-gdp requires --repeat")
+    if args.probe_sparse and not args.repeat:
+        parser.error("--probe-sparse requires --repeat")
     if args.native_wide_norm and not args.native_wide_reads:
         parser.error("--native-wide-norm requires --native-wide-reads")
     os.makedirs(args.out, exist_ok=True)
@@ -275,6 +305,9 @@ def main():
     if args.probe_gdp:
         llm.apply_model(install_gdp_probe)
         PATCHES.append("first GDP prefill boundary hooks")
+    if args.probe_sparse:
+        llm.apply_model(install_sparse_probe)
+        PATCHES.append("sparse V projection and sigmoid_bias_topk captures after decode")
     prefill = SamplingParams(max_tokens=1, temperature=0.0, detokenize=False, prompt_logprobs=0)
     llm.generate([TokensPrompt(prompt_token_ids=ids + generated[:-1])], prefill, use_tqdm=False)
     second = snapshot()
@@ -298,12 +331,15 @@ def main():
         "native_wide_norm": args.native_wide_norm,
         "native_norm_calls": norm_calls,
         "probe_gdp": args.probe_gdp,
+        "probe_sparse": args.probe_sparse,
         "native_gate_checks": native.calls if native else 0,
     }
     if native and not native.calls:
         raise RuntimeError("native wide-read gate never evaluated during capture")
     if args.native_wide_norm and not norm_calls:
         raise RuntimeError("native IR norm never evaluated during capture")
+    if args.probe_sparse and any(len(s[key]) != 1 for s in (second, third) for key in ("routes", "values")):
+        raise RuntimeError("incomplete sparse capture")
     report["comparison"] = check_captures(
         first, second, third, prompt=len(ids), generated=len(generated), layers=len(kinds),
         dim=params["dim"], streams=params["residual"]["wide_residual"]["num_residuals"], vocab=vocab)

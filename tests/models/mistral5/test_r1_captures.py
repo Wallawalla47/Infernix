@@ -9,10 +9,34 @@ import numpy as np
 
 from tools.mistral5.reference.capture_checks import NativeWideReads, check_captures
 from tools.mistral5.reference.build_slices import write_safetensors
-from tools.mistral5.upstream_check import FORK, GDP_WIDTHS, compare, compare_gdp, reference_digest
+from tools.mistral5.upstream_check import DIM, FORK, GDP_WIDTHS, compare, compare_gdp, compare_sparse, reference_digest
 
 
 class TestCaptureChecks(unittest.TestCase):
+    def test_sparse_probe(self):
+        routes = np.tile(np.arange(10, dtype=np.int32), (3, 1))
+        values = np.ones((3, 256), dtype=np.float32)
+        values[2, 0] = 2.0 ** -26
+        before = np.ones((3, 3 * DIM), dtype=np.float32)
+        stage = dict(blocks=[(0, before), (1, before)], values=[values], routes=[routes])
+        ref = dict(ids=[1, 2], generated=[3, 4], second=stage, repeat=stage)
+        ids = routes[:, ::-1].copy()
+        ids[2, 1] = 499
+        post = before.copy()
+        post[2, DIM:2 * DIM] *= 0.75
+
+        def bits(a):
+            return (a.view("<u4") >> 16).astype("<u2")
+        result = compare_sparse(ref, ids, bits(values), bits(post))
+        self.assertEqual(result["engine_values"]["fp16_changes"], 1)
+        self.assertEqual(result["different_values"], 0)
+        self.assertEqual(result["exchanges"], [dict(position=2, only_engine=[499], only_fork=[8])])
+        self.assertEqual(result["grouped"]["changed"]["maxima"][1], dict(max_rel_l2=0.25, position=2))
+        for bad in (0, -1, 512):
+            ids[0, 0] = bad
+            with self.assertRaises(ValueError):
+                compare_sparse(ref, ids, bits(values), bits(post))
+
     def test_gdp_probe(self):
         prefill = [(k, np.full((2, w), i + 1, dtype=np.float32))
                    for i, (k, w) in enumerate(GDP_WIDTHS.items())]

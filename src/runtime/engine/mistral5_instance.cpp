@@ -19,10 +19,9 @@
 namespace infernix::runtime {
 namespace m = models::mistral5;
 
-EngineOptions normalize_mistral5_options(EngineOptions o) {
+EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
     validate_common_engine_options(o, /*reference_generation=*/true);
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
-    const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
@@ -30,6 +29,19 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
     if (o.mistral5_weights == Mistral5Weights::Automatic) {
         o.mistral5_weights = o.lossless && !o.reference ? Mistral5Weights::Exact : Mistral5Weights::Default;
     }
+    // The paired greedy campaign beat plain decode at depth one
+    // on both passes. Keep automatic selection inside that profile.
+    const bool single_draft = !scoring && !o.lossless && q2_draft && o.max_concurrency == 1 &&
+                              o.mistral5_weights == Mistral5Weights::Default &&
+                              o.kv_cache == KvCacheStorage::Int8Group64;
+    if (!scoring && o.speculative.backend_auto) {
+        if (!o.speculative.draft_tokens_auto || o.speculative.draft_min_p ||
+            o.speculative.backend != SpeculativeBackend::None) {
+            throw std::invalid_argument("Mistral 5 --spec auto requires automatic depth and no min-p cut");
+        }
+        o.speculative.backend = single_draft ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+    }
+    const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
     if (o.reference) {
         if (!o.mistral5_reference_experts) { o.mistral5_reference_experts = Mistral5ReferenceExperts::Mxfp8; }
         if (o.mistral5_reference_experts != Mistral5ReferenceExperts::Mxfp8 &&
@@ -99,7 +111,10 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
                 throw std::invalid_argument("Mistral 5 MTP requires one lane, 1-7 drafts, full head, no tree, "
                                             "no min-p gate and bf16, fp8 or int8 KV");
             }
-            spec.draft_tokens = spec.draft_tokens ? spec.draft_tokens : 3;
+            if (!spec.draft_tokens || spec.draft_tokens_auto) {
+                const auto depth = single_draft ? 1U : 3U;
+                spec.draft_tokens = spec.draft_tokens ? std::min(spec.draft_tokens, depth) : depth;
+            }
             spec.backend_auto = spec.draft_tokens_auto = spec.draft_tree_auto = false;
             spec.proposal_head = ProposalHead::Full;
         }

@@ -39,6 +39,19 @@ MtpOperands mtp_operands(const MtpBinding& b, const artifact::MaterializedArtifa
     return p;
 }
 
+bool has_q2_draft(const artifact::Reader& reader) {
+    const auto& directory = reader.directory();
+    if (!directory.components.contains("mtp")) { return false; }
+    for (const char* name : {"mtp/moe/experts/0/up", "mtp/moe/experts/0/down"}) {
+        const auto it = directory.bindings.find(name);
+        if (it == directory.bindings.end() || it->second.parts.empty() ||
+            reader.geometry(it->second.parts.front().object).format != QType::Q2_G64_FP16) {
+            return false;
+        }
+    }
+    return true;
+}
+
 DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg) {
     const auto bank = [&](bool up) {
         artifact::ObjectHandle handle;

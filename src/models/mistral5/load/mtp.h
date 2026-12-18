@@ -7,6 +7,9 @@
 
 namespace infernix::models::mistral5 {
 
+// Metadata probe for automatic selection. bind_draft validates both complete banks.
+[[nodiscard]] bool has_q2_draft(const artifact::Reader& reader);
+
 struct MtpBinding {
     artifact::ParameterReference embedding_norm, hidden_norm, attention_norm;
     artifact::ObjectHandle stem;

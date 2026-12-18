@@ -8,8 +8,11 @@ Anthropic-compatible HTTP endpoints over one resident Infernix Engine.
 See [CUDA synchronization](cli.md#cuda-synchronization) for the shared `INFERNIX_CUDA_SYNC` setting.
 
 For [Mistral 5 Nano text generation](cli.md#mistral-5-nano-text-generation),
-use `--spec off --kv-capacity auto` and choose `--weights default|served|exact`.
-With a bundled MTP component, `--max-concurrency 1 --spec mtp --draft-tokens 3`
+use `--kv-capacity auto` and choose `--weights default|served|exact`.
+With one lane, INT8 KV, default weights and a bundled Q2 drafter,
+automatic speculation selects one MTP draft. Use `--spec off` for
+plain generation. Other configurations default to plain.
+With a bundled MTP component, `--max-concurrency 1 --spec mtp --draft-tokens 1`
 selects experimental chain verification with BF16, INT8 or FP8 KV.
 Single-lane INT8 serving with default weights and plain or depth-one
 decode can use up to 4,096 prefill tokens per call automatically.

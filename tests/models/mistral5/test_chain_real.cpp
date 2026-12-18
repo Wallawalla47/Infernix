@@ -66,6 +66,61 @@ void verify_penalties(Engine& engine, const Trial& t) {
     std::printf("penalty %.6f: one count %d, two counts %d\n", penalty, choose(1), choose(2));
 }
 
+void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
+    options.kv_cache = KvCacheStorage::Int8Group64;
+    options.max_concurrency = 1;
+    options.speculative = {};
+    const auto plain = Engine::plan(options);
+    auto automatic = options;
+    automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
+    auto fixed = options;
+    fixed.speculative.backend = SpeculativeBackend::Mtp;
+    fixed.speculative.draft_tokens = 1;
+    const auto one = Engine::plan(fixed);
+    const auto same = [](const EnginePlan& a, const EnginePlan& b) {
+        return a.fits && b.fits && a.vram.weights_bytes == b.vram.weights_bytes &&
+               a.vram.minimum_reservation_bytes == b.vram.minimum_reservation_bytes;
+    };
+    check(one.vram.weights_bytes > plain.vram.weights_bytes && same(one, Engine::plan(automatic)), "auto K1 plan");
+    fixed.speculative.draft_tokens = 0;
+    check(same(one, Engine::plan(fixed)), "implicit K1 plan");
+    fixed.speculative.draft_tokens = 3;
+    check(!same(one, Engine::plan(fixed)), "fixed draft depth ignored");
+    fixed.speculative.draft_tokens_auto = true;
+    check(same(one, Engine::plan(fixed)), "automatic depth cap");
+    auto lanes = automatic;
+    lanes.max_concurrency = 2;
+    auto off = options;
+    off.max_concurrency = 2;
+    check(same(Engine::plan(lanes), Engine::plan(off)), "multiple lanes should select plain");
+    auto scoring = automatic;
+    scoring.purpose = EnginePurpose::CausalScoring;
+    check(Engine::plan(scoring).vram.weights_bytes == plain.vram.weights_bytes, "scoring loaded a draft");
+    auto invalid = automatic;
+    invalid.speculative.draft_tokens_auto = false;
+    bool refused = false;
+    try { (void)Engine::plan(invalid); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "automatic backend accepted fixed depth");
+    std::vector<std::vector<TokenId>> expected;
+    {
+        Engine engine(options);
+        check(engine.options().speculative.backend == SpeculativeBackend::None, "disabled drafter");
+        for (const auto& t : cases) {
+            expected.push_back(engine.generate(engine.prepare_tokens(t.input), t.request).generated_token_ids);
+        }
+    }
+    Engine engine(automatic);
+    const auto& spec = engine.options().speculative;
+    check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 1 &&
+          !spec.backend_auto && !spec.draft_tokens_auto, "automatic backend unresolved");
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const auto& t = cases[i];
+        const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
+        check(got.generated_token_ids == expected[i], "automatic chain changed greedy or sampled IDs");
+    }
+    check(engine.runtime_stats().speculative_accepted_tokens > 0, "auto never accepted");
+}
+
 void test(const char* path) {
     EngineOptions opts;
     opts.artifact_path = path;
@@ -182,7 +237,8 @@ void test(const char* path) {
         check(stats.memory.device.mtp_kv && !stats.device_main_kv_occupied_pages &&
               stats.speculative_accepted_tokens >= accepted, "chain resource and acceptance counters");
     }
-    std::puts("PASS greedy and sampled MTP, termination, frontier and fault recovery");
+    automatic_depth(opts, cases);
+    std::puts("PASS greedy and sampled MTP, termination, frontier, fault recovery and automatic INT8 depth");
 }
 } // namespace
 

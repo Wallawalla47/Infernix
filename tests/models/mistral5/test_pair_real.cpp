@@ -35,7 +35,7 @@ void save(const fs::path& path, const std::vector<T>& values) {
 // chunks. Consume only the same N+G-1 inputs as CausalScoring.
 int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>& tokens,
           const std::vector<std::uint32_t>& selected, const std::vector<float>& expected,
-          m::WeightSet weights, const EngineOptions& opts, int prompt = 0) {
+          m::WeightSet weights, const EngineOptions& opts, int prompt = 0, bool sparse = false) {
     artifact::Reader reader(file);
     DeviceContext device;
     auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, false, opts.lossless,
@@ -70,6 +70,13 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
                        std::holds_alternative<m::GdpOperands>(model.layers.front().mixer);
     std::unique_ptr<DeviceBuffer> gdp;
     if (probe) { gdp = std::make_unique<DeviceBuffer>(2ULL * m::kGdpTraceWidth * count); }
+    std::unique_ptr<DeviceBuffer> routes;
+    if (sparse) {
+        check(!prompt && opts.lossless && layers == 2 && views.attention.size() == 1 &&
+              sources.size() == 1 && model.layers.back().latent.has_value(), "sparse probe geometry");
+        routes = std::make_unique<DeviceBuffer>(sizeof(int) * 10ULL * count);
+        routes->fill(0xff);
+    }
     std::vector<Word> all(static_cast<std::size_t>(layers) * count * 3 * H);
     std::size_t next = 0;
     bool match = true;
@@ -86,6 +93,10 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
                        .index_tables = table, .index_slots = pos, .max_context = count + 1};
         call.block_streams = Tensor(streams.p, DType::BF16, {3 * H, n, layers});
         if (probe) { call.first_gdp_trace = Tensor(gdp->p, DType::BF16, {m::kGdpTraceWidth, count}); }
+        if (sparse) {
+            call.route_log = static_cast<int*>(routes->p) + start * 10;
+            call.route_stride = 10 * n;
+        }
         m::trunk_forward(model, input, call, hidden, nullptr, main, expert, device.execution_view(),
                          {device.transfer_stream, ready, done});
         device.synchronize();
@@ -108,6 +119,17 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
     save(out / (prompt ? "decode-streams.bf16" : "streams.bf16"), all);
     check(match, "tap changed logits");
     if (probe) { save(out / "gdp.bf16", t::from_device<Word>(*gdp, m::kGdpTraceWidth * count)); }
+    if (sparse) {
+        // This pass supplies an identity page table, one head, no
+        // position offset. Flatten only positions actually appended.
+        const Tensor& v = views.attention.front().layer.kv.v_pages;
+        check(v.dtype == DType::BF16 && v.is_contiguous() && v.numel() >= count * 256, "probe V storage");
+        std::vector<Word> values(count * 256);
+        t::cuda_check(cudaMemcpy(values.data(), v.data, values.size() * sizeof(Word), cudaMemcpyDeviceToHost),
+                      "copy sparse V");
+        save(out / "values.bf16", values);
+        save(out / "routes.i32", t::from_device<int>(*routes, 10 * count));
+    }
     return layers;
 }
 
@@ -142,6 +164,17 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     if (serving) { opts.mistral5_reference_experts = Mistral5ReferenceExperts::Bf16; }
     opts.kv_cache = KvCacheStorage::BFloat16;
     opts.fast_paths = opts.use_cuda_graph = opts.context_cache.enabled = false;
+    if (!artifact::Reader(file).directory().components.contains("mtp")) {
+        auto plain = opts;
+        plain.kv_cache = KvCacheStorage::Int8Group64;
+        plain.lossless = plain.reference = false;
+        plain.mistral5_reference_experts.reset();
+        plain.mistral5_weights = Mistral5Weights::Default;
+        auto automatic = plain;
+        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
+        check(Engine::plan(automatic).vram.weights_bytes == Engine::plan(plain).vram.weights_bytes,
+              "automatic speculation without a component");
+    }
     opts.purpose = EnginePurpose::CausalScoring;
     ScoreOptions query;
     const auto first = static_cast<std::uint32_t>(prompt.size() - 1);
@@ -185,7 +218,8 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
         try { (void)Engine::plan(other); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "expert override without reference");
     }
-    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights, opts);
+    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights, opts, 0,
+                             report.value("probe_sparse", false));
     opts.purpose = EnginePurpose::Generation;
     auto engine = std::make_unique<Engine>(opts);
     RequestOptions request;
