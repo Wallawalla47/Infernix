@@ -3905,11 +3905,47 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
-- **Claimed (2026-12-18, Codex)** — Couple sampled MTP proposals
-  to the target's position and seed. Compare against greedy proposals
-  at fixed depth on the full-domain preset and check greedy overhead.
-  Require exact IDs and termination vs plain. Evaluate acceptance,
-  TTFT, prefill, wall time and decode per prompt and per pass.
+- **Built (2026-12-18, Codex)** — Trial `7b691390c` on
+  `08de01cc9`, **rejected**. No retained production change.
+  `src/models/mistral5/program/{generation.cpp,chain.cpp,score.cpp}`.
+  Added draft-draw positions beside predecessor slots and captured
+  Gumbel draws on the proposal logits with the target's seed,
+  temperature and produced position. Untruncated on full-domain
+  requests. Target retained all filters, exclusions and penalties.
+  Removed the trial hunks after hash checks. Windows RTX 5090
+  CUDA 13.4.92 MSVC Release. Build as at `8826ab9f9` in §14.4.
+  With the full model and variables from `08de01cc9` in §15,
+  passed
+  ```powershell
+  .\build-windows\tests\Release\infernix_mistral5_chain_real_test.exe
+  & $py -B -m tools.bench.mistral5_drafting --sample --serve "$PWD\build-windows\apps\Release\infernix-serve.exe" --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --out "$base\sampler-2" --max-depth 2
+  & $py -B -m tools.bench.mistral5_drafting --serve "$PWD\build-windows\apps\Release\infernix-serve.exe" --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --out "$base\coupled-greedy-1" --max-depth 1
+  ```
+  C8 K1/3/7 102/147, 146/280, 147/503 accepted. K7 captured
+  244 MiB vs 242 earlier (256 reserved). Same ID, termination,
+  forced fallback, injected nonfinite, retry and cancellation
+  checks passed. Venv `python.exe -B -` with the benchmark's
+  `compare` on paired JSON reports, all IDs and finish reasons
+  unchanged. Same §15 sample. Aggregates first/repeat, old→trial.
+
+  | K | Accepted per pass | TTFT ms | Prefill tok/s | Decode tok/s | HTTP seconds |
+  | --- | --- | --- | --- | --- | --- |
+  | 0 | – | 302.39/289.11→302.48/288.60 | 483.48/506.29→483.34/506.86 | 133.41/138.94→134.16/139.09 | 10.067/9.642→10.017/9.620 |
+  | 1 | 403/593→399/598 | 316.42/297.25→322.12/298.68 | 461.86/491.90→453.68/489.68 | 136.24/149.57→133.63/147.07 | 10.031/9.178→10.199/9.326 |
+  | 2 | 506/980→501/991 | 314.70/289.43→313.95/290.86 | 464.35/505.67→466.66/502.87 | 124.38/139.43→122.04/136.35 | 10.709/9.629→10.862/9.786 |
+
+  K0/1/2 won decode 11/1/3 of 16, worst −0.30/−3.57/−5.06%.
+  Wall wins 11/2/4, worst +0.93/+4.73/+5.86%. TTFT wins 9/1/8,
+  worst +1.27/+6.06/+1.19%. Prefill wins 9/1/8, worst
+  −1.24/−5.73/−1.49%. Combined K1 142.60→140.03, K2
+  131.48→128.80. The separate greedy control vs cold
+  `seed-paired-1` predates the extra sampler scratch in the baseline.
+  K0 decode first/repeat 132.98/138.52→133.59/139.35, K1
+  135.15/150.16→135.01/149.80. K1 won decode 4/16 (worst
+  −0.83%) and wall 5/16 (worst +2.69%), TTFT and prefill each
+  8/16 (worst +0.85% and −0.94%). Same 407/595 accepted.
+  No speed gain to justify this proposal rule. Retain greedy
+  proposals with the full-domain sampled target.
 - **Built (2026-12-18, Codex)** — `b0eb7ab98`, claim `b3cc3012f`.
   `src/models/mistral5/program/{program.h,score.cpp,generation.cpp,chain.cpp}`,
   `src/runtime/engine/mistral5_instance.cpp`, `docs/cli.md`. Capture
