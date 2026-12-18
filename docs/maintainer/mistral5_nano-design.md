@@ -250,6 +250,10 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
+- **Claimed (2026-12-18, Codex)** — model-side sparse mixer execution and
+  workspace planning for the trunk and MTP, from normalized input through
+  output projection. Includes separate index and KV page maps and FP8-blocked.
+
 - **Model (`src/models/mistral5/`, new).**
   - `config` reads `params.json` (the Mistral format) and the artifact config. It refuses keys whose semantics differ
     (the reference's `adapt_config_dict` checks, `CFG:519-529`).
