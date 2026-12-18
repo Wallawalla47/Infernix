@@ -161,12 +161,21 @@ void resize_area_linear(const float* src, int sw, int sh, int cn, float* dst, in
                        std::string("Mistral 5 image: ") + error.what());
 }
 
+// The geometry probe and the decode read an image alike: alpha kept (compositing), the caller's checkpoint.
+media::decode::Policy decode_policy(const std::function<void()>& checkpoint) {
+    media::decode::Policy policy;
+    policy.keep_alpha = true;
+    policy.checkpoint = checkpoint;
+    return policy;
+}
+
 } // namespace
 
-ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig& config) {
+ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig& config, std::uint32_t max_side_cap) {
     if (width < 1 || height < 1) { throw std::invalid_argument("mistral5 image: an image has no pixels"); }
     const std::int32_t cell = static_cast<std::int32_t>(config.patch * config.merge);
-    const double max_side   = config.max_image_size;
+    const double max_side =
+        max_side_cap == 0 ? config.max_image_size : std::min(config.max_image_size, max_side_cap);
     std::int64_t w = width, h = height;
     // mistral-common's _image_to_num_tokens: ratio in double, Python's round (half to even), at least 1.
     const double ratio = std::max(static_cast<double>(height) / max_side, static_cast<double>(width) / max_side);
@@ -177,6 +186,29 @@ ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig
     return {.cols = static_cast<std::int32_t>((w - 1) / cell + 1),
             .rows = static_cast<std::int32_t>((h - 1) / cell + 1),
             .cell = cell};
+}
+
+ImageFit fit_image(std::int32_t width, std::int32_t height, const VisionConfig& config, std::uint32_t max_side,
+                   std::uint32_t max_cells) {
+    const std::uint32_t side = max_side == 0 ? config.max_image_size : std::min(config.max_image_size, max_side);
+    ImageFit fit{.grid = image_grid(width, height, config, side)};
+    fit.resized = !(fit.grid == image_grid(width, height, config));
+    if (max_cells == 0 || fit.grid.cells() <= max_cells) { return fit; }
+    fit.over_budget = fit.resized = true;
+    // A lower max side never adds cells (each side's rounding is monotone), and a max side at or above the image's
+    // longer side leaves it as it is: the largest side that fits lies below both. Side 1 is one cell.
+    std::uint32_t fits = 1;
+    std::uint32_t over = std::min(side, static_cast<std::uint32_t>(std::max(width, height)));
+    while (over - fits > 1) {
+        const std::uint32_t mid = fits + (over - fits) / 2;
+        if (image_grid(width, height, config, mid).cells() <= max_cells) {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fit.grid = image_grid(width, height, config, fits);
+    return fit;
 }
 
 std::vector<float> resize_area(std::span<const float> source, std::int32_t width, std::int32_t height,
@@ -211,12 +243,22 @@ std::vector<float> resize_area(std::span<const float> source, std::int32_t width
 
 ProcessedImage process_pixels(std::span<const std::uint8_t> rgb, std::span<const std::uint8_t> alpha,
                               std::int32_t width, std::int32_t height, const VisionConfig& config) {
+    return process_pixels(rgb, alpha, width, height, config, image_grid(width, height, config));
+}
+
+ProcessedImage process_pixels(std::span<const std::uint8_t> rgb, std::span<const std::uint8_t> alpha,
+                              std::int32_t width, std::int32_t height, const VisionConfig& config,
+                              const ImageGrid& grid) {
     const std::size_t pixels = static_cast<std::size_t>(width) * height;
-    if (rgb.size() != pixels * 3 || (!alpha.empty() && alpha.size() != pixels)) {
+    if (width < 1 || height < 1 || rgb.size() != pixels * 3 || (!alpha.empty() && alpha.size() != pixels)) {
         throw std::invalid_argument("mistral5 image: the planes do not match the size");
     }
+    if (grid.cols < 1 || grid.rows < 1 || grid.cell != static_cast<std::int32_t>(config.patch * config.merge)) {
+        throw std::invalid_argument("mistral5 image: the grid does not match the vision config");
+    }
     ProcessedImage out;
-    out.grid = image_grid(width, height, config);
+    out.grid   = grid;
+    out.source = {.width = width, .height = height};
     // RGB as float32, a transparent source over white first (Pillow's paste with its own alpha: DIV255 rounding).
     std::vector<float> source(pixels * 3);
     for (std::size_t i = 0; i < pixels; ++i) {
@@ -246,21 +288,45 @@ ProcessedImage process_pixels(std::span<const std::uint8_t> rgb, std::span<const
     return out;
 }
 
-ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config,
+ImageGrid request_grid(const OwnedMedia& media, MediaGeometry size, const VisionConfig& config,
+                       std::uint32_t max_cells) {
+    const ImageFit fit = fit_image(size.width, size.height, config, media.image_max_long_side, max_cells);
+    if (fit.over_budget && media.image_resize_policy == ImageResizePolicy::RejectOversized) {
+        const ImageGrid whole = image_grid(size.width, size.height, config, media.image_max_long_side);
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "Mistral 5 image: " + std::to_string(size.width) + " x " + std::to_string(size.height) +
+                               " takes " + std::to_string(whole.cells()) + " image cells, more than the " +
+                               std::to_string(max_cells) +
+                               " --vision-max-merged allows, and the request refuses downsizing");
+    }
+    return fit.grid;
+}
+
+MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint) {
+    if (media.kind != MediaKind::Image) {
+        throw RequestError(RequestErrorKind::InvalidMedia, "Mistral 5 takes images, not video");
+    }
+    try {
+        const media::decode::ImageInfo info = media::decode::inspect_image(media.bytes, decode_policy(checkpoint));
+        return {.width = info.width, .height = info.height};
+    } catch (const media::decode::Error& error) {
+        refuse(error);
+    }
+}
+
+ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config, std::uint32_t max_cells,
                              const std::function<void()>& checkpoint) {
     if (media.kind != MediaKind::Image) {
         throw RequestError(RequestErrorKind::InvalidMedia, "Mistral 5 takes images, not video");
     }
-    media::decode::Policy policy;
-    policy.keep_alpha = true;
-    policy.checkpoint = checkpoint;
     media::decode::Image image;
     try {
-        image = media::decode::decode_image(media.bytes, policy);
+        image = media::decode::decode_image(media.bytes, decode_policy(checkpoint));
     } catch (const media::decode::Error& error) {
         refuse(error);
     }
-    return process_pixels(image.rgb, image.alpha, image.width, image.height, config);
+    const ImageGrid grid = request_grid(media, {.width = image.width, .height = image.height}, config, max_cells);
+    return process_pixels(image.rgb, image.alpha, image.width, image.height, config, grid);
 }
 
 } // namespace infernix::models::mistral5

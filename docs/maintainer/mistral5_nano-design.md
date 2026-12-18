@@ -1963,8 +1963,8 @@ Tests taken from bugs other engines found on related Ops:
     refused: there is no template). Marks what the model writes (each assistant message, `[THINK]` through `</s>`).
     Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
     withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
-  - **Refused until later slices:** images in prompts (the tower and the prompt's image spans are not built); the
-    chat encoding already places them (below).
+  - **Refused until later slices:** images in prompts without `FrontendOptions::vision`, which nothing sets until
+    the tower and the Engine's image spans are built; the frontend's images are built (below).
   - **Images in the chat encoding (2026-12-18).** User and tool media parts are image chunks (`ChatRequest::images`
     gives their grids): aggregated as the reference aggregates non-text chunks, each chunk encoded on its own, a
     content of text chunks then one image putting the image first (`force_img_first`); system and assistant images
@@ -1984,7 +1984,25 @@ Tests taken from bugs other engines found on related Ops:
     the cap; a fused multiply-add in the linear and in the area paths; no compositing rounding; division in the
     whole-factor path). Departures, open: the media decoder applies EXIF orientation (mistral-common's `Image.open`
     does not); an RGB PNG's tRNS colour becomes transparency (Pillow leaves an RGB image as it is); 16-bit and CMYK
-    sources follow the decoder; `OwnedMedia`'s long-side cap and resize policy are not applied yet.
+    sources follow the decoder.
+  - **Frontend images (2026-12-18, `frontend.{h,cpp}`, `image.{h,cpp}`).** With `FrontendOptions::vision`, each
+    user or tool image takes its grid from the decoder's geometry probe. No pixel is decoded for the context
+    check, `count_tokens` or `tokenize_chat`. `prepare` then decodes and processes each image in encoded order,
+    which differs from request order when a turn's tool results are reordered. `ImageSpan::source` names the
+    image, and `PreparedPromptData::images` holds the first token, the token count and the float32 pixels. A
+    decoded grid that differs from its probe's is a logic error.
+    - Prefix keys: each full block carries the cumulative key of the images begun before its end (placement,
+      grid and every pixel's bits), as Inkling 2's do. Same-grid images give the same ids.
+    - Departures (none applies unless a request or the operator sets it): `OwnedMedia::image_max_long_side` lowers
+      the max side the reference's rule scales to, and `--vision-max-merged` (cells, default 32,768) shrinks an
+      image to the largest max side whose grid fits, keeping the aspect by the same rule. An image whose request
+      refuses downsizing is refused (`MediaBudgetExceeded`). Video is refused. `vision_image_budget` reports
+      28-pixel cells and an area of the max side's cells squared; an area cannot express the side cap.
+    - Evidence (Windows, MSVC Release): `infernix_mistral5_frontend_images_real_test` on the checkpoint's
+      `tekken.json` (text then image, reversed tool results, same-grid images with different pixels, the 512 cap,
+      a 20-cell budget downsized and refused, history, the refusals) and `infernix_mistral5_image_test`'s fit
+      against a brute-force search; all nine Mistral 5 CTests pass. Mutations caught: images attached in
+      encounter order; image blocks keyed without their pixels.
   - **Response formats (2026-12-18).** `PromptOptions::response_format` carries a JSON object or JSON schema format
     (serving's `translate.cpp` copies it from the request's constraint; other constraints leave it unset), and the
     frontend renders it as the `json_schema` setting. Other families' prompts do not change. The constraint itself is

@@ -8,7 +8,9 @@
 // cells. The source image (not the capped size) is resized to exactly the grid with OpenCV's INTER_AREA on float32
 // RGB (resize_area), then v / 255, minus the CLIP mean, over the CLIP std, each in float32, channel-first. A source
 // with transparency is first composited over white as Pillow's paste does. Its tokens are rows of [IMG] ending
-// [IMG_BREAK], the last [IMG_END].
+// [IMG_BREAK], the last [IMG_END]. A request's long-side cap and the image budget (fit_image) lower the max side the
+// same rule scales to; neither exists in the reference, and neither changes an image the reference's cap admits unless
+// the request or the operator sets one.
 //
 // Not the reference's: the media decoder applies an EXIF orientation, which mistral-common's Image.open does not; an
 // RGB PNG's tRNS colour becomes transparency here (Pillow keeps an RGB image as it is); 16-bit and CMYK sources follow
@@ -31,14 +33,30 @@ struct ImageGrid {
 
     [[nodiscard]] std::int32_t width() const noexcept { return cols * cell; }
     [[nodiscard]] std::int32_t height() const noexcept { return rows * cell; }
+    [[nodiscard]] std::int64_t cells() const noexcept { return std::int64_t{rows} * cols; }
     // The image's tokens: cells plus one break or end a row.
     [[nodiscard]] std::size_t tokens() const noexcept {
         return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols + 1);
     }
+    [[nodiscard]] friend bool operator==(const ImageGrid&, const ImageGrid&) noexcept = default;
 };
 
-// The grid of a width x height image (both at least 1).
-[[nodiscard]] ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig& config);
+// The grid of a width x height image (both at least 1). `max_side`, when nonzero and below the config's, is the max side
+// the reference's rule scales to instead (a request's long-side cap).
+[[nodiscard]] ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig& config,
+                                   std::uint32_t max_side = 0);
+
+// An image's grid under a request's long-side cap (OwnedMedia::image_max_long_side, 0 none) and the image budget of
+// cells (--vision-max-merged, 0 none): the reference's rule at the lower max side; over the budget, at the largest max
+// side whose grid fits, which keeps the aspect as the reference's cap does (`over_budget`: a request may refuse that).
+// `resized`: the cap or the budget changed the reference's grid.
+struct ImageFit {
+    ImageGrid grid;
+    bool resized     = false;
+    bool over_budget = false;
+};
+[[nodiscard]] ImageFit fit_image(std::int32_t width, std::int32_t height, const VisionConfig& config,
+                                 std::uint32_t max_side, std::uint32_t max_cells);
 
 // The image tokens' ids ([IMG], [IMG_BREAK], [IMG_END]).
 struct ImageTokens {
@@ -67,17 +85,32 @@ void append_image_tokens(const ImageGrid& grid, const ImageTokens& ids, std::vec
 
 struct ProcessedImage {
     ImageGrid grid;
+    MediaGeometry source; // the decoded size
     // [3][grid.height()][grid.width()] float32, normalised.
     std::vector<float> pixels;
 };
 
-// Processes decoded 8-bit RGB ([height][width][3]) with an optional alpha plane ([height][width], empty when opaque).
+// Processes decoded 8-bit RGB ([height][width][3]) with an optional alpha plane ([height][width], empty when opaque),
+// resized to `grid`; without one, to the reference's grid of the image.
+[[nodiscard]] ProcessedImage process_pixels(std::span<const std::uint8_t> rgb, std::span<const std::uint8_t> alpha,
+                                            std::int32_t width, std::int32_t height, const VisionConfig& config,
+                                            const ImageGrid& grid);
 [[nodiscard]] ProcessedImage process_pixels(std::span<const std::uint8_t> rgb, std::span<const std::uint8_t> alpha,
                                             std::int32_t width, std::int32_t height, const VisionConfig& config);
 
-// Decodes and processes one image (RequestError InvalidMedia or MediaBudgetExceeded on a refused one); `checkpoint`
-// (it may throw) runs through the decode.
-[[nodiscard]] ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config,
+// The grid of a request's image of `size`: fit_image under its long-side cap and `max_cells`; an over-budget image whose
+// request refuses downsizing (ImageResizePolicy::RejectOversized) throws RequestError MediaBudgetExceeded.
+[[nodiscard]] ImageGrid request_grid(const OwnedMedia& media, MediaGeometry size, const VisionConfig& config,
+                                     std::uint32_t max_cells);
+
+// The size of an image without decoding its pixels (the decoder's own probe, as decode reports it); `checkpoint` (it may
+// throw) runs through the probe.
+[[nodiscard]] MediaGeometry image_geometry(const OwnedMedia& media, const std::function<void()>& checkpoint = {});
+
+// Decodes and processes one image at fit_image's grid under its request's cap and `max_cells` (RequestError
+// InvalidMedia or MediaBudgetExceeded on a refused one, as an over-budget image whose request refuses downsizing);
+// `checkpoint` (it may throw) runs through the decode.
+[[nodiscard]] ProcessedImage process_image(const OwnedMedia& media, const VisionConfig& config, std::uint32_t max_cells,
                                            const std::function<void()>& checkpoint = {});
 
 } // namespace infernix::models::mistral5

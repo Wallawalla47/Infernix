@@ -115,6 +115,68 @@ Diff compare(const std::vector<float>& want, const std::vector<float>& got, std:
     return d;
 }
 
+// The request's long-side cap and the image budget (fit_image, request_grid). A cap at or above the reference's max side
+// changes nothing; a lower cap is the reference's rule at that max side (a config whose max side is the cap); over the
+// budget, the grid of the largest max side that fits, found by trying every side; a request refusing downsizing is
+// refused instead.
+void check_fit(const m5::VisionConfig& config) {
+    const int sizes[][2] = {{3080, 1009}, {1009, 3080}, {1540, 1540}, {1541, 7}, {600, 400}, {28, 28}, {1, 5000}, {4620, 84}};
+    for (const auto& size : sizes) {
+        const int w = size[0], h = size[1];
+        const std::string name = std::to_string(w) + " x " + std::to_string(h);
+        const m5::ImageGrid native = m5::image_grid(w, h, config);
+        for (const std::uint32_t cap : {0U, 1540U, 4000U}) {
+            const m5::ImageFit fit = m5::fit_image(w, h, config, cap, 0);
+            check(fit.grid == native && !fit.resized && !fit.over_budget,
+                  name + ": cap " + std::to_string(cap) + " keeps the reference's grid");
+        }
+        for (const std::uint32_t cap : {512U, 100U, 1U}) {
+            m5::VisionConfig lower = config;
+            lower.max_image_size   = cap;
+            const m5::ImageFit fit = m5::fit_image(w, h, config, cap, 0);
+            check(fit.grid == m5::image_grid(w, h, lower) && !fit.over_budget && fit.resized == !(fit.grid == native),
+                  name + ": cap " + std::to_string(cap) + " is the reference's rule at that side");
+        }
+        for (const std::uint32_t budget : {1U, 7U, 100U, 1000U, 3025U}) {
+            const m5::ImageFit fit = m5::fit_image(w, h, config, 0, budget);
+            const std::string label = name + ": budget " + std::to_string(budget);
+            if (native.cells() <= budget) {
+                check(fit.grid == native && !fit.resized && !fit.over_budget, label + " admits the reference's grid");
+                continue;
+            }
+            m5::ImageGrid want{};
+            for (std::uint32_t side = 1; side <= config.max_image_size; ++side) {
+                m5::VisionConfig lower = config;
+                lower.max_image_size   = side;
+                if (m5::image_grid(w, h, lower).cells() <= budget) { want = m5::image_grid(w, h, lower); }
+            }
+            check(fit.grid == want && fit.grid.cells() <= budget && fit.over_budget && fit.resized,
+                  label + ": the largest side that fits (" + std::to_string(want.cols) + " x " +
+                      std::to_string(want.rows) + ", got " + std::to_string(fit.grid.cols) + " x " +
+                      std::to_string(fit.grid.rows) + ")");
+        }
+    }
+    infernix::OwnedMedia media;
+    media.image_resize_policy = infernix::ImageResizePolicy::RejectOversized;
+    const infernix::MediaGeometry big{.width = 3080, .height = 1009};
+    bool refused = false;
+    try {
+        (void)m5::request_grid(media, big, config, 100);
+    } catch (const infernix::RequestError& error) {
+        refused = error.kind() == infernix::RequestErrorKind::MediaBudgetExceeded;
+    }
+    check(refused, "an over-budget image whose request refuses downsizing is refused");
+    check(m5::request_grid(media, big, config, 3025) == m5::image_grid(3080, 1009, config),
+          "a refusing request's image within the budget keeps the reference's grid");
+    media.image_resize_policy = infernix::ImageResizePolicy::Downsize;
+    check(m5::request_grid(media, big, config, 100) == m5::fit_image(3080, 1009, config, 0, 100).grid,
+          "a downsizing request's over-budget image takes the budget's grid");
+    media.image_max_long_side = 512;
+    check(m5::request_grid(media, big, config, 0) == m5::fit_image(3080, 1009, config, 512, 0).grid &&
+              m5::request_grid(media, big, config, 0).cols == 19,
+          "a request's long-side cap of 512 takes 19 cells across");
+}
+
 } // namespace
 
 int main() {
@@ -156,7 +218,7 @@ int main() {
                 infernix::OwnedMedia media;
                 media.kind  = infernix::MediaKind::Image;
                 media.bytes = base64(c.at("encoded_base64").get<std::string>());
-                processed   = m5::process_image(media, config);
+                processed   = m5::process_image(media, config, 0);
             } else {
                 const std::vector<std::uint8_t> rgb = formula_rgb(width, height, c.at("formula_seed").get<std::uint64_t>());
                 processed = m5::process_pixels(rgb, {}, width, height, config);
@@ -193,6 +255,14 @@ int main() {
             refused = true;
         }
         check(refused, "an empty resize is refused");
+        check_fit(config);
+        // A given grid: the pixels take its size (the frontend's fit of a capped image).
+        const std::vector<std::uint8_t> rgb = formula_rgb(300, 200, 7);
+        const m5::ImageGrid small{.cols = 4, .rows = 3, .cell = 28};
+        const m5::ProcessedImage fitted = m5::process_pixels(rgb, {}, 300, 200, config, small);
+        check(fitted.grid == small && fitted.pixels.size() == std::size_t{3} * 84 * 112 && fitted.source.width == 300 &&
+                  fitted.source.height == 200,
+              "process_pixels resizes to the given grid");
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;

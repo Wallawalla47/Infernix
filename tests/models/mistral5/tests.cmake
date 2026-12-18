@@ -25,6 +25,13 @@ infernix_add_test(infernix_mistral5_frontend_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_real.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json)
 set_tests_properties(infernix_mistral5_frontend_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The frontend's images on the checkpoint's tekken.json: spans and pixels in encoded order, geometry-only counts, prefix
+# keys, the long-side cap and the image budget, refusals (CPU only, raw RGB images): skips without
+# INFERNIX_TEST_MISTRAL5_TEKKEN.
+infernix_add_test(infernix_mistral5_frontend_images_real_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_images_real.cpp"
+  LIBRARIES infernix_model_runtime infernix_text infernix::json)
+set_tests_properties(infernix_mistral5_frontend_images_real_test PROPERTIES SKIP_RETURN_CODE 77)
 # The constrained route on the checkpoint's tekken.json: mask walks of every constrained turn, the framing, refusals
 # (CPU only): skips without INFERNIX_TEST_MISTRAL5_TEKKEN.
 infernix_add_test(infernix_mistral5_constraints_real_test CPU

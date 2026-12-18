@@ -4,14 +4,19 @@
 // of mistral-common's v15 encoding (chat_encoding.h), the reasoning-effort mapping, and each turn's output session
 // (output_session.h).
 //
-// This slice prepares text conversations (system/developer, user, assistant with reasoning and tool calls, tool results)
+// This slice prepares conversations (system/developer, user, assistant with reasoning and tool calls, tool results)
 // for a new assistant turn, a continued final assistant message, or the next turn's history (the Engine's idle
 // prefill), with listed, deferred, withdrawn and client-kept tool names; tool calls free or under a tool policy, and
 // output under a content constraint (constraints.h); and the answer opener of /v1/decide (PromptOptions::open_answer:
 // the prompt ends with an empty [THINK][/THINK], owner decision 2026-12-18, so the reply's next token is the answer's).
-// It refuses images until the vision frontend. A JSON response format (PromptOptions::response_format) also becomes
-// the prompt's json_schema model setting (chat_encoding.h). preserve_thinking and loop_passes select nothing here: the
-// encoding renders the reasoning the history carries, and the model has no loop adapter.
+// A JSON response format (PromptOptions::response_format) also becomes the prompt's json_schema model setting
+// (chat_encoding.h). preserve_thinking and loop_passes select nothing here: the encoding renders the reasoning the
+// history carries, and the model has no loop adapter.
+//
+// Images (FrontendOptions::vision; refused without it, and video always): user and tool images take their grids from
+// their geometry before any pixel is decoded (the context check, count_tokens and tokenize_chat decode nothing), under
+// each request's long-side cap and the image budget (image.h's request_grid). prepare then decodes each in encoded
+// order, which is not the request's when a turn's tool results are reordered, and keys the prefix cache by its pixels.
 
 #include "infernix/types.h"
 #include "models/mistral5/frontend/chat_encoding.h"
@@ -40,6 +45,17 @@ struct FrontendOptions {
     std::string thinking_budget_message;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
+    // --vision: the tower's config (images accepted) and an image's budget of cells (--vision-max-merged, positive;
+    // image.h's fit_image). The reference's own cap holds an image to 55 x 55 cells.
+    std::optional<VisionConfig> vision;
+    std::uint32_t vision_max_cells = 32768;
+};
+
+// One image of a prompt: its tokens [first_token, first_token + tokens) and its processed pixels.
+struct PromptImage {
+    std::uint32_t first_token = 0;
+    std::uint32_t tokens      = 0;
+    ProcessedImage image;
 };
 
 // The model setting of a request's thinking options (owner decision 2026-12-18): reasoning_effort minimal and low ->
@@ -60,8 +76,12 @@ struct PromptTools {
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
     std::shared_ptr<const PromptTools> tools; // null: nothing is callable
-    // Prefix-cache lookup keys over token_ids (runtime/prefix_cache/block_hash.h), one per full block.
+    std::vector<PromptImage> images;          // in prompt order
+    // Prefix-cache lookup keys over token_ids (runtime/prefix_cache/block_hash.h), one per full block, and with images
+    // one extra key per full block: the cumulative key of every image that begins before the block's end (its tokens
+    // are the same for every image of its grid).
     std::vector<std::uint64_t> block_hashes;
+    std::vector<std::uint64_t> block_extras;
     // Message starts, the leading system block's last message and end, the model settings' start (they differ between
     // requests that share the system prompt and tools), and a continued message's start (tap_planner.h).
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
@@ -114,15 +134,16 @@ public:
     // The encoding renders a system message at any position the reference's validator accepts (developer messages
     // render as system messages); it refuses one after an assistant turn, as the reference does.
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
-    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept { return {}; }
+    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
     // Builds the constraint compiler's vocabulary index (the Engine runs it beside startup).
     void warm_constraints() const;
 
-    // The encoded ids and which of them the model writes (tests and tools).
+    // The encoded ids, which of them the model writes, and the images' spans in encoded order (tests and tools).
     struct Encoded {
         std::vector<TokenId> ids;
         std::vector<std::uint8_t> generated;
+        std::vector<ImageSpan> images;
     };
     [[nodiscard]] Encoded encode(const PromptInput& input) const;
 

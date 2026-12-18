@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <limits>
 #include <mutex>
@@ -61,6 +62,28 @@ Json parse_object(std::string_view json, std::string_view what) {
     }
     if (!value.is_object()) { throw std::invalid_argument(std::string(what) + " must be a JSON object"); }
     return value;
+}
+
+constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept {
+    state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
+    state *= 0xbf58476d1ce4e5b9ULL;
+    return state ^ (state >> 31U);
+}
+
+// The prefix key `cumulative` extended by an image: its placement, its grid and the bits of every processed pixel,
+// which are all the model reads of it.
+std::uint64_t image_prefix_key(std::uint64_t cumulative, const PromptImage& image) {
+    std::uint64_t key = mix64(cumulative == 0 ? 0x6d69737472616c35ULL : cumulative, image.first_token);
+    key               = mix64(key, static_cast<std::uint32_t>(image.image.grid.rows));
+    key               = mix64(key, static_cast<std::uint32_t>(image.image.grid.cols));
+    const std::vector<float>& pixels = image.image.pixels;
+    std::size_t i                    = 0;
+    for (; i + 2 <= pixels.size(); i += 2) {
+        key = mix64(key, std::uint64_t{std::bit_cast<std::uint32_t>(pixels[i])} |
+                             std::uint64_t{std::bit_cast<std::uint32_t>(pixels[i + 1])} << 32U);
+    }
+    if (i < pixels.size()) { key = mix64(key, std::bit_cast<std::uint32_t>(pixels[i])); }
+    return mix64(key, pixels.size());
 }
 
 // A cancelled or expired request stops at the next stage boundary (as the other frontends).
@@ -123,13 +146,29 @@ struct Frontend::Impl {
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context = 0;
+    std::optional<VisionConfig> vision; // images accepted
+    std::uint32_t max_cells = 0;        // an image's budget of cells
+
+    // A prompt's images as the request holds them: each image part, in message and part order (ChatRequest::images),
+    // and its grid.
+    struct Images {
+        std::vector<const OwnedMedia*> media;
+        std::vector<ImageGrid> grids;
+    };
 
     Impl(const FrontendResources& resources, const FrontendOptions& options)
-        : tokenizer(resources.tokenizer), max_context(options.max_context),
-          grammar_cache_bytes(options.grammar_cache_bytes) {
+        : tokenizer(resources.tokenizer), max_context(options.max_context), vision(options.vision),
+          max_cells(options.vision_max_cells), grammar_cache_bytes(options.grammar_cache_bytes) {
         if (tokenizer == nullptr) { throw std::invalid_argument("mistral5 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
         tokens  = mistral5::ChatTokens::of(*tokenizer);
+        if (vision) {
+            if (max_cells == 0) { throw std::invalid_argument("mistral5 frontend: the image budget must be positive"); }
+            if (vision->image_token != tokens.img || vision->image_break_token != tokens.img_break ||
+                vision->image_end_token != tokens.img_end) {
+                throw std::invalid_argument("mistral5 frontend: the vision config's image ids are not the tokenizer's");
+            }
+        }
         markers = {.think      = tokens.think,
                    .think_end  = tokens.think_end,
                    .tool_calls = tokens.tool_calls,
@@ -153,26 +192,32 @@ struct Frontend::Impl {
     // messages end with the reply, and probe messages follow it as the next request will (one empty tool result per call
     // when the reply calls tools, else an empty user message); the ids are cut after the probe's opener, [TOOL_RESULTS]
     // or [INST], the reply's last state then being where the next request departs.
-    // `whole_chat`: tokenize_chat's chat, validated as a whole (chat_encoding.h).
-    [[nodiscard]] Encoded encode(const PromptInput& input, const PreparationControl* control,
-                                 bool whole_chat = false) const {
+    // `whole_chat`: tokenize_chat's chat, validated as a whole (chat_encoding.h). The images' grids come from their
+    // geometry (no pixel decode); `images`, when given, receives them with their media.
+    [[nodiscard]] Encoded encode(const PromptInput& input, const PreparationControl* control, bool whole_chat = false,
+                                 Images* images = nullptr) const {
         check_control(control, "prompt preparation");
         const PromptOptions& options = input.options;
         if (options.open_answer && options.continuation != PromptContinuationMode::NewAssistantTurn) {
             throw std::invalid_argument("Mistral 5 opens the answer of a new assistant turn only");
         }
+        Images found;
         for (const ChatMessage& message : input.messages) {
             for (const MessagePart& part : message.parts) {
-                if (part.kind == MessagePartKind::Media) {
-                    throw RequestError(RequestErrorKind::InvalidMedia,
-                                       "Mistral 5 takes images with its vision frontend, which is not built yet");
-                }
+                if (part.kind != MessagePartKind::Media) { continue; }
+                if (!vision) { throw RequestError(RequestErrorKind::InvalidMedia, "Mistral 5 takes images with --vision"); }
+                check_control(control, "image geometry");
+                const MediaGeometry size =
+                    image_geometry(part.media, [control] { check_control(control, "image geometry"); });
+                found.grids.push_back(request_grid(part.media, size, *vision, max_cells));
+                found.media.push_back(&part.media);
             }
         }
         ChatRequest request{.messages   = input.messages,
                             .tool_jsons = options.tool_jsons,
                             .effort     = resolve_effort(options),
-                            .whole_chat = whole_chat};
+                            .whole_chat = whole_chat,
+                            .images     = found.grids};
         // The json_schema model setting: a JSON schema format's own schema, or any object or array for a JSON object.
         if (const auto& format = options.response_format) {
             if (format->kind == OutputConstraintKind::JsonSchema) {
@@ -204,7 +249,7 @@ struct Frontend::Impl {
             request.messages = probed;
         }
         Encoded out;
-        const std::vector<int> ids = encode_chat(*tokenizer, tokens, request, &out.generated);
+        const std::vector<int> ids = encode_chat(*tokenizer, tokens, request, &out.generated, &out.images);
         out.ids.assign(ids.begin(), ids.end());
         if (history) {
             // The reply is the last assistant span: its end is the probe's opener.
@@ -216,7 +261,18 @@ struct Frontend::Impl {
             }
             out.ids.resize(end + 1);
             out.generated.resize(end + 1);
+            // The probe messages hold no image: every image lies before the cut.
+            for (const ImageSpan& span : out.images) {
+                if (span.begin + span.length > end) {
+                    throw std::logic_error("mistral5 frontend: an image crosses the next turn's opener");
+                }
+            }
         }
+        if (out.images.size() != found.grids.size()) {
+            throw std::logic_error("mistral5 frontend: the encoding placed " + std::to_string(out.images.size()) +
+                                   " of " + std::to_string(found.grids.size()) + " images");
+        }
+        if (images != nullptr) { *images = std::move(found); }
         if (options.open_answer) {
             // The answer's opener (owner decision 2026-12-18): the reply's reasoning, empty and closed, is prompt text,
             // so the next token is the answer's first.
@@ -341,9 +397,12 @@ PromptSummary PreparedPrompt::summary() const {
     if (!data_) { throw std::logic_error("prepared prompt is empty"); }
     // The model writes its own [THINK] at every effort; a continued message holding reasoning alone starts in it.
     // An opened answer's reasoning is over: the turn's thinking controls have nothing to bound.
-    return PromptSummary{.starts_in_reasoning = data_->reasoning_opened,
-                         .opens_reasoning     = !data_->answer_opened,
-                         .prompt_tokens       = static_cast<std::uint32_t>(data_->token_ids.size())};
+    PromptSummary out{.starts_in_reasoning = data_->reasoning_opened,
+                      .opens_reasoning     = !data_->answer_opened,
+                      .prompt_tokens       = static_cast<std::uint32_t>(data_->token_ids.size())};
+    out.has_media = !data_->images.empty();
+    for (const PromptImage& image : data_->images) { out.media.push_back(image.image.source); }
+    return out;
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
@@ -361,11 +420,37 @@ Frontend::Encoded Frontend::encode(const PromptInput& input) const { return impl
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
     const auto start      = Clock::now();
-    Encoded encoded       = impl_->encode(input, &control);
+    Impl::Images media;
+    Encoded encoded       = impl_->encode(input, &control, false, &media);
     const auto tokenized  = Clock::now();
     check_control(&control, "prompt preparation");
+    // The images' tokens are counted from their geometry: an overlong prompt fails before any pixel is decoded.
     if (encoded.ids.size() > impl_->max_context) { context_exceeded(encoded.ids.size(), impl_->max_context); }
     auto data = std::make_unique<PreparedPromptData>();
+    if (!encoded.images.empty()) {
+        const auto media_start = Clock::now();
+        for (const ImageSpan& span : encoded.images) {
+            check_control(&control, "image preparation");
+            const OwnedMedia& item = *media.media[span.source];
+            PromptImage image{.first_token = static_cast<std::uint32_t>(span.begin),
+                              .tokens      = static_cast<std::uint32_t>(span.length),
+                              .image       = process_image(item, *impl_->vision, impl_->max_cells,
+                                                           [&] { check_control(&control, "image preparation"); })};
+            if (!(image.image.grid == media.grids[span.source]) || span.length != image.image.grid.tokens() ||
+                (!data->images.empty() && span.begin < data->images.back().first_token + data->images.back().tokens)) {
+                throw std::logic_error("mistral5 frontend: an image's decoded grid or span differs from its probe's");
+            }
+            const auto cells = static_cast<std::uint64_t>(image.image.grid.cells());
+            data->stats.media_bytes += item.bytes.size();
+            data->stats.raw_patches += cells * impl_->vision->merge * impl_->vision->merge;
+            data->stats.vision_tokens += cells;
+            data->stats.patch_bytes += image.image.pixels.size() * sizeof(float);
+            data->images.push_back(std::move(image));
+        }
+        data->stats.media_items                   = data->images.size();
+        data->stats.media_preprocess_seconds      = std::chrono::duration<double>(Clock::now() - media_start).count();
+        data->stats.media_preprocess_work_seconds = data->stats.media_preprocess_seconds;
+    }
     data->tools         = impl_->tool_names(input.options);
     data->answer_opened = input.options.open_answer;
     const bool continued = input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
@@ -376,9 +461,25 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         data->reasoning_opened = think != encoded.ids.rend() && think < close && encoded.generated.back() != 0;
     }
     check_control(&control, "prefix preparation");
-    data->tap_hints    = impl_->tap_hints(encoded.ids, encoded.generated, continued);
-    data->token_ids    = std::move(encoded.ids);
-    data->block_hashes = runtime::prefix_cache::block_lookup_hashes(data->token_ids, {});
+    data->tap_hints = impl_->tap_hints(encoded.ids, encoded.generated, continued);
+    data->token_ids = std::move(encoded.ids);
+    if (!data->images.empty()) {
+        // An image's tokens are its grid's alone: each block carries the key of the images begun before its end.
+        namespace pc = runtime::prefix_cache;
+        std::vector<std::uint64_t> through;
+        for (const PromptImage& image : data->images) {
+            check_control(&control, "prefix preparation");
+            through.push_back(image_prefix_key(through.empty() ? 0 : through.back(), image));
+        }
+        data->block_extras.resize(data->token_ids.size() / pc::kBlockTokens);
+        std::size_t next = 0;
+        for (std::size_t block = 0; block < data->block_extras.size(); ++block) {
+            const std::uint64_t end = static_cast<std::uint64_t>(block + 1) * pc::kBlockTokens;
+            while (next < data->images.size() && data->images[next].first_token < end) { ++next; }
+            data->block_extras[block] = next == 0 ? 0 : through[next - 1];
+        }
+    }
+    data->block_hashes = runtime::prefix_cache::block_lookup_hashes(data->token_ids, data->block_extras);
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(tokenized - start).count();
     return PreparedPrompt(std::move(data));
@@ -481,6 +582,19 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.grammar          = std::move(matcher);
     settings.answer_opened    = prompt.data().answer_opened;
     return OutputSession(std::move(settings));
+}
+
+VisionImageBudget Frontend::vision_image_budget() const noexcept {
+    if (!impl_->vision) { return {}; }
+    // The reference caps each side, which an area cannot say: the budget is the square of the max side's whole cells, so
+    // an image of whole cells within it enters unresized when neither side passes the max side (a longer one shrinks).
+    const std::uint64_t cell = std::uint64_t{impl_->vision->patch} * impl_->vision->merge;
+    const std::uint64_t side = impl_->vision->max_image_size / cell;
+    const std::uint64_t cells = std::min<std::uint64_t>(impl_->max_cells, side * side);
+    return {.prompt_tokens = impl_->max_context,
+            .token_edge    = static_cast<std::uint32_t>(cell),
+            .min_pixels    = cell * cell,
+            .max_pixels    = cells * cell * cell};
 }
 
 void Frontend::warm_constraints() const { (void)impl_->grammars(); }
