@@ -839,6 +839,10 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
 
 ### 9.1 GDP chunked prefill (D7)
 
+**In progress (2026-12-18, Claude): WS1, §9.1-9.3.** The GDP recurrent transition (direct and batch-update
+forms) comes first, then the parent projection, conv and gate-then-norm, `lossless_gdn`, the records, fold and tree
+walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`, `src/ops/lossless`, `tests/ops`.
+
 - **Nearest kernels.** `src/ops/linear_attention/gated_delta_net/chunked/` (`launch.h`, `prepare.cuh`,
   `recurrence.cu`):
   - 16-step chunks;
