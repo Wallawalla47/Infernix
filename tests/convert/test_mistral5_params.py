@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from tools.convert.mistral5 import blocks, is_mistral5, read_params, text_config, text_entries, validate_params
+from tools.convert.mistral5 import (blocks, is_mistral5, mtp_entries, read_params, text_config, text_entries,
+                                     validate_params, vision_entries)
 from tools.convert.sources.safetensors import SafetensorsSource
 
 PARAMS = json.loads((Path(__file__).parents[1] / "fixtures" / "mistral5" / "params.json").read_text(encoding="utf-8"))
@@ -92,21 +93,25 @@ def test_text_entries_name_every_block_once():
 @pytest.mark.skipif(not os.environ.get("INFERNIX_TEST_MISTRAL5_CHECKPOINT"),
                     reason="set INFERNIX_TEST_MISTRAL5_CHECKPOINT to the consolidated checkpoint directory")
 def test_entries_cover_the_checkpoint_exactly():
+    # Every tensor of the downloaded checkpoint is an entry (or its scale) of exactly one component, with its dtype
+    # and shape, or a routed expert's words: nothing is left over and nothing is named that the checkpoint lacks.
     root = Path(os.environ["INFERNIX_TEST_MISTRAL5_CHECKPOINT"])
     store = SafetensorsSource(root)
-    entries, _ = text_entries(read_params(root))
+    params = read_params(root)
     covered = set()
-    for entry in entries:
-        info = store.describe(entry.tensor)
-        assert tuple(info.shape) == entry.shape and info.dtype == entry.dtype, entry.tensor
-        covered.add(entry.tensor)
-        if entry.qscale:
-            scale = store.describe(entry.qscale)
-            assert scale.dtype == "F32" and tuple(scale.shape) == (entry.shape[0], entry.shape[1] // 32)
-            covered.add(entry.qscale)
-    text = {n for n in store.weight_map if (n.startswith("layers.") and ".experts." not in n) or
-            n in ("tok_embeddings.weight", "output.weight", "norm.weight", "wide_residual_readout.read_logit")}
-    assert text == covered
+    for entries in (text_entries(params)[0], mtp_entries(params)[0], vision_entries(params)[0]):
+        for entry in entries:
+            info = store.describe(entry.tensor)
+            assert tuple(info.shape) == (entry.stored or entry.shape) and info.dtype == entry.dtype, entry.tensor
+            assert entry.tensor not in covered, entry.tensor
+            covered.add(entry.tensor)
+            if entry.qscale:
+                scale = store.describe(entry.qscale)
+                assert scale.dtype == "F32" and tuple(scale.shape) == (entry.shape[0], entry.shape[1] // 32)
+                covered.add(entry.qscale)
+    experts = {n for n in store.weight_map if ".experts." in n}
+    assert len(experts) == (len([b for b in validate_params(params) if b.ffn == "moe"]) + 1) * 512 * 4  # + the MTP's
+    assert set(store.weight_map) == covered | experts
 
 
 def test_sharing_must_mark_exactly_the_sparse_mixers():
