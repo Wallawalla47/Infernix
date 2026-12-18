@@ -2108,10 +2108,32 @@ the code before it the cases fail (an unregistered profile).
     stripping lossless. Split the MTP and lossless settings into
     separate legal cases and retest with the lossless changes.
 
-- **Claimed (2026-12-18, Codex)** — Decode MXFP4 expert records
-  directly in the lossless tiled linear Op. Exercise full BF16 inputs,
-  wide fallback, dispatch and the separate routed BF16 clamp boundary
-  with exact output oracles at K=768 and K=4096.
+- **Built (2026-12-18, Codex)** — `889f99d96`, claim
+  `b27757758`. `include/infernix/ops/{lossless_linear,offloaded_sparse_moe}.h`,
+  `src/ops/lossless/{linear_impl.cuh,lossless_linear.cu}`,
+  `src/ops/offloaded_sparse_moe/cuda/{lossless_expert.cuh,moe_layer.cu,wide_expert.h}`,
+  `tests/ops/{test_lossless_linear.cpp,test_offloaded_moe_mxfp4.cu}`.
+  Directly decode E2M1 nibbles and UE8M0 exponents from 272-byte
+  units in both tiled and wide fallback sums. Full BF16 activations,
+  one BF16 rounding per dot. Correctly rounded binary32 tanh then
+  BF16 cap before the routed square. Reuse existing staged record
+  resolution and lossless tiles, with no unused gated planes on MXFP4.
+  - Windows RTX 5090, MSVC Release CUDA 13.4.92. Shared build below.
+    `.\build-windows\tests\Release\infernix_ops_lossless_test.exe lossless_linear`
+    passed all formats. Independent integer oracle at K=768 and
+    K=4096, 4,544 narrow BF16 and 12,736 each wide BF16 and wide
+    FP32 words per K, 60,032 total including padding and mapped
+    output slots. Swapped nibbles and scale placement are exercised
+    through independent physical packing, 90-binade rows and the
+    1,671,168-byte down offset. No separate mutated build.
+    `.\build-windows\tests\Release\infernix_ops_offloaded_moe_test.exe offloaded_moe_mxfp4`
+    passed. Two-token, ten-expert reversed dispatch at full shape,
+    four passes of up to three jobs. Checked 15,360 BF16 words
+    including 1 vs the dense rounding point and 2^-27 surviving
+    the square beside 1 (the A16 encoding drops it). Staging
+    fixture used device-addressable test storage. Existing A16
+    CPU and GPU placement and repeat tests passed with 24 random
+    experts, zero checkpoint fixtures. No real quality claim.
 
 - **Built (2026-12-18, Codex)** — `a160285f8`, claim `312a5b040`.
   `src/models/mistral5/{sources.cmake,execution/trunk.*,program/{experts.cpp,generation.cpp,lanes.cpp,program.h,score.cpp}}`,
@@ -2302,11 +2324,32 @@ the code before it the cases fail (an unregistered profile).
     MTP stem 0.001378. Q4, BF16, K/V split history and replacement
     checks passed. Full Engine width check in §11.
 
-- **Claimed (2026-12-18, Codex)** — Exact BF16 output from two
-  group-scaled MXFP8 operands and from MXFP4 records with MXFP8
-  activations. Keep scale exponents through the accumulator, including
-  products outside the FP32 range, and distinguish the SM120 signed
-  zero convention from the mathematical activation codec.
+- **Built (2026-12-18, Codex)** — `79c9d94f3`, claim
+  `ae82d587e`. `include/infernix/ops/{mxfp8_activation,mxfp8_product}.h`,
+  `src/ops/linear/mxfp8/{mxfp8_activation.cu,mxfp8_product.cu,sources.cmake}`,
+  `tests/ops/linear/test_mxfp8_activation.cpp` and
+  `tools/mistral5/reference/probe_mxfp8.py`. Group-scaled
+  MXFP8×MXFP8 and MXFP4×MXFP8 exact products. Keep integer codes
+  and exponent bytes through a 608-bit sum with one BF16 rounding.
+  Explicitly select the mathematical or SM120 zero-scale convention.
+  - Windows RTX 5090, MSVC Release, CUDA 13.4.92. §9.8 build.
+    `.\build-windows\tests\Release\infernix_ops_linear_test.exe mxfp8_activation`
+    passed both activation conventions at the four shapes below.
+    Exact cancellation of products too large for binary32 left the
+    expected small signed result for all 32 rows K=3072/4096/12288
+    and both full expert shapes with padded gather/scatter. This
+    detects rounding the first product or either huge partial to
+    FP32. No separate mutated build or speed claim.
+    ```powershell
+    $obj='build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release'
+    $dump='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tools/cuda_stack/check_pdl_wait.py check "$obj/offloaded_sparse_moe/cuda/latent.cu.obj" "$obj/linear/mxfp8/mxfp8_activation.cu.obj" "$obj/qsa/qsa_index_select_fp8.cu.obj" --cuobjdump $dump --jobs 1
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -m py_compile tools/mistral5/reference/probe_mxfp8.py
+    ```
+    Both passed. Eight waiting kernels, zero premature loads or
+    unknown origins. The exact product uses ordinary stream order.
+    No comparison to SM100 hardware. The fork's default mathematical
+    comparison still fails for scale byte zero as detailed below.
 
 - **Built (2026-12-18, Codex)** — `0aa3647e0`, claim `b27757758`.
   `include/infernix/ops/mxfp8_activation.h`, `src/ops/linear/mxfp8/{mxfp8_activation.cu,sources.cmake}`,
