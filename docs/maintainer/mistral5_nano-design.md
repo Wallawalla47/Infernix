@@ -3726,6 +3726,50 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   history, restores, pressure, cancellation and the existing
   Inkling 2 binding. Track unverified tiers separately.
 
+- **Built (2026-12-18, Codex)** — `8456c66f6`, claim `568c0f3e9`.
+  Moved `src/models/inkling2/program/prefix_cache.{cpp,h}` to
+  `src/runtime/prefix_cache/paged_cache.{cpp,h}`. Program still owns
+  image composition, the single paged pool, file magic and fingerprint.
+  Shared code owns moves, leases, transfers, snapshot publication and
+  SSD/persistence binding. Kept Inkling 2's test taps in that model.
+  Other files `src/models/inkling2/{sources.cmake,program/{test_taps.cpp,program_impl.h,program.cpp,prefix_program.cpp,program_setup.cpp}}`,
+  `src/runtime/{CMakeLists.txt,engine/inkling2_instance.cpp}` and
+  `tests/models/inkling2/test_prefix_cache_real.cpp`.
+  - Windows, RTX 5090 sm_120a, MSVC Release and CUDA 13.4.92. Compared
+    the moved bodies line by line to the intended namespace, label,
+    identity and tap split, then made the functional include explicit.
+    Scoped `git diff --check` and `git diff --cached --check` passed.
+    Protocol run with the pending Mistral changes, targets in order.
+    ```powershell
+    $env:INFERNIX_INKLING2_ARTIFACT='D:\Infernix-models\Inkling-2-Mini-Infernix.infernix'
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    $env:INFERNIX_UPDATE_GOLDEN='0'
+    $s='option_matrix','engine_options','serve_options','inkling2_options','prefix_cache_index','hybrid_cache_defaults','ssd_tier','mistral5_prefix_cache_real','mistral5_chain_real','mistral5_generation_real','mistral5_engine_real','inkling2_prefix_cache_real'
+    $targets=@($s | ForEach-Object { "infernix_$($_)_test" })
+    build_native_target.bat @targets
+    foreach($t in $targets){ & ".\build-windows\tests\Release\$t.exe" }
+    ```
+    Build and ten tests passed. Two new multi-lane MTP tests failed
+    with a slice range error (see §§12–13, rerun required). The
+    other models' option matrix, options and defaults passed. Index
+    stress 89 write-backs, 94 promotions, 286 demotions, 38 SSD
+    evictions. SSD tier 851968 bytes written, 393216 read.
+  - Inkling 2 passed. DSpark reused 2299, accepted 73/114 in 22
+    rounds both cold and resumed. A16 reproducible and Q8 mean
+    absolute log-probability differences zero. Restart reused 2299.
+    SSD reused 3899, 1258.29 MB written, 314.573 MB read in one
+    promotion with zero failures. Changed the host budget from 4096
+    to 1024 MiB, reused 3499 then regrew to 4096 MiB. Next turn
+    reused 209/219 across default, DSpark and reproducible. A long
+    pass yielded after 1024 tokens and reused 0/3173 on the arriving
+    request with the same IDs as cold. No source mutant, no comparison
+    to the prior build's speed or prior persisted files.
+  - Mistral generation and Engine regressions passed. Eight lanes,
+    shared FP8 and odd pool, faults, cancellation, choice grammar,
+    teacher forcing, split and forced lossless generation. Seven
+    public score checks, max absolute log-probability errors
+    5.95e-7 to 8.63e-7. These ran with cross-request reuse disabled.
+
 - **Built (2026-12-18, Codex)** — `395752de3`, claim `41d3f69b7`.
   `src/models/mistral5/program/{program.h,transactions.h,score.cpp,generation.cpp,lanes.cpp}`,
   `src/runtime/engine/mistral5_instance.cpp`, `docs/serving.md`,
