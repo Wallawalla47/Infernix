@@ -464,7 +464,10 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
       ARTIFACT and read back after publishing, and records the forms it holds. It refuses changed component records
       or resources, kept parameters, bindings or Uses that differ (a Use whose input the drafter computes included),
       and objects that mix kept and rebuilt parameters. A Q2-to-Q4 rebuild equals a direct conversion in Q4, object
-      for object.
+      for object. Full-size check (2026-12-18, Windows CPU): a same-forms rebuild of the real 62.4 GB artifact's
+      drafter took 43 min of work (58 min wall, 15 of them suspended for another session's timed run), copied and
+      read back every other object, and wrote its 25 drafter objects byte-identical to the 12-18 conversion's,
+      with the same 1,220 objects, bindings and Uses; `verify_mistral5` passed with the original's figures.
     - The report hook: a conversion method may return a report its `produce` fills
       (`PreparedMethod.report`, `pipeline.method_record`), kept in its `methods` entry by convert, refresh and
       rebuild. Each MXFP4 bank records `row_exponent_spread`, every expert's up and down matrix.
