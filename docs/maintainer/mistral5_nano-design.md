@@ -1374,6 +1374,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
+- **Claimed (2026-12-18, Codex)** — WS2 graph handoff from FP8 index preparation
+  and selection through sparse MQA, with independent KV and index tables and
+  speculative suffix replacement. Op integration test only, Program remains open.
+
 - **Claimed (2026-12-18, Codex)** — WS2 one-head D256 paged KV writes for sparse MQA.
   Direct, masked and batched append for the existing formats, including codec and
   untouched-page tests. Leaves FP8-blocked and Program integration open.
