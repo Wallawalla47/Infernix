@@ -60,9 +60,14 @@ ContentPart parse_openai_file_input(const RequestJson& file, std::string_view pa
         std::string value = *data;
         if (has_uri_scheme(value, "data:")) {
             const std::size_t comma = value.find(',');
-            const std::string_view header =
-                comma == std::string::npos ? std::string_view{} : std::string_view(value).substr(5, comma - 5);
-            if (!header.starts_with("application/pdf") || header.find(";base64") == std::string_view::npos) {
+            // The media type and the base64 marker are case-insensitive (RFC 2045, RFC 2397), as the decoder reads
+            // them; only the header is lowered, the payload stays as sent (RX-833).
+            std::string header =
+                comma == std::string::npos ? std::string{} : value.substr(5, comma - 5);
+            for (char& c : header) {
+                if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
+            }
+            if (!header.starts_with("application/pdf") || header.find(";base64") == std::string::npos) {
                 bad_request("file_data must be a base64 PDF (data:application/pdf;base64,...)", where,
                             "file_inputs_not_supported");
             }

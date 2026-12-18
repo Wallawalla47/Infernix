@@ -81,6 +81,23 @@ template <class Lifecycle>
     return false;
 }
 
+// The error a request gets when the server stops while it runs: the stream's error event, or an aggregate answer's
+// HTTP 503 (the Anthropic route's, and `docs/serving.md`'s "Stop the server").
+[[nodiscard]] inline ApiError server_stopping_error() {
+    return ApiError{.status  = 503,
+                    .type    = "server_error",
+                    .message = "the server stopped before the request finished",
+                    .code    = "server_stopping"};
+}
+
+// True when a generation that ended Cancelled was cancelled by the server's own stop (the client is still there), so
+// the stream owes its client the error event rather than a silent end (RX-732).
+[[nodiscard]] inline bool cancelled_by_server_stop(const GenerationOutcome& totals, const std::atomic<bool>& cancelled,
+                                                   bool server_stopping) {
+    return server_stopping && totals.finish_reason == infernix::FinishReason::Cancelled &&
+           !cancelled.load(std::memory_order_acquire);
+}
+
 // Writes the stream's terminal events (each an event or a list of them, in order) and ends it. True when they were
 // written; false when the client left first.
 template <class Lifecycle, class... Events>

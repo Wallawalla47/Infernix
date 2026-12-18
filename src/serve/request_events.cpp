@@ -240,6 +240,20 @@ std::optional<ThroughputReport> ThroughputSampler::peek(const infernix::RuntimeS
     return report_to(current, gpu, now);
 }
 
+std::optional<ThroughputReport> ThroughputSampler::take_live(const EngineSource& engine, const GpuSource& gpu,
+                                                              const ClockSource& clock) {
+    const infernix::RuntimeStats current = engine();
+    const Clock::time_point now          = clock();
+    return take(current, gpu(), now);
+}
+
+std::optional<ThroughputReport> ThroughputSampler::peek_live(const EngineSource& engine, const GpuSource& gpu,
+                                                             const ClockSource& clock) const {
+    const infernix::RuntimeStats current = engine();
+    const Clock::time_point now          = clock();
+    return peek(current, gpu(), now);
+}
+
 GpuSampler make_gpu_sampler(int cuda_device, const GpuTelemetryFactory& make) {
     std::shared_ptr<const infernix::GpuTelemetry> telemetry;
     try {

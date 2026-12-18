@@ -70,8 +70,8 @@ ApiError internal_error(std::string message, std::string code) {
 } // namespace
 
 void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& res) {
-    // The decision's one --pending-timeout-ms window (DR-665): its evidence reads and its questions' pending waits
-    // share it instead of each taking a fresh one.
+    // The decision's --pending-timeout-ms window (DR-665): its evidence reads and its first wave of questions share
+    // it instead of each taking a fresh one; a later wave's window starts with the wave (RX-731).
     const std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     DecideRequest request;
@@ -136,6 +136,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
             run.prepared.emplace(service_->prepare(
                 run.generation, GenerationConsumerMode::Aggregate,
                 infernix::GenerationObservationOptions{.phase_timings = true,
+                                                       .first_token   = first_token_observer(),
                                                        .progress      = progress_observer(req_id)},
                 disconnected));
             run.media = run.prepared->media;
@@ -213,7 +214,14 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     finish(runs.front(), request.questions.front(), schedules.front());
     for (std::size_t begin = 1; begin < runs.size() && !disconnected(); begin += wave) {
         const std::size_t end = std::min(runs.size(), begin + wave);
-        for (std::size_t q = begin; q < end; ++q) { prepare(runs[q]); }
+        // A later wave was held back by this server while the earlier questions ran, not by the Engine's queue
+        // (RX-731): its pending window starts when it does, so waiting for a sibling's execution never spends it.
+        const std::chrono::steady_clock::time_point wave_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
+        for (std::size_t q = begin; q < end; ++q) {
+            runs[q].generation.pending_deadline = wave_deadline;
+            prepare(runs[q]);
+        }
         for (std::size_t q = begin; q < end; ++q) {
             finish(runs[q], request.questions[q], schedules[q]);
         }

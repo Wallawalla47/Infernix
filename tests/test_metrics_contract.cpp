@@ -218,6 +218,34 @@ int throughput_sampling() {
                               ->committed_decode_tokens == 60,
                       "peeking leaves the baseline");
 
+    // RX-1250: a slow GPU query is not part of an interval. The counters are read at 0, 10 and 20 s; the first
+    // query takes 4 s, the others none: each interval is still 10 s (read after the query, the first would be 6 s).
+    {
+        Clock::time_point simulated = t0;
+        std::uint64_t tokens        = 0;
+        const auto engine           = [&] { return stats_at(tokens); };
+        const auto clock            = [&] { return simulated; };
+        const auto gpu_after        = [&](std::chrono::seconds delay) {
+            return [&simulated, delay] {
+                simulated += delay;
+                return infernix::GpuTelemetrySample{};
+            };
+        };
+        ThroughputSampler live;
+        failures += check(!live.take_live(engine, gpu_after(std::chrono::seconds(4)), clock).has_value(),
+                          "a live first sample only takes a baseline");
+        simulated = t0 + std::chrono::seconds(10);
+        tokens    = 1000;
+        const auto slow_baseline = live.take_live(engine, gpu_after(std::chrono::seconds(0)), clock);
+        failures += check(slow_baseline && near(slow_baseline->interval_seconds, 10.0) &&
+                              slow_baseline->committed_decode_tokens == 1000,
+                          "a slow GPU query shortened the interval after it");
+        simulated = t0 + std::chrono::seconds(20);
+        tokens    = 2000;
+        const auto steady = live.peek_live(engine, gpu_after(std::chrono::seconds(4)), clock);
+        failures += check(steady && near(steady->interval_seconds, 10.0), "a slow query lengthened the peeked interval");
+    }
+
     GpuSampler absent = make_gpu_sampler(0, [](int) -> std::shared_ptr<const infernix::GpuTelemetry> {
         throw std::bad_alloc();
     });

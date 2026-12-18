@@ -66,15 +66,21 @@ void cancelled_before_promotion() {
     check(waiting(queue) == 0, "it leaves the queue");
 }
 
-// B's deadline passes while A scores; A finishes 2 ms after it, usually before B's next 10 ms check.
+// B's deadline passes while A scores; A finishes 2 ms after it, usually before B's next 10 ms check. B reads its own
+// deadline as it calls: taken before B's thread started, a slow start on a loaded machine spent the window, B expired
+// before it ever queued and "B waits behind A" failed.
 void expired_before_promotion() {
     ScoreQueue queue;
     check(wait_for_score_turn(queue, Clock::now() + 60s, {}) == ScoreAdmission::Admitted, "A starts");
-    const auto deadline = Clock::now() + 50ms;
-    ScoreAdmission b    = ScoreAdmission::Admitted;
-    std::thread behind([&] { b = wait_for_score_turn(queue, deadline, {}); });
+    std::atomic<Clock::rep> deadline_ticks{0};
+    ScoreAdmission b = ScoreAdmission::Admitted;
+    std::thread behind([&] {
+        const auto deadline = Clock::now() + 200ms;
+        deadline_ticks      = deadline.time_since_epoch().count();
+        b                   = wait_for_score_turn(queue, deadline, {});
+    });
     check(settle(queue, 2), "B waits behind A");
-    std::this_thread::sleep_until(deadline + 2ms);
+    std::this_thread::sleep_until(Clock::time_point(Clock::duration(deadline_ticks.load())) + 2ms);
     finish_score_turn(queue);
     behind.join();
     check(b == ScoreAdmission::Expired, "a request past its deadline at its promotion does not start");

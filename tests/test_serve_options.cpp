@@ -183,6 +183,26 @@ int main() {
                       "--max-pending-requests 1024 refused");
     failures += check(!parse_error({"infernix-serve", "model.ninfer", "--max-pending-requests", "1025"}).empty(),
                       "--max-pending-requests past 1024 accepted");
+    // RX-809: a scoring server scores one request at a time, so its lifetime slots are that one plus the pending
+    // ones, whatever the generation lanes say; a generation server counts its lanes and decision lanes.
+    {
+        const ServeOptions generating = parse({"infernix-serve", "model.ninfer", "--max-concurrency", "4",
+                                               "--decision-lanes", "1", "--max-pending-requests", "2"});
+        failures += check(request_lifetime_capacity(generating) == 7, "a generation server's request slots are not lanes + pending");
+        const ServeOptions scoring = parse({"infernix-serve", "model.ninfer", "--causal-scoring", "--max-concurrency", "4",
+                                            "--max-pending-requests", "2"});
+        failures += check(scoring.causal_scoring && request_lifetime_capacity(scoring) == 3,
+                          "a scoring server's request slots are not one plus --max-pending-requests");
+        // RX-1170: a scoring start has no prefix cache, so a cache file in a directory that does not exist is not a
+        // start failure there (a generation start refuses it before loading anything).
+        const std::string missing_directory = "no-such-directory-rx-1170/prefix.cache";
+        failures += check(parse_error({"infernix-serve", "model.ninfer", "--causal-scoring", "--prefix-cache-file",
+                                       missing_directory})
+                              .empty(),
+                          "a scoring start was refused for a prefix cache file it never uses");
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--prefix-cache-file", missing_directory}).empty(),
+                          "a generation start accepted a prefix cache file in a missing directory");
+    }
     // --max-context auto: the Engine sizes the context at startup (make_engine_options carries it); the KV
     // capacity defaults to automatic even without the prefix cache, and an explicit one is the search's ceiling.
     {

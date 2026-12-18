@@ -338,7 +338,13 @@ void HttpServer::record_request_done(const RequestLogContext& context,
                                      const GenerationOutcome& outcome) {
     // Each recorder is guarded on its own: a failing log sink must neither replace the generated answer with an
     // error nor keep the counters beside it from the request.
-    run_recorder("metrics", [&] { metrics_.done(outcome); });
+    run_recorder("metrics", [&] {
+        std::optional<double> wall;
+        if (context.started != std::chrono::steady_clock::time_point{}) {
+            wall = std::max(0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - context.started).count());
+        }
+        metrics_.done(outcome, wall);
+    });
     run_recorder("metrics history", [&] { metrics_json_history_.done(context, outcome); });
     run_recorder("console statistics", [&] {
         if (console_stats_) { console_stats_->request_done(outcome); }
@@ -426,9 +432,9 @@ void HttpServer::run_stats_reporter() {
     // runtime_stats, and an exception leaving this thread would terminate the server. Until a sample
     // is taken, an interval only takes it (reporting the cumulative counters as one interval's would
     // show a rate spike).
+    const ThroughputSampler::ClockSource clock_now = [] { return Clock::now(); };
     try {
-        const infernix::RuntimeStats first = service_->runtime_stats();
-        (void)sampler.take(first, gpu_sample(), Clock::now());
+        (void)sampler.take_live([this] { return service_->runtime_stats(); }, gpu_sample, clock_now);
     } catch (const std::exception& error) {
         note_failure(error.what());
     } catch (...) {
@@ -446,10 +452,14 @@ void HttpServer::run_stats_reporter() {
         }
 
         try {
-            const infernix::RuntimeStats current = service_->runtime_stats();
-            const infernix::GpuTelemetrySample gpu = gpu_sample();
+            infernix::RuntimeStats current;
             // The baseline moves here, before anything is written.
-            const std::optional<ThroughputReport> report = sampler.take(current, gpu, Clock::now());
+            const std::optional<ThroughputReport> report = sampler.take_live(
+                [&] {
+                    current = service_->runtime_stats();
+                    return current;
+                },
+                gpu_sample, clock_now);
             // A console that cannot draw must not cost the interval's sample its publication.
             run_recorder("console statistics", [&] {
                 if (console_stats_) { console_stats_->runtime(current); }
@@ -470,8 +480,8 @@ void HttpServer::run_stats_reporter() {
 
     if (!sampler.has_baseline()) { return; } // no sample to measure the tail from
     try {
-        const infernix::RuntimeStats current = service_->runtime_stats();
-        std::optional<ThroughputReport> tail = sampler.peek(current, gpu_sample(), Clock::now());
+        std::optional<ThroughputReport> tail =
+            sampler.peek_live([this] { return service_->runtime_stats(); }, gpu_sample, clock_now);
         if (!tail) { return; }
         // The exact partial interval remains useful to measurement consumers. Pretty throughput is
         // a fixed-cadence operational record and deliberately has no irregular shutdown tail.
@@ -645,6 +655,16 @@ void HttpServer::register_routes() {
     // every general lane is held, as llama.cpp's server does.
     server_.Get("/slots", [this](const httplib::Request& req, httplib::Response& res) {
         const infernix::EngineOptions& engine = service_->engine_options();
+        // A scoring server has no generation lanes: reporting the configured ones as idle would tell a supervisor
+        // there is room while its one scorer may be busy and its queue full (RX-1178).
+        if (engine.purpose == infernix::EnginePurpose::CausalScoring) {
+            write_openai_error(res, ApiError{.status  = 501,
+                                             .type    = "not_supported",
+                                             .message = "this server only scores (--causal-scoring) and has no "
+                                                        "generation slots",
+                                             .code    = "slots_not_supported"});
+            return;
+        }
         const SlotsFacts facts{.lanes          = engine.max_concurrency,
                                .decision_lanes = engine.decision_lanes,
                                .n_ctx          = engine.max_context,

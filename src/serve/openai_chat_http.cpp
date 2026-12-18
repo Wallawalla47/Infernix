@@ -115,6 +115,12 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             return;
         }
         lifecycle->done(outcome);
+        // A generation cut by the server's own stop is the server's 503 (as Anthropic's), not a 200 reading as a
+        // normal stop; a client that left is cut as before (RX-732).
+        if (outcome.finish_reason == infernix::FinishReason::Cancelled && stop_requested_.load()) {
+            write_openai_error(res, server_stopping_error());
+            return;
+        }
         try {
             set_ngram_generation_header(res, outcome.ngram_archive);
             std::vector<std::string> call_ids;
@@ -229,7 +235,13 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                         send_error);
                 }
 
-                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled, stop_requested_.load())) { return false; }
+                if (!record_stream_generation(*lifecycle, outcome, stream->cancelled, stop_requested_.load())) {
+                    // The server's own stop is owed the client as an error event (RX-732).
+                    if (cancelled_by_server_stop(outcome, stream->cancelled, stop_requested_.load())) {
+                        return send_error(server_stopping_error());
+                    }
+                    return false;
+                }
                 std::vector<std::string> terminal;
                 try {
                     // An answer with no streamed delta (an empty one, or tool calls sent whole) opens here.

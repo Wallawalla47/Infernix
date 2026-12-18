@@ -613,7 +613,9 @@ void parse_messages(const Json& body, GenerationRequest& output) {
         output.messages.push_back(parse_message(messages.at(index), index));
     }
     // Results of one assistant turn's calls follow the calls' order (product/tool_result_order.h).
-    product::order_tool_results(output.messages);
+    if (const std::string refusal = product::order_tool_results(output.messages); !refusal.empty()) {
+        bad_request(refusal, "messages", "invalid_tool_history");
+    }
     // A trailing assistant message is an assistant prefill, matching the Anthropic endpoint: the
     // client sends back a partial assistant turn and the Engine continues it in place.
     if (!output.messages.empty() && output.messages.back().role == ChatRole::Assistant) {

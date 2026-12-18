@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from argparse import Namespace
 import json
@@ -414,6 +415,41 @@ def test_appending_after_a_final_record_without_a_newline_keeps_one_record_per_l
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
+def test_resume_binds_the_request_and_requires_a_measurement_and_one_writer(tmp_path: Path) -> None:
+    """RX-853, RX-854, RX-855."""
+    root = tmp_path.resolve()
+    spec, _payload, response, event, _ = result_fixture(root)
+    payload = corpus.request_payload(spec.model_id, spec.fixture, spec.seed)
+    record = build_result_record(spec, "sig", payload, response, event)
+    path = root / "run.jsonl"
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    assert list(corpus.load_existing_records(path, {spec.key: spec})) == [spec.key]
+
+    # RX-854: the same fixture name with other messages (or limit) is another workload.
+    edited = dataclasses.replace(spec, fixture=dataclasses.replace(spec.fixture, messages=[{"role": "user", "content": "new"}]))
+    with pytest.raises(corpus.CampaignError, match="stored request differs"):
+        corpus.load_existing_records(path, {edited.key: edited})
+
+    # RX-855: a row whose metrics are empty, null or text is not a measurement, and its case is not skipped as done.
+    for change in ({}, {"total_seconds": None}, {"prompt_tokens": "ten"}, {"finish_reason": ""}):
+        broken = json.loads(json.dumps(record))
+        if change:
+            broken["metrics"].update(change)
+        else:
+            broken["metrics"] = {}
+        path.write_text(json.dumps(broken) + "\n", encoding="utf-8")
+        with pytest.raises(corpus.CampaignError, match="not a measurement"):
+            corpus.load_existing_records(path, {spec.key: spec})
+
+    # RX-853: one writer on an output directory.
+    with corpus.campaign_lock(root):
+        with pytest.raises(corpus.CampaignError, match="another campaign"):
+            with corpus.campaign_lock(root):
+                pass
+    with corpus.campaign_lock(root):  # released with the first holder
+        pass
+
+
 def test_resume_refuses_to_mix_rows_of_a_replaced_artifact(tmp_path: Path, monkeypatch) -> None:
     """DR-061: the artifact at the same path now has another prefill_signature than the stored rows."""
     spec, payload, response, event, _ = result_fixture(tmp_path)
@@ -493,6 +529,65 @@ def test_a_duplicated_completion_or_a_truncated_one_is_not_accepted_as_work(tmp_
     with pytest.raises(corpus.CampaignError, match="context_capacity"):
         analyse_two(tmp_path, [done_event(1, "a", finish="context_capacity", completion=1), done_event(2, "b")],
                     [client_result(0, "a", completion=1), client_result(1, "b")], decode=99)
+
+
+def test_next_turn_prefill_is_background_work_in_the_reconciliation_only(tmp_path: Path) -> None:
+    """RX-1257: the Engine's idle-time prefill is in the interval's computed prefill but is no client's work."""
+    point = point_fixture(tmp_path)
+    events = [done_event(1, "a"), done_event(2, "b")]
+    results = [client_result(0, "a"), client_result(1, "b")]
+
+    def analyse(prefill: int, background: int | None) -> dict:
+        throughput = {"event": "throughput", "tokens": {"computed_prefill": prefill, "committed_decode": 198},
+                      "decode_batch": {"rounds": 5, "row_rounds": 10}}
+        if background is not None:
+            throughput["context_cache"] = {"hybrid": {"next_turn_prefill": {"computed_tokens": background}}}
+        return concurrency.analyze_point(point, ["serve"], tmp_path / "log", {}, "sig", [*events, throughput],
+                                         results, 0.0, 2.0)
+
+    assert analyse(27, 7)["next_turn_prefill_tokens"] == 7  # 20 of the requests' + 7 warmed, reported apart
+    assert analyse(20, None)["metrics"]["requests_per_second"] == 1.0  # none: as before
+    with pytest.raises(corpus.CampaignError, match="prefill token totals differ"):
+        analyse(27, 5)  # two tokens nobody explains
+    with pytest.raises(corpus.CampaignError, match="prefill token totals differ"):
+        analyse(27, None)
+
+
+def test_the_last_one_token_request_is_waited_for_by_its_prefill(tmp_path: Path, monkeypatch) -> None:
+    """RX-1261: a final request that produced one token adds prefill but no decode after the first token."""
+    sleeps: list[float] = []
+    clock = {"now": 0.0}
+
+    class FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return clock["now"]
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+    def throughput(prefill: int, decode: int, background: int = 0) -> dict:
+        return {"event": "throughput", "tokens": {"computed_prefill": prefill, "committed_decode": decode},
+                "decode_batch": {"rounds": 1, "row_rounds": 1},
+                "context_cache": {"hybrid": {"next_turn_prefill": {"computed_tokens": background}}}}
+
+    done = [done_event(1, "a"), done_event(2, "b", completion=1)]  # decode tokens 99 + 0, prefill 10 + 10
+    seen: list[dict] = []
+    monkeypatch.setattr(concurrency, "time", FakeTime)
+    monkeypatch.setattr(concurrency, "load_server_events", lambda *_a: [*done, *seen])
+    seen[:] = [throughput(10, 99)]  # the earlier interval: decode is complete, the last request's prefill is not
+    concurrency.wait_for_final_throughput(tmp_path / "log", "id", 2)
+    assert sleeps, "it returned before the last request's prefill was counted"
+    sleeps.clear()
+    seen[:] = [throughput(10, 99), throughput(10, 0, 5)]  # 5 of the 20 counted tokens were the Engine own warming
+    concurrency.wait_for_final_throughput(tmp_path / "log", "id", 2)
+    assert sleeps, "warming was taken for the request's prefill"
+    sleeps.clear()
+    seen[:] = [throughput(10, 99), throughput(10, 0)]
+    concurrency.wait_for_final_throughput(tmp_path / "log", "id", 2)
+    assert not sleeps
 
 
 def test_steady_interval_durations_must_be_finite_and_positive() -> None:

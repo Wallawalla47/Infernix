@@ -156,7 +156,9 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
 
     std::shared_ptr<const StoredOpenAIResponse> parent_record;
     if (request.previous_response_id) {
-        parent_record = store.get(*request.previous_response_id);
+        // Without refreshing its recency: a continuation this request may still refuse must not promote its parent
+        // over a newer valid response (RX-764); the route that accepts the continuation refreshes it.
+        parent_record = store.peek(*request.previous_response_id);
         if (!parent_record) { response_not_found(*request.previous_response_id); }
         resolved.parent               = parent_record->context;
         resolved.inherited_identities = parent_record->tool_identities;
@@ -213,6 +215,12 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
                 declaration.deferred       = true;
                 declaration.cache_boundary_after.reset();
                 tools.push_back(std::move(declaration));
+            } else if (!same_loaded_tool_definition(*declared, loaded)) {
+                // The prompt carries the loaded block's schema while only the request's own declaration is
+                // enforced: two different ones would show the model a schema the constraint does not enforce
+                // (RX-765).
+                invalid_tool_history("tool '" + loaded.name +
+                                     "' is declared in tools and loaded in the input with different definitions");
             }
         }
     }

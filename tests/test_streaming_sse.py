@@ -345,6 +345,25 @@ def test_an_observer_failure_is_not_a_malformed_stream_and_a_sequence_input_is_a
     assert type(payload["input"]) is list and json.dumps(payload)
 
 
+@pytest.mark.parametrize("error", [OSError("log sink full"), TimeoutError("sink timed out"), BrokenPipeError("pipe")])
+def test_an_observer_io_error_is_the_callers_not_a_transport_failure(error) -> None:
+    # RX-880: the observer's OSError/TimeoutError must not become `result.error`; the connection is still released.
+    import http.client
+    from tools.streaming_http.client import PreparedExchange
+
+    def raising(*args):
+        raise error
+
+    for callback in ("on_chunk", "on_headers", "on_sent", "on_body_sent"):
+        connection = http.client.HTTPConnection("localhost")
+        sock = connection.sock = _FakeSocket(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        exchange = PreparedExchange(connection, "GET", "/", b"", {})
+        with pytest.raises(type(error)) as caught:
+            exchange.execute(**{callback: raising})
+        assert caught.value is error
+        assert connection.sock is None  # closed by the exchange's own cleanup
+
+
 def test_prepared_exchange_releases_its_connection_when_cancelled_or_never_built() -> None:
     import http.client
     from tools.streaming_http.client import PreparedExchange, StreamingHttpClient, HttpClientError

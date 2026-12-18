@@ -11,6 +11,7 @@
 #include "serve/tool_loop_guard.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -204,6 +205,16 @@ struct PreparedRequest {
                                                           StartupObserver startup_observer      = {},
                                                           DiagnosticObserver diagnostic_observer = {});
 
+// How many requests may hold a lifetime slot at once, preparing, waiting or running: the lanes that run them plus
+// --max-pending-requests. A scoring server runs one score at a time whatever --max-concurrency says, so its slots are
+// that one plus the pending ones (RX-809).
+[[nodiscard]] constexpr std::size_t request_lifetime_capacity(const ServeOptions& options) noexcept {
+    const std::size_t running = options.causal_scoring
+                                    ? 1U
+                                    : static_cast<std::size_t>(options.max_concurrency) + options.decision_lanes;
+    return running + options.max_pending_requests;
+}
+
 // The media of `parts` read once, in place (GenerationBackend::resolve_media_sources): each image, video or document
 // part whose source names a URL or a path is read by `read` and carries those bytes from then on (kind Bytes, its URL
 // or path kept as the name). Text parts, and media whose source names nothing, are left as they are, for each
@@ -380,7 +391,10 @@ public:
 
     // Closes the score queue first, so queued scores answer the shutdown instead of being promoted to an Engine that
     // no longer accepts them (RX-461); a score already running finishes.
+    // Preparations already running (media being acquired, a prompt being encoded) end as unavailable too, at their
+    // next control check, rather than running on until their client leaves or their deadline (RX-1096).
     void stop() noexcept override {
+        stopping_.store(true, std::memory_order_release);
         if (score_queue_) { close_score_queue(*score_queue_); }
         engine_->stop();
     }
@@ -419,6 +433,7 @@ private:
     }
 
     ServeOptions options_;
+    std::atomic<bool> stopping_{false};
     std::unique_ptr<infernix::Engine> engine_;
     // The recent contexts behind GenerationOutcome::prefix_miss.
     std::unique_ptr<PrefixMissTracker> prefix_misses_;

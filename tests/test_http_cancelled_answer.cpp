@@ -3,10 +3,13 @@
 #include <httplib.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -84,13 +87,104 @@ std::string reasoning_given_back(const test::LoopbackServer& server, CancelledBa
     return backend.history_reasoning.empty() ? std::string("<none>") : backend.history_reasoning.front();
 }
 
+// RX-732: a generation the server's own stop cuts. run() waits until the server stops its backend, then returns a
+// cancelled outcome, as the Engine does when the service stops under a running request.
+class StoppingBackend final : public test::LoopbackBackend {
+public:
+    StoppingBackend() : LoopbackBackend(kModel) {}
+
+    GenerationOutcome run(PreparedRequest& prepared, const StreamSink*, std::function<bool()>) override {
+        {
+            std::lock_guard lock(mutex_);
+            running_ = true;
+        }
+        changed_.notify_all();
+        std::unique_lock lock(mutex_);
+        changed_.wait_for(lock, std::chrono::seconds(10), [this] { return stopped_; });
+        GenerationOutcome outcome;
+        outcome.prompt_tokens     = prepared.prompt_tokens;
+        outcome.text              = "cut";
+        outcome.completion_tokens = 1;
+        outcome.finish_reason     = infernix::FinishReason::Cancelled;
+        return outcome;
+    }
+
+    void stop() noexcept override {
+        {
+            std::lock_guard lock(mutex_);
+            stopped_ = true;
+        }
+        changed_.notify_all();
+    }
+
+    bool wait_running() {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(10), [this] { return running_; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool running_ = false;
+    bool stopped_ = false;
+};
+
+// One request that the server's stop cuts mid-generation: the status and body the client got.
+struct Stopped {
+    int status = 0;
+    std::string body;
+};
+
+Stopped request_cut_by_stop(const char* path, const Json& body) {
+    StoppingBackend backend;
+    test::LoopbackServer server(backend);
+    Stopped result;
+    std::thread client([&] {
+        httplib::Client http("127.0.0.1", server.port());
+        http.set_read_timeout(std::chrono::seconds(20));
+        const auto answer = http.Post(path, body.dump(), "application/json");
+        if (answer) {
+            result.status = answer->status;
+            result.body   = answer->body;
+        }
+    });
+    if (backend.wait_running()) { server.stop(); }
+    client.join();
+    return result;
+}
+
 } // namespace
 
 int main() try {
+    int failures = 0;
+    {
+        const Json messages = Json::array({Json{{"role", "user"}, {"content", "hi"}}});
+        const Json cases[] = {
+            Json{{"path", "/v1/chat/completions"}, {"body", {{"model", kModel}, {"messages", messages}}}},
+            Json{{"path", "/v1/chat/completions"}, {"body", {{"model", kModel}, {"messages", messages}, {"stream", true}}}},
+            Json{{"path", "/v1/responses"}, {"body", {{"model", kModel}, {"input", "hi"}}}},
+            Json{{"path", "/v1/responses"}, {"body", {{"model", kModel}, {"input", "hi"}, {"stream", true}}}},
+            Json{{"path", "/v1/messages"},
+                 {"body", {{"model", kModel}, {"max_tokens", 16}, {"messages", messages}, {"stream", true}}}},
+        };
+        for (const Json& test_case : cases) {
+            const std::string path = test_case["path"];
+            const bool streamed    = test_case["body"].value("stream", false);
+            const std::string name = path + (streamed ? " (stream)" : "");
+            const Stopped stopped  = request_cut_by_stop(path.c_str(), test_case["body"]);
+            if (streamed) {
+                // The stream's own error event, not a bare end of the connection.
+                failures += check(stopped.body.find("the server stopped before the request finished") != std::string::npos,
+                                  name + ": a stop cut the stream without its error event: " + stopped.body);
+            } else {
+                failures += check(stopped.status == 503 && stopped.body.find("server_stopping") != std::string::npos,
+                                  name + ": a stop answered " + std::to_string(stopped.status) + ": " + stopped.body);
+            }
+        }
+    }
     CancelledBackend backend;
     const test::LoopbackServer server(backend, std::chrono::seconds(30),
                                       [](ServeOptions& options) { options.restore_reasoning = true; });
-    int failures = 0;
 
     const Json messages = Json::array({Json{{"role", "user"}, {"content", "hi"}}});
     {

@@ -118,6 +118,9 @@ public:
 
     [[nodiscard]] int port() const noexcept { return port_; }
 
+    // The server's own stop (a shutdown): requests already running keep their connections.
+    void stop() { server_->stop(); }
+
     [[nodiscard]] httplib::Result post(std::string_view path, const nlohmann::json& body) const {
         return client_->Post(std::string(path), body.dump(), "application/json");
     }
