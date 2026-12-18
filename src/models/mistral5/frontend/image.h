@@ -40,8 +40,23 @@ struct ImageGrid {
 // The grid of a width x height image (both at least 1).
 [[nodiscard]] ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig& config);
 
+// The image tokens' ids ([IMG], [IMG_BREAK], [IMG_END]).
+struct ImageTokens {
+    TokenId img = -1, img_break = -1, img_end = -1;
+
+    [[nodiscard]] static ImageTokens of(const VisionConfig& config) noexcept {
+        return {config.image_token, config.image_break_token, config.image_end_token};
+    }
+};
+
 // Appends the grid's tokens: each row [IMG] x cols then [IMG_BREAK], the last [IMG_END].
-void append_image_tokens(const ImageGrid& grid, const VisionConfig& config, std::vector<TokenId>& out);
+template <typename Id>
+void append_image_tokens(const ImageGrid& grid, const ImageTokens& ids, std::vector<Id>& out) {
+    for (std::int32_t r = 0; r < grid.rows; ++r) {
+        out.insert(out.end(), static_cast<std::size_t>(grid.cols), static_cast<Id>(ids.img));
+        out.push_back(static_cast<Id>(r + 1 == grid.rows ? ids.img_end : ids.img_break));
+    }
+}
 
 // OpenCV's cv::resize(INTER_AREA) of a float32 image of interleaved channels (1 to 4) to out_width x out_height,
 // computed as OpenCV 5.1's CPU code computes it (separate multiplies and adds, its tables and orders): area

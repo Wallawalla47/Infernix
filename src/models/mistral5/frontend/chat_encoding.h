@@ -19,13 +19,16 @@
 //   [MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]; [INST]text[/INST];
 //   assistant: [THINK]reasoning[/THINK], text, [TOOL_CALLS]name[ARGS]arguments per call, </s> (none when continued);
 //   tool: [TOOL_RESULTS]text[/TOOL_RESULTS].
+// Images (user and tool messages' media parts, ChatRequest::images giving their grids) are image chunks: rows of [IMG]
+// ending [IMG_BREAK], the last [IMG_END] (image.h). A user or tool content of text chunks then one image puts the image
+// first (the reference's force_img_first); each chunk is encoded on its own.
 // Normalization merges consecutive user (and assistant) messages with "\n\n", keeps system and tool messages one by
 // one, orders a turn's tool results by its calls and renders tool-call arguments through Python's json
 // (python_json.h). A request the reference refuses throws ChatEncodingError with the reference's reason. Not ported:
-// the Draft 7 validation of tool parameter and response schemas (an invalid schema is rendered here, refused there)
-// and images (refused here until the vision frontend).
+// the Draft 7 validation of tool parameter and response schemas (an invalid schema is rendered here, refused there).
 
 #include "infernix/types.h"
+#include "models/mistral5/frontend/image.h"
 #include "text/tokenizer.h"
 
 #include <cstdint>
@@ -46,7 +49,8 @@ public:
 // The tekken control tokens the encoding writes, found by name in the tokenizer's special tokens.
 struct ChatTokens {
     int bos = 0, eos = 0, inst = 0, inst_end = 0, tools = 0, tools_end = 0, tool_results = 0, tool_results_end = 0,
-        tool_calls = 0, args = 0, think = 0, think_end = 0, system = 0, system_end = 0, settings = 0, settings_end = 0;
+        tool_calls = 0, args = 0, think = 0, think_end = 0, system = 0, system_end = 0, settings = 0, settings_end = 0,
+        img = 0, img_break = 0, img_end = 0;
     // Throws std::invalid_argument when a control token is missing.
     [[nodiscard]] static ChatTokens of(const text::Tokenizer& tokenizer);
 };
@@ -80,6 +84,8 @@ struct ChatRequest {
     // setting always carries the client's schema), kJsonObjectSchema for json_object, none for text. Rendered by Python's
     // json (its key order and number spellings); it must be a JSON object. Not validated as Draft 7 (as tool schemas).
     std::optional<std::string> json_schema;
+    // The grids of the messages' image parts, in message and part order (image.h's image_grid of each image's size).
+    std::span<const ImageGrid> images;
 };
 
 // `generated`, when given, receives one flag an id: 1 for the tokens of assistant messages (what the model writes:

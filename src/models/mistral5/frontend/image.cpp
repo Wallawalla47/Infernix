@@ -179,13 +179,6 @@ ImageGrid image_grid(std::int32_t width, std::int32_t height, const VisionConfig
             .cell = cell};
 }
 
-void append_image_tokens(const ImageGrid& grid, const VisionConfig& config, std::vector<TokenId>& out) {
-    for (std::int32_t r = 0; r < grid.rows; ++r) {
-        out.insert(out.end(), static_cast<std::size_t>(grid.cols), config.image_token);
-        out.push_back(r + 1 == grid.rows ? config.image_end_token : config.image_break_token);
-    }
-}
-
 std::vector<float> resize_area(std::span<const float> source, std::int32_t width, std::int32_t height,
                                std::int32_t channels, std::int32_t out_width, std::int32_t out_height) {
     if (width < 1 || height < 1 || out_width < 1 || out_height < 1 || channels < 1 || channels > 4 ||

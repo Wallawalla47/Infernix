@@ -12,6 +12,8 @@ mistral-common version and the tekken.json SHA-256 it belongs to.
 
 The mapping (the encoder's own, docs/maintainer/mistral5_nano-design.md §15):
   - system and developer messages are SystemMessages; user and tool text parts are TextChunks (a lone part: a string);
+  - an image part {"image": [width, height]} is an ImageChunk of a solid RGB image of that size (the C++ test gives
+    the encoder its grid, image_grid of the same size);
   - an assistant message's reasoning is a closed ThinkChunk before its text;
   - a tool call is ToolCall(id, FunctionCall(name, arguments)); a tool message keeps its tool_call_id;
   - a tool declaration {"type": "function", "function": {...}} is Tool(Function(name, description, parameters));
@@ -31,12 +33,13 @@ import struct
 
 import mistral_common
 from mistral_common.exceptions import MistralCommonException
-from mistral_common.protocol.instruct.chunk import TextChunk, ThinkChunk
+from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk, ThinkChunk
 from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest, JsonSchema, ResponseFormat, ResponseFormats
 from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.protocol.instruct.validator import ValidationMode
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+from PIL import Image
 
 WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Get the weather in a city.",
            "parameters": {"type": "object", "properties": {"city": {"type": "string"},
@@ -48,8 +51,15 @@ STRICT = {"type": "function", "function": {"name": "strict_tool", "description":
           "parameters": {"type": "object", "properties": {}}}}
 
 
-def user(*texts: str) -> dict:
-    return {"role": "user", "parts": list(texts)}
+def user(*parts: str | dict) -> dict:
+    return {"role": "user", "parts": list(parts)}
+
+
+def chunk(part: str | dict) -> TextChunk | ImageChunk:
+    """A text part, or an image part {"image": [width, height]} as a solid RGB image of that size."""
+    if isinstance(part, str):
+        return TextChunk(text=part)
+    return ImageChunk(image=Image.new("RGB", tuple(part["image"]), (200, 120, 40)))
 
 
 def system(text: str, role: str = "system") -> dict:
@@ -184,6 +194,23 @@ CASES: list[dict] = [
                   assistant("Sunny.", reasoning="ok")]},
     {"name": "whole chat unknown tool result refused", "whole_chat": True, "tools": [WEATHER],
      "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")]), tool("zzz999zzz", "ok")]},
+    # Images (a part {"image": [width, height]}: a solid RGB image of that size; only its grid reaches the ids).
+    {"name": "image after text goes first", "messages": [user("What is this?", {"image": [56, 28]})]},
+    {"name": "image before text", "messages": [user({"image": [28, 28]}, "Describe it.")]},
+    {"name": "text image text keeps its order", "messages": [user("a", {"image": [100, 37]}, "b")]},
+    {"name": "two images", "messages": [user({"image": [30, 30]}, "and", {"image": [60, 90]})]},
+    {"name": "text then two images keeps its order", "messages": [user("x", {"image": [28, 28]}, {"image": [29, 29]})]},
+    {"name": "image alone, capped", "messages": [user({"image": [1541, 700]})]},
+    {"name": "consecutive users with images", "messages": [user("look", {"image": [28, 56]}),
+                                                           user("and this", {"image": [28, 28]})]},
+    {"name": "image in a later turn", "messages": [user({"image": [40, 40]}), assistant("A cat.", reasoning="r"),
+                                                   user("Again:", {"image": [57, 29]})]},
+    {"name": "tool result with an image", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")]),
+                  {"role": "tool", "parts": ["result", {"image": [40, 30]}], "tool_call_id": "abc123def"}]},
+    {"name": "system image refused", "messages": [{"role": "system", "parts": ["s", {"image": [28, 28]}]}, user("q")]},
+    {"name": "assistant image refused", "whole_chat": True,
+     "messages": [user("q"), {"role": "assistant", "parts": ["A", {"image": [28, 28]}]}]},
 ]
 
 
@@ -227,7 +254,8 @@ def request(case: dict) -> ChatCompletionRequest:
         role = m["role"]
         parts = m.get("parts", [])
         last = m is case["messages"][-1]
-        content: str | list = parts[0] if len(parts) == 1 else "" if not parts else [TextChunk(text=p) for p in parts]
+        content: str | list = (parts[0] if len(parts) == 1 and isinstance(parts[0], str)
+                               else "" if not parts else [chunk(p) for p in parts])
         if role in ("system", "developer"):
             messages.append(SystemMessage(content=content))
         elif role == "user":
@@ -241,7 +269,7 @@ def request(case: dict) -> ChatCompletionRequest:
                 # A continued final message with reasoning alone continues its thinking.
                 open_thinking = prefix and not parts and not m.get("tool_calls")
                 chunks.append(ThinkChunk(thinking=m["reasoning"], closed=not open_thinking))
-            chunks.extend(TextChunk(text=p) for p in parts)
+            chunks.extend(chunk(p) for p in parts)
             calls = [ToolCall(id=c["id"], function=FunctionCall(name=c["name"], arguments=c["arguments"]))
                      for c in m.get("tool_calls", [])]
             text = chunks[0].text if len(chunks) == 1 and isinstance(chunks[0], TextChunk) else (chunks or None)

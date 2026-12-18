@@ -144,7 +144,7 @@ int main() {
             const m5::ImageGrid grid = m5::image_grid(width, height, config);
             check(grid.cols == c.at("cols") && grid.rows == c.at("rows"), name + ": grid");
             std::vector<infernix::TokenId> tokens;
-            m5::append_image_tokens(grid, config, tokens);
+            m5::append_image_tokens(grid, m5::ImageTokens::of(config), tokens);
             bool shape = tokens.size() == c.at("token_count").get<std::size_t>() && tokens.size() == grid.tokens();
             for (std::size_t i = 0; shape && i < tokens.size(); ++i) {
                 const bool row_end = (i + 1) % static_cast<std::size_t>(grid.cols + 1) == 0;

@@ -17,11 +17,15 @@ namespace pyjson = python_json;
 
 enum class Role { System, User, Assistant, Tool };
 
-// A content chunk of the reference: text, or thinking (closed: followed by [/THINK]).
+// A content chunk of the reference: text, thinking (closed: followed by [/THINK]), or an image (its grid).
 struct Chunk {
     bool think  = false;
     std::string text;
     bool closed = true;
+    bool image  = false;
+    ImageGrid grid;
+
+    [[nodiscard]] bool is_text() const noexcept { return !think && !image; }
 };
 
 // A message's content: none, a string, or a list of chunks (the reference's three forms).
@@ -60,15 +64,30 @@ const char* role_name(Role role) {
 std::vector<Message> convert(const ChatRequest& request) {
     std::vector<Message> out;
     const std::size_t n = request.messages.size();
+    std::size_t image = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const ChatMessage& m = request.messages[i];
         Message msg;
-        std::vector<std::string> texts;
+        // The parts in order: text chunks and image chunks.
+        std::vector<Chunk> parts;
+        bool images = false;
         for (const MessagePart& part : m.parts) {
-            if (part.kind != MessagePartKind::Text) {
-                refuse("only text message parts are supported (images come with the vision frontend)");
+            if (part.kind == MessagePartKind::Media) {
+                if (part.media.kind != MediaKind::Image) { refuse("Mistral 5 takes images, not video"); }
+                if (image >= request.images.size()) {
+                    throw std::logic_error("mistral5 chat encoding: an image part without its grid");
+                }
+                parts.push_back(Chunk{.image = true, .grid = request.images[image++]});
+                images = true;
+            } else if (part.kind == MessagePartKind::Text) {
+                parts.push_back(Chunk{.text = part.text});
+            } else {
+                refuse("only text and image message parts are supported");
             }
-            texts.push_back(part.text);
+        }
+        if (images && m.role != ChatRole::User && m.role != ChatRole::Tool) {
+            refuse(m.role == ChatRole::Assistant ? "Assistant messages cannot contain images."
+                                                 : "System messages cannot contain images.");
         }
         switch (m.role) {
         case ChatRole::System:
@@ -83,10 +102,10 @@ std::vector<Message> convert(const ChatRequest& request) {
             std::vector<Chunk> chunks;
             if (!m.reasoning_content.empty()) {
                 // A continued final message with reasoning alone continues its thinking.
-                const bool open = msg.prefix && texts.empty() && m.tool_calls.empty();
+                const bool open = msg.prefix && parts.empty() && m.tool_calls.empty();
                 chunks.push_back(Chunk{.think = true, .text = m.reasoning_content, .closed = !open});
             }
-            for (auto& t : texts) { chunks.push_back(Chunk{.think = false, .text = std::move(t)}); }
+            for (auto& t : parts) { chunks.push_back(std::move(t)); }
             if (chunks.size() == 1 && !chunks.front().think) {
                 msg.content = {.form = Content::Form::String, .text = std::move(chunks.front().text)};
             } else if (!chunks.empty()) {
@@ -94,13 +113,13 @@ std::vector<Message> convert(const ChatRequest& request) {
             }
             msg.calls = m.tool_calls;
         } else {
-            if (texts.size() == 1) {
-                msg.content = {.form = Content::Form::String, .text = std::move(texts.front())};
-            } else if (texts.empty()) {
+            if (parts.size() == 1 && parts.front().is_text()) {
+                msg.content = {.form = Content::Form::String, .text = std::move(parts.front().text)};
+            } else if (parts.empty()) {
                 msg.content = {.form = Content::Form::String};
             } else {
-                msg.content.form = Content::Form::List;
-                for (auto& t : texts) { msg.content.chunks.push_back(Chunk{.think = false, .text = std::move(t)}); }
+                msg.content.form   = Content::Form::List;
+                msg.content.chunks = std::move(parts);
             }
             if (msg.role == Role::Tool) { msg.tool_call_id = m.tool_call_id; }
         }
@@ -108,6 +127,9 @@ std::vector<Message> convert(const ChatRequest& request) {
             refuse("only a final assistant message can be continued");
         }
         out.push_back(std::move(msg));
+    }
+    if (image != request.images.size()) {
+        throw std::logic_error("mistral5 chat encoding: more image grids than image parts");
     }
     return out;
 }
@@ -134,7 +156,7 @@ Content aggregate(const std::vector<const Content*>& contents) {
             continue;
         }
         for (const Chunk& chunk : content->chunks) {
-            if (!chunk.think) {
+            if (chunk.is_text()) {
                 if (chunk.text.empty()) { continue; }
                 const std::string_view join = current.empty() ? std::string_view() : needs_separator ? kMessageJoin : "";
                 current.push_back(std::string(join) + chunk.text);
@@ -438,7 +460,9 @@ private:
         out_.insert(out_.end(), ids.begin(), ids.end());
     }
 
-    // A string (an assistant prefix's trailing spaces stripped: only a continued string is), or its chunks in order.
+    // A string (an assistant prefix's trailing spaces stripped: only a continued string is), or its chunks in order,
+    // each encoded on its own. A user or tool content of text chunks then one image puts the image first (the
+    // reference's _maybe_put_image_first under force_img_first).
     void content(const Content& c, bool prefix) {
         if (c.form == Content::Form::String) {
             std::string_view s = c.text;
@@ -448,13 +472,21 @@ private:
             text(s);
             return;
         }
-        for (const Chunk& chunk : c.chunks) {
-            if (chunk.think) {
+        std::vector<const Chunk*> order;
+        for (const Chunk& chunk : c.chunks) { order.push_back(&chunk); }
+        if (order.size() >= 2 && order.back()->image &&
+            std::all_of(order.begin(), order.end() - 1, [](const Chunk* chunk) { return chunk->is_text(); })) {
+            std::rotate(order.begin(), order.end() - 1, order.end());
+        }
+        for (const Chunk* chunk : order) {
+            if (chunk->think) {
                 out_.push_back(t_.think);
-                text(chunk.text);
-                if (chunk.closed) { out_.push_back(t_.think_end); }
+                text(chunk->text);
+                if (chunk->closed) { out_.push_back(t_.think_end); }
+            } else if (chunk->image) {
+                append_image_tokens(chunk->grid, ImageTokens{t_.img, t_.img_break, t_.img_end}, out_);
             } else {
-                text(chunk.text);
+                text(chunk->text);
             }
         }
     }
@@ -486,7 +518,10 @@ ChatTokens ChatTokens::of(const text::Tokenizer& tokenizer) {
             .system           = control(tokenizer, "[SYSTEM_PROMPT]"),
             .system_end       = control(tokenizer, "[/SYSTEM_PROMPT]"),
             .settings         = control(tokenizer, "[MODEL_SETTINGS]"),
-            .settings_end     = control(tokenizer, "[/MODEL_SETTINGS]")};
+            .settings_end     = control(tokenizer, "[/MODEL_SETTINGS]"),
+            .img              = control(tokenizer, "[IMG]"),
+            .img_break        = control(tokenizer, "[IMG_BREAK]"),
+            .img_end          = control(tokenizer, "[IMG_END]")};
 }
 
 Effort effort_from_name(std::string_view name) {

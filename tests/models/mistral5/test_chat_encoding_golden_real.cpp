@@ -36,7 +36,17 @@ std::string read_file(const std::filesystem::path& path) {
     return contents.str();
 }
 
-infernix::ChatMessage message(const Json& m) {
+// The checkpoint's image config (params.json's vision encoder: patch 14, max side 1540, merge 2).
+mistral5::VisionConfig vision() {
+    mistral5::VisionConfig config;
+    config.patch          = 14;
+    config.max_image_size = 1540;
+    config.merge          = 2;
+    return config;
+}
+
+// A golden message; its image parts ({"image": [width, height]}) add their grids to `grids`.
+infernix::ChatMessage message(const Json& m, std::vector<mistral5::ImageGrid>& grids) {
     infernix::ChatMessage out;
     const std::string role = m.at("role").get<std::string>();
     out.role = role == "system"      ? infernix::ChatRole::System
@@ -45,6 +55,12 @@ infernix::ChatMessage message(const Json& m) {
                : role == "assistant" ? infernix::ChatRole::Assistant
                                      : infernix::ChatRole::Tool;
     for (const Json& part : m.value("parts", Json::array())) {
+        if (part.is_object()) {
+            out.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Media});
+            grids.push_back(mistral5::image_grid(part.at("image").at(0).get<int>(), part.at("image").at(1).get<int>(),
+                                                 vision()));
+            continue;
+        }
         out.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = part.get<std::string>()});
     }
     out.reasoning_content = m.value("reasoning", std::string());
@@ -106,7 +122,8 @@ int main() {
         for (const Json& item : golden.at("cases")) {
             const std::string name = item.at("name").get<std::string>();
             std::vector<infernix::ChatMessage> messages;
-            for (const Json& m : item.at("messages")) { messages.push_back(message(m)); }
+            std::vector<mistral5::ImageGrid> grids;
+            for (const Json& m : item.at("messages")) { messages.push_back(message(m, grids)); }
             std::vector<std::string> tool_jsons;
             for (const Json& tool : item.value("tools", Json::array())) { tool_jsons.push_back(tool.dump()); }
             std::vector<int> actual;
@@ -114,7 +131,8 @@ int main() {
             try {
                 mistral5::ChatRequest request{.messages = messages, .tool_jsons = tool_jsons,
                                               .continue_final = item.value("continue", false),
-                                              .whole_chat     = item.value("whole_chat", false)};
+                                              .whole_chat     = item.value("whole_chat", false),
+                                              .images         = grids};
                 if (item.contains("effort")) { request.effort = mistral5::effort_from_name(item.at("effort").get<std::string>()); }
                 if (item.contains("response_format")) {
                     const Json& format = item.at("response_format");

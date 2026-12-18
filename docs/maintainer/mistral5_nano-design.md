@@ -1696,7 +1696,14 @@ Tests taken from bugs other engines found on related Ops:
     refused: there is no template). Marks what the model writes (each assistant message, `[THINK]` through `</s>`).
     Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
     withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
-  - **Refused until later slices:** images (the tower and the prompt's image spans are not built).
+  - **Refused until later slices:** images in prompts (the tower and the prompt's image spans are not built); the
+    chat encoding already places them (below).
+  - **Images in the chat encoding (2026-12-18).** User and tool media parts are image chunks (`ChatRequest::images`
+    gives their grids): aggregated as the reference aggregates non-text chunks, each chunk encoded on its own, a
+    content of text chunks then one image putting the image first (`force_img_first`); system and assistant images
+    refused, as the reference refuses them. Chat golden: 9 image conversations (text then image, image then text,
+    text-image-text, two images, consecutive users, a later turn, a capped image, a tool result with an image) and 2
+    refusals, all as mistral-common; mutations caught (no image-first rule: 3 cases; images aggregated as text: 9).
   - **Image encoder built (2026-12-18, `frontend/image.{h,cpp}`; SQ9).** The grid and tokens, Pillow's compositing over
     white (its DIV255 rounding), OpenCV 5.1's `INTER_AREA` on float32 ported as its CPU code computes it (area tables
     when both sides shrink, whole-factor sums, the area mode's linear weights otherwise; separate multiplies and adds,
