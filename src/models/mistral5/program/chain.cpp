@@ -17,7 +17,7 @@ SparseMqaCall Program::draft_call(int start, int width) const {
     const auto absolute = plan_.positions.bind(backing_);
     const auto rows = absolute.slice(0, start, width);
     return {.batch = {.block_tables = pages, .table_rows = absolute.slice(0, 0, 1), .positions = rows,
-                      .batch = 1, .width = width},
+                      .batch = 1, .width = width, .context_bound = start + width},
             .index_tables = pages, .index_slots = rows, .max_context = plan_.context};
 }
 

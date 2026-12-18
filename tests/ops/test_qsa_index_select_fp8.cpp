@@ -152,7 +152,7 @@ void sensitivity(const Fixture& f) {
     }
 }
 
-void run(Fixture f, bool graph = false) {
+void run(Fixture f, bool graph = false, bool exact = false, const std::vector<bool>& last_wins = {}) {
     const int columns = f.columns;
     auto dq = t::to_device(f.queries), df = t::to_device(f.factors), dk = t::to_device(f.keys),
          ds = t::to_device(f.scales), dp = t::to_device(f.positions), dt = t::to_device(f.tables),
@@ -171,9 +171,13 @@ void run(Fixture f, bool graph = false) {
     t::GuardedDeviceBuffer work(bytes), out(columns * K * sizeof(int)),
         count(columns * sizeof(int));
     Tensor ids(out.data(), DType::I32, {K, columns}), counts(count.data(), DType::I32, {columns});
+    const int words = (f.bound + 31) / 32;
+    t::GuardedDeviceBuffer bits(exact ? columns * words * sizeof(unsigned) : 0);
+    Tensor mask(bits.data(), DType::I32, {words, columns});
     auto launch = [&](cudaStream_t stream, std::size_t capacity) {
-        ops::qsa_index_select_fp8(q, factors, k, scales, batch, Max, bytes ? work.data() : nullptr,
-                                  capacity, ids, counts, stream);
+        const auto select = exact ? ops::lossless_qsa_index_select_fp8 : ops::qsa_index_select_fp8;
+        select(q, factors, k, scales, batch, Max, bytes ? work.data() : nullptr, capacity, ids, counts, stream);
+        if (exact) { ops::lossless_qsa_index_mask(ids, counts, mask, stream); }
     };
     if (bytes) {
         reject([&] { launch(nullptr, bytes - 1); });
@@ -183,14 +187,31 @@ void run(Fixture f, bool graph = false) {
         reject([&] { launch(nullptr, bytes); });
     }
     batch.block_tables      = Tensor(dt.p, DType::I32, {f.stride, 2});
-    const std::string label = "bound=" + std::to_string(f.bound) + " T=" + std::to_string(columns);
+    const std::string label = std::string(exact ? "lossless " : "") + "bound=" + std::to_string(f.bound) +
+                              " T=" + std::to_string(columns);
     auto check              = [&] {
         const auto actual = t::from_device<int>(out.data(), columns * K);
         const auto sizes  = t::from_device<int>(count.data(), columns);
+        const auto packed = exact ? t::from_device<unsigned>(bits.data(), columns * words) : std::vector<unsigned>{};
         for (int c = 0; c < columns; ++c) {
-            const auto expected = f.oracle(c);
+            std::vector<int> expected(K);
+            if (last_wins.empty()) {
+                expected = f.oracle(c);
+            } else {
+                std::iota(expected.begin(), expected.end(), 0);
+                if (last_wins.at(c)) { expected.back() = f.positions[c]; }
+            }
             if (sizes[c] != (f.positions[c] < K ? -1 : K)) {
                 throw std::runtime_error(label + " count " + std::to_string(c));
+            }
+            if (exact) {
+                std::vector<unsigned> want(words, sizes[c] < 0 ? ~0U : 0U);
+                if (sizes[c] > 0) {
+                    for (int id : expected) { want[id / 32] |= 1U << (id % 32); }
+                }
+                if (!std::equal(want.begin(), want.end(), packed.begin() + c * words)) {
+                    throw std::runtime_error(label + " mask " + std::to_string(c));
+                }
             }
             for (int i = 0; i < K; ++i) {
                 if (actual[c * K + i] != expected[i]) {
@@ -201,7 +222,8 @@ void run(Fixture f, bool graph = false) {
                 }
             }
         }
-        if (out.verify_guards(label) || count.verify_guards(label) || work.verify_guards(label)) {
+        if (out.verify_guards(label) || count.verify_guards(label) || work.verify_guards(label) ||
+            bits.verify_guards(label)) {
             throw std::runtime_error(label + " guard");
         }
     };
@@ -250,6 +272,39 @@ void run(Fixture f, bool graph = false) {
         throw std::runtime_error(label + " input changed");
     }
     std::printf("PASS %s scratch=%zu graph=%d\n", label.c_str(), bytes, static_cast<int>(graph));
+}
+
+// Only the final key is nonzero. Each row either displaces the
+// 2,048th zero or ties it and loses by ID. Its score is known without
+// relying on a floating point sum with a bounded exponent range.
+Fixture rounding_edges() {
+    Fixture f(8193, 1, {8193, 8193, 8193, 8193});
+    std::fill(f.rows.begin(), f.rows.end(), 0);
+    std::fill(f.queries.begin(), f.queries.end(), Byte{0});
+    std::fill(f.keys.begin(), f.keys.end(), Byte{0});
+    std::fill(f.scales.begin(), f.scales.end(), 1.0F);
+    const int base = 64 * f.tables[8192 / 64] * D;
+    auto* key = f.keys.data() + base;
+    key[0] = key[2] = 126; // 448
+    key[1] = 1;            // 2^-9
+    key[3] = 56;           // 1
+    key[4] = 8;            // 2^-6
+    auto q = [&](int c, int h) { return f.queries.data() + (c * H + h) * D; };
+    // 448² + 2^-18 - 448² = 2^-18. The FP32 lane chain loses the middle term.
+    q(0, 0)[0] = 126;
+    q(0, 0)[1] = 1;
+    q(0, 0)[2] = 254;
+    // Head sum 2^80 + 1 - 2^80 = 1, lost even by a serial FP64 reduction.
+    q(1, 0)[3] = q(1, 1)[3] = q(1, 2)[3] = 56;
+    // Dot RN(64 + 2^-18) = 64. Subtracting 64 must leave a tie.
+    q(2, 0)[3] = q(2, 1)[3] = 104;
+    q(2, 0)[1] = 1;
+    // Product RN((1 + 2^-12)^2) = 1 + 2^-11, another tie.
+    q(3, 0)[3] = q(3, 1)[3] = 56;
+    q(3, 0)[4] = 8;
+    f.factors = {1, 0, 0, 0, 0x1p80F, 1, -0x1p80F, 0, 1, -1, 0, 0,
+                 1 + 0x1p-12F, -(1 + 0x1p-11F), 0, 0};
+    return f;
 }
 
 // Two scores one FP32 ULP apart, with the higher scores later in each
@@ -326,12 +381,21 @@ INFERNIX_OP_TEST(qsa_index_select_fp8) {
         run(Fixture(n, 1, {n}));
     }
     run(varied, true);
+    std::vector<int> single_shard(129);
+    std::iota(single_shard.begin(), single_shard.end(), 1984);
+    run(Fixture(8192, 129, single_shard), true);
     for (int columns : {15, 16, 17}) {
         std::vector<int> lengths(columns);
         std::iota(lengths.begin(), lengths.end(), 9100);
         run(Fixture(9200, columns, lengths), columns == 17);
     }
     run(Fixture(133121, 1, {133121, 131073, 132000, 8193, 2048, 1}), true);
+    run(rounding_edges(), false, true, {true, true, false, false});
+    run(rounding_edges(), false, false, {false, false, false, false});
+    run(Fixture(2049, 3, {2047, 2048, 2049}), false, true);
+    run(signed_zeros(), false, true);
+    run(varied, true, true);
+    run(Fixture(Max, 1, {Max}), false, true);
     std::puts("OK qsa_index_select_fp8 CUDA");
     return 0;
 }

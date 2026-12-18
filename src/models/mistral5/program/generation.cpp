@@ -92,7 +92,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         call.route_stride = cache_->route_stride();
     }
     call.sparse = {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
-                              .batch = batch, .width = width},
+                              .batch = batch, .width = width,
+                              .context_bound = *std::max_element(pos.begin(), pos.begin() + batch) + width},
                    .index_tables = pages, .index_slots = append, .max_context = plan_.context};
     GdnReplayRecords records;
     if (verify) {

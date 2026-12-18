@@ -1,9 +1,12 @@
 #include "models/mistral5/execution/sparse_mqa.h"
 
+#include "core/device.h"
 #include "core/layout.h"
 #include "core/paged_kv_storage.h"
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/layer_norm.h"
+#include "models/mistral5/execution/projection.h"
+#include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/qsa_index_select_fp8.h"
 #include "infernix/ops/qsa_mqa_fp8_cache.h"
 #include "infernix/ops/rows.h"
@@ -28,24 +31,50 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     require_matrix(p.qkv, 4608, 3072);
     require_matrix(p.output, 3072, 4096);
     require_matrix(p.index_query, 512, 3072);
+    if (p.lossless && (storage != KvCacheStorage::BFloat16 || cache.blocked.data ||
+                       (run && cache.layer.kv.v_pages.dtype != DType::BF16))) {
+        throw std::invalid_argument("lossless Mistral 5 needs BF16 K and V");
+    }
     const bool separate = p.index_weights.n != 0;
     require_matrix(p.index_key, separate ? 128 : 132, 3072);
     if (separate) { require_matrix(p.index_weights, 4, 3072); }
     const auto project = [&](const Tensor& input, const Weight& w, Tensor& result) {
-        auto scope = work.scope();
-        if constexpr (run) {
-            ops::linear(input, w, result, p.policy, work, stream);
-        } else {
-            const auto bytes = ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, 1, n);
-            if (bytes) { (void)work.alloc_bytes(bytes); }
-        }
+        project_columns(input, w, result, n, p.policy, p.lossless, work, stream);
     };
     auto frame = work.scope();
     Tensor attended = work.alloc(DType::BF16, {4096, n});
     {
         auto inner = work.scope();
         Tensor ids = work.alloc(DType::I32, {2048, n}), counts = work.alloc(DType::I32, {n});
-        {
+        // All keys remain visible through position 2047. Keep their
+        // index rows for future sparse queries, but no query score
+        // can affect this call. Captured calls use the graph's bound.
+        const int bound = call.batch.context_bound ? call.batch.context_bound : context;
+        if (bound < 1 || bound > context || context > (1 << 20)) {
+            throw std::invalid_argument("Mistral 5 sparse context bound");
+        }
+        const auto append_key = [&](const Tensor& packed) {
+            auto scope = work.scope();
+            Tensor normalized;
+            if (p.lossless) { normalized = work.alloc(DType::BF16, {128, n}); }
+            if constexpr (run) {
+                const auto key = packed.slice(0, 0, 128);
+                if (p.lossless) {
+                    ops::lossless_index_layer_norm(key, p.key_norm.weight, p.key_norm.bias, normalized, stream);
+                }
+                ops::qsa_index_key_fp8(p.lossless ? normalized : key, p.lossless ? nullptr : &p.key_norm,
+                                       call.index_slots, cache.index_codes, cache.index_scales, stream);
+            }
+        };
+        if (bound <= 2048) {
+            auto index = work.scope();
+            Tensor packed = work.alloc(DType::BF16, {p.index_key.n, n});
+            project(x, p.index_key, packed);
+            append_key(packed);
+            if constexpr (run) {
+                CUDA_CHECK(cudaMemsetAsync(counts.data, 0xff, counts.bytes(), stream));
+            }
+        } else {
             auto index = work.scope();
             Tensor codes = work.alloc(DType::FP8_E4M3FN, {128, 4, n});
             Tensor factors = work.alloc(DType::FP32, {4, n});
@@ -55,7 +84,13 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 {
                     auto norm = work.scope();
                     Tensor z = work.alloc(DType::BF16, {3072, n});
-                    if constexpr (run) { ops::layer_norm(x, p.query_norm, p.query_bias, 1e-6F, z, stream); }
+                    if constexpr (run) {
+                        if (p.lossless) {
+                            ops::lossless_index_layer_norm(x, p.query_norm, p.query_bias, z, stream);
+                        } else {
+                            ops::layer_norm(x, p.query_norm, p.query_bias, 1e-6F, z, stream);
+                        }
+                    }
                     project(z, p.index_query, query);
                 }
                 Tensor packed = work.alloc(DType::BF16, {p.index_key.n, n});
@@ -68,17 +103,17 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 if constexpr (run) {
                     if (!separate) { weights = packed.slice(0, 128, 4); }
                     ops::qsa_index_query_fp8(query.view({128, 4, n}), &weights, codes, factors, stream);
-                    ops::qsa_index_key_fp8(packed.slice(0, 0, 128), &p.key_norm, call.index_slots,
-                                           cache.index_codes, cache.index_scales, stream);
                 }
+                append_key(packed);
             }
-            const auto bytes = ops::qsa_index_select_fp8_scratch_bytes(n, context);
+            const auto bytes = ops::qsa_index_select_fp8_scratch_bytes(n, bound);
             void* temp = bytes ? work.alloc_bytes(bytes).data : nullptr;
             if constexpr (run) {
                 auto batch = call.batch;
                 batch.block_tables = call.index_tables;
-                ops::qsa_index_select_fp8(codes, factors, cache.index_codes, cache.index_scales, batch,
-                                          context, temp, bytes, ids, counts, stream);
+                const auto select = p.lossless ? ops::lossless_qsa_index_select_fp8 : ops::qsa_index_select_fp8;
+                select(codes, factors, cache.index_codes, cache.index_scales, batch,
+                       context, temp, bytes, ids, counts, stream);
             }
         }
         Tensor q = work.alloc(DType::BF16, {4096, n});
@@ -92,13 +127,28 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 ops::split_rows(projected, parts, stream);
             }
         }
-        const auto bytes = std::max(ops::qsa_mqa_workspace_bytes(n, storage), ops::qsa_mqa_fp8_workspace_bytes(n));
+        const auto& batch = call.batch;
+        Tensor mask;
+        if (p.lossless && bound > 2048) { mask = work.alloc(DType::I32, {(bound + 31) / 32, n}); }
+        const auto bytes = p.lossless
+            ? ops::lossless_paged_attention_workspace_bytes(16, 1, run ? batch.width : n,
+                                                             run ? batch.batch : std::min(8, n), context)
+            : std::max(ops::qsa_mqa_workspace_bytes(n, storage), ops::qsa_mqa_fp8_workspace_bytes(n));
         const auto temp = work.alloc_bytes(bytes);
         if constexpr (run) {
-            const auto& batch = call.batch;
             Tensor a = attended.view({256, 16, n});
             const Tensor query = q.view({256, 16, n});
-            if (cache.blocked.data) {
+            if (p.lossless) {
+                const auto& kv = cache.layer.kv;
+                const PagedKVBatchLayerView pages{.k_pages = kv.k_pages, .v_pages = kv.v_pages,
+                    .block_tables = batch.block_tables, .head_dim = 256, .num_kv_heads = 1, .storage = storage};
+                ops::lossless_kv_append(k.view({256, 1, n}), v.view({256, 1, n}), batch.positions,
+                                        batch.batch, batch.table_rows, pages, stream);
+                if (mask.data) { ops::lossless_qsa_index_mask(ids, counts, mask, stream); }
+                ops::lossless_paged_attention(query, batch.positions, batch.batch, batch.table_rows, pages,
+                                              bound, context, a, temp.data, stream,
+                                              static_cast<const std::uint32_t*>(mask.data), mask.ne[0], 1);
+            } else if (cache.blocked.data) {
                 ops::qsa_mqa_fp8_write(k, v, call.blocked_slots, cache.blocked, cache.scale_floor, stream);
                 ops::qsa_mqa_fp8_attention(query, ids, counts, cache.blocked, batch, temp.data, bytes, a, stream);
             } else {
@@ -155,7 +205,7 @@ void sparse_mqa(const SparseMqaOperands& p, const Tensor& x, SparseMqaCache& cac
                 const SparseMqaCall& call, Tensor& out, WorkspaceArena& work, cudaStream_t stream) {
     const int n = x.ne[1];
     if (n < 1 || x.ne[0] != 3072 || x.ne[2] != 1 || x.ne[3] != 1 ||
-        call.batch.width < 1 || call.batch.batch < 1 ||
+        call.batch.width < 1 || call.batch.batch < 1 || (p.lossless && call.batch.batch > 8) ||
         static_cast<std::int64_t>(call.batch.width) * call.batch.batch != n) {
         throw std::invalid_argument("Mistral 5 sparse mixer batch");
     }

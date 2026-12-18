@@ -35,4 +35,19 @@ void qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Te
                           void* scratch, std::size_t scratch_bytes, Tensor& selected,
                           Tensor& counts, cudaStream_t stream);
 
+// Same layout, scratch, counts and tie rules. Round each exact 128-term
+// dot to FP32, rectify, round each signed head product to FP32, round the
+// exact sum of those products to FP32, then multiply by the key scale
+// with one FP32 rounding. All rounding is to nearest, ties to even.
+void lossless_qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Tensor& keys,
+                                   const Tensor& scales, const QsaBatch& batch, std::int32_t max_context,
+                                   void* scratch, std::size_t scratch_bytes, Tensor& selected,
+                                   Tensor& counts, cudaStream_t stream);
+
+// Pack selected positions for lossless_paged_attention with ratio 1.
+// Input IDs and counts as above. Output I32 [words,T] contiguous,
+// covering every selected position, with 1..32768 words per column.
+// Dense columns have all bits set. Attention applies causality.
+void lossless_qsa_index_mask(const Tensor& selected, const Tensor& counts, Tensor& mask, cudaStream_t stream);
+
 } // namespace infernix::ops

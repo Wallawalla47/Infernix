@@ -65,14 +65,32 @@ struct Fixture {
     }
 };
 
-void run(const m::SparseMqaOperands& p, int width, bool blocked) {
-    const int batch = 2, n = width * batch;
+// Compare the exact ratio to adjacent BF16 values without an FP32
+// intermediate. The products below are dyadic with at most 49 bits.
+Word exact_ratio(double numerator, double denominator) {
+    if (numerator == 0) { return 0; }
+    int lo = 0, hi = 0x4180; // every magnitude in this fixture is below 16
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) / 2;
+        if (t::bf16_to_f32(static_cast<Word>(mid)) * denominator <= std::abs(numerator)) { lo = mid; }
+        else { hi = mid; }
+    }
+    const double twice_middle = t::bf16_to_f32(static_cast<Word>(lo)) + t::bf16_to_f32(static_cast<Word>(hi));
+    const double halfway = twice_middle * denominator;
+    const double twice = 2 * std::abs(numerator);
+    const int rounded = twice > halfway || (twice == halfway && (hi % 2 == 0)) ? hi : lo;
+    return static_cast<Word>(rounded | (numerator < 0 ? 0x8000 : 0));
+}
+
+void run(const m::SparseMqaOperands& p, int width, bool blocked, bool transition = false) {
+    const int batch = transition ? 1 : 2, n = width * batch;
     // Row 1 has a long prefix, row 0 starts just before a page edge.
     std::vector<int> tables(pages), index(pages), rows{1, 0}, pos(n), slots(n), index_slots(n);
+    if (transition) { rows[0] = 0; }
     std::iota(index.rbegin(), index.rend(), 0);
     for (int i = 0; i < pages; ++i) { tables[i] = (3 * i + 7) % pages; }
     for (int i = 0; i < n; ++i) {
-        pos[i] = (i < width ? 4094 : 62) + i % width;
+        pos[i] = (transition ? 2047 : i < width ? 4094 : 62) + i % width;
         const int at = rows[i / width] * stride + pos[i] / 64;
         slots[i] = 64 * tables[at] + pos[i] % 64;
         index_slots[i] = 64 * index[at] + pos[i] % 64;
@@ -96,7 +114,8 @@ void run(const m::SparseMqaOperands& p, int width, bool blocked) {
     } else {
         auto& layer = cache.layer.kv;
         layer.k_pages = Tensor(kv.p, DType::BF16, {256, 64, 1, pages});
-        layer.v_pages = Tensor(static_cast<Word*>(kv.p) + 256 * 64 * pages, DType::FP16, {256, 64, 1, pages});
+        layer.v_pages = Tensor(static_cast<Word*>(kv.p) + 256 * 64 * pages,
+                               p.lossless ? DType::BF16 : DType::FP16, {256, 64, 1, pages});
         layer.num_kv_heads = 1;
         layer.head_dim = 256;
     }
@@ -109,7 +128,24 @@ void run(const m::SparseMqaOperands& p, int width, bool blocked) {
     t::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "mixer stream");
     DecodeGraphDefinition def;
     DecodeGraphExecutable exec;
-    def.capture(stream, [&] { m::sparse_mqa(p, x, cache, call, y, work, stream); });
+    def.capture(stream, [&] {
+        if (!transition) {
+            m::sparse_mqa(p, x, cache, call, y, work, stream);
+            return;
+        }
+        // Two fixed calls. At position 2048 a positive query must
+        // select the previous key even though it had a dense query.
+        for (int i = 0; i < n; ++i) {
+            auto part = call;
+            part.batch.width = 1;
+            part.batch.positions = call.batch.positions.slice(0, i, 1);
+            part.batch.context_bound = pos[i] + 1;
+            part.index_slots = call.index_slots.slice(0, i, 1);
+            part.blocked_slots = call.blocked_slots.slice(0, i, 1);
+            auto dst = y.slice(1, i, 1);
+            m::sparse_mqa(p, x.slice(1, i, 1), cache, part, dst, work, stream);
+        }
+    });
     exec.instantiate(def);
     for (int sign : {1, -1}) {
         std::vector<Word> input(n * H);
@@ -131,10 +167,18 @@ void run(const m::SparseMqaOperands& p, int width, bool blocked) {
             const int fresh = i % width + 1;
             const int old = i < width ? 2048 - fresh : 62;
             const double sum = (i < width ? 1 : -1) * fresh * (fresh + 1) / 2.0;
-            const double answer = i < width && sign < 0 ? 0 : sum / (fresh + old * std::exp(-8.0));
+            // At the transition negative scores leave room for the
+            // first key only (earliest wins the tie for last place).
+            const bool negative = i < width && sign < 0;
+            const double value = negative ? (transition ? 1 : 0) : sum;
+            const double weight = p.lossless ? 0x1.5fc21p-12 : std::exp(-8.0);
+            const double denom = negative ? 1 + 2047 * weight : fresh + old * weight;
+            const Word exact[2] = {exact_ratio(value, denom), exact_ratio(-value, denom)};
+            const double answer = value / denom;
             for (int d = 0; d < H; ++d) {
-                const auto want = t::f32_to_bf16(static_cast<float>(d % 2 ? -answer : answer));
-                if (t::bf16_to_f32(got[i * H + d]) != t::bf16_to_f32(want)) {
+                const auto want = p.lossless ? exact[d % 2] :
+                    t::f32_to_bf16(static_cast<float>(d % 2 ? -answer : answer));
+                if (p.lossless ? got[i * H + d] != want : t::bf16_to_f32(got[i * H + d]) != t::bf16_to_f32(want)) {
                     std::fprintf(stderr, "blocked=%d width=%d sign=%d column=%d d=%d got=%g wanted=%g\n",
                                  blocked, width, sign, i, d, t::bf16_to_f32(got[i * H + d]), t::bf16_to_f32(want));
                     throw std::runtime_error("sparse mixer oracle mismatch");
@@ -145,8 +189,8 @@ void run(const m::SparseMqaOperands& p, int width, bool blocked) {
             throw std::runtime_error("sparse mixer workspace");
         }
     }
-    std::printf("PASS mixer width=%d batch=2 blocked=%d peak=%zu planned=%zu\n",
-                width, blocked, work.peak_used(), capacity);
+    std::printf("PASS mixer width=%d batch=%d blocked=%d transition=%d peak=%zu planned=%zu\n",
+                width, batch, blocked, transition, work.peak_used(), capacity);
     t::cuda_check(cudaStreamDestroy(stream), "destroy mixer stream");
 }
 
@@ -160,7 +204,17 @@ int main() {
             fixture.p.index_key = fixture.matrix(128, H, [](auto set) { set(0, 0, 1); });
             fixture.p.index_weights = fixture.matrix(4, H, [](auto set) { set(0, 2, 1); });
         }
-        for (bool blocked : {false, true}) { run(fixture.p, width, blocked); }
+        for (bool blocked : {false, true}) {
+            run(fixture.p, width, blocked);
+            if (width != 8) { run(fixture.p, 2, blocked, true); }
+        }
+        if (width != 8) {
+            auto exact = fixture.p;
+            exact.lossless = true;
+            std::puts("Lossless sparse mixer");
+            run(exact, width, false);
+            run(exact, 2, false, true);
+        }
     }
     return 0;
 }

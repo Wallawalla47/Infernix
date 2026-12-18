@@ -6,6 +6,7 @@
 #include "ops/common/score_id_order.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
+#include "ops/lossless/wide.cuh"
 
 #include <cub/block/block_scan.cuh>
 
@@ -156,6 +157,7 @@ __device__ Query load_query(Inputs in, std::size_t column, int lane) {
 
 // Two independent keys per warp. The last pair is padded by re-reading
 // the last visible key, so even the partial warp uses a full shuffle mask.
+template <bool Exact>
 __device__ unsigned score(const Query& q, Inputs in, const int* table, int id, int lane) {
     const auto slot = paged_kv_element_offset<1, 1>(table, 0, id, 0);
     float2 key[4];
@@ -164,6 +166,30 @@ __device__ unsigned score(const Query& q, Inputs in, const int* table, int id, i
         const unsigned x = in.k[slot * 32 + j * 16 + lane];
         key[2 * j]       = e4m3x2_to_float2(x & 65535);
         key[2 * j + 1]   = e4m3x2_to_float2(x >> 16);
+    }
+    if constexpr (Exact) {
+        // E4M3 values are multiples of 2^-9 and at most 448.
+        // Every partial dot is an integer of at most 43 bits times
+        // 2^-18, so binary64 adds and multiplies are exact here.
+        lossless::F32Sum total;
+        total.clear();
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            double dot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot += static_cast<double>(q.values[h][j].x) * key[j].x;
+                dot += static_cast<double>(q.values[h][j].y) * key[j].y;
+            }
+#pragma unroll
+            for (int offset = 8; offset; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffU, dot, offset, 16);
+            }
+            if (lane == 0) {
+                total.add(__fmul_rn(q.weights[h], fmaxf(0.0F, __double2float_rn(dot))));
+            }
+        }
+        return lane == 0 ? ordered_score_bits(__fmul_rn(total.result(), in.scales[slot])) : 0;
     }
     float sum = 0;
 #pragma unroll
@@ -180,6 +206,7 @@ __device__ unsigned score(const Query& q, Inputs in, const int* table, int id, i
     return ordered_score_bits(__fmul_rn(sum, in.scales[slot]));
 }
 
+template <bool Exact>
 __global__ void __launch_bounds__(kThreads)
     score_shards(Inputs in, int start, Winner* lists, int* ids, int* counts) {
     __shared__ unsigned scores[kShard];
@@ -197,7 +224,7 @@ __global__ void __launch_bounds__(kThreads)
     const Query q  = load_query(in, column, lane);
     for (int pair = (threadIdx.x / kWarpSize) * 2; pair < n; pair += 2 * kWarps) {
         const int i      = pair + (threadIdx.x % kWarpSize) / 16;
-        const unsigned x = score(q, in, table, first + min(i, n - 1), lane);
+        const unsigned x = score<Exact>(q, in, table, first + min(i, n - 1), lane);
         if (lane == 0 && i < n) { scores[i] = x; }
     }
     __syncthreads();
@@ -225,6 +252,20 @@ __global__ void __launch_bounds__(kThreads)
     select_top(src + (blockIdx.y * lists + first) * kTop, n, dst, search);
 }
 
+__global__ void pack_mask(const int* selected, const int* counts, unsigned* mask, int words) {
+    pdl::enter();
+    const std::size_t t = blockIdx.x;
+    const int count = counts[t];
+    auto* bits = mask + t * words;
+    for (int j = threadIdx.x; j < words; j += blockDim.x) { bits[j] = count < 0 ? ~0U : 0U; }
+    if (count < 0) { return; }
+    __syncthreads();
+    for (int j = threadIdx.x; j < count; j += blockDim.x) {
+        const unsigned id = selected[t * kTop + j];
+        atomicOr(bits + id / 32, 1U << (id % 32));
+    }
+}
+
 bool dense(const Tensor& t, DType type, int x, int y = 1, int z = 1, int w = 1) {
     return t.data && reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 && t.dtype == type &&
            t.ne[0] == x && t.ne[1] == y && t.ne[2] == z && t.ne[3] == w && t.is_contiguous();
@@ -243,7 +284,9 @@ Plan plan(int columns, int bound) {
     }
     const int shards   = (bound + kShard - 1) / kShard;
     const int partials = shards > kFan ? (shards + kFan - 1) / kFan : 0;
-    const int group    = std::min(columns, kGroup);
+    // A single shard writes the final IDs directly. No partial lists
+    // to reuse, so only the grid's Y dimension limits the group.
+    const int group    = std::min(columns, shards == 1 ? 65535 : kGroup);
     const auto bytes   = shards == 1 ? 0 : sizeof(Winner) * kTop * group * (shards + partials);
     return {shards, partials, group, bytes};
 }
@@ -254,10 +297,11 @@ std::size_t qsa_index_select_fp8_scratch_bytes(std::int32_t columns, std::int32_
     return plan(columns, max_context).bytes;
 }
 
-void qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Tensor& keys,
-                          const Tensor& scales, const QsaBatch& batch, std::int32_t max_context,
-                          void* scratch, std::size_t scratch_bytes, Tensor& selected,
-                          Tensor& counts, cudaStream_t stream) {
+template <bool Exact>
+static void select_index(const Tensor& queries, const Tensor& factors, const Tensor& keys,
+                         const Tensor& scales, const QsaBatch& batch, std::int32_t max_context,
+                         void* scratch, std::size_t scratch_bytes, Tensor& selected,
+                         Tensor& counts, cudaStream_t stream) {
     if (batch.batch < 1 || batch.width < 1 || batch.batch > INT_MAX / batch.width ||
         max_context < 1 || max_context > kMax || batch.context_bound > max_context) {
         throw std::invalid_argument("FP8 selection: invalid batch or context");
@@ -298,7 +342,7 @@ void qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Te
     for (int start = 0; start < columns;) {
         const int size = std::min(p.group, columns - start);
         CUDA_CHECK(pdl::launch_consumer({dim3(p.shards, size), dim3(kThreads), 0, stream},
-                                        score_shards, in, start, leaves, ids,
+                                        score_shards<Exact>, in, start, leaves, ids,
                                         static_cast<int*>(counts.data)));
         if (partials) {
             CUDA_CHECK(pdl::launch_consumer({dim3(p.partials, size), dim3(kThreads), 0, stream},
@@ -313,6 +357,33 @@ void qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Te
         }
         start += size;
     }
+}
+
+void qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Tensor& keys,
+                          const Tensor& scales, const QsaBatch& batch, std::int32_t max_context,
+                          void* scratch, std::size_t scratch_bytes, Tensor& selected,
+                          Tensor& counts, cudaStream_t stream) {
+    select_index<false>(queries, factors, keys, scales, batch, max_context, scratch, scratch_bytes,
+                        selected, counts, stream);
+}
+
+void lossless_qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Tensor& keys,
+                                   const Tensor& scales, const QsaBatch& batch, std::int32_t max_context,
+                                   void* scratch, std::size_t scratch_bytes, Tensor& selected,
+                                   Tensor& counts, cudaStream_t stream) {
+    select_index<true>(queries, factors, keys, scales, batch, max_context, scratch, scratch_bytes,
+                       selected, counts, stream);
+}
+
+void lossless_qsa_index_mask(const Tensor& selected, const Tensor& counts, Tensor& mask, cudaStream_t stream) {
+    const int words = mask.ne[0], columns = mask.ne[1];
+    if (words < 1 || words > kMax / 32 || columns < 1 || !dense(mask, DType::I32, words, columns) ||
+        !dense(selected, DType::I32, kTop, columns) || !dense(counts, DType::I32, columns)) {
+        throw std::invalid_argument("FP8 selection mask dimensions or alignment");
+    }
+    CUDA_CHECK(pdl::launch_consumer({dim3(columns), dim3(256), 0, stream}, pack_mask,
+                                   static_cast<const int*>(selected.data), static_cast<const int*>(counts.data),
+                                   static_cast<unsigned*>(mask.data), words));
 }
 
 } // namespace infernix::ops

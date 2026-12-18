@@ -232,7 +232,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             const auto pos = positions.slice(0, start, width);
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
-                                      .batch = 1, .width = width},
+                                      .batch = 1, .width = width, .context_bound = start + width},
                            .index_tables = pages, .index_slots = pos, .max_context = plan_.context};
             if (!features.empty() && start <= begin && begin < start + width) {
                 call.readout = plan_.readout.bind(backing_);
