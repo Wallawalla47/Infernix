@@ -31,7 +31,7 @@ COMMON_ARGS = _args(
 
 
 NANO_COMMON_ARGS = _args("--kv-dtype", "int8", "--greedy", "--default-thinking-budget", 5,
-                         "--weights", "default", "--spec", "off", "--no-prefix-reuse")
+                         "--weights", "default", "--spec", "off", "--no-prefix-reuse", "--expert-state", "off")
 
 PROFILE_ARGS: dict[str, tuple[str, ...]] = {
     "nano-text": _args("--max-context", 16384, "--kv-capacity", "auto", "--max-concurrency", 1),

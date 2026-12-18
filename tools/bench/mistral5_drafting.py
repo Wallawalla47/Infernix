@@ -3,6 +3,7 @@
 Run with python -m tools.bench.mistral5_drafting --artifact ... --serve ... --out ...
 A fresh process for each depth. The first pass fills the expert cache,
 then the same requests repeat without prefix reuse. No staging of weights.
+--compare-graphs pairs each depth with eager execution, alternating run order.
 """
 from __future__ import annotations
 
@@ -49,12 +50,14 @@ def generate(model, prompt):
         client.close()
 
 
-def measure(serve, artifact, folder, depth):
-    prefix = folder / f"k{depth}"
+def measure(serve, artifact, folder, depth, *, eager=False):
+    prefix = folder / (f"eager-k{depth}" if eager else f"k{depth}")
     log = prefix.with_suffix(".jsonl")
     options = ["--max-context", "1024", "--kv-capacity", "auto", "--max-concurrency", "1",
                "--kv-dtype", "int8", "--weights", "default", "--no-prefix-reuse", "--greedy",
-               "--default-thinking-budget", "5", "--prefill-chunk", "512"]
+               "--default-thinking-budget", "5", "--prefill-chunk", "512", "--expert-state", "off"]
+    if eager:
+        options.append("--no-cuda-graph")
     options += ["--spec", "mtp", "--draft-tokens", str(depth)] if depth else ["--spec", "off"]
     command = _server_command(serve, artifact, log, options, [])
     rows = []
@@ -72,27 +75,38 @@ def measure(serve, artifact, folder, depth):
                 t["prompt_n"] != result["prompt_tokens"] or
                 not all(math.isfinite(t[k]) and t[k] > 0 for k in ("prompt_ms", "predicted_ms"))):
             raise ValueError(f"invalid timing or prefix reuse at {row['name']}")
+        times = record["timings_seconds"]
+        if not all(math.isfinite(times[k]) and times[k] > 0 for k in ("prefill", "ttft")):
+            raise ValueError("invalid server prefill or first-token duration")
         row.update(ids=ids, finish=result["finish_reason"], accepted=spec["accepted_tokens"],
-                   drafted=spec["drafted_tokens"])
+                   drafted=spec["drafted_tokens"], prefill=times["prefill"], ttft=times["ttft"])
     if bool(depth) != any(r["drafted"] for r in rows):
         raise ValueError("unexpected drafting activity")
     prefix.with_suffix(".json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
     return rows
 
 
-def compare(plain, rows):
+def compare(plain, rows, *, same_depth=False):
     groups = {}
     for baseline, row in zip(plain, rows, strict=True):
         if (row["name"] != baseline["name"] or row["phase"] != baseline["phase"] or
                 row["ids"] != baseline["ids"] or row["finish"] != baseline["finish"] or
                 row["timings"]["prompt_n"] != baseline["timings"]["prompt_n"]):
             raise ValueError(f"unpaired or divergent request {row['phase']} {row['name']}")
+        if same_depth and any(row[k] != baseline[k] for k in ("accepted", "drafted")):
+            raise ValueError(f"acceptance changed at {row['phase']} {row['name']}")
         groups.setdefault(row["phase"], []).append((baseline, row))
     for phase, pairs in groups.items():
         samples = [r for _, r in pairs]
         tokens = sum(len(r["ids"]) - 1 for r in samples)
         ratios = [b["timings"]["predicted_ms"] / r["timings"]["predicted_ms"] for b, r in pairs]
+        ttft = [r["ttft"] / b["ttft"] for b, r in pairs]
+        pp = [b["prefill"] / r["prefill"] for b, r in pairs]
         yield dict(phase=phase, requests=len(samples), intervals=tokens,
+                   ttft_ms=1000 * sum(r["ttft"] for r in samples) / len(samples),
+                   ttft_faster=sum(x < 1 for x in ttft), worst_ttft_ratio=max(ttft),
+                   prefill_tps=sum(r["timings"]["prompt_n"] for r in samples) / sum(r["prefill"] for r in samples),
+                   prefill_faster=sum(x > 1 for x in pp), worst_prefill_ratio=min(pp),
                    decode_tps=tokens * 1000 / sum(r["timings"]["predicted_ms"] for r in samples),
                    prompt_ms=sum(r["timings"]["prompt_ms"] for r in samples) / len(samples),
                    wall=sum(r["wall"] for r in samples),
@@ -104,16 +118,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("artifact", "serve", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--compare-graphs", action="store_true")
+    parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
     args = parser.parse_args()
     folder = args.out.resolve()
     folder.mkdir(parents=True)
-    plain = None
-    for depth in range(4):
-        rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth)
-        if not depth:
-            plain = rows
-        for result in compare(plain, rows):
-            print(f"K{depth}", json.dumps(result), flush=True)
+    plain = {}
+    for depth in range(args.max_depth + 1):
+        arms = {}
+        for eager in ((depth % 2 == 0, depth % 2 != 0) if args.compare_graphs else (False,)):
+            rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth,
+                           eager=eager)
+            arms[eager] = rows
+            if not depth:
+                plain[eager] = rows
+            for result in compare(plain[eager], rows):
+                print("eager" if eager else "graph", f"K{depth}", json.dumps(result), flush=True)
+        if args.compare_graphs:
+            for result in compare(arms[True], arms[False], same_depth=True):
+                print("graph vs eager", f"K{depth}", json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
