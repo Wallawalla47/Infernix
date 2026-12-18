@@ -31,7 +31,13 @@ capacity fits up to one full context per lane. An explicit pool must fit
 at least one full context and cannot exceed that same maximum. At admission
 each request reserves space for its prompt and output budget. Requests
 wait when there is too little room. Use `--plan FILE` to check memory
-before loading the model. Vision is unavailable.
+before loading the model.
+
+For image requests, start with `--vision` and a Nano artifact containing
+Pixtral. The [Nano image limits and placement](cli.md#mistral-5-nano-text-generation)
+apply. The prompt cache includes processed pixel content and placement.
+It skips restore points within an image and in the unkeyed remainder of
+the page where it begins. A hit after an image can skip the entire encode.
 
 Prompt reuse keeps immutable full pages and exact recurrent state in the
 host cache. Set `--host-context-mib` to limit this allocation or use

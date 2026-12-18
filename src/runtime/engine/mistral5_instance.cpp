@@ -133,10 +133,20 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         o.decision_lanes = 0;
         o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
     } else {
-        if (o.enable_vision ||
-            (!mtp && o.speculative.backend != SpeculativeBackend::None) || !o.speculative.draft_model.empty() ||
+        if (o.enable_vision && o.lossless) {
+            throw std::invalid_argument("Mistral 5 --lossless and --reference require text");
+        }
+        if (!o.enable_vision && o.vision_offload == VisionOffload::On) {
+            throw std::invalid_argument("Mistral 5 --vision-offload on needs --vision");
+        }
+        if (o.enable_vision) {
+            if (o.vision_offload == VisionOffload::Auto) { o.vision_offload = VisionOffload::On; }
+            const auto limit = o.vision_max_merged_tokens;
+            o.vision_max_merged_tokens = limit ? std::min(limit, 3025U) : 3025U;
+        }
+        if ((!mtp && o.speculative.backend != SpeculativeBackend::None) || !o.speculative.draft_model.empty() ||
             o.speculative.ngram_draft_tokens) {
-            throw std::invalid_argument("Mistral 5 requires text and plain or bundled MTP generation");
+            throw std::invalid_argument("Mistral 5 requires plain or bundled MTP generation");
         }
         if (mtp) {
             auto& spec = o.speculative;
@@ -190,7 +200,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
     for (auto* path : {&cache.hybrid.persistent_file, &cache.ssd_directory, &o.expert_state_path, &o.route_trace_path}) {
         if (!path->empty()) { *path = std::filesystem::absolute(*path).lexically_normal(); }
     }
-    o.enable_vision = false;
+    if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
     o.fast_paths = false;
     o.embedding_host = true;
@@ -206,7 +216,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
     auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
-                              o.lossless, o.mistral5_reference_experts);
+                              o.lossless, o.mistral5_reference_experts,
+                              o.enable_vision ? std::optional(o.vision_offload) : std::nullopt);
     plan.direct.host_reserve_bytes = o.ram_free_bytes;
     const auto weights = plan.device_bytes();
     WeightConversionSummary conversion;
@@ -271,7 +282,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
     }
     auto layout = m::plan_program(geometry, o, minimum);
-    const auto minimum_bytes = layout.bytes;
+    auto minimum_bytes = layout.bytes;
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
         const auto requested = (o.kv_capacity.explicit_tokens + 63) / 64;
         if (requested != minimum) { layout = m::plan_program(geometry, o, requested); }
@@ -292,7 +303,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     std::uint32_t frames = 0;
     std::uint64_t tables = 0, frame_bytes = 0;
     expert_offload::GrowthLimit limit{};
-    if (layout.generation && shape.layers && layout.bytes < budget) {
+    const auto size_cache = [&] {
+        if (!layout.generation || !shape.layers || layout.bytes >= budget) { return; }
         // Size after the requested KV pool. One uniform-pitch pool with
         // full host mirrors, fixed until shutdown. No dependence on hits.
         const auto bytes = Cache::table_bytes(shape, layout.columns());
@@ -310,7 +322,26 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             frame_bytes = (frames * stride + Cache::kChunkBytes - 1) / Cache::kChunkBytes * Cache::kChunkBytes;
             limit = {sizing.headroom, sizing.reserve};
         }
+    };
+    // Avoid permanently reserving a separate window when it can be
+    // borrowed. With a small cache retain a fixed scratch extension
+    // already priced in the KV fit. This also covers cacheless slices.
+    if (geometry.vision && geometry.vision->offload && shape.layers) {
+        auto alternate = m::plan_program(geometry, o, pages, true);
+        if (alternate.bytes < layout.bytes) {
+            std::swap(layout, alternate);
+            size_cache();
+            const std::vector<std::uint64_t> pitches(shape.layers, stride);
+            if (!frames || !expert_offload::lend_capacity(pitches, 512, frames).lends(layout.vision_required)) {
+                layout = std::move(alternate);
+                frames = 0;
+                tables = frame_bytes = 0;
+            } else {
+                minimum_bytes = m::plan_program(geometry, o, minimum, true).bytes;
+            }
+        }
     }
+    if (!frames) { size_cache(); }
     if (!frames && !o.route_trace_path.empty() && reason.empty()) {
         reason = "Mistral 5 route tracing needs expert frames";
     }
@@ -361,7 +392,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         v.left_bytes = budget > layout.bytes ? budget - layout.bytes - tables - frame_bytes : 0;
         planned->ram.pinned_bytes = pinned + tables + context_bytes;
         if (cache.enabled) { planned->ram.host_context_bytes = context_bytes; }
-        planned->ram.experts_bytes = pinned - 2ULL * geometry.config.vocab_size * geometry.config.hidden;
+        planned->ram.experts_bytes = pinned - geometry.pinned_weights();
         planned->ram.tier = EnginePlanExpertTier::Full;
         plan_ram_totals(*planned, ram + tables + context_bytes);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
@@ -408,7 +439,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
-                       "%.2f GiB pinned (MXFP4 experts and embedding), %s, FP32 logits",
+                       "%.2f GiB pinned, %s, FP32 logits",
                        set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0,
                        o.reference ? (o.kv_cache == KvCacheStorage::Fp8Blocked
                                          ? (bf16_experts ? "reference, BF16 expert inputs and FP8-blocked KV"
@@ -430,7 +461,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     m::Frontend frontend({tokenizer}, {.max_context = o.max_context,
                                       .thinking_budget_message = o.thinking_budget_message,
-                                      .grammar_cache_bytes = o.grammar_cache_bytes});
+                                      .grammar_cache_bytes = o.grammar_cache_bytes,
+                                      .vision = plan.vision ? std::optional(plan.vision->config) : std::nullopt,
+                                      .vision_max_cells = o.vision_max_merged_tokens});
     frontend_phase.complete();
     auto& metadata = out.metadata;
     metadata = base_metadata(summary.model_name, tokenizer->vocab_size(), geometry.config.hidden,
@@ -494,6 +527,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             auto signature = std::string("mistral5-image-1;gdp=3x128x64;index=e4m3-f32;weights=") + set +
                              ";q8=g32-split4;mx=e8m0-sm120;route=" + summary.prefill_signature +
                              ";mtp=successor-v1;artifact=" + artifact_identity;
+            if (o.enable_vision) { signature += ";pixtral=bf16-v1"; }
             const auto restored = out.instance->program->attach_prefix_file(
                 cache.hybrid.persistent_file, hybrid_cache_fingerprint(o, signature, device.props), o.startup_observer);
             summary.prefix_cache = restore_summary(restored);

@@ -489,9 +489,15 @@ void test_library() {
                   strip_unsupported_options(serve_table(), blocked, nano).empty(), "Nano cache options");
             Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights"};
             (void)strip_unsupported_options(serve_table(), saved, nano);
-            check(saved == Args{"--weights", "served", "--spec", "mtp"}, "Nano MTP available, no vision");
+            check(saved == Args{"--weights", "served", "--vision", "--spec", "mtp"} &&
+                  supports_option(serve_table(), nano, "--vision-offload") &&
+                  supports_option(serve_table(), nano, "--vision-max-merged"), "Nano MTP with Pixtral");
+            auto no_vision = nano;
+            no_vision.has_vision = false;
+            (void)strip_unsupported_options(serve_table(), saved, no_vision);
+            check(saved == Args{"--weights", "served", "--spec", "mtp"}, "Nano text-only artifact");
             Args exact = {"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16", "--vision"};
-            (void)strip_unsupported_options(serve_table(), exact, nano);
+            (void)strip_unsupported_options(serve_table(), exact, no_vision);
             check(exact == Args{"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16"},
                   "Nano lossless text options retained");
         }

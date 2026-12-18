@@ -255,7 +255,8 @@ can also use **FP8 blocked** for its unrotated reference KV format.
 default, served or exact set. On the full Nano artifact, the GPU weights
 take about 4.16, 6.70 or 7.81 GiB respectively, before the KV pool,
 workspace, drafter and expert frames. For multiple lanes, select MTP
-explicitly to use it. Vision remains unavailable.
+explicitly to use it. Artifacts with Pixtral expose experimental image
+input under **Vision**. Automatic vision offload keeps the tower in RAM.
 
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes

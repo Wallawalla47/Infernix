@@ -56,7 +56,18 @@ the actual records from the artifact. With a missing or incompatible file,
 the GPU cache starts empty. A run that routed tokens saves updated ranks
 at shutdown and after ten minutes between requests. `--expert-state off`
 disables loading and saving. Nano has no built-in expert ranking yet.
-Vision and adapters remain unavailable.
+Adapters remain unavailable.
+
+For experimental image input, include the Pixtral component at conversion
+and start generation with `--vision`. Each image uses 28×28-pixel cells
+up to 55 per side, plus a break or end token per row. Set
+`--vision-max-merged` to lower the cell budget per image. `--vision-offload auto`
+and `on` keep about 3.11 GiB of additional weights pinned in RAM.
+The encoder shares the text workspace between rounds and can temporarily
+borrow expert frames for larger images. Use `off` to keep these weights
+on the GPU. Image input supports plain and MTP generation. Video,
+offline scoring, `--lossless` and `--reference` take no images on Nano.
+Image-conditioned quality against the reference is still being evaluated.
 
 For arithmetic checks the experimental text route accepts
 `--lossless --kv-dtype bf16 --spec off`. It uses the stored weights

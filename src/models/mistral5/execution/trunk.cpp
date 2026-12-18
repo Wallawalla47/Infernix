@@ -85,8 +85,8 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         return block_reads(w, x, w.shortcut ? shortcut : Tensor{});
     };
     if constexpr (run) {
-        ops::embedding(ids, trunk.embedding, update, stream, call.fault);
-        expand_streams(update, streams, reads(0), stream, trunk.lossless);
+        if (!call.embedded.data) { ops::embedding(ids, trunk.embedding, update, stream, call.fault); }
+        expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);
     }
     std::size_t recurrent = 0, attention = 0, bank = 0;
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
@@ -210,6 +210,11 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
         call.readout.dtype != DType::BF16 || !call.readout.is_contiguous() || call.readout.ne[0] != 3072 ||
         call.readout.ne[1] != static_cast<int>(trunk.layers.size()))) {
         throw std::invalid_argument("invalid Mistral 5 readout");
+    }
+    if (call.embedded.data && (!trunk.vision || batch.batch != 1 || call.records ||
+        call.embedded.dtype != DType::BF16 || !call.embedded.is_contiguous() ||
+        call.embedded.ne[0] != 3072 || call.embedded.ne[1] != n || call.embedded.numel() != 3072LL * n)) {
+        throw std::invalid_argument("invalid Mistral 5 input embeddings");
     }
     if (trunk.backing.geometry_only() || call.recurrent.size() != cfg.blocks_of(Mixer::Gdp) ||
         call.attention.size() != cfg.blocks_of(Mixer::SparseMqa) || call.residency.size() != cfg.ffns_of(Ffn::Moe) ||

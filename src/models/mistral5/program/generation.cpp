@@ -1,9 +1,11 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/embedding.h"
 #include "models/score_logits.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 
@@ -85,8 +87,100 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
             .index_tables = pages, .index_slots = append, .blocked_slots = append, .max_context = plan_.context};
 }
 
+Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
+    auto& l = lane(s);
+    if (!l.media || l.processed >= l.prompt) { return {}; }
+    Tensor result;
+    const auto stream = device_.stream;
+    const int first = static_cast<int>(l.processed), end = first + ids.ne[0];
+    for (const auto& item : l.media->images) {
+        const int begin = static_cast<int>(item.first_token);
+        if (begin >= end) { break; }
+        if (begin + static_cast<int>(item.tokens) <= first) { continue; }
+        const auto& grid = item.image.grid;
+        const int pitch = grid.cols + 1;
+        const int limit = std::min(end - begin, grid.rows * pitch);
+        int at = std::max(0, first - begin);
+        if (at % pitch == grid.cols) { ++at; }
+        if (at >= limit) {
+            if (end >= begin + static_cast<int>(item.tokens)) { l.projected = nullptr; }
+            continue;
+        }
+        if (!result.data) {
+            // Keep the base embeddings of all text, row breaks and
+            // image ends. Only cell positions receive a projection.
+            result = plan_.embeddings.bind(backing_).slice(1, 0, ids.ne[0]);
+            ops::embedding(ids, model_.embedding, result, stream);
+        }
+        auto cells = plan_.image_cells.bind(backing_).slice(2, static_cast<int>(s.lane), 1)
+                         .slice(1, 0, static_cast<int>(grid.cells()));
+        if (l.projected != &item) {
+            using Cache = runtime::expert_offload::ExpertResidency;
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
+            auto& timing = l.timings;
+            const auto& tower = *model_.vision;
+            const auto need = vision_workspace_bytes(tower, static_cast<int>(grid.cells()));
+            Cache::LeaseHold hold;
+            auto window = plan_.vision_window.bind(backing_);
+            if (need > window.bytes) {
+                if (!cache_) { throw std::logic_error("missing Pixtral window"); }
+                const auto evicted = cache_->stats().lend_evictions;
+                const std::array writers{device_.transfer_stream};
+                hold = Cache::LeaseHold(*cache_, cache_->lend(need, stream, writers), stream);
+                window = hold.get().memory;
+                if (window.bytes < need) { throw std::logic_error("short Pixtral frame loan"); }
+                timing.vision_offload_evicted_bytes += (cache_->stats().lend_evictions - evicted) * cache_->frame_bytes();
+                timing.vision_offload_evict_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+            }
+            WorkspaceArena scratch(window);
+            try {
+                vision_forward(tower, model_.vision_rope, item.image, cells, scratch, *vision_events_, device_);
+                sync(); // image completion and measured encode duration
+            } catch (...) {
+                // A layer upload may not have reached its compute
+                // join yet. Retire both users before releasing frames.
+                (void)cudaStreamSynchronize(device_.transfer_stream);
+                (void)cudaStreamSynchronize(stream);
+                throw;
+            }
+            const auto complete = Clock::now();
+            if (hold.get().valid()) {
+                hold.give_back();
+                timing.vision_offload_restore_seconds += std::chrono::duration<double>(Clock::now() - complete).count();
+            }
+            const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+            timing.vision_seconds += elapsed;
+            if (tower.offload) {
+                timing.vision_offload_staged_bytes += tower.bytes;
+                timing.vision_offload_window_seconds += elapsed;
+            }
+            vision_peak_ = std::max(vision_peak_, scratch.peak_used());
+            l.projected = &item;
+            std::size_t active = 0;
+            for (const auto& row : lanes_) {
+                if (row.active && row.projected) { active += row.projected->image.grid.cells() * result.nb[1]; }
+            }
+            image_peak_ = std::max(image_peak_, active);
+        }
+        // At most two partial rows around one pitched transfer.
+        const auto bytes = result.nb[1];
+        while (at < limit) {
+            const int col = at % pitch, row = at / pitch;
+            const int width = std::min(grid.cols - col, limit - at);
+            const int rows = col ? 1 : std::max(1, (limit - at + 1) / pitch);
+            CUDA_CHECK(cudaMemcpy2DAsync(result.slice(1, begin + at - first, 1).data, pitch * bytes,
+                                         cells.slice(1, row * grid.cols + col, 1).data, grid.cols * bytes,
+                                         width * bytes, rows, cudaMemcpyDeviceToDevice, stream));
+            at += rows * pitch - col;
+        }
+        if (end >= begin + static_cast<int>(item.tokens)) { l.projected = nullptr; }
+    }
+    return result;
+}
+
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                           bool decode, bool head, int landing_slots) {
+                           bool decode, bool head, int landing_slots, Tensor embedded) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -106,6 +200,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         call.route_stride = cache_->route_stride();
     }
     call.sparse = sparse;
+    call.embedded = embedded;
     GdnReplayRecords records;
     if (verify) {
         records = records_.narrowed(width, plan_.lanes);
@@ -157,6 +252,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     } else if (!verify) {
         upload_pinned(ids.data, input.data(), ids.bytes(), stream);
     }
+    const Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (decode && !graphs_.empty()) {
         if (batch == 1 && !verify) {
@@ -167,10 +263,11 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
         graph(batch, width, sparse.batch.context_bound).launch(stream);
     } else {
-        forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0);
+        forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
+                     embedded);
     }
     if (plan_.drafts && !verify) {
-        for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width); }
+        for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }
     if (cache_) {
         // The compute stream has joined the expert stream at every merge.

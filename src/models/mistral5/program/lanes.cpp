@@ -30,21 +30,13 @@ Lane& Program::lane(SequenceHandle s) {
 
 RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {
     auto data = std::move(prompt).take();
-    if (!plan_.generation || !data || !data->images.empty() || data->token_ids.empty() ||
+    if (!plan_.generation || !data || (!model_.vision && !data->images.empty()) || data->token_ids.empty() ||
         data->token_ids.size() > static_cast<std::size_t>(plan_.context)) {
-        throw std::invalid_argument("Mistral 5 generation needs a nonempty text prompt within context");
+        throw std::invalid_argument("Mistral 5 needs a nonempty prompt within context and --vision for images");
     }
     const auto n = static_cast<std::uint32_t>(data->token_ids.size());
     if (prefix_ && data->reusable && options.allow_prefix_reuse && plan_.drafts) {
-        // Draft row t consumes embed(token[t+1]). The last row of a
-        // shared full block therefore depends on the successor, too.
-        auto& extras = data->block_extras;
-        extras.assign(n / pc::kBlockTokens, 0);
-        for (std::size_t block = 0; block < extras.size(); ++block) {
-            const auto next = (block + 1) * pc::kBlockTokens;
-            if (next < n) { extras[block] = static_cast<std::uint64_t>(data->token_ids[next]) + 1; }
-        }
-        data->block_hashes = pc::block_lookup_hashes(data->token_ids, extras);
+        data->include_draft_successors();
     }
     const auto capacity = plan_.context - n + 1;
     const auto budget = std::min(capacity, options.requested_output_tokens);
@@ -124,6 +116,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     Lane next;
     if (resume) {
         next = std::move(resume->saved);
+        next.projected = nullptr;
         next.replay_end = std::max(next.processed, next.replay_end);
         next.processed = 0;
     } else {
@@ -131,6 +124,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.cache_at_admission = cache_stats_;
         next.options = base.options;
         next.tokens = base.prompt->token_ids;
+        if (!base.prompt->images.empty()) { next.media = base.prompt; }
         next.tokens.reserve(next.prompt + base.limits.effective_output_tokens);
         next.draws.reserve(next.options.constraint.steps.size());
         if (plan_.drafts) {
@@ -149,14 +143,17 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         auto& p = next.prefix;
         p.identity = base.prompt;
         p.path.reserve(next.prompt / pc::kBlockTokens);
-        p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {}, {}, prefix_->taps());
+        p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {},
+                               base.prompt->media_exclusions, prefix_->taps());
         // A full-page MTP snapshot at F would share an unwritten
         // draft position F-1. Leave that last page private instead.
         if (plan_.drafts) {
             for (auto& tap : p.taps) {
                 if (tap.position % pc::kBlockTokens == 0) { --tap.position; }
             }
-            std::erase_if(p.taps, [&](const auto& tap) { return tap.position <= source.reused_tokens; });
+            std::erase_if(p.taps, [&](const auto& tap) {
+                return tap.position <= source.reused_tokens || !p.identity->can_restore(tap.position);
+            });
             const auto last = std::unique(p.taps.begin(), p.taps.end(), [](const auto& a, const auto& b) {
                 return a.position == b.position;
             });
@@ -509,7 +506,7 @@ MemoryUsage Program::memory_usage() const noexcept {
         usage.host.staging = cache_->pinned_bytes();
         usage.device.staging += cache_->pinned_bytes();
     }
-    usage.host.weights = std::uint64_t(model_.embedding.n) * model_.embedding.k * 2;
+    usage.host.weights = model_.pinned_weights();
     usage.host.experts = model_.backing.stats().pinned_bytes - usage.host.weights;
     usage.host.expert_records = sources_.size() * 512;
     if (prefix_) {

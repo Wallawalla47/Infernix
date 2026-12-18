@@ -466,23 +466,47 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (!data->images.empty()) {
         // An image's tokens are its grid's alone: each block carries the key of the images begun before its end.
         namespace pc = runtime::prefix_cache;
-        std::vector<std::uint64_t> through;
-        for (const PromptImage& image : data->images) {
+        std::uint64_t through = 0;
+        for (auto& image : data->images) {
             check_control(&control, "prefix preparation");
-            through.push_back(image_prefix_key(through.empty() ? 0 : through.back(), image));
+            image.cumulative_key = through = image_prefix_key(through, image);
+            data->media_exclusions.push_back(pc::media_exclusion(image.first_token, image.first_token + image.tokens));
         }
         data->block_extras.resize(data->token_ids.size() / pc::kBlockTokens);
         std::size_t next = 0;
         for (std::size_t block = 0; block < data->block_extras.size(); ++block) {
             const std::uint64_t end = static_cast<std::uint64_t>(block + 1) * pc::kBlockTokens;
             while (next < data->images.size() && data->images[next].first_token < end) { ++next; }
-            data->block_extras[block] = next == 0 ? 0 : through[next - 1];
+            data->block_extras[block] = next == 0 ? 0 : data->images[next - 1].cumulative_key;
         }
     }
     data->block_hashes = runtime::prefix_cache::block_lookup_hashes(data->token_ids, data->block_extras);
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(tokenized - start).count();
     return PreparedPrompt(std::move(data));
+}
+
+bool PreparedPromptData::can_restore(std::uint32_t frontier) const noexcept {
+    for (const auto& span : media_exclusions) {
+        if (frontier <= span.begin) { break; }
+        if (frontier < span.end) { return false; }
+    }
+    return true;
+}
+
+void PreparedPromptData::include_draft_successors() {
+    // Draft KV at t consumes the embedding at t+1. At a page
+    // boundary this can be the first projected cell of a new image.
+    block_extras.resize(token_ids.size() / runtime::prefix_cache::kBlockTokens);
+    std::size_t image = 0;
+    for (std::size_t block = 0; block < block_extras.size(); ++block) {
+        const auto next = (block + 1) * runtime::prefix_cache::kBlockTokens;
+        if (next == token_ids.size()) { break; }
+        while (image < images.size() && images[image].first_token <= next) { ++image; }
+        const auto successor = static_cast<std::uint64_t>(token_ids[next]) + 1;
+        block_extras[block] = image ? mix64(images[image - 1].cumulative_key, successor) : successor;
+    }
+    block_hashes = runtime::prefix_cache::block_lookup_hashes(token_ids, block_extras);
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {

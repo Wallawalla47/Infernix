@@ -25,7 +25,8 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 
 } // namespace
 
-ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options, std::uint32_t physical_pages) {
+ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options, std::uint32_t physical_pages,
+                           bool borrow_frames) {
     ProgramLayout plan;
     plan.context = static_cast<int>(options.max_context);
     plan.chunk = static_cast<int>(options.prefill_chunk);
@@ -50,12 +51,25 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
     auto main = scratch.main;
+    if (trunk.vision) {
+        // One prefill runs at a time, but a chunk can end inside
+        // an image on every lane. Keep only that image per lane.
+        const int cells = static_cast<int>(std::min({3025U, options.vision_max_merged_tokens, options.max_context}));
+        plan.vision_required = vision_workspace_bytes(*trunk.vision, cells);
+        if (!borrow_frames && plan.vision_required > scratch.experts) {
+            main = std::max(main, plan.vision_required - scratch.experts);
+        }
+        plan.image_cells = b.add_tensor(DType::BF16, {kWidth, cells, plan.lanes}, 256, "image cells");
+    }
     if (trunk.draft) {
         main = std::max({main, mtp_history_workspace_bytes(trunk.draft->stem, columns),
                          draft_workspace_bytes(*trunk.draft, plan.lanes, plan.context)});
     }
     plan.main = b.add(main, 256, "main workspace");
     plan.experts = b.add(scratch.experts, 256, "expert workspace");
+    if (trunk.vision) {
+        plan.vision_window = {plan.main.offset, plan.experts.offset + plan.experts.bytes - plan.main.offset, 256};
+    }
     plan.staging_slots = std::min(32, 10 * columns);
     plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
                          plan.staging_slots, 256, "MXFP4 staging");
@@ -80,13 +94,15 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
         auto sample = ops::sampling_workspace_capacity_bytes(vocab, 1, lanes);
+        if (trunk.draft || trunk.vision) {
+            plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "input embeddings");
+        }
         if (trunk.draft) {
             // Only the active rows and the current depth are packed,
             // without padding to the configured depth.
             plan.draft_ids = b.add_tensor(DType::I32, {plan.drafts * lanes}, 256, "proposal IDs");
             plan.carry = b.add_tensor(DType::BF16, {kWidth, lanes}, 256, "last verified trunk hidden");
             plan.previous = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "history predecessor rows");
-            plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "successor embeddings");
             plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2 * lanes}, 256, "proposal features");
             plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
             plan.acceptance = b.add_tensor(DType::I32, {5 * lanes}, 256, "extent, length, anchor, licensed, accepted");
@@ -117,6 +133,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     : model_(trunk), plan_(std::move(plan)), device_(device), arena_(plan_.bytes),
       backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
       ready_(device), done_(device) {
+    if (trunk.vision) { vision_events_.emplace(device); }
     std::vector<int> sequence(std::max(plan_.context, plan_.lanes * plan_.pages_per_lane));
     std::iota(sequence.begin(), sequence.end(), 0);
     arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
@@ -168,20 +185,35 @@ MemorySummary Program::memory_summary() const {
     m.sequence = {plan_.state.bytes, plan_.state.bytes, plan_.state.bytes};
     const auto workspace = plan_.bytes - plan_.state.bytes;
     const auto fixed = workspace - plan_.main.bytes - plan_.experts.bytes;
-    m.workspace_logical_peak_bytes = fixed + main_.peak_used() + expert_.peak_used();
+    m.workspace_logical_peak_bytes = fixed + std::max(main_.peak_used() + expert_.peak_used(),
+                                                       std::min(vision_peak_, plan_.vision_window.bytes));
+    if (model_.vision) {
+        const auto& handoff = plan_.image_cells.region;
+        std::size_t active = 0;
+        for (const auto& l : lanes_) {
+            if (l.active && l.projected) { active += l.projected->image.grid.cells() * kWidth * 2; }
+        }
+        m.vision_workspace = VisionWorkspaceMemorySummary{
+            .aggregate_prompt_tokens = static_cast<std::uint32_t>(plan_.context),
+            .max_item_tokens = static_cast<std::uint32_t>(plan_.image_cells.shape[1]),
+            .general_capacity_bytes = std::max(plan_.vision_required, plan_.vision_window.bytes),
+            .encode_peak_bytes = vision_peak_, .handoff_offset_bytes = handoff.offset,
+            .handoff_capacity_bytes = handoff.bytes, .handoff_active_bytes = active,
+            .handoff_peak_bytes = image_peak_};
+    }
     m.workspace = {workspace, fixed, m.workspace_logical_peak_bytes};
     if (cache_) {
         m.expert_cache = ExpertCacheMemorySummary{
             .frames = cache_->frames(), .startup_frames = cache_->frames(),
             .routed_experts = sources_.size() * 512, .frame_bytes = cache_->frame_bytes(),
             .staging_bytes = plan_.staging.bytes + cache_->pinned_bytes(),
-            .host_ram_bytes = model_.backing.stats().pinned_bytes -
-                              std::uint64_t(model_.embedding.n) * model_.embedding.k * 2};
+            .host_ram_bytes = model_.backing.stats().pinned_bytes - model_.pinned_weights()};
     }
     return m;
 }
 
 void Program::reset_memory_peaks() noexcept {
+    vision_peak_ = image_peak_ = 0;
     main_.reset_peak();
     expert_.reset_peak();
 }

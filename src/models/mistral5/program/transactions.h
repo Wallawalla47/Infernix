@@ -52,6 +52,8 @@ struct LanePrefix {
 
 struct Lane {
     LanePrefix prefix;
+    std::shared_ptr<const PreparedPromptData> media;
+    const PromptImage* projected = nullptr; // valid only in this lane's current binding
     DeviceKVPageReservation permit;
     std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;

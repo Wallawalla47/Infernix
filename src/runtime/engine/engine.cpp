@@ -292,6 +292,10 @@ std::vector<PromptMediaItem> PreparedPrompt::media_items() const {
             items.push_back({.first_token = data.images[i].first_token,
                              .content     = i < data.image_prefix_keys.size() ? data.image_prefix_keys[i] : 0});
         }
+    } else if (const auto* nano = std::get_if<models::mistral5::PreparedPrompt>(&impl_->value); nano && *nano) {
+        for (const auto& item : nano->data().images) {
+            items.push_back({.first_token = item.first_token, .content = item.cumulative_key});
+        }
     }
     return items;
 }

@@ -25,6 +25,12 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
     auto cache = std::make_unique<runtime::expert_offload::ExpertResidency>(
         shape, std::move(banks), stride, plan_.columns(), device_.device);
     const auto grown = cache->resize(frames, device_.stream, vram, limit);
+    // A failed growth may still leave the pinned miss path usable
+    // for text. Do not advertise a vision budget we can no longer lend.
+    if (plan_.vision_required > plan_.vision_window.bytes &&
+        (!grown.frames || cache->lend_capacity_bytes() < plan_.vision_required)) {
+        throw std::runtime_error("Mistral 5 expert pool cannot lend the planned Pixtral workspace");
+    }
     if (!grown.frames) { return; } // the pinned bank still serves every miss
     const auto slots = runtime::expert_offload::ExpertResidency::landing_stride(shape);
     for (std::uint32_t i = 0; i < shape.layers; ++i) {

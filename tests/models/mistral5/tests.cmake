@@ -94,6 +94,11 @@ infernix_add_test(infernix_mistral5_vision_real_test GPU
   LIBRARIES infernix_model_runtime infernix::json)
 set_tests_properties(infernix_mistral5_vision_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300)
 
+infernix_add_test(infernix_mistral5_multimodal_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_multimodal_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
+set_tests_properties(infernix_mistral5_multimodal_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 360)
+
 infernix_add_test(infernix_mistral5_engine_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
   LIBRARIES infernix_engine infernix::json)

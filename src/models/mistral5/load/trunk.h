@@ -5,6 +5,7 @@
 #include "models/mistral5/load/latent.h"
 #include "models/mistral5/load/mtp.h"
 #include "models/mistral5/load/sparse_mqa.h"
+#include "models/mistral5/load/vision.h"
 #include "models/mistral5/load/wide.h"
 
 #include <variant>
@@ -31,6 +32,7 @@ struct TrunkPlan {
     artifact::ObjectHandle head;
     WideReadBinding readout;
     std::optional<DraftBinding> draft;
+    std::optional<VisionBinding> vision;
     std::uint64_t draft_weight_bytes = 0;
 
     [[nodiscard]] std::size_t constant_bytes() const;
@@ -60,13 +62,20 @@ struct TextTrunk {
     Weight embedding, head;
     WideRead readout;
     std::optional<DraftBlock> draft;
+    std::optional<VisionTower> vision;
+    Tensor vision_rope;
     std::uint64_t draft_weight_bytes = 0;
     const std::uint16_t* expert_activation = nullptr;
+
+    [[nodiscard]] std::uint64_t pinned_weights() const {
+        return std::uint64_t(embedding.n) * embedding.k * 2 + (vision && vision->offload ? vision->bytes : 0);
+    }
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false,
                                    bool lossless = false,
-                                   std::optional<Mistral5ReferenceExperts> reference = {});
+                                   std::optional<Mistral5ReferenceExperts> reference = {},
+                                   std::optional<VisionOffload> vision = {});
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

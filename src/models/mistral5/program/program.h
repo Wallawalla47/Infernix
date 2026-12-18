@@ -3,6 +3,7 @@
 #include "core/decode_graph.h"
 
 #include "models/mistral5/execution/trunk.h"
+#include "models/mistral5/execution/vision.h"
 #include "models/mistral5/program/transactions.h"
 #include "models/mistral5/program/state.h"
 #include "runtime/expert_offload/expert_residency.h"
@@ -31,11 +32,14 @@ inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, 
 struct ProgramLayout {
     StateLayout state;
     LayoutRegion main, experts, staging;
+    LayoutRegion vision_window; // aliases main + expert scratch between rounds
+    std::size_t vision_required = 0;
     TensorRegion ids, positions, pages, missing, hidden, logits, readout, invalid;
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     LayoutRegion sample;
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
+    TensorRegion image_cells;
     GdnReplayRecordLayout replay;
     int drafts = 0;
     int lanes = 1, pages_per_lane = 0;
@@ -47,7 +51,7 @@ struct ProgramLayout {
 };
 
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
-                                         std::uint32_t physical_pages);
+                                         std::uint32_t physical_pages, bool borrow_frames = false);
 
 // One Program per Engine. Scoring and generation share native forward storage.
 class Program {
@@ -140,12 +144,13 @@ private:
     bool make_room(std::uint32_t pages);
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                      bool decode, bool head, int landing_slots);
+                      bool decode, bool head, int landing_slots, Tensor embedded = {});
+    Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound);
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
     void propose(const SparseMqaCall& target);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
-    void record_history(SequenceHandle s, int offset, int width, bool first_ready = false);
+    void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
     PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
@@ -168,7 +173,9 @@ private:
     DeviceBuffer arena_;
     DeviceSpan backing_;
     WorkspaceArena main_, expert_;
+    std::size_t vision_peak_ = 0, image_peak_ = 0;
     CudaCompletionEvent ready_, done_;
+    std::optional<VisionEvents> vision_events_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
     GdnReplayRecords records_;

@@ -57,6 +57,7 @@ struct PromptImage {
     std::uint32_t first_token = 0;
     std::uint32_t tokens      = 0;
     ProcessedImage image;
+    std::uint64_t cumulative_key = 0;
 };
 
 // The model setting of a request's thinking options (owner decision 2026-12-18): reasoning_effort minimal and low ->
@@ -86,6 +87,9 @@ struct PreparedPromptData {
     // Message starts, the leading system block's last message and end, the model settings' start (they differ between
     // requests that share the system prompt and tools), and a continued message's start (tap_planner.h).
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
+    std::vector<runtime::prefix_cache::TapExclusion> media_exclusions;
+    [[nodiscard]] bool can_restore(std::uint32_t frontier) const noexcept;
+    void include_draft_successors();
     bool reusable = true; // false: neither reuses nor publishes cached state (prepare_tokens without identity)
     // The prompt ends inside an open [THINK] (a continued final message holding reasoning alone): the turn starts in
     // reasoning.

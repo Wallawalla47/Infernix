@@ -98,7 +98,9 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     auto match = lookup();
     if (prefix_->await_extended_capture(match.path, tokens)) { match = lookup(); }
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
-    std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
+    std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
+        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier);
+    });
     if (match.candidates.empty()) { return {root}; }
     const auto chosen = index.choose(match, base.limits.prompt_tokens).candidate;
     if (!chosen) { return {root}; }
@@ -133,7 +135,9 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
         const auto& p = *base->prompt;
         const auto n = base->limits.prompt_tokens;
         auto match = index.match(p.token_ids, p.block_hashes, p.block_extras, n);
-        std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
+        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
+            return c.filling_blocks != 0 || !p.can_restore(c.frontier);
+        });
         if (const auto chosen = index.choose(match, n).candidate) {
             holds[count++] = match.candidates[*chosen].snapshot;
         }

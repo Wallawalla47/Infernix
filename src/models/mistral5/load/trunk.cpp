@@ -1,6 +1,7 @@
 #include "models/mistral5/load/trunk.h"
 
 #include "artifact/views.h"
+#include "infernix/ops/vision_rope.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 
 #include <chrono>
@@ -31,7 +32,8 @@ artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block,
 } // namespace
 
 std::size_t TrunkPlan::constant_bytes() const {
-    return constants.size() * sizeof(GdpConstants) + kReluWords * sizeof(std::uint16_t);
+    return constants.size() * sizeof(GdpConstants) + kReluWords * sizeof(std::uint16_t) +
+           (vision ? sizeof(ops::VisionRopeTable) : 0);
 }
 
 std::size_t TrunkPlan::device_bytes() const {
@@ -39,7 +41,7 @@ std::size_t TrunkPlan::device_bytes() const {
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, bool lossless,
-                     std::optional<Mistral5ReferenceExperts> reference) {
+                     std::optional<Mistral5ReferenceExperts> reference, std::optional<VisionOffload> vision) {
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
     if ((lossless && ((!reference && set != WeightSet::Exact) || draft)) || (reference && !lossless)) {
         throw std::invalid_argument("invalid Mistral 5 exact arithmetic configuration");
@@ -87,6 +89,10 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
         }
         plan.draft = bind_draft(binder, plan.converted, cfg);
     }
+    if (vision) {
+        if (lossless) { throw std::invalid_argument("Mistral 5 exact arithmetic takes text only"); }
+        plan.vision = bind_vision(binder, cfg, *vision != VisionOffload::Off);
+    }
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
@@ -128,6 +134,15 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     }
     auto* base = device ? static_cast<std::byte*>(trunk.constants.p) : trunk.reservation->data();
     trunk.expert_activation = reinterpret_cast<const std::uint16_t*>(base + constants_size);
+    if (plan.vision) {
+        const auto offset = constants_size + kReluWords * sizeof(std::uint16_t);
+        trunk.vision = load_vision(*plan.vision, trunk.backing);
+        trunk.vision_rope = Tensor(base + offset, DType::FP32, {2, 64, ops::kVisionRopeExtent});
+        if (device) {
+            const auto freqs = ops::prepare_vision_rope();
+            trunk.constants.copy_from_host(freqs.data(), sizeof(freqs), offset);
+        }
+    }
     trunk.embedding = device_native_weight(artifact::bind_view(plan.embedding, trunk.backing));
     trunk.head = projection_weight(plan.head, trunk.backing, trunk.converted);
     trunk.readout = wide_read(plan.readout, trunk.backing);

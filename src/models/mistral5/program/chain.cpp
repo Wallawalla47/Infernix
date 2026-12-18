@@ -29,7 +29,7 @@ SparseMqaCall Program::draft_call(std::span<const SequenceHandle> rows, int shif
 // Input t supplies the successor embedding of hidden[t-1]. At a
 // committed frontier N, draft rows [0,N-1) are valid and carry contains
 // hidden[N-1]. Later provisional rows are overwritten before any use.
-void Program::record_history(SequenceHandle s, int offset, int width, bool first_ready) {
+void Program::record_history(SequenceHandle s, int offset, int width, bool first_ready, Tensor embedded) {
     const int start = static_cast<int>(lane(s).processed);
     const auto stream = device_.stream;
     auto carry = plan_.carry.bind(backing_).slice(1, static_cast<int>(s.lane), 1);
@@ -49,8 +49,8 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
             }
         }
         const auto ids = plan_.ids.bind(backing_).slice(0, offset + skip, n);
-        auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, n);
-        ops::embedding(ids, model_.embedding, embedding, stream);
+        auto embedding = embedded.data ? embedded.slice(1, skip, n) : plan_.embeddings.bind(backing_).slice(1, 0, n);
+        if (!embedded.data) { ops::embedding(ids, model_.embedding, embedding, stream); }
         mtp_history(model_.draft->stem, embedding, previous, *state_.draft, draft_call({&s, 1}, skip - 1, n),
                     main_, stream);
     }

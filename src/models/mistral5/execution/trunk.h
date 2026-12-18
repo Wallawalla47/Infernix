@@ -28,6 +28,7 @@ struct TrunkCall {
     std::int32_t* route_log = nullptr;
     std::size_t route_stride = 0;
     SparseMqaCall sparse;
+    Tensor embedded; // optional BF16 [3072,T] for mixed text and image prefill
     Tensor source_slots, destination_slots;
     const GdnReplayRecords* records = nullptr; // verification, source slots only
     // Optional BF16 [3072,layers] next-mixer features (last: final
