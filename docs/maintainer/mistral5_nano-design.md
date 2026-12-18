@@ -975,7 +975,7 @@ the code before it the cases fail (an unregistered profile).
   [sources.cmake](../../src/ops/wide_residual/sources.cmake), [src/ops/CMakeLists.txt](../../src/ops/CMakeLists.txt),
   [test_wide_residual.cpp](../../tests/ops/test_wide_residual.cpp) and [tests/ops/tests.cmake](../../tests/ops/tests.cmake).
   The model owns coefficient folding and the Program owns the streams, outputs and cross-stream join.
-  **Device verification is pending.** The check record below covers this commit on the shared Windows
+  **Device tests passed after the write fix in `c00df8c7e`.** The original check record covers the shared Windows
   RTX 5090 machine, MSVC Release, CUDA 13.4, `sm_120a`, Python 3.11.
 - **Call sequence.** Give `wide_residual_expand` the BF16 embedding on device and a contiguous
   `[9216, T]` BF16 destination (feature `s*3072+d`). This initializes all three streams and emits the first
@@ -1048,17 +1048,81 @@ the code before it the cases fail (an unregistered profile).
     the selected paths. An inline PowerShell scan using `Get-Content docs/maintainer/mistral5_nano-design.md`
     checked relative links, heading anchors and table widths. All 39 local links resolved and the
     tables passed.
-  - **Pending GPU check.** Under the GPU lock, run
+  - **Repeat the GPU check.** Under the GPU lock, run
     `.\build-windows\tests\Release\infernix_ops_elementwise_test.exe wide_residual`.
     Require `OK wide_residual CUDA` and exit 0. Exit 77 means skipped. The test covers T = 1, 16
     and 226, exact stream words on the fixtures, an FP64 norm oracle, output guards, captured
     replay at 16 and a bitwise 97 + 129 split at 226.
 
-  **Open.** Another timed run held the 5090 during implementation. Device numerics, replay, width
-  independence and timings remain unchecked. Model wiring, optional Q8 output and the `--lossless`
+  **Open.** Claude's device review above covers the corrected Op, replay and the width split.
+  Timings, model wiring, optional Q8 output and the `--lossless`
   exact-sum extension of `lossless_hc_*` remain separate work.
 
 ### 9.5 Per-token sparse indexer (D8)
+
+- **Built (2026-12-18, Codex)** — WS2 FP8 index preparation, commit `cabba8e9e`. Source and
+  tests are committed. **Device tests passed in Claude's 06:41 review (§9.4, `5b832bb38`).** Files include the
+  [Op contract](../../include/infernix/ops/qsa_index_fp8.h), [four CUDA variants](../../src/ops/qsa/qsa_index_fp8.cu),
+  [Op registration](../../src/ops/qsa/sources.cmake), [oracle suite](../../tests/ops/test_qsa_index_fp8.cpp)
+  and [CTest registration](../../tests/ops/tests.cmake).
+  - **Query.** After the 3,072-wide input LayerNorm and `wq_b`, call `qsa_index_query_fp8` with
+    BF16 `[128,4,T]`. Each warp writes one E4M3FN head. A null weight operand returns four raw
+    FP32 scales per token. Passing the BF16 weight projection returns the signed factors
+    `RN32(RN32(w_h · q_scale) · RN32(1/√512))` instead. Apply the factor to the ReLU of the
+    complete unscaled head dot. The selector still needs to apply the key scale.
+  - **Key.** `qsa_index_key_fp8` accepts either normalized BF16 `[128,T]` or the raw projection
+    and affine LayerNorm operands. The latter rounds to BF16 after the affine transform and
+    before finding the maximum. Both key and weight inputs allow slices of the merged `[132,T]`
+    projection. Supply distinct physical token slots from the Program, negative for inactive
+    columns. The two planes consume 128 code bytes and four scale bytes per slot on 64-token
+    pages. The kernels use no workspace and do not mutate the existing pooled QSA path.
+  - **Scale rule.** Neither trunk nor MTP in the checkpoint specifies a floor. The fork's
+    `transformers_utils/configs/mistral.py` sets both to zero, overriding the indexer class's
+    `1e-10` defaults. An all-zero row has scale zero. Otherwise use the smallest normal FP32
+    power of two that covers the peak at 448. This includes the minimum normal scale when
+    `amax / 448` is subnormal. At the exact 448 boundary, keep the current exponent.
+  - **Checks run on the shared Windows RTX 5090 machine, CPU only.** Inline Python 3.11 probes
+    (`& ../../.local/venv311-cuda/Scripts/python.exe -`, standard library) read the explicit
+    `NemoChonk-Nano-95B-A7B-Preview/params.json` trunk and MTP settings. For all 32,640 finite
+    BF16 magnitudes, the proposed exponent rule matched both the coverage bound and the
+    reference `(bits32(amax/448) + 0x7fffff) & 0x7f800000`. The E4M3 lattice oracle matched
+    an independent search over 127 values for 17,377 BF16 magnitudes through 448 and all
+    126 midpoints. Review caught a zero-case error in the test oracle (magnitude 40 for zero)
+    before this check. It now handles both signed zeros explicitly. All tested slot maps had
+    unique active addresses.
+  - **CPU mutations.** Replacing the fraction test `> 96` by `>= 96` changed 246 scales,
+    a `1e-10` floor changed 11,873 and truncating the exponent changed 7,626. Omitting the
+    BF16 cast after key normalization changed 126 quantized values across the 40 distinct
+    fixture rows. A preliminary ±2⁻²⁰ absolute probe straddled BF16 thresholds in two rows.
+    Varying FP32 reciprocal square root by up to two ULPs in either direction instead changed
+    zero BF16 words on these dyadic inputs. These checks exercised formulas only. No CUDA
+    mutation was compiled.
+  - **Source checks passed.** `clang-format --dry-run -Werror include/infernix/ops/qsa_index_fp8.h src/ops/qsa/qsa_index_fp8.cu tests/ops/test_qsa_index_fp8.cpp`,
+    `git diff --check` and `git diff --cached --check` on the selected paths. The inline PowerShell
+    link, anchor and table scan of `docs/maintainer/mistral5_nano-design.md` passed.
+  - **Device checks.** The initial Codex attempt stopped when the shared lock returned during
+    observation. Claude subsequently built and ran the test and PDL check on the RTX 5090,
+    CUDA 13, MSVC Release (`.local/nemochonk/scripts/verify_codex_window.ps1`). Both passed.
+    The device test caught the `>= 96` mutant. Follow `E:\Infernix\.local\nemochonk\codex-gpu-protocol.md`
+    before running the following from the worktree root. Require exit 0 and `OK qsa_index_fp8 CUDA`.
+    Exit 77 means skipped.
+
+    ```powershell
+    $env:VIRTUAL_ENV = (Resolve-Path ../../.local/venv311-cuda).Path
+    $env:Path = "$env:VIRTUAL_ENV\Scripts;$env:Path"
+    .\build_native_target.bat infernix_ops_attention_test
+    $obj = 'build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release/qsa/qsa_index_fp8.cu.obj'
+    $dump = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check $obj --cuobjdump $dump
+    & $dump --dump-resource-usage $obj
+    .\build-windows\tests\Release\infernix_ops_attention_test.exe qsa_index_fp8
+    ```
+
+    The test compares exact codes and FP32 bits, post-affine BF16 values through their encoded
+    outputs, input preservation and untouched cache slots. Query T = 1, 16 and 8,160 includes
+    all finite peaks and graph replay at 16. Key T = 1, 3, 4, 5, 16 and 129 includes changed
+    graph slot maps across pages. Performance, R1 parity, lossless qualification,
+    Program wiring, scoring, top-k selection and sparse attention remain open.
 
 - **Nearest kernels.** `src/ops/qsa/qsa_select.cu`:
   - the tensor-core screen: 64 query rows × 64 keys, 2 stages, 32 KiB, 2 CTAs/SM, `mma_bf16`;
@@ -1486,7 +1550,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 | Latent up | [3072, 768] Q8 | 28 | Q8 stream GEMV | 2.9 | register |
 | Shared expert w1 → ReLU² → w2 | [4096, 3072] + [3072, 4096] MXFP8 | 28 | MXFP8 GEMV + `linear_relu2` | 9.2 + 9.2 | register + new epilogue |
 | Dense FFN | [12288, 3072] + [3072, 12288] MXFP8 | 4 | MXFP8 GEMV + `linear_relu2` | 24.7 + 24.7 | register |
-| Boundary (write + reads + norms) | 3 × 3072 streams | 40 + 28 | `wide_residual_boundary` | ~2 | BF16 built, GPU checks pending (§9.4) |
+| Boundary (write + reads + norms) | 3 × 3072 streams | 40 + 28 | `wide_residual_boundary` | ~2 | BF16 device tests passed after write fix (§9.4) |
 | Head | [262144, 3072] Q8 → FP32 | 1 | Q8 TC head templated on K | 498.7 | template |
 | MTP stem | [3072, 6144] Q8 (starting form) | per draft | Q8 GEMV | ~13 | register |
 | Vision attention | 16 × d128 | per image | packed dense D128 | – | instantiate |
