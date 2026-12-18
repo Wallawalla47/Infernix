@@ -1586,12 +1586,44 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.5 Per-token sparse indexer (D8)
 
-- **Claimed (2026-12-18, Codex)** — Use the eager host position
-  bound in generation, MTP and scoring to avoid dense index queries
-  through position 2,047. Retain every key write. Batch single-shard
-  selection beyond 16 columns without growing scratch. Check the
-  dense-to-sparse transition, graph fallback and full prompt widths
-  against the same input history and the existing exact selection oracle.
+- **Built (2026-12-18, Codex)** — `24d606f01`, initial claim
+  `f377e4898`. `src/models/mistral5/program/{chain,generation,score}.cpp`,
+  `src/models/mistral5/execution/{projection.h,sparse_mqa.cpp,sparse_mqa.h}`,
+  `include/infernix/ops/qsa_index_select_fp8.h`,
+  `src/ops/qsa/qsa_index_select_fp8.cu`,
+  `tests/{models/mistral5/test_sparse_mqa.cpp,ops/test_qsa_index_select_fp8.cpp}`.
+  Use actual positions in eager calls, elide dense query scoring
+  while still writing keys and process single shards up to 65,535
+  columns without scratch. §9.11 covers the lossless cases.
+  - Windows RTX 5090 sm_120a, CUDA 13.4.92,
+    MSVC Release under the lock protocol, §2 artifact and §11 corpus.
+    First build used the individual CTest names
+    `infernix_qsa_index_select_fp8_test` and `infernix_linear_mxfp8_a16_test`
+    in place of both family targets below and omitted the landing test.
+    CMake regenerated successfully with PDFium absent, Ninja rejected
+    the first unknown target. Retried with the actual family targets.
+    ```powershell
+    build_native_target.bat infernix_bench infernix-serve infernix infernix_ops_attention_test infernix_mistral5_sparse_mqa_test infernix_ops_linear_test infernix_mistral5_sparse_real_test infernix_mistral5_pair_real_test infernix_mistral5_prefill_real_test infernix_mistral5_chain_real_test infernix_mistral5_generation_real_test infernix_expert_landing_test
+    $t='.\build-windows\tests\Release'
+    $env:INFERNIX_TEST_MISTRAL5_CORPUS="$base\r1-4096.ids"
+    & "$t\infernix_expert_landing_test.exe" # §9.8 negative control
+    & "$t\infernix_ops_attention_test.exe" qsa_index_select_fp8
+    & "$t\infernix_mistral5_sparse_mqa_test.exe"
+    & "$t\infernix_ops_linear_test.exe" linear_mxfp8_a16
+    & "$t\infernix_mistral5_prefill_real_test.exe"
+    & "$t\infernix_mistral5_sparse_real_test.exe"
+    ```
+    The corrected build first failed C3861 on CUDA_CHECK. Included
+    core/device.h, retried the same command after peer release and a
+    new quiet interval. Build passed. Also ran §9.9's WSL probe after
+    the build. Selection passed including 129 columns over the
+    2,048 boundary and changed graph positions. Removing cancellation,
+    ignoring key scales, taking absolute factors and reversing ties
+    displaced 435/1111/1278/2048 winners respectively. The ordinary
+    mixer passed 10 cases, BF16 and blocked caches, fused and separate
+    index weights, including the 2,048th key changing the next query.
+    See §9.9 and §11 for the other test results. Performance effects
+    measured jointly, no isolated speed claim.
 
 - **Built (2026-12-18, Codex)** — WS2 paged FP8 scoring, shard selection and merge.
   Claim `4553d365f`, implementation `ddde72560`. Files `include/infernix/ops/qsa_index_select_fp8.h`,
@@ -2035,6 +2067,19 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Claimed (2026-12-18, Codex)** — Overlap MXFP4 miss staging with
+  resident expert compute and retain valid staged records in free
+  frames through the shared residency controller. Test all-rejected
+  and partly accepted rounds, guard against crediting discarded
+  candidates, check exact continuations with cache pressure and MTP.
+  Compare cold and repeated pp128+tg128 with drafting off and depth
+  one, and inspect a CUDA timeline before retaining the schedule.
+
+- **Claimed (2026-12-18, Codex)** — Decode MXFP4 expert records
+  directly in the lossless tiled linear Op. Exercise full BF16 inputs,
+  wide fallback, dispatch and the separate routed BF16 clamp boundary
+  with exact output oracles at K=768 and K=4096.
+
 - **Built (2026-12-18, Codex)** — `a160285f8`, claim `312a5b040`.
   `src/models/mistral5/{sources.cmake,execution/trunk.*,program/{experts.cpp,generation.cpp,lanes.cpp,program.h,score.cpp}}`,
   `src/runtime/engine/mistral5_instance.cpp`, `include/infernix/types.h`,
@@ -2207,11 +2252,28 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.9 Dense projections, ReLU², head
 
-- **Claimed (2026-12-18, Codex)** — Route registered MXFP8 through
-  batched A16ColumnInvariant. Check exact single-column equality,
-  sampled FP64 accuracy, all eleven shapes, eager and graph execution.
-  Compare the §11 prefill sweep and phase timelines before and after
-  the two changes in §9.5 and §9.9, without changing defaults.
+- **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
+  `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
+  `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
+  matrix schedules at all widths under A16ColumnInvariant. Previously
+  this policy entered the generic per-column fallback. Mask activation
+  flags. Shared implementation includes the five Flash-Next shapes.
+  - Build and commands in §9.5. MXFP8 A16 Linear passed all eleven
+    shapes including sampled FP64, graph T=257, repeated and dirty
+    shared memory cases. With F16Accumulate and Fp8A8PairBlock32
+    both requested, invariant columns matched standalone output bits
+    through each shape's schedule seams. Checked rejection of a
+    nonregistered shape. No additional mutation or performance claim
+    for Flash-Next. Real sparse test passed, relative L2 BF16
+    0.001649, served 0.001661, draft 0.001672, Q2 expert 0.001819,
+    MTP stem 0.001378. Q4, BF16, K/V split history and replacement
+    checks passed. Full Engine width check in §11.
+
+- **Claimed (2026-12-18, Codex)** — Probe the pinned SM120 R1
+  quantizer's actual MXFP8 activation codes and scale bytes. Implement
+  grouped BF16 input encoding for the reference path, check every
+  finite BF16 peak and signed E4M3 ties against an independent oracle,
+  distinguish any differences at extreme exponents from model quality.
 
 - **Built (2026-12-18, Codex)** — `5204ec2e0` claim, `540ec8e92` implementation.
   `include/infernix/ops/clamped_relu2.h`, `src/ops/{CMakeLists.txt,clamped_relu2/}`,
@@ -2345,6 +2407,42 @@ the code before it the cases fail (an unregistered profile).
 - **Qualification.** A vision golden against R1's tower outputs, plus the attention and RoPE op oracles.
 
 ### 9.11 Lossless and reproducible counterparts (every Op)
+
+- **Claimed (2026-12-18, Codex)** — Correctly rounded shared and
+  dense clamped ReLU². Check the FP32 tanh and square boundaries over
+  every finite BF16 input, distinguish the routed clamp cast and
+  validate both widths with the lossless oracle.
+
+- **Built (2026-12-18, Codex)** — `24d606f01`, same files and GPU
+  commands as §9.5. Lossless FP8 selection rounds a complete dot
+  once to FP32 (every partial fits binary64), then each rectified
+  weighted product, the exact four-head sum and the scaled score.
+  Pack a per-column bitmap into the paged attention Op with ratio 1.
+  Lossless projection, LayerNorm, strictly BF16 K and V and exact
+  selected attention are composed in the native mixer.
+  - Windows Python 3.11.15 `python.exe -B -`, Fraction, binary32
+    pack and unpack. Four cutoff probes passed. The ordinary lane
+    sum loses 2^-18 between ±448², and serial addition loses 1
+    between ±2^80 even in binary64. Exact selection includes those
+    two final keys. Dot RN(64 + 2^-18) = 64 and head product
+    RN((1 + 2^-12)²) = 1 + 2^-11 tie, excluding both final keys.
+    Decimal exp(-8), 65 digits, within half an FP32 ULP of
+    0x1.5fc21p-12. Compared exact ratios to BF16 midpoints.
+  - GPU passed the four probes, including the ordinary path losing
+    the first two, plus ordered IDs, masks and guards through 1M keys
+    (2,228,224 scratch bytes), signed zeros, 2,047–2,049 keys and
+    changed graph positions. All four lossless mixer cases passed
+    graph replay, both query signs, packed/separate weights, 1 and
+    9 columns × 2 rows and the first sparse decision from two
+    successive singletons. Peak/plan at 18 columns 38384128/51590912
+    bytes. Still internal. No codec-cache or long full-model
+    lossless qualification.
+
+- **Claimed (2026-12-18, Codex)** — Integrate the lossless projection,
+  convolution, gates, GDP and gate-first norm sequence and slot paths
+  plus dense and shared FFNs. Compare real layer outputs and state
+  against the existing FP64 model oracles and require identical full
+  versus split state. Speculative lossless replay is separate.
 
 - **Built (2026-12-18, Codex)** — `37e8db185`, claim `99d779b4b`.
   `include/infernix/ops/layer_norm.h`, `src/ops/lossless/lossless_ops.cu`,
@@ -2625,6 +2723,18 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 11. Decode pipeline and prefill
+
+- **Built (2026-12-18, Codex)** — `00649295e`,
+  `tests/models/mistral5/{test_prefill_real.cpp,tests.cmake}`.
+  Full-model width gate for `24d606f01` and `c8fe0ac0f`.
+  §9.5 commands and machine. Default load, INT8 KV, one lane,
+  4,100-token capacity. First 2,047 then all 4,096 IDs from the
+  wrapped file below. Three forced draws each, full vocabulary.
+  Chunks 128/512/1024/2048/4096 had 8204/8172/8131/8048/7883
+  expert frames and zero differing FP32 words per 1,572,864
+  compared to 128 including both sides of the selection boundary.
+  Nonfinite and short rows fail. No injected fault or external
+  accuracy claim.
 
 - **Built (2026-12-18, Codex)** — Claim `473123fb2`, measurements
   on `7abc3f114` using §2's `infernix_bench` (schema 32, §12 MTP).
@@ -3057,6 +3167,12 @@ Tests taken from bugs other engines found on related Ops:
   - tensor-core sparse-MQA decode, fused single-rounding wide-residual write, dead-row skipping.
 
 ### 14.4 Model-level quality
+
+- **Claimed (2026-12-18, Codex)** — Pair R1-EB with the Engine's
+  exact **weights** A16 path on the same two-block artifact to
+  separate activation quantization from other residual differences.
+  Verify that only the qscale tensors were removed in the fork's
+  exact source. This is a control, not a lossless qualification.
 
 - **Built (2026-12-18, Codex)** — `c82f9cf34`, registration `be0076926`,
   invariant sparse mixer `7abc3f114`, tests registered alongside §12.
