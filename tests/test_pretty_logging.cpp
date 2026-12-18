@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
             startup_output.find("loading prefix cache | 24.0 GiB") != std::string::npos &&
             startup_output.find("prefix cache read | 24.0 GiB | 4.0s | 6.00 GiB/s") !=
                 std::string::npos &&
-            startup_output.find("engine ready | qwen3.6-27b | total 3.0s | GPU weights 16.0 GiB\n") !=
+            startup_output.find("engine ready | qwen3.6-27b | total 3.0s | GPU upload 16.0 GiB\n") !=
                 std::string::npos &&
             startup_output.find("CUDA sync") == std::string::npos &&
             startup_output.find("CUDA initialized") == std::string::npos,

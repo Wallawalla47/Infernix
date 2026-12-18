@@ -81,6 +81,7 @@ struct Options {
     bool expert_a16_activations         = false;
     bool a8_activations                 = false; // EngineOptions::a8_activations
     bool q8_weights                     = false; // EngineOptions::q8_weights
+    infernix::Mistral5Weights weights    = infernix::Mistral5Weights::Default;
     bool fast_paths                     = true;
     std::vector<infernix::FastPath> fast_path_candidates;
     std::vector<infernix::FastPath> fast_path_exclusions;
@@ -94,7 +95,7 @@ std::string usage_text() {
            "       [--context N] [--stride N] [--device N]\n"
            "       [--prefill-chunk N] (tokens per scoring prefill pass, a multiple of 128; default\n"
            "        the Engine's: 16384 with offloaded experts, 4096 on Inkling 2 and on Qwen4-35B-A3B\n"
-           "        with resident experts, 1024 otherwise)\n"
+           "        with resident experts, up to 128 on Mistral 5 and 1024 otherwise)\n"
            "       [--rope-yarn-factor F] (startup-fixed, finite [1,4], default 1; ceiling only)\n"
            "       [--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] (default fp8)\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
@@ -109,7 +110,7 @@ std::string usage_text() {
            "        allocated, Qwen3.8-27B only; docs/looped-qwen.md)\n"
            "       [--lora PATH] (Qwen3.5 dense, Qwen4-35B-A3B, Inkling 2: a LoRA adapter applied at runtime, a Hugging Face PEFT\n"
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
-           "       [--ablate FILE] (an ablation sidecar applied at runtime, every model: its\n"
+           "       [--ablate FILE] (an ablation sidecar applied at runtime, except on Mistral 5: its\n"
            "        .safetensors file)\n"
            "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next and Inkling 2: the quality\n"
            "        reference's route, every operation of the model correctly rounded; no fast path,\n"
@@ -126,6 +127,7 @@ std::string usage_text() {
            "        Qwen4-35B-A3B's NVFP4 prompt experts, three A4 terms by default)\n"
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
+           "       [--weights default|served|exact] (Mistral 5 trunk weights)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--reproducible] (score the reproducible route; by default the qualified fast\n"
@@ -210,6 +212,12 @@ Options parse_options(int argc, char** argv) {
             out.a8_activations = true;
         } else if (option == "--q8-weights") {
             out.q8_weights = true;
+        } else if (option == "--weights") {
+            const std::string_view form = value("--weights");
+            if (form == "default") { out.weights = infernix::Mistral5Weights::Default; }
+            else if (form == "served") { out.weights = infernix::Mistral5Weights::Served; }
+            else if (form == "exact") { out.weights = infernix::Mistral5Weights::Exact; }
+            else { throw std::invalid_argument("--weights expects default, served or exact"); }
         } else if (option == "--ngram-volume") {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
         } else if (option == "--lora") {
@@ -482,6 +490,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.expert_a16_activations        = options.expert_a16_activations;
     engine_options.a8_activations                = options.a8_activations;
     engine_options.q8_weights                    = options.q8_weights;
+    engine_options.mistral5_weights              = options.weights;
     // The lossless route runs no fast path.
     engine_options.fast_paths           = options.fast_paths && !options.lossless;
     engine_options.fast_path_candidates = options.fast_path_candidates;
@@ -799,6 +808,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
           {"q8_weights", engine.options().q8_weights}, // resolved: --a8-activations implies it (Inkling 2)
           {"q8_weights_requested", options.q8_weights},
+          {"weights", options.weights == infernix::Mistral5Weights::Exact ? "exact" :
+                      options.weights == infernix::Mistral5Weights::Served ? "served" : "default"},
           // The loop evaluation settings (they change the score): the Engine's resolved values.
           {"loop_passes", engine.options().loop_passes},
           {"loop_default_passes", engine.options().loop_default_passes},

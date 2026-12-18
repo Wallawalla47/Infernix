@@ -137,8 +137,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                       "Mistral 5 weights %s, %zu converted matrices, MXFP4 experts pinned, A16, FP32 logits",
-                       set, plan.converted.matrices.size());
+                       "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
+                       "%.2f GiB pinned (MXFP4 experts and embedding), A16, FP32 logits",
+                       set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0);
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {
         upload += reader.geometry(item.object).bytes + (item.scales.empty() ? 0 : item.geometry.elements / 16);

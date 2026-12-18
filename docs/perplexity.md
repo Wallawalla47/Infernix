@@ -5,6 +5,29 @@ It uses the artifact's tokenizer, Text model, selected Main KV representation, f
 and main output head. It is an offline evaluator, not a serving endpoint or a logits-export API.
 Only Text weights and resources are loaded; Vision and speculative components are not required.
 
+## Mistral 5 Nano
+
+The text scoring Engine reads the Tekken tokenizer and the trunk of a
+`MistralLarge5ForCausalLM` artifact. `--weights default` uses the checkpoint's
+scales for MXFP8 and converts eligible unscaled matrices and the head to Q8.
+`--weights served` keeps the unscaled weights and head in BF16. `--weights exact`
+uses the stored BF16 matrices. All three keep the routed MXFP4 experts and
+embedding in pinned host memory (49.53 GB for Nano, plus staging and the RAM
+reserve). They use 16-bit activations and FP32 logits. Exact selects stored
+weights only. Lossless and reference arithmetic are unavailable on this route.
+The report's `weights` field records the selection. The offline Engine
+accepts one text window at a time, with a maximum prefill chunk of 4,096
+and a default of 128 or the context length if smaller. It uses the full
+vocabulary and does not need a proposal head. With `prompt_hidden_states`
+the C++ scoring API returns each block's next normalized mixer input,
+using the normalized readout for the last block.
+
+```bash
+./build/apps/infernix-perplexity models/mistral5-nano.infernix \
+  --corpus eval/corpora/perplexity-1m/manifest.json \
+  --quick --weights served --kv-dtype bf16
+```
+
 ## Run the fixed corpus
 
 The repository includes `ninfer-ppl-1m-v1`, a fixed set of 16 independent UTF-8 streams covering
@@ -21,8 +44,9 @@ English reference text, English long-form text, Chinese reference text, and Infe
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. Each window is
 prefilled in passes of `--prefill-chunk` tokens (a multiple of 128, default 16384 with offloaded experts,
-4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts, and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
-`report.json` as `prefill_chunk_tokens`; INT8, NVFP4, FP8 and K8V4 KV round it down to whole
+4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts, up to 128 on Mistral 5,
+and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
+`report.json` as `prefill_chunk_tokens`. On Qwen, INT8, NVFP4, FP8 and K8V4 KV round it down to whole
 prompt-attention waves (896 tokens on Qwen3.8-27B). The pass size changes only the order of
 rounding, but on artifacts with 4-bit activations that order matters more than it seems: on the
 official Qwen3.8-27B NVFP4 artifact, chunks of 256-7168 tokens moved perplexity by -0.6 % to
