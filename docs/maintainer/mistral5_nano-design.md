@@ -1697,8 +1697,8 @@ Tests taken from bugs other engines found on related Ops:
     Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
     withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
   - **Refused until later slices:** images; output constraints and tool policies (required, named, non-parallel,
-    strict, or `ToolConstraintMode::Basic` calls: the constrained route); the answer opener, so `/v1/decide` (the model
-    writes its reasoning first; the owner set the empty-`[THINK]` prefill aside, 2026-12-18).
+    strict, or `ToolConstraintMode::Basic` calls: the constrained route); the answer opener, so `/v1/decide`, until
+    its slice builds it with the empty-`[THINK]` prefill (owner decision 2026-12-18, under Thinking controls below).
   - **Response formats (2026-12-18).** `PromptOptions::response_format` carries a JSON object or JSON schema format
     (serving's `translate.cpp` copies it from the request's constraint; other constraints leave it unset), and the
     frontend renders it as the `json_schema` setting. Other families' prompts do not change. The constraint itself is
@@ -1748,9 +1748,14 @@ Tests taken from bugs other engines found on related Ops:
   - **No reasoning-off mode.** The card offers three efforts (low, high, max; default high) with one sampling
     recommendation for all (temperature 1.0, top_p 1.0, min_p 0.005), and the v15 settings refuse "none". "none" and
     thinking off (`enable_thinking` false) are refused with a message naming `low`, the fastest supported effort.
-    A prompt that opens and closes an empty `[THINK]` block would skip reasoning by construction, but the model was
-    not trained or evaluated that way: not offered unless a measured quality row (§16) admits it. A thinking budget
-    (below) bounds reasoning length within a supported effort.
+    A prompt that opens and closes an empty `[THINK]` block skips reasoning by construction, but the model was not
+    trained or evaluated that way, so chat requests do not get it (owner, 2026-12-18). A thinking budget (below) bounds
+    reasoning length within a supported effort.
+  - **`/v1/decide` uses the empty-`[THINK]` prefill (owner decision 2026-12-18).** A decision needs the prompt to end
+    inside the answer (`PromptOptions::open_answer`), and the model writes its reasoning first, so the answer opener
+    is `[THINK][/THINK]` after `[/INST]`: the reply's next token is the answer's first. Built with the `/v1/decide`
+    slice; that slice's quality row measures the decisions it gives against the same labels read after the model's
+    own reasoning, and the result is disclosed.
   - Budgets with `--thinking-budget-message`, end-in-thinking, the reasoning-loop guard, restore and preserve
     thinking, all per the serving docs.
 - **Tools and constraints.**
@@ -1911,7 +1916,7 @@ Tests taken from bugs other engines found on related Ops:
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Chat, responses, messages endpoints | yes | schema-conformant | Reuse | schema tests + real requests | Pending |
-| `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families | Reuse | schema tests | Pending |
+| `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families; `/v1/decide`'s answer opener is the empty `[THINK][/THINK]` (owner 2026-12-18, §15) | Reuse; Build the opener | schema tests; decide quality row | Pending |
 | Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Pending |
