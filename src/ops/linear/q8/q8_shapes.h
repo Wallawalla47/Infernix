@@ -89,6 +89,13 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
                                           const Tensor& snapshot_base_slots, Tensor& query,
                                           Tensor& key, Tensor& value, Tensor& z, LinearRoutes routes,
                                           cudaStream_t stream);
+// Mistral 5's GDP query/key/value/z parent [18432,3072] (shapes/n18432_k3072.cu), and the same projection with rows
+// [0,16896) written to qkv [16896,T] and rows [16896,18432) to z [1536,T] (gdn_input_proj): linear's route for the
+// shape, or under `column_invariant` its column-invariant route, so qkv and z hold the bits of linear's rows under the
+// same policy.
+[[nodiscard]] Q8Launch select_q8_n18432_k3072(std::int32_t tokens);
+void launch_q8_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                  bool column_invariant, cudaStream_t stream);
 [[nodiscard]] Q8Launch select_q8_n324_k10240(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n324_k10240_fast(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n320_k10240(std::int32_t tokens);

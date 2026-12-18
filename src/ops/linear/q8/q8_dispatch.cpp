@@ -54,6 +54,8 @@ constexpr std::array kShapes{
     ShapeEntry{2048, 2048, select_q8_n2048_k2048},
     shape<Q8N9856K2048>(select_q8_n9856_k2048),
     shape<Q8N2048K10240>(select_q8_n2048_k10240),
+    // Mistral 5's GDP query/key/value/z parent.
+    ShapeEntry{18432, 3072, select_q8_n18432_k3072},
     // NInfer's tunings for its own 2560-wide groupings.
     shape<Q8N6144K2560>(select_q8_n6144_k2560),   shape<Q8N10240K2560>(select_q8_n10240_k2560),
     shape<Q8N12288K2560>(select_q8_n12288_k2560),

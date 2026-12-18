@@ -990,6 +990,16 @@ the code before it the cases fail (an unregistered profile).
   - Its epilogue writes the conv's inputs in the recurrence's layouts.
   - Two variants exist: the exact epilogue conv (bit-identical to composed) and the FP32-tap `gdn-conv-fused` fast
     path.
+  - **Built (2026-12-18, Claude): the Q8 parent** (`n18432_k3072`; `gdn_input_proj`'s Q8 [18432, 3072] form).
+    - One route table serves `linear` and the split (qkv [16896, T], z [1536, T]), so the split's bits equal
+      `linear`'s rows. Under `A16ColumnInvariant` both take the column-invariant SIMT pair.
+    - The routes are the runtime-shape schedules for now. Cold-L2 times: 40.1, 54.4, 58.0, 129.6, 383.5 and
+      2,619 µs at T = 1, 8, 16, 128, 512 and 4,096 (the floor at T = 1 is 36.5).
+    - `infernix_gdn_input_proj_test` checks it against the oracle and `linear`'s rows at each route's edges. It also
+      checks that a column's invariant bits are the same alone and within 13 columns.
+    - Mutants caught: the invariant route ignored, and the split at 16,384 rows.
+    - Open: tuned routes (T = 8-128 runs at 45-62 % of DRAM bandwidth), the BF16 and `bf16_p12` parents of
+      `served` and `exact`, and the two convolution-epilogue variants.
 - **Conv.** `causal_conv1d` gets `Rows3072x9216x4608` in `CausalConvSplitGeometry` and its switches. The per-channel
   kernels carry over: even row counts, width 4, BF16 output of `silu(fp32 sum)`.
 - **Gate-then-norm.**
@@ -1692,7 +1702,7 @@ figure. The nearest-kernel times at these exact shapes are Phase 1's first bench
 
 | Op | Shape | Calls a token | Default kernel → tuned entry | Floor 8-bit (µs) | Status |
 |---|---|---:|---|---:|---|
-| GDP parent q\|k\|v\|z | [18432, 3072] Q8 | 32 | Q8 stream / three-stage GEMV → new `gdn_input_proj` problem with conv epilogue | 36.5 | instantiate + register |
+| GDP parent q\|k\|v\|z | [18432, 3072] Q8 | 32 | Q8 stream / three-stage GEMV → new `gdn_input_proj` problem with conv epilogue | 36.5 | instantiate + register (Q8 form **done** on the runtime-shape routes, 40.1 µs; tuning and conv epilogue open) |
 | GDP decay\|β | [96, 3072] BF16 | 32 | BF16 `linear` → new `n96_k3072` shape; gates evaluated in the batch update | ~1.8 | register (**done**: 6.8 µs at T = 1) |
 | GDP recurrence (3 steps) | 24 heads, 128 × 64 | 32 | `recurrent_batch_update` → template K/V/steps | ~3-4 | template |
 | GDP gate-norm + wo | 1536 → [3072, 1536] Q8 | 32 | rmsnorm GateFirst + Q8 GEMV | 4.3 + ~1.5 | new epilogue + register |

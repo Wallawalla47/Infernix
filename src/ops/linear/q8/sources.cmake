@@ -43,6 +43,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2304_k9216.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/qwen4_35b.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k10240.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n18432_k3072.cu"
 )
 
 # The q8-dual-int8 GEMM hands the producer warpgroup's registers to its consumers with setmaxnreg, which ptxas keeps

@@ -307,11 +307,12 @@ void require_q8_rowsplit(const Weight& weight, std::int32_t rows, const char* la
     }
 }
 
-// Qwen3.8-Flash-Next's Q8_G32_FP16 [16384,2560] query/key/value/z parent.
-void require_q8_flash_next_parent(const Weight& weight, const char* operation) {
-    if (weight.qtype != QType::Q8_G32_FP16 || weight.n != 16384 || weight.k != 2560 ||
+// A Q8_G32_FP16 [rows,hidden] query/key/value/z parent on linear's routes: Qwen3.8-Flash-Next's [16384,2560] and
+// Mistral 5's [18432,3072].
+void require_q8_parent(const Weight& weight, std::int32_t rows, std::int32_t hidden, const char* operation) {
+    if (weight.qtype != QType::Q8_G32_FP16 || weight.n != rows || weight.k != hidden ||
         weight.scale_dtype != DType::FP16 || weight.group_size != 32 || weight.ndim != 2 ||
-        weight.padded_shape[1] != 2560 || weight.qhigh != nullptr ||
+        weight.padded_shape[1] != hidden || weight.qhigh != nullptr ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 16)) {
         throw std::invalid_argument(std::string(operation) +
                                     ": invalid query/key/value/z weight");
@@ -426,7 +427,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         require_matrix(qkv, kQkvRows, cols, "qkv");
         require_matrix(z, kZRows, cols, "z");
         require_single_parent_nonoverlap(x, qkv, z);
-        require_q8_flash_next_parent(weight, "gdn_input_proj");
+        require_q8_parent(weight, kQkvRows + kZRows, kHidden, "gdn_input_proj");
         if (column_invariant(policy)) {
             // No dedicated column-invariant route: the exact one-column route, once per column.
             for (std::int32_t column = 0; column < cols; ++column) {
@@ -439,6 +440,21 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
             return;
         }
         detail::launch_q8_n16384_k2560_split(x, weight, qkv, z, routes, stream);
+        return;
+    }
+
+    if (weight.qtype == QType::Q8_G32_FP16 && weight.k == 3072) {
+        // Mistral 5's GDP parent [18432,3072]: q 3,072, keys 9,216 and values 4,608 rows (the convolution's channels)
+        // to qkv, z 1,536 to z, on linear's route for the shape under the same policy.
+        constexpr std::int32_t kHidden  = 3072;
+        constexpr std::int32_t kQkvRows = 16896;
+        constexpr std::int32_t kZRows   = 1536;
+        require_matrix(x, kHidden, cols, "x");
+        require_matrix(qkv, kQkvRows, cols, "qkv");
+        require_matrix(z, kZRows, cols, "z");
+        require_single_parent_nonoverlap(x, qkv, z);
+        require_q8_parent(weight, kQkvRows + kZRows, kHidden, "gdn_input_proj");
+        detail::launch_q8_n18432_k3072_split(x, weight, qkv, z, column_invariant(policy), stream);
         return;
     }
 
@@ -936,6 +952,10 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         // The exact routes and the column-by-column one need none.
         return 0;
     }
+    if (parent_qtype == QType::Q8_G32_FP16 && parent_rows == 18432 && input_rows == 3072) {
+        // Mistral 5's GDP parent: linear's routes need none.
+        return 0;
+    }
     if (parent_qtype == QType::Q8_G32_FP16 && parent_rows == 12288 && input_rows == 2048) {
         (void)detail::q8_gdn_input_resolve_plan(
             {input_rows, 8192, 4096, parent_rows, input_rows, min_tokens}, column_invariant(policy));
@@ -1419,7 +1439,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported route set");
     }
-    require_q8_flash_next_parent(query_key_value_z_weight, kOperation);
+    require_q8_parent(query_key_value_z_weight, kChannels + kZRows, kHidden, kOperation);
     const std::int32_t batch = x.ne[2];
     if (x.ne[1] != 1 || batch <= 0 || batch > kMaxBatch) {
         throw std::invalid_argument(
