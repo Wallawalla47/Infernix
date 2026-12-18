@@ -5001,6 +5001,14 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ### 14.1 Precision boundaries
 
+- **Claimed (2026-12-18, Codex)** — `--logits-dtype bf16` across
+  Nano prefill, decode, MTP, scoring, lossless and design reference.
+  Keep the public FP32 logit buffers. Round each ordinary head sum
+  once and widen. On exact routes round the exact sum directly to
+  BF16, avoiding a second rounding at an FP32 tie. Verify bit
+  patterns, the complete vocabulary, ties, forced steps and request
+  invariance. FP32 remains the default.
+
 - **Residuals.** BF16 residual streams.
 - **Router.** FP32 router logits and sigmoid.
 - **GDP.** FP32 GDP gates (g, β) and state; L2 norms with eps 1e-6.
