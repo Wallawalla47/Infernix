@@ -461,6 +461,24 @@ def test_a_rebuild_that_would_change_what_it_keeps_is_refused(tmp_path, extra, r
     assert not out.exists()
 
 
+@pytest.mark.parametrize(("components", "tekken_note", "message"), [
+    # Another component set: the artifact's records carry each component's configuration.
+    ("text,mtp", False, "component records differ"),
+    # A tokenizer resource that changed since the artifact was converted (still a valid tekken.json).
+    ("text,mtp,vision", True, "resource .* differs"),
+])
+def test_a_rebuild_refuses_other_component_records_or_resources(tmp_path, components, tekken_note, message):
+    _checkpoint(tmp_path / "source")
+    start, out = tmp_path / "start.infernix", tmp_path / "out.infernix"
+    _main(tmp_path, start)
+    if tekken_note:
+        path = tmp_path / "source" / "tekken.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "note": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        _main(tmp_path, out, "--rebuild-component", f"mtp={start}", components=components)
+    assert not out.exists()
+
+
 @pytest.mark.parametrize(("projections", "experts"), [
     ("bf16", "bf16"), ("q8_g32_fp16", "q4_g64_fp16"), ("q4_g64_fp16", "q2_g64_fp16"), ("q2_g64_fp16", "q2_g64_fp16"),
 ])
