@@ -77,6 +77,11 @@ infernix_add_family_op_test(infernix_linear_mxfp8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_a16.cpp" "${CMAKE_CURRENT_LIST_DIR}/../dirty_shared_memory.cu"
   LIBRARIES infernix_linear_test_support)
 
+infernix_add_family_op_test(infernix_mxfp8_activation_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_activation.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_mxfp8_activation_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # f16-accumulate-prefill (FP16 Tensor Cores, FP16 chunk sums, FP32 carry) on the FP8 and MXFP8
 # problems: FP64 oracle beside the exact route's error, encoder exactness, worst-case overflow,
 # determinism, column invariance, seams, workspace and the MXFP8 GDN input rows.
