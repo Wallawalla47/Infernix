@@ -132,12 +132,15 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
     """Validate pairing before reading any error metrics."""
     manifest = report["slice_manifest"]
     layout = manifest["layout"]
+    kv = report["kv_cache_dtype"]
+    routes = {
+        ("served", "bfloat16"): ("served-a16-bf16kv", "served-reference-bf16experts-bf16kv"),
+        ("exact", "bfloat16"): ("exact-a16-bf16kv", "exact-lossless-bf16kv"),
+        ("served", "fp8_ds_mla"): ("served-reference-bf16experts-fp8blockedkv",),
+    }
     if (manifest != engine["slice_manifest"] or layout not in ("served", "exact") or
             manifest["vocab"] != vocab or report["fork_commit"] != FORK or
-            report["kv_cache_dtype"] != "bfloat16" or
-            (engine["route"] != f"{layout}-a16-bf16kv" and
-             not (layout == "exact" and engine["route"] == "exact-lossless-bf16kv") and
-             not (layout == "served" and engine["route"] == "served-reference-bf16experts-bf16kv"))):
+            engine["route"] not in routes.get((layout, kv), ())):
         raise ValueError("reference identity, slice or arithmetic mismatch")
     native = report["native_wide_reads"]
     if native != engine["native_wide_reads"] or native != (report["native_gate_checks"] > 0):
@@ -205,7 +208,7 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
     divergence = next((i for i, (x, y) in enumerate(zip(generated, free, strict=True)) if x != y), None)
     return {
         "route": engine["route"],
-        "reference": ("R1-SB" if layout == "served" else "R1-EB") + (
+        "reference": ("R1-S8" if kv == "fp8_ds_mla" else "R1-SB" if layout == "served" else "R1-EB") + (
             "-native-norm" if precast else "-native" if native else ""),
         "slice_sha256": manifest["sha256"], "diagnostic_only": True,
         "first_greedy_difference": None if divergence is None else {

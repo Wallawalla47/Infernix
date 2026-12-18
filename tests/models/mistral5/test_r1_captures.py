@@ -180,6 +180,16 @@ class TestCaptureChecks(unittest.TestCase):
                 pair(**change)
 
         self.assertEqual(pair(route="served-reference-bf16experts-bf16kv")["reference"], "R1-SB")
+        s8 = "served-reference-bf16experts-fp8blockedkv"
+        with self.assertRaises(ValueError):
+            pair(route=s8)
+        report["kv_cache_dtype"] = "fp8_ds_mla"
+        self.assertEqual(pair(route=s8)["reference"], "R1-S8")
+        for incompatible in ("served-reference-bf16experts-bf16kv", "served-reference-mxfp8experts-fp8blockedkv",
+                             "served-a16-bf16kv"):
+            with self.assertRaises(ValueError):
+                pair(route=incompatible)
+        report["kv_cache_dtype"] = "bfloat16"
         with self.assertRaises(ValueError):
             pair(route="served-reference-mxfp8experts-bf16kv")
         manifest["layout"] = "exact"
