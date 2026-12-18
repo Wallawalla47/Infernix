@@ -1089,9 +1089,61 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.5 Per-token sparse indexer (D8)
 
-- **Claimed (2026-12-18, Codex)** — WS2 `qsa_index_select_fp8` only. Implement and test
-  paged FP8 SIMT scoring, signed shard top-2,048 and the deterministic winner merge
-  (§25.2 item 5). Leaves the tensor-core screen, sparse MQA and Program wiring open.
+- **Built (2026-12-18, Codex)** — WS2 paged FP8 scoring, shard selection and merge.
+  Claim `4553d365f`, implementation `ddde72560`. Files `include/infernix/ops/qsa_index_select_fp8.h`,
+  `src/ops/qsa/qsa_index_select_fp8.cu`, `src/ops/qsa/sources.cmake`,
+  `tests/ops/test_qsa_index_select_fp8.cpp` and `tests/ops/tests.cmake`.
+  - `qsa_index_select_fp8` takes the signed query factors and separate index pages from
+    `cabba8e9e`. Each 16-lane group computes a complete FP32 dot per head before ReLU,
+    accumulates the weighted heads in order and multiplies once by the key scale.
+    Four radix passes on signed score order find the cutoff. A prefix scan admits the
+    earliest ties and emits ascending logical IDs. Counts follow QSA (−1 through 2,048
+    visible keys, then 2,048). No decoding of masked keys or host reads of positions.
+  - This implements the §25.2 item 5 candidate with **8,192** keys per shard so the
+    scores occupy 32 KiB of shared memory. A 16-way merge needs at most two levels.
+    `qsa_index_select_fp8_scratch_bytes` returns zero through 8,192 keys. At 1,048,576
+    it reserves 128 leaf and 8 intermediate lists × 2,048 entries × 8 B = 2,228,224 B
+    per column, capped at 16 columns (34 MiB reused across groups). This exceeds the
+    64 Ki-key example's list space. The final IDs and counts are caller outputs.
+  - **Checks** on the shared Windows RTX 5090, SM120a, MSVC Release, CUDA 13.4.
+    Reproduce from the worktree root under the shared GPU and build protocol.
+
+    ```powershell
+    $env:VIRTUAL_ENV = (Resolve-Path ../../.local/venv311-cuda).Path
+    $env:Path = "$env:VIRTUAL_ENV\Scripts;$env:Path"
+    .\build_native_target.bat infernix_ops_attention_test
+    .\build-windows\tests\Release\infernix_ops_attention_test.exe qsa_index_select_fp8
+    $obj = 'build-windows/src/ops/CMakeFiles/infernix_ops.dir/Release/qsa/qsa_index_select_fp8.cu.obj'
+    $dump = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\cuobjdump.exe'
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check $obj --cuobjdump $dump
+    & $dump --dump-resource-usage $obj
+    ```
+
+    Release build passed. It compiled the test and linked against the current CUDA object
+    in the shared build (`Get-Item` on source and object showed 10:16:37 and 10:18:06).
+    The first wait restarted for GDP. The logged window ran 10:22:47–10:22:52 after 200 s
+    clear and both locks were released. All 18 cases passed (`OK qsa_index_select_fp8 CUDA`).
+    Independent E4M3 decoding, FP64 scores and a global CPU partial sort agreed on every
+    ordered ID and count. Cases cover the 2,048/2,049 transition, 8,192 and 131,072 ±1,
+    512 Ki and 1 Mi keys, T = 1 through 17 at selected widths including 15/16/17, mixed
+    pages and lengths, full-dot cancellation, signed zeros, equal scores, a one-ULP gap,
+    scale extremes and wide-range codes with folded weights. Four fixtures also replayed
+    CUDA Graphs twice, with new positions and table rows on the second replay. Untouched
+    dense slots, inputs, guard bytes and rejection of invalid capacities and tables passed.
+    PDL checked both kernels with zero early loads or unreviewed origins. Resource dump
+    (registers per thread, shared bytes per CTA) gave (64, 37,040) for scoring and
+    (39, 4,272) for merge, both with zero stack and local bytes.
+  - **Mutations** in the same test's CPU oracle. Applying ReLU separately to the two
+    halves displaced 435 winners, omitting key scales displaced 1,111, using absolute
+    weights displaced 1,278 and preferring higher IDs displaced all 2,048 on the tie
+    case. All four changed the expected sets. No CUDA mutant was compiled.
+  - **Source checks** passed on the same host. `clang-format --dry-run -Werror include/infernix/ops/qsa_index_select_fp8.h src/ops/qsa/qsa_index_select_fp8.cu tests/ops/test_qsa_index_select_fp8.cpp`,
+    `git diff --check` and `git diff --cached --check` on the listed paths and this document,
+    plus the PowerShell local link, anchor and table-width scan of this document (54 links).
+  - **Open** — Program integration, the bounded tensor-core screen, sparse MQA (§9.6),
+    upstream and lossless parity, real-checkpoint testing and timing against the other
+    selectors. Selection is exact for this Op's finite FP32 score order. General FP32
+    rounding can change close rankings relative to FP64. No production route selected.
 
 - **Built (2026-12-18, Codex)** — WS2 FP8 index preparation, commit `cabba8e9e`. Source and
   tests are committed. **Device tests passed in Claude's 06:41 review (§9.4, `5b832bb38`).** Files include the
