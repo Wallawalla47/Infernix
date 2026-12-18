@@ -20,6 +20,10 @@
 // The run prints the worst ratio to each bound, the largest share of a bound the A16 term takes, and the outputs'
 // relative L2 error against the FP64 chain (u rounded to BF16, the clamped ReLU², the FP64 down product).
 //
+// Team. The worker team's MXFP4 round (CpuExpertTeam::Options::mxfp4) at 1, 3 and 16 workers gives the kernels'
+// bits for six jobs of 1-8 columns over three experts; the team refuses MXFP4 at another geometry and Mistral 5's
+// geometry without MXFP4.
+//
 // INFERNIX_MXFP4_EXPERT_FIXTURE (optional; directories separated by ';'): checkpoint experts written by
 // `python -m tools.mistral5.expert_fixture` (up.bin, down.bin, record.bin), e.g. layer 5's expert 74 (279 down rows
 // spanning 27-32 binades) and layer 30's expert 1 (an ordinary one).
@@ -27,6 +31,7 @@
 #include "ops/op_family.h"
 #include "ops/common/canonical_math.h"
 #include "ops/mxfp4/mxfp4_exact.h"
+#include "ops/offloaded_sparse_moe/cpu/expert_team.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 
 #include <algorithm>
@@ -355,6 +360,81 @@ std::vector<std::uint8_t> read_all(const std::string& path) {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
+    const moe::ExpertShape shape = moe::kMistral5Shape;
+    const moe::CpuIsa isa        = moe::best_cpu_isa();
+    std::vector<std::vector<std::uint8_t>> records;
+    for (const int wide : {2, 32, 27}) {
+        records.emplace_back(moe::mxfp4_record_bytes(shape));
+        pack(random_matrix(shape.intermediate, shape.hidden, wide, rng), records.back().data());
+        pack(random_matrix(shape.hidden, shape.intermediate, wide, rng), records.back().data() + moe::mxfp4_up_bytes(shape));
+    }
+    const int widths[] = {1, 3, 8, 2, 5, 1};
+    constexpr int kJobs = 6;
+    std::vector<std::vector<std::vector<std::uint16_t>>> xs(kJobs), want(kJobs);
+    std::vector<moe::CpuExpertJob> jobs(kJobs);
+    for (int j = 0; j < kJobs; ++j) {
+        const int n           = widths[j];
+        const auto& record    = records[static_cast<std::size_t>(j) % records.size()];
+        xs[static_cast<std::size_t>(j)] = make_columns(shape.hidden, n, rng);
+        const Encoded x = encode(xs[static_cast<std::size_t>(j)], n);
+        std::vector<std::vector<std::uint16_t>> h(n, std::vector<std::uint16_t>(shape.intermediate));
+        std::vector<std::uint16_t*> hp;
+        for (auto& v : h) { hp.push_back(v.data()); }
+        moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), x.emax.data(), n, 0,
+                      shape.intermediate / 16, relu2.data(), hp.data());
+        const Encoded he = encode(h, n);
+        auto& y = want[static_cast<std::size_t>(j)];
+        y.assign(n, std::vector<std::uint16_t>(shape.hidden));
+        std::vector<std::uint16_t*> yp;
+        for (auto& v : y) { yp.push_back(v.data()); }
+        moe::mxfp4_down(isa, shape, record.data(), he.ptrs.data(), he.narrow_ptrs.data(), he.emax.data(), n, 0,
+                        shape.hidden / 16, yp.data());
+        jobs[static_cast<std::size_t>(j)].record = record.data();
+        jobs[static_cast<std::size_t>(j)].ncols  = n;
+        for (int c = 0; c < n; ++c) { jobs[static_cast<std::size_t>(j)].x[c] = xs[static_cast<std::size_t>(j)][c].data(); }
+    }
+    for (const int workers : {1, 3, 16}) {
+        moe::CpuExpertTeam::Options options;
+        options.workers    = workers;
+        options.isa        = isa;
+        options.max_jobs   = kJobs;
+        options.activation = moe::ExpertActivation::kA16;
+        options.shape      = shape;
+        options.mxfp4      = true;
+        moe::CpuExpertTeam team(options);
+        std::vector<std::vector<std::uint16_t>> out(static_cast<std::size_t>(kJobs) * moe::kMaxColumns,
+                                                    std::vector<std::uint16_t>(shape.hidden, 0xFFFFU));
+        for (int j = 0; j < kJobs; ++j) {
+            for (int c = 0; c < widths[j]; ++c) { jobs[static_cast<std::size_t>(j)].y[c] = out[static_cast<std::size_t>(j) * moe::kMaxColumns + c].data(); }
+        }
+        team.run(jobs);
+        int bad = 0;
+        for (int j = 0; j < kJobs; ++j) {
+            for (int c = 0; c < widths[j]; ++c) {
+                bad += out[static_cast<std::size_t>(j) * moe::kMaxColumns + c] != want[static_cast<std::size_t>(j)][c];
+            }
+        }
+        check(bad == 0, "the team's MXFP4 round at " + std::to_string(workers) + " workers differs from the kernels in " +
+                            std::to_string(bad) + " columns");
+    }
+    const auto refused = [](moe::CpuExpertTeam::Options options) {
+        try {
+            moe::CpuExpertTeam team(options);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    moe::CpuExpertTeam::Options flash;
+    flash.activation = moe::ExpertActivation::kA16;
+    flash.mxfp4      = true;
+    check(refused(flash), "an MXFP4 team at Flash-Next's geometry must be refused");
+    moe::CpuExpertTeam::Options plain;
+    plain.activation = moe::ExpertActivation::kA16;
+    plain.shape      = moe::kMistral5Shape;
+    check(refused(plain), "Mistral 5's geometry without MXFP4 must be refused");
+    std::printf("team: the MXFP4 round at 1, 3 and 16 workers gives the kernels' bits\n");
+}
+
 void check_refusals(const std::vector<std::uint16_t>& relu2) {
     std::vector<std::uint8_t> record(moe::mxfp4_record_bytes(moe::kMistral5Shape));
     moe::A16CpuBlock blocks[48]{};
@@ -406,6 +486,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4_cpu) {
                 check_expert(shape, up, down, "checkpoint expert " + dir, relu2, rng, &stored);
             }
         }
+        check_team(relu2, rng);
         check_refusals(relu2);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());

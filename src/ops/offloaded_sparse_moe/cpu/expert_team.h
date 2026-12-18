@@ -26,6 +26,7 @@
 
 #include "ops/offloaded_sparse_moe/cpu/a4r_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
+#include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a8_expert.h"
@@ -88,6 +89,11 @@ public:
         // A W4A4 team (activation kA4) whose jobs may also take the exact W4A16 route (CpuExpertJob::a16; Qwen4Exp's
         // MoeConfig::a16_decode): both arithmetics' buffers.
         bool a16_jobs = false;
+        // Every job is an MXFP4 expert (mxfp4_expert_rg16_v1, mxfp4_expert.h: Mistral 5's banks, shape kMistral5Shape,
+        // activation kA16): the exact A16 route through the routed experts' clamped ReLU² of this clamp scale (the
+        // checkpoint's activation_tanh_clamp_scale).
+        bool mxfp4 = false;
+        float mxfp4_clamp = 16.0F;
         // Every job's expert geometry: Flash-Next's for every bank, or another registered one
         // (w4a4_expert.h) for NVFP4 A16 banks and an fp8_shape one for block-FP8 banks (ggml).
         ExpertShape shape = kFlashNextShape;
@@ -121,6 +127,7 @@ private:
     void work_a8(int w);
     void work_ggml(int w);
     void work_ggml_a8(int w);
+    void work_mxfp4(int w);
     // The GGUF rounds' driver: x items (x_per_job per job), then unit items (units_per_job), each job's
     // h once its units are done (h_job, by the worker completing its last unit), then down items
     // (down_per_job), with per-job waits instead of barriers. Every item callable takes the item index.
@@ -162,6 +169,8 @@ private:
     ExpertActivation activation_;
     bool ggml_ = false;
     bool a16_jobs_ = false; // Options::a16_jobs
+    bool mxfp4_ = false;    // Options::mxfp4
+    std::vector<std::uint16_t> relu2_; // MXFP4 teams: the clamped ReLU² of every BF16 input (mxfp4_relu2_table)
     std::span<const CpuExpertJob> jobs_;
     CpuExpertHeartbeat heartbeat_;
     // GGUF rounds, per job: x items not yet done, units not yet done, and whether its h is ready (reset by run()).
