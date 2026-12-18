@@ -3897,6 +3897,11 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Claimed (2026-12-18, Codex)** — Couple sampled MTP proposals
+  to the target's position and seed. Compare against greedy proposals
+  at fixed depth on the full-domain preset and check greedy overhead.
+  Require exact IDs and termination vs plain. Evaluate acceptance,
+  TTFT, prefill, wall time and decode per prompt and per pass.
 - **Built (2026-12-18, Codex)** — `b0eb7ab98`, claim `b3cc3012f`.
   `src/models/mistral5/program/{program.h,score.cpp,generation.cpp,chain.cpp}`,
   `src/runtime/engine/mistral5_instance.cpp`, `docs/cli.md`. Capture
