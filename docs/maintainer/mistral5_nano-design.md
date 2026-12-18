@@ -3365,6 +3365,14 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Claimed (2026-12-18, Codex)** — Explicit multi-lane MTP.
+  Batch proposal steps and trunk verification across up to eight
+  rows. Mirror physical KV leases for draft history, keep counts
+  and carry per lane and fold only committed prefixes. Check
+  heterogeneous sampled and greedy histories, cancellation,
+  forced or constrained fallback, mixed page offsets, slot reuse
+  and pressure. Keep automatic selection scoped to one lane.
+
 - **Built (2026-12-18, Codex)** — `6bac1afda`, claim
   `3b5ec36ea`. Resolve auto to one draft with a bundled Q2
   MTP, default weights, one lane and INT8 KV. Other automatic
@@ -3634,6 +3642,14 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
+- **Claimed (2026-12-18, Codex)** — Bind the content-addressed
+  prefix cache to Mistral generation. Share the paged transfer
+  implementation with Inkling 2 and keep per-model state images,
+  snapshot policy and persistence identity explicit. Exercise
+  repeated and divergent prompts, partially filled pages, draft
+  history, restores, pressure, cancellation and the existing
+  Inkling 2 binding. Track unverified tiers separately.
+
 - **Built (2026-12-18, Codex)** — `395752de3`, claim `41d3f69b7`.
   `src/models/mistral5/program/{program.h,transactions.h,score.cpp,generation.cpp,lanes.cpp}`,
   `src/runtime/engine/mistral5_instance.cpp`, `docs/serving.md`,
@@ -3856,6 +3872,12 @@ Tests taken from bugs other engines found on related Ops:
   - tensor-core sparse-MQA decode, fused single-rounding wide-residual write, dead-row skipping.
 
 ### 14.4 Model-level quality
+
+- **Claimed (2026-12-18, Codex)** — Extend R1-SB to 2048
+  prompt tokens and the generated suffix on the two-block pair.
+  Include the 2048th and 2049th visible keys, paired teacher
+  forcing and sparse route diagnostics. Report any free decode
+  divergence and retain original short controls.
 
 - **Built (2026-12-18, Codex)** — `6bac1afda`, oracle
   `ca69e0fa3`, claim `5ab3e4bd4`. Sparse projected V and
