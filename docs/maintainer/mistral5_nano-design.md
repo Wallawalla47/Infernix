@@ -4785,6 +4785,42 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Built (2026-12-18, Codex)** — Full-depth blocked-reference
+  pilot for `aafe0c8da` using `apps/perplexity/main.cpp` on
+  `08de01cc9` (proposal trial in this binary unused by scoring).
+  Same §14.4 four streams, first 2048 characters, 3404 targets
+  across 6 windows, RTX 5090 CUDA 13.4.92 Release. Build and
+  hardware at `8826ab9f9`, full model and base at `08de01cc9`.
+  ```powershell
+  $folder="$base\pilot-2048"
+  $exe='.\build-windows\apps\Release\infernix-perplexity.exe'
+  $p=@($env:INFERNIX_TEST_MISTRAL5_FULL,'--corpus',"$folder\manifest.json",'--context','1024','--stride','512','--prefill-chunk','512')
+  & $exe @p --reference --weights served --kl-reference "$folder\lossless.top" --save-top-tokens "$folder\reference-blocked.top" --output "$folder\reference-blocked"
+  foreach ($cache in 'int8','fp8-blocked') {
+      & $exe @p --weights default --kv-dtype $cache --kl-reference "$folder\reference-blocked.top" --output "$folder\default-$cache-vs-blocked"
+  }
+  ```
+  All passed. Windows venv `python.exe -B -` read the report JSONs,
+  weighted by scored positions. CLI selected fp8-blocked with
+  MXFP8 experts for the served reference. Top-256 KL, agreement
+  over the same histories. Scoring time excludes startup.
+
+  | Run vs reference | PPL | ΔNLL | KL mean / median / p99 / max | Top-1 | Seconds |
+  | --- | ---: | ---: | --- | ---: | ---: |
+  | Served blocked vs lossless | 7.744315 | +.003913 | .006430 / .003215 / .049169 / .242557 | 95.24% | 65.70 |
+  | Default INT8 vs served blocked | 7.720721 | −.003051 | .004975 / .002142 / .039583 / .194253 | 96.36% | 13.72 |
+  | Default blocked vs served blocked | 7.733032 | −.001458 | .005087 / .002273 / .041292 / .281478 | 96.42% | 13.71 |
+
+  Domain ΔNLL in Chinese reference / English long form / English
+  reference / code order. Served blocked vs lossless
+  +.007427/+.006065/−.001822/−.002857, vs previous served BF16 KV
+  +.005064/+.006121/−.001377/−.002717. Default INT8 and blocked vs
+  served blocked respectively −.006002/−.005644/+.001656/+.003423
+  and −.003632/−.003182/+.002234/+.002969. The lossless baseline
+  was 7.714073. Codec and weight controls only, no source mutation.
+  Neither standard corpus mode nor external full-depth parity
+  established by this short pilot.
+
 - **Built (2026-12-18, Codex)** — `8826ab9f9`,
   `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`
   and `tools/mistral5/{upstream_check.py,reference/README.md}`.
