@@ -669,6 +669,11 @@ foreach(part index bf16 bf16p int8 fp8 nvfp4 k8v4 vq2 k4v2)
   set_tests_properties(infernix_qsa_${part}_test PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
+infernix_add_family_op_test(infernix_qsa_index_fp8_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_index_fp8.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_qsa_index_fp8_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # QSA block selection against the kernel it replaced (bit for bit), the exact top-k of its own
 # scores and an FP64 oracle, also under CUDA Graph replay.
 infernix_add_family_op_test(infernix_qsa_select_test FAMILY attention
