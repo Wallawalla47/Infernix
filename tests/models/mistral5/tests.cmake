@@ -98,3 +98,10 @@ infernix_add_test(infernix_mistral5_generation_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_generation_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_generation_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+if(TARGET infernix-serve)
+  add_test(NAME infernix_mistral5_serve_real_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/serve_real.py" $<TARGET_FILE:infernix-serve>)
+  set_tests_properties(infernix_mistral5_serve_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 245 LABELS "gpu;real")
+endif()
