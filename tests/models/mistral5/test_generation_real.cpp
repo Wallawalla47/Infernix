@@ -100,6 +100,12 @@ void test(const char* path) {
         check(plan.fits && plan.vram.kv_tokens == 256, "generation plan");
         opts.kv_capacity = KvCapacityPolicy::explicit_capacity(128);
         Engine engine(opts);
+        const auto loaded = engine.load_summary().weights_converted_at_load;
+        check(loaded && plan.weights_converted_at_load && loaded->weight_set == "default" &&
+              loaded->matrices == 209 && loaded->seconds.value_or(0.0) > 0 &&
+              loaded->bf16_bytes == plan.weights_converted_at_load->bf16_bytes &&
+              loaded->encoded_bytes == plan.weights_converted_at_load->encoded_bytes,
+              "plan and load conversion disclosure");
         prompt = engine.tokenize_text("The capital of France is");
         const auto other = engine.tokenize_text("The colour of the sky is");
         RequestOptions request;

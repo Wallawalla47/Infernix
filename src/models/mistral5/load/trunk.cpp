@@ -3,6 +3,7 @@
 #include "artifact/views.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 
+#include <chrono>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
@@ -82,7 +83,11 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     trunk.config = std::move(plan.config);
     trunk.backing = device ? artifact::materialize(reader, std::move(plan.direct), *device)
                            : artifact::materialize_geometry(reader, std::move(plan.direct));
+    const auto start = std::chrono::steady_clock::now();
     trunk.converted = load_matrices(reader, plan.converted, device, stop);
+    if (device && !plan.converted.matrices.empty()) {
+        trunk.conversion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
     const auto constants_size = plan.constants.size() * sizeof(GdpConstants);
     if (device) {
         trunk.constants = DeviceBuffer(plan.constant_bytes());

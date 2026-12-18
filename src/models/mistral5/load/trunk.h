@@ -46,6 +46,7 @@ struct TextTrunk {
     TextConfig config;
     artifact::MaterializedArtifact backing;
     LoadedMatrices converted;
+    double conversion_seconds = 0;
     DeviceBuffer constants;
     std::unique_ptr<AddressReservation> reservation;
     std::vector<LayerParameters> layers;

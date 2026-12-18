@@ -6,6 +6,7 @@
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/instance_common.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/model_instance.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "text/tokenizer.h"
 
@@ -18,6 +19,7 @@ namespace infernix::runtime {
 namespace m = models::mistral5;
 
 EngineOptions normalize_mistral5_options(EngineOptions o) {
+    validate_common_engine_options(o);
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
@@ -61,10 +63,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         o.decision_lanes = 0;
         o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
     } else {
-        if (!o.max_concurrency || o.max_concurrency > 8 || o.decision_lanes >= o.max_concurrency ||
-            !o.max_pending_requests || !o.pending_timeout_ms) {
-            throw std::invalid_argument("invalid Mistral 5 queue or concurrency bounds");
-        }
         if (o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
             o.speculative.backend != SpeculativeBackend::None || !o.speculative.draft_model.empty() ||
             o.speculative.ngram_draft_tokens) {
@@ -97,6 +95,22 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     auto plan = m::plan_trunk(reader, o.mistral5_weights);
     plan.direct.host_reserve_bytes = o.ram_free_bytes;
     const auto weights = plan.device_bytes();
+    WeightConversionSummary conversion;
+    conversion.weight_set = o.mistral5_weights == Mistral5Weights::Default ? "default"
+                          : o.mistral5_weights == Mistral5Weights::Served ? "served" : "exact";
+    conversion.matrices = plan.converted.matrices.size();
+    for (const auto& item : plan.converted.matrices) {
+        const auto count = item.geometry.elements;
+        conversion.bf16_bytes += 2 * count;
+        conversion.encoded_bytes += item.geometry.bytes;
+        if (item.geometry.format == QType::FP8_E4M3FN_G32_E8M0) {
+            conversion.mxfp8_parameters += count;
+        } else if (item.object == plan.head) {
+            conversion.q8_head_parameters += count;
+        } else {
+            conversion.q8_projection_parameters += count;
+        }
+    }
     const auto pinned = plan.direct.pinned_capacity_bytes;
     const auto host = host_memory_snapshot();
     auto readings = open_vram_budget_source(device.device, o.vram_past_budget);
@@ -163,6 +177,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     }
     if (planned) {
         planned->architecture = arch;
+        planned->weights_converted_at_load = conversion;
         plan_readings(*planned, device.props.name, vram, host, o);
         auto& v = planned->vram;
         v.weights_bytes = weights;
@@ -243,6 +258,19 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     metadata.weight_bytes += plan.constants.size() * (4 * 16896 * 2 + 48 * 4 + 1536 * 2);
     StartupPhaseScope materialize(o.startup_observer, StartupPhase::WeightsMaterialize);
     auto trunk = m::load_trunk(reader, std::move(plan), &device);
+    conversion.seconds = trunk.conversion_seconds;
+    summary.weights_converted_at_load = conversion;
+    if (conversion.matrices) {
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Converted BF16 weights at load in %.3f s, %llu parameters to MXFP8 with "
+                           "checkpoint scales, %llu projection and %llu head parameters to lossy Q8 "
+                           "with one FP16 scale per 32. Payload %.3f to %.3f GiB. "
+                           "Use --weights exact for stored weights or --weights served to omit Q8.",
+                           trunk.conversion_seconds, static_cast<unsigned long long>(conversion.mxfp8_parameters),
+                           static_cast<unsigned long long>(conversion.q8_projection_parameters),
+                           static_cast<unsigned long long>(conversion.q8_head_parameters),
+                           conversion.bf16_bytes / 1073741824.0, conversion.encoded_bytes / 1073741824.0);
+    }
     resolution.available_after_weights_bytes = free_device_bytes(readings->query());
     materialize.complete();
     fill_load_stats(summary, trunk.backing.stats(), false, start);

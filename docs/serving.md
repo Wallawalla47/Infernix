@@ -17,6 +17,14 @@ wait when there is too little room, and each starts at the root.
 Use `--plan FILE` to check memory before
 loading the model. Explicit prefix persistence and vision are unavailable.
 
+For Nano, the plan also includes `weights_converted_at_load`. It reports
+the weight set, converted matrix count, parameter counts for MXFP8, Q8
+projections and the Q8 head, and payload bytes before and after conversion.
+The totals exclude unchanged rows and alignment padding. Encoded bytes
+include scales. The plan leaves `seconds` null. The running engine reports
+elapsed conversion time in its load summary. The exact set reports zero
+converted weights.
+
 ```bash
 ./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer \
   --host 127.0.0.1 \

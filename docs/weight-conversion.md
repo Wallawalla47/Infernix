@@ -36,6 +36,26 @@ input paths below are placeholders for your local checkpoint directories. A Safe
 is read through its `model.safetensors.index.json`; without one, `model.safetensors`, or else every
 `*.safetensors` file in the directory (a tensor stored in two of them is rejected).
 
+For Mistral 5 Nano, use the consolidated NemoChonk-Nano-95B-A7B-Preview
+checkpoint with its original `params.json`, `tekken.json`, shard index and
+four Safetensors shards. The following builds the full development
+artifact and checks the stored tensors against that checkpoint.
+
+```bash
+source_dir=/path/to/NemoChonk-Nano-95B-A7B-Preview
+python3.11 -m tools.convert --model "$source_dir" --recipe mistral5_nano \
+  --components text,mtp,vision --device cpu --out models/mistral5-nano.infernix
+python3.11 -m tools.convert.verify_mistral5 --model "$source_dir" \
+  --artifact models/mistral5-nano.infernix
+```
+
+Keep the entry file and its part together. The full artifact tested on
+this branch occupies about 62.4 GB. The verifier checks the MXFP4
+expert codes and scales and reconstructs the lossy draft payloads
+independently. The [public text route](cli.md#mistral-5-nano-text-generation)
+uses the text component. The additional components are for development.
+Select default, served or exact weights at load from the same file.
+
 For Qwen3.6-27B floating-point source weights:
 
 ```bash
@@ -60,6 +80,7 @@ The built-in recipes are ordinary Python functions in
 
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
+| `mistral5_nano` | BF16 text matrices, checkpoint MXFP8 scales and native MXFP4 routed experts | None |
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
 | `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |

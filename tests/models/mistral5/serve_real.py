@@ -63,18 +63,54 @@ def check(port, key, server):
     print(f"{model} constrained reply {reply!r} matched {len(events) - 1} streamed events")
 
 
+def check_conversion(row, mode):
+    # Full Nano dimensions, independently of the artifact's physical
+    # groupings. The 512 router rows beside each latent down stay BF16.
+    mx = 3072 * (8 * (4096 + 256 + 256 + 4096 + 512) + 2 * (4 * 12288 + 28 * 4096))
+    q8 = 3072 * (32 * (3072 + 9216 + 4608 + 1536 + 1536) + 28 * 2 * 768)
+    head = 3072 * 262144
+    if mode == "exact":
+        mx = 0
+    if mode != "default":
+        q8 = head = 0
+    expected = {
+        "weight_set": mode, "matrices": {"default": 209, "served": 88, "exact": 0}[mode],
+        "mxfp8_parameters": mx, "q8_projection_parameters": q8, "q8_head_parameters": head,
+        "bf16_bytes": 2 * (mx + q8 + head), "encoded_bytes": mx // 32 * 33 + (q8 + head) // 32 * 34,
+        "seconds": None,
+    }
+    if row != expected:
+        raise AssertionError((row, expected))
+
+
+def check_plans(executable, artifact, common):
+    with tempfile.TemporaryDirectory() as directory:
+        for mode in ("served", "exact", "default"):
+            path = os.path.join(directory, mode + ".json")
+            subprocess.run([executable, artifact, *common, "--weights", mode, "--plan", path],
+                           check=True, timeout=15, stdout=subprocess.DEVNULL)
+            with open(path, encoding="utf-8") as stream:
+                plan = json.load(stream)
+            if not plan["fits"]:
+                raise AssertionError(plan["error"])
+            conversion = plan["weights_converted_at_load"]
+            check_conversion(conversion, mode)
+            print(mode, "converted BF16 bytes", conversion["bf16_bytes"], "to", conversion["encoded_bytes"])
+
+
 def main():
     artifact = os.environ.get("INFERNIX_TEST_MISTRAL5_FULL")
     if not artifact:
         return 77
+    common = ["--max-context", "256", "--kv-capacity", "auto", "--max-concurrency", "2", "--spec", "off"]
+    check_plans(sys.argv[1], artifact, common)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     key = secrets.token_hex(16)
     args = [sys.argv[1], artifact,
             "--host", "127.0.0.1", "--port", str(port), "--api-key", key,
-            "--max-context", "256", "--kv-capacity", "auto", "--max-concurrency", "2",
-            "--spec", "off", "--weights", "default"]
+            *common, "--weights", "default"]
     with tempfile.TemporaryFile() as log:
         server = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT,
                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)

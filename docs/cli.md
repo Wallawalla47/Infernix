@@ -7,7 +7,8 @@ The examples use Qwen3.8-27B NVFP4 with FP8 KV storage.
 
 ## Mistral 5 Nano text generation
 
-For a converted Nano artifact, use the plain text route:
+After [converting the Nano checkpoint](weight-conversion.md#start-with-an-official-recipe),
+use the plain text route:
 
 ```bash
 ./build/apps/infernix models/mistral5-nano.infernix \
@@ -23,6 +24,11 @@ MXFP4 experts. Exact describes the weights, independent of arithmetic precision.
 The embedding and all expert banks need about 46.12 GiB of page-locked system
 memory plus staging and the RAM reserve. See [perplexity](perplexity.md)
 for offline scoring.
+
+The startup log reports how many BF16 parameters were converted to MXFP8
+with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.
+It gives the Q8 head separately, both payload sizes and wall time for the
+conversion, including reading and transferring those matrices.
 
 This initial route uses 16-bit activations, FP32 logits and eager execution.
 Generation uses spare VRAM after KV allocation for a process-local cache

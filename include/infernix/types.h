@@ -2583,6 +2583,20 @@ struct EnginePlanRam {
     std::uint64_t left_bytes    = 0;
 };
 
+// Counts only the BF16 elements actually converted, excluding unchanged
+// prefixes and alignment gaps. Encoded bytes include scales. The Q8
+// head is separate from the Q8 projections. Plans have no elapsed time.
+struct WeightConversionSummary {
+    std::string weight_set;
+    std::uint64_t matrices = 0;
+    std::uint64_t mxfp8_parameters = 0;
+    std::uint64_t q8_projection_parameters = 0;
+    std::uint64_t q8_head_parameters = 0;
+    std::uint64_t bf16_bytes = 0;
+    std::uint64_t encoded_bytes = 0;
+    std::optional<double> seconds;
+};
+
 // Engine::plan: the Engine's startup sizing of a set of options on this machine, made as a start
 // makes it (the same option checks, RAM ledger, VRAM checks and capacity curves) but without reading
 // the weights into device or pinned memory or allocating the Program, its KV cache, workspace,
@@ -2598,6 +2612,7 @@ struct EnginePlan {
     EnginePlanGpu gpu;
     EnginePlanVram vram;
     EnginePlanRam ram;
+    std::optional<WeightConversionSummary> weights_converted_at_load; // Mistral 5, including zero for exact
     // The largest --max-context whose smallest reservation (and for Qwen3.8-Flash-Next, one expert
     // frame) fits beside the weights with the other options as given; empty when not computed.
     std::optional<std::uint32_t> max_context;
@@ -2969,6 +2984,7 @@ struct LoadSummary {
     bool dynamic_ablation = false;
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
+    std::optional<WeightConversionSummary> weights_converted_at_load;
     std::string prefill_signature;
     // A start on an EngineHost that took the model an earlier Engine on the host kept (Inkling 2, the Qwen3.5 family's
     // resident models and Qwen4; EngineHost): no artifact bytes read or uploaded, so the counts below are 0.
