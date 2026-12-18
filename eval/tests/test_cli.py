@@ -1,5 +1,6 @@
 import io
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from importlib.metadata import PackageNotFoundError
@@ -58,6 +59,27 @@ class CliTest(unittest.TestCase):
             status, err = self.run_main(["summarize", "--run", "unused"])
         self.assertEqual(status, EXIT_CANCELLED)
         self.assertIn("cancelled", err)
+
+    def test_a_cancelled_run_with_a_worker_still_blocked_ends_the_process_at_once(self):
+        # RX-852: waiting for the worker at interpreter exit would undo the second interrupt
+        from infernix_eval.cli import entry
+
+        release = threading.Event()
+        worker = threading.Thread(target=release.wait, args=(30,), daemon=True)
+        worker.start()
+        try:
+            with mock.patch("infernix_eval.cli.main", return_value=EXIT_CANCELLED), mock.patch(
+                "os._exit", side_effect=RuntimeError("exited")
+            ) as hard_exit:
+                with self.assertRaisesRegex(RuntimeError, "exited"):
+                    entry()
+            hard_exit.assert_called_once_with(EXIT_CANCELLED)
+            with mock.patch("infernix_eval.cli.main", return_value=EXIT_FAILED):
+                with self.assertRaises(SystemExit) as raised:
+                    entry()
+            self.assertEqual(raised.exception.code, EXIT_FAILED)
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":

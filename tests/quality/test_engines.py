@@ -216,3 +216,17 @@ def test_vllm_adapter_refuses_overridden_identity_and_bad_counts(tmp_path):
     zero.write_bytes(bytes(raw))
     with pytest.raises(SystemExit, match="cannot be scored"):
         vllm_rows.read_base(str(zero))
+
+
+def test_vllm_adapter_refuses_a_multiprocess_engine(monkeypatch, tmp_path):
+    # RX-1401
+    from tools.quality.engines import vllm_rows
+
+    vllm_rows.require_in_process({})                                              # unset: the adapter runs it in process
+    vllm_rows.require_in_process({"VLLM_ENABLE_V1_MULTIPROCESSING": "0"})
+    for value in ("1", "true", ""):
+        with pytest.raises(SystemExit, match="in this process"):
+            vllm_rows.require_in_process({"VLLM_ENABLE_V1_MULTIPROCESSING": value})
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    with pytest.raises(SystemExit, match="in this process"):
+        vllm_rows.main(["--base", str(_base(tmp_path / "b.kld")), "--model", "m"])

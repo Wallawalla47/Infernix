@@ -25,12 +25,17 @@ import time
 import numpy as np
 import torch
 
+from .files import check_capture_artifact, publish_json, read_capture_rows, refuse_inputs_as_output
 from .weights import Weights
 
 
 def compare(engine: np.ndarray, shadow: torch.Tensor) -> dict:
     """Bitwise comparison of one sequence's rows ([positions, vocab] FP32 against binary64 holding FP32 values)."""
     ours = shadow.to(torch.float32).numpy()
+    if engine.ndim != 2 or engine.shape != ours.shape or 0 in engine.shape:
+        # NumPy would broadcast one oracle row against many captured rows and count no difference
+        raise SystemExit(f"the capture's rows {engine.shape} and the shadow's {tuple(ours.shape)} are not the same "
+                         "non-empty [positions, vocab] geometry")
     differ = engine.view(np.uint32) != ours.view(np.uint32)
     rows = differ.any(axis=1)
     out = {"rows": int(engine.shape[0]), "elements": int(engine.size), "mismatched_rows": int(rows.sum()),
@@ -76,12 +81,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.threads:
         torch.set_num_threads(args.threads)
-    meta = json.loads(Path(str(args.capture) + ".json").read_text(encoding="utf-8"))
+    capture_meta, capture_rows = Path(str(args.capture) + ".json"), Path(str(args.capture) + ".f32")
+    refuse_inputs_as_output(args.out, [capture_meta, capture_rows])
+    meta = json.loads(capture_meta.read_text(encoding="utf-8"))
+    check_capture_artifact(meta, args.artifact)
     vocab = int(meta["vocab"])
     sequences = meta["sequences"][: args.sequences] if args.sequences else meta["sequences"]
     if not sequences or not all(s["positions"] for s in sequences):
         raise SystemExit("the capture names no sequence, or one keeps no positions: nothing to compare")
-    rows = np.fromfile(Path(str(args.capture) + ".f32"), dtype="<f4")
+    rows = read_capture_rows(capture_rows, vocab, sum(len(s["positions"]) for s in meta["sequences"]))
     started = time.time()
     weights = Weights(args.artifact)
     model_type = weights.config.get("model_type", "")
@@ -117,8 +125,7 @@ def main(argv: list[str] | None = None) -> int:
                          + ("" if complete else "; a partial comparison, not a conformance result") if matched else
                          f"{total['mismatched_elements']} of {total['elements']} logits differ in "
                          f"{total['mismatched_rows']} of {total['rows']} positions ({coverage})")}
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+    publish_json(args.out, result)
     print(result["detail"])
     return 0 if matched else 1
 

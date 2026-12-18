@@ -131,6 +131,59 @@ class BfclCoverageTest(unittest.TestCase):
         self.assertNotIn("overall", result.metrics)
 
 
+class CustomBfclAndIfbenchEvidenceTest(unittest.TestCase):
+    """RX-781, RX-782, RX-783."""
+
+    def test_a_limited_bfcl_run_that_scored_nothing_is_not_complete(self):
+        job = JobConfig("bfcl", "evalscope", "bfcl_v4", "api", 1, 3, 1, {}, {"subset_list": ["simple_python"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = {"bfcl_v4": {"score": 0.0, "num": 0, "metrics": []}}
+            result = run_job(Path(tmp), job, None, lambda cfg: report)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("scored no samples", result.error)
+
+    def test_a_limited_bfcl_run_that_scored_rows_is_complete(self):
+        job = JobConfig("bfcl", "evalscope", "bfcl_v4", "api", 1, 3, 1, {}, {"subset_list": ["simple_python"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = {"bfcl_v4": {"score": 0.5, "num": 3, "metrics": []}}
+            result = run_job(Path(tmp), job, None, lambda cfg: report)
+        self.assertEqual(result.status, "completed")
+
+    def test_a_generic_score_is_not_labelled_prompt_level_strict(self):
+        job = JobConfig("ifb", "evalscope", "ifbench", "api", 1, None, 1, {}, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = {"ifbench": {"score": 0.7, "num": 300, "metrics": [
+                {"name": "mean_inst_level_loose", "score": 0.7, "num": 300}]}}
+            result = run_job(Path(tmp), job, 300, lambda cfg: report)
+        self.assertEqual(result.status, "failed")
+        self.assertNotIn("prompt_level_strict", result.metrics)
+        self.assertIn("prompt_level_strict", result.error)
+
+    def test_a_switch_detected_after_a_job_leaves_no_cache_to_resume_from(self):
+        job = JobConfig("aime", "evalscope", "aime25", "api", 1, None, 1, {}, {})
+        seen = []
+
+        def run_task(cfg):
+            seen.append("use_cache" in cfg)
+            directory = Path(cfg["work_dir"]) / "predictions" / "model"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "data.jsonl").write_text(json.dumps(GOOD) + "\n", encoding="utf-8")
+            path = Path(cfg["work_dir"]) / "reports" / "model" / "aime25.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"dataset_name": "aime25", "score": 0.5, "num": 30, "metrics": []}),
+                            encoding="utf-8")
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_job(root, job, 30, run_task, identity="model-A")
+            context = RunContext("run", job, root / "backends" / "aime", TARGET, 1, threading.Event(), True,
+                                 EvalScopeBackend().plan(job, TARGET), identity="model-A")
+            EvalScopeBackend().discard_resume_cache(context)  # the coordinator saw the alias move
+            run_job(root, job, 30, run_task, resume=True, identity="model-A")  # back on the first model
+        self.assertEqual(seen, [False, False])
+
+
 class PredictionFailureTest(unittest.TestCase):
     def job(self):
         return JobConfig("gpqa", "evalscope", "gpqa_diamond", "api", 1, None, 1, {}, {})

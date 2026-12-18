@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
+import sys
 import threading
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -127,7 +129,8 @@ def _run(config, suite: str, console: Console, resume_dir: Path | None = None) -
             raise KeyboardInterrupt
         cancel.set()
         _print_stderr(
-            "[yellow]cancellation requested; waiting for the active backend to checkpoint[/yellow]"
+            "[yellow]cancellation requested; waiting for the active backend to checkpoint "
+            "(interrupt again to stop waiting)[/yellow]"
         )
 
     signal.signal(signal.SIGINT, request_cancel)
@@ -195,5 +198,17 @@ def _status_exit(status: str | None) -> int:
     }.get(status, EXIT_FAILED)
 
 
+def entry() -> None:
+    """Run the command as the process's main function. After a second interrupt a backend call that ignored
+    cancellation may still be running in a worker thread; waiting for it at interpreter exit would undo the
+    interrupt, so the process ends at once (a resume repeats whatever did not finish)."""
+    code = main()
+    if code == EXIT_CANCELLED and threading.active_count() > 1:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    raise SystemExit(code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    entry()

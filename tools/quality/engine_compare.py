@@ -193,24 +193,18 @@ def _file_identity(path: str | Path) -> dict:
 
 
 def _artifact_files(artifact: str) -> list[Path]:
-    """The artifact's files: every part of a numbered multi-part artifact, else the one file; each with the
-    continuation volumes the artifact writer names `<file>.part-NNNN` (docs/maintainer/artifact-container.md)."""
+    """The files the Engine opens for an artifact: the entry and every continuation file the entry's own directory
+    declares (RX-1089), as infernix-certify records them; a file that is not a v3 entry (a text, a volume) is itself.
+    A declared file that is missing is still listed, so its identity says so."""
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import ArtifactError
+
     path = Path(artifact)
-    match = re.search(r"-(\d{5})-of-(\d{5})(\.[^.]+)$", path.name)
-    if not match:
-        files = [path]
-    else:
-        stem = path.name[:match.start()]
-        count = int(match.group(2))
-        files = [path.with_name(f"{stem}-{i:05d}-of-{count:05d}{match.group(3)}") for i in range(1, count + 1)]
-    out = []
-    for file in files:
-        out.append(file)
-        index = 1
-        while file.with_name(f"{file.name}.part-{index:04d}").is_file():
-            out.append(file.with_name(f"{file.name}.part-{index:04d}"))
-            index += 1
-    return out
+    try:
+        with Artifact(path) as opened:
+            return [path] + [path.parent / f.path for f in opened.directory.files[1:]]
+    except (ArtifactError, OSError, ValueError):
+        return [path]
 
 
 # What a run writes under WORK: the reference base, arm metadata and rows, summaries, logs and rows dumps.
@@ -665,6 +659,10 @@ def run(config: dict, dry_run: bool = False, only: set[str] | None = None) -> in
         if problems:
             for problem in problems:
                 print(f"refused: {problem}", file=sys.stderr)
+            return 2
+        if only is not None and (unknown := sorted(only - {s.id for s in steps})):
+            # a typo is not a finished selection: succeeding here would report coverage that never ran
+            print(f"refused: --only names no step of this plan: {', '.join(unknown)}", file=sys.stderr)
             return 2
         if not (work / "manifest.json").exists() and not dry_run:
             (work / "manifest.json").write_text(json.dumps(manifest(config), indent=2) + "\n", encoding="utf-8")

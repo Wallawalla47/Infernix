@@ -7,7 +7,9 @@ launch arguments (A, B), sends the same requests to both, and compares the SHA-2
 committed output token ids (request_done.result.generated_token_ids of --request-log-jsonl). Process B first serves
 other requests (--b-warmup), so its prefix cache, captured graphs, expert placement and learned draft policies
 differ, and B may also run with fewer expert frames (--vram-headroom-mib), another RAM tier, another expert state
-and its requests at once (--b-concurrent, which needs --max-concurrency in B's arguments). Each process gets its
+and its requests at once (--b-concurrent, which needs --max-concurrency in B's arguments and two or more compared
+requests; they are released together, and the run fails unless B's own log shows two of them in flight at once).
+A process counts as started only once its own request log holds its `server_start` record for its port. Each process gets its
 own copy of --expert-state (or `off`; --b-cold: B always `off`), so no sidecar of the artifact is written; an Inkling 2
 artifact, whose experts stay in VRAM, gets none (infernix-serve refuses the option there).
 
@@ -40,6 +42,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -167,19 +170,76 @@ def post(port: int, item: dict, timeout: float, model: str) -> None:
         response.read()
 
 
-def wait_ready(port: int, process: subprocess.Popen, timeout: float) -> None:
+def child_started(log: Path, port: int) -> bool:
+    """Whether the process this tool launched has written its `server_start` record, naming `port`, to its own request
+    log (the file was removed before the launch, and only that child writes to it): a different listener that took the
+    port in the meantime cannot produce it, so a healthy answer after it is the child's (RX-815)."""
+    try:
+        text = log.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:  # a line still being written
+            continue
+        if isinstance(record, dict) and record.get("event") == "server_start":
+            server = record.get("server")
+            if isinstance(server, dict) and server.get("port") == port:
+                return True
+    return False
+
+
+def wait_ready(port: int, process: subprocess.Popen, timeout: float, log: Path) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"infernix-serve exited with {process.returncode} before it was ready")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as response:
-                if response.status == 200:
-                    return
-        except (urllib.error.URLError, ConnectionError, TimeoutError):
-            pass
+        if child_started(log, port):  # before any /health answer is believed
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as response:
+                    if response.status == 200:
+                        return
+            except (urllib.error.URLError, ConnectionError, TimeoutError):
+                pass
         time.sleep(2)
     raise RuntimeError("infernix-serve was not ready in time")
+
+
+def post_at_once(port: int, items: list[dict], timeout: float, model: str) -> None:
+    """Sends every item from its own thread, released together once all threads are running (a pool starts its workers
+    as work arrives, so a short request could otherwise finish before the next one was sent)."""
+    release = threading.Barrier(len(items))
+
+    def send(item: dict) -> None:
+        release.wait(timeout=60)
+        post(port, item, timeout, model)
+
+    with concurrent.futures.ThreadPoolExecutor(len(items)) as pool:
+        for future in [pool.submit(send, item) for item in items]:
+            future.result()
+
+
+def overlapped(path: Path, labels: list[str]) -> bool:
+    """Whether the server's own log shows two of the labelled requests in flight together (request_start to
+    request_done of one reaching into another's): what says the concurrent case was exercised (RX-814)."""
+    starts: dict[str, int] = {}
+    ends: dict[str, int] = {}
+    wanted = set(labels)
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        label = (record.get("request") or {}).get("label")
+        stamp = record.get("timestamp_unix_ms")
+        if label not in wanted or type(stamp) is not int:
+            continue
+        if record.get("event") == "request_start":
+            starts[label] = stamp
+        elif record.get("event") == "request_done":
+            ends[label] = stamp
+    spans = [(starts[label], ends[label]) for label in labels if label in starts and label in ends]
+    return any(a[0] < b[1] and b[0] < a[1] for i, a in enumerate(spans) for b in spans[i + 1:])
 
 
 def takes_expert_state(model: str) -> bool:
@@ -236,14 +296,12 @@ def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route
     with open(out / f"{tag}.serve.log", "w", encoding="utf-8") as stream:
         process = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT)
         try:
-            wait_ready(port, process, args.timeout)
+            wait_ready(port, process, args.timeout, log)
             model = served_model(port)
             for item in warmup:
                 post(port, item, args.timeout, model)
             if at_once:
-                with concurrent.futures.ThreadPoolExecutor(len(requests)) as pool:
-                    for future in [pool.submit(post, port, item, args.timeout, model) for item in requests]:
-                        future.result()
+                post_at_once(port, requests, args.timeout, model)
             else:
                 for item in requests:
                     post(port, item, args.timeout, model)
@@ -289,6 +347,8 @@ def main() -> int:
         ap.error("--b-require-warm-prefix needs --b-warmup (the requests that warm B's prefix cache)")
     try:
         requests = read_requests(args.requests)
+        if args.b_concurrent and len(requests) < 2:
+            raise ValueError("--b-concurrent needs at least two compared requests to overlap")
         warmup = read_requests(args.b_warmup) if args.b_warmup else []
         labels = [item["label"] for item in requests]
         if set(labels) & {item["label"] for item in warmup}:
@@ -317,6 +377,7 @@ def main() -> int:
                 a = digests_from_log(log_a, labels)
                 b = digests_from_log(log_b, labels)
                 b_hits = prefix_hits_from_log(log_b, labels)
+                b_overlapped = overlapped(log_b, labels) if args.b_concurrent else True
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"reproducible_digest: {title or 'run'}: {error}", file=sys.stderr)
                 failed.append(title)
@@ -338,6 +399,12 @@ def main() -> int:
                       "no warm prefix")
                 if args.b_require_warm_prefix:
                     failed.append(title or "run")
+            if not b_overlapped:
+                # Equal digests from requests that never ran together did not check the concurrent case (RX-814).
+                print(f"{title + ': ' if title else ''}no two of B's compared requests were in flight together "
+                      "(request_start to request_done in its log): --b-concurrent was not exercised",
+                      file=sys.stderr)
+                failed.append(title or "run")
     runs = len(models) * len(routes)
     if runs > 1:
         print(f"{runs - len(differed) - len(failed)} of {runs} runs the same; different: {', '.join(differed) or '-'}; "

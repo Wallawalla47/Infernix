@@ -106,8 +106,13 @@ def gsm8k_items(sources: Path) -> list[tuple[str, str, str]]:
     """(problem, worked solution without calculator annotations, final answer)."""
     out = []
     for row in read_parquet(sources / "gsm8k" / "test-00000-of-00001.parquet"):
-        solution, _, answer = row["answer"].partition("####")
-        out.append((row["question"].strip(), re.sub(r"<<[^>]*>>", "", solution).strip(), answer.strip()))
+        solution, delimiter, answer = row["answer"].partition("####")
+        answer = answer.strip()
+        # a row without its delimiter or a plain number would be a task no route can answer, hiding lost coverage
+        if not delimiter or not re.fullmatch(r"-?\d[\d,]*(?:\.\d+)?", answer):
+            raise ValueError(f"GSM8K {row['question'][:40]!r}: its answer field has no '####' final number "
+                             f"({row['answer'][-40:]!r})")
+        out.append((row["question"].strip(), re.sub(r"<<[^>]*>>", "", solution).strip(), answer))
     return out
 
 
@@ -277,6 +282,28 @@ def mmlu_items(rows: list[dict], count: int) -> list[dict]:
 
 
 def build(sources: Path, existing: Path, out: Path, per_domain: int = 8) -> dict:
+    """Build the corpus in a private directory beside `out` and put it in place only when every document, task file
+    and the manifest are made: a run that fails on a late source leaves the earlier corpus whole (RX-904)."""
+    import shutil
+
+    staging = out.with_name(out.name + ".building")
+    previous = out.with_name(out.name + ".previous")
+    for stale in (staging, previous):
+        if stale.exists():
+            shutil.rmtree(stale)
+    try:
+        manifest = _build(sources, existing, staging, per_domain)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if out.exists():
+        out.rename(previous)
+    staging.rename(out)
+    shutil.rmtree(previous, ignore_errors=True)
+    return manifest
+
+
+def _build(sources: Path, existing: Path, out: Path, per_domain: int = 8) -> dict:
     if per_domain % LAYER or not LAYER <= per_domain <= 4 * LAYER:
         raise ValueError(f"--per-domain must be a multiple of {LAYER} from {LAYER} to {4 * LAYER}")
     if per_domain > len(GUTENBERG):

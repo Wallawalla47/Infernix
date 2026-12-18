@@ -356,7 +356,7 @@ def test_a_check_whose_reference_is_missing_waits_for_it(tmp_path: Path, monkeyp
     (tmp_path / "logs").mkdir()
     step = certify.Step(block="C0", name="verify", argv=["x"], outputs=[str(result)], minutes=1, check=str(result),
                         needs=[str(reference)])
-    (tmp_path / "steps.json").write_text(json.dumps([certify.asdict(step)]), encoding="utf-8")
+    certify.publish_plan(tmp_path, [certify.asdict(step)], {"provenance": {}})
     ran = []
 
     def fake_run_step(s, run):
@@ -392,8 +392,7 @@ def test_a_result_of_another_build_is_made_again(tmp_path: Path, monkeypatch) ->
     result.parent.mkdir(parents=True)
     (run / "logs").mkdir()
     step = certify.Step(block="C", name="a", argv=[str(exe), "measure"], outputs=[str(result)], minutes=1)
-    (run / "steps.json").write_text(json.dumps([certify.asdict(step)]), encoding="utf-8")
-    (run / "plan.json").write_text(json.dumps({"provenance": {"build": str(build)}}), encoding="utf-8")
+    certify.publish_plan(run, [certify.asdict(step)], {"provenance": {"build": str(build)}})
     ran = []
 
     def fake_run_step(s, folder):
@@ -424,7 +423,7 @@ def test_a_check_the_watchdog_killed_runs_again_and_a_real_failure_only_on_reque
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "f.log").write_text("log\n", encoding="utf-8")
     step = certify.Step(block="F", name="f", argv=["x"], outputs=[str(result)], minutes=1, check=str(result))
-    (tmp_path / "steps.json").write_text(json.dumps([certify.asdict(step)]), encoding="utf-8")
+    certify.publish_plan(tmp_path, [certify.asdict(step)], {"provenance": {}})
     exits = [certify.TIMED_OUT, 1, 1]
     ran = []
 
@@ -449,3 +448,44 @@ def test_a_check_the_watchdog_killed_runs_again_and_a_real_failure_only_on_reque
     assert len(ran) == 3
     history = (tmp_path / "status.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["exit"] for line in history] == [certify.TIMED_OUT, 1, 1]
+
+
+def test_a_misspelled_block_or_key_is_an_error_not_a_quiet_success(tmp_path: Path, monkeypatch, capsys) -> None:
+    # RX-830
+    from types import SimpleNamespace
+
+    result = tmp_path / "checks" / "f.json"
+    step = certify.Step(block="F", name="f", argv=["x"], outputs=[str(result)], minutes=1, check=str(result))
+    certify.publish_plan(tmp_path, [certify.asdict(step)], {"provenance": {}})
+    ran = []
+    monkeypatch.setattr(certify, "run_step", lambda s, run: ran.append(1) or (0, 1.0))
+    monkeypatch.setattr(certify, "certificate_command", lambda args: ran.append("certificate") or 0)
+    for dry_run in (False, True):
+        code = certify.run_command(SimpleNamespace(run=str(tmp_path), blocks="F,Q", dry_run=dry_run, retry_failed=False))
+        assert code == 2 and not ran
+        assert "unknown block(s) in --blocks: Q" in capsys.readouterr().err
+    local = tmp_path / "local.json"
+    local.write_text("{}", encoding="utf-8")
+    assert certify.main(["plan", "--artifacts", str(local), "--build", str(tmp_path / "b"), "--store",
+                         str(tmp_path / "s"), "--out", str(tmp_path / "r"), "--only", "q27,nonesuch"]) == 2
+    assert "nonesuch" in capsys.readouterr().err
+    assert not (tmp_path / "r").exists()
+
+
+def test_a_run_whose_plan_files_come_from_two_plannings_is_refused(tmp_path: Path, monkeypatch, capsys) -> None:
+    # RX-831
+    from types import SimpleNamespace
+
+    old = certify.Step(block="F", name="old", argv=["x"], outputs=[str(tmp_path / "old.json")], minutes=1)
+    new = certify.Step(block="F", name="new", argv=["y"], outputs=[str(tmp_path / "new.json")], minutes=1)
+    certify.publish_plan(tmp_path, [certify.asdict(old)], {"provenance": {}, "decisions": ["old"]})
+    plan_before = (tmp_path / "plan.json").read_text(encoding="utf-8")
+    # the second planning stopped after its first file: new steps beside the old decisions
+    (tmp_path / "steps.json").write_text(json.dumps([certify.asdict(new)]), encoding="utf-8")
+    assert (tmp_path / "plan.json").read_text(encoding="utf-8") == plan_before
+    ran = []
+    monkeypatch.setattr(certify, "run_step", lambda s, run: ran.append(s.name) or (0, 1.0))
+    monkeypatch.setattr(certify, "certificate_command", lambda args: ran.append("certificate") or 0)
+    code = certify.run_command(SimpleNamespace(run=str(tmp_path), blocks=None, dry_run=False, retry_failed=False))
+    assert code == 2 and not ran
+    assert "not from one planning" in capsys.readouterr().err

@@ -12,7 +12,7 @@ namespace infernix::perplexity {
 namespace {
 
 constexpr std::array<char, 8> kMagic{'N', 'I', 'N', 'F', 'T', 'O', 'P', 'K'};
-constexpr std::uint32_t kVersion   = 1;
+constexpr std::uint32_t kVersion   = 2; // 2: the header records the vocabulary's fingerprint (RX-1255)
 constexpr std::uint32_t kEndMarker = std::numeric_limits<std::uint32_t>::max();
 // Bucket 0 holds contexts below 1024 tokens; bucket b>0 holds [1024*2^(b-1), 1024*2^b).
 constexpr std::uint64_t kFirstBucketTokens = 1024;
@@ -111,6 +111,11 @@ ReferenceWriter::ReferenceWriter(const std::filesystem::path& path, const Refere
     write_pod(out_, header.stride);
     write_string(out_, header.corpus_id);
     write_string(out_, header.mode);
+    if (header.vocabulary.empty()) {
+        abandon();
+        throw std::logic_error("a top-token reference records its vocabulary's fingerprint");
+    }
+    write_string(out_, header.vocabulary);
     if (!out_) {
         abandon();
         throw std::runtime_error("cannot write top-token reference: " + path.string());
@@ -166,14 +171,19 @@ ReferenceReader::ReferenceReader(const std::filesystem::path& path)
     if (!in_) { throw std::runtime_error("cannot open top-token reference: " + path.string()); }
     std::array<char, 8> magic{};
     in_.read(magic.data(), magic.size());
-    if (!in_ || magic != kMagic || read_pod<std::uint32_t>(in_, path) != kVersion) {
-        throw std::runtime_error("not a version-1 top-token reference: " + path.string());
+    if (!in_ || magic != kMagic) { throw std::runtime_error("not a top-token reference: " + path.string()); }
+    if (const auto version = read_pod<std::uint32_t>(in_, path); version != kVersion) {
+        throw std::runtime_error("top-token reference " + path.string() + " is version " + std::to_string(version) +
+                                 (version == 1 ? ", which records no vocabulary to check its token ids against: "
+                                                 "regenerate it"
+                                               : ", not " + std::to_string(kVersion)));
     }
-    header_.top_k     = read_pod<std::uint32_t>(in_, path);
-    header_.context   = read_pod<std::uint32_t>(in_, path);
-    header_.stride    = read_pod<std::uint32_t>(in_, path);
-    header_.corpus_id = read_string(in_, path);
-    header_.mode      = read_string(in_, path);
+    header_.top_k      = read_pod<std::uint32_t>(in_, path);
+    header_.context    = read_pod<std::uint32_t>(in_, path);
+    header_.stride     = read_pod<std::uint32_t>(in_, path);
+    header_.corpus_id  = read_string(in_, path);
+    header_.mode       = read_string(in_, path);
+    header_.vocabulary = read_string(in_, path);
     if (header_.top_k == 0 || header_.top_k > kMaximumScoreTopTokens) {
         throw std::runtime_error("invalid top-token reference: " + path.string());
     }

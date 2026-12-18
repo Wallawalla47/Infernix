@@ -68,3 +68,7 @@ class EvaluationBackend(Protocol):
     def identify(self, job: JobConfig, target: ResolvedTarget | None) -> str | None:
         """Live identity of the model behind the target, or None when it cannot be verified."""
         ...
+    def discard_resume_cache(self, context: RunContext) -> None:
+        """The model behind the target changed while the job ran: whatever the backend kept to resume from was
+        not made by the identity it recorded, so a later resume must not continue from it."""
+        ...

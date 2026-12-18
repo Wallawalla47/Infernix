@@ -22,6 +22,19 @@ std::vector<NamedPath> report_files(const std::filesystem::path& directory) {
     return {{"the report", directory / "report.json"}, {"the report's staging file", directory / "report.json.tmp"}};
 }
 
+std::vector<NamedPath> export_files(const std::optional<std::filesystem::path>& save_top_tokens,
+                                    const std::optional<std::filesystem::path>& save_tokens) {
+    std::vector<NamedPath> files;
+    const auto add = [&files](const char* role, const std::optional<std::filesystem::path>& path) {
+        if (!path) { return; }
+        files.push_back({role, *path});
+        files.push_back({std::string("the staging file of ") + role, path->string() + ".tmp"});
+    };
+    add("--save-top-tokens", save_top_tokens);
+    add("--save-tokens", save_tokens);
+    return files;
+}
+
 void write_file_staged(const std::filesystem::path& path, std::string_view text) {
     std::filesystem::path staging = path;
     staging += ".tmp";
@@ -107,6 +120,11 @@ ReferenceFiles open_reference_files(const std::optional<std::filesystem::path>& 
             throw std::runtime_error("--kl-reference was recorded for corpus " + saved.corpus_id + " / " + saved.mode +
                                      " with context/stride " + std::to_string(saved.context) + "/" +
                                      std::to_string(saved.stride));
+        }
+        if (saved.vocabulary != header.vocabulary) {
+            throw std::runtime_error("--kl-reference was recorded with another vocabulary (fingerprint " +
+                                     saved.vocabulary + ", this model's " + header.vocabulary +
+                                     "): its token ids name other tokens here");
         }
     }
     if (save) { files.save.emplace(*save, header); }

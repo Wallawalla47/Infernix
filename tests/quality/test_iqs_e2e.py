@@ -93,25 +93,133 @@ def test_golden_hashes_are_recorded_then_disclosed(tmp_path) -> None:
     # A build may change the reproducible route's bits by a declared numerics change (model-quality.md 6.1):
     # a changed hash is reported with the new hashes, never failed.
     store = tmp_path / "golden.json"
-    first = iqs_e2e.golden(store, "a.infernix", "p1", ["x", "y"])["golden"]
+    first = iqs_e2e.golden(store, "digest-a", "p1", ["x", "y"])["golden"]
     assert first["recorded"] and store.is_file()
-    assert iqs_e2e.golden(store, "a.infernix", "p1", ["x", "y"])["golden"]["equal"]
-    changed = iqs_e2e.golden(store, "a.infernix", "p1", ["x", "z"])["golden"]
+    assert iqs_e2e.golden(store, "digest-a", "p1", ["x", "y"])["golden"]["equal"]
+    changed = iqs_e2e.golden(store, "digest-a", "p1", ["x", "z"])["golden"]
     assert not changed["equal"] and changed["changed"] == [1] and changed["hashes"] == ["x", "z"]
     assert "passed" not in changed
 
 
 def test_golden_coverage_and_baseline_drift_is_not_a_numerics_change(tmp_path) -> None:
     store = tmp_path / "golden.json"
-    iqs_e2e.golden(store, "dir/a.infernix", "p1", ["x", "y"])
+    iqs_e2e.golden(store, "digest-a", "p1", ["x", "y"])
     for hashes in (["x"], ["x", "y", "z"]):          # shortened and lengthened runs
-        drift = iqs_e2e.golden(store, "other/a.infernix", "p1", hashes)["golden"]
+        drift = iqs_e2e.golden(store, "digest-a", "p1", hashes)["golden"]
         assert not drift["equal"] and drift["incompatible"] and drift["changed"] == []
         assert "different cases" in drift["detail"]
-    other_model = iqs_e2e.golden(store, "b.infernix", "p1", ["x", "y"])["golden"]
+    other_model = iqs_e2e.golden(store, "digest-b", "p1", ["x", "y"])["golden"]
     assert other_model["incompatible"] and "another artifact" in other_model["detail"]
-    other_prompts = iqs_e2e.golden(store, "a.infernix", "p2", ["x", "y"])["golden"]
+    other_prompts = iqs_e2e.golden(store, "digest-a", "p2", ["x", "y"])["golden"]
     assert other_prompts["incompatible"] and "another request set" in other_prompts["detail"]
+    legacy = tmp_path / "legacy.json"                # a baseline of the format that named the artifact by file name
+    legacy.write_text(json.dumps({"artifact": "a.infernix", "prompts": "p1", "hashes": ["x", "y"]}), encoding="utf-8")
+    old = iqs_e2e.golden(legacy, "digest-a", "p1", ["x", "y"])["golden"]
+    assert old["incompatible"] and "older format" in old["detail"]
+
+
+def test_the_golden_binds_the_artifacts_content_not_its_name_or_place(tmp_path) -> None:
+    # RX-1406
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "m.infernix").write_bytes(b"model one")
+    (tmp_path / "b" / "m.infernix").write_bytes(b"model TWO")          # the same name, another model
+    (tmp_path / "moved.infernix").write_bytes(b"model one")            # the same model, elsewhere
+    digest = iqs_e2e.artifact_digest
+    assert digest(str(tmp_path / "a" / "m.infernix")) == digest(str(tmp_path / "moved.infernix"))
+    assert digest(str(tmp_path / "a" / "m.infernix")) != digest(str(tmp_path / "b" / "m.infernix"))
+    store = tmp_path / "golden.json"
+    iqs_e2e.golden(store, digest(str(tmp_path / "a" / "m.infernix")), "p", ["x"])
+    assert iqs_e2e.golden(store, digest(str(tmp_path / "moved.infernix")), "p", ["x"])["golden"]["equal"]
+    assert iqs_e2e.golden(store, digest(str(tmp_path / "b" / "m.infernix")), "p", ["x"])["golden"]["incompatible"]
+
+
+def test_identity_binds_the_finish_reason() -> None:
+    # RX-859
+    stop = {"content": "42", "reasoning": "", "finish_reason": "stop"}
+    cut = dict(stop, finish_reason="length")
+    assert iqs_e2e.same(stop, dict(stop)) and not iqs_e2e.same(stop, cut)
+    assert iqs_e2e.response_hash(stop) != iqs_e2e.response_hash(cut)
+
+
+def test_the_mmlu_grader_reads_the_answer_not_an_article() -> None:
+    # RX-856
+    letter = iqs_e2e.mmlu_letter
+    assert [letter(t) for t in ("B", " B.\n", "(C)", "**D**", "Answer: A", "The answer is B.", "B. Paris", "C, because")] == \
+        ["B", "B", "C", "D", "A", "B", "B", "C"]
+    assert letter("A reasonable answer is B") is None and letter("It is B") is None and letter("") is None
+    assert letter("Both A and B") is None
+
+
+def test_numeric_answers_compare_as_exact_finite_decimals() -> None:
+    # RX-860
+    equal = iqs_e2e.gsm_equal
+    assert equal("42.0", "42") and equal("42", "42.00") and equal("1250", "1,250") and equal("4.2e1", "42")
+    assert not equal("42.5", "42") and not equal(None, "42") and not equal("3/2", "1.5") and not equal("Infinity", "42")
+    assert not equal("0.1000000000000000000001", "0.1")           # exact, not a float comparison
+
+
+def test_a_task_sample_the_file_cannot_supply_is_an_error_not_a_smaller_sample() -> None:
+    # RX-861
+    assert len(iqs_e2e.gsm8k(250)) == 250 and len(iqs_e2e.gsm8k(8, first=16)) == 8
+    with pytest.raises(ValueError, match="234 rows after the first 16, 250 asked for"):
+        iqs_e2e.gsm8k(250, first=16)
+    with pytest.raises(ValueError, match="501 asked for"):
+        iqs_e2e.mmlu(501)
+    with pytest.raises(ValueError, match="positive"):
+        iqs_e2e.gsm8k(0)
+
+
+def test_a_server_option_cannot_override_what_the_check_sets() -> None:
+    # RX-857
+    for option in ("--max-concurrency", "--max-concurrency=1", "--port", "--port=9", "--reproducible"):
+        with pytest.raises(ValueError, match="set by the check itself"):
+            iqs_e2e.reject_harness_options(["--kv-dtype", "bf16", option])
+    iqs_e2e.reject_harness_options(["--kv-dtype", "bf16", "--max-context", "16384", "--spec", "off"])
+    with pytest.raises(SystemExit):
+        iqs_e2e.main(["tasks", "--serve", "s", "--artifact", "a", "--out", "o.json", "--server-arg=--max-concurrency=1"])
+
+
+def test_a_server_that_survives_the_timeout_is_killed_and_reaped(tmp_path, monkeypatch) -> None:
+    # RX-858
+    import io
+    import subprocess
+    import urllib.request
+
+    events = []
+
+    class Process:
+        pid = 7
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            events.append("terminate")
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            events.append(f"wait {timeout}")
+            if "kill" not in events:
+                raise subprocess.TimeoutExpired("serve", timeout)
+            return 0
+
+    monkeypatch.setattr(iqs_e2e.subprocess, "Popen", lambda *a, **k: Process())
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b'{"data": [{"id": "m"}]}'))
+    with iqs_e2e.server("exe", "art", [], tmp_path / "log"):
+        pass
+    assert events == ["terminate", "wait 120", "kill", "wait 60"]
+
+    class Unkillable(Process):
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("serve", timeout)
+
+    monkeypatch.setattr(iqs_e2e.subprocess, "Popen", lambda *a, **k: Unkillable())
+    with pytest.raises(RuntimeError, match="did not exit after being killed"):
+        with iqs_e2e.server("exe", "art", [], tmp_path / "log"):
+            pass
 
 
 def test_sensitivity_verdict_does_not_depend_on_order_for_equal_basenames(tmp_path) -> None:
@@ -140,9 +248,21 @@ def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp
 
     from contextlib import contextmanager
 
+    class Arm(str):
+        drafted: float | None = 0
+
+        def metric(self, name):
+            return self.drafted if self == "spec" else self.plain_drafted
+
+        plain_drafted: float | None = 0
+
+    drafts = {"spec": 5000.0, "plain": 0.0}
+
     @contextmanager
     def fake_server(exe, artifact, extra, log, concurrency=4):
-        yield "spec" if "--spec" in extra and "off" not in extra else "plain"
+        arm = Arm("spec" if "--spec" in extra and "off" not in extra else "plain")
+        arm.drafted, arm.plain_drafted = drafts["spec"], drafts["plain"]
+        yield arm
 
     monkeypatch.setattr(iqs_e2e, "server", fake_server)
     monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm: [
@@ -150,6 +270,28 @@ def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp
     args.samples = 20
     result = iqs_e2e.check_specdist(args)
     assert not result["passed"] and result["inconclusive"] and result["dof"] == [0, 0, 0, 0]
+
+    # RX-1413: identical-looking arms pass only when the speculative arm drafted and the plain one did not
+    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm: [
+        ["a" if i % 2 else "b" for i in range(samples)] for _ in prompts])
+    assert iqs_e2e.check_specdist(args)["passed"]
+    for spec, plain, text in ((0.0, 0.0, "drafted no tokens"), (None, 0.0, "reports no draft counter"),
+                              (5000.0, 12.0, "not a plain control"), (5000.0, None, "not a plain control")):
+        drafts.update(spec=spec, plain=plain)
+        result = iqs_e2e.check_specdist(args)
+        assert not result["passed"] and text in result["detail"], (spec, plain, result["detail"])
+        assert result["drafted_tokens"] == {"speculative": spec, "plain": plain}
+
+
+def test_a_counter_is_read_from_the_servers_metrics(monkeypatch) -> None:
+    import io
+    import urllib.request
+
+    body = (b"# TYPE infernix_spec_decode_draft_tokens_total counter\ninfernix_spec_decode_draft_tokens_total 42\n"
+            b"infernix_spec_decode_rounds_total 9\n")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(body))
+    client = iqs_e2e.Client("http://x", "m")
+    assert client.metric("spec_decode_draft_tokens_total") == 42.0 and client.metric("missing") is None
 
 
 def test_a_failed_batch_returns_without_waiting_for_requests_in_flight(monkeypatch) -> None:

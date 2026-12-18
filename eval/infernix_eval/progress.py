@@ -28,6 +28,8 @@ class _PlainState:
 class ProgressRenderer:
     """Render structured progress with Rich on a TTY and heartbeats otherwise."""
 
+    CLOSE_WAIT_SECONDS = 5.0
+
     def __init__(
         self,
         enabled: bool,
@@ -77,15 +79,22 @@ class ProgressRenderer:
     def _beat(self) -> None:
         tick = max(0.01, self.heartbeat_seconds / 4)
         while not self._stop.wait(tick):
+            # The lines are chosen under the lock and written outside it: a display that blocks (an unread pipe)
+            # must not keep the lock that close() and handle() need.
             with self._lock:
                 now = time.monotonic()
-                for state in self._plain.values():
-                    if (
-                        state.active
-                        and state.last_event is not None
-                        and now - state.last_print >= self.heartbeat_seconds
-                    ):
-                        self._print(state.last_event, state, now)
+                lines = [
+                    self._format(state.last_event, state, now)
+                    for state in self._plain.values()
+                    if state.active
+                    and state.last_event is not None
+                    and now - state.last_print >= self.heartbeat_seconds
+                ]
+            try:
+                for line in lines:
+                    self._write(line)
+            except Exception:  # noqa: BLE001 - the display is gone: the heartbeat ends with it
+                return
 
     def handle(self, event: RunEvent) -> None:
         if not self.enabled:
@@ -93,8 +102,10 @@ class ProgressRenderer:
         with self._lock:
             if self._rich is not None:
                 self._handle_rich(event)
-            else:
-                self._handle_plain(event)
+                return
+            line = self._handle_plain(event)
+        if line is not None:
+            self._write(line)
 
     def _handle_rich(self, event: RunEvent) -> None:
         job = _key(event)
@@ -128,7 +139,7 @@ class ProgressRenderer:
             if overall is not None:
                 self._rich.advance(overall, 1)
 
-    def _handle_plain(self, event: RunEvent) -> None:
+    def _handle_plain(self, event: RunEvent) -> str | None:
         now = time.monotonic()
         state = self._plain.setdefault(_key(event), _PlainState())
         if state.started == 0.0:
@@ -146,10 +157,14 @@ class ProgressRenderer:
             "retry",
         }
         if not important and now - state.last_print < self.heartbeat_seconds:
-            return
-        self._print(event, state, now)
+            return None
+        return self._format(event, state, now)
 
-    def _print(self, event: RunEvent, state: _PlainState, now: float) -> None:
+    def _write(self, line: str) -> None:
+        self.stream.write(line + "\n")
+        self.stream.flush()
+
+    def _format(self, event: RunEvent, state: _PlainState, now: float) -> str:
         state.last_print = now
         count = ""
         if event.completed is not None:
@@ -161,18 +176,22 @@ class ProgressRenderer:
             timing += f" rate={rate:.2f}/{event.unit or 'unit'}/s"
             if event.total is not None and event.total >= event.completed:
                 timing += f" eta={(event.total - event.completed) / rate:.1f}s"
-        print(
-            f"[{event.timestamp}] [{event.job_id or 'overall'}] {event.phase or event.kind}{count}{timing} {event.message}".rstrip(),
-            file=self.stream,
-            flush=True,
-        )
+        return f"[{event.timestamp}] [{event.job_id or 'overall'}] {event.phase or event.kind}{count}{timing} {event.message}".rstrip()
 
     def close(self) -> None:
+        """Stop the heartbeat and the live display; each wait is bounded, so a display that no longer accepts
+        output cannot hold the run's shutdown."""
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=self.CLOSE_WAIT_SECONDS)
             self._thread = None
-        with self._lock:
-            if self._rich is not None:
-                self._rich.stop()
-                self._rich = None
+        if not self._lock.acquire(timeout=self.CLOSE_WAIT_SECONDS):
+            return
+        try:
+            rich, self._rich = self._rich, None
+        finally:
+            self._lock.release()
+        if rich is not None:
+            stopper = threading.Thread(target=rich.stop, name="eval-progress-stop", daemon=True)
+            stopper.start()
+            stopper.join(timeout=self.CLOSE_WAIT_SECONDS)

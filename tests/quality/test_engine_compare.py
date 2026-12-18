@@ -375,8 +375,33 @@ def test_a_missing_payload_is_measured_again(tmp_path):
     assert "P-default-int8" not in engine_compare.report(config, resamples=50)["arms"]
 
 
-def test_a_replaced_later_shard_or_imported_rows_change_the_identity(tmp_path):
+def _declare_continuations(monkeypatch, declared: dict[str, list[str]]) -> None:
+    """Make the entries named in `declared` v3 artifacts whose directories declare those continuation files (the
+    fixture files are not real containers); any other file is no artifact."""
+    from types import SimpleNamespace
+
+    from tools.artifact import reader
+    from tools.artifact.schema import ArtifactError
+
+    class Opened:
+        def __init__(self, path):
+            names = declared.get(Path(path).name)
+            if names is None:
+                raise ArtifactError("not a v3 entry")
+            self.directory = SimpleNamespace(files=[SimpleNamespace(path=None)] + [SimpleNamespace(path=n) for n in names])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(reader, "Artifact", Opened)
+
+
+def test_a_replaced_later_shard_or_imported_rows_change_the_identity(tmp_path, monkeypatch):
     # RX-142: an alternate artifact named by its first part, and an imported positions arm (an empty argv).
+    _declare_continuations(monkeypatch, {"alt-00001-of-00002.infernix": ["alt-00002-of-00002.infernix"]})
     (tmp_path / "work").mkdir()
     config = _config(tmp_path, work=str(tmp_path / "work"))  # the models lie outside the work directory
     models = tmp_path / "models"
@@ -514,8 +539,9 @@ def test_two_engine_names_that_resolve_to_one_id_are_refused_before_any_run(tmp_
         engine_compare.plan(_config(tmp_path, engines=engines))
 
 
-def test_a_companion_model_inside_the_work_directory_is_part_of_a_steps_identity(tmp_path):
+def test_a_companion_model_inside_the_work_directory_is_part_of_a_steps_identity(tmp_path, monkeypatch):
     # DR-278, DR-666
+    _declare_continuations(monkeypatch, {"m.infernix": ["m.infernix.part-0001"]})
     draft = tmp_path / "draft.infernix"
     draft.write_bytes(b"one")
     step = engine_compare.Step("P-x", "default", "P", ["certify.exe", "prefill", "--draft-model", str(draft)], 1)
@@ -702,3 +728,40 @@ def test_the_check_mode_of_report_exits_nonzero_on_a_failed_invariance_check(tmp
     _sealed(config)
     assert engine_compare.main(["report", str(tmp_path / "config.json")]) == 0
     assert engine_compare.main(["report", str(tmp_path / "config.json"), "--check"]) == 1
+
+
+def test_an_artifacts_files_are_the_ones_its_directory_declares(tmp_path, monkeypatch) -> None:
+    # RX-1089: continuation names are not guessed from a pattern
+    from types import SimpleNamespace
+
+    from tools.artifact import reader
+
+    class Opened:
+        directory = SimpleNamespace(files=[SimpleNamespace(path=None), SimpleNamespace(path="model-tail.bin"),
+                                           SimpleNamespace(path="other.vol")])
+
+        def __init__(self, path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(reader, "Artifact", Opened)
+    entry = tmp_path / "m.infernix"
+    assert engine_compare._artifact_files(str(entry)) == [entry, tmp_path / "model-tail.bin", tmp_path / "other.vol"]
+    monkeypatch.undo()
+    text = tmp_path / "corpus.txt"
+    text.write_text("not an artifact", encoding="utf-8")
+    assert engine_compare._artifact_files(str(text)) == [text]       # a file that is no v3 entry is itself
+
+
+def test_a_selection_naming_no_step_is_refused_not_reported_as_success(tmp_path, capsys) -> None:
+    # RX-920
+    config = _config(tmp_path)
+    known = engine_compare.plan(config)[0][0].id
+    assert engine_compare.run(config, only={"no-such-step"}) == 2
+    assert engine_compare.run(config, dry_run=True, only={known, "typo"}) == 2
+    assert "typo" in capsys.readouterr().err

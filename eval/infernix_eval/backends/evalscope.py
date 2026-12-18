@@ -396,6 +396,12 @@ class EvalScopeBackend:
         stamp.write_text(json.dumps({"identity": context.identity}) + "\n", encoding="utf-8")
         return cache
 
+    def discard_resume_cache(self, context: RunContext) -> None:
+        """Mark the cached predictions as made by no verifiable model: the next resume sets them aside."""
+        (context.job_dir / "predictions-model.json").write_text(
+            json.dumps({"identity": None}) + "\n", encoding="utf-8"
+        )
+
     def _task_dict(self, context: RunContext, use_cache: bool = False) -> dict[str, Any]:
         assert context.target is not None
         job = context.job
@@ -556,15 +562,17 @@ class EvalScopeBackend:
                     metrics["overall_partial_unofficial"] = partial
             if gap is not None:
                 problems.append(f"BFCL-v4 coverage incomplete: {gap}")
+            elif not is_formal_full and num == 0:
+                # custom, limited or repeated runs have no official coverage gate, but a score over no sample is
+                # no result
+                problems.append("the report scored no samples")
         elif context.job.dataset == "ifbench":
             metrics.update(self._named_metrics(report, _IFBENCH_METRICS))
             primary = "prompt_level_strict"
-            if "prompt_level_strict" in metrics:
-                score = metrics["prompt_level_strict"]
-            elif _finite(score):
-                metrics["prompt_level_strict"] = float(score)
-            else:
-                problems.append("the report holds no usable prompt_level_strict score")
+            # only the report's own prompt_level_strict metric carries that label: a generic score is not evidence
+            # of which IFBench measure it is
+            if "prompt_level_strict" not in metrics:
+                problems.append("the report holds no usable prompt_level_strict metric")
         if primary == "accuracy":
             # the report's own score, never a substitute: a missing or nonfinite one is a failed job
             if _finite(score):

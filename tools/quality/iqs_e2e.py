@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +49,19 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+HARNESS_OPTIONS = ("--port", "--max-concurrency", "--reproducible")  # the harness decides these, never the caller
+
+
+def reject_harness_options(extra: list[str]) -> None:
+    """An option the harness sets, repeated by a caller, would override it after the fact: the arm would then run on
+    another route or with fewer lanes than the check says (RX-857)."""
+    for option in extra:
+        for owned in HARNESS_OPTIONS:
+            if option == owned or option.startswith(owned + "="):
+                raise ValueError(f"{option} is set by the check itself (--max-concurrency, --port, --reproducible): "
+                                 "it cannot be passed as a server option")
 
 
 @contextmanager
@@ -78,6 +92,10 @@ def server(exe: str, artifact: str, extra: list[str], log: Path, concurrency: in
                 proc.wait(timeout=120)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=60)  # reaped before the next arm starts its server on the same GPU
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"infernix-serve (pid {proc.pid}) did not exit after being killed") from None
 
 
 class Client:
@@ -100,6 +118,15 @@ class Client:
                 "finish_reason": choice.get("finish_reason"),
                 "tokens": data.get("usage", {}).get("completion_tokens", 0)}
 
+    def metric(self, name: str) -> float | None:
+        """One of the server's Prometheus counters (infernix_<name>), or None when it reports none."""
+        with urllib.request.urlopen(self.base + "/metrics", timeout=60) as response:
+            text = response.read().decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            if line.startswith(f"infernix_{name} "):
+                return float(line.split()[1])
+        return None
+
     def many(self, requests: list[dict], workers: int) -> list[dict]:
         pool = futures.ThreadPoolExecutor(max_workers=workers)
         try:
@@ -118,14 +145,24 @@ class Client:
         return results
 
 
+def _rows(name: str, count: int, first: int = 0) -> list[dict]:
+    """`count` rows of a task file after its first `first`: fewer rows than asked is an error, never a smaller
+    sample reported against the asked-for count (RX-861)."""
+    if count <= 0:
+        raise ValueError(f"{name}: a positive row count is needed, got {count}")
+    lines = (TASKS / name).read_text(encoding="utf-8").splitlines()
+    rows = lines[first:first + count]
+    if len(rows) != count:
+        raise ValueError(f"{name} holds {max(len(lines) - first, 0)} rows after the first {first}, {count} asked for")
+    return [json.loads(line) for line in rows]
+
+
 def gsm8k(count: int, first: int = 0) -> list[dict]:
-    lines = (TASKS / "gsm8k-250.jsonl").read_text(encoding="utf-8").splitlines()
-    return [json.loads(line) for line in lines[first:first + count]]
+    return _rows("gsm8k-250.jsonl", count, first)
 
 
 def mmlu(count: int) -> list[dict]:
-    lines = (TASKS / "mmlu-500.jsonl").read_text(encoding="utf-8").splitlines()
-    return [json.loads(line) for line in lines[:count]]
+    return _rows("mmlu-500.jsonl", count)
 
 
 def identity_requests() -> tuple[list[dict], list[dict]]:
@@ -143,7 +180,29 @@ def identity_requests() -> tuple[list[dict], list[dict]]:
 
 
 def same(a: dict, b: dict) -> bool:
-    return a["content"] == b["content"] and a["reasoning"] == b["reasoning"]
+    """One response is the other: its text, its reasoning and how it ended (a stop and a length cut are different
+    results even when the text so far is equal)."""
+    return (a["content"] == b["content"] and a["reasoning"] == b["reasoning"]
+            and a["finish_reason"] == b["finish_reason"])
+
+
+def response_hash(o: dict) -> str:
+    return hashlib.sha256("\u0000".join((o["reasoning"], o["content"], str(o["finish_reason"]))).encode()).hexdigest()
+
+
+def artifact_digest(artifact: str) -> str:
+    """The artifact's content (every part), not its name or place: a re-published or replaced file under the same name
+    is another artifact, a moved one the same."""
+    from tools.quality.engine_compare import _artifact_files
+
+    outer = hashlib.sha256()
+    for part in _artifact_files(artifact):
+        inner = hashlib.sha256()
+        with part.open("rb") as handle:
+            while chunk := handle.read(8 << 20):
+                inner.update(chunk)
+        outer.update(inner.digest())
+    return outer.hexdigest()
 
 
 def check_identity(args) -> dict:
@@ -158,13 +217,14 @@ def check_identity(args) -> dict:
             for i, (a, b, c) in enumerate(zip(alone, together, again)):
                 if not same(a, b) or not same(a, c):
                     differences.append(f"{name} request {i}")
-            hashes += [hashlib.sha256((o["reasoning"] + "\u0000" + o["content"]).encode()).hexdigest() for o in alone]
+            hashes += [response_hash(o) for o in alone]
     result = {"passed": not differences, "requests": 2 * len(plain),
               "detail": "every response identical alone, together and reversed" if not differences
               else f"{len(differences)} differ: {', '.join(differences[:6])}", "differences": differences}
     if args.golden:
-        prompts = hashlib.sha256(json.dumps([plain, prefixed], sort_keys=True).encode()).hexdigest()
-        result.update(golden(Path(args.golden), args.artifact, prompts, hashes))
+        # what the hashes depend on besides the build: the requests, the artifact's content and the server options
+        prompts = hashlib.sha256(json.dumps([plain, prefixed, args.server_args], sort_keys=True).encode()).hexdigest()
+        result.update(golden(Path(args.golden), artifact_digest(args.artifact), prompts, hashes))
         result["detail"] += "; " + result["golden"]["detail"]
     if args.negative_control:
         with server(args.serve, args.artifact, args.server_args, args.log) as client:
@@ -196,21 +256,32 @@ def check_sensitivity(args) -> dict:
             else "no artifact's default route showed a difference, so the comparison is unproven (" + detail + ")"}
 
 
+GOLDEN_FORMAT = 2  # 2: hashes bind the finish reason; the artifact is its content digest (RX-859, RX-1406)
+
+
 def golden(store: Path, artifact: str, prompts: str, hashes: list[str]) -> dict:
     """The reproducible route's responses against the hashes an earlier build stored (recorded when absent).
+    `artifact` is the artifact's content digest and `prompts` the digest of the requests and server options.
     Disclosure, not a criterion: a changed hash is a numerics change for the release to declare, which then
     records the new hashes this result carries."""
     if not store.is_file():
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({"artifact": Path(artifact).name, "prompts": prompts, "hashes": hashes},
-                                    indent=1) + "\n", encoding="utf-8")
+        store.write_text(json.dumps({"format": GOLDEN_FORMAT, "artifact": artifact, "prompts": prompts,
+                                     "hashes": hashes}, indent=1) + "\n", encoding="utf-8")
         return {"golden": {"equal": True, "recorded": True, "detail": f"recorded {len(hashes)} golden hashes"}}
     record = json.loads(store.read_text(encoding="utf-8"))
     stored = record["hashes"]
     # hashes of another artifact or another request set say nothing about this build's numerics, and a different
     # number of cases is a different comparison, not a changed response: report those as incompatible baselines
-    if record.get("artifact") != Path(artifact).name or record.get("prompts") != prompts:
-        what = "another artifact" if record.get("artifact") != Path(artifact).name else "another request set"
+    if record.get("format") != GOLDEN_FORMAT:
+        what = "an older format (they bind neither the finish reason nor the artifact's content)"
+    elif record.get("artifact") != artifact:
+        what = "another artifact (by content)"
+    elif record.get("prompts") != prompts:
+        what = "another request set or other server options"
+    else:
+        what = None
+    if what is not None:
         return {"golden": {"equal": False, "incompatible": True, "changed": [], "hashes": hashes,
                            "detail": f"{store} holds hashes of {what}: not comparable, record it again for this "
                                      "artifact to compare later builds"}}
@@ -250,6 +321,7 @@ def summarize(outputs: list[dict]) -> dict:
 
 
 def check_longgen(args) -> dict:
+    gsm8k(args.count, first=16)  # the rows exist before any server starts
     with server(args.serve, args.artifact, args.server_args + ["--reproducible"], args.log) as client:
         base = summarize(generate_long(client, args.count, args.max_tokens))
     with server(args.serve, args.artifact, args.server_args, args.log) as client:
@@ -367,8 +439,10 @@ def check_specdist(args) -> dict:
     # serve speculates by default (--spec auto), so the plain arm says --spec off
     with server(args.serve, args.artifact, args.server_args + args.spec_args, args.log, concurrency=8) as client:
         with_spec = sample(client, prompts, args.samples, arm=0)
+        drafted = client.metric("spec_decode_draft_tokens_total")  # the arm's own count, from the server
     with server(args.serve, args.artifact, args.server_args + ["--spec", "off"], args.log, concurrency=8) as client:
         without = sample(client, prompts, args.samples, arm=1)
+        control = client.metric("spec_decode_draft_tokens_total")
     for arm in (with_spec, without):
         if len(arm) != len(prompts) or any(len(s) != args.samples for s in arm):
             raise RuntimeError(f"specdist expected {args.samples} samples for each of {len(prompts)} prompts per arm")
@@ -381,8 +455,20 @@ def check_specdist(args) -> dict:
     detail = "speculative sampling matches plain sampling: p " + ", ".join(f"{p:.3g}" for p, _ in tests)
     if empty:
         detail = f"inconclusive: prompts {empty} gave no category to compare (degrees of freedom 0); " + detail
-    return {"passed": passed, "inconclusive": bool(empty), "p_values": [p for p, _ in tests],
-            "dof": [d for _, d in tests], "detail": detail}
+    # Without observed drafts the arms are both plain sampling: equal by construction, which says nothing about
+    # speculation (RX-1413). The treatment must have drafted and the control not.
+    inconclusive = bool(empty)
+    if not drafted:
+        passed, inconclusive = False, True
+        detail = ("inconclusive: the speculative arm drafted no tokens"
+                  + (" (the server reports no draft counter)" if drafted is None else "") + "; " + detail)
+    if control is None or control > 0:
+        passed = False
+        detail = ("the plain arm's draft counter is " + ("missing" if control is None else f"{control:g}")
+                  + ", so it is not a plain control; " + detail)
+    return {"passed": passed, "inconclusive": inconclusive, "p_values": [p for p, _ in tests],
+            "dof": [d for _, d in tests], "drafted_tokens": {"speculative": drafted, "plain": control},
+            "detail": detail}
 
 
 GSM_NUMBER = r"-?\d[\d,]*(?:\.\d+)?"
@@ -400,11 +486,33 @@ def gsm_answer(text: str) -> str | None:
     return found[-1].replace(",", "") if found else None
 
 
-def run_tasks(client: Client, gsm_count: int, mmlu_count: int) -> tuple[list[bool], list[bool]]:
+def gsm_equal(answer: str | None, key: str) -> bool:
+    """The answer is the key's number: equal as exact finite decimals, so 42.0 and 4.2e1 are 42 (RX-860)."""
+    if answer is None:
+        return False
+    try:
+        a, b = Decimal(answer.replace(",", "")), Decimal(key.replace(",", ""))
+    except InvalidOperation:
+        return False
+    return a.is_finite() and b.is_finite() and a == b
+
+
+MMLU_ANSWER = re.compile(r"(?:(?i:(?:the\s+)?answer)\s*(?:(?i:is)\s*)?:?\s*)?\(?([ABCD])(?=\)|[.:,;]|\s*$|\s*\n)")
+
+
+def mmlu_letter(text: str) -> str | None:
+    """The letter a reply starts with, as the answer ('B', 'B.', '(B)', 'B. text', 'Answer: B'): the letter ends its
+    first word. A standalone A-D elsewhere ('A reasonable answer is B') is no answer (RX-856)."""
+    match = MMLU_ANSWER.match(text.strip().replace("*", "").strip())
+    return match.group(1) if match else None
+
+
+def run_tasks(client: Client, gsm_count: int, mmlu_count: int) -> tuple[list[bool], list[bool], dict]:
     gsm = gsm8k(gsm_count)
     gsm_out = client.many([{"messages": [{"role": "user", "content": it["question"] + "\nEnd with 'Answer: <number>'."}],
                             "max_tokens": 400} for it in gsm], workers=8)
-    gsm_ok = [gsm_answer(o["content"]) == it["answer"].replace(",", "") for o, it in zip(gsm_out, gsm)]
+    gsm_ok = [gsm_equal(gsm_answer(o["content"]), it["answer"]) for o, it in zip(gsm_out, gsm)]
+    unparsed = {"gsm8k": sum(1 for o in gsm_out if gsm_answer(o["content"]) is None)}
     questions = mmlu(mmlu_count)
     prompts = []
     for q in questions:
@@ -412,19 +520,20 @@ def run_tasks(client: Client, gsm_count: int, mmlu_count: int) -> tuple[list[boo
         prompts.append({"messages": [{"role": "user", "content": f"{q['question']}\n{options}\nAnswer with the letter only."}],
                         "max_tokens": 8})
     mmlu_out = client.many(prompts, workers=8)
-    mmlu_ok = []
-    for o, q in zip(mmlu_out, questions):
-        found = re.search(r"\b([ABCD])\b", o["content"])
-        mmlu_ok.append(bool(found) and found.group(1) == q["answer"])
-    return gsm_ok, mmlu_ok
+    letters = [mmlu_letter(o["content"]) for o in mmlu_out]
+    mmlu_ok = [letter == q["answer"] for letter, q in zip(letters, questions)]
+    unparsed["mmlu"] = sum(1 for letter in letters if letter is None)  # a reply in no answer format counts wrong
+    return gsm_ok, mmlu_ok, unparsed
 
 
 def check_tasks(args) -> dict:
+    gsm8k(args.gsm8k)  # the rows exist before any server starts
+    mmlu(args.mmlu)
     with server(args.serve, args.artifact, args.server_args + ["--reproducible"], args.log, concurrency=8) as client:
         base = run_tasks(client, args.gsm8k, args.mmlu)
     with server(args.serve, args.artifact, args.server_args, args.log, concurrency=8) as client:
         fast = run_tasks(client, args.gsm8k, args.mmlu)
-    result = {"passed": True, "tasks": {}}
+    result = {"passed": True, "tasks": {}, "unparsed": {"reproducible": base[2], "default": fast[2]}}
     for name, a, b in (("gsm8k", base[0], fast[0]), ("mmlu", base[1], fast[1])):
         result["tasks"][name] = paired_loss(a, b, TASK_MARGINS[name])
         result["passed"] = result["passed"] and result["tasks"][name]["passed"]
@@ -502,6 +611,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.check != "sensitivity" and not (args.serve and args.artifact):
         parser.error(f"{args.check} needs --serve and --artifact")
+    try:
+        reject_harness_options(args.server_args + args.spec_args)
+    except ValueError as error:
+        parser.error(str(error))
     args.log = args.log or args.out.with_suffix(".serve.log")
     started = time.time()
     try:
