@@ -48,6 +48,8 @@ constexpr std::array kGeometries{
     Geometry{2048, 512, 509U},   Geometry{2048, 2048, 521U},  Geometry{2048, 10240, 523U},
     // Its QSA parent [9,856, 2,048] as the --a8-activations Q8 copy that decode and verification read.
     Geometry{9856, 2048, 587U},
+    // Its DSpine2 drafter's bridge: the core head and the core embedding (the copy's sliced-K routes).
+    Geometry{8192, 2048, 601U},  Geometry{2048, 8192, 607U},
     // An unregistered geometry on the runtime-shape route (predicated SIMT, then MMA tiles).
     Geometry{2560, 4096, 331U}};
 
@@ -145,6 +147,7 @@ int q8_a16_column_invariance() {
           std::pair{Geometry{2048, 2048, 569U}, 8},  std::pair{Geometry{2048, 10240, 571U}, 8},
           std::pair{Geometry{2048, 4096, 577U}, 8},
           std::pair{Geometry{9856, 2048, 593U}, 16},
+          std::pair{Geometry{8192, 2048, 611U}, 16}, std::pair{Geometry{2048, 8192, 613U}, 16},
           std::pair{Geometry{2560, 4096, 409U}, 8}}) {
         const auto host = make_q8_g32_fp16_weight(shape.n, shape.k, shape.seed);
         std::vector<std::uint16_t> activation(static_cast<std::size_t>(shape.k) * kColumns);

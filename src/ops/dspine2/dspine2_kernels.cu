@@ -86,27 +86,31 @@ __global__ void gather_context_kernel(DSpine2Ring ring, const std::int32_t* __re
 
 struct NormSegments {
     DSpine2NormSegment s[6];
-    int offsets[6];
+    DSpine2NormOutput out[6];
     int count;
-    int out_rows;
     float eps;
 };
 
-__global__ void norm_concat_kernel(NormSegments segs, bf16* __restrict__ out) {
+// One CTA per (column, segment): thread t takes rows [8 t, 8 t + 8) (a segment of at most 2048 rows), its weights
+// read beside its values.
+__global__ void norm_concat_kernel(NormSegments segs) {
     __shared__ float shared[Threads / 32];
-    const int column = static_cast<int>(blockIdx.x), i = static_cast<int>(blockIdx.y);
+    const int column = static_cast<int>(blockIdx.x), i = static_cast<int>(blockIdx.y), c = static_cast<int>(threadIdx.x);
     const DSpine2NormSegment seg = segs.s[i];
-    const auto* x                = static_cast<const bf16*>(seg.x) + static_cast<std::int64_t>(column) * seg.stride;
-    const auto* w                = static_cast<const bf16*>(seg.weight);
-    float sum                    = 0.0F;
-    for (int d = static_cast<int>(threadIdx.x); d < seg.rows; d += Threads) {
-        const float v = ld(x + d);
-        sum += v * v;
+    const bool live              = 8 * c < seg.rows;
+    float v[8] = {}, w[8] = {};
+    if (live) {
+        ld8(static_cast<const bf16*>(seg.x) + static_cast<std::int64_t>(column) * seg.stride + 8 * c, v);
+        ld8(static_cast<const bf16*>(seg.weight) + 8 * c, w);
     }
-    const float total = block_sum<Threads>(sum, shared);
-    const float inv   = rsqrtf(total / static_cast<float>(seg.rows) + segs.eps);
-    bf16* o           = out + static_cast<std::int64_t>(column) * segs.out_rows + segs.offsets[i];
-    for (int d = static_cast<int>(threadIdx.x); d < seg.rows; d += Threads) o[d] = to_bf(ld(x + d) * inv * ld(w + d));
+    float sum = 0.0F;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sum += v[k] * v[k];
+    const float inv = rsqrtf(block_sum<Threads>(sum, shared) / static_cast<float>(seg.rows) + segs.eps);
+    if (!live) return;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = v[k] * inv * w[k];
+    st8(static_cast<bf16*>(segs.out[i].out) + static_cast<std::int64_t>(column) * segs.out[i].stride + 8 * c, v);
 }
 
 __global__ void silu_regroup_kernel(const bf16* __restrict__ x, int rows, int columns, int groups,
@@ -240,10 +244,12 @@ __global__ void conv_finish_kernel(const bf16* __restrict__ x, const bf16* __res
     // Every thread has read its residual values; the writes may begin (each thread writes only its own).
     for (int k = 0; k < PerThread; ++k) residual[static_cast<std::int64_t>(column) * H + threadIdx.x + k * Threads] = to_bf(v[k]);
     if (norm == nullptr) return;
+    float w[PerThread];
+    for (int k = 0; k < PerThread; ++k) w[k] = ld(norm + threadIdx.x + k * Threads);
     const float inv = rsqrtf(block_sum<Threads>(sq, shared) / H + eps);
     for (int k = 0; k < PerThread; ++k) {
         const int d = static_cast<int>(threadIdx.x) + k * Threads;
-        out[static_cast<std::int64_t>(column) * H + d] = to_bf(v[k] * inv * ld(norm + d));
+        out[static_cast<std::int64_t>(column) * H + d] = to_bf(v[k] * inv * w[k]);
     }
 }
 
@@ -376,15 +382,16 @@ __global__ void norm_senders_kernel(const bf16* __restrict__ x, const bf16* __re
     __shared__ float shared[Threads / 32];
     const int j = static_cast<int>(blockIdx.x), b = j / 6, s = j % 6;
     const bf16* src = x + (static_cast<std::int64_t>(b) * S + s) * H;
-    float v[PerThread], sq = 0.0F;
+    float v[PerThread], wv[PerThread], sq = 0.0F;
     for (int k = 0; k < PerThread; ++k) {
-        v[k] = ld(src + threadIdx.x + k * Threads);
+        v[k]  = ld(src + threadIdx.x + k * Threads);
+        wv[k] = ld(w + threadIdx.x + k * Threads);
         sq += v[k] * v[k];
     }
     const float inv = rsqrtf(block_sum<Threads>(sq, shared) / H + eps);
     for (int k = 0; k < PerThread; ++k) {
         const int d = static_cast<int>(threadIdx.x) + k * Threads;
-        out[static_cast<std::int64_t>(j) * H + d] = to_bf(v[k] * inv * ld(w + d));
+        out[static_cast<std::int64_t>(j) * H + d] = to_bf(v[k] * inv * wv[k]);
     }
 }
 
@@ -434,20 +441,29 @@ __global__ void bridge_clusters_kernel(const bf16* __restrict__ logits, const st
     }
 }
 
-// One warp per id: grid (columns, ceil(M / 8)).
+// One warp per id, grid (columns, ceil(M / 8)): lane l takes chunks l + 32 j (j < 8) of the row and of x, the row's
+// loads all issued first; FP32 in chunk order, then the warp's butterfly.
 __global__ void row_dots_kernel(DSpine2TableRows rows, const std::int32_t* __restrict__ ids, std::int64_t stride, int m,
                                 const bf16* __restrict__ x, float* __restrict__ out, std::int64_t out_stride) {
-    __shared__ float xs[H];
+    constexpr int Chunks = H / 8 / 32;
     const int n = static_cast<int>(blockIdx.x);
-    for (int d = static_cast<int>(threadIdx.x); d < H; d += Threads) xs[d] = ld(x + static_cast<std::int64_t>(n) * H + d);
-    __syncthreads();
     const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
     const int i    = static_cast<int>(blockIdx.y) * (Threads / 32) + warp;
     if (i >= m) return;
     const int id = ids[static_cast<std::int64_t>(n) * stride + i];
     float sum    = 0.0F;
     if (id >= 0) {
-        for (int d = lane; d < H; d += 32) sum += table_value(rows, id, d) * xs[d];
+        float r[Chunks][8];
+#pragma unroll
+        for (int j = 0; j < Chunks; ++j) table_chunk(rows, id, lane + 32 * j, r[j]);
+        const bf16* xc = x + static_cast<std::int64_t>(n) * H;
+#pragma unroll
+        for (int j = 0; j < Chunks; ++j) {
+            float xv[8];
+            ld8(xc + 8 * (lane + 32 * j), xv);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum += r[j][k] * xv[k];
+        }
         sum = warp_sum(sum);
     }
     if (lane == 0) out[static_cast<std::int64_t>(n) * out_stride + i] = id >= 0 ? sum : -CUDART_INF_F;
@@ -491,96 +507,101 @@ __global__ void bridge_embed_partial_kernel(const bf16* __restrict__ p_dynamic, 
         const int id  = ids[static_cast<std::int64_t>(n) * 512 + i];
         const float p = ld(p_dynamic + static_cast<std::int64_t>(n) * 512 + i);
         if (id < 0 || p == 0.0F) continue;
-        if (embed.q8) {
-            const auto* row   = static_cast<const std::int8_t*>(embed.values) + static_cast<std::int64_t>(id) * embed.row_pad;
-            const uint2 codes = reinterpret_cast<const uint2*>(row)[t];
-            const float scale = __half2float(static_cast<const __half*>(embed.scales)[static_cast<std::int64_t>(id) * (embed.row_pad / 32) + t / 4]);
-            const auto* c     = reinterpret_cast<const std::int8_t*>(&codes);
+        float v[8];
+        table_chunk(embed, id, t, v);
 #pragma unroll
-            for (int k = 0; k < 8; ++k) acc[k] += p * (static_cast<float>(c[k]) * scale);
-        } else {
-            const uint4 w = reinterpret_cast<const uint4*>(static_cast<const bf16*>(embed.values) +
-                                                           static_cast<std::int64_t>(id) * embed.row_pad)[t];
-            const bf16* e = reinterpret_cast<const bf16*>(&w);
-#pragma unroll
-            for (int k = 0; k < 8; ++k) acc[k] += p * __bfloat162float(e[k]);
-        }
+        for (int k = 0; k < 8; ++k) acc[k] += p * v[k];
     }
     float4* out = reinterpret_cast<float4*>(partial + (static_cast<std::int64_t>(chunk) * senders + n) * H + 8 * t);
     out[0]      = make_float4(acc[0], acc[1], acc[2], acc[3]);
     out[1]      = make_float4(acc[4], acc[5], acc[6], acc[7]);
 }
 
+// grid (B, 7, H / 256): thread t is dimension blockIdx.z 256 + t of row s.
 __global__ void bridge_embed_finish_kernel(const bf16* __restrict__ embedded, const bf16* __restrict__ core,
                                            const float* __restrict__ partial, int senders, bf16* __restrict__ e_in) {
     const int b = static_cast<int>(blockIdx.x), s = static_cast<int>(blockIdx.y); // s 0..6
-    for (int k = 0; k < PerThread; ++k) {
-        const int d           = static_cast<int>(threadIdx.x) + k * Threads;
-        const std::int64_t at = (static_cast<std::int64_t>(b) * S + s) * H + d;
-        if (s == 0) {
-            e_in[at] = embedded[static_cast<std::int64_t>(b) * H + d];
-            continue;
-        }
-        const int n = b * 6 + s - 1;
-        // The reference's FP32 einsum over the 512 dynamic rows, then added to the rounded core product.
-        float dyn = 0.0F;
-        for (int c = 0; c < kEmbedChunks; ++c) dyn += partial[(static_cast<std::int64_t>(c) * senders + n) * H + d];
-        e_in[at] = to_bf(ld(core + static_cast<std::int64_t>(n) * H + d) + dyn);
+    const int d           = static_cast<int>(blockIdx.z) * Threads + static_cast<int>(threadIdx.x);
+    const std::int64_t at = (static_cast<std::int64_t>(b) * S + s) * H + d;
+    if (s == 0) {
+        e_in[at] = embedded[static_cast<std::int64_t>(b) * H + d];
+        return;
     }
+    const int n = b * 6 + s - 1;
+    // The reference's FP32 einsum over the 512 dynamic rows (its partials in chunk order), then added to the rounded
+    // core product.
+    float parts[kEmbedChunks];
+#pragma unroll
+    for (int c = 0; c < kEmbedChunks; ++c) parts[c] = partial[(static_cast<std::int64_t>(c) * senders + n) * H + d];
+    const float base = ld(core + static_cast<std::int64_t>(n) * H + d);
+    float dyn        = 0.0F;
+#pragma unroll
+    for (int c = 0; c < kEmbedChunks; ++c) dyn += parts[c];
+    e_in[at] = to_bf(base + dyn);
 }
 
-// One CTA of 512 threads per lane: thread d is spine dimension d (head d / 64).
+// One CTA of 64 threads per (lane, head): thread e is spine dimension d = 64 h + e. Every input of the CTA is read
+// before the first barrier.
 __global__ void spine_kernel(const bf16* __restrict__ en_all, const bf16* __restrict__ hn_all,
                              const float* __restrict__ gate_biases, const float* __restrict__ rec_biases, int hop,
                              float* __restrict__ u, bf16* __restrict__ u_mod, bf16* __restrict__ steer_in) {
-    __shared__ float qs[S][512];
-    __shared__ float ks[S][512];
-    __shared__ float probs[8][S][S];
-    const int b = static_cast<int>(blockIdx.x), d = static_cast<int>(threadIdx.x);
+    __shared__ float qs[S][64];
+    __shared__ float ks[S][64];
+    __shared__ float vs[S][64];
+    __shared__ float probs[S][S];
+    const int b = static_cast<int>(blockIdx.x), h = static_cast<int>(blockIdx.y), e = static_cast<int>(threadIdx.x);
+    const int d = h * 64 + e;
+    float adj[S], gate[S], cx[S], previous[S];
+    bf16 steer[S];
+    const float gate_bias = gate_biases[hop * 512 + d];
+    const float decay     = hop > 0 ? sigmoid(rec_biases[(hop - 1) * 512 + d]) : 0.0F;
+#pragma unroll
     for (int i = 0; i < S; ++i) {
         const std::int64_t col = static_cast<std::int64_t>(b) * S + i;
-        qs[i][d]               = ld(hn_all + col * 1536 + d);
-        ks[i][d]               = ld(en_all + col * 2560 + d);
+        qs[i][e]    = ld(hn_all + col * 1536 + d);
+        ks[i][e]    = ld(en_all + col * 2560 + d);
+        vs[i][e]    = ld(en_all + col * 2560 + 512 + d);
+        adj[i]      = ld(en_all + col * 2560 + 1024 + d);
+        gate[i]     = ld(hn_all + col * 1536 + 512 + d) + ld(en_all + col * 2560 + 1536 + d);
+        cx[i]       = ld(hn_all + col * 1536 + 1024 + d);
+        previous[i] = hop > 0 ? u[col * 512 + d] : 0.0F;
+        steer[i]    = en_all[col * 2560 + 2048 + d];
     }
     __syncthreads();
-    // 8 heads x 7 x 7 scores: thread t < 392 computes one.
-    if (d < 8 * S * S) {
-        const int h = d / (S * S), i = (d / S) % S, j = d % S;
+    // The head's 7 x 7 scores: thread e < 49 computes one.
+    if (e < S * S) {
+        const int i = e / S, j = e % S;
         float score = -CUDART_INF_F;
         if (j <= i) {
             float dot = 0.0F;
-            for (int e = 0; e < 64; ++e) dot += qs[i][h * 64 + e] * ks[j][h * 64 + e];
+            for (int q = 0; q < 64; ++q) dot += qs[i][q] * ks[j][q];
             const float slope = -0.25F * exp2f(static_cast<float>(h) / 7.0F);
             score             = dot * 0.125F + slope * static_cast<float>(i - j);
         }
-        probs[h][i][j] = score;
+        probs[i][j] = score;
     }
     __syncthreads();
-    if (d < 8 * S) {
-        const int h = d / S, i = d % S;
+    if (e < S) {
+        const int i = e;
         float m = -CUDART_INF_F;
-        for (int j = 0; j <= i; ++j) m = fmaxf(m, probs[h][i][j]);
+        for (int j = 0; j <= i; ++j) m = fmaxf(m, probs[i][j]);
         float sum = 0.0F;
-        for (int j = 0; j <= i; ++j) sum += expf(probs[h][i][j] - m);
-        for (int j = 0; j < S; ++j) probs[h][i][j] = j <= i ? expf(probs[h][i][j] - m) / sum : 0.0F;
+        for (int j = 0; j <= i; ++j) sum += expf(probs[i][j] - m);
+        for (int j = 0; j < S; ++j) probs[i][j] = j <= i ? expf(probs[i][j] - m) / sum : 0.0F;
     }
     __syncthreads();
-    const int h = d / 64;
+#pragma unroll
     for (int i = 0; i < S; ++i) {
         const std::int64_t col = static_cast<std::int64_t>(b) * S + i;
         float agg              = 0.0F;
-        for (int j = 0; j <= i; ++j) agg += probs[h][i][j] * ld(en_all + (static_cast<std::int64_t>(b) * S + j) * 2560 + 512 + d);
-        const float adj  = ld(en_all + col * 2560 + 1024 + d);
-        const float ge   = ld(en_all + col * 2560 + 1536 + d);
-        const float gq   = ld(hn_all + col * 1536 + 512 + d);
-        const float cx   = ld(hn_all + col * 1536 + 1024 + d);
-        const float g    = sigmoid(gq + ge + gate_biases[hop * 512 + d]);
-        const float msg  = g * (agg + adj);
-        float value      = msg;
-        if (hop > 0) value = sigmoid(rec_biases[(hop - 1) * 512 + d]) * u[col * 512 + d] + msg;
-        u[col * 512 + d] = value;
-        u_mod[col * 512 + d]       = to_bf(value * (1.0F + tanhf(cx)));
-        steer_in[col * 1024 + d]       = en_all[col * 2560 + 2048 + d];
+        for (int j = 0; j <= i; ++j) agg += probs[i][j] * vs[j][e];
+        // ld(gq) + ld(ge) + bias in the reference's order: (gq + ge) + bias.
+        const float g   = sigmoid(gate[i] + gate_bias);
+        const float msg = g * (agg + adj[i]);
+        const float value = hop > 0 ? decay * previous[i] + msg : msg;
+        u[col * 512 + d]               = value;
+        u_mod[col * 512 + d]           = to_bf(value * (1.0F + tanhf(cx[i])));
+        steer_in[col * 1024 + d]       = steer[i];
         steer_in[col * 1024 + 512 + d] = to_bf(value);
     }
 }
@@ -596,69 +617,90 @@ __global__ void bridge_write_kernel(const bf16* __restrict__ wproj, const float*
         v[k] = ld(h + base + threadIdx.x + k * Threads);
         sq += v[k] * v[k];
     }
+    float wp[PerThread], cv[PerThread], nw[PerThread];
+    for (int k = 0; k < PerThread; ++k) {
+        const int d = static_cast<int>(threadIdx.x) + k * Threads;
+        wp[k]       = ld(wproj + base + d);
+        cv[k]       = ld(ctx + static_cast<std::int64_t>(b) * ctx_stride + d);
+        nw[k]       = ld(norm + d);
+    }
     const float rmsh = sqrtf(fmaxf(block_sum<Threads>(sq, shared) / H, 1e-30F));
     const float ws   = write_scales[hop];
     float sq2        = 0.0F;
     for (int k = 0; k < PerThread; ++k) {
-        const int d = static_cast<int>(threadIdx.x) + k * Threads;
-        float x     = bfr(v[k] + rmsh * ws * ld(wproj + base + d));
-        x           = bfr(x + ld(ctx + static_cast<std::int64_t>(b) * ctx_stride + d));
-        v[k]        = x;
+        float x = bfr(v[k] + rmsh * ws * wp[k]);
+        x       = bfr(x + cv[k]);
+        v[k]    = x;
         sq2 += x * x;
     }
     const float inv = rsqrtf(block_sum<Threads>(sq2, shared) / H + eps);
     for (int k = 0; k < PerThread; ++k) {
         const int d  = static_cast<int>(threadIdx.x) + k * Threads;
         h[base + d]  = to_bf(v[k]);
-        hn[base + d] = to_bf(v[k] * inv * ld(norm + d));
+        hn[base + d] = to_bf(v[k] * inv * nw[k]);
     }
 }
 
 // ---- the tail corrector ---------------------------------------------------------------------------------------------
 
+// A CTA per id, thread t its chunk t (H / 8 = 256 chunks).
 __global__ void gather_rows_kernel(DSpine2TableRows rows, const std::int32_t* __restrict__ ids, bf16* __restrict__ out) {
-    const int n = static_cast<int>(blockIdx.x);
+    const int n = static_cast<int>(blockIdx.x), c = static_cast<int>(threadIdx.x);
     const int id = ids[n];
-    for (int d = static_cast<int>(threadIdx.x); d < H; d += Threads) {
-        out[static_cast<std::int64_t>(n) * H + d] = to_bf(id >= 0 && id < rows.rows ? table_value(rows, id, d) : 0.0F);
-    }
+    float v[8]   = {};
+    if (id >= 0 && id < rows.rows) table_chunk(rows, id, c, v);
+    st8(out + static_cast<std::int64_t>(n) * H + 8 * c, v);
 }
 
 // One CTA per (lane, part): part 0 the innovation's diff norm, 1 its spine norm, 2 the embedding norm, 3 the head norm.
-__global__ void tail_input_kernel(const bf16* __restrict__ e, const bf16* __restrict__ w, const bf16* __restrict__ e_in,
-                                  const float* __restrict__ u, int step, const bf16* __restrict__ innov_norm,
-                                  const bf16* __restrict__ spine_norm, const bf16* __restrict__ embed_norm,
-                                  const bf16* __restrict__ lm_norm, float eps, bf16* __restrict__ innov,
-                                  bf16* __restrict__ gu_in) {
+// Thread t takes rows [8 t, 8 t + 8); the token's rows are read in place (rounded to BF16, as a gathered copy holds
+// them), the norm's weights beside them.
+__global__ void tail_input_kernel(DSpine2TailRows rows, const std::int32_t* __restrict__ tokens,
+                                  const bf16* __restrict__ e_in, const float* __restrict__ u, int step,
+                                  const bf16* __restrict__ innov_norm, const bf16* __restrict__ spine_norm,
+                                  const bf16* __restrict__ embed_norm, const bf16* __restrict__ lm_norm, float eps,
+                                  bf16* __restrict__ innov, bf16* __restrict__ gu_in) {
     __shared__ float shared[Threads / 32];
-    const int b = static_cast<int>(blockIdx.x), part = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.x), part = static_cast<int>(blockIdx.y), c = static_cast<int>(threadIdx.x);
     const std::int64_t col = static_cast<std::int64_t>(b) * S + step;
-    const int rows         = part == 1 ? 512 : H;
-    float v[PerThread], sq = 0.0F;
-    for (int k = 0; k < PerThread; ++k) {
-        const int d = static_cast<int>(threadIdx.x) + k * Threads;
-        float x     = 0.0F;
-        if (d < rows) {
-            switch (part) {
-            case 0: x = bfr(ld(e + static_cast<std::int64_t>(b) * H + d) - ld(e_in + col * H + d)); break;
-            case 1: x = bfr(u[col * 512 + d]); break;
-            case 2: x = ld(e + static_cast<std::int64_t>(b) * H + d); break;
-            default: x = ld(w + static_cast<std::int64_t>(b) * H + d); break;
+    const int count        = part == 1 ? 512 : H;
+    const bool live        = 8 * c < count;
+    const bf16* weight     = part == 0 ? innov_norm : part == 1 ? spine_norm : part == 2 ? embed_norm : lm_norm;
+    float x[8] = {}, w[8] = {};
+    if (live) {
+        ld8(weight + 8 * c, w);
+        if (part == 1) {
+            const float4* p = reinterpret_cast<const float4*>(u + col * 512 + 8 * c);
+            const float4 a = p[0], q = p[1];
+            const float uv[8] = {a.x, a.y, a.z, a.w, q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] = bfr(uv[k]);
+        } else {
+            const bool head        = part == 3;
+            const DSpine2TableRows& t = head ? rows.head : rows.embed;
+            const bool by_lane     = head ? rows.head_by_lane : rows.embed_by_lane;
+            table_chunk(t, by_lane ? b : tokens[b], c, x);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] = bfr(x[k]);
+            if (part == 0) {
+                float in[8];
+                ld8(e_in + col * H + 8 * c, in);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) x[k] = bfr(x[k] - in[k]);
             }
         }
-        v[k] = x;
-        sq += x * x;
     }
-    const float inv = rsqrtf(block_sum<Threads>(sq, shared) / static_cast<float>(rows) + eps);
-    const bf16* weight = part == 0 ? innov_norm : part == 1 ? spine_norm : part == 2 ? embed_norm : lm_norm;
-    for (int k = 0; k < PerThread; ++k) {
-        const int d = static_cast<int>(threadIdx.x) + k * Threads;
-        if (d >= rows) continue;
-        const bf16 y = to_bf(v[k] * inv * ld(weight + d));
-        if (part == 0) innov[static_cast<std::int64_t>(b) * 2560 + d] = y;
-        else if (part == 1) innov[static_cast<std::int64_t>(b) * 2560 + H + d] = y;
-        else gu_in[static_cast<std::int64_t>(b) * 3 * H + (part - 1) * H + d] = y;
-    }
+    float sq = 0.0F;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sq += x[k] * x[k];
+    const float inv = rsqrtf(block_sum<Threads>(sq, shared) / static_cast<float>(count) + eps);
+    if (!live) return;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) x[k] = x[k] * inv * w[k];
+    bf16* out = part == 0   ? innov + static_cast<std::int64_t>(b) * 2560
+                : part == 1 ? innov + static_cast<std::int64_t>(b) * 2560 + H
+                            : gu_in + static_cast<std::int64_t>(b) * 3 * H + (part - 1) * H;
+    st8(out + 8 * c, x);
 }
 
 __global__ void add_norm_kernel(const bf16* __restrict__ x, int x_step, const bf16* __restrict__ delta,
@@ -667,17 +709,18 @@ __global__ void add_norm_kernel(const bf16* __restrict__ x, int x_step, const bf
     __shared__ float shared[Threads / 32];
     const int b = static_cast<int>(blockIdx.x);
     const std::int64_t xcol = x_step >= 0 ? static_cast<std::int64_t>(b) * S + x_step : b;
-    float v[PerThread], sq = 0.0F;
+    float v[PerThread], w[PerThread], sq = 0.0F;
     for (int k = 0; k < PerThread; ++k) {
         const int d = static_cast<int>(threadIdx.x) + k * Threads;
         v[k]        = bfr(ld(x + xcol * H + d) + ld(delta + static_cast<std::int64_t>(b) * H + d));
+        w[k]        = ld(norm + d);
         sq += v[k] * v[k];
     }
     const float inv = rsqrtf(block_sum<Threads>(sq, shared) / H + eps);
     for (int k = 0; k < PerThread; ++k) {
         const int d = static_cast<int>(threadIdx.x) + k * Threads;
         m[static_cast<std::int64_t>(b) * H + d]   = to_bf(v[k]);
-        out[static_cast<std::int64_t>(b) * out_stride + d] = to_bf(v[k] * inv * ld(norm + d));
+        out[static_cast<std::int64_t>(b) * out_stride + d] = to_bf(v[k] * inv * w[k]);
     }
 }
 
@@ -716,44 +759,55 @@ __global__ void tail_attention_kernel(const bf16* __restrict__ qkv, int step, fl
     ao[static_cast<std::int64_t>(b) * H + r] = to_bf(acc / sum);
 }
 
-// One warp per lane: the step's 16 best of its K scores, then the draft and its law (DSpine's path_walk rule).
-__global__ void pick_kernel(const float* __restrict__ scores, int k_candidates, const std::int32_t* __restrict__ candidates,
+// One warp per lane: the step's 16 best of its K scores, then the draft and its law (DSpine's path_walk rule). Lane l
+// holds candidates l + 32 j (j < PerLane, K = 32 PerLane) and their ids; each candidate's rank (higher score, then
+// lower candidate index; a NaN score counts as -inf) comes from one pass over the others, and ranks 0..15 are the
+// recorded candidates in order.
+template <int PerLane>
+__global__ void pick_kernel(const float* __restrict__ scores, const std::int32_t* __restrict__ candidates,
                             int step, int drafts_out, const SamplingConfig* __restrict__ configs,
                             const std::int32_t* __restrict__ frontiers, std::int32_t* __restrict__ drafts,
                             std::int32_t* __restrict__ out_candidates, float* __restrict__ q_out,
                             float* __restrict__ confidence, std::int32_t* __restrict__ current,
                             float* __restrict__ lattice) {
     constexpr int C = kDSpine2Candidates;
+    constexpr int K = 32 * PerLane;
+    __shared__ float slot_score[C];
+    __shared__ int slot_id[C];
     const int b = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x);
-    const float* sc       = scores + static_cast<std::int64_t>(b) * k_candidates;
-    const std::int32_t* cand = candidates + (static_cast<std::int64_t>(b) * S + step) * k_candidates;
-    // 16 rounds of a warp argmax (higher score, then lower candidate rank) over the not yet taken candidates.
-    unsigned long long taken[4] = {0, 0, 0, 0}; // bit w: this lane's candidate lane + 32 w is taken (K <= 8192)
-    float edge   = -CUDART_INF_F;
-    int id       = INT_MAX;
-    for (int r = 0; r < C; ++r) {
-        float best = -CUDART_INF_F;
-        int rank   = INT_MAX;
-        for (int c = lane; c < k_candidates; c += 32) {
-            const int word = c / 32;
-            if ((taken[word / 64] >> (word % 64)) & 1ULL) continue;
-            const float v = sc[c];
-            if (v > best || (v == best && c < rank)) best = v, rank = c;
-        }
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float ob = __shfl_xor_sync(kFullWarpMask, best, offset);
-            const int orank = __shfl_xor_sync(kFullWarpMask, rank, offset);
-            if (ob > best || (ob == best && orank < rank)) best = ob, rank = orank;
-        }
-        if (rank != INT_MAX && lane == rank % 32) {
-            const int word = rank / 32;
-            taken[word / 64] |= 1ULL << (word % 64);
-        }
-        if (lane == r) {
-            edge = best;
-            id   = rank == INT_MAX ? 0 : cand[rank];
+    const float* sc          = scores + static_cast<std::int64_t>(b) * K;
+    const std::int32_t* cand = candidates + (static_cast<std::int64_t>(b) * S + step) * K;
+    float v[PerLane];
+    int ids[PerLane], rank[PerLane];
+#pragma unroll
+    for (int j = 0; j < PerLane; ++j) {
+        const float x = sc[lane + 32 * j];
+        v[j]          = x == x ? x : -CUDART_INF_F;
+        ids[j]        = cand[lane + 32 * j];
+        rank[j]       = 0;
+    }
+#pragma unroll
+    for (int jo = 0; jo < PerLane; ++jo) {
+        for (int src = 0; src < 32; ++src) {
+            const float o = __shfl_sync(kFullWarpMask, v[jo], src);
+            const int oc  = src + 32 * jo;
+#pragma unroll
+            for (int j = 0; j < PerLane; ++j) {
+                const int c = lane + 32 * j;
+                rank[j] += (o > v[j] || (o == v[j] && oc < c)) ? 1 : 0;
+            }
         }
     }
+#pragma unroll
+    for (int j = 0; j < PerLane; ++j) {
+        if (rank[j] < C) {
+            slot_score[rank[j]] = v[j];
+            slot_id[rank[j]]    = ids[j];
+        }
+    }
+    __syncwarp();
+    float edge = lane < C ? slot_score[lane] : -CUDART_INF_F;
+    const int id = lane < C ? slot_id[lane] : INT_MAX;
     const bool slot             = lane < C;
     const SamplingConfig config = configs[b];
     const int top_k             = config.top_k > 0 && config.top_k < C ? config.top_k : C;
@@ -874,8 +928,14 @@ float* mf(Tensor& t) { return static_cast<float*>(t.data); }
 DSpine2TableRows dspine2_table_rows(const Weight& table) {
     DSpine2TableRows rows;
     if (table.qtype == QType::Q8_G32_FP16 && table.layout == QuantLayout::RowSplit && table.k == kDSpine2Hidden) {
-        rows.values = table.qdata, rows.scales = table.scales, rows.q8 = true;
+        rows.values = table.qdata, rows.scales = table.scales, rows.format = DSpine2RowFormat::Q8;
         rows.rows = table.n, rows.row_pad = table.padded_shape[1];
+        return rows;
+    }
+    if (table.qtype == QType::BF16_P12 && table.layout == QuantLayout::P12Rows && table.k == kDSpine2Hidden &&
+        table.qdata != nullptr && table.qhigh != nullptr && table.scales != nullptr) {
+        rows.values = table.qdata, rows.nibbles = table.qhigh, rows.scales = table.scales, rows.escapes = table.escapes;
+        rows.format = DSpine2RowFormat::P12, rows.rows = table.n, rows.row_pad = kDSpine2Hidden;
         return rows;
     }
     const void* values = table.qdata != nullptr ? table.qdata : table.payload;
@@ -884,7 +944,7 @@ DSpine2TableRows dspine2_table_rows(const Weight& table) {
         rows.values = values, rows.rows = table.shape[0], rows.row_pad = kDSpine2Hidden;
         return rows;
     }
-    throw std::invalid_argument("DSpine2: a table it reads by token must be BF16 or Q8_G32_FP16 RowSplit [V, 2048] (qtype " +
+    throw std::invalid_argument("DSpine2: a table it reads by token must be BF16, BF16_P12 or Q8_G32_FP16 RowSplit [V, 2048] (qtype " +
                                 std::to_string(static_cast<int>(table.qtype)) + ", layout " +
                                 std::to_string(static_cast<int>(table.layout)) + ", " + std::to_string(table.shape[0]) +
                                 " x " + std::to_string(table.shape[1]) + ", k " + std::to_string(table.k) + ")");
@@ -933,20 +993,37 @@ void dspine2_norm_concat(const DSpine2NormSegment* segments, std::int32_t count,
                          Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "dspine2_norm_concat";
     need(count >= 1 && count <= 6 && columns >= 1, op, "1..6 segments over positive columns");
-    NormSegments s{};
-    int rows = 0;
+    std::int64_t rows = 0;
+    for (int i = 0; i < count; ++i) rows += segments[i].rows;
+    need(is(out, DType::BF16, rows * columns), op, "out must be BF16 [sum D, N]");
+    DSpine2NormOutput outputs[6];
+    std::int64_t offset = 0;
     for (int i = 0; i < count; ++i) {
-        need(segments[i].x != nullptr && segments[i].weight != nullptr && segments[i].rows > 0 &&
-                 segments[i].rows % 8 == 0 && segments[i].stride >= segments[i].rows,
-             op, "a segment is invalid");
-        s.s[i]       = segments[i];
-        s.offsets[i] = rows;
-        rows += segments[i].rows;
+        outputs[i] = {static_cast<bf16*>(out.data) + offset, rows};
+        offset += segments[i].rows;
     }
-    s.count = count, s.out_rows = rows, s.eps = eps;
-    need(is(out, DType::BF16, static_cast<std::int64_t>(rows) * columns), op, "out must be BF16 [sum D, N]");
-    norm_concat_kernel<<<dim3(static_cast<unsigned>(columns), static_cast<unsigned>(count)), Threads, 0, stream>>>(
-        s, mbf(out));
+    dspine2_norms(segments, outputs, count, columns, eps, stream);
+}
+
+void dspine2_norms(const DSpine2NormSegment* segments, const DSpine2NormOutput* outputs, std::int32_t count,
+                   std::int32_t columns, float eps, cudaStream_t stream) {
+    constexpr const char* op = "dspine2_norms";
+    need(count >= 1 && count <= 6 && columns >= 1, op, "1..6 segments over positive columns");
+    const auto aligned = [](const void* p, std::int64_t stride) {
+        return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0 && stride % 8 == 0;
+    };
+    NormSegments s{};
+    for (int i = 0; i < count; ++i) {
+        const DSpine2NormSegment& g = segments[i];
+        need(g.x != nullptr && g.weight != nullptr && g.rows > 0 && g.rows % 8 == 0 && g.rows <= 8 * Threads &&
+                 g.stride >= g.rows && aligned(g.x, g.stride) && aligned(g.weight, 0) && outputs[i].out != nullptr &&
+                 outputs[i].stride >= g.rows && aligned(outputs[i].out, outputs[i].stride),
+             op, "a segment is invalid (rows a multiple of 8 up to 2048; 16-byte aligned columns)");
+        s.s[i]   = g;
+        s.out[i] = outputs[i];
+    }
+    s.count = count, s.eps = eps;
+    norm_concat_kernel<<<dim3(static_cast<unsigned>(columns), static_cast<unsigned>(count)), Threads, 0, stream>>>(s);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1108,6 +1185,7 @@ void dspine2_row_dots(const DSpine2TableRows& rows, const Tensor& ids, std::int3
     constexpr const char* op = "dspine2_row_dots";
     const std::int32_t N     = x.ne[1];
     need(rows.values != nullptr && m >= 1 && is(x, DType::BF16, static_cast<std::int64_t>(H) * N) &&
+             (reinterpret_cast<std::uintptr_t>(x.data) & 15U) == 0 &&
              ids.dtype == DType::I32 && ids.data != nullptr && out.dtype == DType::FP32 && out.data != nullptr &&
              ids_stride >= m && out_stride >= m,
          op, "ids I32 [M, N] and out FP32 [M, N] at their column strides, x BF16 [H, N]");
@@ -1137,7 +1215,7 @@ void dspine2_bridge_embed(const Tensor& embedded, const Tensor& core, const Tens
                           const DSpine2TableRows& embed, void* scratch, Tensor& e_in, cudaStream_t stream) {
     constexpr const char* op = "dspine2_bridge_embed";
     const std::int32_t B     = embedded.ne[1], N = 6 * B;
-    need(scratch != nullptr && is(embedded, DType::BF16, static_cast<std::int64_t>(H) * B) &&
+    need(scratch != nullptr && embed.values != nullptr && is(embedded, DType::BF16, static_cast<std::int64_t>(H) * B) &&
              is(core, DType::BF16, static_cast<std::int64_t>(H) * N) && is(p_dynamic, DType::BF16, 512LL * N) &&
              is(dynamic_ids, DType::I32, 512LL * N) && is(e_in, DType::BF16, static_cast<std::int64_t>(H) * S * B),
          op, "embedded [H, B], core [H, 6B], p_dynamic and ids [512, 6B], e_in [H, 7B]");
@@ -1147,8 +1225,8 @@ void dspine2_bridge_embed(const Tensor& embedded, const Tensor& core, const Tens
                                                                                             ci(dynamic_ids), embed,
                                                                                             partial, N);
     CUDA_CHECK(cudaGetLastError());
-    bridge_embed_finish_kernel<<<dim3(static_cast<unsigned>(B), S), Threads, 0, stream>>>(cbf(embedded), cbf(core),
-                                                                                         partial, N, mbf(e_in));
+    bridge_embed_finish_kernel<<<dim3(static_cast<unsigned>(B), S, H / Threads), Threads, 0, stream>>>(
+        cbf(embedded), cbf(core), partial, N, mbf(e_in));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1160,8 +1238,9 @@ void dspine2_spine(const Tensor& en_all, const Tensor& hn_all, const Tensor& gat
              is(gate_biases, DType::FP32, 4 * 512) && is(rec_biases, DType::FP32, 3 * 512) &&
              is(u, DType::FP32, 512LL * R) && is(u_mod, DType::BF16, 512LL * R) && is(steer_in, DType::BF16, 1024LL * R),
          op, "en_all [2560, 7B], hn_all [1536, 7B], u FP32 [512, 7B], u_mod [512, 7B], steer_in [1024, 7B]");
-    spine_kernel<<<static_cast<unsigned>(R / S), 512, 0, stream>>>(cbf(en_all), cbf(hn_all), cf(gate_biases),
-                                                                   cf(rec_biases), hop, mf(u), mbf(u_mod), mbf(steer_in));
+    spine_kernel<<<dim3(static_cast<unsigned>(R / S), 8), 64, 0, stream>>>(cbf(en_all), cbf(hn_all), cf(gate_biases),
+                                                                           cf(rec_biases), hop, mf(u), mbf(u_mod),
+                                                                           mbf(steer_in));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1198,21 +1277,26 @@ void dspine2_gather_rows(const DSpine2TableRows& rows, const Tensor& ids, Tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
-void dspine2_tail_input(const Tensor& embedded, const Tensor& head_row, const Tensor& e_in, const Tensor& u,
+void dspine2_tail_input(const DSpine2TailRows& rows, const Tensor& tokens, const Tensor& e_in, const Tensor& u,
                         std::int32_t step, const Tensor& innov_norm, const Tensor& spine_norm,
                         const Tensor& embed_norm, const Tensor& lm_norm, float eps, Tensor& innov, Tensor& gu_in,
                         cudaStream_t stream) {
     constexpr const char* op = "dspine2_tail_input";
-    const std::int32_t B     = embedded.ne[1];
+    const auto B             = static_cast<std::int32_t>(tokens.numel());
     const std::int64_t col   = static_cast<std::int64_t>(H) * B;
-    need(step >= 0 && step < S && is(embedded, DType::BF16, col) && is(head_row, DType::BF16, col) &&
-             is(e_in, DType::BF16, S * col) && is(u, DType::FP32, 512LL * S * B) && is(innov_norm, DType::BF16, H) &&
-             is(spine_norm, DType::BF16, 512) && is(embed_norm, DType::BF16, H) && is(lm_norm, DType::BF16, H) &&
-             is(innov, DType::BF16, 2560LL * B) && is(gu_in, DType::BF16, 3 * col),
+    const auto table_ok      = [&](const DSpine2TableRows& t, bool by_lane) {
+        return t.values != nullptr && t.row_pad >= H && (!by_lane || t.rows >= B);
+    };
+    need(B >= 1 && tokens.dtype == DType::I32 && tokens.data != nullptr && table_ok(rows.embed, rows.embed_by_lane) &&
+             table_ok(rows.head, rows.head_by_lane),
+         op, "tokens I32 [B] and the embedding's and head's rows (a lane's row each when gathered)");
+    need(step >= 0 && step < S && is(e_in, DType::BF16, S * col) && is(u, DType::FP32, 512LL * S * B) &&
+             is(innov_norm, DType::BF16, H) && is(spine_norm, DType::BF16, 512) && is(embed_norm, DType::BF16, H) &&
+             is(lm_norm, DType::BF16, H) && is(innov, DType::BF16, 2560LL * B) && is(gu_in, DType::BF16, 3 * col),
          op, "the step's inputs and outputs do not match the lanes");
     tail_input_kernel<<<dim3(static_cast<unsigned>(B), 4), Threads, 0, stream>>>(
-        cbf(embedded), cbf(head_row), cbf(e_in), cf(u), step, cbf(innov_norm), cbf(spine_norm), cbf(embed_norm),
-        cbf(lm_norm), eps, mbf(innov), mbf(gu_in));
+        rows, ci(tokens), cbf(e_in), cf(u), step, cbf(innov_norm), cbf(spine_norm), cbf(embed_norm), cbf(lm_norm), eps,
+        mbf(innov), mbf(gu_in));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1246,7 +1330,7 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
     constexpr const char* op = "dspine2_pick";
     const std::int32_t B = lanes_of(frontiers, op), K = scores.ne[0];
     constexpr std::int32_t C = kDSpine2Candidates;
-    need(K >= C && K <= 128 * 32 && is(scores, DType::FP32, static_cast<std::int64_t>(K) * B) &&
+    need((K == 64 || K == 128) && is(scores, DType::FP32, static_cast<std::int64_t>(K) * B) &&
              is(candidates, DType::I32, static_cast<std::int64_t>(K) * S * B) && configs != nullptr && step >= 0 &&
              step < S && drafts_out >= 1 && drafts_out <= S && is(drafts, DType::I32, static_cast<std::int64_t>(drafts_out) * B) &&
              is(out_candidates, DType::I32, static_cast<std::int64_t>(C) * drafts_out * B) &&
@@ -1254,10 +1338,11 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
              (confidence == nullptr || is(*confidence, DType::FP32, static_cast<std::int64_t>(drafts_out) * B)) &&
              (lattice == nullptr || is(*lattice, DType::FP32, static_cast<std::int64_t>(C) * drafts_out * B)),
          op, "scores FP32 [K, B], candidates I32 [K, 7B], drafts [K_out, B], 16-candidate planes [16, K_out, B]");
-    pick_kernel<<<static_cast<unsigned>(B), 32, 0, stream>>>(cf(scores), K, ci(candidates), step, drafts_out, configs,
-                                                             ci(frontiers), mi(drafts), mi(out_candidates), mf(q),
-                                                             confidence != nullptr ? mf(*confidence) : nullptr,
-                                                             mi(current), lattice != nullptr ? mf(*lattice) : nullptr);
+    const auto kernel = K == 64 ? pick_kernel<2> : pick_kernel<4>;
+    kernel<<<static_cast<unsigned>(B), 32, 0, stream>>>(cf(scores), ci(candidates), step, drafts_out, configs,
+                                                        ci(frontiers), mi(drafts), mi(out_candidates), mf(q),
+                                                        confidence != nullptr ? mf(*confidence) : nullptr, mi(current),
+                                                        lattice != nullptr ? mf(*lattice) : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

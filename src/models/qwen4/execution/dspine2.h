@@ -31,6 +31,13 @@ namespace infernix::models::qwen4::execution {
 
 struct ForwardKV;
 
+// A Program stream idle while the drafter proposes, and four events of the drafter's own: each bridge hop forks two
+// branches onto it (fork, fork, join, join). Null stream: the hop runs in order.
+struct DSpine2SideStream {
+    cudaStream_t stream = nullptr;
+    std::array<cudaEvent_t, 4> events{};
+};
+
 class DSpine2 {
 public:
     // `ring`: the Program's one-layer feature ring (dspine2_round_config). `kv` and `gdn`: the target's paged K/V and
@@ -38,7 +45,7 @@ public:
     // kErrorTokenId to the Program's `error` word.
     DSpine2(const Parameters& parameters, const DSpine2Config& config, DeviceContext& device, WorkspaceArena& work,
             CyclicKVCacheLayerView ring, const ForwardKV& kv, const LinearAttentionStatePool& gdn,
-            std::uint32_t max_context, std::uint32_t* error);
+            std::uint32_t max_context, std::uint32_t* error, DSpine2SideStream side = {});
 
     // Stores each row's committed columns' features in the ring (the last kRing of them).
     void materialize(const DFlash2ContextCall& call);
@@ -56,8 +63,11 @@ public:
                                                      std::uint32_t max_context, std::uint32_t candidates);
 
 private:
-    // The head's FP32 logits of every row (the text head as the target runs it).
+    // The head's FP32 logits of every row (the proposal head, or the text head as the target runs it unscreened).
     void pass_one(const Tensor& hidden, Tensor& logits);
+    // A screened head's listed rows a column (at least `ranks` of them) and their exact logits (screened_head_rows).
+    void pass_one_listed(const Tensor& hidden, std::int32_t ranks, Tensor& rows, Tensor& logits, Tensor& counts,
+                         WorkspaceArena& workspace, cudaStream_t stream);
     // Pass 1's rows: the proposal head's (--lm-head-draft) or the vocabulary's.
     [[nodiscard]] std::int32_t head_rows() const;
 
@@ -66,6 +76,7 @@ private:
     const DSpine2Config& config_;
     DeviceContext& device_;
     WorkspaceArena& work_;
+    DSpine2SideStream side_;
     ops::DSpine2Ring ring_;
     std::vector<ops::DSpine2TargetKV> qsa_; // target layers 23, 27, 31, 35, 39 (lanes' table rows filled per call)
     std::vector<ops::QsaKVLayer> pooled_;

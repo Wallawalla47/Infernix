@@ -35,17 +35,22 @@ inline constexpr std::int32_t kDSpine2Candidates = 16;  // drafts' recorded cand
 // (rows [7 H, 8 H)) and the five index queries (rows [8 H + l 512, 8 H + (l + 1) 512)).
 inline constexpr std::int32_t kDSpine2FeatureRows = 8 * kDSpine2Hidden + kDSpine2QsaLayers * kDSpine2IndexRows;
 
-// Rows of a [V, H] table the drafter reads by token id (the target's token embedding or head): contiguous BF16, or
-// Q8_G32_FP16 RowSplit (row_split_k128_v1: int8 codes [V, K_pad] and FP16 scales [V, K_pad / 32]). A row decodes to
-// code * scale in FP32 (BF16: exact).
+// Rows of a [V, H] table the drafter reads by token id (the target's token embedding or head), in chunks of 8 values:
+// contiguous BF16 (exact); Q8_G32_FP16 RowSplit (row_split_k128_v1: int8 codes [V, K_pad] and FP16 scales
+// [V, K_pad / 32]; a value is code * scale in FP32); or bf16_p12 (core/weight.h P12Rows; decoded exactly to its BF16
+// words). The planes are device memory, or pinned host memory a kernel reads in place.
+enum class DSpine2RowFormat : std::uint8_t { Bf16, Q8, P12 };
 struct DSpine2TableRows {
-    const void* values    = nullptr; // BF16 [V, H] or the int8 code plane
-    const void* scales    = nullptr; // FP16 scale plane (Q8 only)
-    bool q8               = false;
-    std::int32_t rows     = 0;
-    std::int32_t row_pad  = 0; // Q8: K_pad (codes a row), BF16: H
+    const void* values       = nullptr; // BF16 [V, H]; Q8 or P12 codes
+    const void* scales       = nullptr; // Q8: FP16 scales; P12: the row words (u32 [V + 1])
+    const void* nibbles      = nullptr; // P12: the exponent nibbles (u8 [V, H / 2])
+    const void* escapes      = nullptr; // P12: the escape list
+    DSpine2RowFormat format  = DSpine2RowFormat::Bf16;
+    std::int32_t rows        = 0;
+    std::int32_t row_pad     = 0; // Q8: K_pad (codes a row); BF16 and P12: H
 };
 
+// A BF16, Q8_G32_FP16 RowSplit or BF16_P12 [V, 2048] weight's rows (others throw).
 [[nodiscard]] DSpine2TableRows dspine2_table_rows(const Weight& table);
 [[nodiscard]] DSpine2TableRows dspine2_table_rows(const Tensor& bf16_table);
 
@@ -83,6 +88,15 @@ struct DSpine2NormSegment {
 };
 void dspine2_norm_concat(const DSpine2NormSegment* segments, std::int32_t count, std::int32_t columns, float eps,
                          Tensor& out, cudaStream_t stream);
+/// The same norms in one launch, segment i into its own output: column j of `outputs[i].out` (BF16, column stride
+/// `outputs[i].stride` elements) = bf16(rms(x_i[:, j]) * w_i). Up to 6 segments of at most 2048 rows; every x, weight
+/// and output 16-byte aligned at every column.
+struct DSpine2NormOutput {
+    void* out           = nullptr;
+    std::int64_t stride = 0;
+};
+void dspine2_norms(const DSpine2NormSegment* segments, const DSpine2NormOutput* outputs, std::int32_t count,
+                   std::int32_t columns, float eps, cudaStream_t stream);
 
 /// out = silu(x) elementwise, with x [G * D, N] regrouped to out [D, N, G] (G = 1: a plain SiLU).
 void dspine2_silu_regroup(const Tensor& x, std::int32_t groups, Tensor& out, cudaStream_t stream);
@@ -195,8 +209,9 @@ void dspine2_norm_senders(const Tensor& x, const Tensor& weight, float eps, Tens
 void dspine2_bridge_clusters(const Tensor& router_logits, const Tensor& cluster_ids, const Tensor& cluster_novel,
                              Tensor& dynamic_ids, cudaStream_t stream);
 
-/// out[i, n] = rows[ids[i, n]] . x[:, n] in FP32 (ids -1: -inf), rows decoded as DSpine2TableRows. ids I32 [M, N] at
-/// column stride `ids_stride` (elements, >= M), x BF16 [H, N]; out FP32 [M, N] at column stride `out_stride`.
+/// out[i, n] = rows[ids[i, n]] . x[:, n] in FP32 (ids -1: -inf), rows decoded as DSpine2TableRows; lane l of a row's
+/// warp sums chunks l + 32 j of 8 in order, then the xor butterfly. ids I32 [M, N] at column stride `ids_stride`
+/// (elements, >= M), x BF16 [H, N] (16-byte aligned); out FP32 [M, N] at column stride `out_stride`.
 void dspine2_row_dots(const DSpine2TableRows& rows, const Tensor& ids, std::int32_t m, std::int64_t ids_stride,
                       const Tensor& x, Tensor& out, std::int64_t out_stride, cudaStream_t stream);
 
@@ -232,6 +247,11 @@ void dspine2_bridge_write(const Tensor& wproj, const Tensor& write_scales, std::
 [[nodiscard]] std::size_t dspine2_topk_scratch_bytes(std::int32_t valid, std::int32_t columns, std::int32_t k);
 void dspine2_topk(const Tensor& logits, std::int32_t valid, std::int32_t k, void* scratch, Tensor& ids,
                   cudaStream_t stream);
+/// The same over each column's listed rows (screened_head_candidates): rows I32 [cap, N] with their logits FP32
+/// [cap, N], the first counts[n] live (k <= counts[n] <= cap <= 256): the k live rows of highest logit, descending,
+/// equal logits by lower row (ids I32 [k, N]).
+void dspine2_topk_listed(const Tensor& rows, const Tensor& logits, const Tensor& counts, std::int32_t k, Tensor& ids,
+                         cudaStream_t stream);
 
 /// The ids of a row_dots call over rows gathered first (a head read through a gather: bf16_p12 or GGUF blocks):
 /// for columns n < N and i < M, gather[n M + i] = max(ids[n ids_stride + i], 0) (I32 [M N]: every id a token, so the
@@ -245,8 +265,13 @@ void dspine2_gather_rows(const DSpine2TableRows& rows, const Tensor& ids, Tensor
 
 /// The tail corrector's step-s inputs of each lane: innov = [bf16(rms(bf16(e - e_in[:, b 7 + s])) innov_norm) ;
 /// bf16(rms(bf16(u[:, b 7 + s])) spine_norm)] (BF16 [2560, B]) and gu_in rows [H, 3 H) = [bf16(rms(e) embed_norm) ;
-/// bf16(rms(w) lm_norm)] (gu_in BF16 [3 H, B]; e, w BF16 [H, B] the token's embedding and head rows).
-void dspine2_tail_input(const Tensor& embedded, const Tensor& head_row, const Tensor& e_in, const Tensor& u,
+/// bf16(rms(w) lm_norm)] (gu_in BF16 [3 H, B]). e and w are the embedding's and the head's rows of token tokens[b]
+/// (I32 [B], valid ids), or (`*_by_lane`) row b of a table of the lanes' rows gathered beforehand.
+struct DSpine2TailRows {
+    DSpine2TableRows embed, head;
+    bool embed_by_lane = false, head_by_lane = false;
+};
+void dspine2_tail_input(const DSpine2TailRows& rows, const Tensor& tokens, const Tensor& e_in, const Tensor& u,
                         std::int32_t step, const Tensor& innov_norm, const Tensor& spine_norm,
                         const Tensor& embed_norm, const Tensor& lm_norm, float eps, Tensor& innov, Tensor& gu_in,
                         cudaStream_t stream);
@@ -261,8 +286,9 @@ void dspine2_add_norm(const Tensor& x, std::int32_t x_step, const Tensor& delta,
 /// ao = bf16(s == 0 ? v : softmax(q.k_j / sqrt(128) + alibi(s - j)) v_j over j <= s) (BF16 [H, B]).
 void dspine2_tail_attention(const Tensor& qkv, std::int32_t step, Tensor& cache, Tensor& ao, cudaStream_t stream);
 
-/// The step's pick: x = bf16(m + pfx) is formed by the caller; `scores` FP32 [K, B] (the K candidates' head rows . x,
-/// `candidates` I32 [K, 7B] column b 7 + s). The step's 16 best (descending, lower id on ties) become the recorded
+/// The step's pick: x = bf16(m + pfx) is formed by the caller; `scores` FP32 [K, B] (K 64 or 128: the K candidates'
+/// head rows . x, `candidates` I32 [K, 7B] column b 7 + s). The step's 16 best (descending, the lower candidate index
+/// on ties; a NaN score counts as -inf) become the recorded
 /// candidates; a greedy row (temperature <= 0) drafts the best, a sampled row draws from q = its filtered
 /// softmax(score / T) over the 16 (top_k, top_p, min_p; Gumbel-max rows coupled to the target's noise at the drafted
 /// position) with seed and sub-key (frontier + s, kSamplePurposeDSpine2Proposal, s). Writes drafts I32 [K_out, B] at

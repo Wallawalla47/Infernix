@@ -49,12 +49,14 @@ struct DSpine2Operands {
     Tensor tail_embed_norm, tail_lm_norm, tail_h_norm, tail_pfx_norm;
     Weight tail_gate_up, tail_down, tail_qkv, tail_output;
     // The target's tables, as the drafter reads them (Parameters derives them at load, beside the weights; LoadPlan::
-    // dspine2_table_bytes): the head's rows (the text head itself, read in place where it is BF16 or Q8; a packed
-    // bf16_p12 head or a GGUF one is read through `head_gather`, its rows gathered to BF16 first), a device Q8_G32 copy
-    // of the token embedding (which stays in pinned host memory for the target: the bridge reads ~45 MB of its rows a
-    // lane a round), the bridge's core head rows Q8 [8192, H] and its core embedding rows transposed, Q8 [H, 8192].
-    ops::DSpine2TableRows head_rows, embed_rows;
-    std::optional<Weight> head_gather; // bf16_p12 P12Rows (ops::embedding) or ggml_rows_v1 (ops::ggml_embedding)
+    // dspine2_table_bytes): the head's rows (the text head itself, read in place where it is BF16, bf16_p12 or Q8; a
+    // GGUF one is read through `head_gather`, its rows gathered to BF16 first); the token embedding's rows in place
+    // (`token_rows`, in pinned host memory for the target: the tail reads one row a lane a step; empty for a GGUF
+    // embedding, gathered instead); a device Q8_G32 copy of the token embedding (the bridge reads ~45 MB of its rows a
+    // lane a round, too many to read over the link); the bridge's core head rows Q8 [8192, H] and its core embedding
+    // rows transposed, Q8 [H, 8192].
+    ops::DSpine2TableRows head_rows, token_rows, embed_rows;
+    std::optional<Weight> head_gather; // ggml_rows_v1 (ops::ggml_embedding)
     Weight core_head, core_embed;
 };
 

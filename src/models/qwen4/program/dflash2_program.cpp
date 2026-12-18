@@ -42,10 +42,18 @@ void ProgramImpl::create_dflash2_drafter() {
     drafter_ = std::make_unique<RoundDrafter>();
     auto* error = static_cast<std::uint32_t*>(device_error_.data());
     if (plan_.dspine2) {
-        // DSpine2 reads the target's own state at its frontier: its paged K/V and its GDN states, a lane's slot.
+        // DSpine2 reads the target's own state at its frontier: its paged K/V and its GDN states, a lane's slot. Its
+        // hops' branches run on the shared expert's stream, idle between Forward calls.
+        execution::DSpine2SideStream side;
+        if (overlap_.shared_stream != nullptr) {
+            for (auto& event : overlap_.dspine2_events) {
+                if (event == nullptr) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+            }
+            side = {overlap_.shared_stream, overlap_.dspine2_events};
+        }
         drafter_->dspine2 = std::make_unique<execution::DSpine2>(parameters_, *parameters_.model.config().dspine2,
                                                                  device_, *work_, ring.front(), dspine2_kv_, *gdn_,
-                                                                 options_.max_context, error);
+                                                                 options_.max_context, error, side);
         return;
     }
     // --lm-head-draft binds the proposal head; the drafts then read it instead of the text head.
@@ -398,11 +406,12 @@ void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, doubl
 
 bool ProgramImpl::rows_propose(std::int32_t rows) {
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
-    // DSpine2 drafts rounds of two rows only: rounds of three and four decoded faster plain (resident experts, NVFP4
-    // Dense8, INT8 KV, the NVFP4 drafter, RTX 5090, 2 x 256 tokens a worker, 2026-12-18: three workers 701-706 tok/s
-    // drafting against 721 plain, four 767-769 / 795-796 greedy / sampled against 857 / 849-860; two workers drafting
-    // 653-662 / 646-651 against 520 / 547 plain), its proposal costing 2.6-2.7 ms there (DFlash2's ~0.5).
-    if (plan_.dspine2 && options_.auto_draft_length && options_.resident_experts && rows > 2) {
+    // DSpine2 drafts rounds of two and three rows: rounds of four decoded faster plain (resident experts, NVFP4
+    // Dense8, INT8 KV, the NVFP4 drafter, RTX 5090, 2 x 256 tokens a worker, 2026-12-18, A B B A: four workers 796.7-824.3
+    // tok/s drafting against 816.8-857.9 plain, three 712.2-739.7 against 678.2-722.8), its proposal then costing about
+    // 1.7-1.9 ms at two and three rows (DFlash2's ~0.5). Before its hops' and readers' branches (a 2.3-2.7 ms
+    // proposal) three rows decoded faster plain too (701-706 against 721).
+    if (plan_.dspine2 && options_.auto_draft_length && options_.resident_experts && rows > 3) {
         ++c.plain;
         return false;
     }

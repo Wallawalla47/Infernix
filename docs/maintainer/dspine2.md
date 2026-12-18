@@ -76,42 +76,81 @@ written by the round's materialize call. A proposal reads, per lane:
   keys and values are read by rotating the query and the merged output instead, as the codecs' normalized Hadamard is
   its own inverse). `vq2` and `k4v2` are refused at startup;
 - the GDN states of layers 34 and 38, FP32 or FP16 (`fp16-gdn-state`), read in place;
-- the target's head (pass 1: its 2-bit screen where bound, else the full head; with `--lm-head-draft` the proposal
-  head, its rows mapped to token ids) and its token embedding. A `bf16_p12` head or a GGUF row-major head is gathered
-  by row into BF16; a GGUF head of 16-row tiles is refused.
+- the target's head and its token embedding. Pass 1 takes the head's 2-bit screen where one is bound
+  (`screened_head_rows`: the screen lists at least K rows a column, at most 128, and those alone are rescored exactly;
+  the candidates are the K best of their exact logits), else the full head's logits (with `--lm-head-draft` the
+  proposal head's, its rows mapped to token ids) and their K best. The tail reads its token's head row and embedding
+  row in place: BF16, `bf16_p12` and Q8 tables directly (the embedding from the target's pinned host copy), a GGUF
+  row-major table gathered into BF16 first; a GGUF head of 16-row tiles is refused.
 
 At load the Parameters derive three Q8 tables from the target's head and embedding: the bridge's core head rows
 `[8192, H]`, its core embedding transposed `[H, 8192]`, and the embedding's rows `[V, H]` (about 575 MB together).
+The embedding copy is the one large cost: the target keeps its embedding in pinned host memory, and each bridge hop
+mixes 512 dynamic rows for each of six senders a lane (about 12 MB of rows a lane a hop), which over the link would
+cost more than the whole proposal.
 
 ## A round
 
-One proposal runs ~370 kernels in one CUDA Graph per row count. On an RTX 5090 (Dense8, INT8 KV, the NVFP4
-artifact, one lane, nsys, 2026-12-18) it took 1.74 ms against DFlash2's 0.36 ms plus its 0.09 ms context, before a
-verify graph of ~4.8 ms for both; at two, three and four rows 2.31, 2.57 and 2.72 ms. Its largest costs: the Q8
-small linears (58 launches, 324 us, latency-bound), the NVFP4 linears (~470 us), the screened pass 1 (121 us), the
-QSA reader (85 us) and ~280 other small kernels. `kResidentDSpine2ProposalCost` (0.51 plain rounds) prices it in the
-calibrated draft length; a two-row round prices it on its own measured cycles (no prior), and rounds of three or
-more rows decode plain (below).
+One proposal runs ~350 kernels in one CUDA Graph per row count. Independent branches run on a side stream, the
+Program's shared-expert stream, which is idle between Forward calls (`DSpine2SideStream`):
+
+- the QSA selection runs beside the entry;
+- a GDN layer's reader (its input projection, convolutions, state read and output) runs beside the QSA reader and the
+  adapter;
+- in each hop, the state norm and projection run beside the senders' read, and the router, clusters and dynamic
+  logits run beside the core head;
+- pass 1 runs beside the tail's first step up to its candidates' dots.
+
+Each branch takes its linears' workspace from a span of the arena held until it joins.
+
+On an RTX 5090 (Dense8, INT8 KV, the NVFP4 artifact, one lane, nsys, 2026-12-18) it took 1.28 ms against DFlash2's
+0.36 ms plus its 0.09 ms context, before a verify graph of ~4.8 ms for both; at two rows (three drafts) 1.67 ms.
+Before the kernel and branch work below it took 1.74 ms and 2.30 ms.
+
+That work, in order of what it saved at one lane:
+
+- the bitonic top-K over the vocabulary's logits went: pass 1 lists and rescores at least K rows and sorts those
+  (`screened_head_rows`, `dspine2_topk_listed`);
+- the hops' core head and core embedding moved to the sliced-K Q8 route at six columns: 20 and 21 µs to 10 and 14 µs;
+- the side-stream branches;
+- `pick` became one rank pass; `row_dots` became chunked loads; `bridge_embed_finish` became wide; the spine went
+  from one CTA a lane to one a (lane, head);
+- `tail_input` reads the token's embedding and head rows in place, two kernels fewer a step;
+- the norms load their weights before the reduction; the QSA split's softmax became a warp per row.
+
+Its largest remaining costs: the head's screen in pass 1 (116 µs, the target's screened-head kernel), the NVFP4
+linears at 1-7 columns (~430 µs, near the DRAM rate), the Q8 linears (~250 µs, latency-bound at 6-7 columns), the QSA
+reader's splits (78 µs) and about 200 small kernels.
+
+`kResidentDSpine2ProposalCost` (0.37 plain rounds) prices the proposal in the calibrated draft length. Rounds of two
+and three rows price it at 0.31 of a plain round until their own cycles are measured; rounds of four or more decode
+plain (below).
 
 ## Speed against DFlash2
 
-Qwen4-35B-A3B NVFP4 Dense8, INT8 KV, RTX 5090, 2026-12-18, tok/s (DFlash2: the bundled drafter, `--spec auto`; DSpine2:
-the NVFP4 artifact, `--draft-tokens auto`):
+Qwen4-35B-A3B NVFP4 Dense8, INT8 KV, RTX 5090, 2026-12-18. DFlash2 is the bundled drafter (`--spec auto`); DSpine2 is
+the NVFP4 artifact with `--draft-tokens auto`. Speeds are tok/s; ranges are 2-4 runs of 2 x 256 tokens a worker.
 
-| Workload | DFlash2 | DSpine2 | Tokens a round (DFlash2 / DSpine2) |
-|---|---|---|---|
-| 1 lane greedy, short prompts | 910.8 | 621.6-668.1 | 4.4-4.9 / 3.9-4.4 |
-| 1 lane sampled | 799.5 | 621.5-661.5 | |
-| 8 lanes greedy | 1274.8 | 1249.0-1294.1 | |
-| 1 lane, 8,233-token C++ prompt | 471.6 | 393.0 | 2.12 / 2.56 |
-| 1 lane, 10,640-token guide | 586.9 | 565.5 | 2.67 / 3.88 |
+| Workload | DFlash2 | DSpine2 | DSpine2 before the speed work | Tokens a round (DFlash2 / DSpine2) |
+|---|---|---|---|---|
+| 1 lane greedy, short prompts | 844.8-936.4 | 638.2-683.8 | 621.5-667.4 | 4.3-4.8 / 3.9-4.4 |
+| 1 lane sampled | 753.8-870.3 | 631.0-688.7 | 611.7-665.2 | 3.8-4.3 / 3.9-4.1 |
+| 2 lanes greedy / sampled | | 689.2-734.1 / 674.9 | 656.7 / 652.2 | |
+| 3 lanes greedy / sampled | | 751.1-753.1 / 740.7 | 678.2-722.8 (plain) | |
+| 1 lane, 8,233-token C++ prompt | 453.1 | 433.6 | 393.0 | 2.12 / 2.61 |
+| 1 lane, 10,640-token guide | 564.1 | 628.5 | 565.5 | 2.67 / 4.00 |
 
-On short prompts its acceptance equals DFlash2's and its proposal costs four times as much; on long contexts it
-accepts 21-45 % more drafts (it reads the target's own attention), which narrows but did not close the gap. It was
-not faster than DFlash2 in any measured case, so the launcher never makes it a default and the recommended
-configuration keeps DFlash2; `--spec auto` takes it only where `--draft-model` names it.
+The DFlash2 and DSpine2 columns come from the same sessions. "Before the speed work" is the committed build, run
+interleaved with the new one (A B B A) at one and two lanes, and from earlier the same day for the long prompts.
 
-Measured choices (same conditions):
+At one lane on short prompts the new build is 5.1 % faster greedy and 5.5 % faster sampled (means of four runs each),
+with the same tokens a round. On short prompts its acceptance equals DFlash2's and its proposal still costs about
+three times as much, so DFlash2 stays about 25 % faster. On long contexts DSpine2 accepts 23-50 % more drafts, since
+it reads the target's own attention. It is now 11 % faster than DFlash2 on the 10,640-token guide and 4 % slower on
+the 8,233-token code prompt. It is not faster on the common short-prompt case, so the launcher never makes it a
+default, the recommended configuration keeps DFlash2, and `--spec auto` takes it only where `--draft-model` names it.
+
+Measured choices (same conditions; the first four with the proposal before the speed work):
 
 - `--draft-tokens auto` against a fixed 7: 621.5-658.4 against 557.7-607.7 tok/s at one lane (A B B A), so auto
   stays.
@@ -120,11 +159,20 @@ Measured choices (same conditions):
 - `--draft-tree-nodes auto`: 675.1 greedy / 642.5 sampled against chains 668.1 / 661.5 (DFlash2 929.5 / 863.2 with
   trees), so trees stay opt-in as for DFlash2.
 - Rounds of several requests: two-row rounds draft (`dflash2-rows`: 653-666 greedy / 646-661 sampled tok/s at two
-  workers, against `dflash2-pairs` alone 587 / 560 and plain 520 / 547); rounds of three or more rows decoded faster
-  plain (three workers 701-706 drafting against 721 plain, four 767-769 / 795-796 against 857 / 849-860), so with
-  `--draft-tokens auto` they decode plain (`rows_propose`; checked after: 724 at three, 856 / 850 at four).
-- The bit-exact artifact's BF16 head packed to `bf16_p12` (and gathered by the drafter) against kept BF16:
-  512.2-547.4 against 514.9-535.9 tok/s, the same acceptance, 254 MB less VRAM: it is packed.
+  workers, against `dflash2-pairs` alone 587 / 560 and plain 520 / 547). With the old proposal, rounds of three or more
+  rows decoded faster plain (three workers 701-706 drafting against 721 plain; four 767-769 / 795-796 against 857 /
+  849-860). With the new one, three-row rounds draft and four or more decode plain (`rows_propose`, `--draft-tokens
+  auto`, A B B A). Three workers drafted at 712.2-739.7 against 678.2-722.8 plain (+3.6 %). Four workers drafted at
+  796.7-824.3 against 816.8-857.9 plain (−3.0 %).
+- The bit-exact artifact's BF16 head packed to `bf16_p12` against kept BF16: 512.2-547.4 against 514.9-535.9 tok/s,
+  with the same acceptance and 254 MB less VRAM, so it is packed. The drafter now reads the packed rows in place
+  (534.0 / 535.4 tok/s greedy / sampled after the speed work).
+- The tables' memory: the 540 MB Q8 embedding copy stays (above). Pass 1's listed form needs no `[V, N]` logits; the
+  arena still plans them, because the unscreened and `--lm-head-draft` heads take that form, and the arena is sized
+  by the largest of the Program's users.
+- The proposal's cost priors after the speed work (0.37 a one-row round, 0.31 of a plain round at two and three rows)
+  against the earlier ones (0.51, 0.48): 640.7-670.1 greedy / 658.2-670.8 sampled at one lane against 638.2-683.8 /
+  631.0-688.7, level.
 - KV storages, fixed 7 drafts, pooled tokens a round: INT8 3.07, FP8 3.33, NVFP4 2.95, `k8v4` 3.05, `bf16p` 3.25,
   FP16 GDN states 3.13.
 
@@ -132,7 +180,13 @@ Measured choices (same conditions):
 
 - `infernix_dspine2_test` (`tests/ops/test_dspine2.cpp`): every Op of `ops/dspine2.h` against a naive FP64 oracle of
   its formula at the drafter's shapes, the QSA reader in BF16, INT8, FP8, NVFP4 and `k8v4` storage (`bf16p` is
-  checked by the acceptance above only).
+  checked by the acceptance above only); the row readers (`row_dots`, `gather_rows`, `bridge_embed`, `tail_input`)
+  over BF16, Q8 and `bf16_p12` tables (the last packed by the loader's `bf16_p12_pack`, with escapes), `tail_input`
+  by token and by lane, the listed top-K exactly (ties, a NaN, a column with fewer live rows than K) and the pick at
+  K 64 and 128.
+- `infernix_screened_head_test`: `screened_head_rows` (pass 1's form) on BF16 and Q8 heads at 64 ranks of 128 rows and
+  at one: counts, distinct rows and padding, every listed logit against its FP64 dot, and the listed set against
+  every row's FP64 screen score (the margin's or the ranks' best, up to the FP32 error of the cut).
 - `tests/convert/test_dspine2.py`: the published config converts; another mathematics is refused; the folds.
 - The model level: `tools/dspine2/accept.py` replays the bit-exact target's dumped states (server template, four
   prompts) through `reference.py` (K = 64 candidates, NVFP4 fake quantization): 3.98 / 4.55 / 2.12 / 2.39 tokens a

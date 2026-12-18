@@ -434,15 +434,15 @@ infernix-serve Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4
 ```
 
 `--spec auto` takes it too when `--draft-model` names it; without `--draft-model` the bundled DFlash2 drafter runs as
-before. Everything DFlash2 runs works with it: the calibrated draft length, rounds of two requests (rounds of three or
-more decode plain, measured faster), block verification, `--draft-tree-nodes`, `--lm-head-draft`, n-gram copies, FP16
+before. Everything DFlash2 runs works with it: the calibrated draft length, rounds of two and three requests (rounds
+of four or more decode plain, measured faster), block verification, `--draft-tree-nodes`, `--lm-head-draft`, n-gram copies, FP16
 GDN states and every KV storage but `vq2` and `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
 weights for tables derived from the head and embedding.
 
-It is not the recommended drafter: on Dense8 with INT8 KV (RTX 5090, 2026-12-18) it decoded 621-668 tok/s greedy at one
-request on short prompts against DFlash2's 911 (its acceptance is DFlash2's and its proposal costs 1.74 ms a round
-against 0.45), 393 and 566 against 472 and 587 after prompts of 8,233 and 10,640 tokens (it accepted 21-45 % more
-drafts there), and level at eight requests (1,249-1,294 against 1,275).
+It is not the recommended drafter. On Dense8 with INT8 KV (RTX 5090, 2026-12-18) it decoded 638-684 tok/s greedy at
+one request on short prompts against DFlash2's 845-936: its acceptance is DFlash2's, and its proposal costs 1.28 ms a
+round against 0.45. After long prompts it decoded 434 and 629 tok/s against DFlash2's 453 and 564 (prompts of 8,233
+and 10,640 tokens, where it accepted 23-50 % more drafts).
 
 ## Routes and precision
 

@@ -3667,6 +3667,9 @@ private:
             for (auto event : commit_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : dspine2_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
@@ -3682,6 +3685,7 @@ private:
         std::array<cudaEvent_t, 2> split_events{};
         cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
         std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
+        std::array<cudaEvent_t, 4> dspine2_events{}; // the DSpine2 hops' branches on shared_stream (DSpine2SideStream)
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;
@@ -3779,12 +3783,12 @@ private:
         return options_.resident_experts ? kResidentDFlashDraftCost : kDFlashDraftCost;
     }
     // The DSpine2 drafter's proposal (five layers over the target's state, four bridge hops and a seven-step tail) is
-    // dearer: its graph took 1.72 ms a one-row round on Qwen4-35B-A3B (NVFP4 Dense8, INT8 KV, the NVFP4 drafter,
-    // RTX 5090, nsys, 2026-12-18) against DFlash2's 0.45 ms with its context, so 0.51 plain rounds (0.13 + 1.3 ms of a
-    // ~3.46 ms plain one-row round). Offloaded experts are not measured: their plain round is longer, and 0.39 scales
+    // dearer: its graph took 1.28 ms a one-row round on Qwen4-35B-A3B (NVFP4 Dense8, INT8 KV, the NVFP4 drafter,
+    // RTX 5090, nsys, 2026-12-18) against DFlash2's 0.45 ms with its context, so 0.37 plain rounds (0.13 + 0.83 ms of a
+    // ~3.46 ms plain one-row round). Offloaded experts are not measured: their plain round is longer, and 0.28 scales
     // DFlash2's 0.1 by the same proposal times.
-    static constexpr double kResidentDSpine2ProposalCost = 0.51;
-    static constexpr double kDSpine2ProposalCost         = 0.39;
+    static constexpr double kResidentDSpine2ProposalCost = 0.37;
+    static constexpr double kDSpine2ProposalCost         = 0.28;
     [[nodiscard]] double dflash_proposal_cost() const noexcept {
         if (plan_.dspine2) { return options_.resident_experts ? kResidentDSpine2ProposalCost : kDSpine2ProposalCost; }
         return options_.resident_experts ? kResidentDFlashProposalCost : kDFlashProposalCost;
@@ -4069,12 +4073,12 @@ private:
     }
     void record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds);
     // kRowsCostPrior holds DFlash2's rounds, its proposal included. A DSpine2 round prices its rows on the column guess
-    // plus its proposal's share until its own cycles are measured: its graph took 2.31 / 2.57 / 2.72 ms at two / three
-    // / four rows (nsys, the configuration of kResidentDSpine2ProposalCost) against DFlash2's ~0.45-0.5 ms, over plain
-    // rounds of 3.85 / 4.16 / 4.67 ms (two to four workers decoding plain, Dense8, INT8 KV, greedy, 2026-12-18):
-    // 0.47-0.50 of a plain round. Rounds of three or more rows decode plain (rows_propose), so only two-row rounds use
-    // it.
-    [[nodiscard]] double dspine2_rows_surcharge(std::int32_t) const noexcept { return plan_.dspine2 ? 0.48 : 0.0; }
+    // plus its proposal's share until its own cycles are measured: its graph took 1.67 ms at two rows (nsys, the
+    // configuration of kResidentDSpine2ProposalCost; 2.31 ms before its hops' and readers' branches and kernel work)
+    // against DFlash2's ~0.45-0.5 ms, over a plain round of 3.85 ms (two workers decoding plain, Dense8, INT8 KV,
+    // greedy, 2026-12-18): 0.31 of a plain round. Three-row rounds take the same share (their proposal estimated at
+    // ~1.9 ms over a 4.16 ms plain round: 0.34); rounds of four or more decode plain (rows_propose).
+    [[nodiscard]] double dspine2_rows_surcharge(std::int32_t) const noexcept { return plan_.dspine2 ? 0.31 : 0.0; }
     // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, DFlash2's measured table): with DSpine2 none
     // has, so every row count probes its plain cycle and prices its rounds on its own measured cycles.
     bool rows_prior(std::int32_t rows) const noexcept {
@@ -4082,7 +4086,7 @@ private:
     }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
-    // kRowsProbe-th round; with DSpine2 (resident experts, auto) rounds of three or more rows never. With resident
+    // kRowsProbe-th round; with DSpine2 (resident experts, auto) rounds of four or more rows never. With resident
     // experts a row count with no prior (five and six rows) leaves every kRowsProbe-th round plain until its plain
     // cycle has kTimeSamples: a plain cycle is measured only on a round that proposed nothing, so without these the
     // gate never saw one and priced rounds of eight rows on the column guess (1.45 for two columns a row where Dense8

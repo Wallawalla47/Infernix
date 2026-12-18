@@ -128,6 +128,30 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
                           WorkspaceArena& workspace, cudaStream_t stream);
 
+/**
+ * screened_head_logits' rescored rows alone, without the logits of the others: per column t, the rows
+ * P_t as screened_head_logits chooses them but with at least `ranks` of them (the screen's largest
+ * listed scores, at most policy.rescored), and their exact logits.
+ *
+ * Logical shapes:
+ *   x, head and screen as for screened_head_logits; rows I32 [cap, T], logits FP32 [cap, T] and
+ *   counts I32 [T] with cap = policy.rescored; 1 <= ranks <= cap.
+ *
+ * Math / indexing:
+ *   counts[t] = |P_t|; rows[i, t] for i < counts[t] lists P_t (in list order) and logits[i, t] is its
+ *   exact logit e[rows[i, t], t] (lane l sums chunks l, l + 32, ... of eight weights in order, then the
+ *   xor butterfly). Entries past counts[t] repeat the first row and its logit.
+ *
+ * Workspace:
+ *   screened_head_workspace_bytes(R, T, policy).
+ *
+ * Execution:
+ *   A fixed launch sequence for each T: capturable in a CUDA Graph and replayable.
+ */
+void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
+                        std::int32_t valid_rows, std::int32_t ranks, const ScreenedHeadPolicy& policy, Tensor& rows,
+                        Tensor& logits, Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream);
+
 // The width of the screened top-sixteen head (Qwen3.8-27B's hidden) and its candidates per column.
 inline constexpr std::int32_t kScreenedTopkHidden     = 5120;
 inline constexpr std::int32_t kScreenedTopkCandidates = 16;

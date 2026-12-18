@@ -561,8 +561,84 @@ void check_logits_call(const LogitsHead& head, const std::vector<std::uint16_t>&
     check(extra == 0, tag + ": no row clearly outside the margin is rescored");
 }
 
+// The rows form (screened_head_rows) on `columns` with at least `ranks` rows a column: its counts and padding, every
+// listed row's logit against the FP64 dot of the head's represented values, and the selection against every row's
+// FP64 screen score (the rows the margin or the ranks keep, up to rows within the FP32 error of the cut).
+void check_rows_call(const LogitsHead& head, const std::vector<std::uint16_t>& xbits, std::int32_t T, std::int32_t ranks,
+                     const infernix::ops::ScreenedHeadPolicy& policy, WorkspaceArena& work, const std::string& tag) {
+    const std::int32_t cap = policy.rescored;
+    DeviceArray<std::uint16_t> dx(std::vector<std::uint16_t>(xbits.begin(), xbits.begin() + static_cast<std::ptrdiff_t>(K) * T));
+    const Tensor x(dx.p, DType::BF16, {K, T});
+    DeviceArray<std::int32_t> drows(static_cast<std::size_t>(cap) * T), dcounts(static_cast<std::size_t>(T));
+    DeviceArray<float> dlogits(static_cast<std::size_t>(cap) * T);
+    Tensor rows(drows.p, DType::I32, {cap, T}), logits(dlogits.p, DType::FP32, {cap, T}), counts(dcounts.p, DType::I32, {T});
+    infernix::ops::screened_head_rows(x, head.bf16_rows ? head.bf16_tensor : Tensor{}, head.bf16_rows ? Weight{} : head.q8_weight,
+                                      head.screen_weight, head.valid, ranks, policy, rows, logits, counts, work, nullptr);
+    cuda(cudaStreamSynchronize(nullptr), "screened_head_rows");
+    const auto got_rows = drows.host();
+    const auto got      = dlogits.host();
+    const auto got_n    = dcounts.host();
+    long bad_logits = 0, missed = 0, extra = 0, bad_shape = 0;
+    for (std::int32_t t = 0; t < T; ++t) {
+        const std::uint16_t* xt = xbits.data() + static_cast<std::size_t>(t) * K;
+        const int n             = got_n[static_cast<std::size_t>(t)];
+        const std::int32_t* r   = got_rows.data() + static_cast<std::size_t>(t) * cap;
+        const float* l          = got.data() + static_cast<std::size_t>(t) * cap;
+        if (n < ranks || n > cap) {
+            ++bad_shape;
+            continue;
+        }
+        std::vector<char> listed(static_cast<std::size_t>(head.rows), 0);
+        for (int i = 0; i < cap; ++i) {
+            const int row = r[i];
+            if (row < 0 || row >= head.valid || (i < n && listed[static_cast<std::size_t>(row)] != 0) ||
+                (i >= n && (row != r[0] || std::memcmp(l + i, l, 4) != 0))) {
+                ++bad_shape;
+                continue;
+            }
+            if (i < n) { listed[static_cast<std::size_t>(row)] = 1; }
+            double dot = 0.0, magnitude = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double term = static_cast<double>(head.values[static_cast<std::size_t>(row) * K + k]) *
+                                    static_cast<double>(qw::bf16_to_f32(xt[k]));
+                dot += term;
+                magnitude += std::fabs(term);
+            }
+            bad_logits += std::fabs(static_cast<double>(l[i]) - dot) <= magnitude * 64.0 * std::ldexp(1.0, -24) + 1e-30 ? 0 : 1;
+        }
+        const ColumnCopy copy = column_copy(xt);
+        std::vector<double> scores(static_cast<std::size_t>(head.valid));
+        parallel_for(scores.size(), [&](std::size_t begin, std::size_t end) {
+            for (std::size_t q = begin; q < end; ++q) { scores[q] = screen_score(head.screen, q, copy).first; }
+        });
+        std::vector<int> ranked(scores.size());
+        std::iota(ranked.begin(), ranked.end(), 0);
+        std::sort(ranked.begin(), ranked.end(), [&](int a, int b) { return scores[a] > scores[b] || (scores[a] == scores[b] && a < b); });
+        const double best      = scores[ranked[0]];
+        const double tolerance = 1e-3 * std::max(1.0, std::fabs(best));
+        const auto within      = static_cast<std::int32_t>(
+            std::count_if(ranked.begin(), ranked.end(), [&](int q) { return scores[q] >= best - policy.margin; }));
+        const std::int32_t target = std::min(std::max(within, ranks), cap);
+        // Kept: the target best rows (their cut score); dropped: rows below it.
+        const double cut  = scores[ranked[static_cast<std::size_t>(target - 1)]];
+        const double next = scores[ranked[static_cast<std::size_t>(target)]];
+        for (const int q : ranked) {
+            const bool keep = listed[static_cast<std::size_t>(q)] != 0;
+            if (scores[q] >= next + tolerance && !keep) { ++missed; }
+            if (scores[q] <= cut - tolerance && keep) { ++extra; }
+        }
+    }
+    std::cout << tag << ": " << bad_shape << " bad entries, " << bad_logits << " logits off the FP64 bound, " << missed
+              << " rows above the cut not listed, " << extra << " below it listed\n";
+    check(bad_shape == 0, tag + ": counts in [ranks, cap], distinct valid rows, padding repeats the first entry");
+    check(bad_logits == 0, tag + ": every listed row's logit within the FP32 bound of its FP64 dot");
+    check(missed == 0 && extra == 0, tag + ": the listed rows are the margin's or the ranks' best screen scores");
+}
+
 void logits_case(LogitsHead& head, std::uint64_t seed) {
-    const std::size_t bytes = infernix::ops::screened_head_workspace_bytes(head.rows, infernix::ops::kScreenedHeadMaxColumns);
+    const std::size_t bytes = std::max(
+        infernix::ops::screened_head_workspace_bytes(head.rows, infernix::ops::kScreenedHeadMaxColumns),
+        infernix::ops::screened_head_workspace_bytes(head.rows, infernix::ops::kScreenedHeadMaxColumns, {.margin = 5.0F, .rescored = 128}));
     WorkspaceArena work(bytes);
     const infernix::ops::ScreenedHeadPolicy policy{};
     const auto columns = make_columns(head.values, head.rows, 16, seed, false);
@@ -573,6 +649,11 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
                           T >= 8 ? std::vector<std::int32_t>{0, T - 1} : std::vector<std::int32_t>{0}, differs);
     }
     check_logits_call(head, flat, 16, policy, work, head.label + " flat T=16", {0}, flat_differs);
+    // The rows form at the DSpine2 drafter's pass-1 policy (64 ranks of at most 128 rows) and at one rank.
+    const infernix::ops::ScreenedHeadPolicy pass_one{.margin = 5.0F, .rescored = 128};
+    check_rows_call(head, columns, 7, 64, pass_one, work, head.label + " rows ranks=64 T=7");
+    check_rows_call(head, flat, 16, 64, pass_one, work, head.label + " rows ranks=64 flat T=16");
+    check_rows_call(head, columns, 5, 1, policy, work, head.label + " rows ranks=1 T=5");
     std::cout << head.label << ": argmax differs from the full head in " << differs << " of 39 structured columns, "
               << flat_differs << " of 16 flat ones\n";
     // A miss needs the exact best row's screen score more than the margin below another's, or below the

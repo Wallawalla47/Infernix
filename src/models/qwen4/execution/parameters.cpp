@@ -448,8 +448,8 @@ void Parameters::derive_dspine2_tables() {
     const std::int32_t H = ops::kDSpine2Hidden, V = static_cast<std::int32_t>(model.config().text.vocab_size);
     const auto aligned   = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
     DSpine2Operands& d   = *dspine2;
-    // The head's rows as the target reads it: a BF16 or Q8_G32 RowSplit head in place; a packed bf16_p12 head
-    // (ops::embedding decodes its rows exactly) or a GGUF one of ggml_rows_v1 blocks (ops::ggml_embedding) gathered.
+    // The head's rows as the target reads it: a BF16, packed bf16_p12 or Q8_G32 RowSplit head in place; a GGUF one of
+    // ggml_rows_v1 blocks (ops::ggml_embedding) gathered.
     std::int32_t head_rows = 0;
     if (output_head_weight && output_head_weight->is_ggml()) {
         const auto& segments = output_head_weight->ggml;
@@ -465,9 +465,6 @@ void Parameters::derive_dspine2_tables() {
         rows.ndim                                     = 2;
         d.head_gather                                 = rows;
         head_rows                                     = segments.front().rows;
-    } else if (output_head_weight && output_head_weight->weight.qtype == QType::BF16_P12) {
-        d.head_gather = output_head_weight->weight;
-        head_rows     = output_head_weight->weight.n;
     } else {
         d.head_rows = output_head_weight ? ops::dspine2_table_rows(output_head_weight->weight)
                                          : ops::dspine2_table_rows(output_head);
@@ -480,6 +477,7 @@ void Parameters::derive_dspine2_tables() {
     if (!q8_embedding && !ggml_embedding && token_embedding.qtype != QType::BF16 && token_embedding.qtype != QType::BF16_P12) {
         throw std::invalid_argument("the drafter reads a BF16, Q8 or ggml_rows_v1 token embedding");
     }
+    if (!ggml_embedding) { d.token_rows = ops::dspine2_table_rows(token_embedding); }
     const auto embed_bf16 = [&](const Tensor& ids, Tensor& out, cudaStream_t stream) {
         if (ggml_embedding) {
             ops::ggml_embedding(ids, token_embedding, out, stream);
@@ -504,7 +502,7 @@ void Parameters::derive_dspine2_tables() {
     {
         // The core head rows: a Q8 head's own rows (codes and scales copied), a BF16 head's quantized.
         DeviceBuffer gathered(8192ULL * H * 2);
-        if (d.head_rows.q8) {
+        if (d.head_rows.format == ops::DSpine2RowFormat::Q8) {
             std::vector<std::int32_t> host(8192);
             CUDA_CHECK(cudaMemcpy(host.data(), ids.data, 4ULL * 8192, cudaMemcpyDeviceToHost));
             const std::size_t scale_bytes = static_cast<std::size_t>(d.head_rows.row_pad) / 16;

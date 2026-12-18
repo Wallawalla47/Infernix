@@ -293,17 +293,18 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_split_kernel(
             }
         }
         __syncthreads();
-        if (t < S) {
-            float m = m_run[t];
-            for (int j = 0; j < n; ++j) m = fmaxf(m, scores[t][j]);
-            const float a = m_run[t] == -CUDART_INF_F ? 0.0F : expf(m_run[t] - m);
-            float l       = l_run[t] * a;
-            for (int j = 0; j < kTile; ++j) {
-                const float p = j < n ? expf(scores[t][j] - m) : 0.0F;
-                scores[t][j]  = p;
-                l += p;
-            }
-            m_run[t] = m, l_run[t] = l, alpha[t] = a;
+        // The tile's online softmax: warp s takes row s, lane j key j (kTile = 32 keys a warp).
+        static_assert(kTile == 32 && S <= kAttnThreads / 32);
+        if (warp < S) {
+            const int s       = warp;
+            const float score = lane < n ? scores[s][lane] : -CUDART_INF_F;
+            const float run   = m_run[s];
+            const float m     = fmaxf(run, warp_max(score));
+            const float a     = run == -CUDART_INF_F ? 0.0F : expf(run - m);
+            const float p     = lane < n ? expf(score - m) : 0.0F;
+            scores[s][lane]   = p;
+            const float l     = l_run[s] * a + warp_sum(p);
+            if (lane == 0) m_run[s] = m, l_run[s] = l, alpha[s] = a;
         }
         __syncthreads();
         // o[s][t] = o alpha + sum_j p v[j][t]; thread t is dimension t (of the rotated domain for rotated values).
@@ -629,6 +630,36 @@ __global__ void topk_merge_kernel(const unsigned long long* __restrict__ in, int
 template <int K>
 void topk_levels(const Tensor& logits, std::int32_t valid, void* scratch, Tensor& ids, cudaStream_t stream);
 
+// One CTA of 256 threads per column (cap <= 256): entry t's rank among the live entries by sort key (a NaN logit
+// counts as -inf), the ranks below k written to ids; ranks past the live count repeat rank 0.
+constexpr int kListedThreads = 256;
+
+__global__ void __launch_bounds__(kListedThreads) topk_listed_kernel(const std::int32_t* __restrict__ rows,
+                                                                     const float* __restrict__ logits,
+                                                                     const std::int32_t* __restrict__ counts, int cap,
+                                                                     int k, std::int32_t* __restrict__ ids) {
+    __shared__ unsigned long long keys[kListedThreads];
+    const int n = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
+    const int count = min(counts[n], cap);
+    unsigned long long key = 0;
+    int row                = 0;
+    if (t < count) {
+        const float v = logits[static_cast<std::int64_t>(n) * cap + t];
+        row           = rows[static_cast<std::int64_t>(n) * cap + t];
+        key           = sort_key(v == v ? v : -CUDART_INF_F, row);
+    }
+    keys[t] = key;
+    __syncthreads();
+    std::int32_t* out = ids + static_cast<std::int64_t>(n) * k;
+    if (t < count) {
+        int rank = 0;
+        for (int j = 0; j < count; ++j) rank += keys[j] > key ? 1 : 0;
+        if (rank < k) out[rank] = row;
+    }
+    __syncthreads();
+    if (t >= count && t < k) out[t] = count > 0 ? out[0] : 0;
+}
+
 template <class Kernel>
 void allow_shared(Kernel kernel, std::size_t bytes) {
     CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
@@ -790,6 +821,20 @@ void dspine2_topk(const Tensor& logits, std::int32_t valid, std::int32_t k, void
     } else {
         topk_levels<128>(logits, valid, scratch, ids, stream);
     }
+}
+
+void dspine2_topk_listed(const Tensor& rows, const Tensor& logits, const Tensor& counts, std::int32_t k, Tensor& ids,
+                         cudaStream_t stream) {
+    constexpr const char* op = "dspine2_topk_listed";
+    const std::int32_t cap = rows.ne[0], N = rows.ne[1];
+    need(cap >= 1 && cap <= kListedThreads && k >= 1 && k <= cap && N >= 1 &&
+             is(rows, DType::I32, static_cast<std::int64_t>(cap) * N) &&
+             is(logits, DType::FP32, static_cast<std::int64_t>(cap) * N) && is(counts, DType::I32, N) &&
+             is(ids, DType::I32, static_cast<std::int64_t>(k) * N),
+         op, "rows I32 and logits FP32 [cap, N] (cap <= 256), counts I32 [N], ids I32 [k, N] (k <= cap)");
+    topk_listed_kernel<<<static_cast<unsigned>(N), kListedThreads, 0, stream>>>(ci(rows), cf(logits), ci(counts), cap,
+                                                                                 k, static_cast<std::int32_t*>(ids.data));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace infernix::ops

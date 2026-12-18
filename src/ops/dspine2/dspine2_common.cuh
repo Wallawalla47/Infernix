@@ -6,6 +6,7 @@
 #include "core/tensor.h"
 #include "infernix/ops/dspine2.h"
 #include "ops/common/warp.cuh"
+#include "ops/linear/bf16_p12/bf16_p12_kernels.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -56,13 +57,47 @@ __device__ __forceinline__ float block_max(float x, float* shared) {
     return m;
 }
 
-// A table row's value d (DSpine2TableRows).
-__device__ __forceinline__ float table_value(const DSpine2TableRows& t, int row, int d) {
-    if (!t.q8) return __bfloat162float(static_cast<const bf16*>(t.values)[static_cast<std::int64_t>(row) * t.row_pad + d]);
-    const auto* codes  = static_cast<const std::int8_t*>(t.values);
-    const auto* scales = static_cast<const __half*>(t.scales);
-    const float scale  = __half2float(scales[static_cast<std::int64_t>(row) * (t.row_pad / 32) + d / 32]);
-    return static_cast<float>(codes[static_cast<std::int64_t>(row) * t.row_pad + d]) * scale;
+// Values 8 c .. 8 c + 7 of a table row (DSpine2TableRows) in FP32: one 16-byte BF16 load, one 8-byte Q8 word and its
+// group's scale, or one bf16_p12 chunk decoded to its BF16 words.
+__device__ __forceinline__ void table_chunk(const DSpine2TableRows& t, int row, int c, float (&v)[8]) {
+    const std::int64_t r = row;
+    if (t.format == DSpine2RowFormat::Q8) {
+        const uint2 codes = reinterpret_cast<const uint2*>(static_cast<const std::int8_t*>(t.values) + r * t.row_pad)[c];
+        const float scale = __half2float(static_cast<const __half*>(t.scales)[r * (t.row_pad / 32) + c / 4]);
+        const auto* q     = reinterpret_cast<const std::int8_t*>(&codes);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = static_cast<float>(q[k]) * scale;
+        return;
+    }
+    uint4 w;
+    if (t.format == DSpine2RowFormat::P12) {
+        const std::int64_t at = r * (t.row_pad / 8) + c;
+        const detail::P12Row state = detail::p12_row(static_cast<const unsigned*>(t.scales), r);
+        w = detail::p12_decode_chunk(static_cast<const uint2*>(t.values)[at], static_cast<const unsigned*>(t.nibbles)[at],
+                                     state, c, static_cast<const unsigned*>(t.escapes));
+    } else {
+        w = reinterpret_cast<const uint4*>(static_cast<const bf16*>(t.values) + r * t.row_pad)[c];
+    }
+    const auto* e = reinterpret_cast<const bf16*>(&w);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(e[k]);
+}
+
+// Eight BF16 values from a 16-byte aligned address, in FP32.
+__device__ __forceinline__ void ld8(const bf16* p, float (&v)[8]) {
+    const uint4 w = *reinterpret_cast<const uint4*>(p);
+    const auto* e = reinterpret_cast<const bf16*>(&w);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(e[k]);
+}
+
+// Eight values rounded to BF16, stored at a 16-byte aligned address.
+__device__ __forceinline__ void st8(bf16* p, const float (&v)[8]) {
+    uint4 w;
+    auto* e = reinterpret_cast<bf16*>(&w);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) e[k] = __float2bfloat16_rn(v[k]);
+    *reinterpret_cast<uint4*>(p) = w;
 }
 
 } // namespace infernix::ops::dspine2_detail
