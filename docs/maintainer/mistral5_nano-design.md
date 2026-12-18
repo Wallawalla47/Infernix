@@ -2770,6 +2770,45 @@ the code before it the cases fail (an unregistered profile).
   identity of the processed pixels. Check the exact transforms first,
   then compare the tower against the pinned fork and include the
   temporary working set in admission.
+- **Built (2026-12-18, Codex)** — `0ef1be6f0` adds optional BF16
+  boundary traces to `src/models/mistral5/execution/vision.{cpp,h}`,
+  `tests/models/mistral5/test_vision_real.cpp` and reset controls
+  to `tools/mistral5/reference/vision_capture.py`. Same hardware,
+  tools, source and environments as `973e21a13` and `88ff7c327`
+  below. Passed
+  `build_native_target.bat infernix_option_matrix_test infernix_launcher_test infernix_mistral5_frontend_images_real_test infernix_mistral5_multimodal_real_test infernix_mistral5_vision_real_test infernix_mistral5_prefix_cache_real_test infernix_mistral5_chain_real_test infernix infernix-serve infernix_bench infernix-perplexity infernix-launcher`.
+  Test-only C4244 on setting the mixed case's temperature as an
+  integer, fixed with 0.0F and rechecked by
+  `build_native_target.bat infernix_mistral5_multimodal_real_test`.
+  Windows venv `python.exe -m py_compile tools/mistral5/reference/vision_capture.py`
+  passed. Ran `infernix_mistral5_vision_real_test.exe` under
+  `build-windows\tests\Release` with the full artifact and fresh
+  `INFERNIX_TEST_MISTRAL5_VISION_TRACE` directories under the same
+  base. `pixtral-device-3` used the previous synthetic inputs,
+  `pixtral-chart-1` set `INFERNIX_TEST_MISTRAL5_CHART=1` for an RGB
+  chart through native preprocessing. Both placements matched
+  bit-for-bit on both sets of five grids. For each, repeated
+  `88ff7c327`'s pinned WSL command with the corresponding `p` and
+  `--out "$p/fork-layers.json"`. Both first probes failed the
+  completeness/unchanged-output check. The compile decorator can
+  bypass ordinary module hooks. Scoped forward wrappers passed
+  both reruns, confirming every tap and bit equality of the
+  observed and unmodified fork outputs. Same decoder warning.
+  - Venv `python.exe -B -` read each report's `cells`, grouped by
+    grid and mode. Synthetic final errors reproduced `973e21a13`.
+    Chart relative L2 / worst cell L2 / minimum cosine, same order,
+    .03744/.03744/.99937, .06269/.35553/.98737,
+    .06947/.48720/.91316, .06722/.66438/.79759,
+    .08866/3.47073/.39843. Repeat differences zero. **Not qualified.**
+    On the eight smaller inputs, substituting native tensors after
+    each measured boundary yielded zero unfold differences. Patch
+    projection already differed (relative L2 .000006–.000069).
+    With native operands the first attention result differed
+    .000797–.001225, largest local block error .004492. Natural
+    drift reached .085927 at block 29, 55×2 chart. Native unfold
+    into the fork merger and adapter reduced final error to
+    .000698–.003013. No intermediate capture at 55×55, no claim
+    of isolated single-op attribution for whole blocks.
 - **Built (2026-12-18, Codex)** — `973e21a13`,
   `include/infernix/ops/vision_patches.h`, `src/ops/{kernel/rmsnorm.cuh,vision_patches/pixtral.cu}`,
   `src/models/mistral5/execution/vision.cpp`, `tests/ops/test_pixtral_layout.cpp`.
