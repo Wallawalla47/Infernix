@@ -186,7 +186,7 @@ unless named.
 | SQ5 | Rounding points where the reference's fused kernels and native paths differ (wide-residual write, routed + shared sum, ReLU² clamp, native RMSNorm double rounding) | **Settled by definition, recorded per op.** The exact routes follow the native PyTorch definition, which is the model's forward as written. The fused kernels' single rounding is a fast-path candidate, qualified as one. KLD cannot decide a definition; it only qualifies the fast path | – |
 | SQ6 | Top-k ties in the indexer (reference: atomic order) and the router (reference Triton: lower id) | **Settled:** lower id everywhere, deterministic (D16) | – |
 | SQ7 | MTP hidden input: the target's final normed hidden at depth 1, the draft's own `mtp_norm` output afterwards [P, partly read] | Provisional | Draft acceptance on R1 against Infernix at depth 1-3 |
-| SQ8 | `reasoning_effort` "none" (tekken `accepts_none: true`) and how v15 encodes `[MODEL_SETTINGS]` | **Settled 2026-12-18** (mistral-common 2.0.0rc1 source and goldens). `accepts_none` means an unset effort resolves to the default `high`; the allowed values are `low`, `high`, `max`, so "none" (and "medium") are refused. Every request carries `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` before its first `[INST]` (after `[AVAILABLE_TOOLS]`), top-level keys sorted. Infernix's frontend mapping of its other effort names (and of thinking off) is an owner question | `infernix_mistral5_chat_encoding_golden_real_test` (§15) |
+| SQ8 | `reasoning_effort` "none" (tekken `accepts_none: true`) and how v15 encodes `[MODEL_SETTINGS]` | **Settled 2026-12-18** (mistral-common 2.0.0rc1 source and goldens). `accepts_none` means an unset effort resolves to the default `high`; the allowed values are `low`, `high`, `max`, so "none" (and "medium") are refused. Every request carries `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` before its first `[INST]` (after `[AVAILABLE_TOOLS]`), top-level keys sorted. Infernix's other effort names map as the owner decided (2026-12-18): minimal → low, medium → high, xhigh → max; "none" and thinking off are refused (the model has no reasoning-off mode, §15) | `infernix_mistral5_chat_encoding_golden_real_test` (§15) |
 | SQ9 | Image resize and normalisation constants (mistral-common `ImageEncoder`) | **Open** | mistral-common source and goldens |
 | SQ10 | Whether `mtp_linear`'s `qscale_weight` is applied by the reference (the mapping routes it through the MXFP8 loader) | Provisional: yes, MXFP8 | R1 |
 
@@ -1717,7 +1717,14 @@ Tests taken from bugs other engines found on related Ops:
     | Whitespace | finalised and streamed rules differ | reasoning's trailing whitespace dropped at its end; content's trailing whitespace held and dropped when a call opens; whitespace-only content before a call dropped | the reference's finalised result, except leading whitespace of non-empty content before a call (kept: content streams before the call is known) |
     | Call ids | 9 characters `[A-Za-z0-9]`, unseeded | not the session's: serving's id mapping (exit gate below) | `GeneratedToolCall` carries none |
 - **Thinking controls.**
-  - `reasoning_effort`: Infernix's vocabulary maps onto low/high/max (none per SQ8).
+  - `reasoning_effort`: Infernix's vocabulary maps onto low/high/max (owner, 2026-12-18): minimal → low, low → low,
+    medium → high, high → high, xhigh → max, max → max; unset is the model's default, high.
+  - **No reasoning-off mode.** The card offers three efforts (low, high, max; default high) with one sampling
+    recommendation for all (temperature 1.0, top_p 1.0, min_p 0.005), and the v15 settings refuse "none". "none" and
+    thinking off (`enable_thinking` false) are refused with a message naming `low`, the fastest supported effort.
+    A prompt that opens and closes an empty `[THINK]` block would skip reasoning by construction, but the model was
+    not trained or evaluated that way: not offered unless a measured quality row (§16) admits it. A thinking budget
+    (below) bounds reasoning length within a supported effort.
   - Budgets with `--thinking-budget-message`, end-in-thinking, the reasoning-loop guard, restore and preserve
     thinking, all per the serving docs.
 - **Tools and constraints.**
@@ -1880,7 +1887,7 @@ Tests taken from bugs other engines found on related Ops:
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Pending |
 | `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
 | Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Pending |
-| `reasoning_effort` mapping | yes | low/high/max; none refused (SQ8) | Build | goldens | Encoder built (chat golden); frontend mapping pending |
+| `reasoning_effort` mapping | yes | low/high/max; none and thinking off refused (SQ8, owner 2026-12-18) | Build | goldens | Encoder built (chat golden); mapping decided, frontend not built |
 | Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Pending |
 | Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
 | Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Pending |
