@@ -4855,12 +4855,56 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Check the pinned llama.cpp
-  comparator from the existing Y: comparison tree. Start with the
-  full-vocabulary 4,5 slice, independently check tokenizer, tensor
-  mapping, scale behavior and logits before extending any comparison.
-  Keep the native container unchanged. No external download or
-  publication. No assumption that a GGUF is a rounding oracle.
+- **Built (2026-12-18, Codex)** — `ffd726964` (claim `7905bfe0a`).
+  O17 exact 4,5 pilot, independent CPU engine, fixed inputs.
+  Files `tools/mistral5/reference/{llama_capture.cpp,llama_check.py,README.md}`
+  and `tests/models/mistral5/test_r1_captures.py`.
+  - Windows i9-13900K, MSVC 18 Release. `git -C <comparison-src> rev-parse HEAD`
+    initially refused network ownership. Read the two shallow pins and
+    used command-scoped `-c safe.directory=<UNC checkout>` for that
+    command and `git archive --format=tar --prefix=llama-80ca635e/ -o <tar>
+    80ca635e13fe0baadbb82861e5937b0400ce7ba2`, then
+    `tar.exe -xf <tar> -C <work>`. NInfer-all HEAD
+    `8c6106bb0d9ae8120a1aba95e21dcc16fb6b6b2c` checked only.
+    No shared checkout changes. WSL R1 Python 3.11,
+    `OMP_NUM_THREADS=6 python -B convert_hf_to_gguf.py <M1>/exact
+    --mistral-format --outtype bf16 --outfile m1-llama-bf16.gguf`
+    passed (5,198,847,104 B). Community template warning, no rendering used.
+  - `cmake -S llama-80ca635e -B llama-cpu-build -G Ninja
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON
+    -DGGML_CUDA=OFF -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF -DLLAMA_BUILD_TESTS=OFF
+    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+    -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_UI=OFF`
+    and `cmake --build llama-cpu-build -j --target llama-perplexity llama-completion`
+    passed. Pthread and AVX512 probes negative, CMake policy and archive
+    version warnings. `cl /EHsc /MD /std:c++20 /O2 /Iinclude /Iggml/include
+    llama_capture.cpp <build>/src/llama.lib /Fe:<build>/bin/nano-llama-capture.exe`
+    passed (paths relative to checkout). README history command with
+    `nano-llama-capture <gguf> <history> <capture>` succeeded, CPU fallback
+    from CPU_REPACK for 47 tensors. Eight threads, BF16 KV, no flash,
+    71 IDs as batch and singletons, R1-EB and exact-lossless controls.
+  - Python 3.11 Windows, `python -m py_compile` on the checker and test,
+    `python -B -m unittest tests.models.mistral5.test_r1_captures`
+    9/9 including scale and both code mutations, GDP step indexing
+    and switched winner. `PYTHONPATH=<checkout>/gguf-py OMP_NUM_THREADS=4
+    python -B -m tools.mistral5.reference.llama_check <M1> <gguf> <capture>`
+    initially failed at hc_head_read. The checker applied sigmoid in
+    BF16 before expansion. Pinned conversion/base.py:1647 promotes
+    before transforming. Fixed the checker. Repeated with exact
+    equality, passed all 2,097 source → 49 stored tensors, 1,024
+    expert matrices including every code and E8M0 byte. All 262,144
+    rendered token byte strings identical. Both runs gave the same
+    logit report. `git diff --cached --check`, links and table widths passed.
+  - Reference → llama.cpp over 262,144 logits per position. Top-1
+    matches, mean/max KL in nats, max absolute difference
+    - Fork batch 70/71 (different at 44), 7.32e-5/0.001289, 0.31547.
+      Fork suffix 8/8, 1.38e-4/0.000911, 0.21040.
+    - Engine batch 9/9, 3.87e-5/4.94e-5, 0.06150.
+      Engine suffix 8/8, 3.99e-5/4.95e-5, 0.06115.
+    - llama.cpp batch → singleton 71/71, 9.41e-7/2.55e-6, 0.01351.
+      Singleton includes prompt, whereas the other two decode after
+      batched prompts. No served scale handling in this slice,
+      full-trunk quality, MTP, vision, template or timing approval.
 
 - **Built (2026-12-18, Codex)** — Full-depth blocked-reference
   pilot for `aafe0c8da` using `apps/perplexity/main.cpp` on
