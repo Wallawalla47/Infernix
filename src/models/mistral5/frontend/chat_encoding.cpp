@@ -235,8 +235,9 @@ bool function_name_ok(std::string_view name) {
     });
 }
 
-// MistralRequestValidatorV15 in serving mode, on the normalized messages.
-void validate(const std::vector<Message>& messages) {
+// MistralRequestValidatorV15 in serving mode, or in agnostic mode for a whole chat (no rule for the last message's role
+// and no unanswered-call rule at the end), on the normalized messages.
+void validate(const std::vector<Message>& messages, bool whole_chat) {
     if (messages.empty()) { refuse("Conversation must have at least one message"); }
     if (messages.size() == 1) {
         if (messages[0].role != Role::User && messages[0].role != Role::System) {
@@ -245,7 +246,7 @@ void validate(const std::vector<Message>& messages) {
     } else if (messages[0].role == Role::Tool) {
         refuse("Conversation must start with a user message or system message");
     }
-    if (messages.size() > 1) {
+    if (messages.size() > 1 && !whole_chat) {
         const Message& last = messages.back();
         if (last.role == Role::Assistant && !last.prefix) {
             refuse("Expected last role User or Tool (or Assistant with prefix) for serving but got assistant");
@@ -277,7 +278,9 @@ void validate(const std::vector<Message>& messages) {
             }
         }
     }
-    if (expected.size() != observed.size()) { refuse("Not the same number of function calls and responses"); }
+    if (expected.size() != observed.size() && !whole_chat) {
+        refuse("Not the same number of function calls and responses");
+    }
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const Message& m = messages[i];
         if (m.role == Role::Assistant) {
@@ -394,6 +397,7 @@ public:
                 out_.push_back(t_.system_end);
                 break;
             case Role::Assistant:
+                assistant_start = out_.size();
                 content(m.content, m.prefix);
                 for (const ToolCall& call : m.calls) {
                     out_.push_back(t_.tool_calls);
@@ -404,6 +408,7 @@ public:
                     text(parsed ? python_json::dumps(*parsed) : python_json::dumps_string(call.arguments_json));
                 }
                 if (!m.prefix) { out_.push_back(t_.eos); }
+                spans_.emplace_back(assistant_start, out_.size());
                 break;
             case Role::Tool:
                 out_.push_back(t_.tool_results);
@@ -415,10 +420,17 @@ public:
         return std::move(out_);
     }
 
+    // The assistant messages' [begin, end) token spans, in order.
+    [[nodiscard]] const std::vector<std::pair<std::size_t, std::size_t>>& assistant_spans() const noexcept {
+        return spans_;
+    }
+
 private:
     const text::Tokenizer& tokenizer_;
     const ChatTokens& t_;
     std::vector<int> out_;
+    std::vector<std::pair<std::size_t, std::size_t>> spans_;
+    std::size_t assistant_start = 0;
 
     void text(std::string_view s) {
         if (s.empty()) { return; }
@@ -484,10 +496,20 @@ Effort effort_from_name(std::string_view name) {
     refuse("reasoning_effort should be one of ['low', 'high', 'max'].");
 }
 
-std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens, const ChatRequest& request) {
+std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens, const ChatRequest& request,
+                             std::vector<std::uint8_t>* generated) {
     const std::vector<Message> messages = normalize(convert(request));
-    validate(messages);
-    return Encoder(tokenizer, tokens).run(messages, request.tool_jsons, request.effort, request.json_schema);
+    validate(messages, request.whole_chat);
+    Encoder encoder(tokenizer, tokens);
+    std::vector<int> ids = encoder.run(messages, request.tool_jsons, request.effort, request.json_schema);
+    if (generated != nullptr) {
+        generated->assign(ids.size(), 0);
+        for (const auto& [begin, end] : encoder.assistant_spans()) {
+            std::fill(generated->begin() + static_cast<std::ptrdiff_t>(begin),
+                      generated->begin() + static_cast<std::ptrdiff_t>(end), std::uint8_t{1});
+        }
+    }
+    return ids;
 }
 
 } // namespace infernix::models::mistral5

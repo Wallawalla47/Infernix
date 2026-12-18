@@ -113,7 +113,8 @@ int main() {
             std::string error;
             try {
                 mistral5::ChatRequest request{.messages = messages, .tool_jsons = tool_jsons,
-                                              .continue_final = item.value("continue", false)};
+                                              .continue_final = item.value("continue", false),
+                                              .whole_chat     = item.value("whole_chat", false)};
                 if (item.contains("effort")) { request.effort = mistral5::effort_from_name(item.at("effort").get<std::string>()); }
                 if (item.contains("response_format")) {
                     const Json& format = item.at("response_format");

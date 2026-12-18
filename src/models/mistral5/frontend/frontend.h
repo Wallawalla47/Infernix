@@ -1,0 +1,128 @@
+#pragma once
+
+// Mistral 5's frontend (design docs/maintainer/mistral5_nano-design.md §15): chat requests encoded by the native port
+// of mistral-common's v15 encoding (chat_encoding.h), the reasoning-effort mapping, and each turn's output session
+// (output_session.h).
+//
+// This slice prepares text conversations (system/developer, user, assistant with reasoning and tool calls, tool results)
+// for a new assistant turn, a continued final assistant message, or the next turn's history (the Engine's idle
+// prefill), with listed, deferred, withdrawn and client-kept tool names and free tool calls. It refuses what later
+// slices add, rather than running without it: images (the vision frontend); output constraints and tool policies (the
+// constrained route: a content constraint, or a required, named, non-parallel, strict or ToolConstraintMode::Basic tool
+// choice); and the answer opener (/v1/decide: the model has no reasoning-off form to open an answer with). The
+// json_schema model setting a response format adds (chat_encoding.h) is not passed yet: PromptOptions does not carry
+// the response format. preserve_thinking and loop_passes select nothing here: the encoding renders the reasoning the
+// history carries, and the model has no loop adapter.
+
+#include "infernix/types.h"
+#include "models/mistral5/frontend/chat_encoding.h"
+#include "models/mistral5/frontend/output_session.h"
+#include "runtime/prefix_cache/tap_planner.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+namespace infernix::models::mistral5 {
+
+struct FrontendResources {
+    std::shared_ptr<const text::Tokenizer> tokenizer; // tekken v15 (TokenizerPipeline::Tekken)
+};
+
+struct FrontendOptions {
+    std::uint32_t max_context = 2'048;
+    // Thinking text injected before [/THINK] when a request reaches its thinking budget; empty injects [/THINK] alone.
+    std::string thinking_budget_message;
+};
+
+// The model setting of a request's thinking options (owner decision 2026-12-18): reasoning_effort minimal and low ->
+// low, medium and high -> high, xhigh and max -> max; unset -> high, the model's default. The same names are taken
+// from chat_template_kwargs (reasoning_effort, a string; the typed field wins), whose only other key is
+// enable_thinking. "none" and thinking off (enable_thinking false) throw std::invalid_argument: the model has no
+// reasoning-off mode, and the message names low, its fastest effort.
+[[nodiscard]] Effort resolve_effort(const PromptOptions& options);
+
+// The tools a prompt makes callable: the listed ones the conversation did not withdraw, then the deferred ones.
+struct PromptTools {
+    std::unordered_set<std::string> names;
+    bool open       = false; // the client keeps its own tools: any well-formed name is a call
+    bool any_strict = false; // a declaration sets strict (its calls need the constrained route)
+};
+
+struct PreparedPromptData {
+    std::vector<TokenId> token_ids;
+    std::shared_ptr<const PromptTools> tools; // null: nothing is callable
+    // Prefix-cache lookup keys over token_ids (runtime/prefix_cache/block_hash.h), one per full block.
+    std::vector<std::uint64_t> block_hashes;
+    // Message starts, the leading system block's last message and end, the model settings' start (they differ between
+    // requests that share the system prompt and tools), and a continued message's start (tap_planner.h).
+    std::vector<runtime::prefix_cache::TapHint> tap_hints;
+    bool reusable = true; // false: neither reuses nor publishes cached state (prepare_tokens without identity)
+    // The prompt ends inside an open [THINK] (a continued final message holding reasoning alone): the turn starts in
+    // reasoning.
+    bool reasoning_opened = false;
+    PromptPreparationStats stats;
+};
+
+class PreparedPrompt {
+public:
+    PreparedPrompt() noexcept = default;
+    explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept : data_(std::move(data)) {}
+
+    [[nodiscard]] PromptSummary summary() const;
+    [[nodiscard]] PromptPreparationStats preparation_stats() const noexcept;
+    [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
+    [[nodiscard]] explicit operator bool() const noexcept { return data_ != nullptr; }
+    [[nodiscard]] const PreparedPromptData& data() const { return *data_; }
+    [[nodiscard]] std::unique_ptr<PreparedPromptData> take() && noexcept { return std::move(data_); }
+
+private:
+    std::unique_ptr<PreparedPromptData> data_;
+};
+
+class Frontend {
+public:
+    Frontend(const FrontendResources& resources, FrontendOptions options);
+
+    [[nodiscard]] PreparedPrompt prepare(PromptInput input, const PreparationControl& control = {}) const;
+    [[nodiscard]] std::uint32_t count_tokens(PromptInput input, const PreparationControl& control = {}) const;
+    [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids, bool allow_prefix_identity = true) const;
+    // Ordinary text: a control token's spelling stays text (the tekken pipeline never recognises them in text).
+    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
+    [[nodiscard]] std::string detokenize(std::span<const TokenId> token_ids) const;
+    [[nodiscard]] std::string detokenize_bytes(std::span<const TokenId> token_ids) const;
+    [[nodiscard]] std::uint32_t thinking_close_tokens() const noexcept;
+    // The chat's ids and which of them the model writes: each assistant message, its [THINK] block through its </s>.
+    [[nodiscard]] infernix::ChatTokens tokenize_chat(PromptInput input) const;
+    [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
+                                                    const OutputOptions& output                       = {},
+                                                    const ThinkingControlOptions& thinking            = {},
+                                                    const std::optional<OutputConstraint>& constraint = {},
+                                                    const ToolChoice& tool_choice                     = {}) const;
+    [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
+    [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
+    // The encoding renders a system message at any position the reference's validator accepts (developer messages
+    // render as system messages); it refuses one after an assistant turn, as the reference does.
+    [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
+    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept { return {}; }
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
+    void warm_constraints() const noexcept {} // no constraint compiler yet
+
+    // The encoded ids and which of them the model writes (tests and tools).
+    struct Encoded {
+        std::vector<TokenId> ids;
+        std::vector<std::uint8_t> generated;
+    };
+    [[nodiscard]] Encoded encode(const PromptInput& input) const;
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+};
+
+} // namespace infernix::models::mistral5

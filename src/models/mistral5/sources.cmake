@@ -7,6 +7,7 @@ target_sources(infernix_model_loading PRIVATE
 # the reply parser (channels and calls of a generated turn) and the output session around it.
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/frontend.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_session.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/python_json.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/reply_parser.cpp"

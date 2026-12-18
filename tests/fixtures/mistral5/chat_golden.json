@@ -3789,6 +3789,445 @@
     }
    ],
    "refused": "ValidationError: 1 validation error for JsonSchema\nschema\n  Input should be a valid dictionary [type=dict_type]\n    For further information visit https://errors.pydantic.dev/2.14/v/dict_type"
+  },
+  {
+   "name": "whole chat ending with a reply",
+   "whole_chat": true,
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [
+      "A."
+     ],
+     "reasoning": "r"
+    }
+   ],
+   "tokens": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    34,
+    1114,
+    35,
+    1065,
+    1046,
+    2
+   ]
+  },
+  {
+   "name": "whole chat ending with an unanswered call",
+   "whole_chat": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [],
+     "tool_calls": [
+      {
+       "id": "abc123def",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\"}"
+      }
+     ]
+    }
+   ],
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    29317,
+    1320,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    10274,
+    1418,
+    10860,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    1099,
+    1588,
+    1418,
+    1102,
+    6230,
+    29147,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    2
+   ]
+  },
+  {
+   "name": "whole chat with a tool turn",
+   "whole_chat": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [],
+     "tool_calls": [
+      {
+       "id": "abc123def",
+       "name": "get_weather",
+       "arguments": "{}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "sunny"
+     ],
+     "tool_call_id": "abc123def"
+    },
+    {
+     "role": "assistant",
+     "parts": [
+      "Sunny."
+     ],
+     "reasoning": "ok"
+    }
+   ],
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    29317,
+    1320,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    10274,
+    1418,
+    10860,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    1099,
+    1588,
+    1418,
+    1102,
+    6230,
+    29147,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    25742,
+    2,
+    7,
+    44915,
+    7167,
+    8,
+    34,
+    1755,
+    35,
+    51182,
+    7167,
+    1046,
+    2
+   ]
+  },
+  {
+   "name": "whole chat unknown tool result refused",
+   "whole_chat": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [],
+     "tool_calls": [
+      {
+       "id": "abc123def",
+       "name": "get_weather",
+       "arguments": "{}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "ok"
+     ],
+     "tool_call_id": "zzz999zzz"
+    }
+   ],
+   "refused": "InvalidMessageStructureException: Unexpected tool call id in tool results"
   }
  ],
  "json": [

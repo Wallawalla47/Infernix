@@ -22,8 +22,8 @@
 // Normalization merges consecutive user (and assistant) messages with "\n\n", keeps system and tool messages one by
 // one, orders a turn's tool results by its calls and renders tool-call arguments through Python's json
 // (python_json.h). A request the reference refuses throws ChatEncodingError with the reference's reason. Not ported:
-// the Draft 7 validation of tool parameter schemas (an invalid schema is rendered here, refused there), JSON-schema
-// model settings (refused here) and images (refused here until the vision frontend).
+// the Draft 7 validation of tool parameter and response schemas (an invalid schema is rendered here, refused there)
+// and images (refused here until the vision frontend).
 
 #include "infernix/types.h"
 #include "text/tokenizer.h"
@@ -73,13 +73,18 @@ struct ChatRequest {
     Effort effort = Effort::High;
     // The final message is an assistant message the reply continues (the reference's prefix=True).
     bool continue_final = false;
+    // A whole chat (tokenize_chat: what the model wrote, for scoring), validated as the reference's agnostic mode does:
+    // it may end with a finished assistant message, its calls unanswered. Serving mode otherwise.
+    bool whole_chat = false;
     // The `json_schema` model setting, as JSON text: a json_schema response format's schema (strict or not: the
     // setting always carries the client's schema), kJsonObjectSchema for json_object, none for text. Rendered by Python's
     // json (its key order and number spellings); it must be a JSON object. Not validated as Draft 7 (as tool schemas).
     std::optional<std::string> json_schema;
 };
 
+// `generated`, when given, receives one flag an id: 1 for the tokens of assistant messages (what the model writes:
+// its [THINK] block, text, calls and </s>), 0 for the rest.
 [[nodiscard]] std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens,
-                                           const ChatRequest& request);
+                                           const ChatRequest& request, std::vector<std::uint8_t>* generated = nullptr);
 
 } // namespace infernix::models::mistral5

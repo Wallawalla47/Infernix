@@ -162,6 +162,16 @@ CASES: list[dict] = [
      "messages": [user("q")]},
     {"name": "format schema not an object refused",
      "response_format": {"type": "json_schema", "schema_text": "[1]"}, "messages": [user("hi")]},
+    # Whole chats (tokenize_chat), validated in the reference's agnostic mode.
+    {"name": "whole chat ending with a reply", "whole_chat": True,
+     "messages": [user("q"), assistant("A.", reasoning="r")]},
+    {"name": "whole chat ending with an unanswered call", "whole_chat": True, "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", '{"city": "Paris"}')])]},
+    {"name": "whole chat with a tool turn", "whole_chat": True, "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")]), tool("abc123def", "sunny"),
+                  assistant("Sunny.", reasoning="ok")]},
+    {"name": "whole chat unknown tool result refused", "whole_chat": True, "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")]), tool("zzz999zzz", "ok")]},
 ]
 
 
@@ -247,13 +257,15 @@ def main() -> None:
     parser.add_argument("tekken")
     parser.add_argument("golden")
     args = parser.parse_args()
-    tokenizer = MistralTokenizer.from_file(args.tekken, mode=ValidationMode.serving)
+    serving = MistralTokenizer.from_file(args.tekken, mode=ValidationMode.serving)
+    agnostic = MistralTokenizer.from_file(args.tekken, mode=ValidationMode.agnostic)
     with open(args.tekken, "rb") as f:
         sha = hashlib.sha256(f.read()).hexdigest()
     out = []
     for case in CASES:
         entry = dict(case)
         try:
+            tokenizer = agnostic if case.get("whole_chat") else serving
             entry["tokens"] = tokenizer.encode_chat_completion(request(case)).tokens
         except (MistralCommonException, ValueError, AssertionError) as error:
             entry["refused"] = f"{type(error).__name__}: {error}"

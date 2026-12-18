@@ -1681,10 +1681,32 @@ Tests taken from bugs other engines found on related Ops:
     or array) for json_object, nothing for text. A schema that is not a JSON object is refused. Golden: 6 response
     format cases (key order, Python number spellings, with tools, a refused array); mutation caught (the setting's
     key order).
+  - **Whole chats (2026-12-18).** `ChatRequest::whole_chat` (tokenize_chat's chats, for scoring) validates as the
+    reference's agnostic mode: no rule for the last message's role, no unanswered-call rule at the end. Golden: 4
+    whole-chat cases; mutation caught.
   - **Not ported:** the Draft 7 validation of tool parameter and response schemas (an invalid schema is rendered,
     not refused), images, and nesting between 990 levels and CPython's recursion limit. A tool declaration without
     `parameters` renders `{}`, which mistral-common's `Function` cannot express. A mid-conversation system message
     after an assistant turn is refused, as the reference refuses it.
+- **Frontend: first slice built (2026-12-18, `src/models/mistral5/frontend/frontend.{h,cpp}`; no Program constructs it
+  yet).**
+  - Prepares text conversations for a new turn, a continued final message (an open `[THINK]` starts the turn in
+    reasoning) and the next turn's history (probe messages, cut after the next `[INST]` or `[TOOL_RESULTS]`). Applies
+    the effort mapping below, also from `chat_template_kwargs` (`reasoning_effort`, `enable_thinking`; other keys
+    refused: there is no template). Marks what the model writes (each assistant message, `[THINK]` through `</s>`).
+    Tap hints: message starts, the leading system block, the model settings' start. Tool names: listed minus
+    withdrawn, then deferred, or open. Stops: `</s>`. Sampling: the card's preset for every effort, top-k unlimited.
+  - **Refused until later slices:** images; output constraints and tool policies (required, named, non-parallel,
+    strict, or `ToolConstraintMode::Basic` calls: the constrained route); the answer opener, so `/v1/decide` (the model
+    writes its reasoning first; the owner set the empty-`[THINK]` prefill aside, 2026-12-18).
+  - **Open:** passing a response format's `json_schema` setting into the prompt (`PromptOptions` does not carry the
+    response format; serving fills it); a system message after an assistant turn (refused as the reference does;
+    lowering it to a user turn would serve Anthropic's mid-conversation system messages); the Program's sampler must
+    apply min_p 0.005 over the whole vocabulary at top-k 0 (Inkling's whole-vocabulary path requires min_p 0).
+  - **Evidence:** `infernix_mistral5_frontend_real_test` on the checkpoint's tekken.json (every effort's ids against
+    the encoder's at its mapped setting, the refusals, model-written spans, both history probes against the next
+    request's ids, continued reasoning, taps, tool names, defaults, a session reading a call). Mutations caught:
+    medium mapped to low; the history cut before its opener.
 - **Output session.**
   - `[THINK]…[/THINK]` reasoning channel. A stray `[/THINK]` is absorbed. `[TOOL_CALLS]` from reasoning ends it.
   - Tool calls `[TOOL_CALLS]name[ARGS]{json}`, repeated for parallel calls. The arguments must be one JSON object;
