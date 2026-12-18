@@ -3723,6 +3723,12 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
+- **Claimed (2026-12-18, Codex)** — Share the host prefix
+  tier's existing RAM pressure controller with Nano. Support
+  automatic working-set growth, initial trimming and explicit
+  tier release and regrowth. Verify with pressure readouts and
+  exact continuations after moves.
+
 - **Claimed (2026-12-18, Codex)** — Wire O14 `fp8-blocked` from
   KV option parsing and validation to Nano planning, scoring, plain
   generation and MTP. Keep BF16 draft storage, the unrotated
