@@ -160,6 +160,9 @@ bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
     if (qtype == QType::Q6_G64_FP16) { return detail::q6_column_invariant_route(output_rows, input_rows); }
     if (qtype == QType::Q8_G32_FP16) { return detail::q8_column_invariant_route(output_rows, input_rows); }
     if (is_fp8_row(qtype)) { return detail::fp8_linear_column_invariant_route(qtype, output_rows, input_rows); }
+    if (qtype == QType::FP8_E4M3FN_G32_E8M0) {
+        return detail::mxfp8_column_invariant_route(output_rows, input_rows);
+    }
     if (qtype == QType::NVFP4) { return detail::nvfp4_linear_column_invariant_route(output_rows, input_rows); }
     // nvfp4_rg16_v1 sums exactly: every route is column-invariant.
     if (qtype == QType::NVFP4_MUL) { return true; }

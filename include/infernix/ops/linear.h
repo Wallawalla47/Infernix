@@ -227,8 +227,9 @@ enum class LinearRoutes : std::uint16_t {
  * with FP16 scales, block-scaled NVFP4 weights, row-scaled FP8_E4M3FN_ROW_BF16 weights, group-scaled
  * FP8_E4M3FN_G32_E8M0 (MXFP8) weights in G32ScaleRows16, plus registered contiguous BF16 problems.
  * MXFP8 registers Qwen3.8-Flash-Next's `[16384,2560]`, `[13952,2560]`, `[2560,6144]`, `[1280,2560]`
- * and `[2560,640]` at every positive T, with 16-bit activations under every policy; every route
- * gives a column the same bits at every T, so A16ColumnInvariant needs nothing more. Each format
+ * and `[2560,640]` and Mistral 5's `[4608,3072]`, `[512,3072]`, `[4096,3072]`, `[12288,3072]`,
+ * `[3072,4096]` and `[3072,12288]` at every positive T. A16ColumnInvariant uses their batched
+ * A16 schedules with the same reduction order at every T and masks the route flags. Each format
  * owns a finite registry of exact physical
  * weight problems and selects its kernel internally; a valid encoding and alignment do not imply
  * arbitrary N/K support. FP8 currently registers `[N,K]` in `{[14336,5120], [16384,5120],
@@ -271,7 +272,7 @@ enum class LinearRoutes : std::uint16_t {
  * activation quantization to NVFP4 at every positive T. The selected route depends only on the
  * registered problem, T and `routes`. A16ColumnInvariant makes each column's result independent of
  * the call's width and other columns, on every registered problem: a problem with a dedicated
- * column-invariant route (linear_column_invariant_route: FP8's text problems, Q8 [248320, 5120],
+ * column-invariant route (linear_column_invariant_route: FP8's text problems, MXFP8, Q8 [248320, 5120],
  * Q6 [248320, 5120], [248320, 2048] and [34816, 5120], bf16_p12, and every BF16 problem whose
  * one-column route is the skinny GEMV, which then serves every T in launches of up to 16 columns)
  * runs one A16 route for every T; any other runs its exact A16 route once per column (T = 1 each).

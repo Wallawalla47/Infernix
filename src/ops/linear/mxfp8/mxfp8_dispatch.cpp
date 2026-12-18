@@ -13,13 +13,16 @@ const std::array kShapes{&kMxfp8N16384K2560, &kMxfp8N13952K2560, &kMxfp8N2560K61
                          &kMxfp8N2560K640,   &kMxfp8N4608K3072,  &kMxfp8N512K3072,  &kMxfp8N4096K3072,
                          &kMxfp8N12288K3072, &kMxfp8N3072K4096,  &kMxfp8N3072K12288};
 
-// Without a route flag every admitted policy runs the exact A16 route, which gives a column the same
-// bits at every T, so it serves A16ColumnInvariant as it is.
+const Mxfp8LinearShape* find_shape(std::int32_t n, std::int32_t k) noexcept {
+    for (const auto* shape : kShapes) {
+        if (shape->n == n && shape->k == k) { return shape; }
+    }
+    return nullptr;
+}
+
 const Mxfp8LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy) {
     if (!valid_linear_policy(policy)) { throw std::invalid_argument("mxfp8 linear: unsupported policy"); }
-    for (const auto* shape : kShapes) {
-        if (shape->n == n && shape->k == k) { return *shape; }
-    }
+    if (const auto* shape = find_shape(n, k)) { return *shape; }
     throw std::invalid_argument("mxfp8 linear: unsupported shape");
 }
 
@@ -38,6 +41,12 @@ bool uses_pair_block32(const Mxfp8LinearShape& shape, LinearPolicy policy, Linea
 }
 
 } // namespace
+
+bool mxfp8_column_invariant_route(std::int32_t n, std::int32_t k) noexcept {
+    // All registered A16 schedules accumulate each column in the
+    // same K order. The policy masks both activation shortcuts.
+    return find_shape(n, k) != nullptr;
+}
 
 std::size_t mxfp8_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, LinearPolicy policy,
                                                   std::int32_t min_tokens, std::int32_t max_tokens) {

@@ -40,7 +40,9 @@ int run_flash_next_mxfp8_a16() {
             calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only});
         for (int t : {3, 9, 17, 33, 97}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
         for (int t : {1, 8, 16, 128}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowA8});
-        for (int t : {1, 9, 17}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant});
+        for (int t : {1, 9, 17, 257, 512, 4096}) {
+            calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant, t == 257});
+        }
         calls.push_back({1, CallForm::A16Convenience});
         failures += run_shape("MXFP8_A16", ActivationCompute::A16, make_mxfp8_weight,
                               {n, k, seed++, Comparison::Sampled, true, calls});
@@ -91,6 +93,7 @@ int mxfp8_a16_column_invariance() {
                                                   static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
                                        "read single column");
         }
+        WorkspaceArena scratch(256);
         for (const int t : {2,    5,    6,    7,    8,    9,    10,   12,   13,   15,   16,   17,   24,   31,   32,
                             33,   47,   48,   49,   63,   64,   65,   95,   96,   97,   127,  128,  129,  255,  256,
                             257,  383,  384,  385,  511,  512,  513,  767,  768,  769,  1023, 1024, 1025, 1041, 1535,
@@ -98,7 +101,8 @@ int mxfp8_a16_column_invariance() {
             if (t > columns) { continue; }
             Tensor input(x, DType::BF16, {k, t});
             Tensor output(y, DType::BF16, {n, t});
-            ops::linear(input, w, output, nullptr);
+            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, scratch, nullptr,
+                        ops::LinearRoutes::F16Accumulate | ops::LinearRoutes::Fp8A8PairBlock32);
             std::vector<std::uint16_t> together(static_cast<std::size_t>(n) * t);
             infernix::test::cuda_check(cudaMemcpy(together.data(), y, together.size() * 2, cudaMemcpyDeviceToHost),
                                        "read columns");
@@ -352,7 +356,15 @@ int mxfp8_contract() {
         std::cerr << "MXFP8 accepted an unregistered shape\n";
         ++failures;
     } catch (const std::invalid_argument&) {}
-    for (const auto& [n, k] : kShapes) { failures += verify_workspace_envelopes(QType::FP8_E4M3FN_G32_E8M0, n, k); }
+    constexpr auto format = QType::FP8_E4M3FN_G32_E8M0;
+    if (ops::linear_column_invariant_route(format, 1280, 2048)) { ++failures; }
+    for (const auto& [n, k] : kShapes) {
+        if (!ops::linear_column_invariant_route(format, n, k)) {
+            std::cerr << "MXFP8 missing batched invariant route [" << n << "," << k << "]\n";
+            ++failures;
+        }
+        failures += verify_workspace_envelopes(format, n, k);
+    }
     return failures;
 }
 
