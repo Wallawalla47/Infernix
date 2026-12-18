@@ -231,6 +231,11 @@ int test_cli_contract() {
     failures += expect(!parse_for_test({"infernix_bench", "--weights", "model.ninfer"}).q8_weights &&
                            parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--q8-weights"}).q8_weights,
                        "--q8-weights is an opt-in flag");
+    failures += expect(parse_for_test({"bench", "--weights", "m.infernix", "--weight-set", "served"}).weight_set ==
+                           infernix::Mistral5Weights::Served, "benchmark selects served weights independently of the artifact");
+    failures += expect_throws<std::invalid_argument>(
+        [] { (void)parse_for_test({"bench", "--weights", "m.infernix", "--weight-set", "q4"}); },
+        "unknown weight set refused");
     for (const std::string backend : {"mtp", "dflash", "dflash2"}) {
         for (unsigned width = 0; width <= 63; ++width) {
             for (const unsigned minimum : {4U, 12U, 64U}) {
@@ -579,7 +584,14 @@ int test_report_contract() {
 
     failures += expect(report.at("config").at("rope_yarn_factor") == 2.5,
                        "report preserves runtime YaRN factor");
-    failures += expect(report.at("schema_version") == 31, "report schema v31");
+    failures += expect(report.at("schema_version") == 32 && report.at("config").at("weight_set").is_null(),
+                       "report schema v32, weight set absent on other families");
+    auto nano = env;
+    nano.load.weights_converted_at_load.emplace().weight_set = "exact";
+    failures += expect(Json::parse(qb::format_json(nano, {"bench"}, results)).at("config").at("weight_set") == "exact" &&
+                           qb::format_csv(nano, results).find(",exact,") != std::string::npos &&
+                           qb::format_table(nano, results).find(" weight_set=exact") != std::string::npos,
+                       "resolved weight set in every benchmark format");
     failures += expect(report.at("load").at("loop_adapter") == "", "no loop adapter: none named in load");
     failures += expect(report.at("config").at("prefill_groups") == true &&
                            report.at("config").at("dynamic_ablation") == false,

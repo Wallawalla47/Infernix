@@ -95,7 +95,7 @@ primes the decode graphs before warmups and measured repetitions.
 ## CLI
 
 ```text
-infernix_bench --weights <artifact.ninfer>
+infernix_bench --weights <artifact.infernix> [--weight-set default|served|exact]
           [--corpus <ids-path>] [--prompt-ids <ids-path>]
           [--temperature <f> [--top-p <f>] [--top-k <n>] [--min-p <f>]] [--seed <n>] [--stop-at-eos]
           [--route-trace <path>]
@@ -117,6 +117,12 @@ infernix_bench --weights <artifact.ninfer>
 ```
 
 With no `-p`, `-n`, or `-pg`, the matrix is `pp512` and `tg128`.
+
+For Mistral 5 Nano, pass the artifact path to `--weights` and select the
+[load-time weight set](../docs/cli.md#mistral-5-nano-text-generation)
+with `--weight-set`. The benchmark reports the resolved set in the table,
+CSV and JSON (`config.weight_set`, schema 32). Keep it fixed for timing
+comparisons. Measure user-facing TTFT with the HTTP campaign linked above.
 
 `--prompt-ids FILE` replaces corpus slices with one exact prompt (comma- or space-separated ids, such
 as a chat-templated fixture); each `-n N` then prefills it and decodes `N` tokens (`-p` and `-pg` are
@@ -210,7 +216,8 @@ adds `dynamic_ablation` and `prefill_groups` to `config` (`--dynamic-ablation`, 
 `prefill_shared_units` to each test (the measured repetitions' prefill units that ran in another lane's prompt
 call: 0 with `--prefill-groups off` or when no group formed). Schema v31 adds `loop_adapter` to `load` (the loop
 adapter the Engine applied with its passes, layers and ranks, as its startup log names it; empty without
-`--loop-adapter`).
+`--loop-adapter`). Schema v32 adds `config.weight_set` (the Nano load set, null for
+other model families).
 
 `--ngram-draft-tokens 1..63 --ngram-min-match 4..64` enables the single-request
 [ngram copy proposer](../docs/ngram.md) alongside the selected neural backend.

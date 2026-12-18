@@ -6,6 +6,7 @@
 #include "product/logits_options.h"
 #include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
+#include "product/weights_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -462,7 +463,8 @@ std::string usage_text(std::string_view program) {
         << "Product-route throughput benchmark over infernix::Engine. pp measures Engine prefill;\n"
         << "tg measures G generated tokens after an untimed one-token seed prefill.\n\n"
         << "Options:\n"
-        << "  --weights <path>            required .ninfer artifact\n"
+        << "  --weights <path>            required .infernix or .ninfer artifact\n"
+        << "  --weight-set <set>          Mistral 5 weights: default, served or exact\n"
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
         << "  --corpus-offset <n>         prompts start n tokens into the corpus, wrapping (default: 0)\n"
         << "  --prompt-ids <path>         one exact prompt (comma- or space-separated token ids, e.g. a\n"
@@ -691,6 +693,8 @@ BenchOptions parse_args(int argc, char** argv) {
             options.a8_activations = true;
         } else if (arg == "--q8-weights") {
             options.q8_weights = true;
+        } else if (arg == "--weight-set") {
+            options.weight_set = product::parse_mistral5_weights(value("--weight-set"), "--weight-set");
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--expert-ram-mib") {
@@ -1245,6 +1249,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_a16_activations=" << (env.expert_a16_activations ? "on" : "off")
         << " a8_activations=" << (env.a8_activations ? "on" : "off")
         << " q8_weights=" << (env.q8_weights ? "on" : "off")
+        << (env.load.weights_converted_at_load ? " weight_set=" + env.load.weights_converted_at_load->weight_set : "")
         << " expert_state=" << env.expert_state
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
@@ -1456,6 +1461,8 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"expert_a16_activations\": " << (env.expert_a16_activations ? "true" : "false") << ",\n"
         << "    \"a8_activations\": " << (env.a8_activations ? "true" : "false") << ",\n"
         << "    \"q8_weights\": " << (env.q8_weights ? "true" : "false") << ",\n"
+        << "    \"weight_set\": " << (env.load.weights_converted_at_load
+              ? "\"" + json_escape(env.load.weights_converted_at_load->weight_set) + "\"" : "null") << ",\n"
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
@@ -1598,7 +1605,7 @@ std::string csv_field(std::string_view value) {
 
 std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult>& results) {
     std::ostringstream out;
-    out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,model_name,artifact_path,max_"
+    out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,weight_set,model_name,artifact_path,max_"
            "context,prefill_chunk,concurrency,constraint_type,constraint_file,constraint_source,"
            "constraint_choices,mixed_constraints,rope_yarn_factor,"
            "speculative_"
@@ -1628,7 +1635,9 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
                                                     static_cast<double>(spec.drafted_tokens));
         out << result.test.label << ',' << kind_string(result.test.kind) << ','
             << result.test.n_prompt << ',' << result.test.n_gen << ',' << env.load.architecture
-            << ',' << env.load.prefill_signature << ',' << csv_field(env.load.model_name) << ','
+            << ',' << env.load.prefill_signature << ','
+            << (env.load.weights_converted_at_load ? env.load.weights_converted_at_load->weight_set : "") << ','
+            << csv_field(env.load.model_name) << ','
             << csv_field(env.artifact_path) << ',' << env.max_context << ',' << env.prefill_chunk
             << ',' << env.concurrency << ',' << constraint_name(env.constraint) << ','
             << csv_field(env.constraint_file) << ','
