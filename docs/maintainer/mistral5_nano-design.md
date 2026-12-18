@@ -2175,11 +2175,32 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Warm the Nano routed expert
-  cache from the shared LFRU sidecar and emit the shared round trace
-  for calibration. Verify across process-local Engine restarts, disabled
-  and stale state, accepted draft prefixes and pressure. Keep any
-  baked-in rank table behind a measured, separate holdout decision.
+- **Built (2026-12-18, Codex)** — `71821410a`, claim `4ed78b562`.
+  Expert sidecars and routing records use the existing residency,
+  state and route trace components. Files
+  `src/models/mistral5/program/{program.h,experts.cpp,generation.cpp,lanes.cpp,prefix.cpp}`,
+  `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp}`,
+  `bench/{inference/infernix_bench.cpp,README.md}`,
+  `tests/models/mistral5/test_prefix_cache_real.cpp`,
+  `tests/fixtures/option_matrix.golden.txt`, `docs/{cli,serving}.md`.
+  Cache counts are capped at 16 when seeding and ranked IDs map to
+  this artifact's actual MXFP4 records. The identity includes the
+  artifact ID and bank format. Respect `off`, skip clean saves, use
+  absolute file paths, save after 10 minutes at an idle boundary
+  and on orderly shutdown. Trace physical rows and the live subset
+  of each committed round. The bench reports an unseeded run as off.
+  - §13 prefix suite, same RTX 5090 and commands. Wrote and parsed a
+    full trace, 390 prompt columns, 407 committed, eight K1 verify
+    rounds. Checked header, layer-local top-10 range and uniqueness,
+    mask ordering, lanes, frames and frontier. Restart seeded 5007
+    experts. First 128-token request without prefix reuse hit
+    3905/3905. Mutated the identity at byte 16. `off` on served weights
+    got 0/3930 and left the file timestamp alone. Re-enabling with
+    default weights ignored the stale identity, 0/3905 and identical
+    first draw. Full warm continuation matched cold. Refused aliases
+    with model, expert state or prefix file. The same run failed
+    later on SSD prefix promotion. No 10-minute wait, built-in
+    calibrated seed, SSD expert store or startup timing claim.
 
 - **Built (2026-12-18, Codex)** — `dbe8f538c`, claim `b89fc22c3`.
   Multi-pass prefill on Mistral 5. Each pass uses a disjoint
@@ -2742,6 +2763,44 @@ the code before it the cases fail (an unregistered profile).
   then compare the tower against the pinned fork and include the
   temporary working set in admission.
 
+- **Built (2026-12-18, Codex)** — `cfc57b02c`, claim `bbe2c6a8f`.
+  `src/models/mistral5/{sources.cmake,load/vision.{h,cpp},execution/vision.{h,cpp}}`
+  and `tests/models/mistral5/{tests.cmake,test_vision_real.cpp}`.
+  Validated all 276 logical parameters on 186 BF16 parents. Thirty
+  layers with two alternating staging slots for the pinned route,
+  separate ready and reuse events. Used the fork's
+  `pixtral.py` and `mistral_large5/nvidia/model.py` (projector
+  epsilon from the text config and GELU-tanh). Checked the full
+  directory via Python 3.11.15 `tools.artifact.reader.Artifact`
+  on the §5.1 path, including 2048×588 patch, 6144×2048 QKV,
+  12288×2048 gate/up and 2048×8192 merger. The released checkpoint
+  index listed 276 vision tensors.
+  - Windows, RTX 5090 sm_120a, MSVC Release, CUDA 13.4.92. Compiled
+    in the §9.10 layout build. After the WSL captures the Windows
+    full-model checks were deferred at the predeclared 62 GiB RAM
+    check. `Get-CimInstance Win32_OperatingSystem` was denied by
+    the sandbox and then returned 65408784 KiB free on the host.
+    The next separate window started with 82901424 KiB, preserving
+    the Engine's pin and reserve checks and a 59000000 KiB
+    full-model preflight. The protocol's 16 GiB minimum always
+    applies as well.
+    ```powershell
+    build_native_target.bat infernix_mistral5_vision_real_test infernix_mistral5_prefix_cache_real_test infernix_mistral5_generation_real_test
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    $env:INFERNIX_TEST_MISTRAL5_VISION_TRACE='E:\Infernix\.local\nemochonk\codex-score-1218\pixtral-device-1'
+    foreach($t in 'vision','prefix_cache','generation'){
+        & ".\build-windows\tests\Release\infernix_mistral5_$($t)_real_test.exe"
+    }
+    ```
+    All passed. Scoped diff and staged checks passed. 3339231232
+    weight bytes, host-staged/resident scratch 812956416/594836224
+    bytes at maximum. Changed placement on identical normalized
+    CHW pixels. Exact final feature agreement at grids 1×1, 7×3,
+    2×55, 55×2, 55×55 (3072, 64512, 337920, 337920, 9292800 words).
+    Finite, nonempty, guards and scratch lifetime passed. No compiled
+    mutant. Isolated tower, pending comparison to R1, prompt binding,
+    pressure, cancellation, full image requests and performance.
+
 - **Built (2026-12-18, Codex)** — `0dc0ceef5`, claim `bbe2c6a8f`.
   `include/infernix/ops/vision_patches.h`,
   `src/ops/vision_patches/{pixtral.cu,sources.cmake}` and
@@ -3239,12 +3298,74 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
-- **Claimed (2026-12-18, Codex)** — Capture the trunk and
-  vocabulary head for exact batch and verification widths. Keep
-  proposal, host policy, masks and commit outside this first
-  capture. Budget the executable memory alongside expert frames.
-  Compare output bits, acceptance, TTFT and time per emitted
-  token with eager mode, including short and sparse histories.
+- **Built (2026-12-18, Codex)** — `71821410a`, `26324e699`, claim `728008222`.
+  Startup target CUDA Graphs in
+  `src/models/mistral5/{sources.cmake,program/{graphs.cpp,program.h,generation.cpp,score.cpp,lanes.cpp}}`,
+  `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp}`,
+  `tests/models/mistral5/test_{chain,prefill,prefix_cache}_real.cpp` and
+  `docs/cli.md`. Capture every legal batch and target width at startup,
+  using fixed table/position addresses and the complete sentinel-filled
+  landing table. Context above 2048 adds sparse shapes. Planning charges
+  4 MiB per graph against the fixed expert pool, measures the startup
+  rise, checks for shared-memory spill and charges any excess to spare
+  VRAM. Prompt, draft proposal, sampling and commit remain eager, as
+  do scoring, reference and lossless.
+  - §13's `e2d9e0a59` build and machine. Option matrix passed.
+    C8 K1/K7 16/64 executables, 40/218 MiB measured against 64/256
+    allowed. C2 K3 8 executables 16/32 MiB. C1 K1 2 executables
+    2/8 MiB. §12 reports the whole chain test. Ran
+    ```powershell
+    $base='E:\Infernix\.local\nemochonk\codex-score-1218'
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    $env:INFERNIX_TEST_MISTRAL5_CORPUS="$base\mixed-16k.ids"
+    $env:INFERNIX_TEST_MISTRAL5_GRAPHS='1'
+    .\build-windows\tests\Release\infernix_mistral5_prefill_real_test.exe
+    & 'E:\Infernix\.local\venv311-cuda\Scripts\python.exe' -B -m tools.bench.mistral5_drafting --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --serve "$PWD\build-windows\apps\Release\infernix-serve.exe" --out "$base\graph-paired-1" --compare-graphs
+    ```
+    Both passed. The window returned failure for the separate SSD
+    admission timeout (§13). At 2047 and 4096 input tokens, 3×262144
+    logits per prompt bit-identical at the dense/sparse crossover and
+    beyond, 31 same greedy IDs from 2047, K1 accepted 9/20 each.
+    Eager→graph, one run in order, TTFT s and prefill tokens/s.
+    K0 7884→7883 frames, 2 MiB for two graphs. 2047 cold
+    2.54891/803.63→2.49921/819.45 and 4096 retained experts
+    2.61523/1568.81→2.59256/1581.95. K1 7567 frames both, four
+    graphs 4 MiB. 2.49953/819.35→2.49446/821.01 and
+    2.63922/1554.92→2.64038/1554.06. Each mode had zero cold hits
+    of 9958, then 7785 (K0) or 7527 (K1) of 10592.
+  - Same §12 four-stream HTTP sample, eight inputs × two passes
+    without prefix reuse, greedy 128-token cap, fresh servers with
+    expert state off, alternating run order. All 128 responses matched
+    plain IDs and finish reasons. At fixed depth draft counts and
+    acceptances also matched. The logs confirmed 1–4 target graphs
+    taking 2–8 MiB, no captures in eager, equal frames per pair.
+    The script's `compare` and Python `-B -` over
+    `{eager-,}k{0,1,2,3}.json` (strict zip, ratios per matching request)
+    gave the following. TTFT is a request mean in ms, rates are
+    aggregate tokens/s including only post-first intervals for
+    decode, wall time is summed HTTP seconds excluding model start.
+
+  | K / pass | Frames | TTFT eager→graph | Prefill eager→graph | Decode eager→graph | Wall eager→graph | Accepted |
+  | --- | ---: | --- | --- | --- | --- | --- |
+  | 0 first | 8178 | 297.635→297.527 | 490.97→491.33 | 103.57→132.85 | 12.198→10.053 | – |
+  | 0 repeat | 8178 | 282.228→282.088 | 518.58→518.38 | 107.01→138.29 | 11.815→9.611 | – |
+  | 1 first | 7877 | 310.424→309.756 | 470.71→471.98 | 115.24→132.70 | 11.321→10.164 | 407/595 |
+  | 1 repeat | 7877 | 289.015→288.886 | 506.11→506.58 | 125.66→146.68 | 10.458→9.262 | 407/595 |
+  | 2 first | 7876 | 305.657→306.018 | 478.03→477.92 | 109.17→121.12 | 11.796→10.876 | 507/980 |
+  | 2 repeat | 7876 | 283.153→283.118 | 516.38→516.91 | 120.52→135.07 | 10.735→9.808 | 507/980 |
+  | 3 first | 7875 | 307.827→308.188 | 475.02→474.10 | 94.87→106.01 | 13.190→12.057 | 541/1351 |
+  | 3 repeat | 7875 | 282.863→282.790 | 517.48→517.04 | 106.45→119.99 | 11.815→10.796 | 541/1351 |
+
+  Graphs won decode and wall time on 64/64 pairs. Individual decode
+  rate ratios 1.061–1.388. TTFT faster 29/64, worst +0.63%, prefill
+  faster 29/64, worst −0.65%. Within graphs, K1 beat plain decode
+  10/16, wall 9/16. Across both passes plain/K1/K2/K3 ran at
+  135.52/139.34/127.71/112.57 tok/s in 19.664/19.426/20.685/22.852 s.
+  K1 had lower first-pass aggregate decode, higher mean TTFT in both
+  passes, and up to 9.23% higher wall time for one input. K2 and K3
+  won wall on only 5/16 and 4/16, worst +18.24% and +35.58%.
+  Keep graphs for the tested routes and revisit the depth policy.
+  No endpoint latency guarantee or distributional qualification here.
 
 - **Built (2026-12-18, Codex)** — `358b687ca`, claim `728008222`.
   `tools/bench/{mistral5_drafting.py,ttft/profiles.py}`. Both Nano
@@ -3554,13 +3675,43 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   against the measured target-only graphs, checking exact IDs, live
   prefix lengths and acceptance, including the first sparse decision.
 
-- **Claimed (2026-12-18, Codex)** — Explicit multi-lane MTP.
-  Batch proposal steps and trunk verification across up to eight
-  rows. Mirror physical KV leases for draft history, keep counts
-  and carry per lane and fold only committed prefixes. Check
-  heterogeneous sampled and greedy histories, cancellation,
-  forced or constrained fallback, mixed page offsets, slot reuse
-  and pressure. Keep automatic selection scoped to one lane.
+- **Built (2026-12-18, Codex)** — `71821410a`, claim `568c0f3e9`.
+  `src/models/mistral5/program/{program.h,transactions.h,score.cpp,lanes.cpp,generation.cpp,chain.cpp,state.h,state.cpp}`,
+  `src/models/mistral5/execution/sparse_mqa.cpp`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/models/mistral5/test_chain_real.cpp`,
+  `tests/fixtures/option_matrix.golden.txt` and `docs/{cli,serving}.md`.
+  Explicit chain MTP on up to eight lanes. Each lane owns its quota,
+  logical page frontier, predecessor hidden, penalty counts and replay
+  destination. Compact proposal columns are transposed for verification.
+  Eligibility and available depth are batch-wide. The sparse mixer
+  partitions wide verification calls by complete rows. Rejected history
+  is overwritten before reuse, failed rows fold zero. Automatic MTP
+  still restricted to C1 Q2 default INT8.
+  - Shared Windows RTX 5090 sm_120a, CUDA 13.4.92, MSVC Release, full
+    Nano artifact. First §13 suite failed both multi-lane tests with
+    a slice out of bounds. The packed draft buffer had shape [K,B]
+    but its first dimension was sliced to K×B. Made it a contiguous
+    vector with the same byte count, viewed at the active shape.
+    Rebuilt with §9.9's MX repeat command and reran
+    `build-windows\tests\Release\infernix_mistral5_chain_real_test.exe`
+    with `INFERNIX_TEST_MISTRAL5_FULL` as in §11. Passed, including
+    automatic INT8 K1 and one-lane depths 1,3,7. Prompt lengths
+    1/61/125/15 sampled/15 penalized/15 forced/61 stopped gave
+    4/16,10/10,1/1,7/14,4/16,0/0,2/2 accepted/drafted for K1,
+    5/42,14/19,2/2,8/37,4/47,0/0,3/3 for K3 and
+    5/89,14/38,2/2,8/81,4/100,0/0,3/7 for K7.
+  - Nine jobs competing for nine paired pages, lengths 6–67, eight
+    rows active together. Greedy and sampled IDs and finish reasons
+    matched plain serial controls. BF16 K1 captured 9 eight-row
+    batches, 99/149 proposals accepted and 7830 frames. INT8 K3 eager
+    5 batches, 140/280, 7803 frames. FP8 K7 captured 4 batches,
+    141/453, 422 frames under headroom pressure, with replacement.
+    Shortened one row at a stop, forced a sibling, cancelled another
+    and reused its slot. Nonfinite injection, seeded penalties and
+    context clipping passed. Released every page. No direct rejected
+    page poisoning, statistical distribution or C8 speed claim.
+    Variable per-row depths and trees remain open.
 
 - **Built (2026-12-18, Codex)** — `6bac1afda`, claim
   `3b5ec36ea`. Resolve auto to one draft with a bundled Q2
@@ -3902,13 +4053,52 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   passed, eight tests. Rejected both KV swaps, ordinary A16 and
   MXFP8 expert mismatches. Full Engine pair still pending.
 
-- **Claimed (2026-12-18, Codex)** — Bind the content-addressed
-  prefix cache to Mistral generation. Share the paged transfer
-  implementation with Inkling 2 and keep per-model state images,
-  snapshot policy and persistence identity explicit. Exercise
-  repeated and divergent prompts, partially filled pages, draft
-  history, restores, pressure, cancellation and the existing
-  Inkling 2 binding. Track unverified tiers separately.
+- **Built (2026-12-18, Codex)** — `71821410a`, claim `568c0f3e9`,
+  shared cache `8456c66f6`, host controller `e2d9e0a59`.
+  `src/models/mistral5/{sources.cmake,program/{state.h,state.cpp,transactions.h,program.h,score.cpp,generation.cpp,chain.cpp,lanes.cpp,prefix.cpp}}`,
+  `src/runtime/{engine/{engine,mistral5_instance}.cpp,contract/option_table.cpp}`,
+  `tests/models/mistral5/{tests.cmake,test_prefix_cache_real.cpp}`,
+  `tests/fixtures/option_matrix.golden.txt` and `docs/{cli,serving}.md`.
+  One physical lease covers every trunk KV and index plane, plus
+  the drafter if present. Hold immutable full pages and copy partial
+  tails privately. Host images include conv, FP32 GDP, exact KV
+  windows and draft carry. An MTP block also keys its successor
+  token, a full-page snapshot moves back one so the last draft row
+  can be written privately. Holds follow queued source costs. Host
+  sizing follows the pinned expert banks. Added RAM resizing,
+  SSD promotion and file persistence with artifact, arithmetic, KV
+  and draft identities. Scoring stays uncached.
+  - §13's two builds and §9.9's MX repeat, Windows RTX 5090. Used
+    `INFERNIX_TEST_MISTRAL5_FULL` as above and
+    `build-windows\tests\Release\infernix_mistral5_prefix_cache_real_test.exe`.
+    First fixed a test filename collision before building (restored
+    the existing `test_prefix_real.cpp` to its prior Git blob and
+    gave this test a separate target). Plain passed before the
+    multi-lane proposal failure (§12). After fixing the vector both
+    BF16 plain and INT8 K3 passed, 2122/2314 reused tokens and
+    91463680/90185728 bytes used. Checked all 262144 FP32 logits
+    for each of three forced draws at every boundary, same greedy
+    IDs, two continuations, divergent successor at 64, an active
+    cancellation and reuse bypass. Repeated 194-token prompts reused
+    193, 193-token prompts reused 192/191 respectively. Occupying
+    all eight pages forced at least three full host restores plus
+    the image. Simulated RAM pressure as above.
+  - The restart case initially inherited a 2048-token pool for a
+    512-token context, failing before it exercised file handling.
+    Used automatic capacity and required the specific collision
+    refusal. Restart then reused 389 of 390, with identical MTP
+    outputs and logits. A change to served weights refused the
+    previous file. The final 68 MiB host, 512 MiB SSD case timed
+    out in admission. Busy maintenance could consume a completed
+    promotion before the scheduler's poll. Removed that poll and
+    the redundant SSD poll inside candidate selection.
+    Reran with §9.10's tower command. Both deferred tests passed,
+    including four SSD images, 112525312 bytes written, 28131328
+    read, one promotion, zero failures and identical logits at
+    389 reused tokens. Generation passed FP8 shared pool, grammar,
+    cancellation, scoring and readout. No forced file I/O failure,
+    periodic save timing, concurrent SSD stress or launch-to-launch
+    numerical claim outside the tested profiles.
 
 - **Built (2026-12-18, Codex)** — `8456c66f6`, claim `568c0f3e9`.
   Moved `src/models/inkling2/program/prefix_cache.{cpp,h}` to
