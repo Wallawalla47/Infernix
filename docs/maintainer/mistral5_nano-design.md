@@ -4118,13 +4118,84 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     test failures in these windows are tracked below. No compiled
     mutant or system-wide pressure claim.
 
-- **Claimed (2026-12-18, Codex)** — Wire O14 `fp8-blocked` from
-  KV option parsing and validation to Nano planning, scoring, plain
-  generation and MTP. Keep BF16 draft storage, the unrotated
-  528-byte trunk row plus separate index, and exact BF16 KV for
-  `--lossless`. Compare the served reference on R1-S8. Check
-  default selection, refusal on other families, page addressing,
-  split and batched invariance, and packed-byte accounting.
+- **Built (2026-12-18, Codex)** — `aafe0c8da`, claim `73b85d5f0`.
+  O14 FP8-blocked, 528 bytes per K/V plus separate index. The CLI
+  and perplexity evaluator select it for Nano `--reference` without
+  a KV override. Plain `--lossless` stays BF16. Exact attention
+  reuses one sequence of expanded BF16 pages. Ordinary MTP keeps
+  separate BF16 draft storage. Launcher defaults to C1 INT8 with
+  prefix reuse and auto depth for bundled MTP (§12 measurements,
+  including the K1 TTFT cost). Files
+  `include/infernix/{kv_format,types}.h`, `src/core/paged_kv_storage.h`,
+  `src/models/mistral5/{program/{state.h,state.cpp,score.cpp,generation.cpp},execution/sparse_mqa.{h,cpp}}`,
+  `src/runtime/engine/{engine.cpp,model_instance.{h,cpp},mistral5_instance.cpp}`,
+  `apps/{cli/{main,options},perplexity/main}.cpp`, `src/serve/serve_options.cpp`,
+  `bench/inference/infernix_bench_support.cpp`, `src/launcher/{model_defaults.cpp,option_support.{h,cpp}}`,
+  `apps/launcher/web/src/{lib/api-types.ts,pages/{ModelConfigure.tsx,configure/options.ts}}`,
+  `tests/{test_{cli_options,option_matrix,launcher}.cpp,fixtures/option_matrix.golden.txt}`,
+  `tests/models/mistral5/test_{prefix_real,sparse_mqa,pair_real,chain_real,prefill_real}.cpp`,
+  `docs/{perplexity,cli,serving,launcher,maintainer/lossless-route}.md`.
+  - Windows RTX 5090 CUDA 13.4.92 MSVC Release, full build command
+    at `973e21a13` (§9.10). Venv 3.11 `python.exe -B tests/test_launcher_option_coverage.py`
+    5/5. `npm.cmd --prefix apps/launcher/web run typecheck` and
+    `npm.cmd --prefix apps/launcher/web test` passed (4 files, Node
+    DEP0205 registration warning). UI asset rebuild tracked separately.
+    Passed under `build-windows\tests\Release` with
+    `INFERNIX_TEST_MISTRAL5_ARTIFACT` set to the full model below,
+    `INFERNIX_UPDATE_GOLDEN=0`, `INFERNIX_INKLING2_ARTIFACT=D:\Infernix-models\Inkling-2-Mini-Infernix.infernix`:
+    `infernix_{option_matrix,launcher,bench_support,cli_options,engine_options,serve_options,mistral5_sparse_mqa,mistral5_prefix_real}_test.exe`
+    individually and `infernix_ops_attention_test.exe qsa_mqa_fp8_cache`.
+    Six other profiles refused FP8-blocked. Layout checks passed all
+    nine formats, draft and truncated plane. 40-block fixture, three
+    weight modes, split state and reads exact, removing the first
+    write changed output. Read relative L2 .00167–.00182, worst
+    absolute .02832. Shuffled pages, sign change, width 1/8/9
+    ordinary and 1/9 reference plus 2047→2048 transition passed
+    exact mixer fixtures. Peak scratch for width 9, B2 reference
+    42,775,552 B blocked vs 38,384,128 BF16.
+  - Full `R1-S8-64` from §14.4, 262144 vocabulary, blocks 4 and 5.
+    Ran in the worktree
+    ```powershell
+    $slice='E:\Infernix\.local\nemochonk\slices\codex-m1-1218'
+    $tag='R1-S8-64'
+    $env:INFERNIX_TEST_MISTRAL5_SLICE="$slice\m1.infernix"
+    $env:INFERNIX_TEST_MISTRAL5_REFERENCE='1'
+    $env:INFERNIX_TEST_MISTRAL5_R1="$slice\$tag"
+    $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-$tag"
+    .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+    & 'E:\Infernix\.local\venv311-cuda\Scripts\python.exe' -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$tag" --engine "$slice\engine-$tag" --out "$slice\compare-$tag.json"
+    ```
+    Both passed as diagnostics. 71 inputs, all internal stream words
+    and eight forced logit rows identical. Switching expert inputs
+    to MXFP8 changed logits, widths 128/17 equal. Against R1, greedy
+    continuation identical, prefill/decode top-1 9/9 and 8/8, mean
+    KL .00016018/.00017348, peak .00093383/.00094668 at 70, max
+    absolute .23669/.22724. **Hidden drift remains**. Six maximum
+    relative L2s against prefill .00639/.00470/.00240 and
+    .01225/.21512/.02995. All exceed repeat, five exceed fork
+    decode-vs-prefill (the .21512 at 70 is within .24238).
+    Worst against decode .24251 at 60. No sparse probe for this
+    format. No full-model R1 quality claim.
+  - Separate full-model window, same machine. Ran
+    ```powershell
+    $env:INFERNIX_TEST_MISTRAL5_FULL='E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+    $env:INFERNIX_TEST_MISTRAL5_CORPUS='E:\Infernix\.local\nemochonk\codex-score-1218\mixed-16k.ids'
+    $env:INFERNIX_TEST_MISTRAL5_BLOCKED='1'
+    $env:INFERNIX_TEST_MISTRAL5_GRAPHS='1'
+    .\build-windows\tests\Release\infernix_mistral5_chain_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_prefill_real_test.exe
+    ```
+    Passed C8 K2 against plain, 6 eight-row batches, accepted
+    133/230, 7824 frames, 24 graphs 72/96 MiB. All checked logits,
+    31 sparse continuation IDs and K1 acceptance (8/21) identical
+    across eager and graphs. One run each, first 2047 tokens cold
+    then 4096 with retained experts. Eager→graph TTFT s / prefill
+    tok/s K0 2.51952/813.04→2.48314/824.78 and
+    2.58012/1589.61→2.57006/1595.92 (7884→7883 frames),
+    K1 2.49097/822.18→2.48676/823.55 and
+    2.61572/1568.54→2.61914/1566.49 (7567 frames). No performance
+    conclusion from these single controls. Long R1-S8, full artifact
+    perplexity and performance tuning of the blocked codec remain open.
 
 - **Built (2026-12-18, Codex)** — `0a6a13825`, claim `73b85d5f0`.
   `include/infernix/ops/qsa_mqa_fp8_cache.h`,
@@ -5095,8 +5166,8 @@ Tests taken from bugs other engines found on related Ops:
 
     | Row | Weights (dense / experts) | Activations (dense / experts) | KV | Infernix route compared | State |
     |---|---|---|---|---|---|
-    | R1-S8 | MXFP8 / MXFP4 | MXFP8 / BF16 (Hopper arithmetic, patch 2) | FP8 `fp8_ds_mla` | `--reference --weights served --reference-experts bf16 --kv-dtype fp8-blocked` | Spike ran at 32,768 vocabulary rows. Full-vocabulary R1 run and Engine comparison pending |
-    | R1-SB (**M1 row, frozen**) | MXFP8 / MXFP4 | MXFP8 / BF16 | BF16 | `--reference --weights served --reference-experts bf16 --kv-dtype bf16` | Spike ran at 32,768 vocabulary rows. Full-vocabulary R1 run and Engine comparison pending |
+    | R1-S8 | MXFP8 / MXFP4 | MXFP8 / BF16 (Hopper arithmetic, patch 2) | FP8 `fp8_ds_mla` | `--reference --weights served --reference-experts bf16 --kv-dtype fp8-blocked` | Spike ran at 32,768 vocabulary rows. Full vocabulary 64+8 executed, greedy agrees, hidden drift unresolved (§13, `aafe0c8da`) |
+    | R1-SB (**M1 row, frozen**) | MXFP8 / MXFP4 | MXFP8 / BF16 | BF16 | `--reference --weights served --reference-experts bf16 --kv-dtype bf16` | Spike ran at 32,768 vocabulary rows. Full vocabulary through 2048+8 executed, greedy agrees, hidden and routing drift unresolved (§14.4, `8f1e73860`) |
     | R1-E8 | BF16 / MXFP4 | BF16 / BF16 | FP8 `fp8_ds_mla` | `--weights exact`, `fp8-blocked` KV, BF16 dense and expert inputs. Confirm both activation routes before claiming a match | ran (spike, 2 blocks) |
     | R1-EB (**the `--lossless` pairing**) | BF16 / MXFP4 | BF16 / BF16 | BF16 | `--lossless` | Pending after M1 in Phase 5 |
     | R1-EB-short | BF16 / MXFP4 | BF16 / BF16 | BF16 | `--lossless` on a prompt under 2,048 tokens (top-2,048 then selects every key, so the indexer drops out of the comparison) | **not yet run**; with R1-EB |
@@ -5479,7 +5550,7 @@ Tests taken from bugs other engines found on related Ops:
 | CUDA Graphs at startup | yes | every (B, T) captured | Reuse | `startup_capture` | Pending |
 | `--no-cuda-graph` | refused except with `--lossless` (the `qwen4` rule) | refusal | Reuse | refusal | Pending |
 | KV storages ×8 | yes | all eight through `KVTile` | Instantiate (group 16, NoPE, index keys) | `kv-*` | Pending |
-| `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Pending |
+| `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Codec oracle and Engine checks passed (§13, `0a6a13825`, `aafe0c8da`). See R1-S8 for the remaining model gap |
 | `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Pending |
 | `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Pending |
 | `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Scoring plans matched KV and workspace (§5.1). Explicit and automatic generation pools tested (§13). Budget overrides not fully verified |
