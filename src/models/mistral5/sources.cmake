@@ -24,6 +24,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/generation.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/experts.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/chain.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/lanes.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"

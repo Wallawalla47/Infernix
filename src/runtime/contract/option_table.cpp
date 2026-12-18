@@ -49,7 +49,6 @@ constexpr std::array kRules = {
     OptionRule{"--cache-tap-min-gap", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--host-context-mib", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--ram-resize", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--draft-tokens", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--draft-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--draft-tree-paths", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling, 0, "", nullptr},

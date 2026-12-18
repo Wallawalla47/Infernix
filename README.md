@@ -166,7 +166,8 @@ and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_
 [plain text generation](docs/cli.md#mistral-5-nano-text-generation) and
 [offline scoring](docs/perplexity.md#mistral-5-nano) from a locally converted
 artifact. It requires about 46.12 GiB of pinned RAM in addition to staging
-and the RAM reserve. Drafting, prefix reuse and release qualification are pending.
+and the RAM reserve. One-lane MTP drafting is experimental.
+Prefix reuse and release qualification are pending.
 
 Every model below runs on the latest release. Each repository's model card gives its files, requirements, quality and
 speed. To convert your own

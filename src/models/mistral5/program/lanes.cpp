@@ -85,10 +85,19 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.processed = 0;
     } else {
         next.prompt = base.limits.prompt_tokens;
+        next.cache_at_admission = cache_stats_;
         next.options = base.options;
         next.tokens = base.prompt->token_ids;
         next.tokens.reserve(next.prompt + base.limits.effective_output_tokens);
         next.draws.reserve(next.options.constraint.steps.size());
+        if (plan_.drafts) {
+            auto& stats = next.speculation;
+            stats.backend = SpeculativeBackend::Mtp;
+            stats.enabled = true;
+            stats.draft_window = plan_.drafts;
+            stats.accepted_per_position.resize(plan_.drafts);
+            stats.rounds_by_draft_length.resize(plan_.drafts);
+        }
     }
     next.pages.reserve(pages);
     next.permit = std::move(*permit);
@@ -208,8 +217,21 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             l.processed += static_cast<std::uint32_t>(n);
         }
     }
-    run(rows, 1, true, true);
-    PendingBatch batch = draw(rows, true, masks);
+    auto batch = [&]() {
+        if (plan_.drafts && budgets[0].generated_tokens_remaining > 1) {
+            const auto& opts = lane(rows[0]).options;
+            // The sparse acceptance sampler has a bounded support.
+            // A grammar advances its mask one committed token at a time.
+            if (opts.constraint.empty() && (!masks || !masks->constrained(0)) &&
+                (opts.sampling.temperature <= 0 || opts.sampling.top_k > 0)) {
+                const auto drafts = std::min<std::uint32_t>(plan_.drafts,
+                                                             budgets[0].generated_tokens_remaining - 1);
+                return speculate(rows[0], static_cast<int>(drafts), masks);
+            }
+        }
+        run(rows, 1, true, true);
+        return draw(rows, true, masks);
+    }();
     batch.timing_ = elapsed(start, wait_ns_);
     for (const auto s : rows) {
         auto& l = lane(s);
@@ -251,7 +273,9 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         (void)lane(current_[i]);
         if ((d.cancelled && d.failed) || (!d.cancelled && d.failed !=
                 (pending.failures_[i] != runtime::PendingRowFailure::None)) ||
-            d.accepted_tokens != (d.cancelled || d.failed ? 0U : 1U)) {
+            ((d.cancelled || d.failed) ? d.accepted_tokens != 0 :
+                (!d.accepted_tokens || d.accepted_tokens > static_cast<unsigned>(pending.licensed_) ||
+                 (!d.terminal && d.accepted_tokens != static_cast<unsigned>(pending.licensed_))))) {
             throw std::logic_error("Mistral 5 invalid generation decision");
         }
     }
@@ -261,7 +285,10 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             live[i] = !decisions[i].cancelled && !decisions[i].failed;
         }
         // A final prompt chunk contains many columns for one request.
-        if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
+        if (pending.width_ > 1) {
+            std::fill_n(live.begin(), decisions.front().accepted_tokens, std::uint8_t{1});
+            settle_experts(std::span(live).first(pending.width_));
+        } else if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
         else if (live[0]) { settle_experts(); }
         else { route_columns_ = 0; }
     }
@@ -272,17 +299,42 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         auto& l = lane(current_[i]);
         auto& row = result.rows[i];
         row.timings = l.timings;
+        auto& stats = l.speculation;
+        if (pending.width_ > 1) {
+            const auto drafts = pending.width_ - 1;
+            ++stats.rounds;
+            ++stats.rounds_by_draft_length[drafts - 1];
+            stats.drafted_tokens += drafts;
+            const auto matched = std::min(d.accepted_tokens, static_cast<unsigned>(pending.licensed_ - 1));
+            stats.accepted_tokens += matched;
+            for (unsigned j = 0; j < matched; ++j) { ++stats.accepted_per_position[j]; }
+        } else if (stats.enabled && l.tokens.size() > l.prompt) {
+            ++stats.fallback_steps;
+        }
+        row.speculative_counters = {stats.rounds, stats.drafted_tokens, stats.accepted_tokens, stats.fallback_steps};
         if (d.cancelled || d.failed) {
+            row.speculative = std::move(stats);
             row.disposition = d.cancelled ? runtime::CommitDisposition::CancelledReleased
                                           : runtime::CommitDisposition::FailedReleased;
             l = {};
             continue;
         }
-        // The sampled token is pending input. The model consumed the
-        // previous ledger, including any control tokens, in this round.
-        l.processed = static_cast<std::uint32_t>(l.tokens.size());
-        l.tokens.push_back(pending.tokens_[i]);
-        count(current_[i].lane, std::span<const TokenId>(l.tokens).last(1));
+        if (pending.width_ > 1) {
+            const int accepted = static_cast<int>(d.accepted_tokens);
+            const int slot = static_cast<int>(current_[i].lane);
+            const ops::GdnReplayFoldRow fold{slot, slot, accepted};
+            folds_.at(pending.width_ - 2).execute({&fold, 1}, device_.stream);
+            record_history(static_cast<int>(l.processed), accepted, true);
+        }
+        const auto tokens = pending.tokens().subspan(i * pending.width_, d.accepted_tokens);
+        l.tokens.insert(l.tokens.end(), tokens.begin(), tokens.end());
+        // The last output is the next input. Only the anchor and the
+        // preceding accepted proposals have contributed to recurrent state.
+        l.processed = static_cast<std::uint32_t>(l.tokens.size() - 1);
+        // sample() already increments each plain draw in its private
+        // lane. Rejected rows release that lane. Chain verification used
+        // a scratch copy, so only its committed prefix needs counting.
+        if (pending.width_ > 1) { count(current_[i].lane, tokens); }
         if (!l.options.constraint.empty()) {
             draws_[i].token = pending.tokens_[i];
             l.draws.push_back(std::move(draws_[i]));
@@ -309,6 +361,13 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     auto& l = lanes_[s.lane];
     result.status = runtime::ConsumeStatus::Consumed;
     result.timings = l.timings;
+    result.speculative = std::move(l.speculation);
+    if (cache_) {
+        const auto& was = l.cache_at_admission;
+        result.expert_cache = ExpertCacheStats{cache_stats_.routed - was.routed, cache_stats_.hits - was.hits,
+                                              cache_stats_.decode_routed - was.decode_routed,
+                                              cache_stats_.decode_hits - was.decode_hits};
+    }
     result.constrained_draws = std::move(l.draws);
     l = {};
     return result;
@@ -341,13 +400,16 @@ PhysicalUsage Program::physical_usage() const noexcept {
 MemoryUsage Program::memory_usage() const noexcept {
     MemoryUsage usage;
     const auto physical = physical_usage();
-    usage.device.weights = memory_summary().weights.capacity_bytes;
+    usage.device.drafter = model_.draft_weight_bytes;
+    usage.device.weights = memory_summary().weights.capacity_bytes - usage.device.drafter;
     usage.device.kv = plan_.state.main.payload_bytes() + plan_.pages.region.bytes;
+    if (plan_.state.draft) { usage.device.mtp_kv = plan_.state.draft->payload_bytes() + plan_.draft_table.region.bytes; }
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *
                            (pool_ ? pool_->allocated_pages() : 0);
     usage.device.staging = plan_.staging.bytes;
     usage.device.workspace = plan_.main.bytes + plan_.experts.bytes + plan_.sample.bytes;
-    usage.device.state = plan_.bytes - usage.device.kv - usage.device.staging - usage.device.workspace;
+    usage.device.state = plan_.bytes - usage.device.kv - usage.device.mtp_kv -
+                         usage.device.staging - usage.device.workspace;
     if (cache_) {
         usage.device.experts = cache_->pool_bytes();
         usage.device.expert_frames = cache_->frames();

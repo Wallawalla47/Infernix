@@ -2,6 +2,7 @@
 
 #include "infernix/ops/logits_validity.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/speculative_round.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
 #include "models/score_logits.h"
@@ -35,12 +36,24 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.generation = options.purpose == EnginePurpose::Generation;
     plan.lanes = static_cast<int>(options.max_concurrency);
     plan.pages_per_lane = (plan.context + 63) / 64;
-    const int columns = std::max(plan.lanes, plan.chunk);
-    plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages, 0, options.kv_cache});
+    if (trunk.draft) {
+        plan.drafts = static_cast<int>(options.speculative.draft_tokens);
+        if (plan.drafts < 1 || plan.drafts > 7 || plan.lanes != 1 || !plan.generation) {
+            throw std::invalid_argument("invalid Mistral 5 chain layout");
+        }
+    }
+    const int columns = plan.columns();
+    plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
+                                           plan.drafts ? physical_pages : 0, options.kv_cache});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
-    plan.main = b.add(scratch.main, 256, "main workspace");
+    auto main = scratch.main;
+    if (trunk.draft) {
+        main = std::max({main, mtp_history_workspace_bytes(trunk.draft->stem, columns),
+                         draft_workspace_bytes(*trunk.draft, 1, plan.context)});
+    }
+    plan.main = b.add(main, 256, "main workspace");
     plan.experts = b.add(scratch.experts, 256, "expert workspace");
     plan.staging_slots = std::min(32, 10 * columns);
     plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
@@ -56,13 +69,29 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         plan.locations = b.add_tensor(DType::I32, {columns}, 256, "positions");
         plan.append = b.add_tensor(DType::I32, {columns}, 256, "append slots");
-        plan.logits = b.add_tensor(DType::FP32, {vocab, lanes}, 256, "logits");
+        const auto outputs = std::max(lanes, plan.drafts + 1);
+        plan.logits = b.add_tensor(DType::FP32, {vocab, outputs}, 256, "logits");
         plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), lanes}, 256, "draws");
-        plan.sampled = b.add_tensor(DType::I32, {lanes}, 256, "sampled tokens");
+        plan.sampled = b.add_tensor(DType::I32, {outputs}, 256, "sampled tokens");
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
-        plan.sample = b.add(ops::sampling_workspace_capacity_bytes(vocab, 1, lanes), 256, "sampler");
+        auto sample = ops::sampling_workspace_capacity_bytes(vocab, 1, lanes);
+        if (trunk.draft) {
+            plan.draft_table = b.add_tensor(DType::I32, {plan.pages_per_lane, 1}, 256, "draft identity pages");
+            plan.carry = b.add_tensor(DType::BF16, {kWidth, 1}, 256, "last verified trunk hidden");
+            plan.previous = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "history predecessor rows");
+            plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "successor embeddings");
+            plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2}, 256, "proposal features");
+            plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
+            plan.acceptance = b.add_tensor(DType::I32, {5}, 256, "extent, length, anchor, licensed, accepted");
+            plan.counts_copy = b.add_tensor(DType::I32, {vocab}, 256, "provisional token counts");
+            const auto gdp = static_cast<int>(trunk.config.blocks_of(Mixer::Gdp));
+            plan.replay = plan_gdn_replay_records(b, {gdp, 1, outputs, 16896, 24, 24, 128, 64, 3});
+            sample = std::max(sample, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                vocab, 1, plan.drafts, 1, 1));
+        }
+        plan.sample = b.add(sample, 256, "sampler");
         plan.bytes = b.finish(256);
         return plan;
     }
@@ -100,6 +129,13 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     }
     const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
     state_ = plan_.state.bind(backing_, zero, flags);
+    if (plan_.drafts) {
+        arena_.copy_from_host(sequence.data(), plan_.draft_table.region.bytes, plan_.draft_table.region.offset);
+        records_ = GdnReplayRecords(backing_, plan_.replay);
+        for (int k = 1; k <= plan_.drafts; ++k) {
+            folds_.emplace_back(records_.narrowed(k + 1, 1), state_.all_layers);
+        }
+    }
     if (plan_.generation) {
         pool_.emplace(backing_, plan_.state.main);
         lanes_.resize(plan_.lanes);

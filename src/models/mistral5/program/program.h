@@ -4,6 +4,9 @@
 #include "models/mistral5/program/transactions.h"
 #include "models/mistral5/program/state.h"
 #include "runtime/expert_offload/expert_residency.h"
+#include "infernix/ops/gdn_replay.h"
+
+#include <algorithm>
 
 namespace infernix::models::mistral5 {
 
@@ -16,10 +19,14 @@ struct ProgramLayout {
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     LayoutRegion sample;
+    TensorRegion draft_table, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
+    GdnReplayRecordLayout replay;
+    int drafts = 0;
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
+    int columns() const noexcept { return std::max({chunk, lanes, drafts + 1}); }
 };
 
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
@@ -91,7 +98,10 @@ private:
     Lane& lane(SequenceHandle);
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
-    void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head);
+    void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false);
+    SparseMqaCall draft_call(int start, int width) const;
+    void record_history(int start, int width, bool first_ready = false);
+    PendingBatch speculate(SequenceHandle s, int drafts, runtime::TokenMaskProvider* provider);
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
     void sync();
@@ -114,6 +124,8 @@ private:
     CudaCompletionEvent ready_, done_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
+    GdnReplayRecords records_;
+    std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.
     std::optional<DeviceKVPagePool> pool_;
     std::vector<Lane> lanes_;
@@ -121,6 +133,7 @@ private:
     std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
     int route_columns_ = 0;
     bool route_decode_ = false;
+    ExpertCacheStats cache_stats_;
 };
 
 } // namespace infernix::models::mistral5

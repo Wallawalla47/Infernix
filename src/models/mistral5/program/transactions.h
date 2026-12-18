@@ -41,6 +41,8 @@ struct Lane {
     std::vector<TokenId> tokens;
     runtime::ResolvedExecutionOptions options;
     std::vector<ConstrainedDraw> draws;
+    SpeculativeStats speculation;
+    ExpertCacheStats cache_at_admission;
     GenerationTimings timings;
     bool active = false;
 };
@@ -79,11 +81,14 @@ public:
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), serial_(other.serial_),
           rows_(std::exchange(other.rows_, 0)), tokens_(other.tokens_), failures_(other.failures_),
-          timing_(other.timing_) {}
+          width_(other.width_), licensed_(other.licensed_), timing_(other.timing_) {}
     [[nodiscard]] std::size_t row_count() const noexcept { return rows_; }
-    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_}; }
-    [[nodiscard]] std::span<const int> row_counts() const noexcept { return {}; }
-    [[nodiscard]] std::uint32_t row_stride() const noexcept { return 1; }
+    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_ * width_}; }
+    [[nodiscard]] std::span<const int> row_counts() const noexcept {
+        if (width_ == 1) { return {}; }
+        return {&licensed_, 1};
+    }
+    [[nodiscard]] std::uint32_t row_stride() const noexcept { return width_; }
     [[nodiscard]] runtime::PendingRowFailure row_failure(std::size_t row) const { return failures_.at(row); }
     [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
 
@@ -94,6 +99,9 @@ private:
     std::size_t rows_ = 0;
     std::array<TokenId, kMaxLanes> tokens_{};
     std::array<runtime::PendingRowFailure, kMaxLanes> failures_{};
+    // Plain: one output per lane. Chain: one row of up to eight outputs.
+    std::uint32_t width_ = 1;
+    int licensed_ = 1;
     runtime::ExecutionTiming timing_;
 };
 

@@ -1,6 +1,7 @@
 #include "runtime/engine/mistral5_instance.h"
 
 #include "core/startup.h"
+#include "artifact/formats.h"
 #include "models/registry.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
@@ -21,6 +22,7 @@ namespace m = models::mistral5;
 EngineOptions normalize_mistral5_options(EngineOptions o) {
     validate_common_engine_options(o);
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
+    const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
@@ -64,9 +66,23 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
     } else {
         if (o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
-            o.speculative.backend != SpeculativeBackend::None || !o.speculative.draft_model.empty() ||
+            (!mtp && o.speculative.backend != SpeculativeBackend::None) || !o.speculative.draft_model.empty() ||
             o.speculative.ngram_draft_tokens) {
-            throw std::invalid_argument("Mistral 5 plain generation requires text and no explicit drafting or cache file");
+            throw std::invalid_argument("Mistral 5 requires text, no cache file and plain or bundled MTP generation");
+        }
+        if (mtp) {
+            auto& spec = o.speculative;
+            if (o.max_concurrency != 1 || spec.draft_tokens > 7 || spec.draft_min_p.value_or(0) != 0 ||
+                spec.proposal_head == ProposalHead::Optimized ||
+                std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; }) ||
+                (o.kv_cache != KvCacheStorage::BFloat16 && o.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+                 o.kv_cache != KvCacheStorage::Int8Group64)) {
+                throw std::invalid_argument("Mistral 5 MTP requires one lane, 1-7 drafts, full head, no tree, "
+                                            "no min-p gate and bf16, fp8 or int8 KV");
+            }
+            spec.draft_tokens = spec.draft_tokens ? spec.draft_tokens : 3;
+            spec.backend_auto = spec.draft_tokens_auto = spec.draft_tree_auto = false;
+            spec.proposal_head = ProposalHead::Full;
         }
         const auto lane_pages = (o.max_context + 63) / 64;
         const auto pages = (o.kv_capacity.explicit_tokens + 63ULL) / 64;
@@ -75,11 +91,16 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
             throw std::invalid_argument("Mistral 5 KV capacity must cover one to max-concurrency contexts in pages");
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 plain generation, shared KV pool, eager execution without prefix reuse");
+                           "Mistral 5 %s generation, shared KV pool, eager execution without prefix reuse",
+                           mtp ? "chain MTP" : "plain");
     }
     o.context_cache = ContextCacheOptions{.enabled = false};
+    // Serve serializes resolved capacities even when the cache is
+    // disabled. An empty optional still means unresolved at that boundary.
+    o.context_cache.host_capacity_bytes = 0;
+    o.context_cache.hybrid.device_snapshot_slots = 0;
     o.enable_vision = false;
-    o.speculative = {};
+    if (!mtp) { o.speculative = {}; }
     o.fast_paths = false;
     o.embedding_host = true;
     o.use_cuda_graph = false;
@@ -92,7 +113,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
-    auto plan = m::plan_trunk(reader, o.mistral5_weights);
+    auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp);
     plan.direct.host_reserve_bytes = o.ram_free_bytes;
     const auto weights = plan.device_bytes();
     WeightConversionSummary conversion;
@@ -159,7 +180,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     if (layout.generation && shape.layers && layout.bytes < budget) {
         // Size after the requested KV pool. One uniform-pitch pool with
         // full host mirrors, fixed until shutdown. No dependence on hits.
-        const auto bytes = Cache::table_bytes(shape, std::max(layout.chunk, layout.lanes));
+        const auto bytes = Cache::table_bytes(shape, layout.columns());
         const auto sizing = expert_offload::size_expert_frames(vram, {
             .headroom = headroom, .fixed = required + layout.bytes + bytes,
             .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
@@ -218,6 +239,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     summary.weight_formats = {"bf16", "fp32", "mxfp4_e2m1_g32_e8m0"};
     if (o.mistral5_weights != Mistral5Weights::Exact) { summary.weight_formats.push_back("fp8_e4m3fn_g32_e8m0"); }
     if (o.mistral5_weights == Mistral5Weights::Default) { summary.weight_formats.push_back("q8_g32_fp16"); }
+    if (plan.draft) {
+        const auto bank = artifact::format_name(reader.geometry(plan.draft->up).format);
+        for (const auto& item : plan.direct.device_objects) {
+            const auto format = artifact::format_name(reader.geometry(item.object).format);
+            if (std::find(summary.weight_formats.begin(), summary.weight_formats.end(), format) ==
+                summary.weight_formats.end()) { summary.weight_formats.emplace_back(format); }
+        }
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 MTP, %u drafts, full head, %.*s experts, %.3f GiB device weights",
+                           o.speculative.draft_tokens, static_cast<int>(bank.size()), bank.data(),
+                           plan.draft_weight_bytes / 1073741824.0);
+    }
     summary.prefill_signature = "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
     summary.fast_paths_disabled = true;

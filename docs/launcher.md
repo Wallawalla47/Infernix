@@ -252,8 +252,8 @@ the launcher starts with two lanes, 8,192 tokens of context per request,
 a shared BF16 KV pool and drafting off. **Mistral 5 weights** selects the
 default, served or exact set. On the full Nano artifact, the GPU weights
 take about 4.16, 6.70 or 7.81 GiB respectively, before the KV pool,
-workspace and expert frames. The launcher offers plain text generation
-even when the file also contains draft and vision weights.
+workspace and expert frames. For an artifact with an MTP component,
+set concurrency to one before selecting MTP. Vision remains unavailable.
 
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes

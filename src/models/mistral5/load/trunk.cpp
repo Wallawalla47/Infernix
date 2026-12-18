@@ -35,7 +35,7 @@ std::size_t TrunkPlan::device_bytes() const {
     return direct.device_capacity_bytes + converted.bytes + constant_bytes();
 }
 
-TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set) {
+TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft) {
     artifact::Binder binder(reader);
     TrunkPlan plan;
     auto& cfg = plan.config;
@@ -71,7 +71,23 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set) {
             layer.bank = expert_bank(binder, block);
         }
     }
+    if (draft) {
+        if (!reader.directory().components.contains("mtp")) {
+            throw artifact::ArtifactError("Mistral 5 --spec mtp requires an artifact with the mtp component");
+        }
+        plan.draft = bind_draft(binder, plan.converted, cfg);
+    }
     plan.direct = std::move(binder).finish();
+    if (draft) {
+        std::vector<bool> selected(plan.direct.object_count);
+        for (const auto& [name, binding] : reader.directory().bindings) {
+            if (!name.starts_with("mtp/")) { continue; }
+            for (const auto& part : binding.parts) { selected.at(part.object.index) = true; }
+        }
+        for (const auto& item : plan.direct.device_objects) {
+            if (selected.at(item.object.index)) { plan.draft_weight_bytes += item.bytes; }
+        }
+    }
     plan.direct.later_pinned_bytes += 2 * plan.converted.slot_bytes;
     return plan;
 }
@@ -81,6 +97,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }
     TextTrunk trunk;
     trunk.config = std::move(plan.config);
+    trunk.draft_weight_bytes = plan.draft_weight_bytes;
     trunk.backing = device ? artifact::materialize(reader, std::move(plan.direct), *device)
                            : artifact::materialize_geometry(reader, std::move(plan.direct));
     const auto start = std::chrono::steady_clock::now();
@@ -103,6 +120,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     trunk.embedding = device_native_weight(artifact::bind_view(plan.embedding, trunk.backing));
     trunk.head = projection_weight(plan.head, trunk.backing, trunk.converted);
     trunk.readout = wide_read(plan.readout, trunk.backing);
+    if (plan.draft) { trunk.draft = draft_operands(*plan.draft, trunk.backing, trunk.converted); }
     std::size_t i = 0;
     for (const auto& binding : plan.layers) {
         auto& layer = trunk.layers.emplace_back();

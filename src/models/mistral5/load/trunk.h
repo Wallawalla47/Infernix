@@ -3,6 +3,7 @@
 #include "models/mistral5/load/ffn.h"
 #include "models/mistral5/load/gdp.h"
 #include "models/mistral5/load/latent.h"
+#include "models/mistral5/load/mtp.h"
 #include "models/mistral5/load/sparse_mqa.h"
 #include "models/mistral5/load/wide.h"
 
@@ -27,6 +28,8 @@ struct TrunkPlan {
     artifact::ParameterReference embedding;
     artifact::ObjectHandle head;
     WideReadBinding readout;
+    std::optional<DraftBinding> draft;
+    std::uint64_t draft_weight_bytes = 0;
 
     [[nodiscard]] std::size_t constant_bytes() const;
     [[nodiscard]] std::size_t device_bytes() const;
@@ -52,10 +55,12 @@ struct TextTrunk {
     std::vector<LayerParameters> layers;
     Weight embedding, head;
     WideRead readout;
+    std::optional<DraftBlock> draft;
+    std::uint64_t draft_weight_bytes = 0;
     const std::uint16_t* expert_activation = nullptr;
 };
 
-[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set);
+[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false);
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

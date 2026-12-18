@@ -18,11 +18,12 @@ void Program::count(int index, std::span<const TokenId> tokens) {
     ops::increment_token_counts(ids, counts, device_.stream);
 }
 
-void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head) {
+void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
-    if (batch < 1 || batch > plan_.lanes || width < 1 || width > plan_.chunk ||
-        (decode ? width != 1 : batch != 1)) {
+    if (batch < 1 || batch > plan_.lanes || width < 1 ||
+        (verify ? (!decode || !head || batch != 1 || width < 2 || width > plan_.drafts + 1)
+                : (width > plan_.chunk || (decode ? width != 1 : batch != 1)))) {
         throw std::logic_error("Mistral 5 generation batch");
     }
     const auto stream = device_.stream;
@@ -37,7 +38,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     const auto pages = plan_.pages.bind(backing_);
     for (int i = 0; i < batch; ++i) {
         auto& l = lane(rows[i]);
-        if (l.processed + width > l.tokens.size() || l.processed + width > plan_.context) {
+        if ((!verify && l.processed + width > l.tokens.size()) || l.processed + width > plan_.context) {
             throw std::logic_error("Mistral 5 forward beyond sequence");
         }
         slots[i] = static_cast<int>(rows[i].lane);
@@ -65,7 +66,10 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     upload_pinned(append.data, physical.data(), append.bytes(), stream);
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
-    if (decode) {
+    if (verify) {
+        // The anchor and proposals are already contiguous on device.
+        positions = plan_.positions.bind(backing_).slice(0, pos[0], width);
+    } else if (decode) {
         upload_pinned(ids.data, input.data(), ids.bytes(), stream);
         upload_pinned(positions.data, pos.data(), positions.bytes(), stream);
     } else {
@@ -90,14 +94,21 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     call.sparse = {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
                               .batch = batch, .width = width},
                    .index_tables = pages, .index_slots = append, .max_context = plan_.context};
-    if (decode) { call.source_slots = call.destination_slots = selectors; }
+    GdnReplayRecords records;
+    if (verify) {
+        records = records_.narrowed(width, 1);
+        call.source_slots = selectors;
+        call.records = &records;
+    } else if (decode) { call.source_slots = call.destination_slots = selectors; }
     auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   {device_.transfer_stream, ready_, done_});
     if (head) {
-        auto logits = plan_.logits.bind(backing_).slice(1, 0, batch);
-        vocabulary_logits(model_.head, hidden.slice(1, n - batch, batch), logits, stream);
+        const int scores = verify ? n : batch;
+        auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
+        vocabulary_logits(model_.head, hidden.slice(1, n - scores, scores), logits, stream);
     }
+    if (plan_.drafts && !verify) { record_history(pos[0], width); }
     if (cache_) {
         // The compute stream has joined the expert stream at every merge.
         // Reuse the sampler's fence for a final chunk or decode batch.
@@ -134,6 +145,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
         cfg.presence_penalty = s.presence_penalty;
         cfg.frequency_penalty = s.frequency_penalty;
         cfg.seed = s.seed;
+        cfg.gumbel_max = true;
         cfg.full_vocabulary = s.top_k == 0 && s.top_p >= 1 && s.min_p <= 0;
         full = full || cfg.full_vocabulary;
         cfg.nonfinite = static_cast<int*>(faults.data) + i;

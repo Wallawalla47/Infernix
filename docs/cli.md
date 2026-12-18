@@ -35,9 +35,16 @@ Generation uses spare VRAM after KV allocation for a process-local cache
 of routed experts. Each GPU frame holds one 3,342,336-byte MXFP4 record.
 The engine fixes the frame budget at startup, retains all experts in
 pinned RAM and stages misses from there. Scoring uses staging alone.
-There is no prefix reuse or saved expert state. Automatic drafting is
-off. Explicit speculation, vision, adapters, lossless and reference execution
-are unavailable.
+There is no prefix reuse or saved expert state. Vision, adapters, lossless
+and reference execution remain unavailable.
+
+For the bundled MTP component, try `--spec mtp --draft-tokens 3` with
+one lane and BF16, INT8 or FP8 KV. The experimental chain supports
+one to seven drafts using the full vocabulary head. Without an explicit
+depth, MTP uses three. Automatic backend selection still runs plain.
+Grammar masks, forced-token constraints and unbounded sampling use plain
+steps. The reproducible sampler uses position-keyed Gumbel draws, which
+can change sampled text from earlier development builds.
 
 ## Text input
 

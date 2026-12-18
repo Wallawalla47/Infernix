@@ -22,7 +22,7 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         banks.push_back(reinterpret_cast<const std::uint8_t*>(bank.records));
     }
     auto cache = std::make_unique<runtime::expert_offload::ExpertResidency>(
-        shape, std::move(banks), stride, std::max(plan_.lanes, plan_.chunk), device_.device);
+        shape, std::move(banks), stride, plan_.columns(), device_.device);
     const auto grown = cache->resize(frames, device_.stream, vram, limit);
     if (!grown.frames) { return; } // the pinned bank still serves every miss
     for (std::uint32_t i = 0; i < shape.layers; ++i) {
@@ -39,6 +39,16 @@ void Program::settle_experts(std::span<const std::uint8_t> live) {
     // and at most one per input column per bank on prefill.
     const int columns = std::exchange(route_columns_, 0);
     cache_->after_round(device_.stream, columns, route_decode_ ? 1 : std::min(columns, 10), live);
+    const auto& totals = cache_->stats();
+    // The common controller records decode-only hits with the landing
+    // path. This Program instead stages misses and explicitly names
+    // decode/verification rounds when settling the downloaded routes.
+    if (route_decode_) {
+        cache_stats_.decode_hits += totals.hits - cache_stats_.hits;
+        cache_stats_.decode_routed += totals.routed - cache_stats_.routed;
+    }
+    cache_stats_.hits = totals.hits;
+    cache_stats_.routed = totals.routed;
 }
 
 std::optional<ExpertCacheTotals> Program::expert_cache_totals() const noexcept {

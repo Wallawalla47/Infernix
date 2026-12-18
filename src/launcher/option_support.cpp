@@ -123,9 +123,9 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
 }
 
 std::vector<std::string> spec_values(const ScannedModel& model) {
-    if (model_kind(model) == ModelKind::Mistral5) { return {"off", "auto"}; }
     std::vector<std::string> values = {"off", "auto"};
     if (model.has_mtp) { values.emplace_back("mtp"); }
+    if (model_kind(model) == ModelKind::Mistral5) { return values; }
     if (model.has_dflash) { values.emplace_back("dflash"); }
     // A drafter artifact is a DFlash2 companion except on the Qwen3.8-27B, whose is a DSpine drafter (drafter_fits).
     const bool dspine_target = model.family == "qwen3.8-27b";

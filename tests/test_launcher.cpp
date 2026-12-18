@@ -478,7 +478,7 @@ void test_library() {
                   supports_option(serve_table(), nano, "--weights"), "Nano plain defaults");
             Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights", "--lossless"};
             (void)strip_unsupported_options(serve_table(), saved, nano);
-            check(saved == Args{"--weights", "served"}, "Nano components do not enable unsupported routes");
+            check(saved == Args{"--weights", "served", "--spec", "mtp"}, "Nano MTP available, no vision");
         }
     }
     ParsedEntry parsed = parse_artifact_directory(entry, id, flash_next_directory(), 4096);
