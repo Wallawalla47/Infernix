@@ -85,7 +85,16 @@ are collected in §19.
 
 ## 2. Baselines, battery and predictions
 
-- **Claimed (2026-12-18, Codex)** — Matched public Engine and HTTP
+- **Built (2026-12-18, Codex)** — `dd5ee0804` and `f8f27772f`. Public benchmark
+  `bench/inference/{infernix_bench.cpp,infernix_bench_support.*}`,
+  `bench/README.md`, `src/product/weights_options.h`,
+  `tests/test_infernix_bench_support.cpp`. Select `--weight-set`
+  independently of the existing artifact flag, report the resolved set
+  in table, CSV and JSON (v32), and the actual eager and expert-state
+  settings. HTTP cases in `tools/bench/ttft/{cases.py,profiles.py,README.md}`,
+  `tools/bench/run_serve_ttft_campaign.py` and
+  `tools/infernix_serve/openai_chat.py`.
+  Matched public Engine and HTTP
   benchmarks. Add the weight-set selector, attest the resolved execution
   route, then collect plain baselines before comparing drafting. Keep
   cold and warm TTFT apart and retain raw times, per-repetition prefill
@@ -93,6 +102,47 @@ are collected in §19.
   same input IDs, GPU, context, seed, sampling and warmup for each pair.
   Compare medians, tails and worst cases, plus §14.4 quality. No performance
   gate can replace a failed quality gate.
+  - Windows Python 3.11.15, `python.exe -m py_compile tools/infernix_serve/openai_chat.py tools/bench/ttft/cases.py tools/bench/ttft/profiles.py tools/bench/run_serve_ttft_campaign.py`.
+    `python.exe -B -` with `CASES[name].run(ctx, Corpus())` using a
+    collecting context. Three identical requests per case (cold,
+    warm-1, warm-2), max output 32, low effort, no disabling switch.
+    Existing chat default still disables thinking. Both Nano workloads
+    excluded from the Qwen full campaign. Converted all 3,000 integers
+    of `tools/mistral5/reference/r1_prompt_ids.json` to
+    `$base\r1-bench.ids` (§5.1 path) with
+    `' '.join(map(str, json.loads(path.read_text())))`.
+  - Direct staging test `_stage_weights(path, direct=True)`
+    detected both files and 62,353,986,816 bytes. The Windows and Nano
+    campaigns use the original path to avoid a second 62 GB RAM copy.
+    On Windows RTX 5090, MSVC Release CUDA 13.4.92, shared protocol,
+    §5.1 environment, build command in §16.9:
+    ```powershell
+    .\build-windows\tests\Release\infernix_bench_support_test.exe
+    .\build-windows\bench\Release\infernix_bench.exe --weights $env:INFERNIX_TEST_MISTRAL5_FULL --corpus "$base\r1-bench.ids" --weight-set default --kv-dtype int8 --spec off --max-ctx 256 -pg 128,32 -r 3 --warmup 1 -o json --output-file "$base\initial.json"
+    $env:PYTHONUTF8='1'
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B tools/bench/run_serve_ttft_campaign.py --campaign mistral5 --samples 1 --serve build-windows/apps/Release/infernix-serve.exe --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --output-dir "$base\ttft-plain-1" --startup-timeout-seconds 85 --request-timeout-seconds 165 --case-timeout-seconds 510
+    ```
+    Support test passed (unknown set refused). Bench passed. Default
+    eager C1, INT8, seed 1, greedy, no drafts, 8,210 frames.
+    `Get-Content "$base\initial.json" -Raw | ConvertFrom-Json` confirmed
+    config. Initial inspection also queried a nonexistent results property.
+    Read `tests[0].reps` with Python 3.11 `json.load` and divided 128 and
+    32 by the corresponding phase times. Prefill 177.73 / 203.71 / 223.59
+    tokens/s, decode 65.54 / 95.71 / 110.99. Arithmetic means 201.68 and
+    90.75. Do not treat this rising series as steady state.
+  - Both HTTP cases first failed on startup after warmup with bad
+    optional access. Request logging reads resolved host and snapshot
+    capacities even when disabled. Set both to zero (§12). Reran the
+    same command with `ttft-plain-2`. Both constructed, six successes.
+    Parsed `raw/nano-text/<case>/sample-001.json` with Python 3.11
+    `json.load`, reading usage and ttft_ns. C1, INT8, greedy, no prefix
+    reuse, budget 5, one fresh server per case. First client request
+    **after** Serve warmup, then warm-1 and warm-2: 31 prompt tokens
+    and nine outputs 424.42 / 357.64 / 311.05 ms. 7,675 prompt tokens
+    and 20 outputs 23,052.29 / 15,807.57 / 15,709.31 ms. TTFT counts
+    the first reasoning delta. One triplet per shape, no percentile
+    or optimization claim. Full B1–B6 battery and quality pending.
+    Scoped and staged whitespace and design checks passed.
 
 On 2026-12-17 no engine ran this model on an RTX 5090 or any SM120 GPU (§4.1). §24.1 (2026-12-18) supersedes that:
 NInfer-all publishes single-request 5090 rows, entered below as reported and not reproduced. The baselines are the
@@ -2597,6 +2647,93 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Built (2026-12-18, Codex)** — `be0076926`, benchmark counters `c8904c07c` in `bench/inference/infernix_bench{.cpp,_support.*}`, `bench/README.md`, `tests/test_infernix_bench_support.cpp`. `src/models/mistral5/{sources.cmake,load/trunk.*,program/{chain.cpp,experts.cpp,generation.cpp,lanes.cpp,score.cpp,transactions.h,program.h}}`,
+  `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp}`,
+  `src/launcher/option_support.cpp`, `tests/{test_launcher.cpp,fixtures/option_matrix.golden.txt,models/mistral5/{tests.cmake,test_chain_real.cpp,test_generation_real.cpp}}`,
+  `README.md` and `docs/{cli,launcher,serving}.md`. Single lane,
+  fixed K up to seven, device-resident Q2 draft experts and full head.
+  History trails trunk by one. Write K/V and FP8 index from the successor
+  embedding and verified hidden, carrying the last hidden across chunks.
+  Keep only proposal zero's predecessor pair. Recompute accepted later
+  pairs with target hiddens. Replay the true GDP prefix, count live
+  accesses and settle until the Engine's actual cut. The reusable private
+  tail is overwritten before a read. Unbounded sampling and grammar or
+  token constraints use plain steps. Ordinary top-k sampling now uses
+  Gumbel keys by position, which can change bits across builds.
+  - Windows RTX 5090 sm_120a CUDA 13.4.92 MSVC Release under the shared
+    protocol. Python 3.11.15 `-B tests/test_launcher_option_coverage.py`
+    passed all five. Full artifact as §5.1.
+    ```powershell
+    build_native_target.bat infernix-launcher infernix infernix-serve infernix_bench infernix_mistral5_generation_real_test infernix_mistral5_chain_real_test infernix_mistral5_pair_real_test infernix_launcher_test infernix_option_matrix_test infernix_bench_support_test
+    .\build-windows\tests\Release\infernix_launcher_test.exe
+    $env:INFERNIX_UPDATE_GOLDEN='1'
+    .\build-windows\tests\Release\infernix_option_matrix_test.exe
+    $env:INFERNIX_UPDATE_GOLDEN='0'
+    .\build-windows\tests\Release\infernix_option_matrix_test.exe
+    .\build-windows\tests\Release\infernix_bench_support_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_chain_real_test.exe
+    ```
+    Initial build, CPU checks and plain test passed. Nine Nano refusal
+    messages changed, verified by scoped git diff. This also includes
+    the zero cache capacities needed by Serve request logs (§2).
+    The chain matched greedy at depth 1, including a boundary, then
+    failed seeded sampling with penalties (6/15 drafts accepted).
+    Found the plain sampler already increments token counts. Removed
+    the duplicate increment in plain commit. Chain acceptance works
+    in a copy, so commit still counts its actual prefix. Added a
+    host penalty oracle over captured logits and the 2× mutation.
+    Rebuilt and ran the same suite with no golden update. Plain
+    tests passed, but the extra 2× probe on 22 raw distributions
+    could not distinguish the two counts. Kept every plain logit
+    check and added a two-choice probe whose threshold lies between
+    one and two uses. Rebuilt and reran without rewriting the golden
+    (also includes §14.4's trial of 16-column MQA tiles). Passed.
+    A penalty of −1.297785 gave token 2. Doubling it would choose 1436.
+    All 21 cases matched plain IDs and finish reasons. For the one-token,
+    61-token and 125-token prompts, sampled and penalized continuations,
+    forced steps and short stop respectively, accepted / proposed:
+    - Depth 1: 5/15, 10/10, 1/1, 6/15, 5/15, 0/0, 2/2.
+    - Depth 3: 6/39, 15/16, 2/2, 8/37, 7/38, 0/0, 3/3.
+    - Depth 7: 6/82, 15/32, 2/2, 8/81, 7/84, 0/0, 4/7.
+    - Forced constraints used plain fallback. Injected a non-finite
+      second draw at each depth. Request failure and subsequent slot
+      reuse passed. Q2 draft 0.923 GiB. Benchmark below.
+  - Matched pilot using §2's 3,000-ID Tekken file. From a fresh load per
+    K, temperature zero, seed 1, C1, 128 input and 128 decode tokens,
+    one warmup then three measured in order. All six passed.
+    ```powershell
+    foreach ($k in 0,1,2,3,4,7) {
+      $spec=if ($k) { @('--spec','mtp','--draft-tokens',"$k") } else { @('--spec','off') }
+      .\build-windows\bench\Release\infernix_bench.exe --weights $env:INFERNIX_TEST_MISTRAL5_FULL --corpus "$base\r1-bench.ids" --weight-set default --kv-dtype int8 --max-ctx 512 -pg 128,128 -r 3 --warmup 1 -o json --output-file "$base\chain-1-k$k.json" @spec
+    }
+    ```
+    Python 3.11 `json.loads` and `statistics.median` on
+    `128 / rep["timings"][phase + "_seconds"]`. Rates in tokens/s.
+    Acceptance counts are identical in all three repetitions.
+    The last column shows the range of decode hits over the same
+    number of committed expert lookups per repetition.
+
+    | Drafts | Frames | Prefill 1 / 2 / 3 | Decode 1 / 2 / 3 | Accepted | Rounds | Decode hits |
+    |---|---|---|---|---|---|---|
+    | Off | 8,209 | 229.76 / 285.45 / 323.34 | 104.33 / 128.43 / 136.68 | – | – | 34,065–35,747 of 35,840 |
+    | 1 | 7,910 | 193.46 / 248.95 / 289.31 | 103.28 / 146.45 / 173.20 | 59/69 | 69 | 26,066–29,159 of 29,682 |
+    | 2 | 7,909 | 182.57 / 230.01 / 271.83 | 87.46 / 127.89 / 156.69 | 75/106 | 53 | 22,218–25,988 of 26,886 |
+    | 3 | 7,908 | 179.18 / 224.67 / 265.03 | 72.96 / 107.23 / 132.28 | 79/145 | 49 | 20,873–24,862 of 25,935 |
+    | 4 | 7,907 | 177.05 / 220.77 / 261.07 | 61.06 / 88.06 / 108.03 | 81/184 | 46 | 20,172–24,215 of 25,370 |
+    | 7 | 7,904 | 176.12 / 217.61 / 259.62 | 41.28 / 57.08 / 69.55 | 83/313 | 45 | 19,548–23,657 of 24,893 |
+
+    K=1 won median decode (+14.0%) but lost on the first measured
+    repetition and on every prefill (median −12.8%). K=7 lost 55.6%
+    on median decode. K=2 trailed plain at the median and beat it on
+    the third repetition. All series are warming. This includes the
+    VRAM cost of the drafter and the smaller expert cache. No conclusion
+    about other prompts or steady state, auto still off.
+  - Scoped and staged whitespace, design links, anchors and table widths
+    passed. No automatic performance choice, sparse proposal head, trees,
+    multi-lane chain, coupled grammar acceptance or sampled proposal
+    rejection yet. This is separate from R1 arithmetic qualification.
+
 | Item | Plan |
 |---|---|
 | MTP | Bundled, one block reused per step, calibrated per-request lengths (L21), `--draft-tokens auto` 1-7 measured (trained depth 3). Experts VRAM-resident in `q2_g64`. `sampled-mtp-drafts`, `adaptive-speculation` |
@@ -2853,6 +2990,12 @@ Tests taken from bugs other engines found on related Ops:
   - tensor-core sparse-MQA decode, fused single-rounding wide-residual write, dead-row skipping.
 
 ### 14.4 Model-level quality
+
+- **Claimed (2026-12-18, Codex)** — Upstream comparison on a frozen R1
+  slice. Capture all three post-block streams, teacher-forced target
+  logits and greedy divergence, with explicit history and route checks.
+  Diagnose served A16 against R1-SB and its native wide-read control
+  separately. Neither is the future exact arithmetic M1 gate.
 
 - **Built (2026-12-18, Codex)** — `f9e25a702`, isolated native residual
   control and capture validation. `tools/mistral5/reference/{README.md,r1_capture.py,capture_checks.py,run_r1.sh}`
