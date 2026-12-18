@@ -70,7 +70,9 @@ expert arithmetic used by the patched upstream run on this machine.
 and reference expert arithmetic are recorded in the reference identity and
 load report. `verify` restores these settings from the reference. Different
 weight or arithmetic selections cannot be joined as parts of a single
-reference. A prefill or decode arm can choose its own `--weights` and KV
+reference. Keep the reference metadata with every arm. When pooling
+separately run Nano arms, `iqs.py` checks their reference identities
+in addition to the evaluated configuration. A prefill or decode arm can choose its own `--weights` and KV
 storage. Exact prefill comparisons use `--lossless`, plus `--design` when
 measuring the design reference. A forced decode trace only measures MTP
 verification when its report shows actual draft and verification work.

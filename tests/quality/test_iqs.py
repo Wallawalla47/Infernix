@@ -553,6 +553,8 @@ def test_nano_parts_require_matching_weights_and_expert_inputs(tmp_path: Path) -
     a = write_arm(tmp_path, "first", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8)
     b = write_arm(tmp_path, "last", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=8)
     route = {"weights": "served", "reference_experts": "mxfp8"}
+    for name in ("ref0.bin", "ref8.bin"):
+        edit_meta(tmp_path / name, identity={"mistral5": route, "kv_dtype": "fp8-blocked"})
     for part in (a, b):
         edit_meta(part, load={"mistral5": route})
     assert iqs.load_arm([a, b]).window.size == 16 * 50
@@ -560,6 +562,13 @@ def test_nano_parts_require_matching_weights_and_expert_inputs(tmp_path: Path) -
         edit_meta(b, load={"mistral5": {**route, **change}})
         with pytest.raises(iqs.Unusable, match="execution"):
             iqs.load_arm([a, b])
+    edit_meta(b, load={"mistral5": route})
+    edit_meta(tmp_path / "ref8.bin", identity={"mistral5": route, "kv_dtype": "bf16"})
+    with pytest.raises(iqs.Unusable, match="incompatible Mistral 5 reference identity"):
+        iqs.load_arm([a, b])
+    (tmp_path / "ref8.bin.json").unlink()
+    with pytest.raises(iqs.Unusable, match="missing Mistral 5 reference"):
+        iqs.load_arm([a, b])
 
 
 def test_a_mask_of_another_corpus_or_window_is_refused(tmp_path: Path) -> None:

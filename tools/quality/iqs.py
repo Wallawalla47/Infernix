@@ -314,16 +314,31 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
     # (one rebuilt since holds other windows). An arm written before the record reads them from its reference, and
     # one whose reference has gone says so (window_source "missing") rather than losing its domain checks unseen.
     source = "arm"
+    nano_reference = None
+    check_reference = len(parts) > 1 and bool((meta.get("load") or {}).get("mistral5"))
     for p, (m, _) in zip(parts, loaded):
         recorded = {int(e["index"]): e for e in m.get("window_identity", [])}
         references = m.get("reference", [])
+        if check_reference and not references:
+            raise Unusable(f"{p}: no Mistral 5 reference for a multi-part arm")
         found = False
         for reference in [references] if isinstance(references, str) else references:
             ref_meta = Path(str(reference) + ".json")
             if not ref_meta.is_file():
+                if check_reference:
+                    raise Unusable(f"{p}: missing Mistral 5 reference metadata {ref_meta}")
                 continue
             found = True
-            for entry in json.loads(ref_meta.read_text(encoding="utf-8")).get("windows", []):
+            baseline = json.loads(ref_meta.read_text(encoding="utf-8"))
+            if check_reference:
+                # Each invocation has validated its own reference
+                # parts. Different invocations might still have used
+                # different operands from the same .infernix file.
+                identity = baseline.get("identity") or {}
+                if not identity.get("mistral5") or (nano_reference is not None and identity != nano_reference):
+                    raise Unusable(f"{p}: incompatible Mistral 5 reference identity in {ref_meta}")
+                nano_reference = identity
+            for entry in baseline.get("windows", []):
                 index = int(entry["index"])
                 if index in recorded and (recorded[index].get("id"), recorded[index].get("domain")) != (
                         entry.get("id", recorded[index].get("id")), entry["domain"]):
