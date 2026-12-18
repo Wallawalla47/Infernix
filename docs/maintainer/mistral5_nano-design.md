@@ -1377,6 +1377,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
+- **Claimed (2026-12-18, Codex)** — WS2 / O14 direct tensor-core attention
+  over the 528-byte cache with no intermediate gather. Decode, verify and prompt,
+  exact ID handoff, independent stored-row oracle and a standalone benchmark.
+
 - **Built (2026-12-18, Codex)** — WS2 selector and sparse MQA graph handoff.
   Claim `826b0a9b9`, test `11f681048` in `tests/ops/test_qsa.cpp`. Two sequences of
   width 8 or 9 cross 2,048 and 8,192 keys at totals of 16 and 18 columns. Each
