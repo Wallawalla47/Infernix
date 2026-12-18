@@ -1714,7 +1714,8 @@ Tests taken from bugs other engines found on related Ops:
   - `[THINK]…[/THINK]` reasoning channel. A stray `[/THINK]` is absorbed. `[TOOL_CALLS]` from reasoning ends it.
   - Tool calls `[TOOL_CALLS]name[ARGS]{json}`, repeated for parallel calls. The arguments must be one JSON object;
     `--tolerant-tool-calls` keeps the first complete JSON value, as the reference does (table below).
-  - Call ids are generated server-side (9 characters), as the reference does.
+  - Call ids are serving's own (the reference's server makes 9-character ones). The model never sees an id: v15
+    renders none, and v13+ validation takes any non-empty id but `"null"` (2026-12-18, golden below).
   - **The reference's parser (fork `vllm/parser/mistral.py` on the `parser/engine` state machine, read 2026-12-18;
     behaviour distilled with line references in the session's working notes).** Four states: content, reasoning,
     call name, call arguments; the start is content. Markers count by token id: `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`
@@ -1740,7 +1741,7 @@ Tests taken from bugs other engines found on related Ops:
     | A marker inside a name or arguments; `[TOOL_CALLS]` twice | its spelling joins the call | that call is text (the second `[TOOL_CALLS]` opens the next call) | a control token is never call data |
     | `[TOOL_CALLS]` in a turn without callable tools | parsed as a call (`tool_choice` none: discarded) | the rest of the turn is text | as Inkling: without tools a call is text; the grammar keeps a `none` turn from opening one |
     | Whitespace | finalised and streamed rules differ | reasoning's trailing whitespace dropped at its end; content's trailing whitespace held and dropped when a call opens; whitespace-only content before a call dropped | the reference's finalised result, except leading whitespace of non-empty content before a call (kept: content streams before the call is known) |
-    | Call ids | 9 characters `[A-Za-z0-9]`, unseeded | not the session's: serving's id mapping (exit gate below) | `GeneratedToolCall` carries none |
+    | Call ids | 9 characters `[A-Za-z0-9]`, unseeded | not the session's: serving's own ids, used as they are | `GeneratedToolCall` carries none; v15 renders no id |
 - **Thinking controls.**
   - `reasoning_effort`: Infernix's vocabulary maps onto low/high/max (owner, 2026-12-18): minimal → low, low → low,
     medium → high, high → high, xhigh → max, max → max; unset is the model's default, high.
@@ -1760,8 +1761,12 @@ Tests taken from bugs other engines found on related Ops:
 - **APIs.** OpenAI chat and responses, Anthropic messages, `/v1/decide` (single-token labels in tekken), score,
   `/v1/models`, metrics, slots and monitor. These are generic.
 - **Frontend exit gate: protocol and replay parity.**
-  - **Tool-call ids.** An explicit two-way mapping between the native 9-character tool ids and the persisted public
-    API ids. A re-render must never change which result belongs to which call.
+  - **Tool-call ids: no mapping needed (settled 2026-12-18).** v15 writes no id into the prompt: it pairs each result
+    with its call by id (v13+ validation takes any non-empty id but `"null"`) and orders a turn's results by its calls.
+    The public API ids (OpenAI `call_…`, Anthropic `toolu_…`) are used as they are, so a re-render cannot change
+    which result belongs to which call. Golden: the same parallel calls with 9-character and with public ids, results
+    in reverse order, encode to the same 125 ids in mistral-common and in Infernix; `"null"` is refused (mutation
+    caught).
   - **Goldens.**
     - Pinned to one mistral-common version, recorded with the goldens.
     - Each golden holds the raw text bytes, the token ids, the native model settings and the incremental output
@@ -1908,7 +1913,7 @@ Tests taken from bugs other engines found on related Ops:
 | Chat, responses, messages endpoints | yes | schema-conformant | Reuse | schema tests + real requests | Pending |
 | `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families | Reuse | schema tests | Pending |
 | Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
-| v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool-id mapping, parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Pending |
+| v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Pending |
 | `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
 | Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Pending |

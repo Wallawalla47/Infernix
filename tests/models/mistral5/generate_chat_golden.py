@@ -162,6 +162,18 @@ CASES: list[dict] = [
      "messages": [user("q")]},
     {"name": "format schema not an object refused",
      "response_format": {"type": "json_schema", "schema_text": "[1]"}, "messages": [user("hi")]},
+    # Public API call ids: v13+ accepts any non-empty id but "null", and v15 renders none: the same parallel calls with
+    # 9-character ids and with OpenAI/Anthropic-style ids, results in reverse order, encode alike.
+    {"name": "parallel calls, native ids, results reversed", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", '{"city": "Paris"}'),
+                                              ("xyz789uvw", "get_weather", '{"city": "Rome"}')]),
+                  tool("xyz789uvw", "rain"), tool("abc123def", "sun")]},
+    {"name": "parallel calls, public ids, results reversed", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("call_9f2b1c3a7e5d", "get_weather", '{"city": "Paris"}'),
+                                              ("toolu_01AbCdEfGh", "get_weather", '{"city": "Rome"}')]),
+                  tool("toolu_01AbCdEfGh", "rain"), tool("call_9f2b1c3a7e5d", "sun")]},
+    {"name": "null call id refused", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("null", "get_weather", "{}")]), tool("null", "ok")]},
     # Whole chats (tokenize_chat), validated in the reference's agnostic mode.
     {"name": "whole chat ending with a reply", "whole_chat": True,
      "messages": [user("q"), assistant("A.", reasoning="r")]},

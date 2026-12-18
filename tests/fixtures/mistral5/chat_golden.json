@@ -3791,6 +3791,453 @@
    "refused": "ValidationError: 1 validation error for JsonSchema\nschema\n  Input should be a valid dictionary [type=dict_type]\n    For further information visit https://errors.pydantic.dev/2.14/v/dict_type"
   },
   {
+   "name": "parallel calls, native ids, results reversed",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [],
+     "tool_calls": [
+      {
+       "id": "abc123def",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\"}"
+      },
+      {
+       "id": "xyz789uvw",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Rome\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "rain"
+     ],
+     "tool_call_id": "xyz789uvw"
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "sun"
+     ],
+     "tool_call_id": "abc123def"
+    }
+   ],
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    29317,
+    1320,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    10274,
+    1418,
+    10860,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    1099,
+    1588,
+    1418,
+    1102,
+    6230,
+    29147,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    44915,
+    8,
+    7,
+    5991,
+    8
+   ]
+  },
+  {
+   "name": "parallel calls, public ids, results reversed",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [],
+     "tool_calls": [
+      {
+       "id": "call_9f2b1c3a7e5d",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\"}"
+      },
+      {
+       "id": "toolu_01AbCdEfGh",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Rome\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "rain"
+     ],
+     "tool_call_id": "toolu_01AbCdEfGh"
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "sun"
+     ],
+     "tool_call_id": "call_9f2b1c3a7e5d"
+    }
+   ],
+   "tokens": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    29317,
+    1320,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    10274,
+    1418,
+    10860,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    1099,
+    1588,
+    1418,
+    1102,
+    6230,
+    29147,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1113,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    44915,
+    8,
+    7,
+    5991,
+    8
+   ]
+  },
+  {
+   "name": "null call id refused",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      "q"
+     ]
+    },
+    {
+     "role": "assistant",
+     "parts": [],
+     "tool_calls": [
+      {
+       "id": "null",
+       "name": "get_weather",
+       "arguments": "{}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "parts": [
+      "ok"
+     ],
+     "tool_call_id": "null"
+    }
+   ],
+   "refused": "InvalidFunctionCallException: Tool call id must be a non-empty string other than 'null' for tokenizer version 13 or newer."
+  },
+  {
    "name": "whole chat ending with a reply",
    "whole_chat": true,
    "messages": [
