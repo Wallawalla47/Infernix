@@ -5051,6 +5051,21 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
+  Predeclared criterion before the matched trial. Use the existing
+  8-bit mean KL ceiling, 0.00136 nats, on the upper 97.5% bootstrap
+  bound across the IQS main windows. Compare the exact design
+  arithmetic with served vs default weights, matching FP8-blocked KV,
+  activation rules, tokens and FP32 logits. No draft, no frame
+  cache or screening. Measure top-1 flips, ΔNLL and tails as well.
+  Separate GDP, latent up, latent down, all projections and head
+  controls on the first document of each of eight domains.
+  Preserve the combined result directly. Screen on those domains
+  before the complete main run. Use the assistant mask for chats.
+  The earlier 3404-token diagnostic mixed the weight and activation
+  changes and cannot make this decision. Keep checkpoint-vs-lossless
+  differences and any arithmetic or KV qualification separate.
+
 - **Built (2026-12-18, Codex)** — `98cf252fd`, claim `367c142b1`.
   `apps/certify/{main,iqs_corpus}.cpp`, `tools/quality/iqs.py`,
   `tests/{test_certify_reference_args,quality/test_iqs}.py`,
