@@ -2592,7 +2592,35 @@ the code before it the cases fail (an unregistered profile).
       print(k,shift,v, v>=1<<63)
       assert (v>=1<<63)==(shift>d) and v<1<<64'
     ```
-    Full two-block repeat and 3404-target score comparison pending.
+  - **Built (2026-12-18, Codex)** — `a1d5657f5` full-model
+    repeat, same files and GPU as above. Windows Python 3.11.15 and
+    MSVC Release. Both model checks passed in the window where the
+    separate prefix restart fixture failed (§13).
+    ```powershell
+    build_native_target.bat infernix_mistral5_prefix_cache_real_test infernix_mistral5_chain_real_test infernix_mistral5_pair_real_test infernix-perplexity
+    $slice='E:\Infernix\.local\nemochonk\slices\codex-m1-1218'
+    $env:INFERNIX_TEST_MISTRAL5_SLICE="$slice\m1.infernix"
+    $env:INFERNIX_TEST_MISTRAL5_REFERENCE='1'
+    $env:INFERNIX_TEST_MISTRAL5_R1="$slice\R1-SB"
+    $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-SB-i64"
+    .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+    $folder='E:\Infernix\.local\nemochonk\codex-score-1218\pilot-2048'
+    .\build-windows\apps\Release\infernix-perplexity.exe 'E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix' --corpus "$folder\manifest.json" --context 1024 --stride 512 --prefill-chunk 512 --kv-dtype bf16 --reference --weights served --kl-reference "$folder\lossless.top" --save-top-tokens "$folder\reference-i64.top" --output "$folder\reference-i64"
+    ```
+    Python `-B -c` with `Path.read_bytes()` equality on
+    `{streams.bf16,logits.f32,decode-streams.bf16,decode.f32}` against
+    `engine-R1-SB-m1` passed (71 inputs, nine logits rows, eight forced
+    steps). Same byte check on `reference{,-i64}.top` passed, 6985268
+    bytes. Python `-B -` with `json.loads` of both `report.json` files
+    matched overall and KL. The initial per-stream assertion still
+    included window durations and failed. Printed differing keys,
+    removed only `seconds` from each stream and nested window, and
+    all other fields matched. PPL 7.7223722864483015, mean NLL
+    2.044121607823191, 3404 targets. Wikitext, PG19, Chinese Wikipedia
+    and NInfer scoring seconds 17.30→7.10, 20.20→8.71, 104.44→41.64
+    and 22.68→8.85. All six windows faster (2.32–2.56×), total
+    164.622→66.304 s (2.48×). One run per build. No additional
+    mutant or inference speed claim. Same R1 numerical gaps as §14.4.
 
 - **Built (2026-12-18, Codex)** — `79c9d94f3`, claim
   `ae82d587e`. `include/infernix/ops/{mxfp8_activation,mxfp8_product}.h`,
