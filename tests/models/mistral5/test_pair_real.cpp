@@ -66,6 +66,10 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
         source.staging_slots = 32;
     }
     DeviceBuffer output(H * chunk * 2), scores(V * 4), streams(3 * H * chunk * layers * 2ULL);
+    const bool probe = !prompt && opts.lossless && count <= chunk &&
+                       std::holds_alternative<m::GdpOperands>(model.layers.front().mixer);
+    std::unique_ptr<DeviceBuffer> gdp;
+    if (probe) { gdp = std::make_unique<DeviceBuffer>(2ULL * m::kGdpTraceWidth * count); }
     std::vector<Word> all(static_cast<std::size_t>(layers) * count * 3 * H);
     std::size_t next = 0;
     bool match = true;
@@ -81,6 +85,7 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
                                   .batch = 1, .width = n},
                        .index_tables = table, .index_slots = pos, .max_context = count + 1};
         call.block_streams = Tensor(streams.p, DType::BF16, {3 * H, n, layers});
+        if (probe) { call.first_gdp_trace = Tensor(gdp->p, DType::BF16, {m::kGdpTraceWidth, count}); }
         m::trunk_forward(model, input, call, hidden, nullptr, main, expert, device.execution_view(),
                          {device.transfer_stream, ready, done});
         device.synchronize();
@@ -102,6 +107,7 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
     check(next == selected.size(), "missing selected logits");
     save(out / (prompt ? "decode-streams.bf16" : "streams.bf16"), all);
     check(match, "tap changed logits");
+    if (probe) { save(out / "gdp.bf16", t::from_device<Word>(*gdp, m::kGdpTraceWidth * count)); }
     return layers;
 }
 

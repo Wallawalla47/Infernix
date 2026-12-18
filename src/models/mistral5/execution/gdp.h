@@ -21,11 +21,15 @@ struct GdpState {
     Tensor recurrent; // FP32 [128,64,24,slots]
 };
 
+// Optional qualification capture for a single prefill, stored as six
+// contiguous BF16 matrices in this order (each has T columns).
+inline constexpr int kGdpTraceWidth = 3072 + 18432 + 96 + 1536 + 1536 + 3072;
+
 [[nodiscard]] std::size_t gdp_workspace_bytes(const GdpOperands& p, int columns);
 
 // One sequence, explicit states (may be the same). State views name one slot.
 void gdp_sequence(const GdpOperands& p, const Tensor& x, const GdpState& initial, GdpState& final_state,
-                  Tensor& out, WorkspaceArena& work, DeviceExecutionView device);
+                  Tensor& out, WorkspaceArena& work, DeviceExecutionView device, Tensor trace = {});
 
 // One column per independent row. Destinations are distinct and never
 // another row's source. Each row may update its own slot in place.

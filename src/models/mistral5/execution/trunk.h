@@ -37,6 +37,7 @@ struct TrunkCall {
     // Qualification only. After each complete block, copy all three
     // post-write residual streams to BF16 [9216,T,layers].
     Tensor block_streams;
+    Tensor first_gdp_trace; // qualification only, layer zero of a GDP-first slice
     DeviceFault fault;
 };
 

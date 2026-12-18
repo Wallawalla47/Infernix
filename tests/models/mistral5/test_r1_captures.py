@@ -9,10 +9,28 @@ import numpy as np
 
 from tools.mistral5.reference.capture_checks import NativeWideReads, check_captures
 from tools.mistral5.reference.build_slices import write_safetensors
-from tools.mistral5.upstream_check import FORK, compare, reference_digest
+from tools.mistral5.upstream_check import FORK, GDP_WIDTHS, compare, compare_gdp, reference_digest
 
 
 class TestCaptureChecks(unittest.TestCase):
+    def test_gdp_probe(self):
+        prefill = [(k, np.full((2, w), i + 1, dtype=np.float32))
+                   for i, (k, w) in enumerate(GDP_WIDTHS.items())]
+        words = (np.concatenate([x.ravel() for _, x in prefill]).view("<u4") >> 16).astype("<u2")
+        probe = {"second": {"gdp": prefill[::-1]}, "repeat": {"gdp": list(prefill)}}
+        self.assertFalse(any(x["different"] for x in compare_gdp(probe, words, 2).values()))
+        words[-1] = 0
+        changed = compare_gdp(probe, words, 2)["output"]
+        self.assertEqual((changed["different"], changed["first_difference"], changed["max_abs"]), (1, 1, 6))
+        with self.assertRaises(ValueError):
+            compare_gdp(probe, words[:-1], 2)
+        words[0] = 0x7f80
+        with self.assertRaises(ValueError):
+            compare_gdp(probe, words, 2)
+        probe["repeat"]["gdp"][-1] = prefill[0]
+        with self.assertRaises(ValueError):
+            compare_gdp(probe, np.zeros_like(words), 2)
+
     def test_stripped_reference_digest(self):
         a = ("a", "BF16", [2], b"abcd")
         b = ("b", "U8", [3], b"xyz")

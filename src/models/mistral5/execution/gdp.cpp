@@ -20,7 +20,7 @@ constexpr float kScale = 0.08838834764831844F; // 1/sqrt(128)
 template <class Arena>
 void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial, GdpState& final_state,
            const Tensor& sources, const Tensor& destinations, Tensor& out, Arena& work, DeviceExecutionView device,
-           GdnReplayRecordLayer* records = nullptr) {
+           GdnReplayRecordLayer* records = nullptr, Tensor trace = {}) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     const bool batch = sources.data != nullptr;
     const auto stream = device.stream;
@@ -30,6 +30,25 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
         throw std::invalid_argument("Mistral 5 GDP projection shape or format");
     }
     if (p.lossless && records) { throw std::invalid_argument("lossless GDP requires direct state updates"); }
+    auto* cursor = static_cast<std::byte*>(trace.data);
+    std::size_t remaining = cursor ? trace.bytes() : 0;
+    const auto capture = [&](const Tensor& value) {
+        if (!cursor) { return; }
+        const auto bytes = value.bytes();
+        if (value.dtype != DType::BF16 || !value.is_contiguous() || bytes > remaining) {
+            throw std::invalid_argument("invalid GDP capture source");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(cursor, value.data, bytes, cudaMemcpyDeviceToDevice, stream));
+        cursor += bytes;
+        remaining -= bytes;
+    };
+    if (cursor) {
+        if (!p.lossless || batch || trace.dtype != DType::BF16 || !trace.is_contiguous() ||
+            trace.bytes() != 2ULL * kGdpTraceWidth * n) {
+            throw std::invalid_argument("GDP probe needs a contiguous lossless prefill capture");
+        }
+        capture(x);
+    }
     const auto project = [&](const Tensor& in, const Weight& weight, Tensor& result) {
         project_columns(in, weight, result, n, p.policy, p.lossless, work, stream);
     };
@@ -79,6 +98,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                     Tensor parent = work.alloc(DType::BF16, {18432, n});
                     project(x, p.input, parent);
                     if constexpr (run) {
+                        capture(parent);
                         Tensor* split[] = {&qkv, &z};
                         ops::split_rows(parent, split, stream);
                     }
@@ -111,6 +131,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                 beta = work.alloc(DType::FP32, {3, 24, n});
             }
             if constexpr (run) {
+                capture(logits);
                 const ops::GdpGating gates{logits.slice(0, 0, 24), logits.slice(0, 24, 72), p.a_log, p.dt_bias};
                 if (p.lossless) {
                     ops::lossless_gdp_gates(logits.slice(0, 0, 24), logits.slice(0, 24, 72), p.a_log, p.dt_bias,
@@ -137,6 +158,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
             }
         }
         if constexpr (run) {
+            capture(readout);
             if (p.lossless) {
                 ops::lossless_rmsnorm_gate_first(readout.view({64, 24, n}), z.view({64, 24, n}), p.norm,
                                                 p.eps, y, stream);
@@ -145,7 +167,10 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
             }
         }
     }
+    capture(y);
     project(y.view({1536, n}), p.output, out);
+    capture(out);
+    if (remaining) { throw std::runtime_error("incomplete GDP capture"); }
 }
 
 } // namespace
@@ -159,8 +184,8 @@ std::size_t gdp_workspace_bytes(const GdpOperands& p, int columns) {
 }
 
 void gdp_sequence(const GdpOperands& p, const Tensor& x, const GdpState& initial, GdpState& final_state,
-                  Tensor& out, WorkspaceArena& work, DeviceExecutionView device) {
-    mixer(p, x.ne[1], x, initial, final_state, {}, {}, out, work, device);
+                  Tensor& out, WorkspaceArena& work, DeviceExecutionView device, Tensor trace) {
+    mixer(p, x.ne[1], x, initial, final_state, {}, {}, out, work, device, nullptr, trace);
 }
 
 void gdp_decode(const GdpOperands& p, const Tensor& x, GdpState& pool, const Tensor& sources,

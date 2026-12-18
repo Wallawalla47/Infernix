@@ -103,6 +103,43 @@ def install_hooks(model):
     return [type(layer.self_attn).__name__ + "/" + type(layer.mlp).__name__ for layer in trunk.layers]
 
 
+def install_gdp_probe(model):
+    """Attach only after generation. Fused decode may leave decay/beta unwritten."""
+    gdp = model.model.layers[0].self_attn
+    CAPTURE["gdp"] = []
+
+    def record(name, value):
+        CAPTURE["gdp"].append((name, value.detach().float().cpu()))
+
+    def parent(module, args, output):
+        record("qkvz", output[0])
+
+    original = gdp._decay_beta
+
+    def decay_beta(hidden_states):
+        if gdp._use_fused_decode_prep():
+            raise RuntimeError("GDP probe needs a full prefill")
+        record("input", hidden_states)
+        logits = original(hidden_states)
+        record("gates", logits)
+        return logits
+
+    def norm(module, args, output):
+        record("normalized", output)
+
+    def readout(module, args):
+        record("readout", args[0])
+
+    def output(module, args, result):
+        record("output", result)
+
+    gdp._decay_beta = decay_beta
+    gdp.wqkv_gate.register_forward_hook(parent)
+    gdp.o_norm.register_forward_pre_hook(readout)
+    gdp.o_norm.register_forward_hook(norm)
+    gdp.register_forward_hook(output)
+
+
 def quant_methods(model):
     rows = []
     for name, module in model.named_modules():
@@ -162,9 +199,12 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=8)
     parser.add_argument("--repeat", action="store_true", help="run the extended prefill again (run-to-run spread)")
     parser.add_argument("--native-wide-reads", action="store_true", help="isolate native residual rounding")
+    parser.add_argument("--probe-gdp", action="store_true", help="record first GDP boundaries in both prefills")
     args = parser.parse_args()
     if args.prompt_tokens < 1 or args.max_tokens < 1:
         parser.error("token limits must be positive")
+    if args.probe_gdp and not args.repeat:
+        parser.error("--probe-gdp requires --repeat")
     os.makedirs(args.out, exist_ok=True)
 
     patch_sparse_mqa_capability()
@@ -213,6 +253,9 @@ def main():
     generated = list(llm.generate([TokensPrompt(prompt_token_ids=ids)], decode, use_tqdm=False)[0]
                      .outputs[0].token_ids)
     first = snapshot()
+    if args.probe_gdp:
+        llm.apply_model(install_gdp_probe)
+        PATCHES.append("first GDP prefill boundary hooks")
     prefill = SamplingParams(max_tokens=1, temperature=0.0, detokenize=False, prompt_logprobs=0)
     llm.generate([TokensPrompt(prompt_token_ids=ids + generated[:-1])], prefill, use_tqdm=False)
     second = snapshot()
@@ -233,6 +276,7 @@ def main():
         "prompt_tokens": len(ids),
         "generated": generated,
         "native_wide_reads": native is not None,
+        "probe_gdp": args.probe_gdp,
         "native_gate_checks": native.calls if native else 0,
     }
     if native and not native.calls:

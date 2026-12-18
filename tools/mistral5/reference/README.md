@@ -103,6 +103,23 @@ fresh directories. The public Engine and tapped calls must resolve
 to served weights, BF16 KV and explicitly selected BF16 expert inputs.
 The default MXFP8 expert activation route is a different comparison.
 
+For first-block attribution, use a fresh capture with `--probe-gdp --repeat`
+on a GDP-first slice and at most 128 prompt plus generated inputs. The
+hooks start after generation, so they never sample unused fused decode
+buffers. Run the paired test in M1 or lossless mode. The comparator adds
+`first_gdp` with the two prefills and Engine trace at six boundaries.
+Compare the generated IDs and untapped post-block streams to the original
+capture before drawing conclusions. A boundary difference includes all
+upstream errors and does not isolate its own arithmetic.
+
+After the comparator verifies the pairing, run
+`python tests/models/mistral5/check_gdp_trace.py --source SERVED --r1 CAPTURE --engine TRACE`
+with Python 3.11. The CPU oracle checks every input feature and samples
+the later operations on their actual Engine operands. Each triple is
+the count checked, bit differences from the Engine, and numerical
+differences from the fork. The alternate RMSNorm cast order is a
+diagnostic control only.
+
 The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify

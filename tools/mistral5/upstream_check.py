@@ -21,6 +21,38 @@ from tools.mistral5.reference.capture_checks import _blocks, _flatten, _logits, 
 FORK = "16916ca8d880553d3fa46e40715654c1b6d2f2c3"
 VOCAB = 262144
 DIM = 3072
+GDP_WIDTHS = {"input": DIM, "qkvz": 18432, "gates": 96, "readout": 1536, "normalized": 1536, "output": DIM}
+
+
+def compare_gdp(reference, words, count):
+    """First-layer diagnostics. Do not substitute fork repeat spread for an Op tolerance."""
+    def boundaries(stage):
+        entries = reference[stage]["gdp"]
+        tensors = dict(entries)
+        if len(entries) != len(GDP_WIDTHS) or tensors.keys() != GDP_WIDTHS.keys():
+            raise ValueError(f"{stage} missing, extra or duplicate GDP capture")
+        return {k: _rows(tensors[k], count, width, k) for k, width in GDP_WIDTHS.items()}
+
+    if words.shape != (count * sum(GDP_WIDTHS.values()),):
+        raise ValueError("wrong GDP trace length")
+    prefill, repeat = boundaries("second"), boundaries("repeat")
+    result = {}
+    start = 0
+    for key, width in GDP_WIDTHS.items():
+        end = start + count * width
+        data = (words[start:end].astype("<u4") << 16).view("<f4").reshape(count, width)
+        candidate = _rows(data, count, width, key)
+        original = prefill[key]
+        unequal = candidate != original
+        result[key] = {
+            **_spread(candidate, original, 1, 0)[0],
+            "first_difference": int(unequal.any(axis=1).argmax()) if unequal.any() else None,
+            "different": int(unequal.sum()), "values": candidate.size,
+            "max_abs": float(np.abs(candidate - original).max()),
+            "repeat": _spread(repeat[key], original, 1, 0)[0],
+        }
+        start = end
+    return result
 
 
 def reference_digest(stream, layout):
@@ -162,6 +194,10 @@ def main():
     decoded = np.memmap(args.engine / "decode.f32", mode="r", dtype="<f4").reshape(-1, VOCAB)
     forced_bits = np.memmap(args.engine / "decode-streams.bf16", mode="r", dtype="<u2").reshape(bits.shape)
     result = compare(report, reference, engine, bits, logits, forced_bits, decoded)
+    if report.get("probe_gdp"):
+        if engine["route"] not in ("exact-lossless-bf16kv", "served-reference-bf16experts-bf16kv"):
+            raise ValueError("GDP probe requires lossless or M1")
+        result["first_gdp"] = compare_gdp(reference, np.fromfile(args.engine / "gdp.bf16", "<u2"), bits.shape[1])
     result["artifact_verification"] = verification
     result["artifact_id"] = bytes(engine["artifact_id"]).hex()
     text = json.dumps(result, indent=2, allow_nan=False)

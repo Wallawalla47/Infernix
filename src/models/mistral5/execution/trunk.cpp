@@ -118,7 +118,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 } else if (call.source_slots.data) {
                     gdp_decode(p, x, state, call.source_slots, call.destination_slots, update, work, device);
                 } else {
-                    gdp_sequence(p, x, state, state, update, work, device);
+                    gdp_sequence(p, x, state, state, update, work, device, i == 0 ? call.first_gdp_trace : Tensor{});
                 }
             } else {
                 auto scope = work.scope();
