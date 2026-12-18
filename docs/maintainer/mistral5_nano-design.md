@@ -1705,6 +1705,16 @@ Tests taken from bugs other engines found on related Ops:
       can differ because the latter rounds V to FP16. Count changed V values on identical projected inputs.
       If any change, isolate the storage effect with an independent FP16 round-trip at the reference append
       boundary. Retain the unmodified R1-SB comparison and label the additional control separately.
+    - Check the wide-residual path the fork runs (open, found 2026-12-18 reviewing `b2b46d9d9`).
+      - **The mismatch.** On CUDA with BF16 streams and weights, and without `VLLM_BATCH_INVARIANT`, the fork's
+        `wide_reads` runs its fused Triton kernel. That kernel keeps the write and retention coefficients, the
+        retained product and the branch sum in FP32, and rounds to BF16 once, after the norm weight. Infernix's
+        exact routes follow the native definition (SQ5): BF16 coefficients, retained product, branch sum and
+        pre-weight cast. R1-SB as the scripts build it therefore differs from Infernix at every residual update.
+      - **Before M1**, do one of two things. Either force the fork's native `wide_reads` branch in R1 (a third
+        runtime patch touching nothing else; `VLLM_BATCH_INVARIANT` also swaps other kernels, so it is not that
+        switch) and capture R1-SB-native beside R1-SB. Or attribute the difference with an Infernix variant that
+        uses the fused rounding. Without either, an M1 exceedance at the residual cannot be told from a defect.
   - **Criterion.** Each Op must pass §14.2 independently. For each paired row, freeze R1's per-block relative
     L2 envelope from its own same-position repeats and decode versus prefill before inspecting Infernix.
     Keep the two sources of spread separate. Compare the same streams and positions, report the worst position,
