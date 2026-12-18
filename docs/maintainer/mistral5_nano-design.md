@@ -467,6 +467,21 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
+- **Built (2026-12-18, Codex)** — `9e611be8d`, `tools/convert/verify_mistral5.py`
+  and `tests/convert/test_mistral5_convert.py`. The independent checker reads
+  one padded record at a time across artifact parts. It compares the four source
+  planes for that expert and reports the exact checkpoint key. See also §25.3 item 6.
+  - Windows, CPU-only Python 3.11.15, tiny synthetic safetensors.
+    `$env:CUDA_VISIBLE_DEVICES='-1';$env:OMP_NUM_THREADS='1';$env:MKL_NUM_THREADS='1';$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1';E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B -m pytest -p no:cacheprovider -q tests/convert/test_mistral5_convert.py -k "bounds_bank_reads or independent_verifier or refuses_swapped_mtp"`.
+    All nine initially failed with WinError 5 creating the publication hard link
+    in the sandbox. The same command outside the sandbox passed 9, deselected 44.
+    Checked every read against the record stride, corrupted the last down scale,
+    changed codes and scales and swapped MTP experts. All detected. Scoped
+    `git diff --check`, `git diff --cached --check` and PowerShell local link,
+    anchor and table checks passed.
+  - No full-bank timing or peak memory measurement. This bounds the native bank
+    decoder, not the verifier's separate MTP parent cache.
+
 **Status 2026-12-18:**
 - **Text, MTP and vision, converted and verified on the downloaded checkpoint** (`python -m tools.convert --model
   <checkpoint> --recipe mistral5_nano --components text,mtp,vision --device cpu`, 49.6 min on a CPU shared with a
@@ -1930,6 +1945,23 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.12 MTP block
 
+- **Built (2026-12-18, Codex)** — `ff4a1df81`, `tools/convert/{__main__,mistral5,verify_mistral5}.py`
+  and `tests/convert/test_mistral5_convert.py`. Initial builds and component
+  rebuilds record the MTP recipe revision and per-method revision. The verifier
+  emits `mtp_trial` with the declared forms, encoding record, SHA-256 over
+  the named source tensors (including unused scales) and per-format digests of
+  the bound payload planes in logical name order. File offsets and gaps are excluded.
+  Artifacts without the revision record report a null encoding.
+  - Same CPU environment as §6.2's record check. `$env:CUDA_VISIBLE_DEVICES='-1';$env:OMP_NUM_THREADS='1';$env:MKL_NUM_THREADS='1';$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1';E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B -m pytest -p no:cacheprovider -q tests/convert/test_mistral5_convert.py -k "component_rebuild_changes or the_mtp_converts or bf16_mtp or refuses_swapped_mtp or changed_mtp_router"`
+    passed 5, deselected 48. Rebuilding Q8/Q2 to Q4/Q4 matched direct Q4/Q4,
+    with unchanged input identity, and the wrong router and swapped experts failed.
+    `$env:CUDA_VISIBLE_DEVICES='-1';$env:OMP_NUM_THREADS='1';$env:MKL_NUM_THREADS='1';$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1';E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B -m pytest -p no:cacheprovider -q tests/convert/test_mistral5_convert.py -k "every_offered_mtp_form or bf16_mtp"`
+    passed 5, deselected 48. Changing only an unused source scale changed
+    the source digest alone. Changing a retained BF16 word changed the BF16
+    digest on rebuild and preserved the FP32 digest. Scoped `git diff --check`,
+    `git diff --cached --check` and PowerShell link, anchor and table checks passed.
+  - No full-checkpoint trial, acceptance statistics or release digest yet.
+
 - **Reuse.** `mtp_program.cpp`'s chained draft steps and per-(lanes, steps) graphs, and `mtp-rows`. The MTP experts
   are VRAM-resident, as on Flash-Next, so the `DrafterExpertPool` is not needed.
 - **History rows are K/V-only (adopted from §24.2 item 3; the dependency read on the fork's graph 2026-12-18).**
@@ -2194,6 +2226,9 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 13. KV formats, capacity and context
+
+- **Claimed (2026-12-18, Codex)** — Program layout for GDP slots, paired
+  KV/index pages, codec side buffers and independent draft capacity accounting.
 
 - **Built (2026-12-18, Codex)** — O14 / WS2 reference FP8-blocked writer and
   BF16 gather. Claim `d72aa36ea`, implementation `225fd065f`. Files
