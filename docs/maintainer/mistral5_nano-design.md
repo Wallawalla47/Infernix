@@ -2087,13 +2087,55 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Overlap MXFP4 miss staging with
-  resident expert compute and retain valid staged records in free
-  frames through the shared residency controller. Test all-rejected
-  and partly accepted rounds, guard against crediting discarded
-  candidates, check exact continuations with cache pressure and MTP.
-  Compare cold and repeated pp128+tg128 with drafting off and depth
-  one, and inspect a CUDA timeline before retaining the schedule.
+- **Claimed (2026-12-18, Codex)** — Compare serial vs forked
+  direct landing in the same generation, MTP, K0/K1, pp4096 and
+  trace runs. Require identical outcomes and acceptance, report
+  every repetition separately and keep the faster measured schedule
+  per workload with no hidden acceleration flags.
+
+- **Built (2026-12-18, Codex)** — `583d94939`, claim `b27757758`,
+  shared settlement `0ff596c98`.
+  `src/models/mistral5/program/{program.h,experts.cpp,generation.cpp}`
+  and `tests/models/mistral5/{test_generation_real.cpp,test_chain_real.cpp}`.
+  For ordinary single-pass MXFP4 decode and verification with up to
+  32 jobs, reserve free expert frames at the round boundary. Fork
+  the misses, adopting committed records after the existing fence.
+  A new stream and two events per cached Program. Wider calls and
+  lossless use serial passes. No saved state or warm-start file.
+  - Same build as the landing regression, Windows RTX 5090,
+    MSVC Release, CUDA 13.4.92, full §2 artifact.
+    ```powershell
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_chain_real_test.exe
+    ```
+    Both passed, including injected nonfinite rows, cancellation,
+    21 greedy and seeded trials, retries and exact public logits.
+    K1 landed records. Same 8211 frames as `a160285f8`, first/repeat
+    637/1977 hits per 2561 (formerly 212/1173), 273 promotions,
+    744 landed. Pressure 382 frames, 6934 promotions, 23531 hits,
+    versus 6960/23300. Eight-lane output still matched serial.
+  - Repeated §11 pp4096 widths 128 and 4096 and both profiling
+    commands under `prefill-4`. Repeated §12 pp128+tg128 K0/K1
+    with `chain-3-k$depth.json`. Versus `prefill-3`, same cache
+    counts and workspace, pp128 chunks 232.47/597.22/631.70 and
+    pp4096 chunks 913.98/924.66/932.84 tok/s. pp512 profile span
+    1654.89 vs 1652.82 ms. K1 tg32 span 358.36 vs 612.71 ms.
+    SQLite kernel interval unions showed 144.13 ms staging on
+    stream 16 including 21.81 ms simultaneous with resident
+    MXFP4 on 14 and 19.38 ms with main on 13. H2D copy bytes
+    1504051200→90243072, D2H 56400→101200, mapped reads excluded.
+    GPU launch count in the range rose 19463→20921. Same context
+    switch warning. Profiles include tracing overhead.
+  - Matched §12 `chain-2` baseline, 8209/7910 frames K0/K1.
+    K0 prompt 385.66/433.87/500.43, decode 126.91/129.26/129.04,
+    wall 1.343/1.288/1.251 s. K1 prompt 384.07/432.70/499.47,
+    decode 205.72/207.09/207.35, wall 0.961/0.919/0.879 s.
+    All measured decode routes hit (35840/29682 per K0/K1
+    repetition) on this repeated history. K1 still 59/69.
+    K1 median decode +29.9%. **K0 median −3.7%** despite more
+    hits. Its first repetition was 16.9% faster and the other two
+    3.6% and 11.0% slower. K1 prefill remained slightly below K0.
+    Test serial landing before choosing. No steady-state claim.
 
 - **Built (2026-12-18, Codex)** — `0ff596c98` fixes the shared
   controller's live mask when admitting staged records. Files
@@ -2609,11 +2651,41 @@ the code before it the cases fail (an unregistered profile).
     448 early-cast differences. The FP64 projection checks cover
     composition, exact Op evidence is separate.
 
-- **Claimed (2026-12-18, Codex)** — Compose the lossless text
-  trunk from exact stored weights through head logits, with separate
-  BF16 value pages, FP32 router projection, direct lossless expert
-  records and state. Check two-block R1-EB captures, public scoring
-  and generation and the option combinations before qualification.
+- **Built (2026-12-18, Codex)** — `583d94939`, claim
+  `8d8157cec`. Added experimental `--lossless` text scoring and
+  plain generation with stored weights, BF16 K and V and FP32
+  logits. Omitted weight choice now resolves in the Engine. This
+  allows refusing an explicit conflicting choice. No claim of
+  full model parity or complete qualification.
+  - Files `src/models/mistral5/{execution/{latent,block,trunk}.{h,cpp},load/{latent.cpp,trunk.h,trunk.cpp},program/{state.h,state.cpp,score.cpp,chain.cpp}}`,
+    Program cache files in §9.8, `tests/models/mistral5/{test_engine_real.cpp,test_latent.cpp}`,
+    §14.4 capture files, `include/infernix/types.h`,
+    `src/runtime/{engine/{engine,mistral5_instance}.cpp,contract/option_table.cpp}`,
+    `apps/{cli/options.{cpp,h},perplexity/main.cpp}`,
+    `src/serve/serve_options.{cpp,h}`, `tests/test_{cli_options,serve_options,launcher}.cpp`,
+    `docs/{cli,perplexity,serving,maintainer/lossless-route}.md`.
+  - Build and supporting checks in §9.8 and §9.11. Windows RTX 5090,
+    MSVC Release CUDA 13.4.92. Launcher retest passed after splitting
+    incompatible inputs. `git diff --check`, staged whitespace and
+    three added doc anchors passed. GPU under shared locks,
+    `$env:INFERNIX_TEST_MISTRAL5_FULL` as in §2,
+    `.\build-windows\tests\Release\infernix_mistral5_engine_real_test.exe`
+    passed on all 40 blocks. Full vocabulary four positions.
+    - Default chunks 2 and 5 matched, logprob max abs vs FP64 from
+      the returned logits 5.22e-7, served 8.01e-7, stored A16
+      8.63e-7, FP8 KV 5.73e-7 including a separate page boundary
+      exercise. Lossless chunks 5 and 2 matched each other and
+      1,048,576 forced generation logits, logprob error 5.95e-7.
+      Plan and actual capacities agreed. Lossless weights
+      8,385,802,240 bytes and 1,183,744 KV payload at 128-token
+      capacity. Workspace 191,913,216 (T5) and 148,481,536
+      (T2), versus stored A16 116,207,872 at T5. Generation
+      6,935 frames. Pinned bank and embedding still 46.12 GiB.
+    - Rejected FP8 KV, default and served overrides, MTP and the
+      common hidden-state request on lossless. Automatic and explicit
+      exact accepted. Capture pair results and adverse findings in
+      §14.4. No lossless drafts, noise twin, vision, saved expert
+      state, long-context qualification or standard quality run.
 
 - **Built (2026-12-18, Codex)** — `37e8db185`, claim `99d779b4b`.
   `include/infernix/ops/layer_norm.h`, `src/ops/lossless/lossless_ops.cu`,
@@ -3400,6 +3472,62 @@ Tests taken from bugs other engines found on related Ops:
   - tensor-core sparse-MQA decode, fused single-rounding wide-residual write, dead-row skipping.
 
 ### 14.4 Model-level quality
+
+- **Built (2026-12-18, Codex)** — `583d94939`, harness `f1bb68a19`.
+  `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`,
+  `tools/mistral5/{upstream_check.py,reference/README.md}`. Compare
+  both exact-weights A16 and lossless with R1-EB and its native
+  wide-read control. The latter is a separate envelope. Use the
+  same served artifact for Infernix and verify the exact source
+  digest by removing only the declared scales.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release, WSL fork
+    `16916ca`, same build as §9.8. Python checks as below.
+    Variables from the R1-SB recipe. New WSL window first reran
+    the §9.9 probe with `--expect-flush`, zero residual differences
+    with signed zero for scale byte zero, original mathematical
+    differences unchanged. No hardware comparison on SM100.
+    ```powershell
+    foreach ($case in 'R1-EB','R1-EB-native') {
+        $extra=@()
+        if($case.EndsWith('-native')){$extra+='--native-wide-reads'}
+        wsl.exe --exec timeout -k 10s 220s bash "$code/run_r1.sh" "$linux/exact" "$linux/$case" --ids "$code/r1_prompt_ids.json" --prompt-tokens 64 --kv-cache-dtype bfloat16 --repeat @extra
+    }
+    foreach ($suffix in '','-lossless') {
+        if ($suffix) { $env:INFERNIX_TEST_MISTRAL5_LOSSLESS='1' }
+        foreach ($case in 'R1-EB','R1-EB-native') {
+            $env:INFERNIX_TEST_MISTRAL5_R1="$slice\$case"
+            $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-$case$suffix"
+            .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+            & $py -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$case" --engine "$slice\engine-$case$suffix" --out "$slice\compare-$case$suffix.json"
+        }
+    }
+    ```
+    Both fork runs passed (0 and 40 native gate checks).
+    All four pairs matched internal forced vs scored logits and all
+    captured BF16 post-block words exactly. All free runs matched
+    all eight tokens. Against fork prefill 9/9 and decode 8/8 winners.
+    Worst logit and KL differences at position 70. KL max/mean,
+    max absolute logit difference and worst per-stream relative L2
+    with position in parentheses.
+
+    | Control and arithmetic | Prefill KL, abs | Decode KL, abs | Prefill / decode worst L2 |
+    |---|---|---|---|
+    | EB A16 | .00089875/.00014283, .23074 | .00093308/.00015958, .21610 | .213117 (70) / .241302 (60) |
+    | EB lossless | .00089268/.00014221, .22986 | .00093438/.00015950, .21737 | .213119 (70) / .241283 (60) |
+    | Native A16 | .00089081/.00012902, .23192 | .00092633/.00014605, .21769 | .241196 (60) / .231818 (2) |
+    | Native lossless | .00088594/.00012800, .23105 | .00092795/.00014572, .21564 | .241173 (60) / .231746 (2) |
+
+    **External quality remains open.** Fork decode vs prefill
+    EB/native respectively 8/8, max KL .00103398/.00104774 and
+    mean .00014051/.00014354. Lower peak KL but higher mean in all
+    four comparisons. Both modes exceeded 6/6 and 5/6 repeat
+    bounds, 5/6 and 3/6 decode-vs-prefill bounds. The first GDP
+    stream reaches .006389/.006315 at position 22 vs self
+    .003560/.003544 and repeat zero. Only native's third GDP
+    stream matches exactly. Removing dense quantization resolved
+    the earlier greedy difference on this sample but left internal
+    discrepancies with the fork. Localize the first divergent Op.
+    This does not qualify full-depth accuracy or M1.
 
 - **Built (2026-12-18, Codex)** — `f1bb68a19` BF16 control harness,
   claim `b27757758`. Files `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`,
