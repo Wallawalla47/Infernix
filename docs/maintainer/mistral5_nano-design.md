@@ -2261,6 +2261,44 @@ the code before it the cases fail (an unregistered profile).
   forced logits and generated IDs under RAM pressure with the full
   bank. Keep SSD traffic, startup and steady state costs separate.
 
+- **Built (2026-12-18, Codex)** — `071412bfa`, Op part of `277235955`.
+  `src/ops/offloaded_sparse_moe/{cpu/miss_service.cpp,cuda/moe_layer.cu}`,
+  `tests/ops/test_offloaded_moe_mxfp4.cu`. Tiered CPU jobs can
+  read native RG16 MXFP4 records from the slot table or through
+  RecordProvider. GPU passes can fetch the rest, including exact
+  MXFP8-activation reference calls. Reuse the existing device plan
+  and channel layout. No CSF or CPU A8 change.
+  - Windows i9-13900K, RTX 5090, CUDA 13.4, MSVC Release,
+    `build_native_target.bat infernix_ops_offloaded_moe_test
+    infernix_mistral5_chain_real_test infernix-serve` before,
+    same with `infernix_mistral5_{cpu_assist,generation}_real_test`
+    replacing chain afterwards. Both passed. Run
+    `infernix_ops_offloaded_moe_test.exe <case>` from tests/Release.
+    First `offloaded_moe_mxfp4` and `offloaded_moe_mxfp4_cpu`
+    passed (40 random GPU records, CPU spans 2/26/27/32/88).
+    `offloaded_moe_layer` exceeded my 191 s bound. Reran the
+    registered `offloaded_moe_layer --no-idle` member under 610 s
+    after the changes, passed in 313 s including stalled and silent
+    hosts (1/2 s 0x7ff02, 6 s 0x7ff05), unserved records, EIO,
+    failed-call waits and zero down-wait (15 stall configurations
+    over 225 calls). The separate idle member remains unchecked here.
+  - Repeated both MXFP4 members with
+    `INFERNIX_MXFP4_EXPERT_FIXTURE=<fixtures>/l5e74;<fixtures>/l30e1`.
+    GPU 2 checkpoint plus 38 random records, widths 1/3/9/16/40/300,
+    all placements exact and repeat controls passed. Tests include
+    mixed host and absent slots, reverse-order fetch, tiered partial
+    landing across three-job passes and CPU demand tickets. Mutated
+    responder to EIO, dropped one CPU request on each stream layout
+    (silent bank 7) and removed activation LUT. All caught. CPU
+    exact on three ISAs at widths 1–8, teams 1/3/16 matched.
+    FP64 worst U/Y fractions 0.999/0.999 across random and real,
+    worst chain relative L2 0.00168, real 0.00163/0.00161.
+    `git diff --cached --check`, links and tables passed.
+  - Synthetic responder, no real disk latency measured. The same
+    window's full assisted generation test failed on duplicate
+    landing accounting, GPU-only passed. See the CPU follow-up.
+    Engine tier planning, real I/O and integration checks remain.
+
 - **Built (2026-12-18, Codex)** — `44dbdfa07`, part of `277235955`.
   `tools/flash_next/expert_stripe.py`, `tests/test_expert_stripe.py`.
   Emit the existing stripe v1 with the routed blocks of the Nano
