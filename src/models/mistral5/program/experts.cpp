@@ -6,6 +6,13 @@
 
 namespace infernix::models::mistral5 {
 
+Program::ExpertFork::~ExpertFork() {
+    for (auto event : events) {
+        if (event) { (void)cudaEventDestroy(event); }
+    }
+    if (stream) { (void)cudaStreamDestroy(stream); }
+}
+
 void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit) {
     if (!frames || sources_.empty() || !plan_.generation || cache_) {
         throw std::logic_error("invalid Mistral 5 frame cache start");
@@ -25,24 +32,34 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         shape, std::move(banks), stride, plan_.columns(), device_.device);
     const auto grown = cache->resize(frames, device_.stream, vram, limit);
     if (!grown.frames) { return; } // the pinned bank still serves every miss
+    if (!model_.lossless) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&fork_.stream, cudaStreamNonBlocking));
+        for (auto& event : fork_.events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+    }
+    constexpr auto slots = runtime::expert_offload::ExpertResidency::kLandingSlots;
     for (std::uint32_t i = 0; i < shape.layers; ++i) {
         auto& source = sources_[i];
         source.frame_base = cache->frame_base(i);
         source.frames = cache->table(i);
         source.frame_stride = cache->frame_pitch(i);
+        if (model_.lossless) { continue; }
+        source.fork_stream = fork_.stream;
+        source.fork_events[0] = fork_.events[0];
+        source.fork_events[1] = fork_.events[1];
+        source.landing = cache->landing_table() + i * slots;
+        source.landed = cache->landed_log() + i * slots;
+        source.landing_slots = slots;
     }
     cache_ = std::move(cache);
 }
 
 void Program::settle_experts(std::span<const std::uint8_t> live) {
-    // Bound extra PCIe traffic to one promotion per bank per decode
-    // and at most one per input column per bank on prefill.
+    // Adopt completed records first. Bound additional PCIe transfers
+    // to one per bank on decode and up to ten per bank on prefill.
     const int columns = std::exchange(route_columns_, 0);
     cache_->after_round(device_.stream, columns, route_decode_ ? 1 : std::min(columns, 10), live);
     const auto& totals = cache_->stats();
-    // The common controller records decode-only hits with the landing
-    // path. This Program instead stages misses and explicitly names
-    // decode/verification rounds when settling the downloaded routes.
+    // Include wider decode rounds that could not reserve landing frames.
     if (route_decode_) {
         cache_stats_.decode_hits += totals.hits - cache_stats_.hits;
         cache_stats_.decode_routed += totals.routed - cache_stats_.routed;

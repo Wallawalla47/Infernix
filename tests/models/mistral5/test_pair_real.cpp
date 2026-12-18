@@ -35,15 +35,16 @@ void save(const fs::path& path, const std::vector<T>& values) {
 // chunks. Consume only the same N+G-1 inputs as CausalScoring.
 int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>& tokens,
           const std::vector<std::uint32_t>& selected, const std::vector<float>& expected,
-          m::WeightSet weights, int prompt = 0) {
+          m::WeightSet weights, bool lossless, int prompt = 0) {
     artifact::Reader reader(file);
     DeviceContext device;
-    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights), &device);
+    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, false, lossless), &device);
     const auto layers = static_cast<int>(model.layers.size());
     check(model.head.n == V, "full vocabulary required");
     const int count = static_cast<int>(tokens.size() - 1);
-    const int pages = (count + 63) / 64;
-    auto layout = m::plan_state(model.config, {1, 1, static_cast<unsigned>(pages), 0, KvCacheStorage::BFloat16});
+    const int pages = (count + 1 + 63) / 64;
+    auto layout = m::plan_state(model.config, {1, 1, static_cast<unsigned>(pages), 0,
+                                              KvCacheStorage::BFloat16, lossless});
     DeviceBuffer state(layout.bytes);
     state.fill();
     auto views = layout.bind({state.p, state.bytes});
@@ -88,8 +89,8 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
         }
         while (next < selected.size() && selected[next] < static_cast<unsigned>(start + n)) {
             Tensor logits(scores.p, DType::FP32, {V, 1});
-            m::vocabulary_logits(model.head, hidden.slice(1, static_cast<int>(selected[next]) - start, 1),
-                                 logits, device.stream);
+            m::vocabulary_logits(model, hidden.slice(1, static_cast<int>(selected[next]) - start, 1),
+                                 logits, main, device.stream);
             device.synchronize();
             const auto values = t::from_device<float>(scores, V);
             match &= std::equal(values.begin(), values.end(), expected.begin() + next * V);
@@ -103,12 +104,13 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
     return layers;
 }
 
-void pair(const fs::path& file, const fs::path& reference, const fs::path& out) {
+void pair(const fs::path& file, const fs::path& reference, const fs::path& out, bool lossless) {
     const auto report = read_json(reference / "report.json");
     const auto artifact_id = artifact::Reader(file).artifact_id();
     const auto& manifest = report.at("slice_manifest");
     const auto layout = manifest.at("layout").get<std::string>();
     const bool exact = layout == "exact";
+    check(!lossless || exact, "lossless comparison requires R1-EB");
     const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Served;
     check((exact || layout == "served") && manifest.at("vocab") == V &&
           report.at("kv_cache_dtype") == "bfloat16" && report.at("finite").get<bool>() &&
@@ -127,6 +129,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.prefill_chunk = chunk;
     opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
+    opts.lossless = lossless;
     opts.kv_cache = KvCacheStorage::BFloat16;
     opts.fast_paths = opts.use_cuda_graph = opts.context_cache.enabled = false;
     opts.purpose = EnginePurpose::CausalScoring;
@@ -140,13 +143,13 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
         Engine engine(opts);
         const auto& load = engine.load_summary();
         check(load.weights_converted_at_load && load.weights_converted_at_load->weight_set == layout &&
-              load.prefill_signature == "mistral5-a16", "unexpected arithmetic");
+              load.prefill_signature == (lossless ? "mistral5-lossless" : "mistral5-a16"), "unexpected arithmetic");
         logits = engine.score_tokens(tokens, 1, query).logits;
         check(logits.size() == query.logits_positions.size() * V && std::all_of(logits.begin(), logits.end(),
               [](float x) { return std::isfinite(x); }), "bad scoring logits");
     }
     save(out / "logits.f32", logits);
-    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights);
+    const int layers = trace(file, out, tokens, query.logits_positions, logits, weights, lossless);
     opts.purpose = EnginePurpose::Generation;
     auto engine = std::make_unique<Engine>(opts);
     RequestOptions request;
@@ -187,10 +190,11 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out) 
     save(out / "decode.f32", decoded);
     std::vector<std::uint32_t> tail(generated.size());
     std::iota(tail.begin(), tail.end(), first);
-    trace(file, out, tokens, tail, decoded, weights, static_cast<int>(prompt.size()));
+    trace(file, out, tokens, tail, decoded, weights, lossless, static_cast<int>(prompt.size()));
     std::vector<unsigned> identity;
     for (auto b : artifact_id) { identity.push_back(std::to_integer<unsigned>(b)); }
-    Json result{{"route", layout + "-a16-bf16kv"}, {"artifact", fs::absolute(file).string()},
+    Json result{{"route", layout + (lossless ? "-lossless-bf16kv" : "-a16-bf16kv")},
+                {"artifact", fs::absolute(file).string()},
                 {"decode_equals_scoring", equal},
                 {"artifact_id", identity}, {"layers", layers},
                 {"slice_manifest", manifest}, {"prompt", prompt}, {"generated", generated},
@@ -212,7 +216,9 @@ int main() {
     const auto* out = std::getenv("INFERNIX_TEST_MISTRAL5_TRACE");
     if (!file || !*file || !reference || !*reference || !out || !*out) { return 77; }
     try {
-        pair(file, reference, out);
+        const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_LOSSLESS");
+        check(!mode || std::string_view(mode) == "1", "lossless comparison flag must be 1 or unset");
+        pair(file, reference, out, mode != nullptr);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

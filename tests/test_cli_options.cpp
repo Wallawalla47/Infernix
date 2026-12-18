@@ -96,6 +96,10 @@ int run_tests() {
                           infernix::Mistral5Weights::Exact &&
                           rejects([] { (void)parse({"infernix", "model.infernix", "--prompt", "hi", "--weights", "bad"}); }),
                       "Mistral 5 weight selection");
+    failures += check(parse({"infernix", "model.infernix", "--prompt", "hello", "--lossless"}).weights ==
+                          infernix::Mistral5Weights::Automatic &&
+                      parse({"infernix", "model.infernix", "--prompt", "hello", "--weights", "default"}).weights ==
+                          infernix::Mistral5Weights::Default, "omitted versus explicit Mistral weights");
     const auto gated = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "mtp",
                               "--draft-tokens", "3", "--spec-min-p", "0.7"});
     failures += check(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == 0.7F,

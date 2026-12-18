@@ -115,7 +115,7 @@ void artifact_case(const artifact::Reader& reader, DeviceContext& device, m::Wei
     const auto& part = b.router.binding.parts.front();
     reader.read_into(reader.directory().tensor(part.object).offset + 2 * part.begin,
                      std::as_writable_bytes(std::span(router)));
-    check(t::from_device<Word>(p.router.data, H * E) == router, "router rows changed");
+    check(t::from_device<Word>(p.router.qdata, H * E) == router, "router rows changed");
     const auto bias = t::from_device<float>(p.bias.data, E);
     const auto norm = t::from_device<Word>(p.norm.data, D);
     const Matrix down(p.down), up(p.up);

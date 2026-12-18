@@ -25,6 +25,11 @@ ScoreResult run(EngineOptions options) {
                 static_cast<unsigned long long>(plan.vram.workspace_bytes.value()));
     check(plan.fits && plan.architecture == "MistralLarge5ForCausalLM", "Mistral plan");
     Engine engine(options);
+    if (options.lossless) {
+        check(engine.options().mistral5_weights == Mistral5Weights::Exact &&
+              engine.load_summary().prefill_signature == "mistral5-lossless" &&
+              engine.load_summary().weights_converted_at_load->matrices == 0, "lossless weights and arithmetic");
+    }
     constexpr int vocab = 262144;
     const auto meta = engine.model_metadata();
     const auto mem = engine.memory_summary();
@@ -45,6 +50,13 @@ ScoreResult run(EngineOptions options) {
         query.candidates.push_back(ids[i]);
         query.candidates.push_back(10000);
     }
+    if (options.lossless) {
+        bool rejected = false;
+        try { (void)engine.score_tokens(ids, 2, query); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "lossless exposed prompt_hidden_states");
+        query.prompt_hidden_states = false;
+    }
     auto bad = query;
     bad.candidates.back() = vocab;
     bool refused = false;
@@ -52,7 +64,8 @@ ScoreResult run(EngineOptions options) {
     catch (const std::invalid_argument&) { refused = true; }
     check(refused, "accepted bad candidate");
     const auto result = engine.score_tokens(ids, 2, query);
-    check(result.hidden_state_layers == 40 && result.hidden_states.size() == 40 * 3072 &&
+    check(result.hidden_state_layers == (options.lossless ? 0 : 40) &&
+          result.hidden_states.size() == (options.lossless ? 0 : 40 * 3072) &&
           result.logits.size() == 4 * vocab, "result shape");
     check(std::all_of(result.hidden_states.begin(), result.hidden_states.end(),
                       [](float v) { return std::isfinite(v); }), "invalid hidden state");
@@ -125,6 +138,53 @@ int main() {
         options.mistral5_weights = Mistral5Weights::Default;
         options.prefill_chunk = 32;
         (void)run(options);
+        options.lossless = true;
+        options.fast_paths = false;
+        const auto reject = [](const EngineOptions& o) {
+            try { (void)Engine::plan(o); }
+            catch (const std::invalid_argument&) { return; }
+            throw std::runtime_error("incompatible lossless options accepted");
+        };
+        options.mistral5_weights = Mistral5Weights::Automatic;
+        reject(options); // FP8 KV
+        options.kv_cache = KvCacheStorage::BFloat16;
+        options.mistral5_weights = Mistral5Weights::Default;
+        reject(options);
+        options.mistral5_weights = Mistral5Weights::Served;
+        reject(options);
+        options.mistral5_weights = Mistral5Weights::Automatic;
+        options.prefill_chunk = 5;
+        const auto exact = run(options);
+        options.mistral5_weights = Mistral5Weights::Exact;
+        options.prefill_chunk = 2;
+        const auto split = run(options);
+        check(exact.logits == split.logits && exact.top_ids == split.top_ids &&
+              exact.logprobs == split.logprobs, "lossless chunk dependence");
+        options.purpose = EnginePurpose::Generation;
+        options.speculative.backend = SpeculativeBackend::Mtp;
+        reject(options);
+        options.speculative = {};
+        options.kv_capacity = KvCapacityPolicy::automatic();
+        options.max_concurrency = 1;
+        options.context_cache.enabled = false;
+        options.use_cuda_graph = false;
+        Engine engine(options);
+        const auto ids = engine.tokenize_text("A short test of causal scoring. Continue here.");
+        const std::vector<TokenId> prefix(ids.begin(), ids.begin() + 2);
+        RequestOptions request;
+        request.execution.sampling.temperature = 0.0F;
+        request.execution.requested_output_tokens = 4;
+        request.execution.constraint.capture_logits = true;
+        request.stop.include_model_defaults = false;
+        request.output.raw = true;
+        for (int i = 2; i < 6; ++i) { request.execution.constraint.steps.push_back({ids[i]}); }
+        const auto result = engine.generate(engine.prepare_tokens(prefix), request);
+        std::vector<float> captured;
+        for (const auto& step : result.constrained_draws) {
+            captured.insert(captured.end(), step.logits.begin(), step.logits.end());
+        }
+        check(captured == exact.logits, "lossless forced decode differs from public scoring");
+        std::puts("PASS lossless full scoring, split and forced generation");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

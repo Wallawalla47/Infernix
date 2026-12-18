@@ -41,10 +41,10 @@ LatentOperands latent_operands(const LatentBinding& b, const artifact::Materiali
     if (b.router.residency == Residency::Values) {
         const auto object = b.router.binding.parts.front().object;
         const auto& parent = converted.prefixes.at(object.index);
-        p.router = weight_tensor({b.router.shape, {{&parent, 0, parent.geometry.elements}}}, {3072, 512});
+        p.router = native_weight({b.router.shape, {{&parent, 0, parent.geometry.elements}}});
         p.down = projection_weight(object, backing, converted);
     } else {
-        p.router = weight_tensor(artifact::bind_view(b.router, backing), {3072, 512});
+        p.router = native_weight(artifact::bind_view(b.router, backing));
         p.down = native_weight(artifact::bind_view(b.down, backing));
     }
     p.norm = weight_tensor(artifact::bind_view(b.norm, backing), {768});

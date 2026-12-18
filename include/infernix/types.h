@@ -426,8 +426,9 @@ enum class EnginePurpose : std::uint8_t {
 };
 
 // Mistral 5 trunk weight representation. Exact refers to the stored
-// weights and does not select correctly rounded execution.
-enum class Mistral5Weights : std::uint8_t { Default, Served, Exact };
+// weights and does not select correctly rounded execution. Automatic
+// resolves to Exact for lossless and Default for ordinary execution.
+enum class Mistral5Weights : std::uint8_t { Default, Served, Exact, Automatic };
 
 enum class KvCapacityMode : std::uint8_t {
     Explicit,
@@ -933,7 +934,8 @@ struct EngineOptions {
     // exact sum correctly rounded to it), no fast path.
     // CausalScoring scores each window in one pass (prefill_chunk covering max_context); Generation
     // (Qwen3.5/3.6/3.8 and Qwen3.8-Flash-Next) takes text requests with bf16 KV (V stored as BF16) and
-    // no speculation.
+    // no speculation. Mistral 5 accepts split text windows and plain generation with
+    // exact weights, BF16 K and V and FP32 logits.
     bool lossless                      = false;
     // The design reference (--reference; docs/maintainer/lossless-route.md §3b), the quality gate's second
     // reference: the lossless route (it requires `lossless`) with the configuration's declared lossy steps
@@ -1000,7 +1002,7 @@ struct EngineOptions {
     // Every route stays column- and request-invariant. Other artifacts, the reproducible route and the lossless route
     // refuse it.
     bool q8_weights                    = false;
-    Mistral5Weights mistral5_weights   = Mistral5Weights::Default;
+    Mistral5Weights mistral5_weights   = Mistral5Weights::Automatic;
     // Qwen3.5-family artifacts (--embedding-host): keep the token embedding in pinned host memory and
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.

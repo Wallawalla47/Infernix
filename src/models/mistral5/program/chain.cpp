@@ -74,7 +74,7 @@ PendingBatch Program::speculate(SequenceHandle s, int drafts, runtime::TokenMask
         auto hidden = next.slice(1, i % 2, 1);
         draft_forward(*model_.draft, embedding, previous, *state_.draft, draft_call(start - 1 + i, 1),
                       model_.expert_activation, hidden, main_, stream);
-        vocabulary_logits(model_.head, hidden, proposal, stream);
+        vocabulary_logits(model_, hidden, proposal, main_, stream);
         auto token = ids.slice(0, i + 1, 1);
         ops::argmax(proposal, token, vocab, stream);
         previous = hidden;

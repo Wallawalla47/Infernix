@@ -35,8 +35,14 @@ Generation uses spare VRAM after KV allocation for a process-local cache
 of routed experts. Each GPU frame holds one 3,342,336-byte MXFP4 record.
 The engine fixes the frame budget at startup, retains all experts in
 pinned RAM and stages misses from there. Scoring uses staging alone.
-There is no prefix reuse or saved expert state. Vision, adapters, lossless
-and reference execution remain unavailable.
+There is no prefix reuse or saved expert state. Vision, adapters and
+reference execution remain unavailable.
+
+For arithmetic checks the experimental text route accepts
+`--lossless --kv-dtype bf16 --spec off`. It uses the stored weights
+and BF16 for both keys and values. Omit `--weights` or select
+`--weights exact`. Explicit `default` and `served` are rejected.
+See [the operation definitions and qualification status](maintainer/lossless-route.md#2c-mistral-5-nano-operations-mistrallarge5forcausallm-draft-2026-12-18).
 
 For the bundled MTP component, try `--spec mtp --draft-tokens 3` with
 one lane and BF16, INT8 or FP8 KV. The experimental chain supports

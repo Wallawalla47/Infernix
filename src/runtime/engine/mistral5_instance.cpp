@@ -27,7 +27,15 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
     }
-    if (o.lossless || o.reference || o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
+    if (o.mistral5_weights == Mistral5Weights::Automatic) {
+        o.mistral5_weights = o.lossless ? Mistral5Weights::Exact : Mistral5Weights::Default;
+    }
+    if (o.lossless && (o.mistral5_weights != Mistral5Weights::Exact ||
+                       o.kv_cache != KvCacheStorage::BFloat16 || mtp || o.expert_a16_activations)) {
+        throw std::invalid_argument("Mistral 5 --lossless requires exact weights, bf16 KV, "
+                                    "no activation override and no speculation");
+    }
+    if (o.reference || o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
         o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
         !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
@@ -113,7 +121,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
-    auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp);
+    auto plan = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp, o.lossless);
     plan.direct.host_reserve_bytes = o.ram_free_bytes;
     const auto weights = plan.device_bytes();
     WeightConversionSummary conversion;
@@ -251,7 +259,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
                            o.speculative.draft_tokens, static_cast<int>(bank.size()), bank.data(),
                            plan.draft_weight_bytes / 1073741824.0);
     }
-    summary.prefill_signature = "mistral5-a16";
+    summary.prefill_signature = o.lossless ? "mistral5-lossless" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
     summary.fast_paths_disabled = true;
     summary.request_invariant = true;
@@ -259,8 +267,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
-                       "%.2f GiB pinned (MXFP4 experts and embedding), A16, FP32 logits",
-                       set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0);
+                       "%.2f GiB pinned (MXFP4 experts and embedding), %s, FP32 logits",
+                       set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0,
+                       o.lossless ? "lossless, BF16 K and V" : "A16");
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {
         upload += reader.geometry(item.object).bytes + (item.scales.empty() ? 0 : item.geometry.elements / 16);

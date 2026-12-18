@@ -44,7 +44,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     }
     const int columns = plan.columns();
     plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
-                                           plan.drafts ? physical_pages : 0, options.kv_cache});
+                                           plan.drafts ? physical_pages : 0, options.kv_cache, trunk.lossless});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
@@ -245,7 +245,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 const int columns = std::min(kTile, start + width - at);
                 const std::size_t offset = at - begin;
                 auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
-                vocabulary_logits(model_.head, hidden.slice(1, at - start, columns), logits, stream);
+                vocabulary_logits(model_, hidden.slice(1, at - start, columns), logits, main_, stream);
                 ops::flag_invalid_logit_columns(logits, vocab, invalid, stream);
                 auto targets = token_ids.slice(0, at + 1, columns).view({1, columns});
                 auto values = plan_.logprobs.bind(backing_).slice(1, 0, columns);

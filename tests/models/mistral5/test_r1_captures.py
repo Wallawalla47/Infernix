@@ -132,6 +132,7 @@ class TestCaptureChecks(unittest.TestCase):
         self.assertTrue(result["blocks_vs_prefill"][1][2]["repeat_vs_prefill"]["exceeded"])
         for change in (dict(positions=[0, 1, 3]), dict(prompt=[0, 2, 3]), dict(generated=[1, 3]),
                        dict(native_wide_reads=True), dict(route="default"), dict(slice_manifest={}),
+                       dict(route="exact-lossless-bf16kv"),
                        dict(decode_equals_scoring=False)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 pair(**change)
@@ -142,6 +143,7 @@ class TestCaptureChecks(unittest.TestCase):
         result = pair(route="exact-a16-bf16kv")
         self.assertEqual(result["reference"], "R1-EB")
         self.assertTrue(result["diagnostic_only"])
+        self.assertEqual(pair(route="exact-lossless-bf16kv")["reference"], "R1-EB")
 
 
 if __name__ == "__main__":

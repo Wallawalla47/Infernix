@@ -129,7 +129,7 @@ void test(const char* path) {
         const auto warm = engine.runtime_stats().expert_cache;
         check(again.generated_token_ids == generated && again.readout && again.readout->top_logprob == readout,
               "cached experts changed the greedy output or prompt readout");
-        check(cold && warm && cold->frames && cold->promotions && warm->hits > cold->hits &&
+        check(cold && warm && cold->frames && cold->promotions && cold->landed && warm->hits > cold->hits &&
               warm->hits < warm->routed && warm->routed == 2 * cold->routed, "missing frame hits or misses");
         auto capture = request;
         for (const auto token : generated) { capture.execution.constraint.steps.push_back({token}); }
@@ -138,12 +138,12 @@ void test(const char* path) {
         for (const auto& draw : replay.constrained_draws) {
             cached_logits.insert(cached_logits.end(), draw.logits.begin(), draw.logits.end());
         }
-        std::printf("frames %u, first %llu/%llu hits, repeat %llu/%llu, promotions %llu\n",
+        std::printf("frames %u, first %llu/%llu hits, repeat %llu/%llu, promotions %llu, landed %llu\n",
                     warm->frames, static_cast<unsigned long long>(cold->hits),
                     static_cast<unsigned long long>(cold->routed),
                     static_cast<unsigned long long>(warm->hits - cold->hits),
                     static_cast<unsigned long long>(warm->routed - cold->routed),
-                    static_cast<unsigned long long>(warm->promotions));
+                    static_cast<unsigned long long>(warm->promotions), static_cast<unsigned long long>(warm->landed));
         auto a = engine.submit(engine.prepare_tokens(other), request);
         auto b = engine.submit(engine.prepare_tokens(prompt), request);
         const auto sibling = a.wait();

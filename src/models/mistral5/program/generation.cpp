@@ -87,7 +87,9 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     if (cache_) {
-        cache_->before_round(stream);
+        // Only single-pass calls can land. Larger batches reuse the
+        // same staging slots over multiple passes.
+        cache_->before_round(stream, !model_.lossless && decode && n * 10 <= plan_.staging_slots);
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();
     }
@@ -107,7 +109,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     if (head) {
         const int scores = verify ? n : batch;
         auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
-        vocabulary_logits(model_.head, hidden.slice(1, n - scores, scores), logits, stream);
+        vocabulary_logits(model_, hidden.slice(1, n - scores, scores), logits, main_, stream);
     }
     if (plan_.drafts && !verify) { record_history(pos[0], width); }
     if (cache_) {

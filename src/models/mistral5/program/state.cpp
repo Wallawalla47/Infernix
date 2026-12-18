@@ -8,12 +8,15 @@ namespace infernix::models::mistral5 {
 namespace {
 
 DeviceKVPagePoolLayout pool(LayoutBuilder& builder, std::uint32_t pages, std::uint32_t layers,
-                            std::optional<KvCacheStorage> storage) {
+                            std::optional<KvCacheStorage> storage, bool lossless = false) {
     DeviceKVPagePoolSpec spec;
     spec.page_group_count = pages;
     auto& planes = spec.geometry.planes;
     for (std::uint32_t i = 0; i < layers; ++i) {
-        if (storage) {
+        if (lossless) {
+            planes.push_back({DType::BF16, 256, 1});
+            planes.push_back({DType::BF16, 256, 1});
+        } else if (storage) {
             const auto layout = paged_kv_storage_layout(*storage, 256);
             for (const auto& p : {layout.key, layout.value}) {
                 planes.push_back({p.data_dtype, p.data_leading_extent, 1});
@@ -53,6 +56,9 @@ SparseMqaCache cache(const DeviceKVPagePoolLayout& layout, std::size_t& cursor, 
 } // namespace
 
 StateLayout plan_state(const TextConfig& config, StateSpec spec) {
+    if (spec.lossless && (spec.storage != KvCacheStorage::BFloat16 || spec.draft_pages)) {
+        throw std::invalid_argument("lossless Mistral 5 state requires BF16 pages without drafts");
+    }
     if (spec.slots < 1 || spec.rows < 1 || !spec.main_pages || !config.blocks_of(Mixer::SparseMqa)) {
         throw std::invalid_argument("invalid Mistral 5 state geometry");
     }
@@ -62,7 +68,7 @@ StateLayout plan_state(const TextConfig& config, StateSpec spec) {
     layout.recurrent = plan_linear_attention_state_pool(
         b, {config.blocks_of(Mixer::Gdp), 16896, 3, 24, 64, 128, spec.slots});
     const auto layers = config.blocks_of(Mixer::SparseMqa);
-    layout.main = pool(b, spec.main_pages, layers, spec.storage);
+    layout.main = pool(b, spec.main_pages, layers, spec.storage, spec.lossless);
     if (spec.draft_pages) { layout.draft = pool(b, spec.draft_pages, 1, KvCacheStorage::BFloat16); }
     if (spec.storage && kv_storage_has_exact_window(*spec.storage)) {
         const auto plane = [&](DType type, int extent) {

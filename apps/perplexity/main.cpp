@@ -82,7 +82,7 @@ struct Options {
     bool expert_a16_activations         = false;
     bool a8_activations                 = false; // EngineOptions::a8_activations
     bool q8_weights                     = false; // EngineOptions::q8_weights
-    infernix::Mistral5Weights weights    = infernix::Mistral5Weights::Default;
+    infernix::Mistral5Weights weights    = infernix::Mistral5Weights::Automatic;
     bool fast_paths                     = true;
     std::vector<infernix::FastPath> fast_path_candidates;
     std::vector<infernix::FastPath> fast_path_exclusions;
@@ -113,10 +113,10 @@ std::string usage_text() {
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
            "       [--ablate FILE] (an ablation sidecar applied at runtime, except on Mistral 5: its\n"
            "        .safetensors file)\n"
-           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next and Inkling 2: the quality\n"
+           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Mistral 5 and Inkling 2: the quality\n"
            "        reference's route, every operation of the model correctly rounded; no fast path,\n"
-           "        one pass per window: give --prefill-chunk the context (Inkling 2 always scores a\n"
-           "        window in one pass); logits as --logits-dtype)\n"
+           "        use --prefill-chunk equal to the context for Qwen. Inkling 2 always scores a\n"
+           "        window in one pass. Mistral 5 allows split text windows with BF16 KV and FP32 logits)\n"
            "       [--reference] (the design reference: --lossless with the configuration's declared\n"
            "        steps applied exactly, the activation quantization its artifact permits and\n"
            "        the --kv-dtype's codec; implies --lossless)\n"
@@ -128,7 +128,7 @@ std::string usage_text() {
            "        Qwen4-35B-A3B's NVFP4 prompt experts, three A4 terms by default)\n"
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
-           "       [--weights default|served|exact] (Mistral 5 trunk weights)\n"
+           "       [--weights default|served|exact] (Mistral 5, --lossless selects and requires exact)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--reproducible] (score the reproducible route; by default the qualified fast\n"
@@ -805,8 +805,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
           {"q8_weights", engine.options().q8_weights}, // resolved: --a8-activations implies it (Inkling 2)
           {"q8_weights_requested", options.q8_weights},
-          {"weights", options.weights == infernix::Mistral5Weights::Exact ? "exact" :
-                      options.weights == infernix::Mistral5Weights::Served ? "served" : "default"},
+          {"weights", load.weights_converted_at_load ? load.weights_converted_at_load->weight_set : "default"},
           // The loop evaluation settings (they change the score): the Engine's resolved values.
           {"loop_passes", engine.options().loop_passes},
           {"loop_default_passes", engine.options().loop_default_passes},

@@ -442,6 +442,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             Dense8, whose default route takes it; --a16-activations\n"
            "                             keeps its 16-bit-class routes)\n"
            "  --weights SET              Mistral 5 trunk: default (8-bit), served or exact\n"
+           "                             (--lossless requires exact and selects it if omitted)\n"
            "  --q8-weights               8-bit weights where they measured faster: Inkling 2's\n"
            "                             attention input and output projections and head become\n"
            "                             int8 with an FP16 scale per 32 values at load\n"

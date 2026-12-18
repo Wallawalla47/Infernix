@@ -249,9 +249,33 @@ logits themselves do not. `SCORING` in `tools/quality/certify.py` is 3 since thi
 
 ## 2c. Mistral 5 Nano operations (`MistralLarge5ForCausalLM`; draft, 2026-12-18)
 
-The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), read with §2a's rules. Only the Gated
-DeltaProduct mixer's operations are defined so far ([Mistral 5 design §9.1](mistral5_nano-design.md#91-gdp-chunked-prefill-d7));
-the rest of the model follows as its kernels land.
+The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), read with §2a's rules.
+The experimental text route uses stored BF16 weights and the checkpoint's MXFP4 expert codes and scales.
+Qualification is in progress. See [the operation evidence](mistral5_nano-design.md#911-lossless-and-reproducible-counterparts-every-op)
+and [the R1 comparisons](mistral5_nano-design.md#144-model-level-quality). The full-model quality gate remains open.
+No vision, drafting, noise injection or activation override on this route.
+
+- **Matrices.** Decode weights exactly, sum products exactly and round to BF16, except the router and the
+  vocabulary head which return FP32. In an MXFP4 expert unit each signed E2M1 code has the group's
+  power-of-two UE8M0 scale. The lossless path uses all BF16 input bits.
+- **Sparse attention.** Affine query and key LayerNorm use an exact mean rounded to FP32, FP32 centering
+  and squaring, exact mean square rounded to FP32, then FP32 epsilon addition, reciprocal square root,
+  normalization, gain and bias. Round the output to BF16. Keep the per-token E4M3 indexer on every route.
+  Each head's complete FP8 dot rounds to FP32 before ReLU. Multiply by the signed query factor in FP32,
+  round the exact sum of four products to FP32 and multiply by the key scale in FP32. Select up to
+  2,048 visible keys with lower logical position winning ties. Use §2 attention with scale 1/16,
+  BF16 K and V, and only the selected positions.
+- **Feed-forward.** Compute `c = fp32(16 fp32(tanh(fp32(x / 16))))`. Shared and dense layers
+  square the positive part of c in FP32, then cast to BF16. The routed experts cast c to BF16
+  before squaring. Routing uses correctly rounded FP32 sigmoid and adds bias only for selection.
+  Take ten experts, ties to lower ID. Divide each unbiased probability by their exact sum rounded
+  to FP32, then apply the scale, both in FP32.
+- **Latent output.** Round each weighted product to FP32, sum exactly, round to FP32 then BF16.
+  RMS normalization rounds the exact mean square to FP32, adds FP32 epsilon and takes FP32 reciprocal
+  square root. Multiply in FP32, round to BF16, then apply the BF16 gain in BF16.
+- **Wide residual.** Retain three BF16 streams. The routed and shared branches meet in BF16.
+  Round retention in BF16 before the scaled update. Round each exact three-stream read to BF16,
+  then use the same normalization boundary as the latent output.
 
 **Gated DeltaProduct** (24 heads, d_k 128, d_v 64, three Householder steps a token; the reference runs FLA's gated delta
 rule over the expanded steps, q zero but on a token's last step and g zero but on its first):

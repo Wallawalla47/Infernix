@@ -20,6 +20,7 @@ struct LayerBinding {
 };
 
 struct TrunkPlan {
+    bool lossless = false;
     TextConfig config;
     artifact::MaterializationPlan direct;
     LoadMatrixPlan converted;
@@ -46,6 +47,7 @@ struct LayerParameters {
 // Native operands borrow only from this instance's model allocations.
 // No Program state or residency tables are shared between executions.
 struct TextTrunk {
+    bool lossless = false;
     TextConfig config;
     artifact::MaterializedArtifact backing;
     LoadedMatrices converted;
@@ -60,7 +62,8 @@ struct TextTrunk {
     const std::uint16_t* expert_activation = nullptr;
 };
 
-[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false);
+[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false,
+                                   bool lossless = false);
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

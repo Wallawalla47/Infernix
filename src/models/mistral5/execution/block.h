@@ -16,7 +16,8 @@ struct BlockReads {
 
 [[nodiscard]] BlockReads block_reads(const WideBlock& block, Tensor main, Tensor shortcut = {});
 
-void expand_streams(const Tensor& embeddings, Tensor& streams, const BlockReads& first, cudaStream_t stream);
+void expand_streams(const Tensor& embeddings, Tensor& streams, const BlockReads& first, cudaStream_t stream,
+                    bool lossless = false);
 
 [[nodiscard]] std::size_t finish_block_workspace_bytes(const FfnOperands* ffn, int max_columns);
 
@@ -26,6 +27,7 @@ void expand_streams(const Tensor& embeddings, Tensor& streams, const BlockReads&
 // The next outputs may reuse earlier read buffers.
 void finish_block(const WideBlock& block, const FfnOperands* ffn, Tensor& streams,
                   const Tensor& mixer, const Tensor* routed, const BlockReads& next,
-                  WorkspaceArena& work, cudaStream_t stream, const CudaCompletionEvent* ready = nullptr);
+                  WorkspaceArena& work, cudaStream_t stream, const CudaCompletionEvent* ready = nullptr,
+                  bool lossless = false);
 
 } // namespace infernix::models::mistral5

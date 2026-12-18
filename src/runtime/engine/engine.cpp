@@ -136,6 +136,9 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
         architecture = models::Architecture::Mistral5;
         return runtime::normalize_mistral5_options(std::move(engine_options));
     }
+    if (engine_options.mistral5_weights == Mistral5Weights::Automatic) {
+        engine_options.mistral5_weights = Mistral5Weights::Default;
+    }
     if (engine_options.mistral5_weights != Mistral5Weights::Default) {
         throw std::invalid_argument("--weights served and exact require Mistral 5");
     }

@@ -14,11 +14,14 @@ scales for MXFP8 and converts eligible unscaled matrices and the head to Q8.
 uses the stored BF16 matrices. All three keep the routed MXFP4 experts and
 embedding in pinned host memory (49.53 GB for Nano, plus staging and the RAM
 reserve). They use 16-bit activations and FP32 logits. Exact selects stored
-weights only. Lossless and reference arithmetic are unavailable on this route.
+weights only. For experimental lossless text scoring use
+`--lossless --kv-dtype bf16` with `--weights exact` or omit the
+weight selection. This also preserves BF16 values in the KV cache.
+The separate `--reference` arithmetic remains unavailable.
 The report's `weights` field records the selection. The offline Engine
 accepts one text window at a time, with a maximum prefill chunk of 4,096
 and a default of 128 or the context length if smaller. It uses the full
-vocabulary and does not need a proposal head. With `prompt_hidden_states`
+vocabulary and does not need a proposal head. Outside lossless mode, with `prompt_hidden_states`
 the C++ scoring API returns each block's next normalized mixer input,
 using the normalized readout for the last block.
 

@@ -6,10 +6,12 @@
 namespace infernix::models::mistral5 {
 
 struct LatentOperands {
-    Tensor router, bias, norm;
+    Weight router;
+    Tensor bias, norm;
     Weight down, up;
     float scale;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    bool lossless = false;
 };
 
 // One workspace, reused across dispatch. Caller owns the routing buffers,

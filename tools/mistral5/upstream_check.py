@@ -1,4 +1,4 @@
-"""Compare an A16 Infernix trace with a fixed Mistral 5 R1-SB or R1-EB capture on CPU.
+"""Compare an Infernix trace with a fixed Mistral 5 R1-SB or R1-EB capture on CPU.
 
 The public Engine test already checked the tapped pass and forced decoding
 against public scoring. This comparison is diagnostic. The two engines use
@@ -55,7 +55,9 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
     layout = manifest["layout"]
     if (manifest != engine["slice_manifest"] or layout not in ("served", "exact") or
             manifest["vocab"] != vocab or report["fork_commit"] != FORK or
-            report["kv_cache_dtype"] != "bfloat16" or engine["route"] != f"{layout}-a16-bf16kv"):
+            report["kv_cache_dtype"] != "bfloat16" or
+            (engine["route"] != f"{layout}-a16-bf16kv" and
+             not (layout == "exact" and engine["route"] == "exact-lossless-bf16kv"))):
         raise ValueError("reference identity, slice or arithmetic mismatch")
     native = report["native_wide_reads"]
     if native != engine["native_wide_reads"] or native != (report["native_gate_checks"] > 0):

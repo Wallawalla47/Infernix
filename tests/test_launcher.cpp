@@ -476,9 +476,13 @@ void test_library() {
             check(flag_value(defaults, "--spec") == "off" && flag_value(defaults, "--kv-capacity") == "auto" &&
                   flag_value(defaults, "--max-context") == "8192" && !supports_context_auto(nano) &&
                   supports_option(serve_table(), nano, "--weights"), "Nano plain defaults");
-            Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights", "--lossless"};
+            Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights"};
             (void)strip_unsupported_options(serve_table(), saved, nano);
             check(saved == Args{"--weights", "served", "--spec", "mtp"}, "Nano MTP available, no vision");
+            Args exact = {"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16", "--vision"};
+            (void)strip_unsupported_options(serve_table(), exact, nano);
+            check(exact == Args{"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16"},
+                  "Nano lossless text options retained");
         }
     }
     ParsedEntry parsed = parse_artifact_directory(entry, id, flash_next_directory(), 4096);

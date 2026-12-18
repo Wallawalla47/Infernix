@@ -43,7 +43,8 @@ struct TrunkCall {
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
                                                     KvCacheStorage storage);
 
-void vocabulary_logits(const Weight& head, const Tensor& hidden, Tensor& logits, cudaStream_t stream);
+void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
+                       WorkspaceArena& work, cudaStream_t stream);
 
 // Unpadded single-sequence or compact decode. States are prospective:
 // commit lengths and publish destination slots only after success.

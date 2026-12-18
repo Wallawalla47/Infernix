@@ -15,8 +15,10 @@ BlockReads block_reads(const WideBlock& block, Tensor main, Tensor shortcut) {
     return reads;
 }
 
-void expand_streams(const Tensor& embeddings, Tensor& streams, const BlockReads& first, cudaStream_t stream) {
-    ops::wide_residual_expand(embeddings, streams, first.main, first.shortcut ? &*first.shortcut : nullptr, stream);
+void expand_streams(const Tensor& embeddings, Tensor& streams, const BlockReads& first, cudaStream_t stream,
+                    bool lossless) {
+    const auto expand = lossless ? ops::lossless_wide_residual_expand : ops::wide_residual_expand;
+    expand(embeddings, streams, first.main, first.shortcut ? &*first.shortcut : nullptr, stream);
 }
 
 std::size_t finish_block_workspace_bytes(const FfnOperands* ffn, int max_columns) {
@@ -30,25 +32,24 @@ std::size_t finish_block_workspace_bytes(const FfnOperands* ffn, int max_columns
 
 void finish_block(const WideBlock& block, const FfnOperands* branch, Tensor& streams,
                   const Tensor& mixer, const Tensor* routed, const BlockReads& next,
-                  WorkspaceArena& work, cudaStream_t stream, const CudaCompletionEvent* ready) {
+                  WorkspaceArena& work, cudaStream_t stream, const CudaCompletionEvent* ready, bool lossless) {
     if (block.ffn.has_value() != (branch != nullptr) || block.shortcut.has_value() != (routed != nullptr) ||
         (routed && !branch) || bool(routed) != bool(ready)) {
         throw std::invalid_argument("Mistral 5 residual branch mismatch");
     }
     const auto* second = next.shortcut ? &*next.shortcut : nullptr;
+    const auto boundary = lossless ? ops::lossless_wide_residual_boundary : ops::wide_residual_boundary;
     if (!branch) {
-        ops::wide_residual_boundary(streams, block.attention.write, mixer, nullptr, next.main, second, stream);
+        boundary(streams, block.attention.write, mixer, nullptr, next.main, second, stream);
         return;
     }
     auto frame = work.scope();
     Tensor x = work.alloc(DType::BF16, {3072, mixer.ne[1]});
     Tensor update = work.alloc(DType::BF16, {3072, mixer.ne[1]});
-    ops::wide_residual_boundary(streams, block.attention.write, mixer, nullptr, block.ffn->read.into(x),
-                                nullptr, stream);
+    boundary(streams, block.attention.write, mixer, nullptr, block.ffn->read.into(x), nullptr, stream);
     ffn(*branch, x, update, work, stream);
     if (ready) { ready->wait(stream); }
-    ops::wide_residual_boundary(streams, block.ffn->write, routed ? *routed : update, routed ? &update : nullptr,
-                                next.main, second, stream);
+    boundary(streams, block.ffn->write, routed ? *routed : update, routed ? &update : nullptr, next.main, second, stream);
 }
 
 } // namespace infernix::models::mistral5

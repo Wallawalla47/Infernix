@@ -91,7 +91,13 @@ The test selects exact weights from the capture layout. The reader
 hashes the served tensors after omitting only the scale entries and
 checks that the result equals the fork's scale-stripped checkpoint.
 
-Both diagnostics use A16 activations in Infernix. For R1-SB the fork
+For the lossless comparison set `INFERNIX_TEST_MISTRAL5_LOSSLESS=1`
+for the Engine test with R1-EB, keeping a separate trace directory.
+Unset it for A16. The fork's ordinary BF16 arithmetic can differ from
+correctly rounded operations. This comparison alone cannot establish
+correct rounding.
+
+The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify
 the design reference, the lossless route or full-model quality.

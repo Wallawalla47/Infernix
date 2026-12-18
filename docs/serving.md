@@ -11,6 +11,9 @@ For [Mistral 5 Nano text generation](cli.md#mistral-5-nano-text-generation),
 use `--spec off --kv-capacity auto` and choose `--weights default|served|exact`.
 With a bundled MTP component, `--max-concurrency 1 --spec mtp --draft-tokens 3`
 selects experimental chain verification with BF16, INT8 or FP8 KV.
+For lossless text checks, use `--lossless --spec off --kv-dtype bf16`
+and leave the weight selection unset or specify `--weights exact`.
+This experimental route uses more workspace for exact reductions.
 The plain route shares a pool of 64-token pages across all lanes. Automatic
 capacity fits up to one full context per lane. An explicit pool must fit
 at least one full context and cannot exceed that same maximum. At admission

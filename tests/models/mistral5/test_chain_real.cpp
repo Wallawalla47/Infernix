@@ -173,6 +173,9 @@ void test(const char* path) {
         const auto stats = engine.runtime_stats();
         check(stats.memory.device.mtp_kv && !stats.device_main_kv_occupied_pages &&
               stats.speculative_accepted_tokens >= accepted, "chain resource and acceptance counters");
+        if (depth == 1) {
+            check(stats.expert_cache && stats.expert_cache->landed > 0, "no verification records landed");
+        }
     }
     std::puts("PASS greedy and sampled MTP, termination, frontier and fault recovery");
 }

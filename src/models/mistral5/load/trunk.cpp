@@ -35,9 +35,14 @@ std::size_t TrunkPlan::device_bytes() const {
     return direct.device_capacity_bytes + converted.bytes + constant_bytes();
 }
 
-TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft) {
+TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, bool lossless) {
+    if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
+    if (lossless && (set != WeightSet::Exact || draft)) {
+        throw std::invalid_argument("lossless Mistral 5 needs stored weights without a drafter");
+    }
     artifact::Binder binder(reader);
     TrunkPlan plan;
+    plan.lossless = lossless;
     auto& cfg = plan.config;
     cfg = parse_text_config(reader.directory().components.at("text").config);
     if (cfg.hidden != 3072 || cfg.blocks.empty() || cfg.dense_intermediate != 12288 ||
@@ -96,6 +101,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     if (plan.direct.source != &reader) { throw std::invalid_argument("trunk plan belongs to a different reader"); }
     if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }
     TextTrunk trunk;
+    trunk.lossless = plan.lossless;
     trunk.config = std::move(plan.config);
     trunk.draft_weight_bytes = plan.draft_weight_bytes;
     trunk.backing = device ? artifact::materialize(reader, std::move(plan.direct), *device)
@@ -131,9 +137,14 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
         } else {
             layer.mixer = sparse_mqa_operands(std::get<SparseMqaBinding>(binding.mixer), trunk.backing, trunk.converted);
         }
-        if (binding.ffn) { layer.ffn = ffn_operands(*binding.ffn, trunk.backing, trunk.converted); }
+        std::visit([&](auto& p) { p.lossless = trunk.lossless; }, layer.mixer);
+        if (binding.ffn) {
+            layer.ffn = ffn_operands(*binding.ffn, trunk.backing, trunk.converted);
+            layer.ffn->lossless = trunk.lossless;
+        }
         if (binding.latent) {
             layer.latent = latent_operands(*binding.latent, trunk.backing, trunk.converted);
+            layer.latent->lossless = trunk.lossless;
             layer.bank = expert_bank_planes(trunk.backing.pinned_parent(*binding.bank));
         }
     }

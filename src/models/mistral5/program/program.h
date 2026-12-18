@@ -122,6 +122,13 @@ private:
     DeviceSpan backing_;
     WorkspaceArena main_, expert_;
     CudaCompletionEvent ready_, done_;
+    // One staging stream, joined by the routed stream in every layer.
+    // The event pair is reused only after both waits have been issued.
+    struct ExpertFork {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t events[2]{};
+        ~ExpertFork();
+    } fork_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
     GdnReplayRecords records_;

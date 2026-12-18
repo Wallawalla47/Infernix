@@ -4,6 +4,7 @@
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/projection_fp32.h"
 #include "models/mistral5/execution/block.h"
+#include "models/mistral5/execution/projection.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -24,6 +25,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
     auto p = *layer.latent;
     p.policy = kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
+    const auto arithmetic = p.lossless ? moe::WideA16::kLossless : moe::WideA16::kExact;
     auto frame = work.scope();
     ops::MoeRouting routing{work.alloc(DType::I32, {kTop, n}), work.alloc(DType::FP32, {kTop, n}),
                             work.alloc(DType::FP32, {n}), {}};
@@ -39,7 +41,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
         }
         const auto dispatch = work.alloc_bytes(ops::moe_dispatch_bytes(kExperts, entries));
         const auto scratch = work.alloc_bytes(ops::moe_experts_workspace_bytes(
-            moe::kMistral5Shape, jobs, entries, n, moe::ExpertActivation::kA16, moe::WideA16::kExact));
+            moe::kMistral5Shape, jobs, entries, n, moe::ExpertActivation::kA16, arithmetic));
         if constexpr (run) {
             auto batch = ops::carve_moe_dispatch(dispatch.data, kExperts, entries);
             ops::moe_dispatch(routing, kExperts, batch, route_log, stream);
@@ -49,7 +51,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             source.record_stride = bank.record_stride;
             source.activation = moe::ExpertActivation::kA16;
             source.shape = moe::kMistral5Shape;
-            source.wide_a16 = moe::WideA16::kExact;
+            source.wide_a16 = arithmetic;
             source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
                            .record_bytes = bank.record_bytes, .relu2 = table};
             ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream);
@@ -64,7 +66,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
 
 template <class Arena>
 void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage, const Tensor& ids,
-             TrunkCall& call, Tensor& hidden, Tensor* logits, Arena& work, Arena& expert_work,
+             TrunkCall& call, Tensor& hidden, Arena& work, Arena& expert_work,
              DeviceExecutionView device, const ExpertStream* experts) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     const auto stream = device.stream;
@@ -83,7 +85,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
     };
     if constexpr (run) {
         ops::embedding(ids, trunk.embedding, update, stream, call.fault);
-        expand_streams(update, streams, reads(0), stream);
+        expand_streams(update, streams, reads(0), stream, trunk.lossless);
     }
     std::size_t recurrent = 0, attention = 0, bank = 0;
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
@@ -136,7 +138,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         const auto* ffn = branch ? &*branch : nullptr;
         if constexpr (run) {
             finish_block(layer.wide, ffn, streams, update, layer.latent ? &routed : nullptr, reads(i + 1), work,
-                         stream, layer.latent ? &experts->done : nullptr);
+                         stream, layer.latent ? &experts->done : nullptr, trunk.lossless);
             if (call.block_streams.data) {
                 auto* dst = static_cast<std::byte*>(call.block_streams.data) + i * streams.bytes();
                 CUDA_CHECK(cudaMemcpyAsync(dst, streams.data, streams.bytes(), cudaMemcpyDeviceToDevice, stream));
@@ -151,14 +153,21 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             (void)work.alloc_bytes(finish_block_workspace_bytes(ffn, n));
         }
     }
-    if constexpr (run) {
-        if (logits) { vocabulary_logits(trunk.head, hidden, *logits, stream); }
-    }
 }
 
 } // namespace
 
-void vocabulary_logits(const Weight& head, const Tensor& hidden, Tensor& logits, cudaStream_t stream) {
+void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
+                       WorkspaceArena& work, cudaStream_t stream) {
+    const auto& head = trunk.head;
+    if (trunk.lossless) {
+        for (int start = 0; start < hidden.ne[1]; start += 16) {
+            const int n = std::min(16, hidden.ne[1] - start);
+            auto out = logits.slice(1, start, n);
+            project_columns(hidden.slice(1, start, n), head, out, n, kPolicy, true, work, stream);
+        }
+        return;
+    }
     if (head.qtype != QType::BF16) {
         ops::projection_fp32(hidden, head, logits, stream);
         return;
@@ -178,7 +187,10 @@ TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, in
     WorkspaceLayoutBuilder plan, experts;
     Tensor hidden;
     TrunkCall call;
-    forward(trunk, max_columns, max_context, storage, {}, call, hidden, nullptr, plan, experts, {}, nullptr);
+    forward(trunk, max_columns, max_context, storage, {}, call, hidden, plan, experts, {}, nullptr);
+    if (trunk.lossless) {
+        (void)plan.alloc_bytes(projection_scratch(trunk.head, std::min(16, max_columns), kPolicy, true));
+    }
     return {plan.peak_bytes(), experts.peak_bytes()};
 }
 
@@ -215,8 +227,9 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
                (call.source_slots.data ? batch.width != 1 : batch.batch != 1)) {
         throw std::invalid_argument("Mistral 5 trunk sequence or decode mismatch");
     }
-    forward(trunk, n, call.sparse.max_context, KvCacheStorage::BFloat16, ids, call, hidden, logits, work,
+    forward(trunk, n, call.sparse.max_context, KvCacheStorage::BFloat16, ids, call, hidden, work,
             expert_work, device, &experts);
+    if (logits) { vocabulary_logits(trunk, hidden, *logits, work, device.stream); }
 }
 
 } // namespace infernix::models::mistral5
