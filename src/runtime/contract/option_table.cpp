@@ -15,6 +15,7 @@ constexpr OptionModels kMoeOff   = option_models(OptionModel::Qwen35MoeOffloaded
 constexpr OptionModels kFlash    = option_models(OptionModel::FlashNext);
 constexpr OptionModels kQwen4Moe = option_models(OptionModel::Qwen4Moe);
 constexpr OptionModels kInkling  = option_models(OptionModel::Inkling2);
+constexpr OptionModels kMistral5 = option_models(OptionModel::Mistral5);
 // Models whose routed experts are, or may be, held off the GPU: the 122B, Flash-Next, Qwen4-35B-A3B (its FP8 artifact,
 // and its NVFP4 ones with an expert option).
 constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe;
@@ -30,6 +31,30 @@ constexpr std::string_view kQwenLoop =
 
 // The options that do not apply to every model, in the order a start checks them.
 constexpr std::array kRules = {
+    OptionRule{"--weights", kMistral5, kQwenModels | kInkling, "served and exact require Mistral 5",
+               [](const EngineOptions& o) { return o.mistral5_weights != Mistral5Weights::Default; }},
+    // These controls have no effect or are refused on Nano's plain text route.
+    OptionRule{"--lossless", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--a8-activations", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ablate", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--logits-dtype", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--vision", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--vision-offload", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--vision-max-merged", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--prefix-cache-file", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--prefix-cache-save-mins", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--cache-taps-per-request", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--cache-tap-ladder", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--cache-next-turn-ms", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--cache-tap-min-gap", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--host-context-mib", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ram-resize", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--draft-tokens", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--draft-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--draft-tree-paths", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ngram-min-match", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ngram-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
     // Adapters. LoRA: the dense Qwen3.5 models, Qwen4-35B-A3B and Inkling 2; the 122B refuses it (offloaded experts,
     // validate_engine_options), the resident Qwen3.5 MoE and Flash-Next at their binding.
     OptionRule{"--lora", kDense | kQwen4Moe | kInkling, 0, "", nullptr},
@@ -148,7 +173,7 @@ static_assert([] {
 }(), "an option is enforced on a model it applies to");
 
 constexpr std::array<std::string_view, kOptionModels> kNames = {"qwen35-dense", "qwen35-moe", "qwen35-moe-offloaded",
-                                                                "flash-next",   "qwen4-moe",  "inkling2"};
+                                                                "flash-next",   "qwen4-moe",  "inkling2", "mistral5"};
 
 } // namespace
 

@@ -31,6 +31,7 @@ enum class ModelKind {
     FlashNext,          // the Qwen4 implementation: qwen4_exp_text (Qwen3.8-Flash-Next, offloaded experts) and
                         // qwen4_moe_text (Qwen4-35B-A3B, resident experts)
     Inkling2,           // inkling2_loop_text
+    Mistral5,           // mistral_large5
     Unknown,
 };
 

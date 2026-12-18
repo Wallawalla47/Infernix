@@ -456,6 +456,31 @@ Json flash_next_directory() {
 void test_library() {
     const std::array<std::uint8_t, 16> id{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const std::filesystem::path entry = "Z:/models/Next-00001-of-00002.infernix";
+    {
+        auto directory = flash_next_directory();
+        directory["components"]["text"] = {{"config", {
+            {"model_type", "mistral_large5"},
+            {"params", {{"dim", 3072}, {"vocab_size", 262144}, {"max_position_embeddings", 1048576},
+                        {"hybrid_layer_pattern", "M-M*E"}, {"moe", {{"num_experts", 512}}}}}}}};
+        directory["objects"] = Json::array({{{"id", "bank"}, {"kind", "tensor"},
+                                             {"format", "mxfp4_e2m1_g32_e8m0"}, {"bytes", 3342336}}});
+        const auto nano_entry = parse_artifact_directory("Z:/models/nano.infernix", id, directory, 4096);
+        check(nano_entry.model.has_value(), "Nano recognized as text");
+        if (nano_entry.model) {
+            const auto& nano = *nano_entry.model;
+            check(nano.architecture == "MistralLarge5ForCausalLM" && nano.family == "mistral5-nano" &&
+                  nano.offloaded_experts && nano.quantization == "MXFP4" && nano.num_layers == 3 &&
+                  nano.hidden_size == 3072 && nano.num_experts == 512 && nano.vocab_size == 262144 &&
+                  nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
+            const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
+            check(flag_value(defaults, "--spec") == "off" && flag_value(defaults, "--kv-capacity") == "auto" &&
+                  flag_value(defaults, "--max-context") == "8192" && !supports_context_auto(nano) &&
+                  supports_option(serve_table(), nano, "--weights"), "Nano plain defaults");
+            Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights", "--lossless"};
+            (void)strip_unsupported_options(serve_table(), saved, nano);
+            check(saved == Args{"--weights", "served"}, "Nano components do not enable unsupported routes");
+        }
+    }
     ParsedEntry parsed = parse_artifact_directory(entry, id, flash_next_directory(), 4096);
     check(parsed.model.has_value() && !parsed.drafter.has_value(), "a text component makes a model");
     if (!parsed.model) { return; }
@@ -813,6 +838,7 @@ void test_option_support() {
     check(supports_option(serve_table(), q4, "--dynamic-ablation") && supports_option(serve_table(), q4_fp8, "--dynamic-ablation"),
           "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);
+    row("--weights", false, false, false, false, false);
     row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
     row("--cpu-rates", false, false, false, true, false);

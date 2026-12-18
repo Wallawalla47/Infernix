@@ -1062,6 +1062,19 @@ const ROUTES: FormSection = {
       usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed. Qwen4-35B-A3B Dense8 reads prompts 23-28 % faster with it (its default; the 16-bit activations switch turns it off).",
     },
     {
+      kind: "select",
+      flag: "--weights",
+      label: "Mistral 5 weights",
+      help: "The default converts eligible weights to MXFP8 or Q8. Served keeps unscaled matrices in BF16. Exact keeps all stored BF16 weights. Every set uses the same MXFP4 experts.",
+      usage: "Nano's GPU weights take about 4.16 GiB by default, 6.70 GiB with served and 7.81 GiB with exact. Allow 46.12 GiB of pinned RAM plus staging and reserve. Check the fit plan for this artifact.",
+      options: [
+        { value: "default", label: "MXFP8 and Q8" },
+        { value: "served", label: "Served · MXFP8 and BF16" },
+        { value: "exact", label: "Exact · as stored" },
+      ],
+      unsetLabel: "MXFP8 and Q8 (default)",
+    },
+    {
       kind: "switch",
       flag: "--q8-weights",
       label: "8-bit weights (approximate)",

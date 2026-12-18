@@ -956,6 +956,7 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
         : architecture == "Qwen4ExpForCausalLM"   ? infernix::option_models(OptionModel::FlashNext)
         : architecture == "Qwen4MoeForCausalLM"   ? infernix::option_models(OptionModel::Qwen4Moe)
         : architecture == "Inkling2LoopForCausalLM" ? infernix::option_models(OptionModel::Inkling2)
+        : architecture == "MistralLarge5ForCausalLM" ? infernix::option_models(OptionModel::Mistral5)
                                                     : infernix::OptionModels{0};
     if (possible == 0) { return; }
     const std::string_view prefix = possible == infernix::option_models(OptionModel::Inkling2) ? "Inkling 2: " : "";

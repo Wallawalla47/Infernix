@@ -57,6 +57,16 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
         args.emplace_back(flag);
         if (!value.empty()) { args.emplace_back(value); }
     };
+    if (model_kind(model) == ModelKind::Mistral5) {
+        add("--max-context", "8192");
+        add("--max-concurrency", "2");
+        add("--kv-capacity", "auto");
+        add("--kv-dtype", "bf16");
+        add("--spec", "off");
+        add("--no-prefix-reuse");
+        add("--pending-timeout-ms", "900000");
+        return args;
+    }
     const bool inkling               = model_kind(model) == ModelKind::Inkling2;
     const bool has_drafter_component = model.has_mtp || model.has_dflash || model.has_dflash2;
 

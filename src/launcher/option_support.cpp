@@ -78,6 +78,7 @@ ModelKind model_kind(const ScannedModel& model) {
     }
     if (model.model_type == "qwen4_exp_text" || model.model_type == "qwen4_moe_text") { return ModelKind::FlashNext; }
     if (model.model_type == "inkling2_loop_text") { return ModelKind::Inkling2; }
+    if (model.model_type == "mistral_large5") { return ModelKind::Mistral5; }
     return ModelKind::Unknown;
 }
 
@@ -87,6 +88,7 @@ std::string_view option_model_name(const ScannedModel& model) {
     if (model.model_type == "qwen4_exp_text") { return "flash-next"; }
     if (model.model_type == "qwen4_moe_text") { return "qwen4-moe"; }
     if (model.model_type == "inkling2_loop_text") { return "inkling2"; }
+    if (model.model_type == "mistral_large5") { return "mistral5"; }
     return {};
 }
 
@@ -121,6 +123,7 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
 }
 
 std::vector<std::string> spec_values(const ScannedModel& model) {
+    if (model_kind(model) == ModelKind::Mistral5) { return {"off", "auto"}; }
     std::vector<std::string> values = {"off", "auto"};
     if (model.has_mtp) { values.emplace_back("mtp"); }
     if (model.has_dflash) { values.emplace_back("dflash"); }

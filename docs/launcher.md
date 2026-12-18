@@ -247,11 +247,19 @@ cannot be deleted.
 
 ## Configure a model
 
+For a local [Mistral 5 Nano artifact](cli.md#mistral-5-nano-text-generation),
+the launcher starts with two lanes, 8,192 tokens of context per request,
+a shared BF16 KV pool and drafting off. **Mistral 5 weights** selects the
+default, served or exact set. On the full Nano artifact, the GPU weights
+take about 4.16, 6.70 or 7.81 GiB respectively, before the KV pool,
+workspace and expert frames. The launcher offers plain text generation
+even when the file also contains draft and vision weights.
+
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes
 its option in the text, an edit to the text moves the controls, and options without a control are
 kept. The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
-resident or offloaded experts, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2) takes is the Engine's one option table
+resident or offloaded experts, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2, Mistral 5 Nano) takes is the Engine's one option table
 (`include/infernix/option_table.h`), which the launcher reads from the `infernix-serve` it runs (`--option-table`);
 what the artifact holds (vision, a proposal head, a drafter, its expert formats), which `--spec` values and whether
 `--max-context auto` apply are the launcher's own (`src/launcher/option_support.cpp`). Together they build the default

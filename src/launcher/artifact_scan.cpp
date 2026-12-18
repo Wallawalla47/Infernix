@@ -120,10 +120,17 @@ std::string architecture_for(std::string_view model_type) {
     if (model_type == "qwen3_5_moe_text") { return "Qwen3_5MoeForCausalLM"; }
     if (model_type == "qwen3_5_text") { return "Qwen3_5ForCausalLM"; }
     if (model_type == "inkling2_loop_text") { return "Inkling2LoopForCausalLM"; }
+    if (model_type == "mistral_large5") { return "MistralLarge5ForCausalLM"; }
     return std::string(model_type);
 }
 
 void classify_family(ScannedModel& model) {
+    if (model.model_type == "mistral_large5") {
+        model.family = "mistral5-nano";
+        model.family_label = "Mistral 5 Nano";
+        model.offloaded_experts = true;
+        return;
+    }
     const std::string name = lower(model.name + " " + model.file_name);
     const bool says_38 = name.find("3.8") != std::string::npos || name.find("3_8") != std::string::npos;
     const bool says_36 = name.find("3.6") != std::string::npos || name.find("3_6") != std::string::npos;
@@ -291,6 +298,7 @@ constexpr WeightFamily kWeightFamilies[] = {
     {"fp8_e4m3fn_row_f32", "FP8", 8.0},
     {"fp8_e4m3fn_b128", "FP8", 8.0},
     {"fp8_e4m3fn_g32_e8m0", "MXFP8", 8.25},
+    {"mxfp4_e2m1_g32_e8m0", "MXFP4", 4.25},
     {"q2_g64_fp16", "Q2", 2.25},
     {"q4_g64_fp16", "Q4", 4.25},
     {"q5_g64_fp16", "Q5", 5.25},
@@ -558,6 +566,15 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
     model.num_layers     = json_or<std::uint64_t>(text, "num_hidden_layers", 0);
     model.vocab_size     = json_or<std::uint64_t>(text, "vocab_size", 0);
     if (text.contains("num_experts")) { model.num_experts = json_or<std::uint64_t>(text, "num_experts", 0); }
+    if (model.model_type == "mistral_large5") {
+        const auto& params = text.at("params");
+        const auto pattern = params.at("hybrid_layer_pattern").get<std::string>();
+        model.native_context = params.at("max_position_embeddings").get<std::uint64_t>();
+        model.hidden_size = params.at("dim").get<std::uint64_t>();
+        model.vocab_size = params.at("vocab_size").get<std::uint64_t>();
+        model.num_experts = params.at("moe").at("num_experts").get<std::uint64_t>();
+        model.num_layers = std::count_if(pattern.begin(), pattern.end(), [](char c) { return c == 'M' || c == '*'; });
+    }
     if (text.contains("ngram_table") && text["ngram_table"].is_object()) {
         const Json& table = text["ngram_table"];
         NgramTableFacts facts;

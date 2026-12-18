@@ -4,387 +4,466 @@ qwen35-moe-offloaded	(no options)	ok
 flash-next	(no options)	ok
 qwen4-moe	(no options)	ok
 inkling2	(no options)	ok
+mistral5	(no options)	ok
 qwen35-dense	--lora adapter	ok
 qwen35-moe	--lora adapter	ok
 qwen35-moe-offloaded	--lora adapter	refused: LoRA adapter adapter is refused: this artifact is a mixture-of-experts model (its experts are offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family models (the 27B), Qwen4-35B-A3B and Inkling 2 only
 flash-next	--lora adapter	ok
 qwen4-moe	--lora adapter	ok
 inkling2	--lora adapter	ok
+mistral5	--lora adapter	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--loop-adapter loop.safetensors	ok
 qwen35-moe	--loop-adapter loop.safetensors	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors	ok
 qwen4-moe	--loop-adapter loop.safetensors	ok
 inkling2	--loop-adapter loop.safetensors	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
+mistral5	--loop-adapter loop.safetensors	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 inkling2	--loop-adapter loop.safetensors --loop-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
+mistral5	--loop-adapter loop.safetensors --loop-passes 2	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-prompt-split	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 inkling2	--loop-adapter loop.safetensors --loop-prompt-split	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
+mistral5	--loop-adapter loop.safetensors --loop-prompt-split	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-default-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 inkling2	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
+mistral5	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 inkling2	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
+mistral5	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe-offloaded	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 flash-next	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen4-moe	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 inkling2	--q8-weights	ok
+mistral5	--q8-weights	refused: Mistral 5 requires A16, FP32 logits and --weights default|served|exact
+qwen35-dense	--weights served	refused: --weights served and exact require Mistral 5
+qwen35-moe	--weights served	refused: --weights served and exact require Mistral 5
+qwen35-moe-offloaded	--weights served	refused: --weights served and exact require Mistral 5
+flash-next	--weights served	refused: --weights served and exact require Mistral 5
+qwen4-moe	--weights served	refused: --weights served and exact require Mistral 5
+inkling2	--weights served	refused: Inkling 2: --weights served and exact require Mistral 5
+mistral5	--weights served	ok
+qwen35-dense	--weights exact	refused: --weights served and exact require Mistral 5
+qwen35-moe	--weights exact	refused: --weights served and exact require Mistral 5
+qwen35-moe-offloaded	--weights exact	refused: --weights served and exact require Mistral 5
+flash-next	--weights exact	refused: --weights served and exact require Mistral 5
+qwen4-moe	--weights exact	refused: --weights served and exact require Mistral 5
+inkling2	--weights exact	refused: Inkling 2: --weights served and exact require Mistral 5
+mistral5	--weights exact	ok
 qwen35-dense	--expert-ram-mib 1024	ok
 qwen35-moe	--expert-ram-mib 1024	ok
 qwen35-moe-offloaded	--expert-ram-mib 1024	ok
 flash-next	--expert-ram-mib 1024	ok
 qwen4-moe	--expert-ram-mib 1024	ok
 inkling2	--expert-ram-mib 1024	refused: Inkling 2: --expert-ram-mib applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-ram-mib 1024	refused: Mistral 5 uses full pinned MXFP4 expert banks
 qwen35-dense	--expert-ram-layout exclusive	ok
 qwen35-moe	--expert-ram-layout exclusive	ok
 qwen35-moe-offloaded	--expert-ram-layout exclusive	ok
 flash-next	--expert-ram-layout exclusive	ok
 qwen4-moe	--expert-ram-layout exclusive	ok
 inkling2	--expert-ram-layout exclusive	refused: Inkling 2: --expert-ram-layout applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-ram-layout exclusive	refused: Mistral 5 uses full pinned MXFP4 expert banks
 qwen35-dense	--expert-csf	ok
 qwen35-moe	--expert-csf	ok
 qwen35-moe-offloaded	--expert-csf	ok
 flash-next	--expert-csf	ok
 qwen4-moe	--expert-csf	ok
 inkling2	--expert-csf	refused: Inkling 2: --expert-csf applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-csf	refused: Mistral 5 uses full pinned MXFP4 expert banks
 qwen35-dense	--expert-pin-mib 1024	ok
 qwen35-moe	--expert-pin-mib 1024	ok
 qwen35-moe-offloaded	--expert-pin-mib 1024	ok
 flash-next	--expert-pin-mib 1024	ok
 qwen4-moe	--expert-pin-mib 1024	ok
 inkling2	--expert-pin-mib 1024	refused: Inkling 2: --expert-pin-mib applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-pin-mib 1024	refused: Mistral 5 uses full pinned MXFP4 expert banks
 qwen35-dense	--expert-state off	ok
 qwen35-moe	--expert-state off	ok
 qwen35-moe-offloaded	--expert-state off	ok
 flash-next	--expert-state off	ok
 qwen4-moe	--expert-state off	ok
 inkling2	--expert-state off	refused: Inkling 2: --expert-state applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-state off	ok
 qwen35-dense	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
 qwen35-moe	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
 qwen35-moe-offloaded	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
 flash-next	--cpu-rates measure	ok
 qwen4-moe	--cpu-rates measure	ok
 inkling2	--cpu-rates measure	refused: Inkling 2: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
+mistral5	--cpu-rates measure	ok
 qwen35-dense	--expert-stripe stripe.bin	ok
 qwen35-moe	--expert-stripe stripe.bin	ok
 qwen35-moe-offloaded	--expert-stripe stripe.bin	ok
 flash-next	--expert-stripe stripe.bin	ok
 qwen4-moe	--expert-stripe stripe.bin	ok
 inkling2	--expert-stripe stripe.bin	refused: Inkling 2: --expert-stripe applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-stripe stripe.bin	refused: Mistral 5 uses full pinned MXFP4 expert banks
 qwen35-dense	--expert-tail-skip 1	refused: --expert-tail-skip applies to artifacts with offloaded experts only
 qwen35-moe	--expert-tail-skip 1	refused: --expert-tail-skip applies to artifacts with offloaded experts only
 qwen35-moe-offloaded	--expert-tail-skip 1	ok
 flash-next	--expert-tail-skip 1	ok
 qwen4-moe	--expert-tail-skip 1	ok
 inkling2	--expert-tail-skip 1	refused: Inkling 2: --expert-tail-skip applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--expert-tail-skip 1	refused: Mistral 5 requires A16, FP32 logits and --weights default|served|exact
 qwen35-dense	--route-trace trace.jsonl	ok
 qwen35-moe	--route-trace trace.jsonl	ok
 qwen35-moe-offloaded	--route-trace trace.jsonl	ok
 flash-next	--route-trace trace.jsonl	ok
 qwen4-moe	--route-trace trace.jsonl	ok
 inkling2	--route-trace trace.jsonl	refused: Inkling 2: --route-trace applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
+mistral5	--route-trace trace.jsonl	refused: Mistral 5 uses full pinned MXFP4 expert banks
 qwen35-dense	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 qwen35-moe	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 qwen35-moe-offloaded	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 flash-next	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 qwen4-moe	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 inkling2	--kv-window-dtype int8	ok
+mistral5	--kv-window-dtype int8	refused: Mistral 5 requires A16, FP32 logits and --weights default|served|exact
 qwen35-dense	--ram-resize off	ok
 qwen35-moe	--ram-resize off	ok
 qwen35-moe-offloaded	--ram-resize off	ok
 flash-next	--ram-resize off	ok
 qwen4-moe	--ram-resize off	ok
 inkling2	--ram-resize off	ok
+mistral5	--ram-resize off	ok
 qwen35-dense	--embedding-host	ok
 qwen35-moe	--embedding-host	ok
 qwen35-moe-offloaded	--embedding-host	ok
 flash-next	--embedding-host	ok
 qwen4-moe	--embedding-host	ok
 inkling2	--embedding-host	ok
+mistral5	--embedding-host	ok
 qwen35-dense	--prefill-split-workspace-mib 512	ok
 qwen35-moe	--prefill-split-workspace-mib 512	ok
 qwen35-moe-offloaded	--prefill-split-workspace-mib 512	ok
 flash-next	--prefill-split-workspace-mib 512	ok
 qwen4-moe	--prefill-split-workspace-mib 512	ok
 inkling2	--prefill-split-workspace-mib 512	refused: Inkling 2: --prefill-split-workspace-mib sizes the Qwen3.5 prompt-attention split; Inkling 2's prompt attention takes no split workspace
+mistral5	--prefill-split-workspace-mib 512	ok
 qwen35-dense	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 qwen35-moe	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 qwen35-moe-offloaded	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 flash-next	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 qwen4-moe	--kv-dtype int8 --use-original-int8-prefill-kernel	ok
 inkling2	--kv-dtype int8 --use-original-int8-prefill-kernel	refused: Inkling 2: --use-original-int8-prefill-kernel selects a Qwen3.5 prompt-attention kernel; Inkling 2 has its own prompt route for every KV format
+mistral5	--kv-dtype int8 --use-original-int8-prefill-kernel	refused: Mistral 5 requires A16, FP32 logits and --weights default|served|exact
 qwen35-dense	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	ok
 qwen35-moe	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	ok
 qwen35-moe-offloaded	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	ok
 flash-next	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	ok
 qwen4-moe	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	ok
 inkling2	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	refused: Inkling 2: --use-original-nvfp4-prefill-kernel selects a Qwen3.5 prompt-attention kernel; Inkling 2 has its own prompt route for every KV format
+mistral5	--kv-dtype nvfp4 --use-original-nvfp4-prefill-kernel	refused: Mistral 5 requires A16, FP32 logits and --weights default|served|exact
 qwen35-dense	--rope-yarn-factor 2	ok
 qwen35-moe	--rope-yarn-factor 2	ok
 qwen35-moe-offloaded	--rope-yarn-factor 2	ok
 flash-next	--rope-yarn-factor 2	ok
 qwen4-moe	--rope-yarn-factor 2	ok
 inkling2	--rope-yarn-factor 2	refused: Inkling 2: --rope-yarn does not apply: the model has no RoPE (its relative attention and log-scaled scores reach 1,048,576 positions natively)
+mistral5	--rope-yarn-factor 2	refused: Mistral 5 requires a native context in [2,1048576] and no YaRN override
 qwen35-dense	--logits-dtype bf16	ok
 qwen35-moe	--logits-dtype bf16	ok
 qwen35-moe-offloaded	--logits-dtype bf16	ok
 flash-next	--logits-dtype bf16	ok
 qwen4-moe	--logits-dtype bf16	ok
 inkling2	--logits-dtype bf16	ok
+mistral5	--logits-dtype bf16	refused: Mistral 5 requires A16, FP32 logits and --weights default|served|exact
 qwen35-dense	--no-head-screens	ok
 qwen35-moe	--no-head-screens	ok
 qwen35-moe-offloaded	--no-head-screens	ok
 flash-next	--no-head-screens	ok
 qwen4-moe	--no-head-screens	ok
 inkling2	--no-head-screens	refused: Inkling 2: --no-head-screens does not apply: Inkling 2 has no head screens (its DSpark and DFlash2 shortlist is --lm-head-draft)
+mistral5	--no-head-screens	ok
 qwen35-dense	--no-cuda-graph	ok
 qwen35-moe	--no-cuda-graph	ok
 qwen35-moe-offloaded	--no-cuda-graph	ok
 flash-next	--no-cuda-graph	refused: --no-cuda-graph: Qwen3.8-Flash-Next runs its decode rounds as CUDA graphs (its --lossless route runs them eagerly)
 qwen4-moe	--no-cuda-graph	refused: --no-cuda-graph: Qwen3.8-Flash-Next runs its decode rounds as CUDA graphs (its --lossless route runs them eagerly)
 inkling2	--no-cuda-graph	ok
+mistral5	--no-cuda-graph	ok
 qwen35-dense	--cache-host-state bf16	ok
 qwen35-moe	--cache-host-state bf16	ok
 qwen35-moe-offloaded	--cache-host-state bf16	ok
 flash-next	--cache-host-state bf16	refused: Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier
 qwen4-moe	--cache-host-state bf16	refused: Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier
 inkling2	--cache-host-state bf16	refused: Inkling 2: the prefix cache keeps snapshot state exact (--cache-host-state fp32)
+mistral5	--cache-host-state bf16	ok
 qwen35-dense	--device-snapshot-slots 2	ok
 qwen35-moe	--device-snapshot-slots 2	ok
 qwen35-moe-offloaded	--device-snapshot-slots 2	ok
 flash-next	--device-snapshot-slots 2	refused: Qwen3.8-Flash-Next's prefix cache has no Device snapshot slots
 qwen4-moe	--device-snapshot-slots 2	refused: Qwen3.8-Flash-Next's prefix cache has no Device snapshot slots
 inkling2	--device-snapshot-slots 2	refused: Inkling 2: the prefix cache has no Device snapshot slots
+mistral5	--device-snapshot-slots 2	ok
 qwen35-dense	--cache-tool-hold-secs 30	ok
 qwen35-moe	--cache-tool-hold-secs 30	ok
 qwen35-moe-offloaded	--cache-tool-hold-secs 30	ok
 flash-next	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
 qwen4-moe	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
 inkling2	--cache-tool-hold-secs 30	refused: Inkling 2: the prefix cache has no tool-call holds
+mistral5	--cache-tool-hold-secs 30	ok
 qwen35-dense	--context-cost-presets presets.json	ok
 qwen35-moe	--context-cost-presets presets.json	ok
 qwen35-moe-offloaded	--context-cost-presets presets.json	ok
 flash-next	--context-cost-presets presets.json	refused: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
 qwen4-moe	--context-cost-presets presets.json	refused: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
 inkling2	--context-cost-presets presets.json	refused: Inkling 2: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
+mistral5	--context-cost-presets presets.json	ok
 qwen35-dense	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 flash-next	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 inkling2	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Inkling 2: Inkling 2's drafters draft 1-7 tokens a round
+mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
+mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
+mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe-offloaded	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 flash-next	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen4-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 inkling2	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
+mistral5	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 flash-next	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	ok
 inkling2	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
+mistral5	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
+mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Inkling 2: --ngram-session-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
+mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 plain generation requires text and no explicit drafting or cache file
 qwen35-dense	--ngram-volume volume.ngram	ok
 qwen35-moe	--ngram-volume volume.ngram	ok
 qwen35-moe-offloaded	--ngram-volume volume.ngram	ok
 flash-next	--ngram-volume volume.ngram	ok
 qwen4-moe	--ngram-volume volume.ngram	ok
 inkling2	--ngram-volume volume.ngram	refused: Inkling 2: --ngram-volume configures Qwen3.8-Flash-Next's n-gram embedding volume
+mistral5	--ngram-volume volume.ngram	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--ngram-residency ram	ok
 qwen35-moe	--ngram-residency ram	ok
 qwen35-moe-offloaded	--ngram-residency ram	ok
 flash-next	--ngram-residency ram	ok
 qwen4-moe	--ngram-residency ram	ok
 inkling2	--ngram-residency ram	refused: Inkling 2: --ngram-residency configures Qwen3.8-Flash-Next's n-gram embedding volume
+mistral5	--ngram-residency ram	ok
 qwen35-dense	--preserve-thinking	ok
 qwen35-moe	--preserve-thinking	ok
 qwen35-moe-offloaded	--preserve-thinking	ok
 flash-next	--preserve-thinking	ok
 qwen4-moe	--preserve-thinking	ok
 inkling2	--preserve-thinking	refused: Inkling 2: --preserve-thinking is a Qwen chat template option; Inkling 2's template renders the history's reasoning as given
+mistral5	--preserve-thinking	ok
 qwen35-dense	--tolerant-tool-calls on	ok
 qwen35-moe	--tolerant-tool-calls on	ok
 qwen35-moe-offloaded	--tolerant-tool-calls on	ok
 flash-next	--tolerant-tool-calls on	ok
 qwen4-moe	--tolerant-tool-calls on	ok
 inkling2	--tolerant-tool-calls on	refused: Inkling 2: --tolerant-tool-calls on recovers malformed Qwen tool calls; Inkling 2's tool-call parser has no tolerant mode
+mistral5	--tolerant-tool-calls on	ok
 qwen35-dense	--tool-parameter-names declared	ok
 qwen35-moe	--tool-parameter-names declared	ok
 qwen35-moe-offloaded	--tool-parameter-names declared	ok
 flash-next	--tool-parameter-names declared	ok
 qwen4-moe	--tool-parameter-names declared	ok
 inkling2	--tool-parameter-names declared	refused: Inkling 2: --tool-parameter-names declared limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no such policy
+mistral5	--tool-parameter-names declared	ok
 qwen35-dense	--reasoning-loop stop	ok
 qwen35-moe	--reasoning-loop stop	ok
 qwen35-moe-offloaded	--reasoning-loop stop	ok
 flash-next	--reasoning-loop stop	ok
 qwen4-moe	--reasoning-loop stop	ok
 inkling2	--reasoning-loop stop	refused: Inkling 2: --reasoning-loop stop and conclude: Inkling 2 has no reasoning-loop guard (use off)
+mistral5	--reasoning-loop stop	ok
 qwen35-dense	--media-cache-mib 256	ok
 qwen35-moe	--media-cache-mib 256	ok
 qwen35-moe-offloaded	--media-cache-mib 256	ok
 flash-next	--media-cache-mib 256	ok
 qwen4-moe	--media-cache-mib 256	ok
 inkling2	--media-cache-mib 256	refused: Inkling 2: --media-cache-mib sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+mistral5	--media-cache-mib 256	ok
 qwen35-dense	--media-live-mib 256	ok
 qwen35-moe	--media-live-mib 256	ok
 qwen35-moe-offloaded	--media-live-mib 256	ok
 flash-next	--media-live-mib 256	ok
 qwen4-moe	--media-live-mib 256	ok
 inkling2	--media-live-mib 256	refused: Inkling 2: --media-live-mib sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+mistral5	--media-live-mib 256	ok
 qwen35-dense	--media-preprocess-threads 2	ok
 qwen35-moe	--media-preprocess-threads 2	ok
 qwen35-moe-offloaded	--media-preprocess-threads 2	ok
 flash-next	--media-preprocess-threads 2	ok
 qwen4-moe	--media-preprocess-threads 2	ok
 inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+mistral5	--media-preprocess-threads 2	ok
 qwen35-dense	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-moe-offloaded	--ablate sidecar.safetensors --dynamic-ablation on	ok
 flash-next	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen4-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok
 inkling2	--ablate sidecar.safetensors --dynamic-ablation on	ok
+mistral5	--ablate sidecar.safetensors --dynamic-ablation on	refused: Mistral 5 takes native text without adapters or ablation
 qwen35-dense	--max-context 0	refused: --max-context must be positive
 qwen35-moe	--max-context 0	refused: --max-context must be positive
 qwen35-moe-offloaded	--max-context 0	refused: --max-context must be positive
 flash-next	--max-context 0	refused: --max-context must be positive
 qwen4-moe	--max-context 0	refused: --max-context must be positive
 inkling2	--max-context 0	refused: --max-context must be positive
+mistral5	--max-context 0	refused: --max-context must be positive
 qwen35-dense	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
 qwen35-moe	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
 qwen35-moe-offloaded	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
 flash-next	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
 qwen4-moe	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
 inkling2	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
+mistral5	--max-concurrency 0	refused: --max-concurrency must be in [1,8]
 qwen35-dense	--kv-capacity 0	refused: --kv-capacity must be positive
 qwen35-moe	--kv-capacity 0	refused: --kv-capacity must be positive
 qwen35-moe-offloaded	--kv-capacity 0	refused: --kv-capacity must be positive
 flash-next	--kv-capacity 0	refused: --kv-capacity must be positive
 qwen4-moe	--kv-capacity 0	refused: --kv-capacity must be positive
 inkling2	--kv-capacity 0	refused: --kv-capacity must be positive
+mistral5	--kv-capacity 0	refused: --kv-capacity must be positive
 qwen35-dense	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 qwen35-moe	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 qwen35-moe-offloaded	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 flash-next	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 qwen4-moe	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 inkling2	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
+mistral5	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 qwen35-dense	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen35-moe	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen35-moe-offloaded	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 flash-next	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen4-moe	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 inkling2	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
+mistral5	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen35-dense	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen35-moe	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen35-moe-offloaded	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 flash-next	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen4-moe	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 inkling2	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
+mistral5	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen35-dense	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen35-moe	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen35-moe-offloaded	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 flash-next	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen4-moe	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 inkling2	engine: artifact (empty)	refused: Engine artifact_path must not be empty
+mistral5	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen35-dense	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen35-moe	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen35-moe-offloaded	engine: max_context 0	refused: Engine max_context must be nonzero
 flash-next	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen4-moe	engine: max_context 0	refused: Engine max_context must be nonzero
 inkling2	engine: max_context 0	refused: Engine max_context must be nonzero
+mistral5	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen35-dense	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe-offloaded	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 flash-next	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen4-moe	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 inkling2	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
+mistral5	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen35-dense	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe-offloaded	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 flash-next	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen4-moe	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 inkling2	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
+mistral5	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen35-dense	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen35-moe	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen35-moe-offloaded	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 flash-next	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen4-moe	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 inkling2	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
+mistral5	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen35-dense	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen35-moe	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen35-moe-offloaded	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 flash-next	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen4-moe	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 inkling2	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
+mistral5	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen35-dense	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen35-moe	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen35-moe-offloaded	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 flash-next	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen4-moe	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 inkling2	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
+mistral5	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen35-dense	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen35-moe	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen35-moe-offloaded	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 flash-next	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen4-moe	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 inkling2	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
+mistral5	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen35-dense	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 qwen35-moe	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 qwen35-moe-offloaded	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 flash-next	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 qwen4-moe	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 inkling2	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
+mistral5	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled

@@ -131,6 +131,7 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
                                  : option_models(OptionModel::Qwen35Dense) | option_models(OptionModel::Qwen35Moe);
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
+    case models::Architecture::Mistral5: return option_models(OptionModel::Mistral5);
     }
     return 0;
 }
