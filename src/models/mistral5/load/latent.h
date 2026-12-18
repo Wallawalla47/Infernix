@@ -13,7 +13,8 @@ struct LatentBinding {
 };
 
 [[nodiscard]] LatentBinding bind_latent(artifact::Binder& binder, LoadMatrixPlan& plan,
-                                        std::optional<std::uint32_t> block, WeightSet set, const TextConfig& cfg);
+                                        std::optional<std::uint32_t> block, WeightSet set, const TextConfig& cfg,
+                                        std::optional<bool> q8_up = {});
 
 [[nodiscard]] LatentOperands latent_operands(const LatentBinding& binding,
                                              const artifact::MaterializedArtifact& backing,

@@ -7,7 +7,7 @@ namespace infernix::models::mistral5 {
 using artifact::Residency;
 
 LatentBinding bind_latent(artifact::Binder& binder, LoadMatrixPlan& plan, std::optional<std::uint32_t> block,
-                          WeightSet set, const TextConfig& cfg) {
+                          WeightSet set, const TextConfig& cfg, std::optional<bool> q8_up) {
     if (cfg.moe.experts != 512 || cfg.moe.top_k != 10 || cfg.moe.latent != 768 || cfg.norm_eps != 1e-5F ||
         cfg.hidden != 3072 || cfg.moe.intermediate != 4096) {
         throw artifact::ArtifactError("unsupported Mistral 5 latent geometry or epsilon");
@@ -29,7 +29,7 @@ LatentBinding bind_latent(artifact::Binder& binder, LoadMatrixPlan& plan, std::o
     }
     b.bias = binder.parameter(a + "router_bias", {512}, Residency::Device, QType::FP32);
     b.norm = binder.parameter(a + "latent_norm", {768}, Residency::Device, QType::BF16);
-    const auto mode = !block ? ProjectionForm::Draft : mixed ? ProjectionForm::Q8 : ProjectionForm::Stored;
+    const auto mode = !block ? ProjectionForm::Draft : q8_up.value_or(mixed) ? ProjectionForm::Q8 : ProjectionForm::Stored;
     b.up = projection(binder, plan, {{a + "latent_up", 3072}}, 768, a + "combined", mode);
     b.scale = cfg.moe.routed_scale;
     return b;

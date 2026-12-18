@@ -76,10 +76,20 @@ struct TextTrunk {
     }
 };
 
+// Separate substitutions for D4(b) attribution. The shipping
+// default always selects all four and served selects none.
+struct Q8Groups {
+    bool gdp = false;
+    bool down = false;
+    bool up = false;
+    bool head = false;
+};
+
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false,
                                    bool lossless = false,
                                    std::optional<Mistral5ReferenceExperts> reference = {},
-                                   std::optional<VisionOffload> vision = {}, bool stream_experts = false);
+                                   std::optional<VisionOffload> vision = {}, bool stream_experts = false,
+                                   std::optional<Q8Groups> probe = {});
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

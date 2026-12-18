@@ -1,6 +1,7 @@
 #include "runtime/engine/mistral5_instance.h"
 
 #include "core/startup.h"
+#include "core/temporary_switches.h"
 #include "artifact/formats.h"
 #include "models/registry.h"
 #include "runtime/engine/diagnostics.h"
@@ -221,10 +222,23 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
+    const auto probe_name = temporary_switches::value("INFERNIX_TMP_MISTRAL5_Q8_GROUP");
+    std::optional<m::Q8Groups> probe;
+    if (probe_name) {
+        if (!o.reference || o.purpose != EnginePurpose::CausalScoring || o.mistral5_weights != Mistral5Weights::Served) {
+            throw std::invalid_argument("Q8 group measurement requires design scoring with served weights");
+        }
+        if (*probe_name == "gdp") { probe = m::Q8Groups{.gdp = true}; }
+        else if (*probe_name == "down") { probe = m::Q8Groups{.down = true}; }
+        else if (*probe_name == "up") { probe = m::Q8Groups{.up = true}; }
+        else if (*probe_name == "head") { probe = m::Q8Groups{.head = true}; }
+        else if (*probe_name == "projections") { probe = m::Q8Groups{true, true, true, false}; }
+        else { throw std::invalid_argument("Q8 group must be gdp, down, up, head or projections"); }
+    }
     const auto bind = [&](bool streamed) {
         auto p = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
                                o.lossless, o.mistral5_reference_experts,
-                               o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed);
+                               o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed, probe);
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
         return p;
@@ -234,6 +248,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     WeightConversionSummary conversion;
     conversion.weight_set = o.mistral5_weights == Mistral5Weights::Default ? "default"
                           : o.mistral5_weights == Mistral5Weights::Served ? "served" : "exact";
+    if (probe_name) { conversion.weight_set += "+q8-" + *probe_name; }
     conversion.matrices = plan.converted.matrices.size();
     for (const auto& item : plan.converted.matrices) {
         const auto count = item.geometry.elements;
@@ -471,7 +486,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     summary.architecture = arch;
     summary.weight_formats = {"bf16", "fp32", "mxfp4_e2m1_g32_e8m0"};
     if (o.mistral5_weights != Mistral5Weights::Exact) { summary.weight_formats.push_back("fp8_e4m3fn_g32_e8m0"); }
-    if (o.mistral5_weights == Mistral5Weights::Default) { summary.weight_formats.push_back("q8_g32_fp16"); }
+    if (conversion.q8_head_parameters || conversion.q8_projection_parameters) {
+        summary.weight_formats.push_back("q8_g32_fp16");
+    }
     if (plan.draft) {
         const auto bank = artifact::format_name(reader.geometry(plan.draft->up).format);
         for (const auto& item : plan.direct.device_objects) {
@@ -492,7 +509,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     summary.fast_paths_disabled = true;
     summary.request_invariant = true;
-    const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
+    const char* set = probe_name ? conversion.weight_set.c_str()
+                    : o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "

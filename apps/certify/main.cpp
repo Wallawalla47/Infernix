@@ -60,6 +60,7 @@
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
 #include "product/weights_options.h"
+#include "core/temporary_switches.h"
 
 #include <nlohmann/json.hpp>
 
@@ -353,6 +354,11 @@ Options parse(int argc, char** argv) {
     }
     if (out.reference_experts && (!out.design || out.command == "decode")) {
         throw std::invalid_argument("--reference-experts requires --design on reference or lossless prefill");
+    }
+    if (infernix::temporary_switches::value("INFERNIX_TMP_MISTRAL5_Q8_GROUP") &&
+        (out.command != "prefill" || !out.lossless || !out.design ||
+         out.weights != infernix::Mistral5Weights::Served)) {
+        throw std::invalid_argument("Q8 attribution is only for prefill --lossless --design --weights served");
     }
     return out;
 }

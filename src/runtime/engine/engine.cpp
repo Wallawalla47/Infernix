@@ -521,6 +521,7 @@ public:
             auto constructed = runtime::construct_mistral5(options, device);
             mistral = std::move(constructed.instance);
             load = std::move(constructed.load);
+            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Mistral5);
             model_metadata = std::move(constructed.metadata);
             load.cuda_sync_mode = device.sync_mode();
             sampling_defaults = mistral->frontend.sampling_defaults();
