@@ -1366,6 +1366,27 @@ form, and `gdn_replay_fold`'s GDP geometry).
   request invariance and real-model gates. Recheck prefill,
   K0/K1 decode and quality if arithmetic changes.
 
+- **Built (2026-12-18, Codex)** — `e66712fb6`, claim
+  `87d0c20d3`. Added `--format q8-gdp` to
+  `bench/ops/gdn_input_proj_bench.cu` to measure both split
+  outputs at model dimensions. Same Windows RTX 5090 and build
+  as §14.4 native norm. Diff check and both commands passed.
+  ```powershell
+  foreach ($kind in 'invariant','a16') {
+      .\build-windows\bench\Release\infernix_gdn_input_proj_bench.exe --format q8-gdp --q8-policy $kind --tokens 1,2,4,8,9,16,32,33,64,128,512,2048,4096 --cache both --execution eager --warmup 5 --repeat 21 --csv-out "$base\q8-parent-1-$kind.csv"
+  }
+  ```
+  Zero workspace. Cold/warm median µs, invariant SIMT then
+  ordinary A16. 1 column 40.06/29.31 vs 40.03/42.53, 2 columns
+  41.57/30.94 in both. Same dispatch through 8, clear run
+  variation at warm T1. All 18 points from T9 faster on ordinary
+  A16, median ranges 90.21–24314 vs 53.66–2775. T512
+  2791/2890 vs 385/383 and T4096 24171/24314 vs 2636/2775.
+  A16 switches arithmetic across widths and does not meet the
+  invariant contract by construction. No arithmetic mutations or
+  Engine change in this benchmark. CSV retains all minima and
+  p95s.
+
 - **Built (2026-12-18, Codex)** — claim `5204ec2e0`, implementation `540ec8e92`.
   `src/models/mistral5/{load,execution}/gdp.{h,cpp}`, `load/projection.{h,cpp}`,
   `load/sparse_mqa.{h,cpp}`, `tests/models/mistral5/{real_matrix.h,test_gdp_real.cpp}`.
@@ -3637,10 +3658,44 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Add a separately identified
-  native IR RMSNorm control on the fork's native residual read.
-  Require actual dispatch counts and rerun both weight layouts,
-  holding the original captures fixed. Keep SQ5 unchanged.
+- **Built (2026-12-18, Codex)** — `71f2c8044`, claim
+  `87d0c20d3`. Fork-native IR RMSNorm selected only inside
+  native wide reads, counted after warmup, separately identified
+  end to end. `tools/mistral5/{reference/{r1_capture.py,README.md},upstream_check.py}`,
+  `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py,check_gdp_trace.py}`.
+  - Same machine, fork, commands, fixed IDs and environments as
+    the GDP probe below. Build
+    `build_native_target.bat infernix_mistral5_pair_real_test infernix_gdn_input_proj_bench infernix_bench infernix-perplexity`.
+    Repeated the unittest, py_compile and owned diff checks. All
+    seven passed including rejection of inactive and mismatched
+    controls. Added `--native-wide-norm` to the
+    `--native-wide-reads --probe-gdp --repeat` commands in fresh
+    R1-EB-native-norm and R1-SB-native-norm directories. Ran the
+    paired test, upstream_check and CPU trace check below for
+    both and repeated the CPU check with exhaustive differing
+    parent and gate dots. All structural and exact checks passed.
+    Both fork runs counted 40 gate checks, 50 norm calls and gave
+    the same IDs as their earlier native controls.
+  - All 218112 inputs agree. Moving the cast after the weight now
+    gives 56391 differences. Next divergence 2123/1308672 QKVZ
+    values from token 0, 1/6816 gate logits at token 67. On each
+    history **all differing dots match the exact oracle in
+    Infernix** (2132 and 6 tested including controls, up from
+    11 and 6). No Engine mismatch in 64 readout, 192 normalized
+    and 4 output samples, vs 25/95/3 differences from the fork.
+    Readout, gated norm and output worst relative L2 0.0050274,
+    0.0069476 and 0.007460. No internal repeat drift at the six
+    taps. No production casts changed.
+  - Both 9/9 prefill and 8/8 forced and free winners. Max/mean
+    KL vs prefill and decode for EB 0.00001958/0.00001508 and
+    0.00001724/0.00001469, for SB 0.00003392/0.00002730 and
+    0.00003317/0.00002720. Max absolute logit differences
+    0.03728/0.03985 and 0.04360/0.04468. **Five of six** stream
+    maxima still exceed both separate envelopes on each row.
+    Sparse stream 2 at token 60 reaches 0.24128 and 0.24253
+    relative L2. This control explains the first difference.
+    Original R1 gates, downstream arithmetic and long input remain
+    open.
 
 - **Built (2026-12-18, Codex)** — `da9b48c78`, claim `b89fc22c3`.
   Optional first-GDP taps on extended prefill and repeat, paired
