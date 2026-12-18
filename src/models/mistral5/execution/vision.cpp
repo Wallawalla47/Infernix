@@ -47,10 +47,15 @@ VisionLayer stage(Arena& work, const VisionLayer& layer, cudaStream_t stream) {
 
 template<class Arena>
 void encode(const VisionTower& tower, int cells, const Tensor& rope, const ProcessedImage* image,
-            Tensor& out, Arena& work, VisionEvents* events, DeviceContext* device) {
+            Tensor& out, Arena& work, VisionEvents* events, DeviceContext* device, Tensor trace = {}) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     const auto stream = device ? device->stream : nullptr;
     const int n = cells * 4;
+    const auto tap = [&](int i, const Tensor& t) {
+        if (trace.data) {
+            CUDA_CHECK(cudaMemcpyAsync(trace.slice(2, i, 1).data, t.data, t.bytes(), cudaMemcpyDeviceToDevice, stream));
+        }
+    };
     auto frame = work.scope();
     Tensor positions = work.alloc(DType::I32, {2, n});
     Tensor x = work.alloc(DType::BF16, {H, n});
@@ -95,7 +100,9 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
         }
         Tensor embedded = work.alloc(DType::BF16, {H, n});
         project(patches, matrix, embedded, n);
+        tap(0, embedded);
         norm(embedded, tower.pre_norm, eps, x);
+        tap(1, x);
     }
     {
         auto tower_scope = work.scope();
@@ -139,13 +146,22 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
                         return t;
                     };
                     auto q = part(0), k = part(1), v = part(2);
+                    if (!i) {
+                        tap(2, z);
+                        tap(3, qkv);
+                    }
                     ops::vision_rope(q, k, positions, rope, stream);
+                    if (!i) { tap(6, qkv); }
                     Tensor attended = joined.view({D, N, n});
                     ops::softmax_attention(q, k, v, {D, N, N}, static_cast<float>(1.0 / std::sqrt(double(D))),
                                            work, attended, stream);
                 }
                 project(joined, layer.output, delta, n);
                 if constexpr (run) { ops::residual_add(delta, x, stream); }
+                if (!i) {
+                    tap(9, joined);
+                    tap(10, x);
+                }
             }
             if constexpr (run) { ops::pixtral_rmsnorm(x, layer.ffn_norm, eps, z, stream); }
             Tensor active = work.alloc(DType::BF16, {F, n});
@@ -161,6 +177,7 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
             if constexpr (run) {
                 if (released) { released->record(stream); }
                 ops::residual_add(delta, x, stream);
+                tap(11 + i, x);
             }
         }
     }
@@ -186,8 +203,10 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
             norm(x, tower.merge_norm, tower.projector_eps, normalized);
             if constexpr (run) {
                 const auto& g = image->grid;
+                tap(41, normalized);
                 auto packed = merged.view({4 * H, g.cols, g.rows});
                 ops::pixtral_merge(normalized.view({H, 2 * g.cols, 2 * g.rows}), packed, stream);
+                tap(42, merged);
             }
         }
         adapter(merged, tower.merge, hidden);
@@ -209,14 +228,18 @@ std::size_t vision_workspace_bytes(const VisionTower& tower, int max_cells) {
 }
 
 void vision_forward(const VisionTower& tower, const Tensor& rope, const ProcessedImage& image, Tensor& out,
-                    WorkspaceArena& work, VisionEvents& events, DeviceContext& device) {
+                    WorkspaceArena& work, VisionEvents& events, DeviceContext& device, Tensor trace) {
     const auto& grid = image.grid;
     if (grid.rows < 1 || grid.rows > 55 || grid.cols < 1 || grid.cols > 55 || grid.cell != 28 ||
         image.pixels.size() != 3ULL * grid.width() * grid.height() || out.dtype != DType::BF16 ||
         out.ne[0] != E || out.ne[1] != grid.cells() || out.ne[2] != 1 || out.ne[3] != 1 || !out.is_contiguous()) {
         throw std::invalid_argument("Pixtral image or feature extent");
     }
-    encode(tower, static_cast<int>(grid.cells()), rope, &image, out, work, &events, &device);
+    if (trace.data && (trace.dtype != DType::BF16 || trace.ne[0] != H || trace.ne[1] != 4 * grid.cells() ||
+                       trace.ne[2] != 43 || trace.ne[3] != 1 || !trace.is_contiguous())) {
+        throw std::invalid_argument("Pixtral trace extent");
+    }
+    encode(tower, static_cast<int>(grid.cells()), rope, &image, out, work, &events, &device, trace);
 }
 
 } // namespace infernix::models::mistral5

@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
@@ -79,6 +80,84 @@ def compare(a, b):
                 min_cosine=cos.min().item())
 
 
+def layer_check(tower, path, run, native_cells, ordinary):
+    """Compare fork taps, then restart each operation from the native input.
+
+    Only the first pass is an unmodified reference. The second deliberately
+    replaces the recorded intermediates *after* comparing each operation,
+    to distinguish accumulated drift from a local implementation error.
+    """
+    enc = tower.vision_encoder
+    layers = enc.transformer.layers
+    first = layers[0]
+    n = native_cells.shape[0] * 4
+    size = 43 * n * 2048
+    if len(layers) != 30 or path.stat().st_size != 2 * size:
+        raise ValueError("unexpected Pixtral layer capture")
+    trace = torch.from_file(str(path), size=size, dtype=torch.bfloat16).cuda().view(43, n, 2048)
+    taps = [(enc.ln_pre, "patch", 0, True), (enc.ln_pre, "pre", 1, False),
+            (first.attention_norm, "norm", 2, False), (first.attention.qkv_proj, "qkv", 3, False),
+            (first.attention.attn, "rotated", 6, True), (first.attention.attn, "attention", 9, False),
+            (first.ffn_norm, "residual", 10, True)]
+    taps.extend((layer, f"layer{i}", 11 + i, False) for i, layer in enumerate(layers))
+    taps.extend([(tower.pre_mm_projector_norm, "merge_norm", 41, False),
+                 (tower.patch_merger.merging_layer, "unfold", 42, True)])
+    reports = {}
+    for replace in (False, True):
+        metrics = {}
+
+        def install(stack, module, name, plane, before):
+            def check(value):
+                if name == "rotated":
+                    q, k, v = value
+                    actual = torch.cat([a.reshape(n, 2048) for a in (q, k, v)], dim=1)
+                else:
+                    actual = value[0] if isinstance(value, tuple) else value
+                width = 6144 if plane in (3, 6) else 8192 if plane == 42 else 2048
+                native = trace[plane:plane + (3 if width == 6144 else 1)].reshape(-1, width)
+                if name in metrics or native.numel() != actual.numel() or actual.dtype != native.dtype:
+                    raise ValueError(f"bad tap {name}")
+                metrics[name] = compare(native, actual.reshape(-1, width))
+                if not replace:
+                    return None
+                if name == "rotated":
+                    return tuple(a.reshape_as(q).contiguous() for a in native.chunk(3, dim=-1))
+                replacement = native.view_as(actual).clone()
+                return (replacement, *value[1:]) if isinstance(value, tuple) else replacement
+
+            # The fork's compile decorator calls self.forward directly
+            # in eager mode, bypassing torch.nn.Module's hook machinery.
+            forward = module.forward
+
+            def observe(*values, **kwargs):
+                if before:
+                    replacement = check(values)
+                    if replacement is not None:
+                        values = replacement
+                output = forward(*values, **kwargs)
+                if not before:
+                    replacement = check(output)
+                    if replacement is not None:
+                        return replacement
+                return output
+
+            stack.enter_context(patch.object(module, "forward", observe))
+
+        with ExitStack() as stack:
+            for tap in taps:
+                install(stack, *tap)
+            result = run()
+        if len(metrics) != len(taps) or (not replace and not torch.equal(result, ordinary)):
+            missing = {key for _, key, _, _ in taps}.difference(metrics)
+            raise ValueError(f"missing taps {missing}, changed words {int((result != ordinary).sum())}")
+        mode = "reset" if replace else "natural"
+        reports[mode] = dict(taps=metrics, cells=compare(native_cells, result))
+        print(mode, {k: (v["different"], round(v["rel_l2"], 7)) for k, v in metrics.items()
+                     if k in {"patch", "pre", "norm", "qkv", "rotated", "attention", "residual",
+                              "layer0", "layer14", "layer29", "merge_norm", "unfold"}}, flush=True)
+    return reports
+
+
 @torch.inference_mode()
 def capture(args):
     from vllm.model_executor.models.pixtral import PixtralForConditionalGeneration
@@ -100,6 +179,9 @@ def capture(args):
         actual, repeat = run(), run()
         rows[key] = dict(native=compare(native, actual), repeat=compare(repeat, actual))
         print(key, rows[key], flush=True)
+        layers = args.trace / f"{key}.layers.bf16"
+        if layers.exists():
+            rows[key]["layers"] = layer_check(tower, layers, run, native, actual)
     return rows
 
 

@@ -7,6 +7,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 
 namespace {
 namespace fs = std::filesystem;
@@ -22,7 +23,7 @@ void save(const fs::path& path, const std::vector<T>& values) {
     file.close();
 }
 
-void run(const char* file, const char* trace) {
+void run(const char* file, const char* trace, bool chart) {
     artifact::Reader reader(file);
     const auto config = m::parse_text_config(reader.directory().components.at("text").config);
     const bool write = trace && *trace;
@@ -59,9 +60,30 @@ void run(const char* file, const char* trace) {
                 state = state * 1664525U + 1013904223U;
                 value = static_cast<int>(state >> 8) * 0x1p-22F - 2;
             }
+            if (chart) {
+                // Full model preprocessing on a chart with flat regions,
+                // line edges, gradients and repeated patches.
+                std::vector<std::uint8_t> rgb(image.pixels.size());
+                for (int row = 0; row < grid.height(); ++row) {
+                    for (int col = 0; col < grid.width(); ++col) {
+                        auto* p = &rgb[3 * (row * grid.width() + col)];
+                        if (row % 79 < 3 || col % 53 < 3) { continue; }
+                        p[0] = static_cast<std::uint8_t>(col * 255 / grid.width());
+                        p[1] = static_cast<std::uint8_t>(row * 255 / grid.height());
+                        p[2] = ((row / 32 + col / 32) & 1) ? 224 : 48;
+                    }
+                }
+                image = m::process_pixels(rgb, {}, grid.width(), grid.height(), tower.config, grid);
+            }
             t::GuardedDeviceBuffer result(3072 * n * 2);
             Tensor y(result.data(), DType::BF16, {3072, n});
-            m::vision_forward(tower, rope, image, y, arena, events, device);
+            std::optional<DeviceBuffer> storage_trace;
+            Tensor layers;
+            if (offload && write && n <= 110) {
+                storage_trace.emplace(2ULL * 2048 * 4 * n * 43);
+                layers = Tensor(storage_trace->p, DType::BF16, {2048, 4 * n, 43});
+            }
+            m::vision_forward(tower, rope, image, y, arena, events, device, layers);
             device.synchronize();
             auto values = t::from_device<Word>(y.data, y.numel());
             check(!result.verify_guards("vision output") && !scratch.verify_guards("vision workspace") &&
@@ -74,6 +96,9 @@ void run(const char* file, const char* trace) {
                     const auto stem = std::to_string(grid.cols) + "x" + std::to_string(grid.rows);
                     save(fs::path(trace) / (stem + ".pixels.f32"), image.pixels);
                     save(fs::path(trace) / (stem + ".cells.bf16"), values);
+                    if (layers.data) {
+                        save(fs::path(trace) / (stem + ".layers.bf16"), t::from_device<Word>(layers.data, layers.numel()));
+                    }
                 }
                 first[i] = std::move(values);
             } else {
@@ -90,7 +115,8 @@ int main() {
     try {
         const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
         if (!file || !*file || t::cuda_unavailable()) { return 77; }
-        run(file, std::getenv("INFERNIX_TEST_MISTRAL5_VISION_TRACE"));
+        run(file, std::getenv("INFERNIX_TEST_MISTRAL5_VISION_TRACE"),
+            std::getenv("INFERNIX_TEST_MISTRAL5_CHART") != nullptr);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

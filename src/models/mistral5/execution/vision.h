@@ -20,7 +20,11 @@ struct VisionEvents {
 // Emit one contiguous BF16 [3072,cols*rows] matrix. Raw pixels stay
 // live until the upload and every weight until both streams complete.
 // Outputs contain only image cells, never row-break or end tokens.
+// Optional qualification buffer BF16 [2048,patches,43]. In order:
+// patch projection, pre-norm, block 0 attention norm, QKV before
+// and after rotation (three planes each, token-major), attention
+// result, first residual, all 30 block outputs, merge norm and unfold.
 void vision_forward(const VisionTower& tower, const Tensor& rope, const ProcessedImage& image, Tensor& out,
-                    WorkspaceArena& work, VisionEvents& events, DeviceContext& device);
+                    WorkspaceArena& work, VisionEvents& events, DeviceContext& device, Tensor trace = {});
 
 } // namespace infernix::models::mistral5
