@@ -2253,6 +2253,53 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Built (2026-12-18, Codex)** — `e8e7897aa` in
+  `src/runtime/expert_offload/expert_residency.cpp`. Compute the
+  contiguous bank pointer only for full RAM banks. The streamed
+  branch could form a pointer from a null base before discarding it.
+  Same 5090 Windows Release CUDA 13.4, `build_native_target.bat
+  infernix_expert_landing_test infernix_mistral5_tier_real_test`
+  in the §12 confidence build passed. `infernix_expert_landing_test`
+  passed abandoned, rejected, shared and accepted cases.
+  `INFERNIX_TEST_MISTRAL5_TIER=m1.infernix
+  INFERNIX_TEST_MISTRAL5_STRIPE=m1-native.stripe
+  infernix_mistral5_tier_real_test` passed 21 × 4 full vocabulary
+  rows, 63 hits, 12 landed, 345 CPU. Same pin and trace mutations
+  rejected. No sanitizer or full model rerun of this fix.
+  `git diff --cached --check`, local links and table widths passed.
+
+- **Built (2026-12-18, Codex)** — `1cb909798` in
+  `src/models/mistral5/program/experts.cpp`, CLI and server docs
+  with the §12 gate. Same hardware, prompts, flags and baseline
+  as the layout trial below. Candidate built on `3ac7c31e1` with
+  `build_native_target.bat infernix-certify infernix-serve
+  infernix_ops_offloaded_moe_test`. Python 3.11
+  `tools.bench.mistral5_drafting.measure(serve,full,cpu-seed-all-1,k,
+  seeded=True,sampled=True,layout="full")` K1 then K0.
+  `compare(half,full,same_depth=True)` passed IDs, finishes and
+  K1 counts (403/593 per pass). Mutate the initial calibrated fill
+  from half to all frames in full RAM layout, fresh state.
+  - K0 ready 13.73 → 14.07 s, first TTFT 443.05 → 346.34 ms,
+    first/repeat mean TTFT 292.54/287.16 → 279.28/288.19 ms,
+    aggregate prefill 500.27/509.40 → 524.74/508.42 tok/s, decode
+    159.30/164.85 → 158.59/164.24 (combined 162.03 → 161.37),
+    ready plus wall 31.04 → 31.28 s. Faster 9/16 TTFT, 9/16
+    prefill, 5/16 decode, 6/16 wall. Worst TTFT +2.00%, prefill
+    −1.21%, decode −3.85%, wall +2.50%. Retain half.
+  - K1 ready 13.83 → 14.70 s, first TTFT 463.00 → 366.29 ms,
+    means 309.41/294.83 → 297.11/294.34 ms, prefill
+    472.49/495.89 → 493.50/496.86, decode 175.20/190.72 →
+    175.78/190.39 (combined 182.63 → 182.80), ready plus wall
+    29.91 → 30.63 s. Faster 10/16 TTFT, 10/16 prefill, 5/16
+    decode, 8/16 wall. Worst TTFT +2.11%, prefill −.77%, decode
+    −1.64%, wall +2.19%. Retain full for first TTFT on this
+    single-lane INT8 D4 K1 route only. Additional startup cost.
+    No sustained decode gain established. Exclusive remains full.
+    No change to off or saved ranking precedence. Final dispatch
+    compiled in §12, no separate larger-context timing or served
+    validation yet. `git diff --cached --check`, links and table
+    widths passed.
+
 - **Built (2026-12-18, Codex)** — `7633b3c76` layout timing
   follow-up. Same Windows i9-13900K and RTX 5090, CUDA 13.4
   Release. `build_native_target.bat infernix-certify infernix-serve`
