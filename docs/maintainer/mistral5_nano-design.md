@@ -2253,13 +2253,55 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Integrate the existing CPU
-  MXFP4 miss service with Nano generation and verify the channel
-  and error path on the actual resident frame cache. Check greedy
-  and sampled ID equality, host and device accounting, and latency
-  with and without the team on cold expert traffic. Calibrate the
-  split from CPU and PCIe readings. Preserve GPU-only lossless
-  execution and scoring, and gate automatic use on measurements.
+- **Built (2026-12-18, Codex)** — CPU-assisted MXFP4 decode trial `657f98049`
+  (claim `9a83df4af`). In `src/models/mistral5/{sources.cmake,program/{program.h,
+  cpu_assist.cpp,experts.cpp,generation.cpp,lanes.cpp,score.cpp}}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `src/ops/offloaded_sparse_moe/cpu/miss_service.h`
+  and `tests/models/mistral5/{tests.cmake,test_cpu_assist_real.cpp}`.
+  Six workers, 16 jobs, measured host-link split, saved quiet rates and
+  mapped failure word. Charge pinned request, BF16 staging, completion,
+  error and device sequence. A failed channel poisons that instance.
+  Only decode and verification can use CPU. The trial opts in through
+  `INFERNIX_TMP_LINK_SHARE=auto` (or a fixed share below 1).
+  - Windows i9-13900K, RTX 5090, CUDA 13.4, MSVC Release, guarded
+    `build_native_target.bat infernix_mistral5_{cpu_assist,pair,chain,generation,prefix_cache,multimodal}_real_test
+    infernix-serve infernix infernix_bench infernix-perplexity` twice
+    (expand braces), both passed. Pair control recorded at §14.
+    `INFERNIX_TEST_MISTRAL5_SLICE=m1.infernix INFERNIX_TEST_MISTRAL5_CPU_DIR=<fresh>
+    INFERNIX_TMP_LINK_SHARE=auto infernix_mistral5_cpu_assist_real_test.exe`
+    (4,5 exact slice, real routed weights). First eager 220/320 CPU,
+    logits exact, then failed observing the file before the Engine
+    destructor. Scoped the test Engine before reading. Eager and graphs
+    now pass, each 204/320 CPU, pinned staging 6,521,477 B, 32 × 262144
+    forced logits bit-equal to staged scoring, no retained pages.
+    Measured 11,309 experts/s, 24,130 columns/s, 27.6 GB/s and share
+    77/256. Graph reused the saved rates. Trace destination mutated to
+    the rate file refused at plan time. Scoring wrote no state.
+  - Full two-weight artifact, `INFERNIX_TMP_LINK_SHARE={1,auto}
+    py -3.11 -B -m tools.bench.mistral5_drafting --sample --serve <Release/infernix-serve.exe>
+    --artifact <full> --out cpu-{gpu,auto}-1 --max-depth 1` (3.11 CUDA
+    environment, same-depth `compare` on JSON). C1 INT8 graphs, context
+    1024, chunk 512, state off, eight prompts twice, 128 sampled
+    tokens, seed 9017. All 64 responses paired by prompt agree on IDs.
+    K1 accepted 403/593 each pass. K0/K1 measured 11,465/11,780
+    experts/s, 24,494/25,187 columns/s and link shares 77/64 of 256.
+    For first/repeat, mean TTFT ms, aggregate prompt and decode tok/s
+    (1,016 intervals per pass), baseline → assisted
+    - K0 304.02/288.38 → 313.94/288.98, 480.82/507.01 → 465.52/506.26,
+      134.21/139.99 → 158.21/165.07 (combined 137.04 → 161.57).
+    - K1 316.81/297.58 → 333.11/297.55, 461.25/491.24 → 438.75/491.50,
+      135.96/148.65 → 175.94/190.59 (combined 142.02 → 182.97).
+    - Decode faster 32/32 (1.029–1.615×), wall faster 30/32. Worst
+      K0/K1 TTFT +11.34/+17.20%, prompt −10.30/−15.10%, wall
+      +2.66/+2.15%. TTFT won 6/16 and 4/16, prompt 6/16 and 6/16.
+      Ready plus summed wall **worse**, 32.588 → 34.705 and 32.263 →
+      33.487 s. Cold calibration added ~4.2 s without persisted rates.
+      Within assisted runs K1 beat K0 decode 16/16, wall 15/16
+      (worst +0.66%), TTFT and prompt 0/16.
+  - One host, one seed. Worker failure, greedy and higher widths,
+    saved-start timing, startup cost and enabling by default remain
+    to check. No separate model quality or cross-machine claim.
+    `git diff --cached --check`, design links and table widths passed.
 
 - **Built (2026-12-18, Codex)** — `71821410a`, claim `4ed78b562`.
   Expert sidecars and routing records use the existing residency,
