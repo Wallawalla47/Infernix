@@ -1909,6 +1909,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Claimed (2026-12-18, Codex)** — Use the shared ExpertResidency
+  controller in plain generation, including VRAM planning, frame hits,
+  route download, promotion, telemetry and cold vs warm checks.
+
 - **Format and records.** §6.2. Frames, RAM tier, SSD tier, miss planner and drafter pool use `record_stride` and
   carry over. CSF is NVFP4-only and stays off.
 - **Bank kind.** It follows the block-FP8 bank precedent (`MoeGgmlBank::gate_up_format` selects the record kind;
@@ -2489,9 +2493,37 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
-- **Claimed (2026-12-18, Codex)** — Shared physical KV and index pool,
-  request extent permits, capacity planning and contention tests for
-  plain generation. Also checking the CLI memory readings and local HTTP.
+- **Built (2026-12-18, Codex)** — `395752de3`, claim `41d3f69b7`.
+  `src/models/mistral5/program/{program.h,transactions.h,score.cpp,generation.cpp,lanes.cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `docs/serving.md`,
+  `tests/models/mistral5/test_generation_real.cpp`. Generation reserves
+  the complete input extent (the final output draw needs no page).
+  The shared Core pool materializes KV and index leases together as
+  tokens arrive. Noncontiguous pages use a common table for both.
+  Admission waits if capacity is short. Every finish, failure or
+  cancellation returns leases and unused reservation. Automatic sizing
+  checks full layouts including odd counts of 128-byte scale planes.
+  - Windows RTX 5090 sm_120a, CUDA 13.4.92, MSVC Release, shared locks.
+    CLI and HTTP passed as in §15. With the §5.1 full artifact:
+    ```powershell
+    build_native_target.bat infernix_mistral5_generation_real_test infernix_mistral5_engine_real_test
+    .\build-windows\tests\Release\infernix_mistral5_generation_real_test.exe
+    .\build-windows\tests\Release\infernix_mistral5_engine_real_test.exe
+    ```
+    Passed. Two lanes, two BF16 pages, six paired rounds. One long
+    prompt consuming the entire pool ran separately from the second
+    request. Repeated the non-finite fault and recovery. Eight lanes,
+    FP8, 128-token context, automatic plan 16 pages, explicit 513
+    rounded to nine. Refused 64 and 1,025 tokens. Nine requests,
+    12 outputs each, four eight-row rounds, no preemptions, zero occupied
+    pages after completion. Every token matched solo, including 60-token
+    and 67-token prompts crossing a page in decode and prefill respectively.
+    Scoring passed all five cases, same 8.63e-7 worst error as §5.1.
+    `rg -n mistral5_serve_real_test build-windows/tests/CTestTestfile.cmake`
+    confirmed §15 registration with the selected Python 3.11 environment.
+  - Scoped and staged whitespace checks, design links, anchors and
+    table widths passed. No shared prefixes, shared-tail copy-on-write,
+    elastic backing, draft permits or forced pressure replay yet.
 
 - **Built (2026-12-18, Codex)** — `0e6a80187` claim, `540ec8e92`.
   `src/models/mistral5/program/state.{h,cpp}`,
