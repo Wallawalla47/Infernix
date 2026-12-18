@@ -149,6 +149,14 @@ def install_sparse_probe(model):
         raise RuntimeError("sparse probe needs the 4,5 pair")
     CAPTURE["values"] = []
     CAPTURE["routes"] = []
+    CAPTURE["gate_input"] = []
+    CAPTURE["gate_logits"] = []
+
+    def gate_input(_module, args):
+        x = args[0]
+        if x.ndim != 2 or x.shape[1] != 3072 or x.dtype != torch.bfloat16:
+            raise RuntimeError("unexpected shortcut at gate input")
+        CAPTURE["gate_input"].append(x.detach().cpu())
 
     def qkv(module, args, result):
         projected = result[0]
@@ -160,10 +168,15 @@ def install_sparse_probe(model):
 
     def routing(*args, **kwargs):
         weights, ids = original(*args, **kwargs)
+        logits = args[0] if args else kwargs["logits"]
+        if logits.dtype != torch.float32 or logits.shape != (ids.shape[0], 512):
+            raise RuntimeError("unexpected sigmoid routing operand")
+        CAPTURE["gate_logits"].append(logits.detach().cpu())
         CAPTURE["routes"].append(ids.detach().cpu())
         return weights, ids
 
     layers[1].self_attn.qkv_proj.register_forward_hook(qkv)
+    layers[1].mlp.gate.register_forward_pre_hook(gate_input)
     moe.sigmoid_bias_topk = routing
 
 
@@ -307,7 +320,7 @@ def main():
         PATCHES.append("first GDP prefill boundary hooks")
     if args.probe_sparse:
         llm.apply_model(install_sparse_probe)
-        PATCHES.append("sparse V projection and sigmoid_bias_topk captures after decode")
+        PATCHES.append("sparse V, gate input, routing logits and sigmoid_bias_topk captures after decode")
     prefill = SamplingParams(max_tokens=1, temperature=0.0, detokenize=False, prompt_logprobs=0)
     llm.generate([TokensPrompt(prompt_token_ids=ids + generated[:-1])], prefill, use_tqdm=False)
     second = snapshot()
@@ -338,7 +351,8 @@ def main():
         raise RuntimeError("native wide-read gate never evaluated during capture")
     if args.native_wide_norm and not norm_calls:
         raise RuntimeError("native IR norm never evaluated during capture")
-    if args.probe_sparse and any(len(s[key]) != 1 for s in (second, third) for key in ("routes", "values")):
+    if args.probe_sparse and any(len(s[key]) != 1 for s in (second, third)
+                                 for key in ("routes", "values", "gate_input", "gate_logits")):
         raise RuntimeError("incomplete sparse capture")
     report["comparison"] = check_captures(
         first, second, third, prompt=len(ids), generated=len(generated), layers=len(kinds),

@@ -131,7 +131,7 @@ For the 4,5 pair, add `--probe-sparse` to a fresh repeat capture.
 Run the same paired test and comparator. They report differences in
 the actual ten expert IDs as sets, stream errors grouped by agreement,
 and the effect of FP16 storage on each implementation's V values.
-The reference and lossless Nano paths both keep BF16 V. Treat the
+Use BF16 KV for the V control on both reference and lossless runs. Treat the
 FP16 counts as a storage control, and the association between route
 changes and stream errors as observational.
 
@@ -142,6 +142,15 @@ sigmoid and biased top ten on each set of saved post-GDP streams at
 position zero and every route exchange. The gaps are between ranks
 ten and eleven. The fork-side calculation is a counterfactual on its
 inputs. Only Infernix must match that definition.
+
+The sparse probe also records normalized gate inputs and the FP32
+logits consumed by the fork's routing function. The checker reports
+the expert IDs after changing only the norm to one BF16 cast after
+gain (`single`), projecting the fork's actual normalized features
+exactly (`on_gate`), and selecting directly on the fork's recorded
+logits (`on_logits`). The `double_diff` and `single_diff` counts
+compare each normalization to the fork's BF16 gate input. These
+controls separate routing differences from upstream residual drift.
 
 The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
