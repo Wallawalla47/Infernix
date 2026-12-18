@@ -2764,12 +2764,43 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.10 Vision tower (D14)
 
-- **Claimed (2026-12-18, Codex)** — Finish Pixtral patch layout,
-  channel-major 2×2 merge, tower binding and execution through image
-  prefill. Preserve text break/end embeddings and the causal cache
-  identity of the processed pixels. Check the exact transforms first,
-  then compare the tower against the pinned fork and include the
-  temporary working set in admission.
+- **Built (2026-12-18, Codex)** — `964c6f113`, claim `bbe2c6a8f`.
+  Experimental image inputs for text generation via `--vision`. Under
+  `src/models/mistral5` changed `{load,execution}/trunk.{h,cpp}`,
+  `frontend/frontend.{h,cpp}`, `program/{transactions.h,program.h,score.cpp,generation.cpp,chain.cpp,lanes.cpp,prefix.cpp,experts.cpp}`.
+  Also `src/runtime/{engine/{engine,mistral5_instance},contract/option_table}.cpp`,
+  `tests/{fixtures/option_matrix.golden.txt,test_launcher.cpp,models/mistral5/{tests.cmake,test_multimodal_real.cpp}}`
+  and `docs/{cli,serving,launcher}.md`. Default off, streamed on
+  auto. The encoder shares idle text scratch or borrows frames
+  between rounds. A small cache can take a fixed extension instead.
+  Reject an actual frame shortfall at startup. Hold one projected
+  image per lane across chunks and re-encode after Replay. Keep
+  break/end word embeddings, use the same projected successors for
+  MTP. Key complete pages including draft successors by cumulative
+  processed pixel content, exclude restores inside media or unkeyed
+  partial pages, including shifted MTP taps.
+  - Same machine and build commands as `0ef1be6f0` below. From
+    `build-windows\tests\Release`, `infernix_{option_matrix,launcher,mistral5_frontend_images_real,mistral5_multimodal_real}_test.exe`
+    individually, no arguments, passed with
+    `INFERNIX_TEST_MISTRAL5_TEKKEN=E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview\tekken.json`,
+    `INFERNIX_TEST_MISTRAL5_FULL=E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix`.
+    In-memory JavaScript copy arithmetic vs per-token indexing
+    over 7 grids, 5 offsets and 17 widths matched 326655 positions
+    across 45711 chunks. Real test placed 7×3 and 2×5 images
+    at tokens 64 and 90. Same IDs with no pixels, original image
+    and changed colors all had different logits. A→A restored
+    161/162 tokens, no encode. Text→A and A→B restored zero.
+    Three full 262144-way rows for both images, with and without
+    reuse, and 16 greedy tokens matched across placements/chunks.
+    A single resident plain call (512 chunk, 7178 frames, 7.27 GiB
+    GPU, 46.12 GiB pinned) had 297.3 ms cold TTFT including 47.2 ms
+    encode and 9.7 ms reused. Streamed K1 (13 chunk, 7916 frames,
+    5.09 GiB GPU, 49.23 GiB pinned) had 577.7/261.0/12.7 ms.
+    Configurations differ, no isolated speed attribution.
+    The final shortfall guard and last-delimiter accounting change
+    rebuilt cleanly after this test. No forced allocation shortfall,
+    image preemption, public media HTTP or R1 language-quality pass
+    yet. **The independent tower discrepancy below is still open.**
 - **Built (2026-12-18, Codex)** — `0ef1be6f0` adds optional BF16
   boundary traces to `src/models/mistral5/execution/vision.{cpp,h}`,
   `tests/models/mistral5/test_vision_real.cpp` and reset controls
