@@ -137,12 +137,13 @@ class TensorOutput:
             word = bytes(weight_multiplier)
             if len(word) != 4 or not valid_positive_fp32_word(struct.unpack("<I", word)[0]):
                 raise ValueError(f"{obj.id}: the weight multiplier must be one finite positive FP32 word")
+            # Refused before any byte or coverage is written: a caller that handles it can retry the block.
+            if self._divisor is not None and self._divisor != weight_multiplier:
+                raise ValueError(f"{obj.id}: weight multiplier changed between row blocks")
             self.write_bytes(row_begin // 16 * g.blocks * 144, encode_nvfp4_rg16_rows(codes, scales))
             if self._divisor is None:
                 self.write_bytes(g.multiplier_offset, weight_multiplier)
                 self._divisor = bytes(weight_multiplier)
-            elif self._divisor != weight_multiplier:
-                raise ValueError(f"{obj.id}: weight multiplier changed between row blocks")
         elif isinstance(self.format, Fp8GroupFormat):
             # Whole 16-row tiles: a tile's scale run is contiguous, so a block of tiles is one run.
             if row_begin % 16 or rows % 16:
@@ -167,6 +168,8 @@ class TensorOutput:
                 raise ValueError(
                     f"{obj.id}: NVFP4 output needs whole 128-row tiles and its divisor or multiplier"
                 )
+            if self._divisor is not None and self._divisor != coefficient:
+                raise ValueError(f"{obj.id}: weight divisor or multiplier changed between row blocks")
             g = block_scale_geometry(self.format, obj.shape)
             local = block_scale_geometry(self.format, (rows, k))
             block = memoryview(encode_nvfp4(codes, scales, coefficient, (rows, k)))
@@ -178,7 +181,5 @@ class TensorOutput:
             if self._divisor is None:
                 self.write_bytes(g.weight_divisor_offset, coefficient)
                 self._divisor = bytes(coefficient)
-            elif self._divisor != coefficient:
-                raise ValueError(f"{obj.id}: weight divisor or multiplier changed between row blocks")
         else:
             raise TypeError(f"{obj.id}: direct format does not accept quantized codes")

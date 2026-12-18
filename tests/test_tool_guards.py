@@ -65,6 +65,8 @@ def test_verify_artifact_fails_when_nothing_was_compared(monkeypatch: pytest.Mon
             self.directory = type("Directory", (), {})()
             self.directory.components = {"text": {"config": {"ngram_table": {"format": "fp8"}}}}
             self.directory.bindings = {}
+            self.directory.uses = ()
+            self.directory.provenance = {}
 
         def __enter__(self) -> "Opened":
             return self
@@ -72,7 +74,9 @@ def test_verify_artifact_fails_when_nothing_was_compared(monkeypatch: pytest.Mon
         def __exit__(self, *_: object) -> None:
             return None
 
-    model = type("Model", (), {"parameters": {}})()
+    model = type("Model", (), {"parameters": {}, "components": {}})()
+    monkeypatch.setattr(verify_artifact, "replay_recipe",
+                        lambda *_: type("Prepared", (), {"uses": (), "auxiliaries": ()})())
     monkeypatch.setattr(verify_artifact, "SafetensorsSource", Opened)
     monkeypatch.setattr(verify_artifact, "Artifact", Opened)
     monkeypatch.setattr(verify_artifact.qwen4, "build_model", lambda *_, **__: model)

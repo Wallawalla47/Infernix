@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import tempfile
 import uuid
 
@@ -715,6 +716,25 @@ def make_directory(identity, old_objects):
     }
 
 
+def file_state(status):
+    """What identifies the bytes validated: file identity, size and modification time."""
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
+
+
+def check_source_unchanged(stream, state):
+    """Refuse an input that is not the file read_v2 validated (replaced under its name) or has been written since."""
+    if file_state(os.fstat(stream.fileno())) != state:
+        raise ValueError("the v2 input changed while it was being upgraded")
+
+
+def remove_quietly(path, what):
+    """Remove an owned file; a failure is named on stderr and never replaces the outcome being reported."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"{what} {path} was not removed: {error}", file=sys.stderr, flush=True)
+
+
 def read_v2(path):
     with path.open("rb") as stream:
         header = stream.read(16)
@@ -745,7 +765,7 @@ def read_v2(path):
                 scalar = struct.unpack("<f", stream.read(4))[0]
                 if not math.isfinite(scalar) or scalar <= 0:
                     raise ValueError("invalid v2 activation scalar")
-        return directory, start, size - start
+        return directory, start, size - start, file_state(os.fstat(stream.fileno()))
 
 
 def layout(entry, directory, payload):
@@ -783,7 +803,7 @@ def upgrade(input_path, output_path):
     input_path, output_path = Path(input_path), Path(output_path)
     if input_path.resolve() == output_path.resolve():
         raise ValueError("input and output must differ")
-    old, source_start, source_payload = read_v2(input_path)
+    old, source_start, source_payload, source_state = read_v2(input_path)
     directory = make_directory(old["identity"], old["objects"])
     template_name = (
         "qwen3_8.jinja"
@@ -814,6 +834,8 @@ def upgrade(input_path, output_path):
     temporary, published = [], []
     try:
         with input_path.open("rb") as source:
+            # The offsets were validated on the file read_v2 saw: this must be that file.
+            check_source_unchanged(source, source_state)
             source.seek(source_start)
             cursor = 0
             for index, (target, file) in enumerate(zip(targets, directory["files"])):
@@ -860,17 +882,19 @@ def upgrade(input_path, output_path):
                     output.flush()
                     sync_data(output.fileno())
                     discard_pages(output.fileno())
+            check_source_unchanged(source, source_state)  # nothing wrote to it while it was copied
             discard_pages(source.fileno())
         for index in [*range(1, len(targets)), 0]:
             os.link(temporary[index], targets[index])
             published.append(targets[index])
     except BaseException:
-        for path in published:
-            path.unlink(missing_ok=True)
+        # Each owned file is removed on its own; one that cannot be does not keep the rest, nor hide the error.
+        for path in reversed(published):
+            remove_quietly(path, "published file")
         raise
     finally:
         for path in temporary:
-            path.unlink(missing_ok=True)
+            remove_quietly(path, "staging file")
     print(
         f"upgraded {input_path} -> {output_path}: weights preserved, {template_name} installed, {len(targets)} files",
         flush=True,

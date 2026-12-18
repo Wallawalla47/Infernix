@@ -99,8 +99,10 @@ def _plan(
     return new_entry, renames, old_region, new_region
 
 
-def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
-    """The entry's conversion report with the moved output files updated, or None without a report.
+def _renamed_report_text(entry: Path, moves: dict[Path, Path], artifact_id: str) -> tuple[str | None, str | None]:
+    """The entry's conversion report with the moved output files updated, and None; or (None, why) where the
+    report beside the entry is not this artifact's (RX-753: an old conversion's report left at the name must not
+    follow the new model), which leaves it where it is; or (None, None) without a report.
 
     Only the fields that name the moved output set change, and only where the whole value is one of
     the old files: `output`, and each `files` item (a path string or an object's `path`). A value names an
@@ -112,13 +114,20 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
     identity = {os.path.normcase(os.path.abspath(old)): new.name for old, new in moves.items()}
     report = entry.with_name(entry.name + REPORT_SUFFIX)
     if not report.exists():
-        return None
+        return None, None
     try:
         value = json.loads(report.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ArtifactError(f"{report}: the conversion report cannot be read as JSON ({error})") from error
     if not isinstance(value, dict):
         raise ArtifactError(f"{report}: the conversion report is not a JSON object")
+    if value.get("artifact_id") != artifact_id:
+        recorded = value.get("artifact_id")
+        return None, (
+            f"{report} was left in place: it records "
+            + (f"artifact {recorded}" if isinstance(recorded, str) else "no artifact id")
+            + f", not this artifact's {artifact_id}"
+        )
 
     def moved(item: str) -> str:
         if item in bare:
@@ -144,15 +153,59 @@ def _renamed_report_text(entry: Path, moves: dict[Path, Path]) -> str | None:
             item["path"] = moved(item["path"])
         else:
             files[index] = moved(item)
-    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n", None
+
+
+def _libc_rename_noreplace():
+    """The C library's atomic no-replace rename as a call (old, new) -> errno (0 on success), or None: Linux's
+    renameat2 with RENAME_NOREPLACE, macOS's renamex_np with RENAME_EXCL."""
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return None
+    if hasattr(libc, "renameat2"):
+        at_fdcwd, noreplace = -100, 1
+
+        def call(old: bytes, new: bytes) -> int:
+            return 0 if libc.renameat2(at_fdcwd, old, at_fdcwd, new, noreplace) == 0 else ctypes.get_errno()
+
+        return call
+    if hasattr(libc, "renamex_np"):
+        def call(old: bytes, new: bytes) -> int:
+            return 0 if libc.renamex_np(old, new, 4) == 0 else ctypes.get_errno()  # RENAME_EXCL
+
+        return call
+    return None
+
+
+def _posix_rename_noreplace(old: Path, new: Path, call=None) -> None:
+    """Rename atomically without replacing a file at `new` (RX-1390), or refuse: a check followed by rename(2)
+    would replace a file another publisher put there in between."""
+    import errno
+
+    call = call if call is not None else _libc_rename_noreplace()
+    if call is None:
+        raise ArtifactError(f"cannot publish {new}: the file system has no hard links and this system has no "
+                            "no-replace rename")
+    failure = call(os.fsencode(old), os.fsencode(new))
+    if failure == 0:
+        return
+    if failure == errno.EEXIST:
+        raise ArtifactError(f"{new} already exists")
+    if failure in (errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", errno.EINVAL),
+                   getattr(errno, "EOPNOTSUPP", errno.EINVAL)):
+        raise ArtifactError(f"cannot publish {new}: its file system supports neither hard links nor a no-replace "
+                            "rename")
+    raise OSError(failure, os.strerror(failure), str(old), None, str(new))
 
 
 def _publish(old: Path, new: Path) -> bool:
     """Give `old`'s file the name `new` without replacing a file another publisher put there since the plan
     checked it (RX-1390): a hard link, which fails on an existing name, keeping `old` (True), or where the file
-    system has no hard links, a rename after checking the name is free (False: `old` is gone). Windows' rename
-    refuses an existing destination itself; a POSIX rename would replace one that appeared after the check, the
-    only window left on such a file system."""
+    system has no hard links, an atomic no-replace rename (False: `old` is gone): Windows' rename refuses an
+    existing destination itself; on POSIX the kernel's no-replace rename, or a refusal where there is none."""
     try:
         os.link(old, new)
         return True
@@ -160,9 +213,13 @@ def _publish(old: Path, new: Path) -> bool:
         raise ArtifactError(f"{new} already exists") from None
     except OSError:
         pass  # no hard links here (FAT, exFAT, some network shares): rename instead
-    if new.exists():
-        raise ArtifactError(f"{new} already exists")
-    os.rename(old, new)
+    if os.name == "nt":
+        try:
+            os.rename(old, new)  # MoveFileEx without MOVEFILE_REPLACE_EXISTING: refuses an existing name
+        except FileExistsError:
+            raise ArtifactError(f"{new} already exists") from None
+    else:
+        _posix_rename_noreplace(old, new)
     return False
 
 
@@ -171,18 +228,25 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
     new_entry, renames, old_region, new_region = _plan(entry, new_name, numbered)
     names = {entry.name: new_entry.name}
     names.update({old.name: new.name for old, new in renames})
-    report_text = _renamed_report_text(entry, {entry: new_entry, **dict(renames)})
+    with Artifact(entry) as current:
+        entry_id = current.artifact_id.hex()
+    report_text, report_note = _renamed_report_text(entry, {entry: new_entry, **dict(renames)}, entry_id)
     old_report = entry.with_name(entry.name + REPORT_SUFFIX)
     new_report = new_entry.with_name(new_entry.name + REPORT_SUFFIX)
     staged = None
     if report_text is not None:
-        # Staged before anything moves, so a failure to write it leaves the set untouched.
+        # Staged before anything moves, so a failure to write it leaves the set untouched; the staging file is ours
+        # from its creation, so a failed write or close removes it and raises the original error (RX-754).
         descriptor, staged_name = tempfile.mkstemp(
             prefix=new_report.name + ".", suffix=".tmp", dir=entry.parent
         )
         staged = Path(staged_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(report_text)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                stream.write(report_text)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
     # Every step leaves a loadable set if the process or host stops there (RX-1395): the continuations gain their
     # new names beside the old ones (hard links), the entry is rewritten to name them (loadable at its old name),
     # the entry gains its new name, and only once the set verifies at its new names are the old names removed.
@@ -250,6 +314,7 @@ def rename(entry: str | Path, new_name: str, *, numbered: bool = False) -> dict:
         "artifact_id": artifact_id,
         "renamed": {old: new for old, new in names.items()},
         "report": str(report) if report else None,
+        "report_left": report_note,
         "not_renamed": others,
     }
 

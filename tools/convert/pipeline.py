@@ -15,7 +15,7 @@ import torch
 
 from tools.artifact.schema import ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES, _report_cleanup
+from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES, _report_cleanup, require_hard_links
 
 from .graft import Graft
 from .model import Model
@@ -162,6 +162,7 @@ def convert(
         raise FileExistsError(
             f"conversion output already exists: {path} or {report_path}"
         )
+    require_hard_links(path.parent)  # before any expensive work: publication is hard-link only
     chosen_device = torch.device(device)
     if chosen_device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA conversion requested but CUDA is unavailable")
@@ -188,6 +189,7 @@ def convert(
     uses = list(prepared.uses)
     copies = []
     graft_reports = []
+    grafted_formats: list[str] = []
     for graft in grafts:
         graft.check(model)
         graft_specs, graft_bindings, graft_uses, graft_copies = graft.place(
@@ -196,6 +198,7 @@ def convert(
         if set(graft_bindings) & set(bindings):
             raise ValueError(f"grafted {graft.component}: its parameters are also converted")
         specs += graft_specs
+        grafted_formats += [spec.format for spec in graft_specs]
         bindings.update(graft_bindings)
         uses += graft_uses
         copies += [(graft, new, old) for new, old in graft_copies]
@@ -222,10 +225,10 @@ def convert(
         "max_buffered_bytes": max_buffered_bytes,
         "provenance": provenance,
         "preparation_seconds": preparation_seconds,
-        "parameters": len(model.parameters),
-        "uses": len(prepared.uses),
+        "parameters": len(bindings),  # the published artifact's: grafted components included
+        "uses": len(uses),
         "objects": len(specs),
-        "formats": dict(Counter(job.spec.format for job in prepared.weights)),
+        "formats": dict(Counter([job.spec.format for job in prepared.weights] + grafted_formats)),
         "methods": [
             {
                 "object": job.spec.id,

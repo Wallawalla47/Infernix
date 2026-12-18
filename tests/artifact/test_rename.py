@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ def _sharded(path: Path) -> bytes:
         identity = writer.artifact_id
     report = {
         "output": str(path),
+        "artifact_id": identity.hex(),
         "files": [path.name] + [f"{path.name}.part-{i:04d}" for i in (1, 2, 3)],
     }
     path.with_name(path.name + ".conversion.json").write_text(json.dumps(report))
@@ -84,6 +86,30 @@ def test_a_name_taken_by_another_publisher_mid_rename_is_not_replaced(tmp_path, 
         rename(old, "model.infernix")
     assert taken.read_bytes() == b"another model"
     assert _loads(old) and not (tmp_path / "model.infernix.part-0001").exists()
+
+
+def test_posix_rename_without_hard_links_never_replaces(tmp_path):
+    # RX-1390: where hard links fail on POSIX, the rename is the kernel's no-replace one: a name taken in between
+    # is reported, not replaced, and a system without one refuses rather than check-then-rename.
+    import errno
+
+    from tools.artifact import rename as module
+
+    old, new = tmp_path / "a", tmp_path / "b"
+    old.write_bytes(b"model")
+    new.write_bytes(b"another model")
+    calls = []
+
+    def taken(source: bytes, target: bytes) -> int:
+        calls.append((source, target))
+        return errno.EEXIST
+
+    with pytest.raises(ArtifactError, match="already exists"):
+        module._posix_rename_noreplace(old, new, call=taken)
+    with pytest.raises(ArtifactError, match="neither hard links nor a no-replace rename"):
+        module._posix_rename_noreplace(old, new, call=lambda source, target: errno.EINVAL)
+    assert calls == [(os.fsencode(old), os.fsencode(new))]
+    assert new.read_bytes() == b"another model" and old.read_bytes() == b"model"
 
 
 def test_rename_moves_volumes_and_keeps_payload_in_place(tmp_path):
@@ -186,6 +212,7 @@ def test_report_changes_only_the_moved_output_files(tmp_path):
         json.dumps(
             {
                 "output": str(old),
+                "artifact_id": _identity(old),
                 "files": [{"path": p, "payload_bytes": 1} for p in parts],
                 "provenance": {"draft": str(tmp_path / "draft-model.ninfer"), "note": "model.ninfer"},
             }
@@ -210,8 +237,75 @@ def test_rejects_a_path_as_the_new_name(tmp_path):
         rename(old, "sub/model.infernix")
 
 
+def _identity(entry: Path) -> str:
+    with Artifact(entry) as artifact:
+        return artifact.artifact_id.hex()
+
+
 def _set_report(tmp_path: Path, report) -> None:
+    report = {**report, "artifact_id": _identity(tmp_path / "model.ninfer")}
     (tmp_path / "model.ninfer.conversion.json").write_text(json.dumps(report))
+
+
+def test_a_report_of_another_artifact_stays_behind(tmp_path):
+    # RX-753: a report an earlier conversion left at the entry's name names another artifact: it neither follows the
+    # model to its new name nor loses its own, and the result says why.
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    stale = {"output": str(old), "artifact_id": "00" * 16, "files": ["model.ninfer"]}
+    (tmp_path / "model.ninfer.conversion.json").write_text(json.dumps(stale))
+
+    result = rename(old, "model.infernix")
+
+    assert result["report"] is None
+    assert "left in place" in result["report_left"] and "00" * 16 in result["report_left"]
+    assert json.loads((tmp_path / "model.ninfer.conversion.json").read_text()) == stale
+    assert not (tmp_path / "model.infernix.conversion.json").exists()
+    assert _loads(tmp_path / "model.infernix")
+
+
+def test_a_report_without_an_artifact_id_stays_behind(tmp_path):
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    (tmp_path / "model.ninfer.conversion.json").write_text(json.dumps({"output": str(old), "files": []}))
+
+    result = rename(old, "model.infernix")
+
+    assert result["report"] is None and "no artifact id" in result["report_left"]
+    assert (tmp_path / "model.ninfer.conversion.json").exists()
+
+
+def test_a_failed_report_staging_write_leaves_no_file(tmp_path, monkeypatch):
+    # RX-754: the staging file exists once mkstemp returns; a write or close failure removes it and raises the
+    # original error, with nothing moved.
+
+    from tools.artifact import rename as module
+
+    old = tmp_path / "model.ninfer"
+    _sharded(old)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real_fdopen = module.os.fdopen
+
+    class Failing:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stream.close()
+            return False
+
+        def write(self, text):
+            raise OSError(28, "No space left on device (injected)")
+
+    monkeypatch.setattr(module.os, "fdopen", lambda fd, *a, **k: Failing(real_fdopen(fd, *a, **k)))
+    with pytest.raises(OSError, match="injected"):
+        rename(old, "model.infernix")
+    monkeypatch.setattr(module.os, "fdopen", real_fdopen)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 def test_report_paths_match_by_file_identity_and_keep_their_form(tmp_path, monkeypatch):

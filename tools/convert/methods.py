@@ -59,6 +59,12 @@ class AuxiliaryValue:
         raw = value if isinstance(value, bytes) else struct.pack("<f", value)
         if len(raw) != 4 or not valid_positive_fp32_word(struct.unpack("<I", raw)[0]):
             raise ValueError("activation input scale must be positive finite FP32")
+        # The engine encodes activations with fl32(1 / s) (src/ops/weight_input.cpp, lossless_quantize.cu): a
+        # scale below 1 / FLT_MAX would give an infinite factor.
+        try:
+            struct.pack("<f", 1.0 / struct.unpack("<f", raw)[0])
+        except OverflowError:
+            raise ValueError("activation input scale is too small: its FP32 reciprocal overflows") from None
         return cls("fp32", (), raw)
 
 

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from .model import Parameter
+from .model import Model, Parameter
 from .recipe import Recipe
+from .resources import MAX_TOKEN_ID, token_table
 from .sources.logical import LogicalSource, array_source, gather_source
 
 DEFAULT_RANKING = (
@@ -46,6 +48,59 @@ def select_shortlist(total: np.ndarray, n: int, force_include=()) -> np.ndarray:
     return np.ascontiguousarray(selected[np.argsort(-counts[selected], kind="stable")])
 
 
+def _byte_level_decoder() -> dict[str, int]:
+    """The GPT-2 byte-level alphabet's character -> byte map (src/text/tokenizer.cpp build_byte_level_decoder)."""
+    visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    spare = (value for value in range(256) if value not in visible)
+    table = {chr(byte): byte for byte in visible}
+    for offset, byte in enumerate(spare):
+        table[chr(256 + offset)] = byte
+    return table
+
+
+def vocabulary_spellings(tokenizer: dict, config: dict) -> list[bytes]:
+    """Each public token id's bytes as the engine spells them (Engine::detokenize_bytes of one id): a vocabulary entry
+    is its byte-level decoding; an added token's content is its own UTF-8 bytes (src/text/tokenizer.cpp)."""
+    ids, _ = token_table(tokenizer, config, MAX_TOKEN_ID + 1)
+    vocabulary = set(tokenizer["model"]["vocab"].values())
+    decoder = _byte_level_decoder()
+    return [bytes(decoder[c] for c in ids[i]) if i in vocabulary else ids[i].encode("utf-8") for i in range(len(ids))]
+
+
+def vocabulary_fingerprint(tokenizer: dict, config: dict) -> str:
+    """FNV-1a 64 over each public token id's bytes, in id order, each preceded by its length (u32 little-endian), as 16
+    hex digits: apps/perplexity vocabulary_fingerprint's rule over the token ids of the tokenizer's domain."""
+    hash_value = 14695981039346656037
+    for data in vocabulary_spellings(tokenizer, config):
+        for byte in len(data).to_bytes(4, "little") + data:
+            hash_value = ((hash_value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{hash_value:016x}"
+
+
+def model_vocabulary_fingerprint(model: Model) -> str:
+    """The fingerprint of the final tokenizer resources the artifact will carry."""
+    try:
+        tokenizer = json.loads(model.resources["resource/text/tokenizer.json"])
+        config = json.loads(model.resources["resource/text/tokenizer_config.json"])
+    except KeyError:
+        raise ValueError("the model carries no final tokenizer resources to bind a ranking to") from None
+    return vocabulary_fingerprint(tokenizer, config)
+
+
+def ranking_vocabulary(ranking: Path) -> str:
+    """The vocabulary fingerprint recorded in the manifest of ``PREFIX.counts.i64`` (``PREFIX.manifest.json``)."""
+    if not ranking.name.endswith(".counts.i64"):
+        raise ValueError(f"{ranking}: a ranking is PREFIX.counts.i64 with its PREFIX.manifest.json beside it")
+    manifest = ranking.with_name(ranking.name[: -len(".counts.i64")] + ".manifest.json")
+    try:
+        record = json.loads(manifest.read_text(encoding="utf-8")).get("vocabulary_fingerprint")
+    except FileNotFoundError:
+        raise ValueError(f"{ranking}: its manifest {manifest.name} is missing") from None
+    if not isinstance(record, str) or len(record) != 16:
+        raise ValueError(f"{manifest}: records no vocabulary_fingerprint (python -m tools.freq_corpus.bind_ranking)")
+    return record
+
+
 def add_proposal(
     recipe: Recipe,
     *,
@@ -61,6 +116,10 @@ def add_proposal(
     ranking = Path(ranking)
     if ranking.stat().st_size == 0 or ranking.stat().st_size % (vocab * 8):
         raise ValueError("ranking must contain complete int64 vocabulary rows")
+    # The counts belong to the token spellings they were measured under: a tokenizer revision that swapped ordinary
+    # ids keeps every size and permutation check satisfied (RX-746).
+    if ranking_vocabulary(ranking) != model_vocabulary_fingerprint(model):
+        raise ValueError(f"{ranking}: measured under another vocabulary than this artifact's final tokenizer")
     total = np.fromfile(ranking, dtype="<i8", count=vocab)
     selected = select_shortlist(
         total[: model.token_count], rows, model.special_token_ids

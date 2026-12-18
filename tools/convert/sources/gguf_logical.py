@@ -95,7 +95,12 @@ def plain(store: GgufStore, name: str, shape: tuple[int, ...], *, minus_one: boo
         if not cache:
             v = torch.from_numpy(store.plain(name).reshape(-1).astype(np.float64))
             if minus_one:
-                v = v - 1.0  # exact in binary64
+                scale = v
+                v = v - 1.0
+                # Exact in binary64 unless the scale is far below one (2^-60 - 1 rounds to -1, which the runtime's
+                # offset + 1 turns into zero): the offset must give the stored scale back.
+                if not torch.equal(v + 1.0, scale):
+                    raise ValueError(f"{name}: a scale is too small for its offset (scale - 1) to be exact")
             if bf16_exact and not torch.equal(v.to(torch.bfloat16).to(torch.float64), v):
                 raise ValueError(f"{name}: a value is not exact in BF16" + (" after undoing +1" if minus_one else ""))
             cache.append(v)

@@ -8,6 +8,12 @@ import os
 from pathlib import Path
 
 
+def _is_part_of(name: str, entry: str) -> bool:
+    prefix = f"{entry}.part-"
+    digits = name[len(prefix):]
+    return name.startswith(prefix) and len(digits) == 4 and digits.isdigit()
+
+
 def check_report_path(report: Path | None, inputs: list[Path | None]) -> None:
     """Refuses an output that names an input: the model's files, the artifact and its continuation files, the n-gram
     volume, ... A directory input stands for the files directly in it."""
@@ -23,6 +29,8 @@ def check_report_path(report: Path | None, inputs: list[Path | None]) -> None:
             candidates += [p for p in item.iterdir() if p.is_file()]
         elif item.suffix == ".infernix" and item.parent.is_dir():  # an entry and its continuation files
             candidates += [p for p in item.parent.iterdir() if p.suffix == ".infernix"]
+        if item.parent.is_dir():  # the writer's continuation files: <entry name>.part-NNNN (tools/artifact/writer.py)
+            candidates += [p for p in item.parent.iterdir() if _is_part_of(p.name, item.name)]
         candidates.append(item)
     target = os.path.normcase(os.path.abspath(report))
     for candidate in candidates:

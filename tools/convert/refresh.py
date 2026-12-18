@@ -25,7 +25,7 @@ import torch
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ResourceObject, ResourceSpec, TensorSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
+from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES, require_hard_links
 
 from .model import Model
 from .pipeline import discard_staged, publish_report, stage_report
@@ -53,6 +53,10 @@ def _verified_report(existing: Artifact) -> dict | None:
     return report
 
 
+def _canonical(record: dict) -> str:
+    return json.dumps(record, sort_keys=True)
+
+
 def _object_ids(binding: dict) -> list[str]:
     if "object" in binding:
         return [binding["object"]]
@@ -61,6 +65,10 @@ def _object_ids(binding: dict) -> list[str]:
 
 def _in(name: str, components: Sequence[str]) -> bool:
     return any(name.startswith(component + "/") for component in components)
+
+
+EXECUTION_SETTINGS = ("expert_a4_activations",)
+DERIVED_FROM_TEXT_HEAD = ("dspark/markov/fold", "dspark/markov/fold_bias")
 
 
 def _check_configuration(model: Model, old, components: Sequence[str]) -> None:
@@ -86,6 +94,17 @@ def _check_configuration(model: Model, old, components: Sequence[str]) -> None:
         if one_sided:
             print(f"--refresh {component}: keeping the artifact's configuration; the model now builds it with "
                   f"other fields ({', '.join(one_sided[:6])})")
+    # Settings of the text configuration that decide the arithmetic every refreshed expert runs (the runtime's
+    # activation default follows ``expert_a4_activations``): compared as effective values, so a side that omits one
+    # (and so runs the default) differs from a side that sets it, whichever component is refreshed.
+    stored_text, built_text = (r.get("text", {}).get("config", {}) for r in (old.components, model.components))
+    for key in EXECUTION_SETTINGS:
+        if stored_text.get(key) != built_text.get(key):
+            raise ValueError(
+                f"--refresh: the artifact's text {key} is {stored_text.get(key)!r} but the model now builds "
+                f"{built_text.get(key)!r}; the refreshed weights would run under another arithmetic than they were "
+                "converted for, so convert afresh"
+            )
     built_id = (model.components.get("text", {}).get("config", {}).get("ngram_table") or {}).get("volume_id")
     stored_id = (old.components.get("text", {}).get("config", {}).get("ngram_table") or {}).get("volume_id")
     if built_id is not None and built_id != stored_id:
@@ -132,12 +151,18 @@ def refresh(
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
         raise FileExistsError(f"refresh output already exists: {path} or {report_path}")
+    require_hard_links(path.parent)
     if not components:
         raise ValueError("--refresh names at least one component")
     old = existing.directory
     for component in components:
         if component not in old.components or component not in model.components:
             raise ValueError(f"--refresh {component}: the artifact and the model must both have this component")
+    if any(name in old.bindings for name in DERIVED_FROM_TEXT_HEAD) and ("text" in components) != ("dspark" in components):
+        # DSpark's Fold tables are numeric derivations of the text unembedding: refreshing one side alone would
+        # pair projections with a head they were not derived from.
+        raise ValueError("--refresh: DSpark's Fold and FoldBias derive from the text head; refresh text and dspark "
+                         "together (or neither)")
     _check_configuration(model, old, components)
     _check_resource_overrides(model, existing, resource_overrides)
     start = time.perf_counter()
@@ -146,6 +171,12 @@ def refresh(
         device=str(torch.device(device)),
         rows_per_chunk=rows_per_chunk,
         only=lambda names: any(_in(name, components) for name in names),
+        # The kept Uses' auxiliaries are not prepared, but they hold their ids in the numbering of the artifact.
+        reserved_auxiliaries={
+            (use["parameter"], use["input"]): len(use.get("auxiliaries") or {})
+            for use in old.uses
+            if not _in(use["parameter"], components)
+        },
     )
 
     # The refreshed objects: every job whose parameters are all refreshed, and every auxiliary a refreshed Use
@@ -167,8 +198,9 @@ def refresh(
     for name in sorted(names):
         if prepared.bindings.get(name) != old.bindings[name]:
             raise ValueError(f"{name}: its binding differs from the artifact's")
-    new_uses = sorted((u for u in prepared.uses if _in(u["parameter"], components)), key=json.dumps)
-    old_uses = sorted((u for u in old.uses if _in(u["parameter"], components)), key=json.dumps)
+    # Equal as records: members in any order (the order of the list itself is not meaningful).
+    new_uses = sorted((u for u in prepared.uses if _in(u["parameter"], components)), key=_canonical)
+    old_uses = sorted((u for u in old.uses if _in(u["parameter"], components)), key=_canonical)
     if new_uses != old_uses:
         raise ValueError("the refreshed parameters' Uses differ from the artifact's")
     auxiliary_ids = {

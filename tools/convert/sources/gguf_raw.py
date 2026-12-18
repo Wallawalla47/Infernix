@@ -265,6 +265,8 @@ class GgufStore:
             raise ValueError(f"{name}: rows [{row_begin},{row_end}) exceed {t.rows}")
         first = t.offset + row_begin * t.row_bytes
         data = self._map(t.file)[first : first + (row_end - row_begin) * t.row_bytes]
+        # The map is made once; a file edited in place between chunks keeps it, so every chunk re-checks the identity.
+        self._check_unchanged(t.file)
         self.bytes_read += data.size
         return data.reshape(row_end - row_begin, t.row_bytes)
 

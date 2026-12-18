@@ -37,6 +37,8 @@ FRONTEND_FILES = (
     "vocab.json", "merges.txt", "preprocessor_config.json", "video_preprocessor_config.json",
 )
 
+REQUIRED_FILES = ("config.json",)  # the others are optional: a checkpoint may lack them
+
 REQUEST_BYTES = 256 << 20  # the most one ranged request asks for
 BLOCK_BYTES = 1 << 20  # the most one read of a response body takes
 GAP_BYTES = 1 << 20  # tensors closer than this share a request
@@ -104,8 +106,11 @@ def _fetch_into(stage: Path, repo: str, revision: str, patterns: list[str], file
         try:
             data = _get(_url(repo, revision, name))
         except urllib.error.HTTPError as error:
-            if error.code == 404:
+            if error.code == 404 and name not in REQUIRED_FILES:
                 continue
+            if error.code == 404:
+                raise ValueError(f"{repo}@{revision} has no {name}: a tensors-only fetch is unusable by the GGUF "
+                                 "import and the n-gram tools, which read the checkpoint config") from error
             raise
         (stage / name).write_bytes(data)
     index = json.loads(_get(_url(repo, revision, "model.safetensors.index.json")))
@@ -133,6 +138,12 @@ def _fetch_into(stage: Path, repo: str, revision: str, patterns: list[str], file
             _check_descriptor(shard, name, info.get(name))
         # Nearby ranges share a request group.
         spans = sorted((info[n]["data_offsets"][0], info[n]["data_offsets"][1], n) for n in names)
+        # Each tensor owns its bytes: overlapping spans would be written in source-block order into regions the
+        # header reserves per tensor, interleaving them.
+        occupied = [span for span in spans if span[0] < span[1]]
+        for (_, previous_end, previous), (begin, _, name) in zip(occupied, occupied[1:]):
+            if begin < previous_end:
+                raise ValueError(f"{shard}: tensors {previous!r} and {name!r} overlap in the data region")
         groups: list[list[tuple[int, int, str]]] = []
         for span in spans:
             if groups and span[0] - groups[-1][-1][1] <= GAP_BYTES and span[1] - groups[-1][0][0] <= REQUEST_BYTES:

@@ -9,6 +9,7 @@ from __future__ import annotations
 from math import isfinite, isqrt
 from pathlib import Path
 import struct
+import torch
 from typing import Mapping
 
 from .expert_banks import ExpertBankSource
@@ -51,6 +52,23 @@ def _fixed(config, key, value, label):
         and type(config[key]) is not bool
     ):
         raise ValueError(f"{label}.{key}: expected {value!r}, got {config[key]!r}")
+
+
+def _finite_checkpoint(source: LogicalSource) -> LogicalSource:
+    """A checkpoint's own NaN or infinity is not an overflow of this conversion: no neural model computes with one
+    (a final norm would make every token unscorable), so ordinary conversion refuses it where it reads it. (A custom
+    recipe copying tensors for forensic purposes supplies its own sources; this applies to the stock bindings.)"""
+    from dataclasses import replace
+
+    read = source.read_values
+
+    def checked(begin: int, end: int) -> torch.Tensor:
+        values = read(begin, end)
+        if values.is_floating_point() and not bool(torch.isfinite(values).all()):
+            raise ValueError(f"{source.label}: the checkpoint holds a nonfinite value in elements [{begin},{end})")
+        return values
+
+    return replace(source, read_values=checked)
 
 
 def _rope_source(raw: dict, label: str) -> dict:
@@ -191,6 +209,10 @@ def text_config(source: dict, *, mtp: bool) -> dict:
     return result
 
 
+VISION_HEADS = 16
+VISION_HEAD_DIM = 72
+
+
 def vision_config(source: dict, text: dict) -> dict:
     raw = source.get("vision_config")
     if not isinstance(raw, dict):
@@ -219,6 +241,14 @@ def vision_config(source: dict, text: dict) -> dict:
     positions = result["num_position_embeddings"]
     if h % heads or (h // heads) % 4 or isqrt(positions) ** 2 != positions:
         raise ValueError("Vision head or square position geometry is invalid")
+    # What the engine's tower runs (src/models/qwen3_5/execution/vision_tower.cpp): packed_softmax_attention takes 16
+    # heads, and the tower's 2-D rotary embedding takes head dimension 72 (src/ops/wrapper/rope.cpp). Another
+    # shape-valid geometry would load and fail only when an image is encoded (RX-1377).
+    if heads != VISION_HEADS or h // heads != VISION_HEAD_DIM:
+        raise ValueError(
+            f"Vision: the engine runs {VISION_HEADS} attention heads of dimension {VISION_HEAD_DIM} "
+            f"(hidden_size {VISION_HEADS * VISION_HEAD_DIM}), not {heads} heads of dimension {h / heads:g}"
+        )
     return result
 
 
@@ -454,7 +484,7 @@ class _Builder:
         shape = tuple(shape)
         original = shape if source_shape is None else tuple(source_shape)
 
-        def factory(selected, format=None):
+        def build(selected, format=None):
             self.validate_source(selected, store, name)
             selected_name = source_name
             if name.startswith("text/") and _has_model_config(selected):
@@ -481,6 +511,9 @@ class _Builder:
             return tensor_source(
                 selected, selected_name, shape, offset=offset, source_shape=original
             )
+
+        def factory(selected, format=None):
+            return _finite_checkpoint(build(selected, format))
 
         self.model.add(
             Parameter(
@@ -823,6 +856,10 @@ class _Builder:
             self.group(
                 *(p + "attention/" + r + "_bias" for r in ("query", "key", "value"))
             )
+            for suffix in ("", "_bias"):
+                self.model.required_groups.append(
+                    tuple(p + "attention/" + r + suffix for r in ("query", "key", "value"))
+                )
             for role, field, dims, inputs in (
                 (
                     "attention/output",

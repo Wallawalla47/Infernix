@@ -249,6 +249,13 @@ class Recipe:
                     "it names none of them"
                 )
             if physical:
+                if name in self.aliases:
+                    # Detaching: the parameter keeps what its target holds now (the target may have been
+                    # reassigned since the share), not the snapshot taken when sharing began.
+                    target = self.aliases[name]
+                    while target in self.aliases:
+                        target = self.aliases[target]
+                    self.selections[name] = list(self.selections[target])
                 self.aliases.pop(name, None)
                 updated = []
                 for previous in self.selections[name]:
@@ -330,10 +337,16 @@ class Recipe:
         self.aliases[parameter] = target
         self.selections[parameter] = list(self.selections[target])
 
-    def prepare(self, *, device="cuda", rows_per_chunk=512, only=None) -> PreparedRecipe:
+    def prepare(self, *, device="cuda", rows_per_chunk=512, only=None, reserved_auxiliaries=None) -> PreparedRecipe:
         """``only``: a predicate on a job's parameter names; a job it rejects keeps its spec and bindings but its
         method is not prepared (its sources are not read, and it has no producer): a refresh converts only the
-        jobs it replaces."""
+        jobs it replaces. ``reserved_auxiliaries``: how many auxiliary objects each skipped Use
+        ``(parameter, input)`` had in the artifact being refreshed; they keep their place in the auxiliary numbering,
+        so the refreshed Uses name the ids the artifact already has."""
+        for name, wanted in self.model.required_formats.items():
+            found = {choice.format for choice in self.selections[name]}
+            if found != {wanted}:
+                raise ValueError(f"{name}: the engine reads this parameter as {wanted}, not {sorted(found)}")
         weights = []
         fragments = {name: [] for name in self.selections}
         auxiliary_values = dict(self.auxiliary_overrides)
@@ -486,6 +499,21 @@ class Recipe:
                 ]
                 if None in divisors or len(set(divisors)) != 1:
                     continue
+            if items[0][1].format == "nvfp4_mul" and items[0][1].method is import_encoded:
+                # A parent carries one multiplier and one activation scale: independent projections whose own
+                # (individually valid) words differ keep separate parents, as NVFP4 divisors do. An explicit group
+                # still refuses them.
+                multipliers, scales = set(), set()
+                for name, value in items:
+                    encoded = value.source.read_encoded(0, 1) if value.source.read_encoded is not None else None
+                    if encoded is not None and encoded.format == "nvfp4_mul":
+                        multipliers.add(encoded.weight_multiplier)
+                    if value.source.input_scale is not None and any(
+                        self.policies[(name, input_name)] == "AllowA4" for input_name in self.model.parameters[name].inputs
+                    ):
+                        scales.add(value.source.input_scale())
+                if len(multipliers) > 1 or len(scales) > 1:
+                    continue
             emit(items)
             used.update(names)
         for name, choices in self.selections.items():
@@ -493,6 +521,13 @@ class Recipe:
                 for choice in choices:
                     emit([(name, choice)])
 
+        for names in self.model.required_groups:
+            parents = {tuple(spec_id for _, spec_id, _, _ in fragments[name]) for name in names}
+            if len(parents) != 1 or len(next(iter(parents))) != 1:
+                raise ValueError(
+                    f"{', '.join(names)}: the native loader needs these joined in one parent (the vision "
+                    "Q/K/V projections and their biases); do not separate them or give them different formats"
+                )
         specs = {weight.spec.id: weight.spec for weight in weights}
         bindings = {}
         for name, parts in fragments.items():
@@ -529,6 +564,8 @@ class Recipe:
 
         uses = []
         auxiliary_outputs = []
+        reserved = dict(reserved_auxiliaries or {})
+        next_auxiliary = 0
         for (name, input_name), policy in self.policies.items():
             # Explicitly shared weights retain independent Use and calibration records.
             key = (name, input_name, "activation_input_divisor")
@@ -553,6 +590,7 @@ class Recipe:
                 raise ValueError(f"{name}: provide its independent activation scale")
             use = {"parameter": name, "input": input_name, "activation_policy": policy}
             referenced = {}
+            first_auxiliary = next_auxiliary
             for (parameter, source_input, role), value in auxiliary_values.items():
                 if (parameter, source_input) != (name, input_name):
                     continue
@@ -566,13 +604,15 @@ class Recipe:
                 if len(value.data) != encoded_size(layout, value.format, value.shape):
                     raise ValueError(f"{name}/{role}: auxiliary data length is invalid")
                 spec = TensorSpec(
-                    f"auxiliary/{len(auxiliary_outputs):06d}",
+                    f"auxiliary/{next_auxiliary:06d}",
                     value.shape,
                     value.format,
                     layout,
                 )
+                next_auxiliary += 1
                 auxiliary_outputs.append((spec, value.data))
                 referenced[role] = {"object": spec.id}
+            next_auxiliary = max(next_auxiliary, first_auxiliary + reserved.get((name, input_name), 0))
             if referenced:
                 use["auxiliaries"] = referenced
             uses.append(use)

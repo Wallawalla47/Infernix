@@ -173,7 +173,7 @@ def _checkpoint(tmp_path, *, zero_amax: bool = False, last_tap=8):
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (tmp_path / "tokenizer.json").write_text(json.dumps(_tokenizer()), encoding="utf-8")
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|content_model_end_sampling|>",
-                                                                "pad_token": "<|endoftext|>"}), encoding="utf-8")
+                                                                "pad_token": "<|endoftext|>", "added_tokens_decoder": {}}), encoding="utf-8")
     (tmp_path / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
     (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": 11}), encoding="utf-8")
     return t, d
@@ -668,3 +668,32 @@ def test_a_dflash2_softcap_before_the_correction_is_refused_at_conversion(tmp_pa
     # The engine's selector applies a softcap only after its correction; the default order with a nonzero cap is unloadable.
     with pytest.raises(ValueError, match="needs selector_softcap_mode after_correction"):
         _dflash2_convert(tmp_path, mode="before_correction")
+
+
+def test_a_sampling_override_is_refused_because_the_runtime_never_reads_it():
+    """RX-863: the Inkling frontend uses fixed presets; an override would look effective and be ignored."""
+    from tools.convert.inkling2_loop import build_model
+
+    with pytest.raises(ValueError, match="does not read a sampling.json"):
+        build_model(None, resource_overrides={"sampling.json": "x"})
+
+
+def test_a_requested_token_rank_proof_is_never_silently_skipped(tmp_path):
+    """RX-909: the artifact has no proposal/token_rank (and the file may not even exist): refuse, don't report success."""
+    from tools.convert.verify_inkling2 import verify
+
+    source, _, _, out = _convert(tmp_path)
+    with pytest.raises(AssertionError, match="no proposal/token_rank"):
+        verify(source, out, tmp_path / "missing.rank.i32")
+
+
+def test_the_verifier_report_may_not_overwrite_an_input(tmp_path):
+    """RX-910."""
+    from tools.convert.verify_inkling2 import main
+
+    source, _, _, out = _convert(tmp_path)
+    for target in (out, source / "model.safetensors"):
+        before = target.read_bytes()
+        with pytest.raises(SystemExit, match="would overwrite an input"):
+            main(["--model", str(source), "--artifact", str(out), "--report", str(target)])
+        assert target.read_bytes() == before

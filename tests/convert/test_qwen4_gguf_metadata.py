@@ -18,12 +18,13 @@ CONFIG = {
     "indexer_n_heads": 8, "indexer_head_dim": 128, "indexer_budget": 2048, "ngram_size": 3, "heads_per_ngram": 2,
     "ple_conv_kernel_size": 4, "ple_layer_ids": [1], "vocab_size": 1000, "eos_token_id": 0, "ngram_vocab_size_base": 50,
     "make_ngram_vocab_size_divisible_by": 8, "seed": 7,
+    "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25},
 }
 
 U32, U64, ARRAY = gguf.GGUFValueType.UINT32, gguf.GGUFValueType.UINT64, gguf.GGUFValueType.ARRAY
 
 
-def _gguf(path, block_count: int | float, nextn: int | bool | float | None) -> int:
+def _gguf(path, block_count: int | float, nextn: int | bool | float | None, extra: dict | None = None) -> int:
     """A metadata-only qwen4exp GGUF that agrees with CONFIG except, possibly, in its block count; returns the
     n-gram table's row count. Integer counts are UINT32 fields; a bool or float count is written as a Boolean or
     FLOAT32 field."""
@@ -46,6 +47,7 @@ def _gguf(path, block_count: int | float, nextn: int | bool | float | None) -> i
     }
     if nextn is not None:
         scalars["nextn_predict_layers"] = nextn
+    scalars.update(extra or {})
     for key, value in scalars.items():
         if isinstance(value, bool):
             writer.add_bool(f"qwen4exp.{key}", value)
@@ -80,6 +82,56 @@ def test_another_block_count_is_refused(tmp_path, block_count, nextn):
     rows = _gguf(tmp_path / "model.gguf", block_count, nextn)
     with GgufStore([tmp_path / "model.gguf"]) as store, pytest.raises(ValueError, match="block_count"):
         _metadata_checks(store, CONFIG, rows)
+
+
+@pytest.mark.parametrize("extra, accepted", [
+    ({}, True),  # a GGUF that does not state the constants is not contradicted
+    ({"rope.freq_base": 10_000_000.0, "attention.layer_norm_rms_epsilon": 1e-6, "rope.dimension_count": 64}, True),
+    ({"rope.freq_base": 1_000_000.0}, False),
+    ({"attention.layer_norm_rms_epsilon": 1e-5}, False),
+    ({"rope.dimension_count": 128}, False),
+])
+def test_stated_rope_and_norm_constants_must_match_the_execution_config(tmp_path, extra, accepted):
+    """RX-791: a GGUF made for another RoPE base, rotary width or norm epsilon would execute with this config's."""
+    rows = _gguf(tmp_path / "model.gguf", 48, None, extra)
+    with GgufStore([tmp_path / "model.gguf"]) as store:
+        if accepted:
+            _metadata_checks(store, CONFIG, rows)
+        else:
+            with pytest.raises(ValueError, match="checkpoint config says"):
+                _metadata_checks(store, CONFIG, rows)
+
+
+@pytest.mark.parametrize("kind, accepted", [
+    (gguf.GGMLQuantizationType.Q4_K, False),
+    (gguf.GGMLQuantizationType.IQ4_NL, False),
+    (gguf.GGMLQuantizationType.Q6_K, True),
+    (gguf.GGMLQuantizationType.IQ4_XS, True),
+    (gguf.GGMLQuantizationType.Q8_0, True),
+    (gguf.GGMLQuantizationType.F16, True),
+])
+def test_the_embedding_format_must_be_one_the_engine_gathers(tmp_path, kind, accepted):
+    """RX-1066: a valid Q4_K embedding would publish an artifact that fails at engine startup."""
+    import numpy as np
+
+    from tools.convert.qwen4_gguf import check_embedding_format
+
+    writer = gguf.GGUFWriter(str(tmp_path / "e.gguf"), "qwen4exp")
+    if kind == gguf.GGMLQuantizationType.F16:
+        writer.add_tensor("token_embd.weight", np.zeros((2, 256), dtype=np.float16))
+    else:
+        elems, size = gguf.GGML_QUANT_SIZES[kind]
+        writer.add_tensor("token_embd.weight", np.zeros((2, 256 // elems * size), dtype=np.uint8), raw_dtype=kind)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with GgufStore([tmp_path / "e.gguf"]) as store:
+        if accepted:
+            check_embedding_format(store)
+        else:
+            with pytest.raises(ValueError, match="token_embd.weight is GGUF type"):
+                check_embedding_format(store)
 
 
 def test_gdn_a_must_be_finite_and_not_positive():

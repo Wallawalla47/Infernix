@@ -138,6 +138,27 @@ def test_bf16_volume_keeps_the_words_twelve_rows_per_block(tmp_path):
         assert data[at : at + 2 * ROW_BYTES] == rows[r].numpy().tobytes()
 
 
+def test_a_nonfinite_word_in_a_raw_table_is_refused_before_a_volume_is_written(tmp_path):
+    """RX-785: raw FP8 and kept-BF16 rows reach the model unchanged, so a NaN or infinity must not be copied."""
+    table = _fp8_table(tmp_path, 7, (60, 40))
+    fp8 = {f"{NAME}shard_{i}.weight": table.store.read_flat(f"{NAME}shard_{i}.weight") for i in range(2)}
+    bad = fp8[f"{NAME}shard_1.weight"].view(torch.uint8).clone()
+    bad[5 * ROW_BYTES + 3] = 0xFF  # E4M3FN NaN
+    fp8[f"{NAME}shard_1.weight"] = bad.view(torch.float8_e4m3fn).reshape(40, ROW_BYTES)
+    fp8[NAME + "weight_scale"] = torch.tensor([2.0**-10], dtype=torch.float32)
+    fp8[f"{NAME}shard_0.weight"] = fp8[f"{NAME}shard_0.weight"].reshape(60, ROW_BYTES)
+    broken = NgramTable(_save(tmp_path, "fp8_bad", fp8), PREFIX, CONFIG, 100)
+    with pytest.raises(ValueError, match="NaN word"):
+        write_ngram_volume(broken, tmp_path / "bad_fp8.ngram", bytes(16))
+
+    shards = _bf16_values(8, (30, 7))
+    shards[1][2, 9] = float("inf")
+    store = _save(tmp_path, "bf16_bad", {f"{NAME}shard_{i}.weight": v for i, v in enumerate(shards)})
+    with pytest.raises(ValueError, match="nonfinite"):
+        write_ngram_volume(NgramTable(store, PREFIX, CONFIG, 37, keep_bf16=True), tmp_path / "bad_bf16.ngram", bytes(16))
+    assert not (tmp_path / "bad_fp8.ngram").exists() and not (tmp_path / "bad_bf16.ngram").exists()
+
+
 def _bf16_and_fp8_tables(tmp_path, seed: int, rows: tuple[int, int]) -> tuple[list[torch.Tensor], NgramTable, NgramTable]:
     """A BF16 table and the FP8 checkpoint of it (its per-tensor quantization and scale, as ModelOpt)."""
     shards = _bf16_values(seed, rows)
@@ -353,6 +374,45 @@ def test_a_staging_file_that_cannot_be_removed_after_publication_does_not_fail_t
     write_ngram_volume(table, volume, bytes(range(16)))
     assert read_ngram_volume_id(table, volume) == bytes(range(16))
     assert "was not removed" in capsys.readouterr().err
+
+
+def test_reuse_reads_identity_size_and_rows_through_one_open_of_the_volume(tmp_path, monkeypatch):
+    """RX-784: a volume replaced between separate opens or pathname lookups must not mix generations."""
+    from pathlib import Path
+
+    table = _fp8_table(tmp_path, 24, (500, 77))
+    volume = tmp_path / "once.ngram"
+    write_ngram_volume(table, volume, bytes(range(16)))
+    lookups: list[str] = []
+    real_open, real_stat = Path.open, Path.stat
+
+    def opened(self, *args, **kwargs):
+        lookups.append("open") if self.name == "once.ngram" else None
+        return real_open(self, *args, **kwargs)
+
+    def statted(self, *args, **kwargs):
+        lookups.append("stat") if self.name == "once.ngram" else None
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(Path, "stat", statted)
+    assert read_ngram_volume_id(table, volume) == bytes(range(16))
+    assert lookups == ["open"]
+
+
+def test_a_volume_is_flushed_to_disk_before_it_is_published(tmp_path, monkeypatch):
+    """RX-786: the artifact that names the volume is published after it, so the volume must already be durable."""
+    import os
+
+    from tools.convert import qwen4
+
+    table = _fp8_table(tmp_path, 23, (30, 7))
+    events: list[str] = []
+    real_fsync, real_link = os.fsync, os.link
+    monkeypatch.setattr(qwen4.os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(qwen4.os, "link", lambda *a, **k: (events.append("link"), real_link(*a, **k))[1])
+    write_ngram_volume(table, tmp_path / "durable.ngram", bytes(16))
+    assert events == ["fsync", "link"]
 
 
 def test_an_nvfp4_table_refuses_fp8_scales_and_bf16_volumes(tmp_path):

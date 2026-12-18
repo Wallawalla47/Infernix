@@ -37,6 +37,7 @@ import torch
 from tools.artifact.codecs.mxfp8_expert import decode_mxfp8_expert_bank_words
 from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words
 from tools.artifact.reader import Artifact
+from tools.flash_next.outputs import check_report_path, write_report
 
 from .resources import token_table
 
@@ -281,6 +282,12 @@ def verify(model: Path, artifact_path: Path, token_rank: Path | None = None) -> 
         ck = _Checkpoint(model / "model.safetensors")
     counts = {"direct": 0, "nvfp4_banks": 0, "mxfp8_banks": 0, "derived": 0}
     with Artifact(artifact_path) as artifact:
+        if token_rank is not None:
+            # An explicitly requested rank proof is performed or refused, never silently skipped.
+            if "proposal/token_rank" not in artifact.directory.bindings:
+                raise AssertionError("--token-rank was given but the artifact has no proposal/token_rank binding")
+            if not Path(token_rank).is_file():
+                raise FileNotFoundError(f"--token-rank {token_rank} is not a file")
         config = artifact.directory.components["text"]["config"]
         vocab = config["vocab_size"]
         # The drafter's file is opened only for an artifact that has the dspark component.
@@ -353,10 +360,11 @@ def main(argv=None) -> None:
     parser.add_argument("--report", type=Path)
     parser.add_argument("--token-rank", type=Path, help="the rank file proposal/token_rank was made from")
     args = parser.parse_args(argv)
+    check_report_path(args.report, [args.model, args.artifact, args.token_rank])  # before any work
     result = verify(args.model, args.artifact, args.token_rank)
     print(json.dumps(result, indent=1))
     if args.report:
-        args.report.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+        write_report(args.report, json.dumps(result, indent=1) + "\n")  # staged replacement
 
 
 if __name__ == "__main__":

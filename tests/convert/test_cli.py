@@ -50,7 +50,7 @@ def _tiny_qwen3_5_source(tmp_path: Path) -> Path:
     for name, value in {
         "tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}}},
         "tokenizer_config.json": {},
-        "generation_config.json": {},
+        "generation_config.json": {"eos_token_id": 0},
     }.items():
         (source / name).write_text(json.dumps(value))
     return source
@@ -146,6 +146,12 @@ def test_cli_graft_copies_a_drafter_byte_for_byte(tmp_path):
     report = json.loads(Path(str(grafted) + ".conversion.json").read_text(encoding="utf-8"))
     (copied,) = report["grafts"]
     assert copied["component"] == "dflash2" and copied["objects"]
+    # RX-870: the totals describe the published artifact, grafted components included.
+    with Artifact(grafted) as published:
+        assert report["parameters"] == len(published.directory.bindings)
+        assert report["uses"] == len(published.directory.uses)
+        assert report["objects"] == len(published.directory.objects)
+        assert sum(report["formats"].values()) <= report["objects"] and "dflash2" in published.directory.components
 
     # A drafter of another target's geometry is refused before anything is written.
     narrow = tmp_path / "narrow"
@@ -333,6 +339,12 @@ def configure(model, recipe, sources):
     ]
     result = _convert(arguments)
     assert result.returncode == 0, result.stderr
+    import hashlib
+
+    recorded = json.loads(Path(str(output) + ".conversion.json").read_text(encoding="utf-8"))
+    # RX-901: the override that changed the artifact's behaviour is part of its recorded provenance.
+    assert recorded["provenance"]["resource_overrides"] == {
+        "chat_template.jinja": {"path": str(template), "sha256": hashlib.sha256(template.read_bytes()).hexdigest()}}
     with Artifact(output) as artifact:
         assert set(artifact.directory.components) == {"text"}
         assert artifact.directory.metadata == {"name": "my-training-run"}
@@ -414,3 +426,18 @@ def test_cli_refresh_inherits_only_a_report_that_is_the_artifacts_own(tmp_path):
     result = _convert([*common, "--refresh", f"dflash2={existing}", "--out", str(tmp_path / "garbled.infernix")])
     assert result.returncode == 0, result.stderr
     assert "history_unavailable" in json.loads(Path(str(tmp_path / "garbled.infernix") + ".conversion.json").read_text())
+
+
+def test_a_status_line_naming_a_path_the_console_cannot_encode_is_escaped_not_raised(monkeypatch):
+    """RX-896: after the artifact is committed, a display failure must not make the run a failure."""
+    import io
+    import sys
+
+    from tools.convert.__main__ import say
+
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="ascii"))
+    say("wrote D:\\modèles\\ünïcode.infernix: 3 objects")
+    sys.stdout.flush()
+    shown = raw.getvalue().decode("ascii").strip()
+    assert "xe8" in shown and "xfc" in shown and shown.endswith("3 objects")

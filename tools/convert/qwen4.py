@@ -525,10 +525,12 @@ class _Qwen4Builder(_Builder):
         if format == "fp8_e4m3fn":
             scale = LogicalSource((1,), f"{store.path}:{table.prefix}scale", lambda begin, end: table.scale()[begin:end])
             self.model.add(Parameter(prefix + "ple/ngram_scale", (1,), scale, None, (), "bf16", residency="text"))
+            self.model.required_formats[prefix + "ple/ngram_scale"] = "bf16"  # the engine reads a BF16 scalar
         elif format == "nvfp4":
             scale = LogicalSource((1,), f"{store.path}:{table.prefix}weight_scale_2",
                                   lambda begin, end: table.nvfp4_scale()[begin:end])
             self.model.add(Parameter(prefix + "ple/ngram_scale", (1,), scale, None, (), "fp32", residency="text"))
+            self.model.required_formats[prefix + "ple/ngram_scale"] = "fp32"
 
     def block(self, prefix, source_prefix, store, config, mixer, *, mtp=False):
         self.hyper_connection(prefix + "attn_hc/", source_prefix + "attn_hyper_connection.", store, config)
@@ -695,9 +697,15 @@ class NgramTable:
             return torch.cat((codes, scales), dim=1)
         values = self.store.read_flat(name, begin * self.width, end * self.width)
         if self.keep_bf16:
+            # The words are the model's input as stored: refuse a BF16 NaN or infinity.
+            if bool(((values.contiguous().view(torch.int16) & 0x7F80) == 0x7F80).any()):
+                raise ValueError(f"{name}: the BF16 n-gram table holds a nonfinite value in rows [{begin},{end})")
             return values.contiguous().view(torch.uint8).reshape(end - begin, self.row_bytes)
         if not self.bf16:
-            return values.view(torch.uint8).reshape(end - begin, self.row_bytes)
+            words = values.view(torch.uint8)
+            if bool(((words & 0x7F) == 0x7F).any()):  # E4M3FN has no infinity: its NaN is S.1111.111
+                raise ValueError(f"{name}: the FP8 n-gram table holds a NaN word in rows [{begin},{end})")
+            return words.reshape(end - begin, self.row_bytes)
         return self.quantize(values).reshape(end - begin, self.row_bytes)
 
     def quantize(self, values: torch.Tensor) -> torch.Tensor:
@@ -786,6 +794,7 @@ def build_model(
         base.root,
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
+        video_processor_class="Qwen4VLProcessor",
         overrides=qwen4_resource_overrides(base.root, resource_overrides),
     )
     for component, resource_refs in refs.items():
@@ -871,7 +880,30 @@ def dflash2_config(raw: Mapping, target: Mapping) -> dict:
     # 4.66). Flash-Next's drafters keep the stream mean.
     if official_qwen4(target):
         config["feature_tap"] = "mixer_input"
+    _check_dflash2_geometry(config, target)
     return config
+
+
+def _check_dflash2_geometry(config: dict, target: Mapping) -> None:
+    """What the engine's loader and fused drafter Ops accept (src/models/qwen4/config.cpp parse_dflash2_config and
+    check_dflash2_taps, execution/dflash2.cpp), refused before anything is written or budgeted. The tap columns are
+    learned features: unsorted taps are refused, never reordered."""
+    taps = config["dflash_config"]["target_layer_ids"]
+    if any(b <= a for a, b in zip(taps, taps[1:])):
+        raise ValueError(f"dflash2: target_layer_ids {taps} must be strictly ascending (the learned feature columns "
+                         "follow this order and are not reordered)")
+    if config.get("feature_tap") == "mixer_input":
+        # A mixer-input tap reads the next layer's mixer input: there must be one without the PLE injection.
+        ple = target.get("ple_layer_ids")
+        for layer in taps:
+            if layer + 1 >= target["num_hidden_layers"] or (ple and layer + 1 == ple[0] - 1):
+                raise ValueError(f"dflash2: a mixer-input tap needs a next layer without the PLE injection (layer {layer})")
+    draft = config["dflash_config"]
+    for key, wanted in (("selector_top_k", 16), ("conv_kernel_size", 2), ("conv_group_size", 16)):
+        if draft[key] != wanted:
+            raise ValueError(f"dflash2.{key} is {draft[key]}; the engine's fused drafter implements {wanted} only")
+    if config["rms_norm_eps"] != struct.unpack("<f", struct.pack("<f", 1e-6))[0]:
+        raise ValueError(f"dflash2.rms_norm_eps is {config['rms_norm_eps']}; the engine's fused drafter implements 1e-6")
 
 
 def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -> Model:
@@ -1008,8 +1040,19 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
     rows, shards = table.rows, table.shards
     geometry = ngram_geometry(rows, row_bytes)
     path = Path(path)
+    samples = sorted({rows - 1, *(k * rows // NGRAM_REUSE_SAMPLES for k in range(NGRAM_REUSE_SAMPLES))})
+    sampled: dict[int, bytes] = {}
+    # Everything the volume contributes is read through this one descriptor, so a file replaced meanwhile cannot
+    # supply the identity, the size and the sampled rows from different generations.
     with path.open("rb") as stream:
         header = stream.read(NGRAM_HEADER.size)
+        fields = header + stream.read(NGRAM_NVFP4_SCALE_OFFSET + NGRAM_NVFP4_SCALE.size - len(header))
+        file_bytes = os.fstat(stream.fileno()).st_size
+        if file_bytes == geometry["file_bytes"]:
+            per_block = geometry["rows_per_block"]
+            for row in samples:
+                stream.seek(NGRAM_BLOCK_BYTES + (row // per_block) * NGRAM_BLOCK_BYTES + (row % per_block) * row_bytes)
+                sampled[row] = stream.read(row_bytes)
     magic, version, header_bytes, stored_rows, stored_row_bytes, per_block, block_bytes, blocks, volume_id = (
         NGRAM_HEADER.unpack(header)
     )
@@ -1022,15 +1065,13 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
         or per_block != geometry["rows_per_block"]
         or block_bytes != NGRAM_BLOCK_BYTES
         or blocks != geometry["blocks"]
-        or path.stat().st_size != geometry["file_bytes"]
+        or file_bytes != geometry["file_bytes"]
     ):
         raise ValueError(f"{path}: not an n-gram volume of this checkpoint's table")
     # The explicit row format must be this table's: IQ4_NL and NVFP4 rows are both 90 bytes at width 160,
     # so geometry and row bytes cannot tell them apart. A volume without a tag predates the tag and holds
     # FP8, BF16 or IQ4_NL rows, which the row size implies.
     expected_format = "bf16" if bf16 else table.volume_format
-    with path.open("rb") as stream:
-        fields = stream.read(NGRAM_NVFP4_SCALE_OFFSET + NGRAM_NVFP4_SCALE.size)
     tag = NGRAM_FORMAT.unpack_from(fields, NGRAM_FORMAT_OFFSET)[0]
     if tag:
         if tag != NGRAM_FORMAT_CODES[expected_format]:
@@ -1040,27 +1081,23 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
     elif expected_format not in ("fp8_e4m3fn", "bf16", "iq4_nl"):
         raise ValueError(f"{path}: the volume has no row format tag (written before it), so it cannot hold "
                          f"this checkpoint's {expected_format} table")
-    samples =sorted({rows - 1, *(k * rows // NGRAM_REUSE_SAMPLES for k in range(NGRAM_REUSE_SAMPLES))})
     starts = []
     first = 0
     for name, count in shards:
         starts.append((first, name, count))
         first += count
-    with path.open("rb") as stream:
-        for row in samples:
-            shard_first, name, _ = next(s for s in reversed(starts) if s[0] <= row)
-            local = row - shard_first
-            per_block = geometry["rows_per_block"]
-            stream.seek(NGRAM_BLOCK_BYTES + (row // per_block) * NGRAM_BLOCK_BYTES + (row % per_block) * row_bytes)
-            stored = stream.read(row_bytes)
-            if bf16:
-                words = torch.frombuffer(bytearray(stored), dtype=torch.uint8).reshape(1, row_bytes)
-                same = bool(table.bf16_rows_match(name, local, local + 1, words)[0])
-            else:
-                same = stored == table.codes(name, local, local + 1).numpy().tobytes()
-            if not same:
-                raise ValueError(f"{path}: row {row} differs from this checkpoint's n-gram table "
-                                 "(a volume written from another checkpoint)")
+    for row in samples:
+        shard_first, name, _ = next(s for s in reversed(starts) if s[0] <= row)
+        local = row - shard_first
+        stored = sampled[row]
+        if bf16:
+            words = torch.frombuffer(bytearray(stored), dtype=torch.uint8).reshape(1, row_bytes)
+            same = bool(table.bf16_rows_match(name, local, local + 1, words)[0])
+        else:
+            same = stored == table.codes(name, local, local + 1).numpy().tobytes()
+        if not same:
+            raise ValueError(f"{path}: row {row} differs from this checkpoint's n-gram table "
+                             "(a volume written from another checkpoint)")
     if expected_format == "fp8_e4m3fn" and not bf16:
         # The header's scale decides what the same codes mean to every consumer of the volume. A volume written
         # before the header held a scale records zero and stays accepted.
@@ -1139,6 +1176,10 @@ def write_ngram_volume(table: NgramTable, path: Path, volume_id: bytes, *, progr
                 if progress is not None:
                     progress(index, len(shards))
             flush(pending, True)
+            # The artifact names this volume and is published after it: the volume must be durable first (the model's
+            # own files are flushed before they are linked).
+            stream.flush()
+            os.fsync(stream.fileno())
         if temporary.stat().st_size != geometry["file_bytes"]:
             raise ValueError("n-gram volume size differs from its geometry")
         temporary.chmod(0o644)  # mkstemp creates it owner-only

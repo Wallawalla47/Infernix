@@ -3,6 +3,7 @@ format is lossless), its escape budget, and the volume container the engine read
 
 from __future__ import annotations
 
+import os
 import struct
 
 import numpy as np
@@ -100,6 +101,38 @@ def test_volume_container_verify_and_id(tmp_path, tag, width, per_block, blocks)
     assert again.read_bytes() == out.read_bytes()
     with pytest.raises(FileExistsError):
         p12.write_volume(source, width, out, volume_id)
+
+def test_an_empty_volume_is_refused(tmp_path):
+    # RX-839: zero rows would "verify" with no comparison at all.
+    path = tmp_path / "empty.ngram"
+    _write_bf16_volume(path, np.zeros((0, 8), np.uint16), tag=3, volume_id=bytes(16))
+    with pytest.raises(ValueError, match="no rows"):
+        p12.Volume(path)
+
+
+def test_reads_refuse_a_volume_replaced_after_its_header_was_read(tmp_path):
+    # RX-840: a same-size replacement (another volume id, or the same id rewritten) must not be read with the
+    # first generation's identity.
+    words = _words(20, 5, 128)
+    path = tmp_path / "bf16.ngram"
+    _write_bf16_volume(path, words, tag=3, volume_id=bytes(range(16)))
+    source = p12.Volume(path)
+    assert np.array_equal(source.words(0, 20), words)
+    replacement = tmp_path / "other.ngram"
+    _write_bf16_volume(replacement, _words(20, 6, 128), tag=3, volume_id=bytes(range(1, 17)))
+    replacement.replace(path)
+    for read in (lambda: source.read_rows(0, 20), lambda: source.read_many(np.array([0, 3]))):
+        with pytest.raises(ValueError, match="changed while"):
+            read()
+    # The same id with other rows is a different generation too (its modification time moved).
+    _write_bf16_volume(path, words, tag=3, volume_id=bytes(range(16)))
+    source = p12.Volume(path)
+    stat = path.stat()
+    _write_bf16_volume(path, _words(20, 7, 128), tag=3, volume_id=bytes(range(16)))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    with pytest.raises(ValueError, match="changed while"):
+        source.read_rows(0, 20)
+
 
 def test_an_untagged_source_needs_its_stated_width(tmp_path):
     # DR-134: an untagged legacy FP8 volume's even 16-byte rows read as eight BF16 words; without its width stated the

@@ -40,29 +40,13 @@ from tools.convert import qwen4_gguf
 from tools.convert.sources.gguf_raw import GgufStore
 from tools.convert.sources.safetensors import SafetensorsSource
 from tools.flash_next.verify_artifact import (_WORD, _binding_values, _bits, check_report_path, check_sample_rows,
-                                              verify_ngram, write_report)
+                                              config_differences, verify_ngram, write_report)
 
 _REQUANTIZED_COMPONENTS = ("mtp/", "proposal/")
 
 
 def _parts(binding: dict) -> list[dict]:
     return binding["parts"] if "parts" in binding else [{"object": binding["object"]}]
-
-
-def config_differences(stored: dict, rebuilt: dict) -> list[str]:
-    """Keys of the rebuilt text config whose stored value differs: the config decides what the native loader expects
-    of the stored weights (the GDN output order and `a` form, the geometry), so weights that match the rebuilt model
-    are not qualified against a stored config that says otherwise. The stored config may hold more (publication
-    metadata, the n-gram volume's id and size); the n-gram table is compared by its format and row geometry."""
-    differences = []
-    for key, want in rebuilt.items():
-        have = stored.get(key)
-        if key == "ngram_table" and isinstance(want, dict) and isinstance(have, dict):
-            if any(have.get(k) != v for k, v in want.items()):
-                differences.append(key)
-        elif have != want:
-            differences.append(key)
-    return differences
 
 
 def verify_bank(artifact: Artifact, binding: dict, bank: qwen4_gguf.GgmlExpertBank) -> int:
@@ -144,6 +128,17 @@ def verify_q8(artifact: Artifact, binding: dict, parameter) -> bool:
             and not bool(stored_codes[:, groups:].any()) and not bool(stored_scales[:, groups:].any()))
 
 
+def verify_direct(artifact: Artifact, binding: dict, parameter) -> bool:
+    """A directly stored tensor: stored in the type the recipe declares for it (``direct_format``: the native binding
+    reads FP32 parameters as FP32, so BF16-rounded values of one are not the weights), and equal to the source's values
+    in that type (RX-871)."""
+    fmt, stored = _binding_values(artifact, binding)
+    if fmt != parameter.direct_format:
+        return False
+    expected = parameter.source.values()
+    return torch.equal(_bits(stored), _bits(expected.to(_WORD[fmt][0])))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, required=True, help="the Qwen checkpoint directory the import used")
@@ -206,9 +201,7 @@ def main() -> int:
                 ok = verify_q8(artifact, binding, parameter)
             else:
                 report["tensors"] += 1
-                fmt, stored = _binding_values(artifact, binding)
-                expected = parameter.source.values()
-                ok = torch.equal(_bits(stored), _bits(expected.to(_WORD[fmt][0])))
+                ok = verify_direct(artifact, binding, parameter)
             if not ok:
                 report["tensor_mismatches"].append(name)
         if args.ngram is not None:

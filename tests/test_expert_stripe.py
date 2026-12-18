@@ -73,6 +73,31 @@ def test_verify_counts_a_damaged_tail_and_refuses_another_artifact(tmp_path):
         verify(tmp_path / "b.infernix", out)
 
 
+def test_writers_never_share_a_stage_and_verify_reads_one_descriptor(tmp_path, monkeypatch):
+    # RX-911: another writer's stage of the same stripe is never opened or truncated.
+    _artifact(tmp_path / "m.infernix")
+    out = tmp_path / "m.stripe"
+    other = tmp_path / "m.stripe.partial"
+    other.write_bytes(b"another writer's stage")
+    write(tmp_path / "m.infernix", out, 0.5)
+    assert other.read_bytes() == b"another writer's stage"
+    assert sorted(p.name for p in tmp_path.glob("m.stripe*")) == ["m.stripe", "m.stripe.partial"]  # no stage left
+    # RX-912: the header and the tails come from one open of the stripe, so a replacement of the path in between
+    # cannot pair one file's identity and offsets with another's rows.
+    from tools.flash_next import expert_stripe
+
+    opened = []
+    real_open = open
+
+    def counting_open(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(expert_stripe, "open", counting_open, raising=False)
+    assert verify(tmp_path / "m.infernix", out)["mismatches"] == 0
+    assert opened.count(str(out)) == 1
+
+
 def test_fraction_outside_the_record_is_refused(tmp_path):
     _artifact(tmp_path / "m.infernix")
     with pytest.raises(ArtifactError):

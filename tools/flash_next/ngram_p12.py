@@ -67,6 +67,7 @@ class Volume:
         self.path = Path(path)
         with self.path.open("rb") as stream:
             fields = stream.read(NGRAM_NVFP4_SCALE_OFFSET + 4)
+            status = os.fstat(stream.fileno())  # the size and time of the file the header came from
         if len(fields) < NGRAM_NVFP4_SCALE_OFFSET + 4:
             raise ValueError(f"{self.path}: short n-gram volume header")
         (magic, version, header_bytes, rows, row_bytes, rows_per_block, block_bytes, blocks,
@@ -80,8 +81,11 @@ class Volume:
                              f"{rows_per_block} per block")
         if blocks != -(-rows // rows_per_block):
             raise ValueError(f"{self.path}: n-gram block count differs from its rows")
-        if self.path.stat().st_size != header_bytes + blocks * block_bytes:
+        if status.st_size != header_bytes + blocks * block_bytes:
             raise ValueError(f"{self.path}: n-gram volume size differs from its geometry")
+        if rows == 0:  # a verification of no rows certifies nothing, and a pack of none is no table
+            raise ValueError(f"{self.path}: the n-gram volume holds no rows")
+        self._identity = (status.st_size, status.st_mtime_ns, bytes(volume_id))
         self.header_bytes = header_bytes
         self.rows = rows
         self.row_bytes = row_bytes
@@ -97,6 +101,21 @@ class Volume:
     def format(self) -> str:
         return TAG_NAMES.get(self.tag, f"tag {self.tag}")
 
+    def _open(self):
+        """The file opened, and checked to be the generation the header was read from (its size, modification time
+        and volume id): every read is then served from this one descriptor, so rows never come from a file that
+        replaced the volume during a conversion or verification."""
+        stream = self.path.open("rb")
+        try:
+            status = os.fstat(stream.fileno())
+            head = stream.read(NGRAM_HEADER.size)
+            if (status.st_size, status.st_mtime_ns, bytes(head[-16:])) != self._identity:
+                raise ValueError(f"{self.path}: the n-gram volume changed while it was being read")
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+
     def read_rows(self, begin: int, end: int) -> np.ndarray:
         """Rows [begin, end) as uint8 [end - begin, row_bytes]; a block's zero tail is skipped."""
         if begin < 0 or end > self.rows or begin > end:
@@ -106,7 +125,7 @@ class Volume:
         first = begin // self.rows_per_block
         last = (end - 1) // self.rows_per_block
         length = (last - first + 1) * self.block_bytes
-        with self.path.open("rb") as stream:
+        with self._open() as stream:
             stream.seek(self.header_bytes + first * self.block_bytes)
             data = stream.read(length)
         if len(data) != length:
@@ -119,7 +138,7 @@ class Volume:
     def read_many(self, indices: np.ndarray) -> np.ndarray:
         """The given rows, one seek each, with one open file."""
         out = np.empty((len(indices), self.row_bytes), np.uint8)
-        with self.path.open("rb") as stream:
+        with self._open() as stream:
             for i, row in enumerate(indices):
                 block, offset = divmod(int(row), self.rows_per_block)
                 stream.seek(self.header_bytes + block * self.block_bytes + offset * self.row_bytes)

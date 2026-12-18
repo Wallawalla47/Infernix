@@ -245,7 +245,7 @@ def _checkpoint(path, *, mtp=False, per_channel=False, **options):
     for role, value in {
         "tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}}},
         "tokenizer_config.json": {},
-        "generation_config.json": {},
+        "generation_config.json": {"eos_token_id": 0},
     }.items():
         (path / role).write_text(json.dumps(value))
     (path / "chat_template.jinja").write_text("{{ messages }}")

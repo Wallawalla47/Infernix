@@ -28,6 +28,14 @@ Every logical parameter the recipe stores as the checkpoint has it must equal th
   (qwen4.NgramTable); NVFP4 rows equal the checkpoint's codes and block scales, and the header
   its format tag and FP32 multiplier.
 
+Each component's stored config (text, vision, mtp, dflash2) must equal the config the converter rebuilds from the
+checkpoint for every key it derives (``config_differences`` in the report); keys only a recipe adds
+(``expert_a4_activations``) or publication adds are not compared. The per-Use activation policies and auxiliaries
+(activation divisors and scales) come from the recipe, not the checkpoint alone: the artifact's recorded recipe
+(and ``--override``, and its named sources) is run again on the rebuilt model without producing any weight, and its
+Uses are compared with the artifact's (``use_differences``): policy, each auxiliary's word, and an expected absence
+(RX-868). The proposal head and head screens are not replayed (their Uses are not compared).
+
 Parameters the recipe re-quantizes (``q8_g32_fp16``/``q4_g64_fp16``/``q2_g64_fp16``: every recipe's MTP drafter,
 recipes B and C's 8-bit classes) are listed per component, not compared. Recipe A passes with only
 the drafter re-quantized.
@@ -68,6 +76,110 @@ _FP8_GROUPS = "fp8_e4m3fn_g32_e8m0"
 
 _WORD = {"bf16": (torch.bfloat16, 2), "fp32": (torch.float32, 4), "int32": (torch.int32, 4)}
 _REQUANTIZED = {"q8_g32_fp16", "q4_g64_fp16", "q2_g64_fp16"}
+
+
+def config_differences(stored: dict, rebuilt: dict) -> list[str]:
+    """Keys of the rebuilt config whose stored value differs: the config decides what the native loader expects
+    of the stored weights (the GDN output order and `a` form, normalization and PLE settings, the geometry), so
+    weights that match the rebuilt model are not qualified against a stored config that says otherwise. The stored
+    config may hold more (publication metadata, the n-gram volume's id and size, what a recipe adds such as
+    ``expert_a4_activations``: none of it derives from the checkpoint); the n-gram table is compared by its format
+    and row geometry."""
+    differences = []
+    for key, want in rebuilt.items():
+        have = stored.get(key)
+        if key == "ngram_table" and isinstance(want, dict) and isinstance(have, dict):
+            if any(have.get(k) != v for k, v in want.items()):
+                differences.append(key)
+        elif have != want:
+            differences.append(key)
+    return differences
+
+
+def component_config_differences(stored_components: dict, rebuilt_components: dict) -> dict[str, list[str]]:
+    """Per component of the rebuilt model (text, vision, mtp, dflash2), the config keys whose stored value differs
+    (RX-869). The rebuilt configs are read through JSON, the form the artifact stores them in."""
+    out = {}
+    for name, record in rebuilt_components.items():
+        want = record.get("config")
+        if not isinstance(want, dict):
+            continue
+        have = stored_components.get(name, {}).get("config")
+        differences = config_differences(have if isinstance(have, dict) else {}, json.loads(json.dumps(want)))
+        if differences:
+            out[name] = differences
+    return out
+
+
+_SYNTHETIC_PARAMETERS = ("proposal/", "screen/")  # built outside the logical model (see main)
+
+
+def replay_recipe(model, provenance: dict, store, drafter, stack):
+    """The recipe the artifact's provenance records (its recipe, and ``--override`` when given), run again on the
+    rebuilt logical model and prepared without producing any weight: methods read at most the first row of a source
+    to decide the activation auxiliaries, and ``produce`` is never called (RX-868). Named sources come from the
+    recorded paths; ``dflash2`` is the ``--drafter`` checkpoint. The proposal head and the head screens are not
+    replayed (they add parameters of their own), so an override that names them fails here instead of passing."""
+    from tools.convert.__main__ import SourceInputs, _function
+    from tools.convert.recipe import Recipe
+
+    recipe_name = provenance.get("recipe")
+    if not isinstance(recipe_name, str):
+        raise ValueError("the artifact's provenance records no recipe: its Uses cannot be compared with one")
+    paths = {name: Path(record["path"]) for name, record in provenance.get("sources", {}).items()
+             if name != "base" and isinstance(record, dict) and "path" in record}
+    sources = SourceInputs(store, paths, stack)
+    if drafter is not None:
+        sources._sources["dflash2"] = drafter
+    recipe = Recipe(model)
+    _function(recipe_name)(model, recipe, sources)
+    if provenance.get("override"):
+        _function(provenance["override"])(model, recipe, sources)
+    return recipe.prepare(device="cpu")
+
+
+def expected_uses(prepared) -> dict:
+    """Per Use ``(parameter, input)`` of a prepared recipe: its activation policy and its auxiliaries' words by role."""
+    data = {spec.id: words for spec, words in prepared.auxiliaries}
+    return {(use["parameter"], use["input"]): (use["activation_policy"],
+                                               {role: data[ref["object"]]
+                                                for role, ref in use.get("auxiliaries", {}).items()})
+            for use in prepared.uses}
+
+
+def stored_uses(artifact, uses) -> dict:
+    """The same map read from the artifact's Uses; an auxiliary binding that is not one FP32 word reads as ``b""``."""
+    from tools.convert.verify_qwen3_5 import _scalar_bytes
+
+    return {(use["parameter"], use["input"]): (use.get("activation_policy"),
+                                               {role: _scalar_bytes(artifact, binding)
+                                                for role, binding in use.get("auxiliaries", {}).items()})
+            for use in uses}
+
+
+def use_differences(expected: dict, stored: dict) -> list[str]:
+    """Every Use whose policy or auxiliaries (including an expected absence, or an unexpected presence) differ from
+    the replayed recipe's, and every Use only one side has."""
+    out = []
+    for key in sorted(set(expected) | set(stored)):
+        label = f"{key[0]}@{key[1]}"
+        if key not in stored:
+            out.append(f"{label}: missing from the artifact")
+            continue
+        if key not in expected:
+            out.append(f"{label}: not in the recipe")
+            continue
+        (want_policy, want_aux), (have_policy, have_aux) = expected[key], stored[key]
+        if have_policy != want_policy:
+            out.append(f"{label}: activation policy {have_policy} (recipe: {want_policy})")
+        for role in sorted(set(want_aux) | set(have_aux)):
+            if role not in have_aux:
+                out.append(f"{label}: {role} missing (recipe has one)")
+            elif role not in want_aux:
+                out.append(f"{label}: {role} present (recipe has none)")
+            elif have_aux[role] != want_aux[role]:
+                out.append(f"{label}: {role} differs from the recipe's")
+    return out
 
 
 def _binding_formats(artifact: Artifact, binding: dict) -> set[str]:
@@ -233,6 +345,13 @@ def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -
         code = qwen4.NGRAM_FORMAT_CODES.get(table["format"])
         if code is None or tag != code and not (tag == 0 and table["format"] in ("fp8_e4m3fn", "bf16", "iq4_nl")):
             raise ValueError(f"n-gram volume row format tag {tag} differs from the table's {table['format']}")
+        if table["format"] == "fp8_e4m3fn":
+            # The header's scale decides what the same codes mean to the runtime (RX-872), so it must be the
+            # source's (the converter writes it, and its own check says the same). A volume written before the header
+            # held a scale records zero: accepted, as the runtime resolves a scale-less volume by its known id.
+            recorded = qwen4.NGRAM_SCALE.unpack_from(fields, qwen4.NGRAM_SCALE_OFFSET)[0]
+            if recorded and recorded != qwen4.bf16_bits(source.scale()):
+                raise ValueError("FP8 n-gram volume header scale differs from the checkpoint's")
         if table["format"] == "nvfp4":
             bits = qwen4.NGRAM_NVFP4_SCALE.unpack_from(fields, qwen4.NGRAM_NVFP4_SCALE_OFFSET)[0]
             if bits != (source.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF):
@@ -304,6 +423,12 @@ def main() -> int:
             raise SystemExit("an artifact with a dflash2 component takes --drafter (its checkpoint), and only it")
         model = qwen4.build_model(store, components=components, ngram_format=text["ngram_table"]["format"],
                                       drafter=drafter)
+        report["config_differences"] = component_config_differences(artifact.directory.components, model.components)
+        replayed = replay_recipe(model, artifact.directory.provenance, store, drafter, stack)
+        report["use_differences"] = use_differences(
+            expected_uses(replayed),
+            stored_uses(artifact, [u for u in artifact.directory.uses
+                                   if not u["parameter"].startswith(_SYNTHETIC_PARAMETERS)]))
         # The proposal head (--lm-head-draft) is built from a frequency ranking, and the heads' 2-bit screens
         # (--screen-heads) from the LM head, outside the logical model.
         bindings = {k: v for k, v in artifact.directory.bindings.items() if not k.startswith(("proposal/", "screen/"))}
@@ -376,7 +501,8 @@ def main() -> int:
     # qualified by an empty comparison.
     compared = report["experts"] + report["tensors"] > 0 and (args.no_ngram or report.get("ngram_rows_checked", 0) > 0)
     ok = (compared and not report["expert_mismatches"] and not report["tensor_mismatches"]
-          and not report["input_scale_mismatches"] and not report.get("ngram_row_mismatches"))
+          and not report["input_scale_mismatches"] and not report.get("ngram_row_mismatches")
+          and not report["config_differences"] and not report["use_differences"])
     return 0 if ok else 1
 
 

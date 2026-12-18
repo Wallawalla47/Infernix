@@ -194,3 +194,26 @@ def test_a_descriptor_whose_bytes_do_not_hold_its_shape_is_refused_before_publis
     with pytest.raises(ValueError, match="do not hold U8"):
         fetch_tensors.fetch(REPO, REVISION, tmp_path / "ckpt", ["mtp.*"], files=("config.json",))
     assert not (tmp_path / "ckpt").exists()
+
+
+def test_overlapping_tensor_spans_are_refused_before_anything_is_written(tmp_path, monkeypatch, small_limits):
+    """RX-787."""
+    hub = _hub(monkeypatch)
+    header = json.loads(hub.files["s.safetensors"][8 : hub.base])
+    header["mtp.b"]["data_offsets"] = [header["mtp.a"]["data_offsets"][1] - 10, header["mtp.a"]["data_offsets"][1] + 40]
+    encoded = json.dumps(header).encode()
+    hub.files["s.safetensors"] = struct.pack("<Q", len(encoded)) + encoded + hub.files["s.safetensors"][hub.base :]
+    with pytest.raises(ValueError, match="overlap"):
+        fetch_tensors.fetch(REPO, REVISION, tmp_path / "ckpt", ["mtp.*"], files=("config.json",))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_missing_checkpoint_config_is_an_error_but_other_frontend_files_are_optional(tmp_path, monkeypatch, small_limits):
+    """RX-788."""
+    _hub(monkeypatch, frontend={})
+    with pytest.raises(ValueError, match="no config.json"):
+        fetch_tensors.fetch(REPO, REVISION, tmp_path / "ckpt", ["mtp.*"])
+    assert list(tmp_path.iterdir()) == []
+    _hub(monkeypatch)  # config.json only: the tokenizer files and the rest are absent and skipped
+    fetch_tensors.fetch(REPO, REVISION, tmp_path / "ok", ["mtp.*"])
+    assert (tmp_path / "ok" / "config.json").is_file()

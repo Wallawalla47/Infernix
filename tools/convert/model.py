@@ -32,6 +32,11 @@ class Model:
     parameters: dict[str, Parameter] = field(default_factory=dict)
     resources: dict[str, bytes] = field(default_factory=dict)
     packing_groups: list[tuple[str, ...]] = field(default_factory=list)
+    # Groups the native loader needs as one parent (a vision tower's Q/K/V weights and biases): a recipe that
+    # separates or mispacks one is refused at prepare time.
+    required_groups: list[tuple[str, ...]] = field(default_factory=list)
+    # Parameters whose stored format the native loader fixes (name -> format): a recipe override to another is refused.
+    required_formats: dict[str, str] = field(default_factory=dict)
     token_count: int = 0
     special_token_ids: tuple[int, ...] = ()
     # A companion artifact (no text component): the text config of the target its components bind

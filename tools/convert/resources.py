@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import struct
 from typing import Mapping
 
@@ -78,6 +79,32 @@ STD_QWEN_SPLIT_PATTERN = (
 KQWEN35_PAD_TOKEN = "<|endoftext|>"
 
 
+def _no_constant(name: str):
+    raise ValueError(f"the JSON constant {name} is not valid JSON (the native loader refuses it)")
+
+
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"repeated member {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json(text: str | bytes, where: object, *, unique: bool = False):
+    """Parse as the native loader does: NaN and Infinity are refused (RX-838), and with ``unique`` a repeated object
+    member too (sampling.json, whose loader refuses it; RX-862)."""
+    try:
+        return json.loads(text, parse_constant=_no_constant, object_pairs_hook=_unique_members if unique else None)
+    except ValueError as error:
+        raise ValueError(f"{where}: {error}") from error
+
+
+_DECODER_KEY = re.compile(r"0|[1-9][0-9]*")
+MAX_TOKEN_ID = 1_000_000  # src/text/tokenizer.cpp kMaxTokenId
+
+
 def token_domain(
     tokenizer: dict, config: dict, vocab_size: int
 ) -> tuple[int, tuple[int, ...]]:
@@ -128,10 +155,28 @@ def token_table(tokenizer: dict, config: dict, vocab_size: int) -> tuple[dict[in
         raise ValueError("tokenizer model must provide a vocabulary mapping")
     for token, index in vocabulary.items():
         add(index, token)
+    # The native loader refuses a repeated id or spelling among the added tokens, and a decoder key that is not a
+    # canonical decimal id (01, +1, 1e0); the same row in the two resources is the one allowed overlap.
+    seen_ids: set[object] = set()
+    seen_contents: set[object] = set()
     for token in tokenizer.get("added_tokens", []):
+        if not isinstance(token, dict) or "id" not in token or "content" not in token:
+            raise ValueError(f"invalid added token {token!r}")
+        if token["id"] in seen_ids or token["content"] in seen_contents:
+            raise ValueError(f"tokenizer.json added_tokens repeats token {token['id']!r} ({token['content']!r})")
+        seen_ids.add(token["id"])
+        seen_contents.add(token["content"])
         add(token["id"], token["content"])
         add_special(token["id"], token)
+    decoder_contents: set[object] = set()
     for raw_id, token in config.get("added_tokens_decoder", {}).items():
+        if not isinstance(raw_id, str) or not _DECODER_KEY.fullmatch(raw_id) or int(raw_id) > MAX_TOKEN_ID:
+            raise ValueError(f"added_tokens_decoder key {raw_id!r} is not a canonical decimal token id")
+        if not isinstance(token, dict) or "content" not in token:
+            raise ValueError(f"invalid added token {token!r}")
+        if token["content"] in decoder_contents:
+            raise ValueError(f"tokenizer_config.json added_tokens_decoder repeats the spelling {token['content']!r}")
+        decoder_contents.add(token["content"])
         index = int(raw_id)
         add(index, token["content"])
         add_special(index, token)
@@ -141,7 +186,7 @@ def token_table(tokenizer: dict, config: dict, vocab_size: int) -> tuple[dict[in
 
 
 def _dump_json(value: dict) -> bytes:
-    return (json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8")
+    return (json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
 
 def _normalize_qwen_split(tokenizer: dict) -> bool:
@@ -278,10 +323,14 @@ def load_resources(
     vision_config: Mapping[str, int] | None = None,
     overrides: Mapping[str, str | Path] | None = None,
     qwen_normalizers: bool = True,
+    required_stop_token: str | None = None,
+    video_processor_class: str | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, bytes], int, tuple[int, ...]]:
     """The selected resources' bytes, the public token count and the special token ids. ``qwen_normalizers``
     rewrites Qwen tokenizer resources to the forms the Qwen frontend requires; other families (Inkling2Loop) keep
-    their resources byte for byte."""
+    their resources byte for byte. ``required_stop_token``: a token the generation config must stop at (Inkling's
+    end-of-sampling control). ``video_processor_class``: the processor_class the video preprocessor config must
+    name (Qwen4's, which selects its frame wrapper in the frontend)."""
     overrides = {} if overrides is None else dict(overrides)
     roles = {"text": TEXT_RESOURCES + tuple(r for r in OPTIONAL_TEXT_RESOURCES if r in overrides)}
     if vision_config is not None:
@@ -303,13 +352,20 @@ def load_resources(
                 raise ValueError(f"{path}: resource is empty")
             text = data.decode("utf-8")
             if role.endswith(".json"):
-                value = json.loads(text)
+                value = strict_json(text, path, unique=role == "sampling.json")
                 if not isinstance(value, dict):
                     raise ValueError(f"{path}: resource must contain a JSON object")
                 parsed[role] = value
                 if role == "sampling.json":
                     validate_sampling(value, path)
                 if component == "vision":
+                    validate_vision_resource(value, path, video=role == "video_preprocessor_config.json")
+                    if (role == "video_preprocessor_config.json" and video_processor_class is not None
+                            and value.get("processor_class") != video_processor_class):
+                        # The frontend selects the video wrapper from this string alone (no architecture id).
+                        raise ValueError(f"{path}: processor_class must be {video_processor_class!r} for this "
+                                         f"architecture (the frontend binds the video wrapper to it), found "
+                                         f"{value.get('processor_class')!r}")
                     for field, config_field in (
                         ("patch_size", "patch_size"),
                         ("temporal_patch_size", "temporal_patch_size"),
@@ -329,10 +385,92 @@ def load_resources(
     tokenizer_config = parsed["tokenizer_config.json"]
     if qwen_normalizers:
         _apply_qwen_normalizers(tokenizer_json, tokenizer_config, payloads)
+    _validate_structures(tokenizer_json, tokenizer_config)
+    _validate_pipeline_options(tokenizer_json)
     _validate_added_tokens(tokenizer_json, tokenizer_config)
     _validate_merges(tokenizer_json)
     count, special = token_domain(tokenizer_json, tokenizer_config, vocab_size)
+    _validate_stop_tokens(parsed["generation_config.json"], tokenizer_json, tokenizer_config, count, required_stop_token)
     return references, payloads, count, special
+
+
+def validate_vision_resource(config: dict, path: Path, *, video: bool) -> None:
+    """The preprocessing the compiled Vision pipeline implements (src/models/qwen3_5/frontend/frontend.cpp
+    validate_pixel_pipeline and processor_options): a setting it does not implement fails at load."""
+    for flag in ("do_resize", "do_rescale", "do_normalize", "do_convert_rgb"):
+        if flag in config and config[flag] is not True:
+            raise ValueError(f"{path}: {flag} must be enabled for the compiled pixel pipeline")
+    if "resample" in config and (type(config["resample"]) is not int or config["resample"] != 3):
+        raise ValueError(f"{path}: resample must select bicubic interpolation (3)")
+    for field in ("image_mean", "image_std"):
+        values = config.get(field)
+        if (not isinstance(values, list) or len(values) != 3
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v != 0.5 for v in values)):
+            raise ValueError(f"{path}: {field} must be three values of 0.5 (the compiled normalization)")
+    if "rescale_factor" in config and (
+            isinstance(config["rescale_factor"], bool) or not isinstance(config["rescale_factor"], (int, float))
+            or config["rescale_factor"] != 1.0 / 255.0):
+        raise ValueError(f"{path}: rescale_factor must be 1/255 (the compiled normalization)")
+    size = config.get("size")
+    if not isinstance(size, dict):
+        raise ValueError(f"{path}: size must be an object")
+    for field in ("shortest_edge", "longest_edge"):
+        if type(size.get(field)) is not int or size[field] <= 0:
+            raise ValueError(f"{path}: size.{field} must be a positive integer")
+    if video:
+        for field, wanted in (("fps", 2.0), ("min_frames", 4), ("max_frames", 768)):
+            if field in config and (isinstance(config[field], bool) or not isinstance(config[field], (int, float))
+                                    or config[field] != wanted):
+                raise ValueError(f"{path}: {field} must be {wanted} (the registered video sampling)")
+            if field in ("min_frames", "max_frames") and field in config and type(config[field]) is not int:
+                raise ValueError(f"{path}: {field} must be an integer")
+
+
+def _validate_structures(tokenizer: dict, config: dict) -> None:
+    """The shapes the native tokenizer loader requires (src/text/tokenizer.cpp): a model object with a vocabulary and
+    a merge array, an added_tokens array, and an added_tokens_decoder object."""
+    model = tokenizer.get("model")
+    if not isinstance(model, dict):
+        raise ValueError("tokenizer.json model must be an object")
+    if not isinstance(model.get("merges"), list):
+        raise ValueError("tokenizer.json model.merges must be an array (write [] for a vocabulary without merges)")
+    if not isinstance(tokenizer.get("added_tokens"), list):
+        raise ValueError("tokenizer.json added_tokens must be an array (write [] for none)")
+    if not isinstance(config.get("added_tokens_decoder"), dict):
+        raise ValueError("tokenizer_config.json added_tokens_decoder must be an object (write {} for none)")
+
+
+def _validate_pipeline_options(tokenizer: dict) -> None:
+    """The pipeline options src/text/tokenizer.cpp validate_pipeline refuses when stated, whatever the architecture."""
+    model = tokenizer["model"]
+    if model.get("byte_fallback", False) is not False:
+        raise ValueError("tokenizer.json model.byte_fallback is not supported")
+    dropout = model.get("dropout")
+    if dropout is not None and (isinstance(dropout, bool) or not isinstance(dropout, (int, float)) or dropout != 0):
+        raise ValueError("tokenizer.json model.dropout is not supported")
+    for field in ("continuing_subword_prefix", "end_of_word_suffix"):
+        if model.get(field) not in (None, ""):
+            raise ValueError(f"tokenizer.json model.{field} is not supported")
+    for field, nullable in (("decoder", False), ("post_processor", True)):
+        if field in tokenizer and not (nullable and tokenizer[field] is None):
+            part = tokenizer[field]
+            if not isinstance(part, dict) or part.get("type") != "ByteLevel":
+                raise ValueError(f"tokenizer.json {field} is not supported (only ByteLevel)")
+
+
+def _validate_stop_tokens(generation: dict, tokenizer: dict, config: dict, count: int, required: str | None) -> None:
+    """generation_config.json's eos_token_id as the native loader reads it: an id or a nonempty array of ids, each a
+    token of the final tokenizer; and any stop token the architecture requires."""
+    stops = generation.get("eos_token_id")
+    stops = [stops] if isinstance(stops, int) and not isinstance(stops, bool) else stops
+    if not isinstance(stops, list) or not stops or any(type(s) is not int or not 0 <= s < count for s in stops):
+        raise ValueError(f"generation_config.json eos_token_id must be a token id or a nonempty list of token ids "
+                         f"below the {count} public tokens, found {generation.get('eos_token_id')!r}")
+    if required is not None:
+        ids, _ = token_table(tokenizer, config, count)
+        wanted = [index for index, spelling in ids.items() if spelling == required]
+        if not wanted or wanted[0] not in stops:
+            raise ValueError(f"generation_config.json eos_token_id must include {required} for this architecture")
 
 
 def _validate_merges(tokenizer: dict) -> None:
@@ -341,8 +479,6 @@ def _validate_merges(tokenizer: dict) -> None:
     vocabulary, and no pair twice."""
     model = tokenizer.get("model", {})
     merges = model.get("merges")
-    if merges is None:
-        return
     vocabulary = model.get("vocab")
     if not isinstance(merges, list) or not isinstance(vocabulary, dict):
         raise ValueError("tokenizer model merges must be a list beside a vocabulary mapping")
@@ -380,7 +516,24 @@ def _validate_added_tokens(tokenizer: dict, config: dict) -> None:
                 )
 
 
+def _fill_empty_structures(tokenizer: dict) -> bool:
+    """The native loader requires model.merges and added_tokens as arrays; a checkpoint that omits (or nulls) one has
+    none, which is the empty array. Returns True if one was written."""
+    changed = False
+    model = tokenizer.get("model")
+    if isinstance(model, dict) and model.get("merges") is None:
+        model["merges"] = []
+        changed = True
+    if tokenizer.get("added_tokens") is None:
+        tokenizer["added_tokens"] = []
+        changed = True
+    return changed
+
+
 def _apply_qwen_normalizers(tokenizer_json: dict, tokenizer_config: dict, payloads: dict[str, bytes]) -> None:
+    if _fill_empty_structures(tokenizer_json):
+        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
+        print("wrote the empty merges / added_tokens arrays the tokenizer loader requires", flush=True)
     if _normalize_qwen_split(tokenizer_json):
         payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
         print(

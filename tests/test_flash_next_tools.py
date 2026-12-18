@@ -233,6 +233,20 @@ def test_fp64_reference_output_may_not_be_its_token_windows(tmp_path, monkeypatc
     assert tokens.read_text(encoding="utf-8") == "{}"
 
 
+def test_fp64_reference_records_the_save_tokens_vocabulary():
+    # RX-1255: the header is version 2 and carries the vocabulary the windows were tokenized under; a --save-tokens
+    # file without one (an older perplexity) is refused before the oracle runs.
+    import struct
+    from tools.flash_next import fp64_kl_reference as fk
+
+    saved = {"corpus_id": "c", "mode": "m", "context": 128, "stride": 128, "vocabulary": "0123456789abcdef"}
+    out = bytes(fk.header(saved))
+    assert out[:8] == b"NINFTOPK" and struct.unpack_from("<I", out, 8)[0] == 2
+    assert out.endswith(struct.pack("<I", 16) + b"0123456789abcdef")
+    with pytest.raises(SystemExit, match="no vocabulary"):
+        fk.header({k: v for k, v in saved.items() if k != "vocabulary"})
+
+
 def test_equal_zero_residuals_are_exact_agreement_not_nan(tmp_path):
     # DR-921
     import numpy as np

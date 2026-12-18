@@ -272,3 +272,34 @@ def test_a_repeated_tensor_in_a_header_or_an_index_is_refused(tmp_path):
         '{"weight_map": {"w": "a.safetensors", "w": "b.safetensors"}}', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate member 'w'"):
         SafetensorsSource(indexed)
+
+
+def test_a_shard_replaced_before_its_first_header_read_is_refused_under_an_index(tmp_path):
+    """RX-755: every indexed shard is noted at entry, so a refresh cannot mix generations before a lazy header read."""
+    for name, value in (("a", 7), ("b", 9)):
+        save_file({name: torch.tensor([value], dtype=torch.int32)}, str(tmp_path / f"{name}.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}}', encoding="utf-8")
+    with SafetensorsSource(tmp_path) as store:
+        assert store.describe("a").shape == (1,)
+        # A same-shape replacement of the not yet opened shard.
+        _replace_shard(tmp_path, "b.safetensors", {"b": torch.tensor([5], dtype=torch.int32)})
+        os.utime(tmp_path / "b.safetensors", ns=(0, 1_000_000_000_000))
+        with pytest.raises(ValueError, match="shard changed"):
+            store.describe("b")
+
+
+def test_overlapping_tensor_spans_in_a_header_are_refused(tmp_path):
+    """RX-756: two tensors never share data bytes; touching spans and empty tensors are fine."""
+    def write(name, spans):
+        header = ("{" + ",".join(
+            f'"{n}":{{"dtype":"U8","shape":[{e - b}],"data_offsets":[{b},{e}]}}' for n, b, e in spans) + "}").encode()
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(8))
+        return directory
+
+    store = SafetensorsSource(write("ok", [("a", 0, 4), ("b", 4, 8), ("empty", 4, 4)]))
+    assert sorted(store.weight_map) == ["a", "b", "empty"]
+    with pytest.raises(ValueError, match="overlap"):
+        SafetensorsSource(write("bad", [("a", 0, 5), ("b", 4, 8)]))

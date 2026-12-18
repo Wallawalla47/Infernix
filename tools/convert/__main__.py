@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 from collections.abc import Mapping
 
 from tools.artifact.reader import Artifact
+from tools.artifact.writer import require_hard_links
 
 from .graft import Graft
 from .official_recipes import RECIPES
@@ -61,6 +63,16 @@ class SourceInputs(Mapping):
         return {
             name: {"path": str(source.path)} for name, source in self._sources.items()
         }
+
+
+def say(message: str) -> None:
+    """Print a status line that names user-chosen paths. A stdout that cannot encode a path (a legacy Windows code
+    page) shows it escaped: a message printed after the artifact is committed must never turn the run into a failure."""
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(encoding, "backslashreplace").decode(encoding), flush=True)
 
 
 def _pairs(values, label):
@@ -372,6 +384,7 @@ def main(argv=None):
                 if ngram_out.exists():
                     raise FileExistsError(f"n-gram volume already exists: {ngram_out}")
                 refuse_output_collisions(args.out, ngram_out)
+                require_hard_links(ngram_out.parent)
                 model.config["ngram_table"]["volume_id"] = os.urandom(16).hex()
         else:
             if args.ngram_out is not None:
@@ -425,6 +438,13 @@ def main(argv=None):
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
+        if overrides:
+            # Overridden resources change the artifact's behaviour (a chat template, sampling presets): record which
+            # file supplied each role and its content, so two builds that differ only there are distinguishable.
+            provenance["resource_overrides"] = {
+                role: {"path": str(path), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+                for role, path in sorted(overrides.items())
+            }
         if gguf_store is not None:
             provenance["gguf"] = [str(path) for path in gguf_store.paths]
         if mmproj is not None:
@@ -454,8 +474,8 @@ def main(argv=None):
                 progress=progress,
                 resource_overrides=overrides,
             )
-            print(f"wrote {args.out}: {', '.join(refreshed)} refreshed from {refresh_path} "
-                  f"({len(report['refresh']['objects'])} objects), {report['refresh']['seconds']:.1f}s", flush=True)
+            say(f"wrote {args.out}: {', '.join(refreshed)} refreshed from {refresh_path} "
+                f"({len(report['refresh']['objects'])} objects), {report['refresh']['seconds']:.1f}s")
             return
         # The artifact embeds the volume's id, so it is published only once the volume exists: the volume is
         # written when every object is ready, just before the model's files are published. A failure of
@@ -475,7 +495,7 @@ def main(argv=None):
                     progress=ngram_progress,
                 )
                 try:
-                    print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+                    say(f"wrote {ngram_out}: {table['blocks']} blocks")
                 except BaseException:
                     # convert() gives up only a volume whose hook returned; this one is written and ours.
                     ngram_out.unlink(missing_ok=True)
@@ -501,11 +521,8 @@ def main(argv=None):
         )
         volume = (f" (n-gram volume {report['before_publish_seconds']:.1f}s)"
                   if "before_publish_seconds" in report else "")
-        print(
-            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-            f"{report['seconds']:.1f}s{volume}",
-            flush=True,
-        )
+        say(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
+            f"{report['seconds']:.1f}s{volume}")
 
 
 if __name__ == "__main__":

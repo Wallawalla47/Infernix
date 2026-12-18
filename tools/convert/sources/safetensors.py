@@ -75,6 +75,7 @@ class SafetensorsSource:
         self._headers: dict[Path, dict[str, TensorInfo]] = {}
         self._identities: dict[Path, tuple[int, int, int, int]] = {}
         self._fds: OrderedDict[Path, int] = OrderedDict()
+        self._snapshots: dict[Path, tuple[int, int]] = {}
         self.bytes_read = 0
         # The shards of a relative path are opened later, lazily: anchor them where the index was read.
         self._anchor = Path.cwd()
@@ -96,6 +97,14 @@ class SafetensorsSource:
                     name: index.parent / file
                     for name, file in data["weight_map"].items()
                 }
+                # Shards are first read lazily, possibly hours later: note the size and time of every shard that
+                # exists now, so a refresh of the model directory cannot mix generations.
+                for shard in set(self.weight_map.values()):
+                    try:
+                        status = self._open_path(shard).stat()
+                    except OSError:
+                        continue
+                    self._snapshots[shard] = (status.st_size, status.st_mtime_ns)
             else:
                 file = self.root / "model.safetensors"
                 if file.is_file():
@@ -137,6 +146,7 @@ class SafetensorsSource:
                 raise ValueError(f"{file}: safetensors header exceeds file")
             data = _load_json(stream.read(length), file)
         result = {}
+        spans: list[tuple[int, int, str]] = []
         for name, item in data.items():
             if name == "__metadata__":
                 continue
@@ -144,9 +154,20 @@ class SafetensorsSource:
             dims = tuple(item["shape"])
             if not 0 <= begin <= end <= file_bytes - length - 8:
                 raise ValueError(f"{file}/{name}: invalid source range")
+            if begin < end:
+                spans.append((begin, end, name))
             result[name] = TensorInfo(
                 file, dims, item["dtype"], 8 + length + begin, end - begin
             )
+        # The format gives every tensor its own bytes: two overlapping spans would become different weights
+        # sharing source data.
+        spans.sort()
+        for (_, previous_end, previous), (begin, _, name) in zip(spans, spans[1:]):
+            if begin < previous_end:
+                raise ValueError(f"{file}: tensors {previous!r} and {name!r} overlap in the data region")
+        snapshot = self._snapshots.get(file)
+        if snapshot is not None and snapshot != (status.st_size, status.st_mtime_ns):
+            raise ValueError(f"{file}: shard changed after the source index was read")
         self._headers[file] = result
         self._identities[file] = _identity(status)
         return result

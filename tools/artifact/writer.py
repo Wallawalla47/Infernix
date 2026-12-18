@@ -119,6 +119,28 @@ def _report_cleanup(message: str) -> None:
         pass
 
 
+def require_hard_links(directory: str | Path) -> None:
+    """Publication links staged files into place (os.link, never replacing a name): refuse, before hours of
+    conversion, a destination directory that cannot hold them (a filesystem without hard links)."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=".linkcheck.", suffix=".tmp", dir=directory)
+    os.close(descriptor)
+    staged = Path(name)
+    linked = staged.with_name(staged.name + ".link")
+    try:
+        os.link(staged, linked)
+    except OSError as error:
+        raise OSError(f"{directory}: this filesystem cannot create the hard links artifact publication needs "
+                      f"({error}); choose an output directory on another one") from error
+    finally:
+        for path in (linked, staged):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                _report_cleanup(f"{path} was not removed: {error}")
+
+
 class ArtifactWriter:
     """Own temporary files and publish the entry after every declared byte is written."""
 
