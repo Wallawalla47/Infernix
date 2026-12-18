@@ -118,6 +118,7 @@ struct LosslessTile {
 };
 
 /** A matrix inside routed-expert records: its format (NVFP4_MUL in nvfp4_expert_rg16_v1 units,
+ * MXFP4_E2M1_G32_E8M0 in mxfp4_expert_rg16_v1 units,
  * FP8_E4M3FN_G32_E8M0 in mxfp8_expert_rg16_v1 units, FP8_E4M3FN_B128 rows with BF16 128 x 128 tile scales, or
  * GGUF rows), where its codes and scales lie
  * in a record, its rows and K, and (GGUF) the bytes of one row. */

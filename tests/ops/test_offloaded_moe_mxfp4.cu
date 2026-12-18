@@ -121,6 +121,80 @@ Bank make_bank(int experts, std::mt19937& rng) {
     return bank;
 }
 
+// Full geometry, two tokens, ten experts in reversed dispatch order.
+// Every down row selects one of the last 768 intermediate rows. Its
+// up row reads the original input. An input of 1 clamps to BF16 1
+// (the dense activation gives 0x3f7f after squaring) and 2^-27 in
+// the same column survives where A16 column encoding drops it.
+void lossless_bank() {
+    namespace t = infernix::test;
+    namespace ops = infernix::ops;
+    constexpr int H = 768, I = 4096, E = 10, T = 2;
+    const auto shape = moe::kMistral5Shape;
+    const auto bytes = moe::mxfp4_record_bytes(shape);
+    std::vector<std::uint8_t> records(E * bytes);
+    for (int e = 0; e < E; ++e) {
+        auto* up = records.data() + e * bytes;
+        auto* down = up + moe::mxfp4_up_bytes(shape);
+        for (std::size_t i = 0; i < bytes; i += 272) { std::fill_n(up + i + 256, 16, 127); }
+        const auto one = [](std::uint8_t* p, int row, int k, int col, int scale) {
+            auto* u = p + (row / 16 * (k / 32) + col / 32) * 272;
+            u[32 * (col % 32 / 4) + 4 * (row % 8) + col % 4] |= (row & 8) ? 0x20 : 2;
+            u[256 + row % 16] = static_cast<std::uint8_t>(scale);
+        };
+        for (int d = 0; d < H; ++d) {
+            one(up, I - H + d, H, d, 127);
+            one(down, d, I, I - H + d, 127 + e);
+        }
+    }
+    std::vector<int> ids(T * E), frames(E, -1);
+    for (int e = 0; e < E; ++e) {
+        ids[e] = ids[2 * E - 1 - e] = e;
+        if (e % 3 == 0) { frames[e] = e; }
+    }
+    std::vector<std::uint16_t> input(T * H), expected(T * E * H);
+    for (int c = 0; c < T; ++c) {
+        for (int d = 0; d < H; ++d) {
+            const int kind = (d + c) % 3;
+            input[c * H + d] = kind == 0 ? 0x3f80 : kind == 1 ? 0x3200 : 0xbf80;
+            for (int j = 0; j < E; ++j) {
+                const int slot = c * E + j;
+                expected[slot * H + d] = kind == 2 ? 0 :
+                    static_cast<std::uint16_t>((127 + ids[slot] - (kind == 1 ? 54 : 0)) << 7);
+            }
+        }
+    }
+    auto bank = t::to_device(records);
+    auto map = t::to_device(frames);
+    auto indices = t::to_device(ids);
+    auto x = t::to_device(input);
+    infernix::DeviceBuffer dispatch_mem(ops::moe_dispatch_bytes(E, T * E)), staging(3 * bytes);
+    auto dispatch = ops::carve_moe_dispatch(dispatch_mem.p, E, T * E);
+    infernix::DeviceBuffer weights(E * T * 4), gate(T * 4);
+    weights.fill();
+    gate.fill();
+    ops::MoeRouting routes{Tensor(indices.p, DType::I32, {E, T}), Tensor(weights.p, DType::FP32, {E, T}),
+                           Tensor(gate.p, DType::FP32, {T})};
+    ops::moe_dispatch(routes, E, dispatch, nullptr, nullptr);
+    const auto* base = static_cast<const std::uint8_t*>(bank.p);
+    ops::MoeExpertSource source{.frame_base = base, .frames = static_cast<int*>(map.p),
+                                .host_records = base, .record_stride = bytes,
+                                .staging_base = static_cast<std::uint8_t*>(staging.p), .staging_slots = 3};
+    source.activation = moe::ExpertActivation::kA16;
+    source.shape = shape;
+    source.wide_a16 = moe::WideA16::kLossless;
+    source.ggml = {.gate_up_format = QType::MXFP4_E2M1_G32_E8M0, .down_format = QType::MXFP4_E2M1_G32_E8M0,
+                   .record_bytes = bytes};
+    t::GuardedDeviceBuffer workspace(ops::moe_experts_workspace_bytes(shape, E, T * E, T, source.activation,
+                                                                      source.wide_a16));
+    t::GuardedDeviceBuffer output(expected.size() * 2);
+    Tensor y(output.data(), DType::BF16, {H, T * E});
+    ops::moe_experts(Tensor(x.p, DType::BF16, {H, T}), dispatch, source, E, E, workspace.data(), y, nullptr);
+    t::cuda_synchronize();
+    check(expected == t::from_device<std::uint16_t>(output.data(), expected.size()), "lossless MXFP4 expert values");
+    check(!workspace.verify_guards("lossless MXFP4") && !output.verify_guards("lossless MXFP4"), "lossless bounds");
+}
+
 void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2, const std::uint16_t* d_relu2,
          std::mt19937& rng) {
     const moe::ExpertShape shape = moe::kMistral5Shape;
@@ -515,6 +589,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
             cudaFree(d_relu2);
             return 0;
         }
+        lossless_bank();
         const Bank bank = make_bank(24, rng);
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }

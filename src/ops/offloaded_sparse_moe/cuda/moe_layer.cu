@@ -2124,13 +2124,13 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     const bool ggml  = ggml_bank(source);
     const bool fp8   = source.ggml.gate_up_format == QType::FP8_E4M3FN_B128;
     const bool mxfp4 = mxfp4_bank(source);
-    // An MXFP4 bank (Mistral 5): its ungated records at kMistral5Shape with their activation table, on the exact route.
+    // Only the column-encoded A16 route needs the activation table.
     require(!mxfp4 || (moe::wide::mxfp4_call_supported(source.shape, source.activation, source.wide_a16) &&
                        source.ggml.down_format == QType::MXFP4_E2M1_G32_E8M0 &&
-                       source.ggml.record_bytes == moe::mxfp4_record_bytes(source.shape) && source.ggml.relu2 != nullptr &&
+                       source.ggml.record_bytes == moe::mxfp4_record_bytes(source.shape) &&
+                       (source.wide_a16 == moe::WideA16::kLossless || source.ggml.relu2 != nullptr) &&
                        !source.ggml.a8),
-            "experts: an MXFP4 bank is Mistral 5's ungated record (kMistral5Shape) with its activation table "
-            "(MoeGgmlBank::relu2), on the exact route");
+            "experts: MXFP4 needs Mistral 5 ungated records and either lossless or A16 with a ReLU squared table");
     require(mxfp4 || moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
             "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "

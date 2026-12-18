@@ -44,17 +44,17 @@ struct LosslessRegion {
 LosslessBankMatrix lossless_gate_up_matrix(QType q, const moe::ExpertShape& shape) {
     LosslessBankMatrix m;
     m.qtype = q;
-    m.rows  = 2 * shape.intermediate;
+    m.rows  = (q == QType::MXFP4_E2M1_G32_E8M0 ? 1 : 2) * shape.intermediate;
     m.k     = shape.hidden;
     return m;
 }
 
 std::size_t lossless_linear_bytes(const moe::ExpertShape& shape) {
     LosslessBankMatrix down;
-    down.qtype = QType::NVFP4_MUL;
+    down.qtype = shape == moe::kMistral5Shape ? QType::MXFP4_E2M1_G32_E8M0 : QType::NVFP4_MUL;
     down.rows  = shape.hidden;
     down.k     = shape.intermediate;
-    return std::max(lossless_linear_tiles_workspace_bytes(lossless_gate_up_matrix(QType::NVFP4_MUL, shape),
+    return std::max(lossless_linear_tiles_workspace_bytes(lossless_gate_up_matrix(down.qtype, shape),
                                                           moe::wide::kLosslessChunkColumns),
                     lossless_linear_tiles_workspace_bytes(down, moe::wide::kLosslessChunkColumns));
 }
@@ -78,12 +78,15 @@ LosslessRegion carve_lossless(std::uint8_t* base, const moe::ExpertShape& shape,
     r.tiles_down    = reinterpret_cast<LosslessTile*>(take(tiles * sizeof(LosslessTile)));
     r.in_columns    = reinterpret_cast<std::int32_t*>(take(tiles * 64 * 4));
     r.out_columns   = reinterpret_cast<std::int32_t*>(take(tiles * 64 * 4));
-    r.gate_up       = reinterpret_cast<std::uint16_t*>(take(2 * I * chunk * 2));
+    const bool ungated = shape == moe::kMistral5Shape;
+    r.gate_up       = reinterpret_cast<std::uint16_t*>(take((ungated ? 1 : 2) * I * chunk * 2));
     r.h             = reinterpret_cast<std::uint16_t*>(take(I * chunk * 2));
-    r.column_scales = reinterpret_cast<float*>(take(3 * tiles * 64 * sizeof(float)));
-    r.x_gate        = reinterpret_cast<std::uint16_t*>(take(H * chunk * 2));
-    r.x_up          = reinterpret_cast<std::uint16_t*>(take(H * chunk * 2));
-    r.gate_up_up    = reinterpret_cast<std::uint16_t*>(take(2 * I * chunk * 2));
+    if (!ungated) {
+        r.column_scales = reinterpret_cast<float*>(take(3 * tiles * 64 * sizeof(float)));
+        r.x_gate        = reinterpret_cast<std::uint16_t*>(take(H * chunk * 2));
+        r.x_up          = reinterpret_cast<std::uint16_t*>(take(H * chunk * 2));
+        r.gate_up_up    = reinterpret_cast<std::uint16_t*>(take(2 * I * chunk * 2));
+    }
     r.linear_bytes  = lossless_linear_bytes(shape);
     r.linear        = take(r.linear_bytes);
     r.bytes         = at;
@@ -155,6 +158,19 @@ __global__ void lossless_swiglu_kernel(const std::uint16_t* __restrict__ gate_up
     h[index]      = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(a, u))); // the product is exact in binary32
 }
 
+// ML5's routed branch casts the softcap to BF16 before squaring,
+// unlike the dense branch. A BF16 square is exact in binary32 in
+// the normal range. Products below it also round to zero in BF16
+// unless representable to the needed precision.
+__global__ void lossless_routed_relu2_kernel(const std::uint16_t* up, std::size_t elements, std::uint16_t* h) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) { return; }
+    const float u = __uint_as_float(static_cast<unsigned>(up[i]) << 16);
+    const float capped = u <= 0 ? 0.0F : __fmul_rn(16.0F, lossless::cr_tanh(__fmul_rn(u, 0.0625F)));
+    const float r = __bfloat162float(__float2bfloat16_rn(capped));
+    h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(r, r)));
+}
+
 void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                       int max_jobs, const moe::wide::ExpertsWorkspace& layout, FetchCall* fetch, Tensor& outputs,
                       cudaStream_t stream) {
@@ -171,6 +187,9 @@ void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExp
         down.qtype        = QType::NVFP4_MUL;
         down.codes_offset = source.shape.gate_up_bytes();
         interleaved       = true;
+    } else if (gu == QType::MXFP4_E2M1_G32_E8M0) {
+        down.qtype = gu;
+        down.codes_offset = moe::mxfp4_up_bytes(source.shape);
     } else if (gu == QType::FP8_E4M3FN_B128) {
         const std::uint64_t scales = 3ULL * I * H;
         gate_up.scales_offset = scales;
@@ -223,7 +242,7 @@ void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExp
         check_launch("lossless tiles");
         for (int t0 = 0; t0 < tiles; t0 += kLosslessChunkTiles) {
             const int columns = 64 * std::min(kLosslessChunkTiles, tiles - t0);
-            Tensor gate_up_plane(r.gate_up, DType::BF16, {2 * I, columns});
+            Tensor gate_up_plane(r.gate_up, DType::BF16, {gate_up.rows, columns});
             Tensor h_plane(r.h, DType::BF16, {I, columns});
             WorkspaceArena arena(DeviceSpan{r.linear, r.linear_bytes});
             const std::size_t elements = static_cast<std::size_t>(I) * columns;
@@ -249,8 +268,13 @@ void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExp
                     check_launch("lossless up rows");
                 }
             }
-            lossless_swiglu_kernel<<<blocks, 256, 0, stream>>>(r.gate_up, I, columns, interleaved, r.h);
-            check_launch("lossless swiglu");
+            if (gu == QType::MXFP4_E2M1_G32_E8M0) {
+                lossless_routed_relu2_kernel<<<blocks, 256, 0, stream>>>(r.gate_up, elements, r.h);
+                check_launch("lossless routed ReLU squared");
+            } else {
+                lossless_swiglu_kernel<<<blocks, 256, 0, stream>>>(r.gate_up, I, columns, interleaved, r.h);
+                check_launch("lossless swiglu");
+            }
             if (!design) {
                 lossless_linear_tiles(h_plane, nullptr, columns, down, r.tiles_down + t0, outputs,
                                       r.out_columns + 64 * t0, arena, stream);

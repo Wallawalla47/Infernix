@@ -632,6 +632,40 @@ GenMatrix gen_mxfp8_rg16(int n, int k, std::mt19937& rng) {
     return g;
 }
 
+// MXFP4 expert units in physical order. Decode the low and high
+// rows separately for the independent integer oracle.
+GenMatrix gen_mxfp4_rg16(int n, int k, std::mt19937& rng) {
+    GenMatrix g;
+    g.codes.resize(static_cast<std::size_t>(n / 16) * (k / 32) * 272);
+    HostWeight& h = g.h;
+    h.n = n;
+    h.k = k;
+    h.W.resize(static_cast<std::size_t>(n) * k);
+    h.wexp.resize(h.W.size());
+    auto* unit = g.codes.data();
+    for (int base = 0; base < n; base += 16) {
+        for (int start = 0; start < k; start += 32, unit += 272) {
+            for (int i = 0; i < 16; ++i) {
+                // Force wide accumulation within the allowed live spread.
+                const int e = i == 0 ? (start ? 3 : 93) : i == 8 ? (start ? 156 : 246)
+                                                                    : 116 + static_cast<int>(rng() % 15);
+                unit[256 + i] = static_cast<std::uint8_t>(e);
+            }
+            for (int j = 0; j < 256; ++j) {
+                unit[j] = static_cast<std::uint8_t>(rng());
+                const int col = start + (j / 32) * 4 + j % 4;
+                for (int half = 0; half < 2; ++half) {
+                    const int i = (j % 32) / 4 + 8 * half;
+                    const auto at = static_cast<std::size_t>(base + i) * k + col;
+                    h.W[at] = e2m1_twice_host((unit[j] >> (4 * half)) & 15);
+                    h.wexp[at] = unit[256 + i] - 128;
+                }
+            }
+        }
+    }
+    return g;
+}
+
 // Block FP8 [n][k] (multiples of 128): E4M3 codes, BF16 tile scales [n / 128][k / 128] of both signs.
 GenMatrix gen_fp8b128(int n, int k, std::mt19937& rng) {
     GenMatrix g;
@@ -1555,6 +1589,15 @@ INFERNIX_OP_TEST(lossless_linear) {
             // both record formats (Inkling's MXFP8 and NVFP4 expert passes, Flash-Next's single-tile passes).
             run_tiles("mxfp8 rg16 bank one tile (narrow) bf16", mx, 1, 40, true, rng);
             run_tiles("mxfp8 rg16 bank one tile (narrow) fp32", mx, 1, 70, false, rng);
+            for (const int k : {768, 4096}) {
+                std::mt19937 mx_rng(901 + k);
+                const auto name = "mxfp4 rg16 K=" + std::to_string(k);
+                const auto bank = make_bank(name, QType::MXFP4_E2M1_G32_E8M0, 64, k, 3, k == 768 ? 0 : 1671168,
+                                            [&](int) { return gen_mxfp4_rg16(64, k, mx_rng); });
+                run_tiles(name + " narrow bf16", bank, 1, 40, true, mx_rng);
+                run_tiles(name + " wide bf16", bank, 3, 70, true, mx_rng);
+                run_tiles(name + " wide fp32", bank, 3, 70, false, mx_rng);
+            }
             HostBank fp8 = make_bank("fp8 b128 bank", QType::FP8_E4M3FN_B128, 128, 640, 3, 4096,
                                      [&](int) { return gen_fp8b128(128, 640, rng); });
             run_tiles("fp8 b128 bank tiles bf16", fp8, 9, 40, true, rng);

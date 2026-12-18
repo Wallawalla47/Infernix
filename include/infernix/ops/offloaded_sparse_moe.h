@@ -270,6 +270,8 @@ struct MoeGgmlBank {
     // activations (their wide experts on int8 tiles, ops/ggml/ggml_a8_tile.cuh). A GGUF bank only (not block-FP8).
     bool a8 = false;
     // An MXFP4 bank's clamped ReLU² of every BF16 input (device [65,536] BF16, cpu/mxfp4_expert.h mxfp4_relu2_table).
+    // Optional on kLossless, which keeps full BF16 operands, rounds both linear outputs directly to BF16,
+    // and uses correctly rounded FP32 tanh with a BF16 cast before the routed square.
     const std::uint16_t* relu2 = nullptr;
 };
 

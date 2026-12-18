@@ -65,6 +65,7 @@ void launch_route(const Call& c, Route route, int first, int count, std::uint8_t
     case Route::Rg16: launch_chunk_stage<Rg16Format>(c, first, count, base, l, stream, stage); break;
     case Route::Fp8B128: launch_chunk_stage<Fp8B128Format>(c, first, count, base, l, stream, stage); break;
     case Route::Mxfp8Rg16: launch_chunk_stage<Mxfp8Rg16Format>(c, first, count, base, l, stream, stage); break;
+    case Route::Mxfp4Rg16: launch_chunk_stage<Mxfp4Rg16Format>(c, first, count, base, l, stream, stage); break;
     case Route::Ggml:
         require(launch_ggml_k(c.qtype, c, first, count, base, l, stream, stage) ||
                     launch_ggml_i(c.qtype, c, first, count, base, l, stream, stage),
@@ -279,6 +280,7 @@ Route bank_route(QType q) {
     if (q == QType::NVFP4_MUL) { return Route::Rg16; }
     if (q == QType::FP8_E4M3FN_B128) { return Route::Fp8B128; }
     if (q == QType::FP8_E4M3FN_G32_E8M0) { return Route::Mxfp8Rg16; }
+    if (q == QType::MXFP4_E2M1_G32_E8M0) { return Route::Mxfp4Rg16; }
     return is_ggml_format(q) ? Route::Ggml : Route::None;
 }
 
@@ -299,6 +301,8 @@ void lossless_linear_tiles(const Tensor& x, const std::int32_t* in_columns, std:
             "an activation divisor is positive and finite");
     const Route route = bank_route(matrix.qtype);
     require(route != Route::None, "unsupported expert-record format");
+    require(route != Route::Mxfp4Rg16 || (matrix.rows % 16 == 0 && matrix.codes_offset % 4 == 0),
+            "MXFP4 records need complete 16-row groups and word-aligned codes");
     require(x.dtype == DType::BF16 && x.ne[2] == 1 && x.ne[3] == 1 && x.nb[0] == 2 &&
                 x.nb[1] == static_cast<std::int64_t>(x.ne[0]) * 2 && x.ne[0] == matrix.k && matrix.k % kBlockK == 0,
             "x must be contiguous BF16 [K, *] with K the matrix's (a multiple of 64)");
