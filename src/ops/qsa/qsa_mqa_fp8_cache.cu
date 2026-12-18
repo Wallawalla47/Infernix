@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -40,11 +41,7 @@ __global__ void write_rows(const uint2* k, const uint2* v, const int* slots, Row
     if (threadIdx.x % kWarpSize == 0) { cache[slot].scales[g] = scale; }
 }
 
-__global__ void gather_rows(const Row* cache, const int* slots, uint2* out, std::size_t capacity) {
-    pdl::enter();
-    const auto t = static_cast<std::size_t>(blockIdx.x);
-    const auto slot = static_cast<std::size_t>(slots[t]);
-    if (slot >= capacity) { return; }
+__device__ __forceinline__ uint2 decode_four(const Row* cache, std::size_t slot) {
     const int g = threadIdx.x / kWarpSize;
     const unsigned codes = cache[slot].codes[g][threadIdx.x % kWarpSize];
     const float scale = cache[slot].scales[g];
@@ -58,7 +55,28 @@ __global__ void gather_rows(const Row* cache, const int* slots, uint2* out, std:
             __floats2bfloat162_rn(__fmul_rn(x.x, scale), __fmul_rn(x.y, scale));
         (j == 0 ? result.x : result.y) = bits.x | (static_cast<unsigned>(bits.y) << 16);
     }
-    out[t * kThreads + threadIdx.x] = result;
+    return result;
+}
+
+__global__ void gather_rows(const Row* cache, const int* slots, uint2* out, std::size_t capacity) {
+    pdl::enter();
+    const auto t = static_cast<std::size_t>(blockIdx.x);
+    const auto slot = static_cast<std::size_t>(slots[t]);
+    if (slot >= capacity) { return; }
+    out[t * kThreads + threadIdx.x] = decode_four(cache, slot);
+}
+
+__global__ void expand_rows(const Row* cache, const int* tables, int stride, const int* selector,
+                            const int* last, uint2* k, uint2* v, int* identity) {
+    pdl::enter();
+    const int t = static_cast<int>(blockIdx.x);
+    const int page = t / kPagedKVPageSize;
+    if (t % kPagedKVPageSize == 0 && threadIdx.x == 0) { identity[page] = page; }
+    if (t > *last) { return; }
+    const std::size_t physical = tables[static_cast<std::size_t>(*selector) * stride + page];
+    const auto slot = physical * kPagedKVPageSize + t % kPagedKVPageSize;
+    auto* plane = threadIdx.x < 64 ? k : v;
+    plane[static_cast<std::size_t>(t) * 64 + threadIdx.x % 64] = decode_four(cache, slot);
 }
 
 bool dense(const Tensor& x, DType type, int n, int m = 1, int p = 1) {
@@ -116,6 +134,27 @@ void qsa_mqa_fp8_gather(const Tensor& cache, const Tensor& slots, Tensor& out, c
     check(pdl::launch_consumer({dim3(columns), dim3(kThreads), 0, stream}, gather_rows,
                                static_cast<const Row*>(cache.data), static_cast<const int*>(slots.data),
                                static_cast<uint2*>(out.data), capacity));
+}
+
+void qsa_mqa_fp8_expand(const Tensor& cache, const Tensor& tables, const Tensor& selector,
+                        const Tensor& last, Tensor& k, Tensor& v, Tensor& identity, cudaStream_t stream) {
+    (void)validate(cache, selector);
+    const int pages = identity.ne[0];
+    const auto plane = [pages](const Tensor& x) {
+        return x.data && reinterpret_cast<std::uintptr_t>(x.data) % 8 == 0 && x.is_contiguous() &&
+               x.dtype == DType::BF16 && x.ne[0] == 256 && x.ne[1] == kPagedKVPageSize &&
+               x.ne[2] == 1 && x.ne[3] == pages;
+    };
+    if (pages < 1 || pages > tables.ne[0] || pages > INT_MAX / kPagedKVPageSize || tables.ne[1] <= 0 ||
+        !dense(tables, DType::I32, tables.ne[0], tables.ne[1]) || !dense(identity, DType::I32, pages) ||
+        !dense(selector, DType::I32, 1) || !dense(last, DType::I32, 1) || !plane(k) || !plane(v) || k.data == v.data) {
+        throw std::invalid_argument("FP8 MQA: invalid reference page expansion");
+    }
+    check(pdl::launch_consumer({dim3(pages * kPagedKVPageSize), dim3(kThreads), 0, stream}, expand_rows,
+                               static_cast<const Row*>(cache.data), static_cast<const int*>(tables.data),
+                               static_cast<int>(tables.ne[0]), static_cast<const int*>(selector.data), static_cast<const int*>(last.data),
+                               static_cast<uint2*>(k.data), static_cast<uint2*>(v.data),
+                               static_cast<int*>(identity.data)));
 }
 
 } // namespace infernix::ops

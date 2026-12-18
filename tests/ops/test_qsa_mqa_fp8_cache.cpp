@@ -304,6 +304,50 @@ void attention(int width, std::vector<int> starts) {
         scratch.verify_guards("FP8 scratch") || out.verify_guards("FP8 out")) {
         throw std::runtime_error("direct FP8 column invariance or guard");
     }
+    // The exact reference reads separate BF16 planes, one selected
+    // sequence at a time. Decode directly from the shuffled physical
+    // records above and check that unmapped tail words stay untouched.
+    const int elements = stride * 64 * D;
+    t::GuardedDeviceBuffer bk(elements * 2), bv(elements * 2), bt(stride * 4);
+    Tensor keys(bk.data(), DType::BF16, {D, 64, 1, stride});
+    Tensor values(bv.data(), DType::BF16, {D, 64, 1, stride});
+    Tensor identity(bt.data(), DType::I32, {stride});
+    std::vector<int> order(stride);
+    std::iota(order.begin(), order.end(), 0);
+    for (int b = 0; b < batch; ++b) {
+        const int end = (b + 1) * width - 1;
+        const auto selector = call.table_rows.slice(0, b, 1);
+        const auto last = call.positions.slice(0, end, 1);
+        infernix::DecodeGraphDefinition gather;
+        infernix::DecodeGraphExecutable replay_gather;
+        gather.capture(stream, [&] {
+            ops::qsa_mqa_fp8_expand(kv, call.block_tables, selector, last, keys, values, identity, stream);
+        });
+        replay_gather.instantiate(gather);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int selected = (b + pass) % batch;
+            const int id = rows[selected];
+            const int final = positions[(selected + 1) * width - 1];
+            row.copy_from_host(&id, sizeof(id), b * sizeof(id));
+            pos.copy_from_host(&final, sizeof(final), end * sizeof(final));
+            bk.fill(0xab);
+            bv.fill(0xcd);
+            bt.fill(0xff);
+            replay_gather.launch(stream);
+            t::cuda_synchronize(stream);
+            std::vector<Word> ref_k(elements, 0xabab), ref_v(elements, 0xcdcd);
+            for (int j = 0; j <= final; ++j) {
+                const int slot = tables[id * stride + j / 64] * 64 + j % 64;
+                Word unpacked[512];
+                unpack(bytes.data() + slot * 528, unpacked);
+                std::copy_n(unpacked, D, ref_k.data() + D * j);
+                std::copy_n(unpacked + D, D, ref_v.data() + D * j);
+            }
+            check(bk, ref_k, "reference K expansion");
+            check(bv, ref_v, "reference V expansion");
+            check(bt, order, "reference identity pages");
+        }
+    }
     t::cuda_check(cudaStreamDestroy(stream), "destroy attention stream");
 }
 
@@ -328,6 +372,7 @@ INFERNIX_OP_TEST(qsa_mqa_fp8_cache) {
         reject([&] { ops::qsa_mqa_fp8_write(x, x, slots, cache, bad, nullptr); });
     }
     reject([&] { ops::qsa_mqa_fp8_gather(cache, slots, x, nullptr); });
+    reject([&] { ops::qsa_mqa_fp8_expand(cache, slots, slots, slots, x, x, slots, nullptr); });
     cache = Tensor(buf.p, DType::U8, {516, 64, 1});
     reject([&] { ops::qsa_mqa_fp8_write(x, x, slots, cache, 0, nullptr); });
     for (int n : {1, 16, 129, 8160}) { run(n, 0); }

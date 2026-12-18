@@ -22,6 +22,17 @@ void qsa_mqa_fp8_write(const Tensor& k, const Tensor& v, const Tensor& slots,
 void qsa_mqa_fp8_gather(const Tensor& cache, const Tensor& slots, Tensor& out,
                         cudaStream_t stream);
 
+// Design reference only. Expand one selected sequence for exact BF16
+// paged attention. U8 cache as above, I32 tables [stride,rows], I32
+// selector and inclusive last position [1]. Logical tokens 0..last are
+// decoded through the selected physical page table into separate BF16
+// K and V [256,64,1,pages] in logical order. Leave later tokens untouched.
+// Emit I32 identity [pages] = 0..pages-1. 1 <= pages <= stride, last
+// within those pages. Valid selector and active page IDs, contiguous
+// disjoint outputs. Same alignment requirements as the gather above.
+void qsa_mqa_fp8_expand(const Tensor& cache, const Tensor& tables, const Tensor& selector,
+                        const Tensor& last, Tensor& k, Tensor& v, Tensor& identity, cudaStream_t stream);
+
 // Same Q, token IDs, counts, batch and output as qsa_mqa_attention. Read
 // the 16-byte aligned U8 [528,64,pages] device cache directly. Finite
 // FP32 intermediates, valid table IDs. All widths use fixed 64-token
