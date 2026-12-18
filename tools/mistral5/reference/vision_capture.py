@@ -146,12 +146,35 @@ def layer_check(tower, path, run, native_cells, ordinary):
         with ExitStack() as stack:
             for tap in taps:
                 install(stack, *tap)
+            if not replace:
+                activations = {}
+                ffn = first.feed_forward
+
+                def projected(_module, _inputs, output):
+                    activations["pair"] = output[0].detach().clone()
+
+                def consumed(_module, inputs):
+                    activations["active"] = inputs[0].detach().clone()
+
+                stack.callback(ffn.gate_up_proj.register_forward_hook(projected).remove)
+                stack.callback(ffn.down_proj.register_forward_pre_hook(consumed).remove)
             result = run()
         if len(metrics) != len(taps) or (not replace and not torch.equal(result, ordinary)):
             missing = {key for _, key, _, _ in taps}.difference(metrics)
             raise ValueError(f"missing taps {missing}, changed words {int((result != ordinary).sum())}")
         mode = "reset" if replace else "natural"
         reports[mode] = dict(taps=metrics, cells=compare(native_cells, result))
+        if not replace:
+            gate, up = activations["pair"].double().chunk(2, dim=-1)
+            actual = activations["active"]
+            if actual.shape != gate.shape or actual.dtype != torch.bfloat16:
+                raise ValueError("unexpected fork SwiGLU")
+            sig = gate / (1.0 + (-gate).exp())
+            single = (sig * up).bfloat16()
+            double = (sig.bfloat16().double() * up).bfloat16()
+            reports[mode]["swiglu"] = dict(count=actual.numel(), single=int((actual != single).sum()),
+                                           double=int((actual != double).sum()))
+            print("fork SwiGLU", reports[mode]["swiglu"], flush=True)
         print(mode, {k: (v["different"], round(v["rel_l2"], 7)) for k, v in metrics.items()
                      if k in {"patch", "pre", "norm", "qkv", "rotated", "attention", "residual",
                               "layer0", "layer14", "layer29", "merge_norm", "unfold"}}, flush=True)
