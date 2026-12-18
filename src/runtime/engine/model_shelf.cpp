@@ -42,6 +42,14 @@ void stamp(const std::filesystem::path& path, std::vector<FileStamp>& out) {
     }
 }
 
+// The absolute, lexically normal spelling of a path (empty stays empty).
+std::filesystem::path normalized(const std::filesystem::path& path) {
+    if (path.empty()) { return path; }
+    std::error_code error;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, error);
+    return error ? path : absolute.lexically_normal();
+}
+
 // Frees `model` on the device it was loaded on, restoring the caller's.
 template <class Model>
 void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
@@ -81,6 +89,10 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     if (!load.draft_model.empty()) { add_artifact(artifact::Reader(load.draft_model)); }
     stamp(load.loop_adapter, key.files);
     key.load = load;
+    // The companion and the loop adapter are identified by their stamped files above; their spelling (relative or
+    // absolute) in the load options must not make the same files another model (DR RX-1158).
+    key.load.draft_model  = normalized(load.draft_model);
+    key.load.loop_adapter = normalized(load.loop_adapter);
     if (architecture == models::Architecture::Qwen4) {
         // A Qwen4 Model holds the --lora binding and the --ablate sidecar's binding (its Parameters read their files):
         // a changed adapter or sidecar is another model. The adapter is its two files as the loader resolved them (the
@@ -239,6 +251,19 @@ std::uint64_t ModelShelf::kept_device_bytes() const noexcept {
     if (inkling2_) { return inkling2_->device_weight_bytes(); }
     if (qwen3_5_) { return qwen3_5_->storage_stats().device_capacity_bytes + qwen3_5_->draft_artifact_device_bytes(); }
     if (qwen4_) { return qwen4_->device_weight_bytes(); }
+    return 0;
+}
+
+std::uint64_t ModelShelf::kept_pinned_bytes() const noexcept {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const auto pinned = [](const artifact::MaterializationStats& stats, const artifact::MaterializationStats* draft) {
+        return stats.pinned_bytes + (draft != nullptr ? draft->pinned_bytes : 0U);
+    };
+    if (inkling2_) { return pinned(inkling2_->storage_stats(), inkling2_->draft_storage_stats()); }
+    if (qwen3_5_) { return pinned(qwen3_5_->storage_stats(), qwen3_5_->draft_storage_stats()); }
+    if (qwen4_) {
+        return pinned(qwen4_->storage_stats(), qwen4_->draft_storage_stats()) + qwen4_->packed().host_bytes;
+    }
     return 0;
 }
 

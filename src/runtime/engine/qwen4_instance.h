@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace infernix {
@@ -75,9 +76,18 @@ struct ConstructedQwen4 {
 // free memory, takes it when the plan chose its experts' placement too instead of loading the artifact, and its
 // instance gives its Model back when it ends (a Model with a loop adapter is not kept); any other kept Model is freed
 // before the start reads the free memory.
+// With `resident_allowed` false the routed experts are offloaded even where the card's size would keep them resident.
+// A start whose resident route does not fit the free memory refuses with ResidentExpertsRefused before any weight is
+// read; the Engine then starts again with them offloaded (RX-1076).
 [[nodiscard]] ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& device,
                                                       EnginePlan* plan = nullptr,
                                                       std::shared_ptr<expert_offload::HostSlotPool> slot_pool = nullptr,
-                                                      const std::shared_ptr<ModelShelf>& shelf = nullptr);
+                                                      const std::shared_ptr<ModelShelf>& shelf = nullptr,
+                                                      bool resident_allowed = true);
+
+// The automatic resident placement chose a route the free memory does not hold (RX-1076).
+struct ResidentExpertsRefused : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 } // namespace infernix::runtime

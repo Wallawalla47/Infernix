@@ -121,6 +121,26 @@ void test_hardware_class() {
            "hardware class did not canonicalize a vendorless CUDA device name");
 }
 
+// RX-1282: the same GPU on different host links is a different class; the compiled defaults (keyed by the GPU, measured
+// on the reference link) still serve a link-qualified start, and the qualified class names what was asked for.
+void test_host_link_class() {
+    using infernix::runtime::context_cost_hardware_class;
+    const std::string x8  = context_cost_hardware_class("NVIDIA GeForce RTX 5090", 12, 0, 5, 8);
+    const std::string x16 = context_cost_hardware_class("NVIDIA GeForce RTX 5090", 12, 0, 5, 16);
+    expect(x8 == "nvidia-geforce-rtx-5090-sm120-pcie5x8" && x16 != x8, "the host link is part of the hardware class");
+    expect(context_cost_hardware_class("NVIDIA GeForce RTX 5090", 12, 0, 5, 0) == "nvidia-geforce-rtx-5090-sm120",
+           "an unknown link width leaves the class as the GPU's");
+    const auto resolved = infernix::runtime::resolve_context_machine_cost(
+        {.hardware_class = x8, .prefill_signature = "unmeasured-config-and-formats"});
+    expect(resolved.summary.transfer_source == infernix::ContextCostPresetSource::CompiledDefault &&
+               resolved.summary.hardware_class == x8,
+           "a link-qualified start did not use the GPU's compiled transfer default");
+    const auto other_gpu = infernix::runtime::resolve_context_machine_cost(
+        {.hardware_class = "unmeasured-machine-pcie5x8", .prefill_signature = "unmeasured-config-and-formats"});
+    expect(other_gpu.summary.transfer_source == infernix::ContextCostPresetSource::GenericDefault,
+           "another GPU's link-qualified class matched a compiled default");
+}
+
 void test_schema_validation() {
     Json entries = Json::array();
     entries.push_back(prefill_entry("config-and-formats", prefill()));
@@ -436,6 +456,7 @@ int main() {
     test_duplicate_members();
     test_close_failure_keeps_registry();
     test_hardware_class();
+    test_host_link_class();
     test_schema_validation();
     test_resolution_and_atomic_upserts();
     test_concurrent_upserts();

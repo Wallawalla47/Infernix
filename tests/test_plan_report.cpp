@@ -75,7 +75,7 @@ int main() {
     failures += check(keys(vram) == std::vector<std::string>{"adapter_bytes", "bytes_per_page_group",
                                                               "draft_screen_bytes", "dspine_head_write_bytes", "expert_cache_bytes",
                                                               "expert_frames", "graph_allowance_bytes",
-                                                              "headroom_bytes", "kv_bytes", "kv_tokens", "kv_tokens_max", "left_bytes",
+                                                              "headroom_bytes", "kv_bytes", "kv_mapped_bytes", "kv_tokens", "kv_tokens_max", "left_bytes",
                                                               "minimum_reservation_bytes", "page_group_tokens",
                                                               "planned_bytes", "shortfall", "weights_bytes",
                                                               "workspace_bytes"},
@@ -98,7 +98,14 @@ int main() {
                           ram["pinned_bytes"].is_null() && ram["tier"].is_null() &&
                           ram["ngram_residency"].is_null() && ram["expert_ram_layout"].is_null(),
                       "ram: the Host tier; no experts, pins or n-gram table");
-    failures += check(root["max_context"] == 262144, "max_context");
+    failures += check(root["max_context"] == 262144 && vram["kv_mapped_bytes"].is_null(), "max_context");
+    // RX-845: an elastic pool reports the bytes the start maps beside its ceiling.
+    {
+        infernix::EnginePlan elastic = resident;
+        elastic.vram.kv_mapped_bytes = 1000000000ULL;
+        failures += check(Json::parse(render_plan_json(elastic))["vram"]["kv_mapped_bytes"] == 1000000000ULL,
+                          "an elastic KV pool's mapped base is reported");
+    }
 
     // A Qwen3.8-Flash-Next plan that does not fit: the refusal, the expert figures and the n-gram table.
     infernix::EnginePlan offloaded       = resident;

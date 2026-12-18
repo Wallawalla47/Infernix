@@ -167,8 +167,19 @@ void SafetensorsFile::read_into(const SafetensorsTensor& tensor, std::span<std::
 std::vector<float> SafetensorsFile::read_f32(const std::string& name) const {
     const SafetensorsTensor& t = tensor(name);
     std::vector<float> values(static_cast<std::size_t>(t.elements()));
+    // An adapter's or a loop's factors are finite numbers: a word with an all-ones exponent (infinity or NaN) would
+    // poison every output that reads them while the file reads as loaded (DR RX-943). Tested on the stored words, which
+    // does not depend on the build's floating-point mode.
+    const auto nonfinite = [&] {
+        return ArtifactError(path_.string() + ": tensor '" + name + "' holds an infinity or NaN");
+    };
     if (t.dtype == "F32") {
         read_into(t, std::as_writable_bytes(std::span(values)));
+        for (const float value : values) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, &value, sizeof(word));
+            if ((word & 0x7F800000U) == 0x7F800000U) { throw nonfinite(); }
+        }
         return values;
     }
     if (t.dtype != "BF16" && t.dtype != "F16") {
@@ -176,7 +187,11 @@ std::vector<float> SafetensorsFile::read_f32(const std::string& name) const {
     }
     std::vector<std::uint16_t> halves(values.size());
     read_into(t, std::as_writable_bytes(std::span(halves)));
-    const bool bf16 = t.dtype == "BF16";
+    const bool bf16               = t.dtype == "BF16";
+    const std::uint16_t exponent  = bf16 ? 0x7F80U : 0x7C00U;
+    for (const std::uint16_t word : halves) {
+        if ((word & exponent) == exponent) { throw nonfinite(); }
+    }
     for (std::size_t i = 0; i < values.size(); ++i) {
         values[i] = bf16 ? bf16_to_f32(halves[i]) : f16_to_f32(halves[i]);
     }

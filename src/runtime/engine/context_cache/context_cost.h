@@ -71,8 +71,12 @@ struct ResolvedContextMachineCost {
     ContextCostSummary summary;
 };
 
-[[nodiscard]] std::string context_cost_hardware_class(std::string_view gpu_name, int major,
-                                                      int minor);
+// The class a calibration is keyed by: the GPU and its SM version, and, when the host link is known (the PCIe
+// generation and width the device and system allow, GpuTelemetry::pcie_link), "-pcie<generation>x<width>": identical
+// GPUs on x8 and x16 links transfer at different rates and must not share or overwrite a record (RX-1282).
+[[nodiscard]] std::string context_cost_hardware_class(std::string_view gpu_name, int major, int minor,
+                                                      std::uint32_t link_generation = 0,
+                                                      std::uint32_t link_width      = 0);
 [[nodiscard]] ContextMachineCostModel generic_context_machine_cost_model();
 
 [[nodiscard]] std::vector<ContextCostMachinePreset>

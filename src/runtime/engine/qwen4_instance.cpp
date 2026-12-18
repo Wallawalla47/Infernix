@@ -206,6 +206,7 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     // The KV at --max-context (an elastic pool starts at device_plan.kv and grows from the expert cache); a topped-up
     // pool's floor, and the most its top-up reaches.
     vram.kv_bytes  = program_options.kv_top_up ? device_plan.kv : std::max(device_plan.kv, device_plan.kv_max);
+    if (!program_options.kv_top_up && vram.kv_bytes > device_plan.kv_mapped) { vram.kv_mapped_bytes = device_plan.kv_mapped; }
     vram.kv_tokens = pool_tokens(device_plan.kv_pages);
     if (program_options.kv_top_up && device_plan.kv_pages_max > device_plan.kv_pages) {
         vram.kv_tokens_max = pool_tokens(device_plan.kv_pages_max);
@@ -458,7 +459,7 @@ std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::u
 
 ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
                                         std::shared_ptr<expert_offload::HostSlotPool> slot_pool,
-                                        const std::shared_ptr<ModelShelf>& shelf) {
+                                        const std::shared_ptr<ModelShelf>& shelf, bool resident_allowed) {
     EngineOptions options = requested; // --max-context auto resolves below (resident experts)
     const bool plan_only  = planned != nullptr;
     // An EngineHost's idle page-locked chunks are this start's to take: the plan counts them as free and pinnable.
@@ -529,7 +530,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, never Flash-Next's 68 GB)
     // are bound in VRAM and read in place: no expert cache, RAM bank, CPU engine or SSD tier. The offload options have
     // nothing to act on there, so asking for one keeps the offloaded mode.
-    const bool resident_experts = resident_expert_banks(options, plan, device);
+    const bool resident_experts = resident_allowed && resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
     // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
     // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's
@@ -1181,7 +1182,14 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                 .refusal.empty();
         };
         const auto edge = largest_fitting_context(upper, std::min(options.max_context == 0 ? upper : options.max_context, upper), fits);
-        if (!edge) { throw std::runtime_error(kMaxContextNoFit); }
+        if (!edge) {
+            // Engine::plan reports it as a plan that does not fit (its other memory refusals do); a start throws it.
+            if (plan_only) {
+                plan_refuse(*planned, kMaxContextNoFit);
+                return {};
+            }
+            throw std::runtime_error(kMaxContextNoFit);
+        }
         // A topped-up pool's floor maps whole KV chunks, so a few dozen pages past the bisection's edge may fit too.
         const std::optional<std::uint32_t> found = settle_fitting_context(
             *edge, upper, trial_plan(*edge).kv_settle_pages * kPagedKVPageSize, kPagedKVPageSize, fits);
@@ -1270,7 +1278,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                                      start_device_bytes(beside, device_plan), device_plan.graph_bound,
                                                      0, 0, false, device_contributors(dense, device_plan));
             !check.refusal.empty()) {
-            throw std::runtime_error(std::move(check.refusal));
+            // Chosen from the card's size: what other programs hold now may leave room for the offloaded route only.
+            throw ResidentExpertsRefused(std::move(check.refusal));
         }
     } else {
         (void)check_expert_vram(options, label, before, start_device_bytes(beside, device_plan),
@@ -1334,7 +1343,20 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     const std::uint64_t after_weights = vram->query().device_free;
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
+    // The native Parameters allocate their derived operands (the scalars' copies, the parents' 8-bit copies, the fitted
+    // head screen, the adapters') after the weights' check above, on a kept Model's start too: the same guard reads their
+    // step, so a placement in shared system memory fails the start by name instead of slowing every round (RX-1223).
+    guard.begin();
     auto instance = std::make_unique<Qwen4Instance>(std::move(model), options);
+    if (const std::uint64_t derived = instance->parameters.derived_device_bytes(); derived != 0) {
+        if (const std::uint64_t spilled = guard.end(derived, 0); spilled != 0) {
+            throw std::runtime_error(std::to_string(mib(spilled)) + " MiB of the derived weight operands (" +
+                                     std::to_string(mib(derived)) +
+                                     " MiB: scalars, parent copies, head screen, adapters) were placed in shared system "
+                                     "memory by the driver's sysmem fallback: free VRAM and start again (" +
+                                     guard.readings(derived) + ")");
+        }
+    }
     if (shelf_key) {
         instance->shelf     = shelf;
         instance->shelf_key = shelf_key;
@@ -1659,7 +1681,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (const auto* lora = instance->model->lora()) {
         summary.lora_adapter = lora->source().string() + ": " + lora->describe();
     }
-    fill_load_stats(summary, stats, reused, start);
+    fill_load_stats(summary, stats, reused, start, instance->model->draft_storage_stats());
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
     summary.prefix_cache         = std::move(restore);
     summary.fast_path_configuration = models::qwen4::describe(fast.configuration);
@@ -1681,8 +1703,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // n_vocab is the tokenizer's public domain, not the head's padded rows: the SDK and Serve guards read it (RX-1115).
     ModelMetadata metadata  = base_metadata(instance->model->info().name, instance->model->resources().public_token_count,
                                             text.hidden_size, text.max_position_embeddings);
-    metadata.weights_id     = "nvfp4_mul";
-    metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
+    // Every distinct weight parent once, the routed experts included whatever their residency (RX-1118); a DFlash2
+    // companion's weights are another artifact's.
+    add_weight_totals(metadata, instance->model->weight_data(), instance->model->draft_storage_stats() != nullptr);
 
     EngineOptions resolved = options;
     if (prefix_auto) { resolved.context_cache.host_capacity_bytes = prefix_bytes; }

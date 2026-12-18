@@ -270,6 +270,14 @@ public:
     [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
     // The device bytes beside the weights' arena a --lora adapter's factors take (LoraBinding::device_bytes).
     [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_storage_.bytes; }
+    // The device bytes Parameters allocated itself beside the weights' arena (the derived scalars, the parent copies, the
+    // fitted head screen, the sidecar's direction, the loop's and the adapter's operands): what the start checks landed
+    // in device memory after the weights' own check (RX-1223). A lower bound: a buffer it does not name is not counted.
+    [[nodiscard]] std::uint64_t derived_device_bytes() const noexcept {
+        return scales_.bytes + prompt_scales_.bytes + decode_scales_.bytes + lossless_scales_.bytes +
+               gdn_value_perm_.bytes + parent_q8_.bytes + head_screen_.bytes + loop_storage_.bytes +
+               loop_shared_.bytes + lora_storage_.bytes + ablate_bytes();
+    }
 
 private:
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.

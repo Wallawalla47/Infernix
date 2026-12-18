@@ -456,6 +456,11 @@ struct ProgramDevicePlan {
     // The CUDA graph executables the Program instantiates (every round's at startup, the rounds of several rows' past
     // kRowsGraphs on first use): kGraphDriverBytes, kGraphLaneBytes a lane and kGraphExecutableBytes each.
     std::uint64_t graphs        = 0;
+    // The prefix cache's Host slab (one page record, 4 KiB aligned) and the slabs of one snapshot image: a lower bound
+    // (the target's lane state; with a drafter its rings add parts the start counts). Both Host and SSD tiers must hold
+    // at least image_slabs + 2 slabs (PrefixCache's constructor); 0 for scoring, where there is no prefix cache.
+    std::uint64_t prefix_slab_bytes  = 0;
+    std::uint32_t prefix_image_slabs = 0;
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return kv + state + workspace + io + graphs; }
 };
 
@@ -483,7 +488,9 @@ public:
 
     // ---- execution units: each lane takes the pages its next unit writes; a shortage the prefix cache cannot cover
     // is reported, and the Engine reclaims (hybrid_reclaim) or pauses a resident (Scheduler::preemption_victim) ----
-    [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
+    // FreeOnly (a prefill companion's): the pages free now, nothing evicted from the prefix cache (RX-1218).
+    [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units,
+                                                             runtime::ReserveMode mode = runtime::ReserveMode::Reclaim);
     void release_units(std::span<const SequenceHandle>) noexcept {}
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,

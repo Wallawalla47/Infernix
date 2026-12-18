@@ -201,6 +201,7 @@ struct Arm {
     std::filesystem::path lora;
     std::filesystem::path loop;   // --loop-adapter
     std::uint32_t loop_passes = 0; // --loop-passes (0: the adapter's default)
+    float loop_cd_omega       = 0; // --loop-cd-omega (LoopCD-Hidden on thinking requests)
     std::string drafter; // empty: none
     std::uint32_t lanes = 1;
     bool scoring        = false;
@@ -223,6 +224,7 @@ infernix::EngineOptions engine_options(const char* artifact, const Arm& arm) {
     options.lora_path            = arm.lora;
     options.loop_adapter_path    = arm.loop;
     options.loop_passes          = arm.loop_passes;
+    options.loop_cd_omega        = arm.loop_cd_omega;
     if (arm.scoring) { options.purpose = infernix::EnginePurpose::CausalScoring; }
     if (arm.drafter == "mtp") {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
@@ -550,6 +552,26 @@ INFERNIX_REAL_TEST(ablate) {
                 check(!same_bits(reads["loop + first pass"][p], reads["loop"][p]) &&
                           !same_bits(reads["loop + first pass"][p], reads["loop + core strong"][p]),
                       "7. a first-pass-only cut moves the readouts, but not as a cut of every pass does" + at(p));
+            }
+            {
+                // RX-1237: LoopCD-Hidden runs in a templated score as generation runs it. A prompt rendered with thinking
+                // off scores without it, one with thinking on (or no template at all) with the model's weight. CD-Hidden
+                // changes the output, so the two forms differ and the untemplated form equals the thinking form.
+                auto engine = start("loop + CD score", {.loop = loop, .loop_passes = kPasses, .loop_cd_omega = 0.5F, .scoring = true});
+                const std::vector<infernix::TokenId> window(text.begin(), text.begin() + 1537);
+                const auto score = [&](bool templated, bool thinking) {
+                    infernix::ScoreOptions options;
+                    options.prompt_templated = templated;
+                    options.prompt_thinking  = thinking;
+                    return engine->score_tokens(window, 513, options).logprobs;
+                };
+                const auto raw = score(false, false);
+                const auto on  = score(true, true);
+                const auto off = score(true, false);
+                check(same_bits(raw, on), "7. a templated score with thinking on equals the untemplated score (LoopCD on)");
+                check(!same_bits(on, off), "7. a templated score with thinking off runs without LoopCD-Hidden");
+                check(same_bits(score(true, false), off) && same_bits(score(true, true), on),
+                      "7. the lane weight follows each score, alternating");
             }
             if (const char* lora = std::getenv("INFERNIX_TEST_LORA"); lora != nullptr && *lora != '\0') {
                 // A zero-B copy of the adapter (its modules, rank 16): merged with the loop's updates where both adapt,

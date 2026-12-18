@@ -247,6 +247,12 @@ public:
     // capacity are never handed out).
     void seal_capacity() noexcept { spec_.page_group_count = backed_pages_; }
     [[nodiscard]] std::uint32_t allocated_pages() const noexcept;
+    // The allocated pages in [pages, backed_pages) (a scan: for a shrink's planning, not a hot path).
+    [[nodiscard]] std::uint32_t allocated_pages_from(std::uint32_t pages) const noexcept;
+    // The physical page number a handle of this pool names.
+    [[nodiscard]] std::uint32_t page_number(DeviceKVPageHandle handle) const {
+        return static_cast<std::uint32_t>(physical_index(handle));
+    }
     [[nodiscard]] std::uint32_t reserved_pages() const noexcept;
     [[nodiscard]] std::uint32_t available_pages() const noexcept;
     [[nodiscard]] std::size_t plane_count() const noexcept;

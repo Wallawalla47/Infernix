@@ -65,6 +65,11 @@ infernix_add_test(infernix_engine_worker_lifecycle_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_engine_worker_lifecycle.cpp"
   LIBRARIES infernix_runtime_support)
 
+# Round-3 defect fixes in the engine runtime (RAM monitor readings, option validation, ...), CPU only.
+infernix_add_test(infernix_runtime_dr_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_runtime_dr.cpp"
+  LIBRARIES infernix_engine infernix_runtime_support infernix_core infernix::json Threads::Threads)
+
 infernix_add_test(infernix_grammar_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_grammar.cpp"
   LIBRARIES infernix_grammar)

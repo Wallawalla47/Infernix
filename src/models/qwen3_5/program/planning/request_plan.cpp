@@ -286,7 +286,11 @@ bool ProgramImpl::other_lane_generating(std::uint32_t lane) const noexcept {
 
 bool ProgramImpl::other_lane_prefilling(std::uint32_t lane) const noexcept {
     for (std::uint32_t other = 0; other < max_concurrency; ++other) {
-        if (other != lane && requests[other].lifecycle == Lifecycle::Prefilling) { return true; }
+        // A replay is a prompt pass over the same stream leases as a prefill (RX-993).
+        if (other != lane &&
+            (requests[other].lifecycle == Lifecycle::Prefilling || requests[other].lifecycle == Lifecycle::Replaying)) {
+            return true;
+        }
     }
     return false;
 }

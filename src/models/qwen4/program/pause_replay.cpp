@@ -332,8 +332,9 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle sequence) {
     return out;
 }
 
-runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const ExecutionUnit> units) {
+runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode mode) {
     runtime::ResourceReservation out;
+    const bool reclaim = mode == runtime::ReserveMode::Reclaim;
     for (const ExecutionUnit& unit : units) {
         const std::uint32_t index = lane_of(unit.sequence);
         Lane& lane                = lanes_[index];
@@ -346,15 +347,25 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
         const std::uint32_t have   = lane.prefix.page_base + static_cast<std::uint32_t>(lane.pages.size());
         if (needed <= have) { continue; }
         const std::uint32_t missing = needed - have;
-        settle_round(); // growing the KV pool may take expert frames: a deferred cache update lands first
-        kv_busy();
-        if (prefix_) { pc_make_room(missing); }
-        if (pool_->available_pages() < missing) { (void)grow_kv(missing); }
-        // Blocks pinned only by their in-flight Host writes (a lane just paused or finished) become evictable once
-        // those land: wait for them one at a time, oldest first, until the pages are there, before reporting a
-        // shortage (never for every transfer at once: another lane's restore is not waited for).
-        while (pool_->available_pages() < missing && prefix_ && prefix_->settle_oldest_transfer()) {
-            pc_make_room(missing);
+        if (!reclaim) {
+            // A prefill companion: the pages free now or none. Nothing is evicted from the cache, the KV pool is not
+            // grown (which takes expert frames and so settles the round first) and no transfer is awaited (RX-1218).
+            if (pool_->available_pages() < missing) {
+                out.shortage.main_kv_pages += std::max(1U, missing - std::min(missing, pool_->available_pages()));
+                return out;
+            }
+            kv_busy();
+        } else {
+            settle_round(); // growing the KV pool may take expert frames: a deferred cache update lands first
+            kv_busy();
+            if (prefix_) { pc_make_room(missing); }
+            if (pool_->available_pages() < missing) { (void)grow_kv(missing); }
+            // Blocks pinned only by their in-flight Host writes (a lane just paused or finished) become evictable once
+            // those land: wait for them one at a time, oldest first, until the pages are there, before reporting a
+            // shortage (never for every transfer at once: another lane's restore is not waited for).
+            while (pool_->available_pages() < missing && prefix_ && prefix_->settle_oldest_transfer()) {
+                pc_make_room(missing);
+            }
         }
         auto reservation = pool_->reserve(missing);
         if (!reservation) {

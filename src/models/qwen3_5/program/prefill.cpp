@@ -649,18 +649,22 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             .execute(std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
                      device.stream);
 
-        // Sparse acceptance (DFlash2, sampled MTP drafts) reads counts but leaves them to the
-        // commit. Publish only the prefix licensed by the Frontend.
-        const bool sparse_mtp = speculative_backend == SpeculativeBackend::Mtp && execution_schedule.sampled_mtp_drafts;
-        if (is_sparse_draft_backend(speculative_backend) || sparse_mtp) {
+        // Sparse acceptance (DFlash2, sampled MTP drafts) and every tree round's acceptance (draft trees, n-gram
+        // trees, whatever the backend) read counts but leave them to the commit. Publish only the prefix licensed by
+        // the Frontend.
+        const bool mtp        = speculative_backend == SpeculativeBackend::Mtp;
+        const bool sparse_mtp = mtp && execution_schedule.sampled_mtp_drafts;
+        const bool sparse     = is_sparse_draft_backend(speculative_backend) || sparse_mtp;
+        {
             for (std::size_t row = 0; row < lanes.size(); ++row) {
-                if (discarded[row] || !requests[lanes[row]].sampling_host.token_counts) {
+                if (discarded[row] || !requests[lanes[row]].sampling_host.token_counts ||
+                    !(sparse || requests[lanes[row]].pending.tree_acceptance)) {
                     continue;
                 }
                 const auto count = static_cast<std::int32_t>(accepted_tokens[row]);
                 const Tensor licensed =
-                    sparse_mtp ? io.mtp_decode->narrowed(verify_drafts, neural_draft_window).licensed_tokens
-                               : io.dflash_decode->narrowed(verify_drafts).licensed_tokens;
+                    mtp ? io.mtp_decode->narrowed(verify_drafts, neural_draft_window).licensed_tokens
+                        : io.dflash_decode->narrowed(verify_drafts).licensed_tokens;
                 Tensor ids = licensed.slice(1, static_cast<std::int32_t>(row), 1).slice(0, 0, count).view({count});
                 Tensor counts =
                     token_counts.slice(1, static_cast<std::int32_t>(lanes[row]), 1)
@@ -1311,7 +1315,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         }
         request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
         // The prefix cache's cost model learns its prefill scale from text prompts (ranking and valuation only).
-        if (!staged.vision_plan) {
+        if (!staged.vision_plan && !staged.grouped_progress) {
             hybrid_observe_prefill(sequence.lane, staged.base, prompt_tokens, request.timings.prefill_seconds);
         }
         if (staged.vision) { staged.vision->retire_handoff(); }
@@ -1675,7 +1679,10 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             request.lifecycle = Lifecycle::Pending;
         }
         for (std::size_t i = 0; i < N; ++i) {
-            if (splits[i]) { requests[lanes[i]].prefill->elapsed_seconds += seconds; }
+            if (splits[i]) {
+                requests[lanes[i]].prefill->elapsed_seconds += seconds;
+                requests[lanes[i]].prefill->grouped_progress = true;
+            }
         }
     } catch (...) {
         for (std::optional<PairWindow>& pair : pairs) { pair.reset(); } // its reservation, before the lane is cleared

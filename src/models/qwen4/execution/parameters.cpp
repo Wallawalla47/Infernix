@@ -3,6 +3,7 @@
 #include "core/ggml_format.h"
 #include "core/weight_view.h"
 #include "infernix/ops/hyper_connection.h"
+#include "artifact/peft_lora.h"
 #include "infernix/ops/lossless_lora.h"
 #include "infernix/ops/q8_g32.h"
 #include "infernix/ops/screened_head.h"
@@ -310,16 +311,8 @@ private:
     const Model& model_;
 };
 
-// Round to the nearest BF16, ties to even (torch's float32 -> bfloat16 cast); NaN stays NaN.
-std::uint16_t bf16_rn(float value) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    if ((bits & 0x7F800000U) == 0x7F800000U && (bits & 0x007FFFFFU) != 0) {
-        return static_cast<std::uint16_t>((bits >> 16) | 0x0040U);
-    }
-    bits += 0x7FFFU + ((bits >> 16) & 1U);
-    return static_cast<std::uint16_t>(bits >> 16);
-}
+// Round to the nearest BF16, ties to even; a finite value that overflows to infinity is refused (RX-943).
+std::uint16_t bf16_rn(float value) { return artifact::peft_factor_to_bf16(value); }
 
 } // namespace
 

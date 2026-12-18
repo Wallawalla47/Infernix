@@ -607,7 +607,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
 }
 
 std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
-    return prefix_ ? prefix_->index().snapshot_epoch() : 0U;
+    return prefix_ ? prefix_->index().hold_revision() : 0U; // snapshots and what they cost to restore (RX-1270)
 }
 
 // A fresh request whose prompt shares a prefix with a lane still prefilling waits for that lane's

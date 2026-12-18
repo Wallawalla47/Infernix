@@ -975,49 +975,86 @@ std::uint32_t PrefixCacheIndex::evict_device_entries(std::uint32_t blocks, bool 
     while (released < blocks) {
         const std::uint32_t entry = lru_pop_victim(unbacked, unheld_only);
         if (entry == kNoId) { break; }
-        if (entry < config_.max_nodes) {
-            Node& node = nodes_[entry];
-            if (node_backed(node)) {
-                drop_node_device_copy(entry);
-                ++counters_.device_block_evictions;
-                ++released;
-            } else {
-                // Unbacked: the node loses its only copy together with its (unpinned) subtree.
-                std::uint32_t pages = 0;
-                std::vector<std::uint32_t> stack{entry};
-                while (!stack.empty()) {
-                    const std::uint32_t current = stack.back();
-                    stack.pop_back();
-                    if (nodes_[current].device == CopyState::Resident) { ++pages; }
-                    for (const std::uint32_t snapshot : nodes_[current].snapshots) {
-                        if (snapshots_[snapshot].tail_device_copy == CopyState::Resident) {
-                            ++pages;
-                        }
-                    }
-                    for (const std::uint32_t child : nodes_[current].children) {
-                        stack.push_back(child);
-                    }
-                }
-                remove_subtree(entry);
-                ++counters_.unbacked_node_losses;
-                counters_.device_block_evictions += pages;
-                released += pages;
-            }
-        } else {
-            const std::uint32_t index = entry - config_.max_nodes;
-            Snapshot& snapshot        = snapshots_[index];
+        released += release_popped_device_entry(entry);
+    }
+    return released;
+}
+
+// The pages an entry just taken off the Device LRU gives back (one for a backed block or a snapshot tail; an unbacked
+// node's own and its subtree's).
+std::uint32_t PrefixCacheIndex::release_popped_device_entry(std::uint32_t entry) {
+    std::uint32_t released = 0;
+    if (entry < config_.max_nodes) {
+        Node& node = nodes_[entry];
+        if (node_backed(node)) {
+            drop_node_device_copy(entry);
             ++counters_.device_block_evictions;
             ++released;
-            if (tail_backed(snapshot)) {
-                const std::uint32_t id    = snapshot.tail_device;
-                snapshot.tail_device      = kNoId;
-                snapshot.tail_device_copy = CopyState::Absent;
-                refresh_tail(index);
-                backend_->release_device_block(id);
-            } else {
-                remove_snapshot(index);
+        } else {
+            // Unbacked: the node loses its only copy together with its (unpinned) subtree.
+            std::uint32_t pages = 0;
+            std::vector<std::uint32_t> stack{entry};
+            while (!stack.empty()) {
+                const std::uint32_t current = stack.back();
+                stack.pop_back();
+                if (nodes_[current].device == CopyState::Resident) { ++pages; }
+                for (const std::uint32_t snapshot : nodes_[current].snapshots) {
+                    if (snapshots_[snapshot].tail_device_copy == CopyState::Resident) {
+                        ++pages;
+                    }
+                }
+                for (const std::uint32_t child : nodes_[current].children) {
+                    stack.push_back(child);
+                }
             }
+            remove_subtree(entry);
+            ++counters_.unbacked_node_losses;
+            counters_.device_block_evictions += pages;
+            released += pages;
         }
+    } else {
+        const std::uint32_t index = entry - config_.max_nodes;
+        Snapshot& snapshot        = snapshots_[index];
+        ++counters_.device_block_evictions;
+        ++released;
+        if (tail_backed(snapshot)) {
+            const std::uint32_t id    = snapshot.tail_device;
+            snapshot.tail_device      = kNoId;
+            snapshot.tail_device_copy = CopyState::Absent;
+            refresh_tail(index);
+            backend_->release_device_block(id);
+        } else {
+            remove_snapshot(index);
+        }
+    }
+    return released;
+}
+
+std::vector<std::uint32_t> PrefixCacheIndex::backed_entries_from_page(std::uint32_t page, const PageOf& page_of) const {
+    std::vector<std::uint32_t> entries;
+    for (std::size_t list = 0; list < kLruLists; list += 2) {
+        for (std::uint32_t entry = lru_[list].head; entry != kNoId; entry = lru_links_[entry].next) {
+            const std::uint32_t id =
+                entry < config_.max_nodes ? nodes_[entry].device_id : snapshots_[entry - config_.max_nodes].tail_device;
+            if (id != kNoId && page_of(id) >= page) { entries.push_back(entry); }
+        }
+    }
+    return entries;
+}
+
+std::uint32_t PrefixCacheIndex::device_backed_evictable_blocks_above(std::uint32_t page, const PageOf& page_of) const {
+    return static_cast<std::uint32_t>(backed_entries_from_page(page, page_of).size());
+}
+
+std::uint32_t PrefixCacheIndex::evict_backed_device_blocks_above(std::uint32_t page, const PageOf& page_of) {
+    // The backed lists (even ids) hold exactly the copies whose release loses nothing. Entries are collected first:
+    // a release moves other entries between lists.
+    const std::vector<std::uint32_t> victims = backed_entries_from_page(page, page_of);
+    std::uint32_t released = 0;
+    for (const std::uint32_t entry : victims) {
+        if (lru_links_[entry].list == kNoList || lru_links_[entry].list % 2 != 0) { continue; }
+        lru_remove(entry);
+        released += release_popped_device_entry(entry);
     }
     return released;
 }
@@ -1922,6 +1959,32 @@ std::optional<SnapshotRef> PrefixCacheIndex::slot_owner(std::uint32_t slot) cons
         return std::nullopt;
     }
     return ref_of_snapshot(slot_owner_[slot]);
+}
+
+std::uint64_t PrefixCacheIndex::availability_revision() const noexcept {
+    // Occupancy of every tier (a copy landing takes a slab or a slot, one going away frees it) and the eviction and
+    // demotion counters (an eviction paired with a landing leaves occupancy equal, not the counter).
+    std::uint64_t hash = 0x9E3779B97F4A7C15ULL;
+    const auto mix     = [&hash](std::uint64_t value) {
+        hash ^= value + 0x9E3779B97F4A7C15ULL + (hash << 6U) + (hash >> 2U);
+        hash *= 0xFF51AFD7ED558CCDULL;
+    };
+    mix(device_resident_);
+    mix(lru_backed_);
+    mix(lru_unbacked_);
+    mix(free_slots_);
+    mix(free_slabs_.size());
+    mix(free_ssd_slabs_.size());
+    mix(counters_.device_block_evictions);
+    mix(counters_.device_slot_evictions);
+    mix(counters_.host_snapshot_evictions);
+    mix(counters_.host_dead_reclaims);
+    mix(counters_.host_image_demotions);
+    mix(counters_.host_block_demotions);
+    mix(counters_.ssd_dead_reclaims);
+    mix(counters_.ssd_backup_drops);
+    mix(counters_.ssd_snapshot_evictions);
+    return hash;
 }
 
 PrefixIndexStats PrefixCacheIndex::stats() const noexcept {

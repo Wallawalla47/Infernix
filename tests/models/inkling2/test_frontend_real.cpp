@@ -578,6 +578,22 @@ int main() {
                       capped.data().images[0].image.cols == 5,
                   "a capped image is downscaled to the whole cells within its long-side cap");
             check(budget.count_tokens(low) == capped.token_ids().size(), "count_tokens counts the capped image");
+            // RX-906: a cap below one cell (16 px; a cell is 40) cannot bound the canvas and is refused, by count and
+            // prepare alike.
+            low.messages.back().parts.back().media.image_max_long_side = 16;
+            bool cap_refused = false;
+            try {
+                (void)budget.count_tokens(low);
+            } catch (const infernix::RequestError& error) {
+                cap_refused = error.kind() == infernix::RequestErrorKind::InvalidMedia;
+            }
+            bool cap_prepare_refused = false;
+            try {
+                (void)budget.prepare(low);
+            } catch (const infernix::RequestError& error) {
+                cap_prepare_refused = error.kind() == infernix::RequestErrorKind::InvalidMedia;
+            }
+            check(cap_refused && cap_prepare_refused, "a long-side cap below one cell was not refused");
         }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

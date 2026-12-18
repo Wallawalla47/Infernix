@@ -79,6 +79,10 @@ public:
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept { return backing_.stats(); }
+    // The DFlash2 companion's own materialization (a separate artifact), or null.
+    [[nodiscard]] const artifact::MaterializationStats* draft_storage_stats() const noexcept {
+        return draft_backing_ ? &draft_backing_->stats() : nullptr;
+    }
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
         return backing_.stats().device_capacity_bytes + packed_.storage.bytes + q8_.storage.bytes +
                (draft_head_ ? draft_head_->storage.bytes : 0) +

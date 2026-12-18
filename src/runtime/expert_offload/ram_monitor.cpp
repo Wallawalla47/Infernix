@@ -84,9 +84,10 @@ RamDecision RamMonitor::decide(std::uint64_t shrinkable, std::uint64_t growable)
     control_.set_room(shrinkable, growable);
     control_.checked(now());
     const bool observed = apply(reading);
-    // A reading that a later one superseded is replaced by that one; a failed reading leaves the last good one, which
-    // can release memory but never starts a growth.
-    const std::uint64_t available = reading.fresh && !observed ? available_.load(std::memory_order_relaxed) : reading.bytes;
+    // A reading that a later one superseded is replaced by the latest published one; a failed reading stands for the
+    // last good one as published now (a good reading taken after the failed one may have replaced the value it
+    // captured), which can release memory but never starts a growth.
+    const std::uint64_t available = reading.fresh && observed ? reading.bytes : available_.load(std::memory_order_relaxed);
     if (observed) { (void)control_.observe(available, now()); }
     RamDecision decision = control_.decide(available, now());
     if (!reading.fresh) { decision.grow = 0; }
@@ -125,7 +126,7 @@ bool RamMonitor::resized(bool hold, std::uint64_t shrinkable, std::uint64_t grow
     control_.resized(now(), hold, refused);
     control_.set_room(shrinkable, growable);
     const bool observed = apply(reading);
-    const std::uint64_t available = reading.fresh && !observed ? available_.load(std::memory_order_relaxed) : reading.bytes;
+    const std::uint64_t available = reading.fresh && observed ? reading.bytes : available_.load(std::memory_order_relaxed);
     if (observed) { (void)control_.observe(available, now()); }
     // More growth needs a fresh reading: a failed one is not evidence that the memory is still free.
     const bool more = reading.fresh && !hold && control_.decide(available, now()).grow != 0;

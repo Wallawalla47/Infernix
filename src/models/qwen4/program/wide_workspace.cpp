@@ -54,6 +54,15 @@ void ProgramImpl::fit_calls_to_cache() {
                 cuts.push_back(tap.position);
             }
         }
+        // A replaying lane keeps the cuts the original pass made (a reasoning close inside a call's span): its replan
+        // must keep them where the cached taps no longer say so (RX-1323).
+        if (lane.replay && lane.splits_epoch == lane.epoch) {
+            for (const std::uint32_t split : lane.splits) {
+                if (split > from && split < end) { cuts.push_back(split); }
+            }
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        }
         const auto ends = prefix::segment_ends(from, end, static_cast<std::uint32_t>(chunk_), cuts);
         lane.calls.resize(lane.next_call);
         lane.calls.insert(lane.calls.end(), ends.begin(), ends.end());

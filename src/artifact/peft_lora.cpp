@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -301,6 +302,21 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         m.scale = static_cast<float>(scale);
         modules_.push_back(std::move(m));
     }
+}
+
+std::uint16_t peft_factor_to_bf16(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7F800000U) == 0x7F800000U) {
+        if ((bits & 0x007FFFFFU) != 0) { return static_cast<std::uint16_t>((bits >> 16) | 0x0040U); }
+        return static_cast<std::uint16_t>(bits >> 16); // a stored infinity (the reader refuses it before this)
+    }
+    bits += 0x7FFFU + ((bits >> 16) & 1U);
+    if ((bits & 0x7F800000U) == 0x7F800000U) {
+        throw ArtifactError("a LoRA factor value " + std::to_string(value) +
+                            " is finite in FP32 but rounds to infinity in BF16, which the fast routes would upload");
+    }
+    return static_cast<std::uint16_t>(bits >> 16);
 }
 
 PeftLoraAdapter::~PeftLoraAdapter() = default;

@@ -38,7 +38,8 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
     // Offloaded experts: a prompt paused while it prefilled returns the stream's leases (the ring, the wide
     // workspace) unless another lane still prefills over them, as clear_lane does: the pause is the resource-pressure
     // action, and the frames they hold would otherwise stay lent while the request waits.
-    if (offload && control.lifecycle == Lifecycle::Prefilling && !other_lane_prefilling(lane)) {
+    if (offload && (control.lifecycle == Lifecycle::Prefilling || control.lifecycle == Lifecycle::Replaying) &&
+        !other_lane_prefilling(lane)) {
         try {
             offload->return_stream(device.stream);
         } catch (...) {}

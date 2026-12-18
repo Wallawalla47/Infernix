@@ -974,7 +974,8 @@ public:
     // positions it writes, a verification's columns and the drafter's cells, within the request's
     // extent. A shortage cached blocks and the elastic pool cannot cover is reported, and the Engine
     // reclaims or pauses a resident (Scheduler::preemption_victim).
-    runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
+    runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units,
+                                               runtime::ReserveMode mode = runtime::ReserveMode::Reclaim);
 
     // Advances the binding: a media prompt's encode window one step per call (design §19.3.2; other
     // lanes run between steps), then the lane is published.
@@ -3095,6 +3096,9 @@ private:
     // than its base: the monitor thread reads both to wake an idle engine for the shrink.
     std::atomic<std::int64_t> kv_busy_at_{0};
     std::atomic<bool> kv_grown_{false};
+    // A growth that stopped part way kept chunks mapped past the published capacity (RX-724): the next shrink,
+    // even at the base, unmaps what the published capacity does not need and returns it to the frames.
+    std::atomic<bool> kv_stray_chunks_{false};
     const bool kv_shrink_busy_ = temporary_switches::flag("INFERNIX_TMP_KV_SHRINK_BUSY");
     // Recorded after each non-last prompt call that does not synchronize (resident experts): the next such call waits
     // for it, so at most two prompt calls are in flight (prefill's overlap_next).
@@ -3114,7 +3118,7 @@ private:
     static constexpr std::int32_t kEmbedBesideCtas = 64;
     void kv_busy() noexcept { kv_busy_at_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
     bool kv_idle_due() const noexcept {
-        return kv_grown_.load() && std::chrono::steady_clock::now().time_since_epoch().count() - kv_busy_at_.load() >=
+        return (kv_grown_.load() || kv_stray_chunks_.load()) && std::chrono::steady_clock::now().time_since_epoch().count() - kv_busy_at_.load() >=
                                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(kKvIdleShrink).count();
     }
     std::unique_ptr<VmmRange> kv_vmm_;
@@ -3142,6 +3146,7 @@ private:
     // and growing in steps reaches the same pool. False when it cannot: a lease holds the frames, the
     // frames do not cover it, or the pool is at its capacity.
     bool grow_kv(std::uint32_t need);
+    bool grow_kv_to(std::uint32_t need, std::uint32_t target);
 
     // Lowers the pool's backed pages to the free top (not below the base), and returns the memory to the
     // expert frames. Between rounds: nothing reads free pages. `evict` (every lane free for

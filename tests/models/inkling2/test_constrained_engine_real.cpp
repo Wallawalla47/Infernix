@@ -425,6 +425,7 @@ int main() {
             // free.
             infernix::RequestOptions raw = request(0.0F, 0);
             raw.output.raw               = true;
+            raw.execution.thinking.budget.reset(); // raw output counts no thinking: a budget is refused (RX-956)
             raw.stop.include_model_defaults = true;
             raw.tool_choice = {.mode = infernix::ToolChoiceMode::Auto, .constraints = infernix::ToolConstraintMode::Automatic};
             const auto free_turn = engine.generate(engine.prepare(chat("What is the weather in Oslo right now?", {kWeather})), raw);

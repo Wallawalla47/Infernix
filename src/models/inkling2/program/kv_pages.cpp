@@ -15,13 +15,13 @@ void ProgramImpl::reserve_pages(std::uint32_t lane, std::uint32_t pages) {
     kv.reservation = std::move(*reserved);
 }
 
-bool ProgramImpl::grow_lane(std::uint32_t lane, std::uint64_t end, std::uint32_t& missing) {
+bool ProgramImpl::grow_lane(std::uint32_t lane, std::uint64_t end, std::uint32_t& missing, bool reclaim) {
     LaneKv& kv               = kv_lanes_[lane];
     const std::uint32_t need = pages_through(end);
     const std::uint32_t have = kv.mapped + (kv.reservation.valid() ? kv.reservation.pages() : 0U);
     if (need <= have) { return true; }
     const std::uint32_t more = need - have;
-    if (pool_->available_pages() < more) { (void)make_room(more); }
+    if (reclaim && pool_->available_pages() < more) { (void)make_room(more); }
     if (pool_->available_pages() < more) {
         missing = more - pool_->available_pages();
         return false;
@@ -36,8 +36,9 @@ bool ProgramImpl::grow_lane(std::uint32_t lane, std::uint64_t end, std::uint32_t
     return true;
 }
 
-runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const ExecutionUnit> units) {
+runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode mode) {
     runtime::ResourceReservation out;
+    const bool reclaim = mode == runtime::ReserveMode::Reclaim;
     for (const ExecutionUnit& unit : units) {
         const std::uint32_t index = lane_of(unit.sequence);
         const Lane& lane          = lanes_[index];
@@ -59,7 +60,7 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
         case ExecutionUnitKind::Normalize: continue;
         }
         std::uint32_t missing = 0;
-        if (!grow_lane(index, end, missing)) {
+        if (!grow_lane(index, end, missing, reclaim)) {
             out.shortage.main_kv_pages = std::max(1U, missing);
             return out;
         }

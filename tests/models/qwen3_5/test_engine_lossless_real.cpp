@@ -82,6 +82,25 @@ INFERNIX_REAL_TEST(lossless) {
             std::cerr << "FAIL a lossless Engine of another noise setting was not refused beside this one\n";
             return 1;
         }
+        // RX-1098: Engine::plan refuses the twin the same way (no device work), and the matching setting plans.
+        bool plan_refused = false;
+        try {
+            (void)infernix::Engine::plan(twin);
+        } catch (const std::invalid_argument& error) {
+            plan_refused = std::string(error.what()).find("noise") != std::string::npos;
+        } catch (const std::exception&) {}
+        if (!plan_refused) {
+            std::cerr << "FAIL Engine::plan approved a lossless noise setting a held Engine refuses\n";
+            return 1;
+        }
+        try {
+            (void)infernix::Engine::plan(options);
+        } catch (const std::invalid_argument& error) {
+            if (std::string(error.what()).find("noise") != std::string::npos) {
+                std::cerr << "FAIL Engine::plan refused the held Engine's own noise setting: " << error.what() << "\n";
+                return 1;
+            }
+        } catch (const std::exception&) {} // another plan failure (memory beside the held Engine) is not this case
     }
     for (const float v : full.logprobs) {
         if (!std::isfinite(v) || v > 0.0F) {

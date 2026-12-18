@@ -154,7 +154,7 @@ void validate_pixel_pipeline(const Json& config, std::string_view resource) {
         }
     }
     if (config.contains("resample") &&
-        (!config["resample"].is_number_integer() || config["resample"].get<int>() != 3)) {
+        (!config["resample"].is_number_integer() || config["resample"].get<std::int64_t>() != 3)) {
         throw std::invalid_argument(std::string(resource) +
                                     ".resample must select bicubic interpolation");
     }
@@ -211,15 +211,17 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources) {
         "video longest_edge");
     options.video_fps =
         number_or_default(video, "fps", "video_preprocessor_config.json", kVideoFps);
-    options.video_min_frames = static_cast<int>(
-        integer_or_default(video, "min_frames", "video_preprocessor_config.json", kVideoMinFrames));
-    options.video_max_frames = static_cast<int>(
-        integer_or_default(video, "max_frames", "video_preprocessor_config.json", kVideoMaxFrames));
-    if (options.video_fps != kVideoFps || options.video_min_frames != kVideoMinFrames ||
-        options.video_max_frames != kVideoMaxFrames) {
+    // Compared at full width: narrowing first would let 2^32 + 4 pass for 4 (RX-864).
+    const std::int64_t min_frames =
+        integer_or_default(video, "min_frames", "video_preprocessor_config.json", kVideoMinFrames);
+    const std::int64_t max_frames =
+        integer_or_default(video, "max_frames", "video_preprocessor_config.json", kVideoMaxFrames);
+    if (options.video_fps != kVideoFps || min_frames != kVideoMinFrames || max_frames != kVideoMaxFrames) {
         throw std::invalid_argument(
             "video_preprocessor_config.json does not match registered sampling defaults");
     }
+    options.video_min_frames = kVideoMinFrames;
+    options.video_max_frames = kVideoMaxFrames;
     // Qwen4's processor (processing_qwen4.py) splices a video's frame groups in place of the template's pad alone,
     // inside the template's own vision pair.
     options.video_keeps_wrapper = video.value("processor_class", std::string()) == "Qwen4VLProcessor";
@@ -704,6 +706,14 @@ public:
             processor.video_max_pixels = std::min(
                 processor.video_max_pixels,
                 std::uint64_t(options.vision_max_merged_tokens) * fi::merged_token_video_pixels());
+            // The cap must leave each resource's own minimum reachable: a smaller maximum would make every Vision prompt
+            // fail constructing the Processor, after startup accepted it (RX-1055).
+            if (vision_enabled && (processor.image_max_pixels < processor.image_min_pixels ||
+                                   processor.video_max_pixels < processor.video_min_pixels)) {
+                throw std::invalid_argument(
+                    "vision max merged tokens " + std::to_string(options.vision_max_merged_tokens) +
+                    " allows fewer pixels than the model's minimum image or video size");
+            }
         }
         if (vision_enabled) {
             const std::uint64_t minimum_live =
@@ -1125,10 +1135,12 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
         if (encoded.input_ids.size() > impl_->max_context) {
-            throw_context_length_exceeded(
-                fi::encode_rendered_chat(*impl_->tokenizer, rendered, fi::context_recount_limit(impl_->max_context))
-                    .input_ids.size(),
-                impl_->max_context);
+            const std::size_t counted = fi::encode_rendered_chat(*impl_->tokenizer, rendered,
+                                                                fi::context_recount_limit(impl_->max_context))
+                                            .input_ids.size();
+            // The recount is a second encode: a cancellation or deadline reached during it outranks the context error.
+            fi::check_preparation_control(control, "tokenization");
+            throw_context_length_exceeded(counted, impl_->max_context);
         }
         result.token_ids                   = std::move(encoded.input_ids);
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;

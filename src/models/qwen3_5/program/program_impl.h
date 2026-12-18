@@ -112,6 +112,9 @@ struct PendingCandidate {
     // Draft columns the speculative round verified: its egress/frame row stride is this + 1 and
     // its ReplaySSM records use the matching record view.
     std::uint32_t verify_drafts = 0;
+    // The round's acceptance was a tree's (draft trees, n-gram tree rounds): like the sparse acceptance it leaves
+    // the presence/frequency counts to the commit.
+    bool tree_acceptance = false;
 };
 enum class Lifecycle : std::uint8_t {
     Empty,
@@ -312,6 +315,9 @@ struct RequestControl {
         std::uint32_t reported           = 0;
         std::uint32_t initial_mtp_extent = 0;
         double elapsed_seconds           = 0.0;
+        // A step of it ran inside a prefill group: its elapsed time holds the group's wall time, which is no solo
+        // prompt's own, so the cost model learns nothing from this prefill (RX-1313).
+        bool grouped_progress            = false;
         double retired_vision_seconds    = 0.0;
         bool prepare_mtp                 = false;
         PrefixReusePath reuse            = PrefixReusePath::Root;
@@ -1134,6 +1140,9 @@ public:
     std::vector<HybridToolHold> hybrid_tool_holds_;
     // Whether the tool-call holds changed since the queue holds were last computed.
     bool hybrid_tool_holds_changed_ = false;
+    // The cancellation of the fresh request whose start_binding runs (Program::observe_binding_cancellation): its overlay
+    // image encode stops between items once it is requested (RX-1077). Empty outside a binding.
+    runtime::CancellationFlagView binding_cancellation_;
 
     void create_hybrid_prefix_cache(const StartupObserver& observer);
     // Stages a binding: pins the quoted path and snapshot, makes room by evicting unpinned

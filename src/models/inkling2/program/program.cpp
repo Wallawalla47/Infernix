@@ -92,6 +92,13 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
                      static_cast<std::uint64_t>(window_code_bytes(layout, options.window_codec) +
                                                 window_side_bytes(layout, options.window_codec))) *
                     physical;
+    if (!options.causal_scoring) {
+        const std::size_t image = static_cast<std::size_t>(layout.lane_words) * 2 +
+                                  window_code_bytes(layout, options.window_codec) + window_side_bytes(layout, options.window_codec);
+        const prefix::PrefixHostLayout host = prefix::plan_prefix_host_layout(kv.pool.spec.geometry, image, 0);
+        out.prefix_slab_bytes               = host.slab_bytes;
+        out.prefix_image_slabs              = host.image_slabs;
+    }
     out.io        = static_cast<std::uint64_t>(config.text.vocab_size) * 4 * lanes * 2 +
              detail::mask_bytes(options, config.text.vocab_size) + detail::constraint_bytes(options);
     const bool dspark  = options.dspark && !options.causal_scoring;
@@ -222,12 +229,12 @@ std::optional<std::chrono::steady_clock::time_point> Program::hybrid_storage_ret
 }
 std::uint64_t Program::hybrid_cache_epoch() const noexcept { return impl_->prefix_epoch(); }
 
-ContextProgress Program::poll_context(runtime::CancellationFlagView) { return impl_->poll_context(); }
+ContextProgress Program::poll_context(runtime::CancellationFlagView cancellation) { return impl_->poll_context(cancellation); }
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 bool Program::context_blocks(SequenceHandle sequence) const noexcept { return impl_->context_blocks(sequence); }
 
-runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
-    return impl_->reserve_units(units);
+runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode mode) {
+    return impl_->reserve_units(units, mode);
 }
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {

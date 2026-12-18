@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <cerrno>
 #include <chrono>
@@ -1596,6 +1597,48 @@ void test_agent_read_edges(const ExpertStore& store) {
     }
 }
 
+// RX-1227: a stream scatter run whose one read stalls (the queue's first issue and its retry never complete: the run
+// times out) is read again record by record instead of failing every record of the run. Whether the first issue is a
+// run depends on when the agent wakes (the four reads are queued one by one), so fresh tiers are tried until one took
+// its first issue as a run; the records of that run must all land, read again.
+void test_stream_run_split(const ExpertStore& store) {
+    const std::uint32_t keys[] = {61, 62, 63, 64}; // neighbours in file B
+    bool split = false;
+    int attempts = 0;
+    for (; attempts < 40 && !split; ++attempts) {
+        auto o                  = options();
+        o.stream                = 4;
+        o.io.timeout            = std::chrono::milliseconds(250);
+        o.io_faults.stall_read  = 1;
+        o.io_faults.stall_count = 2; // the first issue and the queue's own retry of it
+        HostExpertTier tier(store, o);
+        if (tier.lend_stream(4) != 4) { continue; }
+        std::int32_t slots[4];
+        for (int i = 0; i < 4; ++i) { slots[i] = tier.stream_read(keys[i]); }
+        bool landed = true;
+        for (int i = 0; i < 4; ++i) { landed = landed && slots[i] >= 0 && matches(tier.stream_wait(slots[i]), keys[i]); }
+        for (const std::int32_t s : slots) { tier.stream_release(s); }
+        // The statistics are the agent's counts as the last boundary read them.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (tier.stats().stream_reads + tier.stats().stream_failures < 4 && std::chrono::steady_clock::now() < until) {
+            tier.begin_round(32);
+            tier.end_round();
+        }
+        // Only the one stalled issue can fail on its own: a stalled run's records must not fail together.
+        check(tier.stats().stream_failures <= 1, "run split: a timed-out run failed its records together");
+        if (tier.stats().run_splits == 0) { continue; } // the stalled issue was a single read: nothing to split
+        split = true;
+        check(landed, "run split: every record of the timed-out run lands, read again");
+        check(tier.stats().run_splits >= 2 && tier.stats().run_splits <= tier.stats().run_records &&
+                  tier.stats().stream_failures == 0 && tier.stats().stream_reads == 4,
+              "run split: the records of the run were read once more, none failed");
+        tier.return_stream();
+        tier.controller().check();
+    }
+    std::cout << "run split: " << (split ? "a stalled scatter run was split" : "no first issue was a scatter run") << " after "
+              << attempts << " tier(s)\n";
+}
+
 // The idle refill in pieces: a growth's room is filled at most max_bytes a call, best-ranked first, and stays
 // unfilled until the last piece.
 void test_fill_room_pieces(const ExpertStore& store) {
@@ -1845,6 +1888,47 @@ void test_fill_pool(const ExpertStore& store) {
     }
 }
 
+// RX-1388: under a finite page-lock budget, a tier whose chunk size differs from the idle chunks the host's pool holds
+// (an earlier warm start's other shape) is admitted: the refusal frees the idle chunks and asks again. The budget is
+// exactly one tier's footprint, so only freeing them lets the second tier's chunks in.
+void test_pool_refusal_frees_incompatible_chunks(const ExpertStore& store) {
+    std::map<void*, std::size_t> live;
+    std::size_t live_bytes = 0, cap = ~std::size_t{0};
+    const auto allocate = [&](std::size_t bytes) -> void* {
+        if (live_bytes + bytes > cap) { return nullptr; }
+        void* p = ::operator new(bytes, std::align_val_t{4096});
+        live[p] = bytes;
+        live_bytes += bytes;
+        return p;
+    };
+    const auto release = [&](void* p) {
+        live_bytes -= live.at(p);
+        live.erase(p);
+        ::operator delete(p, std::align_val_t{4096});
+    };
+    auto pool = std::make_shared<infernix::runtime::expert_offload::HostSlotPool>(release);
+    const auto pooled = [&](std::uint32_t slots_per_chunk) {
+        auto o            = options();
+        o.slots_per_chunk = slots_per_chunk;
+        o.allocate        = allocate;
+        o.release         = release;
+        o.pool            = pool;
+        o.pool_identity   = "A";
+        return o;
+    };
+    { HostExpertTier first(store, pooled(16)); }
+    check(pool->idle_chunks() == 4 && live_bytes == 64 * kRecord, "pool refusal: the first tier's four chunks are idle");
+    cap = live_bytes; // the process may page-lock no more than one tier's worth
+    bool built = false;
+    try {
+        HostExpertTier second(store, pooled(32));
+        built = second.pinned_slots() == 64 && pool->idle_chunks() == 0;
+    } catch (const std::exception&) {}
+    check(built, "pool refusal: a tier of other chunk sizes is admitted once the idle chunks are freed");
+    pool.reset();
+    check(live_bytes == 0, "pool refusal: nothing stays allocated");
+}
+
 // An EngineHost's reused slots (HostSlotPool): tiers one after another take the chunks the last gave back and keep the
 // records their slots still hold, reading only the others; every record equals the file's bytes, and the fill places
 // the keys a fill without the pool places. Another artifact's chunks are reused as memory only, a chunk of another
@@ -1988,6 +2072,7 @@ void test_slot_pool(const ExpertStore& store) {
     check(calls.released == calls.allocated, "pool: every chunk allocated is released once");
 
     test_fill_pool(store);
+    test_pool_refusal_frees_incompatible_chunks(store);
 
     // The CPU team's settled rates: a configuration's latest stands, another configuration has none, and a reading
     // of no rate is not kept.
@@ -2345,6 +2430,7 @@ int main(int argc, char** argv) {
         test_failed_fill(store);
         test_fill_timeout(store);
         test_agent_read_edges(store);
+        test_stream_run_split(store);
         test_fill_room_pieces(store);
         test_resize_queued_record(store);
         test_agent_stop(store);

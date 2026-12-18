@@ -488,7 +488,7 @@ void ProgramImpl::plan_lane_taps(std::uint32_t idx, std::span<const TokenId> tok
         }
     }
 
-ContextProgress ProgramImpl::poll_context() {
+ContextProgress ProgramImpl::poll_context(runtime::CancellationFlagView cancellation) {
     if (pause_) {
         ContextProgress out;
         out.kind      = ContextOperationKind::Pause;
@@ -504,6 +504,13 @@ ContextProgress ProgramImpl::poll_context() {
     binding_.reset();
     ContextProgress out;
     out.kind      = ContextOperationKind::Bind;
+    if (cancellation.requested()) {
+        // Cancelled after its binding was staged and before it published (as Qwen4's poll): the lane is released,
+        // whose restore and capture fences order its pages' reuse, and the Engine completes the request unpublished.
+        release(index);
+        out.complete = true;
+        return out;
+    }
     out.advanced  = true;
     out.complete  = true;
     out.published = true; // the sequence is live (the Engine cancels a binding that publishes none)

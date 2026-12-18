@@ -5,6 +5,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
+#include "text/template_media.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
@@ -296,6 +297,18 @@ struct Frontend::Impl {
         return out;
     }
 
+    // A render whose image placeholders are not one an image (a custom template that suppresses or repeats them) cannot
+    // be expanded: refused before any geometry or pixel work, by count and prepare alike, so the count never reports a
+    // length the generation refuses (RX-934). `ids` is a complete render, not one cut at a token limit.
+    void check_placeholders(std::span<const TokenId> ids, std::size_t images) const {
+        if (images == 0 || image_token < 0) { return; }
+        const auto placeholders = static_cast<std::size_t>(std::count(ids.begin(), ids.end(), image_token));
+        if (placeholders != images) {
+            throw std::invalid_argument("chat template rendered " + std::to_string(placeholders) + " image placeholders for " +
+                                        std::to_string(images) + " images");
+        }
+    }
+
     // The tokens a render takes once its images are expanded (the context check), from the images' geometry.
     [[nodiscard]] std::vector<std::int32_t> geometry_cells(std::span<const OwnedMedia* const> media,
                                                            const PreparationControl* control = nullptr) const {
@@ -362,6 +375,33 @@ struct Frontend::Impl {
         return out;
     }
 
+    // Refuses a template whose image placeholders cannot be shown to follow the images' order (RX-1057): a probe render
+    // with a marker before each image item; the placeholders are the image token's text outside the input's text.
+    void check_media_order(const Json& ctx, const PreparationControl* control) const {
+        Json probe               = ctx;
+        const std::size_t marked = text::mark_media_items(probe["messages"]);
+        bool ordered             = false;
+        try {
+            text::TemplateRenderOptions plain;
+            if (control != nullptr) { plain.checkpoint = [control] { check_control(control, "chat template"); }; }
+            const text::TemplateOutput rendered = tmpl.render(probe, plain);
+            std::vector<std::size_t> offsets;
+            const std::string_view placeholder = vision->image_token;
+            for (std::size_t at = rendered.text.find(placeholder); at != std::string::npos;
+                 at = rendered.text.find(placeholder, at + placeholder.size())) {
+                // Input text is literal (its special-token spellings stay text): a placeholder is the template's own.
+                const bool literal = std::any_of(rendered.literal_spans.begin(), rendered.literal_spans.end(),
+                                                 [&](const auto& span) { return span.begin <= at && at < span.end; });
+                if (!literal) { offsets.push_back(at); }
+            }
+            ordered = text::media_in_input_order(rendered.text, marked, offsets);
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::exception&) { /* unprovable: refused below */
+        }
+        if (!ordered) { throw std::invalid_argument(text::media_order_refusal()); }
+    }
+
     // The render before image expansion (one placeholder an image), its images in `media`.
     [[nodiscard]] Rendered render(const PromptInput& input, std::size_t max_tokens,
                                   std::vector<const OwnedMedia*>& media,
@@ -379,6 +419,9 @@ struct Frontend::Impl {
         } catch (const std::exception& error) {
             throw std::invalid_argument(std::string("chat template: ") + error.what());
         }
+        // Two or more images bind to placeholders by position: the template must be shown to render them in the
+        // request's order (text/template_media.h, RX-1057). One render more, only for such requests.
+        if (media.size() > 1 && vision) { check_media_order(ctx, control); }
         check_control(control, "tokenization");
         Rendered out;
         // The answer's opener's two tokens follow the rendered text: its encoding takes the rest of `max_tokens`.
@@ -506,7 +549,10 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options)
 Frontend::Rendered Frontend::render(const PromptInput& input, std::size_t max_tokens) const {
     std::vector<const OwnedMedia*> media;
     Rendered rendered = impl_->render(input, max_tokens, media);
-    if (!media.empty()) { rendered.ids = impl_->expand(rendered.ids, impl_->geometry_cells(media)).ids; }
+    if (!media.empty()) {
+        if (rendered.ids.size() < max_tokens) { impl_->check_placeholders(rendered.ids, media.size()); }
+        rendered.ids = impl_->expand(rendered.ids, impl_->geometry_cells(media)).ids;
+    }
     return rendered;
 }
 
@@ -531,6 +577,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (rendered.ids.size() > impl_->max_context) { context_exceeded(rendered.ids.size(), impl_->max_context, exact); }
     auto data = std::make_unique<PreparedPromptData>();
     if (!media.empty()) {
+        impl_->check_placeholders(rendered.ids, media.size()); // exact here: the context check above passed
         // The expanded length from the images' geometry first (an overlong prompt fails before any pixel decode).
         const std::vector<std::int32_t> cells = impl_->geometry_cells(media, &control);
         std::size_t total                      = rendered.ids.size() - media.size();
@@ -602,6 +649,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     check_control(&control, "prompt preparation");
     std::size_t total = rendered.ids.size();
     if (!media.empty()) {
+        impl_->check_placeholders(rendered.ids, media.size());
         total -= media.size();
         for (const std::int32_t c : impl_->geometry_cells(media, &control)) { total += static_cast<std::size_t>(c); }
     }
@@ -663,12 +711,26 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
     if (!media.empty()) { throw std::invalid_argument("tokenize_chat renders text chats"); }
     ChatTokens out;
     out.generated.resize(rendered.ids.size(), 0);
-    bool inside = false;
+    bool inside        = false;
+    std::size_t closed = 0; // assistant turns found, through their end-of-turn token
     for (std::size_t i = 0; i < rendered.ids.size(); ++i) {
         const TokenId id = rendered.ids[i];
         if (id == impl_->markers.message_model) { inside = true; }
         out.generated[i] = inside ? 1 : 0;
-        if (id == impl_->markers.end_of_turn) { inside = false; }
+        if (id == impl_->markers.end_of_turn) {
+            closed += inside ? 1U : 0U;
+            inside = false;
+        }
+    }
+    // A conversation with assistant messages whose turns the render does not show (a custom template without the
+    // family's delimiters) has no mask: say so rather than report an all-zero one as verified (RX-1106; DR-780).
+    if (inside) { ++closed; } // a final turn left open (a continuation) is found too
+    const bool has_assistant = std::any_of(input.messages.begin(), input.messages.end(), [](const ChatMessage& message) {
+        return message.role == ChatRole::Assistant;
+    });
+    if (has_assistant && closed == 0) {
+        out.generated.assign(rendered.ids.size(), 0);
+        out.generated_marked = false;
     }
     // PromptOptions::open_answer: the rendered answer opener (<|message_model|><|content_text|>) is prompt text, the
     // reply's first token follows it.

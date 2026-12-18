@@ -657,6 +657,13 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
     pc::PrefixCacheIndex& index = hybrid_->index();
     std::vector<pc::SnapshotRef> holds;
     const std::size_t queued = context_cache.hybrid.queue_holds ? queue.size() : 0U;
+    // A snapshot several queued requests resume from takes one slot, in its first request's rank: repeats must not use
+    // the bounded slots before the independent sources behind them are seen (RX-1220).
+    const auto add_hold = [&](pc::SnapshotRef snapshot) {
+        if (holds.size() < pc::kMaxQueueHolds && std::find(holds.begin(), holds.end(), snapshot) == holds.end()) {
+            holds.push_back(snapshot);
+        }
+    };
     for (std::size_t entry = 0; entry < queued; ++entry) {
         if (holds.size() == pc::kMaxQueueHolds) { break; }
         const RequestBasePlan* base = queue[entry];
@@ -680,7 +687,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         // hybrid_sources' first choice (source_policy.h): a resume's deepest source, else the cost model's.
         const std::optional<std::size_t> choice = resume ? std::nullopt : index.choose(match, n).candidate;
         const std::vector<std::size_t> order    = pc::source_order(match, choice, resume != nullptr);
-        if (!order.empty() && (resume || choice)) { holds.push_back(match.candidates[order.front()].snapshot); }
+        if (!order.empty() && (resume || choice)) { add_hold(match.candidates[order.front()].snapshot); }
     }
     // Tool-call holds rank after every waiting request: a conversation whose client has not come
     // back yet gives way before any that has. The earliest deadline (the oldest tool call, the
@@ -691,11 +698,9 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
                std::none_of(hold.sources.begin(), hold.sources.end(),
                             [&](pc::SnapshotRef source) { return index.valid(source); });
     });
-    for (const HybridToolHold& hold : hybrid_tool_holds_) {
-        for (const pc::SnapshotRef source : hold.sources) {
-            if (holds.size() < pc::kMaxQueueHolds && index.valid(source)) {
-                holds.push_back(source);
-            }
+    for (const HybridToolHold& tool_hold : hybrid_tool_holds_) {
+        for (const pc::SnapshotRef source : tool_hold.sources) {
+            if (index.valid(source)) { add_hold(source); }
         }
     }
     hybrid_tool_holds_changed_ = false;
@@ -730,7 +735,7 @@ bool ProgramImpl::hybrid_holds_stale() const noexcept {
 }
 
 std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
-    return hybrid_ ? hybrid_->index().snapshot_epoch() : 0U;
+    return hybrid_ ? hybrid_->index().hold_revision() : 0U; // snapshots and what they cost to restore (RX-1270)
 }
 
 bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::uint32_t reuse) {
@@ -987,6 +992,9 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
     // The source is pinned while room is made, so eviction never takes a block it stands on.
     if (cache != nullptr) { cache->acquire_path(path); }
     binding.path = std::move(path);
+    // The pages of the path's blocks already on the Device: pinned for this binding, so they are part of its footprint
+    // in the pools beside the pages it adds (RX-1307).
+    const auto held_blocks = static_cast<std::uint32_t>(binding.path.size() - host_only.size());
     if (reuse != 0) {
         cache->pin_snapshot(quote.snapshot);
         binding.snapshot_pinned = true;
@@ -1029,8 +1037,8 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
             // Waiting helps only when the binding fits the pools at all.
             const auto usage = physical_usage();
             const bool capacity_possible =
-                text_need <= usage.capacity.main_kv_pages &&
-                (!backend_kv_pages || backend_need <= usage.capacity.backend_kv_pages);
+                held_blocks + text_need <= usage.capacity.main_kv_pages &&
+                (!backend_kv_pages || held_blocks + backend_need <= usage.capacity.backend_kv_pages);
             return {.capacity_possible = capacity_possible, .shortage = shortage, .reclaim_cache = possible};
         }
         transaction.reserved_state = state_store->reserve_destination();

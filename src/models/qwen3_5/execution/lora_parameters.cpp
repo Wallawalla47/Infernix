@@ -4,6 +4,7 @@
 #include "infernix/ops/gdn_input_proj.h"
 #include "infernix/ops/linear_add.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "artifact/peft_lora.h"
 #include "infernix/ops/lossless_lora.h"
 
 #include <algorithm>
@@ -20,16 +21,8 @@
 namespace infernix::models::qwen3_5::execution {
 namespace {
 
-// Round to the nearest BF16, ties to even (torch's float32 -> bfloat16 cast); NaN stays NaN.
-std::uint16_t bf16_rn(float value) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    if ((bits & 0x7F800000U) == 0x7F800000U && (bits & 0x007FFFFFU) != 0) {
-        return static_cast<std::uint16_t>((bits >> 16) | 0x0040U);
-    }
-    bits += 0x7FFFU + ((bits >> 16) & 1U);
-    return static_cast<std::uint16_t>(bits >> 16);
-}
+// Round to the nearest BF16, ties to even; a finite value that overflows to infinity is refused (RX-943).
+std::uint16_t bf16_rn(float value) { return artifact::peft_factor_to_bf16(value); }
 
 // One site's factor regions in the device buffer, in elements: A at `a` ([a_rows, K]), B at `b` ([parent rows,
 // rank]); `rank` is the site's padded rank (the largest of its modules', rounded up to 16) and each stacked module's

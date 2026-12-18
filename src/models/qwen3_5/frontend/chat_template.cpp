@@ -3,6 +3,7 @@
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/json_input.h"
+#include "text/template_media.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -50,15 +51,27 @@ Json history_arguments(const ToolCall& call) {
         throw std::invalid_argument(subject + " nest arrays or objects deeper than " +
                                     std::to_string(text::kMaxJsonNesting) + " levels");
     }
-    Json arguments;
+    text::ParsedJsonNumbers parsed;
     try {
-        arguments = Json::parse(call.arguments_json);
-    } catch (const Json::parse_error& error) {
-        throw std::invalid_argument(subject + " are not valid JSON (byte " +
-                                    std::to_string(error.byte) + ")");
+        parsed = text::parse_json_numbers(call.arguments_json);
+    } catch (const Json::exception&) {
+        // The SAX parse reports its error as the base exception, without the byte: the ordinary parse names it.
+        try {
+            (void)Json::parse(call.arguments_json);
+        } catch (const Json::parse_error& error) {
+            throw std::invalid_argument(subject + " are not valid JSON (byte " + std::to_string(error.byte) + ")");
+        }
+        throw std::invalid_argument(subject + " are not valid JSON");
     }
-    if (!arguments.is_object()) throw std::invalid_argument(subject + " are not a JSON object");
-    return arguments;
+    if (!parsed.value.is_object()) throw std::invalid_argument(subject + " are not a JSON object");
+    // The template renders the DOM, which holds a number as a double or a 64-bit integer: one whose spelling
+    // they cannot keep (a 20-digit ID, a 30-digit decimal) would be replayed to the model as another value, so
+    // the request is refused rather than changed (RX-1232).
+    if (!parsed.inexact_numbers.empty()) {
+        throw std::invalid_argument(subject + " hold a number (at " + *parsed.inexact_numbers.begin() +
+                                    ") that a double cannot carry exactly; send it as a string");
+    }
+    return std::move(parsed.value);
 }
 
 struct ContentSource {
@@ -583,6 +596,27 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .control_variables = control_variables};
     auto output = compiled_.render(context, execution);
     auto layout = inspect_prompt_layout(output, media, reasoning_format_);
+    // Two or more items of one modality bind to placeholders by position: the template must be shown to render them in
+    // the request's order (text/template_media.h, RX-1057). One render more, only for such requests.
+    if (std::count(media.begin(), media.end(), Modality::Image) > 1 ||
+        std::count(media.begin(), media.end(), Modality::Video) > 1) {
+        Json probe = context;
+        const std::size_t marked = text::mark_media_items(probe["messages"]);
+        bool ordered             = false;
+        try {
+            text::TemplateRenderOptions plain;
+            plain.checkpoint     = execution.checkpoint;
+            const auto rendered  = compiled_.render(probe, plain);
+            const auto placed    = inspect_prompt_layout(rendered, media, reasoning_format_);
+            std::vector<std::size_t> offsets;
+            for (const auto& placeholder : placed.media_placeholders) offsets.push_back(placeholder.bytes.begin);
+            ordered = text::media_in_input_order(rendered.text, marked, offsets);
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::exception&) { /* unprovable: refused below */
+        }
+        if (!ordered) throw std::invalid_argument(text::media_order_refusal());
+    }
     const auto truncate = [&](std::size_t size) {
         output.text.resize(size);
         std::erase_if(output.regions,

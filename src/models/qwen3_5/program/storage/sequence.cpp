@@ -124,8 +124,9 @@ void ProgramImpl::clear_lane(SequenceState& sequence, RequestControl& request) n
     const auto lane = sequence.lane;
     hybrid_release_lane(lane);
     // Offloaded experts: a prompt cleared while it prefilled returns the stream's leases unless
-    // another lane still prefills over them.
-    if (offload && request.lifecycle == Lifecycle::Prefilling && !other_lane_prefilling(lane)) {
+    // another lane still prefills over them. A cancelled replay holds the same leases (RX-993).
+    if (offload && (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Replaying) &&
+        !other_lane_prefilling(lane)) {
         try {
             offload->return_stream(device.stream);
         } catch (...) {}

@@ -81,8 +81,15 @@ InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
         fd_ = -1;
         throw ArtifactError(path_.string() + ": expected a regular file");
     }
-    bytes_    = static_cast<std::uint64_t>(status.st_size);
-    identity_ = file_identity_of(fd_, path_);
+    bytes_ = static_cast<std::uint64_t>(status.st_size);
+    try {
+        identity_ = file_identity_of(fd_, path_);
+    } catch (...) {
+        // A constructor that throws runs no destructor: the descriptor closes here (DR RX-899).
+        ::close(fd_);
+        fd_ = -1;
+        throw;
+    }
 }
 #endif
 

@@ -10,6 +10,7 @@
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_shelf.h"
+#include "runtime/prefix_cache/cost.h"
 
 #include <filesystem>
 #include <memory>
@@ -25,6 +26,9 @@ namespace infernix::runtime {
 // Engine runs on: kernels choose their splits by its SM count.
 [[nodiscard]] std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
                                                    const cudaDeviceProp& device);
+
+// The prefix cache's cost model from the resolved machine coefficients (a fitted zero is used as a zero).
+[[nodiscard]] prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& model);
 
 // What the automatic drafting head (ProposalHead::Auto) reads from a Qwen-family artifact.
 struct ArtifactHeads {

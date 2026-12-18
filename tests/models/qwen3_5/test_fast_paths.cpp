@@ -720,6 +720,67 @@ int main() {
             failures += check(!q::fast_path_configuration({}, no_layers, 16, false, int8).q8_dense,
                               "a model without text layers is not a Q8 recipe");
         }
+        // RX-1063: the configuration a LoadPlan derives (from the artifact's stored geometry, before any upload) is the
+        // one the materialized views give, and a configuration alone refuses a stale flag as the loaded Model did.
+        {
+            std::vector<q::BoundWeight> bound;
+            q::TextWeights text;
+            for (std::size_t layer = 0; layer < 2; ++layer) {
+                const std::string prefix = "text/layers/" + std::to_string(layer) + "/";
+                const std::size_t first  = bound.size();
+                bound.push_back(bind(prefix + "attention/query", q5, P::A16Only));
+                bound.push_back(bind(prefix + "mlp/gate", q4, P::A16Only));
+                bound.push_back(bind(prefix + "mlp/up", q4, P::A16Only));
+                bound.push_back(bind(prefix + "mlp/down", q5, P::A16Only));
+                bound.push_back(bind(prefix + "attention/output", q8, P::A16Only));
+                q::AttentionWeights attention;
+                attention.output = q::WeightId{first + 4};
+                text.layers.push_back(q::BlockWeights{
+                    .mixer = attention,
+                    .ffn   = q::DenseWeights{q::WeightId{first + 1}, q::WeightId{first + 2}, q::WeightId{first + 3}}});
+            }
+            // The plan's form: names, uses and the parents' geometries by id, with no view or parent behind them.
+            std::vector<std::vector<infernix::WeightGeometry>> stored;
+            for (const q::BoundWeight& weight : bound) {
+                stored.push_back({weight.view.parts.front().parent->geometry});
+            }
+            const q::ConfigurationWeights from_plan{
+                .count      = bound.size(),
+                .name       = [&](std::size_t i) { return std::string_view(bound[i].name); },
+                .uses       = [&](std::size_t i) { return std::span<const q::WeightUse>(bound[i].uses); },
+                .geometries = [&](q::WeightId id) {
+                    return id.index < stored.size() ? stored[id.index] : std::vector<infernix::WeightGeometry>{};
+                }};
+            const FastPathConfiguration views = q::fast_path_configuration(bound, text, 16, false, int8);
+            const FastPathConfiguration plan  = q::configuration_of(from_plan, text, 16, false, int8);
+            failures += check(views == plan && views.q8_dense == plan.q8_dense && plan.gate_up == GateUpFormat::GroupwiseQ4 &&
+                                  plan.q8_dense,
+                              "a configuration from a plan's stored geometry equals the materialized views'");
+            // select_fast_paths on a configuration alone: a candidate that does not apply, and an exclusion that is not
+            // selected, are refused with the messages the loaded Model gave; a supported one is selected.
+            infernix::EngineOptions asked = int8;
+            asked.fast_paths              = true;
+            asked.fast_path_candidates    = {FastPath::Q8DualInt8};
+            const FastPathConfiguration moe_q8{16, ActivationClass::A16, KvCacheStorage::Int8Group64,
+                                               GateUpFormat::NoDenseMlp, false, true};
+            failures += check(q::select_fast_paths(moe_q8, asked).selected(FastPath::Q8DualInt8),
+                              "q8-dual-int8 is selected on a Q8 mixer MoE model from its configuration");
+            std::string refusal;
+            try {
+                (void)q::select_fast_paths(plan, asked);
+            } catch (const std::invalid_argument& error) { refusal = error.what(); }
+            failures += check(refusal.find("fast path q8-dual-int8 does not apply to 16 heads") == 0,
+                              "a --fast-path that does not apply to the configuration is refused before any load");
+            infernix::EngineOptions excluded = int8;
+            excluded.fast_paths              = true;
+            excluded.fast_path_exclusions    = {FastPath::Q8DualInt8};
+            refusal.clear();
+            try {
+                (void)q::select_fast_paths(plan, excluded);
+            } catch (const std::invalid_argument& error) { refusal = error.what(); }
+            failures += check(refusal.find("--no-fast-path q8-dual-int8: not selected for") == 0,
+                              "a --no-fast-path of a path the configuration does not select is refused before any load");
+        }
         const FastPathConfiguration nvfp4_16{24, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::Nvfp4};
         const FastPathConfiguration other_16{24, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::Other};
         failures += check(nvidia == FastPathConfiguration{24, ActivationClass::A4, KvCacheStorage::Int8Group64,
@@ -824,7 +885,7 @@ int main() {
                           "each arm sets its own prompt routes");
         const std::string s_none = q::prompt_dense_signature(none), s_out = q::prompt_dense_signature(out),
                           s_in = q::prompt_dense_signature(in), s_both = q::prompt_dense_signature(both);
-        failures += check(s_none == ";prompt_dense=exact" && s_out == ";prompt_dense=q8dual:out" &&
+        failures += check(s_none.empty() && s_out == ";prompt_dense=q8dual:out" &&
                               s_in == ";prompt_dense=q8dual:in" && s_both == ";prompt_dense=q8dual:out+in",
                           "the prefix-cache term names the routes: " + s_none + " " + s_out + " " + s_in + " " + s_both);
         failures += check(s_none != s_out && s_none != s_in && s_none != s_both && s_out != s_in && s_out != s_both &&

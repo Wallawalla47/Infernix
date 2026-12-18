@@ -3,6 +3,7 @@
 
 #include "core/cpu_topology.h"
 #include "core/host_load.h"
+#include "runtime/expert_offload/engine_activity.h"
 #include "core/link_probe.h"
 #include "core/temporary_switches.h"
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
@@ -651,9 +652,13 @@ void ExpertOffload::measure_cpu_rate_settled() {
                      std::to_string(setup_.banks.front()->planes.record_stride) + (tier_ ? "|tier" : "|banks");
     std::optional<CpuRateReference> reference;
     if (!reference_path.empty()) { reference = load_cpu_rate_reference(reference_path, reference_key); }
+    // Readings that overlapped another Engine of this process are this session's, not a quiet reference (RX-1292).
+    const int engines_before = running_engine_count().load();
     const SettledCpuRates rates =
         settle_cpu_rates([this] { return measure_cpu_rate(); }, {}, reference ? &*reference : nullptr);
-    if (!reference_path.empty()) { save_cpu_rate_reference(reference_path, reference_key, rates); }
+    if (!reference_path.empty() && !overlapped_engine(engines_before)) {
+        save_cpu_rate_reference(reference_path, reference_key, rates);
+    }
     const bool measured         = !rates.readings.empty();
     if (measured) {
         cpu_expert_rate_ = rates.experts;

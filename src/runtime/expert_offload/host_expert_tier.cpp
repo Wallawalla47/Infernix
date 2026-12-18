@@ -266,6 +266,13 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const Plan& plan, const Options
             }
         }
         if (p == nullptr) { p = static_cast<std::byte*>(options.allocate(static_cast<std::size_t>(bytes))); }
+        if (p == nullptr && options.pool && options.pool->idle_chunks() != 0) {
+            // The OS refused while the host's pool holds idle page-locked chunks that no region took (another size or
+            // layout): they count against the same limit, so free them and ask again before reporting a refusal (a
+            // refusal reaches here only; a start that fits beside them never frees them) (RX-1388).
+            options.pool->release_idle();
+            p = static_cast<std::byte*>(options.allocate(static_cast<std::size_t>(bytes)));
+        }
         if (p == nullptr) { return -1; }
         if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
             options.release(p);
@@ -1532,6 +1539,7 @@ void HostExpertTier::begin_round(std::uint32_t allowance) {
     stats_.fetch_from_ram  = agent_fetch_from_ram_.load(std::memory_order_relaxed);
     stats_.run_reads       = agent_run_reads_.load(std::memory_order_relaxed);
     stats_.run_records     = agent_run_records_.load(std::memory_order_relaxed);
+    stats_.run_splits      = agent_run_splits_.load(std::memory_order_relaxed);
     stats_.stream_reads    = agent_stream_reads_.load(std::memory_order_relaxed);
     stats_.stream_failures = agent_stream_failures_.load(std::memory_order_relaxed);
     stats_.unpinned_served = unpinned_served_.load(std::memory_order_relaxed);
@@ -2058,11 +2066,12 @@ void HostExpertTier::agent_loop() {
         std::vector<Entry> entries;
         std::uint32_t left = 0; // records not finished
     } prefilling;
-    // Stream reads (kStream, kStreamRun): (stream slot, segments left, failed), published by stream_state_.
+    // Stream reads (kStream, kStreamRun): (stream slot, segments left, failed, key), published by stream_state_.
     struct StreamReads {
         struct Entry {
             std::uint32_t slot, remaining;
             bool failed;
+            std::uint32_t key = 0; // read again on its own when its run's read failed (split_stream_run)
         };
         std::vector<Entry> entries;
         std::uint32_t left = 0; // records not landed
@@ -2487,7 +2496,7 @@ void HostExpertTier::agent_loop() {
                 std::vector<std::pair<std::uint32_t, std::uint8_t*>> records;
                 for (std::size_t k = i; k < end; ++k) {
                     members.push_back(static_cast<std::uint32_t>(streaming.entries.size()));
-                    streaming.entries.push_back({streams[k].second, 1, false});
+                    streaming.entries.push_back({streams[k].second, 1, false, streams[k].first});
                     records.emplace_back(streams[k].first, const_cast<std::uint8_t*>(slot_bytes(stream_slot_[streams[k].second])));
                 }
                 const auto index = static_cast<std::uint32_t>(runs.size());
@@ -2612,16 +2621,39 @@ void HostExpertTier::agent_loop() {
             agent_fill_retries_.fetch_add(1, std::memory_order_relaxed);
             return true;
         };
+        // A demand or stream scatter run whose one read failed or timed out (the queue has already retried it once, whole):
+        // each record is read again on its own, once, so a slow or briefly stalled drive that cannot land a long run in
+        // its timeout still lands the records, and one unreadable record fails alone. The members keep their tickets,
+        // slots and counts: only the reads are issued again, as single reads (which are never split again). A normal
+        // run costs nothing here (RX-1227). Whether the run was resubmitted.
+        const auto split_run = [&](std::uint32_t index, bool stream) {
+            for (const std::uint32_t member : runs[index]) {
+                if (stream) {
+                    const StreamReads::Entry& entry = streaming.entries[member];
+                    submit(entry.key, const_cast<std::uint8_t*>(slot_bytes(stream_slot_[entry.slot])),
+                           tag_of(ReadKind::kStream, member, 0));
+                } else {
+                    const Ticket& ticket = tickets_[member];
+                    submit(ticket.key, const_cast<std::uint8_t*>(slot_bytes(ticket.slot)), tag_of(ReadKind::kDemand, member, 0));
+                }
+                ++outstanding;
+                agent_run_splits_.fetch_add(1, std::memory_order_relaxed);
+            }
+            runs[index].clear();
+            return true;
+        };
         for (const auto& c : done) {
             --outstanding;
             const auto index     = index_of(c.tag);
             const bool ok        = c.status == DirectReadQueue::Status::Ok;
             const bool timed_out = c.status == DirectReadQueue::Status::TimedOut;
+            const bool split     = !ok && c.status != DirectReadQueue::Status::Cancelled; // not a shutdown's cancel
             switch (kind_of(c.tag)) {
             case ReadKind::kDemand:
                 ticket_read(index, ok);
                 break;
             case ReadKind::kDemandRun:
+                if (split && split_run(index, false)) { break; }
                 for (const std::uint32_t member : runs[index]) { ticket_read(member, ok); }
                 runs[index].clear();
                 break;
@@ -2638,6 +2670,7 @@ void HostExpertTier::agent_loop() {
                 stream_done(index, ok);
                 break;
             case ReadKind::kStreamRun:
+                if (split && split_run(index, true)) { break; }
                 for (const std::uint32_t member : runs[index]) { stream_done(member, ok); }
                 runs[index].clear();
                 break;

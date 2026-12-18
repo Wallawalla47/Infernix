@@ -114,8 +114,8 @@ std::optional<std::chrono::steady_clock::time_point> Program::hybrid_storage_ret
 }
 std::uint32_t Program::hybrid_resume_grid() const noexcept { return impl_->hybrid_resume_grid(); }
 
-runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
-    return impl_->reserve_units(units);
+runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode mode) {
+    return impl_->reserve_units(units, mode);
 }
 
 bool Program::start_pause(SequenceHandle sequence, runtime::ExecutionTiming*) {

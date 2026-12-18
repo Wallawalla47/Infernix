@@ -68,6 +68,11 @@ public:
         return draft_backing_ ? draft_backing_->stats().device_capacity_bytes : 0;
     }
 
+    // --spec dspine: the drafter artifact's own materialization (a separate artifact), or null.
+    [[nodiscard]] const artifact::MaterializationStats* draft_storage_stats() const noexcept {
+        return draft_backing_ ? &draft_backing_->stats() : nullptr;
+    }
+
     // Overlay vision assets (evictable pool + pinned block + layout); present only when the
     // model was loaded with vision offload on.
     [[nodiscard]] const std::optional<VisionOverlayAssets>& overlay_vision() const noexcept {

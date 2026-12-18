@@ -149,6 +149,9 @@ public:
         std::uint64_t read_ns = 0; // demand reads, submit to landing, summed
         // Scatter reads of records that follow each other in a file, and the records they read.
         std::uint64_t run_reads = 0, run_records = 0;
+        // Records of a demand or stream scatter run read again, one by one, after the run's read failed or timed out
+        // (the run's records had landed only together; a record's own read can land where the whole did not).
+        std::uint64_t run_splits = 0;
         std::uint64_t stream_reads    = 0; // records read into stream slots
         std::uint64_t stream_failures = 0; // stream records whose read failed (not counted in stream_reads)
         // Unpinned records served: in place to the CPU, and copied into ring slots for fetches.
@@ -739,7 +742,7 @@ private:
     // Written by the agent; read at boundaries.
     std::atomic<std::uint64_t> agent_reads_{0}, agent_failures_{0}, agent_read_ns_{0};
     std::atomic<std::uint64_t> agent_fetch_requests_{0}, agent_fetch_records_{0}, agent_fetch_from_ram_{0};
-    std::atomic<std::uint64_t> agent_run_reads_{0}, agent_run_records_{0}, agent_fill_retries_{0};
+    std::atomic<std::uint64_t> agent_run_reads_{0}, agent_run_records_{0}, agent_fill_retries_{0}, agent_run_splits_{0};
     std::atomic<std::uint64_t> unpinned_served_{0}, unpinned_copies_{0};
     std::uint32_t prefill_failures_ = 0; // published to prefill() by prefill_done_
     ScopedThreads agent_{[this] {

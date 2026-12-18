@@ -74,6 +74,10 @@ public:
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
     }
+    // The DFlash2 companion's own materialization (a separate artifact), or null.
+    [[nodiscard]] const artifact::MaterializationStats* draft_storage_stats() const noexcept {
+        return draft_backing_ ? &draft_backing_->stats() : nullptr;
+    }
     [[nodiscard]] const PackedWeights& packed() const noexcept { return packed_; }
     // Whether execution::Parameters' hc_q8 repack (LoadOptions::hc_q8_repack) has rewritten the hyper-connection
     // matrices' bytes as Q8: the first Parameters converts them, and a kept Model's later Parameters take them as they

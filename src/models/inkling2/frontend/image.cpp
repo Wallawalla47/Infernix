@@ -49,6 +49,13 @@ ImageCells image_cells(std::int32_t width, std::int32_t height, const VisionConf
                        std::uint32_t max_long_side) {
     const auto f = static_cast<std::int64_t>(config.cell());
     if (width <= 0 || height <= 0) { throw RequestError(RequestErrorKind::InvalidMedia, "Inkling 2 image: an empty image"); }
+    // The canvas is whole cells: a cap below one cell cannot be met, so it is refused rather than read as one cell
+    // (a 40-pixel canvas for a 16-pixel cap, RX-906).
+    if (max_long_side != 0 && static_cast<std::int64_t>(max_long_side) < f) {
+        throw RequestError(RequestErrorKind::InvalidMedia,
+                           "Inkling 2 image: the long-side cap of " + std::to_string(max_long_side) +
+                               " pixels is below one vision cell (" + std::to_string(f) + " pixels)");
+    }
     ImageCells out{static_cast<std::int32_t>((height + f - 1) / f), static_cast<std::int32_t>((width + f - 1) / f)};
     // The long-side cap (detail 'low'): the whole cells whose longer side is at most the cap, the aspect kept.
     double h = height, w = width;

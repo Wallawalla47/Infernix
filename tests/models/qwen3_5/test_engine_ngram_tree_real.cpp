@@ -8,8 +8,13 @@
 //   rounds      the tree arm verifies n-gram tree rounds, and some accept the other source's branch;
 //   exactness   the arms commit the same tokens up to their first difference, where both tokens must be a
 //               near-tie of the target (a scoring pass over the shared prefix: log-probabilities within kNearTie
-//               nats). The arms verify at different widths, so a near-tie may flip; a state or compaction error
-//               would leave the tree arm's token far below the target's choice.
+//               nats, each less the presence and frequency penalties its count in the shared output earns, as
+//               decoding applies them). The arms verify at different widths, so a near-tie may flip; a state or
+//               compaction error would leave the tree arm's token far below the target's choice.
+//
+// The requests decode with presence penalty 1.5 and frequency penalty 0 (the family's defaults), set explicitly,
+// so a tree round's tokens must count toward the next rounds' penalties as a chain round's do. The scorer returns
+// raw log-probabilities: compared without the penalties, a penalized near-tie read as a 1.6-nat gap (2026-12-18).
 //
 // Arguments: drafter (dflash2, dflash or mtp; default dflash2), streams decoded at once (default 1: with 2 the
 // rows without a copy verify their neural proposal in the tree's round), KV codec (default int8). The artifact
@@ -38,6 +43,16 @@ using Tokens = std::vector<infernix::TokenId>;
 constexpr std::uint32_t kOutputs = 600;
 constexpr std::uint32_t kContext = 4096;
 constexpr float kNearTie         = 1.5F;
+constexpr float kPresencePenalty  = 1.5F;
+constexpr float kFrequencyPenalty = 0.0F;
+
+// A token's log-probability as greedy decoding ranks it after `output`: less the penalties its count there earns.
+float penalized(float logprob, infernix::TokenId token, const std::vector<infernix::TokenId>& output,
+                std::size_t length) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < length; ++i) { count += output[i] == token ? 1U : 0U; }
+    return logprob - (count > 0 ? kPresencePenalty : 0.0F) - kFrequencyPenalty * static_cast<float>(count);
+}
 
 constexpr const char* kVersionOne = R"(def merge_intervals(intervals):
     """Merge overlapping intervals and return them sorted by start."""
@@ -210,8 +225,10 @@ Arm run(const infernix::EngineOptions& options) {
     for (const Tokens& tokens : arm.prompts) {
         infernix::RequestOptions request;
         request.execution.requested_output_tokens = kOutputs;
-        request.execution.sampling.temperature    = 0.0F;
-        request.execution.allow_prefix_reuse      = false;
+        request.execution.sampling.temperature       = 0.0F;
+        request.execution.sampling.presence_penalty  = kPresencePenalty;
+        request.execution.sampling.frequency_penalty = kFrequencyPenalty;
+        request.execution.allow_prefix_reuse         = false;
         request.stop.include_model_defaults       = false;
         handles.push_back(engine.submit(engine.prepare_tokens(tokens), request));
     }
@@ -280,11 +297,15 @@ INFERNIX_REAL_TEST_REPEATABLE(ngram_tree) {
             sequence.push_back(a[at]);
             Tokens other = sequence;
             other.back() = b[at];
-            const float tree_logprob  = scorer().score_tokens(sequence, first, {.top_k = 1}).logprobs.back();
-            const float chain_logprob = scorer().score_tokens(other, first, {.top_k = 1}).logprobs.back();
+            const float tree_raw  = scorer().score_tokens(sequence, first, {.top_k = 1}).logprobs.back();
+            const float chain_raw = scorer().score_tokens(other, first, {.top_k = 1}).logprobs.back();
+            const float tree_logprob  = penalized(tree_raw, a[at], a, at);
+            const float chain_logprob = penalized(chain_raw, b[at], a, at);
             failures += check(std::abs(tree_logprob - chain_logprob) <= kNearTie,
-                              where + ": first difference at " + std::to_string(at) + " is a near-tie (tree token log p " +
-                                  std::to_string(tree_logprob) + ", chain token " + std::to_string(chain_logprob) + ")");
+                              where + ": first difference at " + std::to_string(at) +
+                                  " is a near-tie (penalized log p: tree token " + std::to_string(tree_logprob) +
+                                  ", chain token " + std::to_string(chain_logprob) + "; raw " +
+                                  std::to_string(tree_raw) + ", " + std::to_string(chain_raw) + ")");
         }
         std::printf(failures == 0 ? "ngram tree real test passed\n" : "ngram tree real test: %d failure(s)\n", failures);
         return failures == 0 ? 0 : 1;

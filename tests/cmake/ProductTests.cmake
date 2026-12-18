@@ -140,6 +140,13 @@ infernix_add_test(infernix_option_matrix_test CPU
   NEEDS_SOURCE_DIR
   LIBRARIES infernix_serve infernix_engine infernix_core)
 
+# A Windows executable built with infernix_utf8_manifest gets its narrow arguments as UTF-8 (RX-740).
+if(WIN32)
+  infernix_add_test(infernix_utf8_argv_test CPU
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_utf8_argv.cpp")
+  infernix_utf8_manifest(infernix_utf8_argv_test)
+endif()
+
 infernix_add_test(infernix_request_log_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
