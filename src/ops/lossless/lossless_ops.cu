@@ -1,4 +1,6 @@
 #include "infernix/ops/lossless_ops.h"
+#include "infernix/ops/layer_norm.h"
+#include "infernix/ops/wide_residual.h"
 
 #include "core/device.h"
 #include "ops/lossless/cr_math.cuh"
@@ -33,6 +35,50 @@ __device__ __forceinline__ float bf16_bits_float(std::uint16_t bits) {
 }
 
 __device__ __forceinline__ std::uint16_t bf16_bits_rn(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
+
+// Mistral 5 indexer. Exact signed sum at unit 2^-150. Divide the
+// magnitude with 64 extra fractional bits, carrying the remainder
+// into the sticky bit (including at the subnormal rounding boundary).
+__device__ float index_mean(lossless::F32Sum& sum, int width) {
+    sum.acc.warp_sum();
+    const bool nan = __any_sync(0xffffffffU, sum.nan);
+    const bool pos = __any_sync(0xffffffffU, sum.pos_inf);
+    const bool neg = __any_sync(0xffffffffU, sum.neg_inf);
+    if (nan || (pos && neg)) { return NAN; }
+    if (pos || neg) { return neg ? -INFINITY : INFINITY; }
+    constexpr int words = lossless::kF32SumWords;
+    std::uint32_t total[words], mag[words + 2] = {};
+    const bool negative = sum.acc.finish(total);
+#pragma unroll
+    for (int i = 0; i < words; ++i) { mag[i + 2] = total[i]; }
+    const bool sticky = lossless::divide_small(mag, static_cast<std::uint32_t>(width));
+    return __uint_as_float(round_magnitude(mag, -150 - 64, negative, false, sticky));
+}
+
+__global__ void index_layer_norm_kernel(const std::uint16_t* x, const std::uint16_t* weight,
+                                        const std::uint16_t* bias, std::uint16_t* out,
+                                        int width, int pitch, int rows) {
+    const auto row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    if (row >= static_cast<std::size_t>(rows)) { return; }
+    const int lane = threadIdx.x & 31;
+    x += row * pitch;
+    out += row * width;
+    lossless::F32Sum sum;
+    sum.clear();
+    for (int i = lane; i < width; i += 32) { sum.add(bf16_bits_float(x[i])); }
+    const float mean = index_mean(sum, width);
+    sum.clear();
+    for (int i = lane; i < width; i += 32) {
+        const float d = __fsub_rn(bf16_bits_float(x[i]), mean);
+        sum.add(__fmul_rn(d, d));
+    }
+    const float r = lossless::cr_rsqrt(__fadd_rn(index_mean(sum, width), 1e-6F));
+    for (int i = lane; i < width; i += 32) {
+        const float d = __fsub_rn(bf16_bits_float(x[i]), mean);
+        const float v = __fmul_rn(__fmul_rn(d, r), bf16_bits_float(weight[i]));
+        out[i] = bf16_bits_rn(__fadd_rn(v, bf16_bits_float(bias[i])));
+    }
+}
 
 // --------------------------------------------------------------------------------- RMS rows
 
@@ -82,6 +128,86 @@ __device__ bool row_non_finite(const std::uint16_t* row, int width, int lane, bo
 
 __device__ __forceinline__ float weight_at(const void* w, bool fp32, int i) {
     return fp32 ? static_cast<const float*>(w)[i] : bf16_bits_float(static_cast<const std::uint16_t*>(w)[i]);
+}
+
+// Mistral 5. A thread owns the three stream words of a feature.
+// Both reads see the same post-write stream. Their outputs hold the
+// correctly rounded mixer rows until the following normalization.
+constexpr int kWideWidth = 3072;
+
+struct ExactRead {
+    std::uint16_t mix[3];
+    const std::uint16_t* weight;
+    std::uint16_t* output;
+};
+
+__device__ void mix_exact(ExactRead read, const std::uint16_t (&features)[3], std::size_t i) {
+    lossless::ProductSum sum;
+    sum.clear();
+#pragma unroll
+    for (int s = 0; s < 3; ++s) { sum.add(bf16_bits_float(features[s]), bf16_bits_float(read.mix[s])); }
+    read.output[i] = static_cast<std::uint16_t>(sum.rounded(true));
+}
+
+__global__ void wide_mix_kernel(std::uint16_t* streams, const std::uint16_t* embedding, WideResidualWrite write,
+                                const std::uint16_t* update, const std::uint16_t* extra, ExactRead a, ExactRead b) {
+    const std::size_t row = blockIdx.x;
+    for (int d = threadIdx.x; d < kWideWidth; d += blockDim.x) {
+        const auto i = row * kWideWidth + d;
+        float u = update ? bf16_bits_float(update[i]) : 0.0F;
+        if (extra) { u = bf16_bits_float(bf16_bits_rn(__fadd_rn(u, bf16_bits_float(extra[i])))); }
+        std::uint16_t features[3];
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            auto& x = streams[(row * 3 + s) * kWideWidth + d];
+            if (embedding) {
+                x = embedding[i];
+            } else if (update) {
+                const auto retained = __hmul_rn(__ushort_as_bfloat16(x), __ushort_as_bfloat16(write.retention[s]));
+                x = bf16_bits_rn(__fmaf_rn(u, bf16_bits_float(write.scale[s]), __bfloat162float(retained)));
+            }
+            features[s] = x;
+        }
+        mix_exact(a, features, i);
+        if (b.output) { mix_exact(b, features, i); }
+    }
+}
+
+__global__ void wide_norm_kernel(ExactRead a, ExactRead b, int rows) {
+    const auto row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    if (row >= static_cast<std::size_t>(rows)) { return; }
+    const auto read = blockIdx.y ? b : a;
+    auto* x = read.output + row * kWideWidth;
+    const int lane = threadIdx.x & 31;
+    const float m = row_mean_square(x, kWideWidth, lane);
+    const float inv = lossless::cr_rsqrt(__fadd_rn(m, 1e-5F));
+    for (int d = lane; d < kWideWidth; d += 32) {
+        const auto normalized = bf16_bits_rn(__fmul_rn(bf16_bits_float(x[d]), inv));
+        x[d] = __bfloat16_as_ushort(__hmul_rn(__ushort_as_bfloat16(normalized),
+                                             __ushort_as_bfloat16(read.weight[d])));
+    }
+}
+
+void exact_wide(const Tensor& streams, const Tensor* embedding, WideResidualWrite write, const Tensor* update,
+                const Tensor* extra, const WideResidualRead& first, const WideResidualRead* second, cudaStream_t stream) {
+    const int rows = streams.ne[1];
+    const auto checked = [](const Tensor& t, int width, int count) {
+        require(t.data && contiguous(t, DType::BF16) && t.ne[0] == width && t.ne[1] == count &&
+                    count > 0 && t.ne[2] == 1 && t.ne[3] == 1, "invalid wide residual operand");
+        return static_cast<std::uint16_t*>(t.data);
+    };
+    const auto read = [&](const WideResidualRead& r) {
+        return ExactRead{{r.mix[0], r.mix[1], r.mix[2]}, checked(r.weight, kWideWidth, 1),
+                         checked(r.output, kWideWidth, rows)};
+    };
+    const auto a = read(first), b = second ? read(*second) : ExactRead{};
+    auto* x = checked(streams, kWideWidth * 3, rows);
+    const auto input = [&](const Tensor* t) { return t ? checked(*t, kWideWidth, rows) : nullptr; };
+    wide_mix_kernel<<<rows, 256, 0, stream>>>(x, input(embedding), write, input(update), input(extra), a, b);
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid((static_cast<unsigned>(rows) + 3) / 4, second ? 2 : 1);
+    wide_norm_kernel<<<grid, 128, 0, stream>>>(a, b, rows);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // One warp per row.
@@ -312,6 +438,41 @@ __global__ void conv_state_kernel(const std::uint16_t* x, std::uint16_t* states,
 int blocks_for(std::size_t n, int threads) { return static_cast<int>((n + threads - 1) / threads); }
 
 } // namespace
+
+void lossless_wide_residual_expand(const Tensor& embedding, Tensor& streams, const WideResidualRead& first,
+                                   const WideResidualRead* second, cudaStream_t stream) {
+    exact_wide(streams, &embedding, {}, nullptr, nullptr, first, second, stream);
+}
+
+void lossless_wide_residual_read(const Tensor& streams, const WideResidualRead& first,
+                                 const WideResidualRead* second, cudaStream_t stream) {
+    exact_wide(streams, nullptr, {}, nullptr, nullptr, first, second, stream);
+}
+
+void lossless_wide_residual_boundary(Tensor& streams, const WideResidualWrite& write, const Tensor& update,
+                                     const Tensor* extra, const WideResidualRead& first,
+                                     const WideResidualRead* second, cudaStream_t stream) {
+    exact_wide(streams, nullptr, write, &update, extra, first, second, stream);
+}
+
+void lossless_index_layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias,
+                               Tensor& out, cudaStream_t stream) {
+    const int width = x.ne[0], rows = x.ne[1];
+    const auto vector = [width](const Tensor& v) {
+        return v.data && contiguous(v, DType::BF16) && v.ne[0] == width && v.numel() == width;
+    };
+    require(x.data && x.dtype == DType::BF16 && (width == 128 || width == 3072) &&
+                rows > 0 && x.ne[2] == 1 && x.ne[3] == 1 && x.nb[0] == 2 &&
+                (x.nb[1] == width * 2 || (width == 128 && x.nb[1] == 132 * 2)) &&
+                vector(weight) && vector(bias) && out.data && contiguous(out, DType::BF16) &&
+                out.ne[0] == width && out.ne[1] == rows && out.ne[2] == 1 && out.ne[3] == 1,
+            "index layer norm needs BF16 query or key rows and matching affine parameters");
+    index_layer_norm_kernel<<<blocks_for(static_cast<std::size_t>(rows) * 32, 128), 128, 0, stream>>>(
+        static_cast<const std::uint16_t*>(x.data), static_cast<const std::uint16_t*>(weight.data),
+        static_cast<const std::uint16_t*>(bias.data), static_cast<std::uint16_t*>(out.data),
+        width, static_cast<int>(x.nb[1] / 2), rows);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void lossless_rmsnorm_grouped(const Tensor& x, const Tensor& weight, int groups, float eps, Tensor& out,
                               cudaStream_t stream) {

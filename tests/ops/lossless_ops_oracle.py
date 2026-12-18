@@ -24,7 +24,7 @@ import lossless_cr_oracle as cr  # noqa: E402
  QSA_POOL, QSA_SELECT, ATTENTION_SELECT, ROUTER_BF16, MOE_COMBINE_ENTRIES, CONV_SLOTS, DELTA_RULE_SLOTS, ATTENTION_PAGED,
  PLE_CONV_SLOTS, QSA_CACHE, QSA_SELECT_POSITIONS, ATTENTION_PAGED_SELECT, QUANTIZE_NVFP4, QUANTIZE_NVFP4_SCALED,
  QUANTIZE_FP8_TOKEN, ROUND_FP16, QUANTIZE_FP8_STATIC, CODEC_ATTENTION, GDP_GATES, GDP_SLOTS,
- RMSNORM_GATE_FIRST) = range(41)
+ RMSNORM_GATE_FIRST, INDEX_LAYER_NORM, WIDE_RESIDUAL) = range(43)
 
 
 def bf16_value(bits: int) -> Fraction:
@@ -757,8 +757,109 @@ def rmsnorm_gate_first_rows(xs, zs, ws, eps, period):
     return out
 
 
+def index_layer_norm_rows(xs, ws, bias, pitch):
+    """The two exact means and the individual FP32 operations of §9.11."""
+    width = len(ws)
+    eps = f32_value(f32_bits(1e-6))
+    out = []
+    for start in range(0, len(xs), pitch):
+        row = [bf16_value(b) for b in xs[start:start + width]]
+        mean = f32_of(sum(row) / width)
+        delta = [f32_of(x - mean) for x in row]
+        var = f32_of(sum(f32_of(d * d) for d in delta) / width)
+        inv = cr32(cr.RSQRT, f32_of(var + eps))
+        for d, x, w, b in zip(delta, xs[start:start + width], ws, bias, strict=True):
+            # Fractions lose -0. For equal nonzero x and mean the
+            # subtraction gives +0, and only -0 plus -0 gives -0.
+            negative = d < 0 or (x == 0x8000 and mean == 0)
+            v = f32_of(f32_of(d * inv) * bf16_value(w))
+            negative_product = negative != bool(w >> 15)
+            bits = signed_round(v + bf16_value(b), 24, v == 0 and negative_product and b == 0x8000)
+            out.append(signed_round(f32_value(bits), 8, bool(bits >> 31)))
+    return out
+
+
+def index_norm_cases():
+    rng = random.Random(517)
+    for width, pitch, count in ((128, 128, 1), (128, 132, 9), (3072, 3072, 3)):
+        weights = [random_bf16(rng, 3) for _ in range(width)]
+        bias = [random_bf16(rng, 2) for _ in range(width)]
+        weights[:2] = [0xbf80, 0x3f80]
+        bias[:2] = [0x8000, 0x8000]
+        weights[2], bias[2] = 0x3f81, 0xbf81
+        xs = []
+        for i in range(count):
+            if i == 1:
+                row = [0xc580] * width  # constant row, test both zero signs after affine
+            elif i == 2:
+                row = [0xc580] * (width - 1) + [0xc581]  # cancellation in E[x²] - E[x]²
+            elif i == 3:
+                row = [0x5900, 0x3f80, 0xd900, 0x3f80] * (width // 4)
+            elif i == 4:
+                row = [0x3f80, 0xbf80] * (width // 2)  # affine FMA changes column 2
+            else:
+                row = [random_bf16(rng, 6) for _ in range(width)]
+            xs.extend(row + [0x7fc0] * (pitch - width))  # poison the four routing rows
+        yield (INDEX_LAYER_NORM, [width, pitch, count], [xs, weights, bias],
+               index_layer_norm_rows(xs, weights, bias, pitch))
+
+
+def wide_residual_cases():
+    # Repeat a small exact pattern across the width, with a distinct
+    # pattern in each row. No dependence on a floating-point reduction.
+    rng = random.Random(901)
+    period = 64
+    copies = 3072 // period
+    bits = lambda x: f32_bits(x) >> 16
+    values = lambda n: [bits(rng.uniform(-4, 4)) for _ in range(n)]
+    coeffs = list(map(bits, [0.875, 0.9375, 0.99609375, 0.75, 1.34375, 1.5,
+                            0.5, 0.5, 0.5, 0.75, 0.25, 0.5]))
+    c = list(map(bf16_value, coeffs))
+    weights = [values(period), values(period)]
+    eps = f32_value(f32_bits(1e-5))
+    for action in range(4):
+        rows = 1 if action == 1 else 5
+        initial, update, extra, stored = [], [], [], []
+        reads = [[], []]
+        for row in range(rows):
+            x = [values(period) for _ in range(3)]
+            u, v = values(period), values(period)
+            # FP32 sequential mixing loses the middle term. The second
+            # feature exercises addcmul's double rounding.
+            x[0][0], x[1][0], x[2][0] = map(bits, [2**50, 1, -(2**50)])
+            x[1][1], u[1], v[1] = map(bits, [2**-40, 0.875, 0])
+            update.extend(u * copies)
+            extra.extend(v * copies)
+            for s in range(3):
+                initial.extend(x[s] * copies)
+                if action == 0:
+                    x[s] = list(u)
+                elif action >= 2:
+                    for i, b in enumerate(x[s]):
+                        branch = bf16_value(u[i])
+                        if action == 3:
+                            branch = bf16_of(branch + bf16_value(v[i]))
+                        retained = bf16_of(c[s] * bf16_value(b))
+                        x[s][i] = round_fraction(f32_of(retained + c[3 + s] * branch), 8)
+                stored.extend(x[s] * copies)
+            for j, gain in enumerate(weights):
+                mixed = [round_fraction(sum(c[6 + 3*j + s] * bf16_value(x[s][i]) for s in range(3)), 8)
+                         for i in range(period)]
+                mean = f32_of(sum(bf16_value(b)**2 for b in mixed) / period)
+                inv = cr32(cr.RSQRT, f32_of(mean + eps))
+                for b, w in zip(mixed, gain, strict=True):
+                    n = signed_round(f32_of(bf16_value(b) * inv), 8, bool(b >> 15))
+                    reads[j].append(signed_round(bf16_value(n) * bf16_value(w), 8, bool((n ^ w) >> 15)))
+                reads[j].extend(reads[j][-period:] * (copies - 1))
+        data = [initial, update, extra, weights[0] * copies, weights[1] * copies, coeffs]
+        for n in (1, 2):
+            yield WIDE_RESIDUAL, [rows, action, n], data, stored + reads[0] + (reads[1] if n == 2 else [])
+
+
 def mistral5_cases(rng: random.Random):
-    """Mistral 5's Gated DeltaProduct operations (docs/maintainer/mistral5_nano-design.md §9.11)."""
+    """Mistral 5 Gated DeltaProduct and indexer operations (§9.11)."""
+    yield from index_norm_cases()
+    yield from wide_residual_cases()
     # Gates: 24 heads over 9 columns of the [96, T] gating rows (decay rows over a wide range: strong and weak decay).
     heads, cols = 24, 9
     rows = []

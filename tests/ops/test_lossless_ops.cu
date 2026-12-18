@@ -6,6 +6,8 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "infernix/ops/lossless_ops.h"
+#include "infernix/ops/layer_norm.h"
+#include "infernix/ops/wide_residual.h"
 #include "infernix/ops/lossless_quantize.h"
 
 #include <cstdint>
@@ -62,7 +64,7 @@ const char* kNames[] = {"rmsnorm",       "rmsnorm_gated", "add",          "silu_
                          "ple_conv_slots", "qsa_cache", "qsa_select_positions", "attention_paged_select",
                          "quantize_nvfp4", "quantize_nvfp4_scaled", "quantize_fp8_token", "round_fp16",
                          "quantize_fp8_static", "codec_attention", "gdp_gates", "gdp_slots",
-                         "rmsnorm_gate_first"};
+                         "rmsnorm_gate_first", "index_layer_norm", "wide_residual"};
 
 // One codec plane of the oracle's rows (key j, KV head h at j Hkv + h; per row its code units and scale units,
 // each one u32) packed into lossless_codec_attention's page order: per row the code bytes (VQ2: 16-bit words)
@@ -767,6 +769,52 @@ INFERNIX_OP_TEST(lossless_ops) {
             ops::lossless_rmsnorm_gate_first(tx, tz, tw, 1e-5F, tout, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
             got = download16(out, static_cast<std::size_t>(64) * rows);
+            break;
+        }
+        case 41: {
+            const int width = static_cast<int>(dims[0]), pitch = static_cast<int>(dims[1]);
+            const int rows = static_cast<int>(dims[2]);
+            DeviceBuffer x = upload16(inputs[0]), w = upload16(inputs[1]), b = upload16(inputs[2]);
+            DeviceBuffer out(static_cast<std::size_t>(width) * rows * 2);
+            Tensor packed(x.p, DType::BF16, {pitch, rows});
+            Tensor tw(w.p, DType::BF16, {width}), tb(b.p, DType::BF16, {width});
+            Tensor tout(out.p, DType::BF16, {width, rows});
+            ops::lossless_index_layer_norm(packed.slice(0, 0, width), tw, tb, tout, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(width) * rows);
+            break;
+        }
+        case 42: {
+            constexpr int h = 3072;
+            const int rows = static_cast<int>(dims[0]), action = static_cast<int>(dims[1]);
+            const auto count = static_cast<std::size_t>(rows) * h;
+            DeviceBuffer x = upload16(inputs[0]), u = upload16(inputs[1]), v = upload16(inputs[2]);
+            DeviceBuffer w = upload16(inputs[3]), z = upload16(inputs[4]), a(count * 2), b(count * 2);
+            Tensor streams(x.p, DType::BF16, {3 * h, rows});
+            Tensor update(u.p, DType::BF16, {h, rows}), extra(v.p, DType::BF16, {h, rows});
+            ops::WideResidualWrite write{};
+            ops::WideResidualRead first{{}, Tensor(w.p, DType::BF16, {h}), Tensor(a.p, DType::BF16, {h, rows})};
+            ops::WideResidualRead second{{}, Tensor(z.p, DType::BF16, {h}), Tensor(b.p, DType::BF16, {h, rows})};
+            for (int s = 0; s < 3; ++s) {
+                write.retention[s] = static_cast<std::uint16_t>(inputs[5][s]);
+                write.scale[s] = static_cast<std::uint16_t>(inputs[5][3 + s]);
+                first.mix[s] = static_cast<std::uint16_t>(inputs[5][6 + s]);
+                second.mix[s] = static_cast<std::uint16_t>(inputs[5][9 + s]);
+            }
+            const auto* pair = dims[2] == 2 ? &second : nullptr;
+            if (action == 0) { ops::lossless_wide_residual_expand(update, streams, first, pair, nullptr); }
+            else if (action == 1) { ops::lossless_wide_residual_read(streams, first, pair, nullptr); }
+            else {
+                ops::lossless_wide_residual_boundary(streams, write, update, action == 3 ? &extra : nullptr,
+                                                     first, pair, nullptr);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(x, count * 3);
+            for (const auto* result : {&a, &b}) {
+                const auto values = download16(*result, count);
+                got.insert(got.end(), values.begin(), values.end());
+                if (!pair) { break; }
+            }
             break;
         }
         default: std::cerr << "FAIL unknown op " << op << "\n"; return 1;
