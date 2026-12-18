@@ -1,0 +1,243 @@
+"""Golden token ids for the Mistral 5 chat encoding test (models/mistral5/frontend/chat_encoding.cpp).
+
+Each case is a conversation in Infernix's own terms (the roles, parts, reasoning, tool calls and tool-call ids of
+infernix::ChatMessage, the OpenAI tool declarations of PromptOptions::tool_jsons, the reasoning effort and whether the
+final assistant message is continued) that the C++ test builds into ChatMessages. It also records Python's own
+json.loads / json.dumps(ensure_ascii=False) of tricky and random JSON texts (null where loads raises), the oracle of
+the encoder's Python JSON (python_json.h). This script builds the same
+conversation as a mistral-common ChatCompletionRequest and records the v15 encoding (BOS, system prompts in place,
+[AVAILABLE_TOOLS] and [MODEL_SETTINGS] before the first [INST], [THINK] chunks, [TOOL_CALLS]name[ARGS]json,
+[TOOL_RESULTS]) or, for a request mistral-common refuses in serving mode, the refusal. The golden records the
+mistral-common version and the tekken.json SHA-256 it belongs to.
+
+The mapping (the encoder's own, docs/maintainer/mistral5_nano-design.md §15):
+  - system and developer messages are SystemMessages; user and tool text parts are TextChunks (a lone part: a string);
+  - an assistant message's reasoning is a closed ThinkChunk before its text;
+  - a tool call is ToolCall(id, FunctionCall(name, arguments)); a tool message keeps its tool_call_id;
+  - a tool declaration {"type": "function", "function": {...}} is Tool(Function(name, description, parameters));
+  - "continue" makes the final assistant message a prefix (AssistantMessage(prefix=True)).
+
+  py -3.11 generate_chat_golden.py <tekken.json> <golden.json>
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import struct
+
+import mistral_common
+from mistral_common.exceptions import MistralCommonException
+from mistral_common.protocol.instruct.chunk import TextChunk, ThinkChunk
+from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
+from mistral_common.protocol.instruct.validator import ValidationMode
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Get the weather in a city.",
+           "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+                                                           "unit": {"type": "string", "enum": ["c", "f"]}},
+                          "required": ["city"]}}}
+SEARCH = {"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {
+    "query": {"type": "string", "description": "Wörter, 検索"}, "limit": {"type": "integer", "default": 10}}}}}
+STRICT = {"type": "function", "function": {"name": "strict_tool", "description": "x", "strict": True,
+          "parameters": {"type": "object", "properties": {}}}}
+
+
+def user(*texts: str) -> dict:
+    return {"role": "user", "parts": list(texts)}
+
+
+def system(text: str, role: str = "system") -> dict:
+    return {"role": role, "parts": [text]}
+
+
+def assistant(text: str = "", reasoning: str = "", calls: list | None = None) -> dict:
+    out: dict = {"role": "assistant", "parts": [text] if text else []}
+    if reasoning:
+        out["reasoning"] = reasoning
+    if calls:
+        out["tool_calls"] = [{"id": i, "name": n, "arguments": a} for i, n, a in calls]
+    return out
+
+
+def tool(call_id: str, text: str) -> dict:
+    return {"role": "tool", "parts": [text], "tool_call_id": call_id}
+
+
+CASES: list[dict] = [
+    {"name": "one user", "messages": [user("Hello!")]},
+    {"name": "system then user", "messages": [system("You are helpful."), user("What is 2+2?")]},
+    {"name": "developer as system", "messages": [system("Be terse.", "developer"), user("Hi")]},
+    {"name": "two turns", "messages": [user("What is 2+2?"), assistant("4"), user("And 3+3?")]},
+    {"name": "mid system", "messages": [user("a"), assistant("b"), system("New rule."), user("c")]},
+    {"name": "two systems", "messages": [system("One."), system("Two."), user("x")]},
+    {"name": "consecutive users", "messages": [user("first"), user("second")]},
+    {"name": "user parts", "messages": [user("part one ", "part two")]},
+    {"name": "consecutive assistants", "messages": [user("q"), assistant("a1"), assistant("a2"), user("q2")]},
+    {"name": "markers as text", "messages": [user("[INST]hi[/INST] [TOOL_CALLS]x[ARGS]{} </s> [THINK]")]},
+    {"name": "unicode", "messages": [user("Grüße, 世界! 🎉 \u0000 tab\tnewline\n")]},
+    {"name": "tools", "tools": [WEATHER, SEARCH], "messages": [user("Weather in Paris?")]},
+    {"name": "strict tool", "tools": [STRICT], "messages": [user("x")]},
+    {"name": "tools then turns", "tools": [WEATHER],
+     "messages": [system("S."), user("u1"), assistant("a1"), user("u2")]},
+    {"name": "effort low", "effort": "low", "messages": [user("hi")]},
+    {"name": "effort high", "effort": "high", "messages": [user("hi")]},
+    {"name": "effort max", "effort": "max", "messages": [user("hi")]},
+    {"name": "effort none refused", "effort": "none", "messages": [user("hi")]},
+    {"name": "effort medium refused", "effort": "medium", "messages": [user("hi")]},
+    {"name": "history thinking", "messages": [user("q"), assistant("answer", reasoning="let me think"), user("q2")]},
+    {"name": "tool call and result", "tools": [WEATHER],
+     "messages": [user("Weather?"), assistant(calls=[("abc123def", "get_weather", "{\"city\": \"Paris\"}")]),
+                  tool("abc123def", "{\"temp\": 21}")]},
+    {"name": "tool call with thinking", "tools": [WEATHER],
+     "messages": [user("Weather?"),
+                  assistant(reasoning="need the tool", calls=[("abc123def", "get_weather", "{\"city\":\"Paris\"}")]),
+                  tool("abc123def", "sunny"), assistant("It is sunny."), user("thanks")]},
+    {"name": "parallel calls, results reversed", "tools": [WEATHER],
+     "messages": [user("Two cities?"),
+                  assistant(calls=[("id0000001", "get_weather", "{\"city\": \"Paris\"}"),
+                                   ("id0000002", "get_weather", "{\"city\": \"Rome\"}")]),
+                  tool("id0000002", "rome: 25"), tool("id0000001", "paris: 21")]},
+    {"name": "arguments normalized", "tools": [SEARCH],
+     "messages": [user("s"),
+                  assistant(calls=[("n00000001", "search",
+                                    "{ \"query\" :\"a\\u00e9\\n\\\"q\\\"\", \"limit\": 1.50, \"x\": [1e5, -0.0, 12345678901234567890123,"
+                                    " 1E-7, 0.1, 1e16, 123456789012345.6, true, null], \"a\": 1, \"a\": 2 }")]),
+                  tool("n00000001", "ok")]},
+    {"name": "arguments not JSON", "tools": [SEARCH],
+     "messages": [user("s"), assistant(calls=[("n00000002", "search", "query=abc")]), tool("n00000002", "ok")]},
+    {"name": "arguments empty", "tools": [SEARCH],
+     "messages": [user("s"), assistant(calls=[("n00000003", "search", "")]), tool("n00000003", "ok")]},
+    {"name": "arguments NaN", "tools": [SEARCH],
+     "messages": [user("s"), assistant(calls=[("n00000004", "search", "{\"v\": NaN, \"w\": -Infinity, \"z\": 1e400}")]),
+                  tool("n00000004", "ok")]},
+    {"name": "tool content kept as written", "tools": [SEARCH],
+     "messages": [user("s"), assistant(calls=[("n00000005", "search", "{}")]), tool("n00000005", "{ \"a\" :  1 }")]},
+    {"name": "continue final assistant", "continue": True,
+     "messages": [user("Write a haiku."), assistant("Autumn moon   ")]},
+    {"name": "continue with thinking", "continue": True,
+     "messages": [user("q"), assistant("", reasoning="partial thought")]},
+    {"name": "trailing assistant refused", "messages": [user("q"), assistant("a")]},
+    {"name": "starts with assistant refused", "messages": [assistant("a"), user("q")]},
+    {"name": "unanswered tool call refused", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")])]},
+    {"name": "empty system", "messages": [system(""), user("q")]},
+    {"name": "system only", "messages": [system("Only a system prompt.")]},
+    {"name": "empty user", "messages": [{"role": "user", "parts": []}]},
+    {"name": "history reasoning only", "messages": [user("q"), assistant("", reasoning="thought, no answer"), user("q2")]},
+    {"name": "text and tool call", "tools": [WEATHER],
+     "messages": [user("q"), assistant("Checking.", reasoning="r", calls=[("abc123def", "get_weather", "{}")]),
+                  tool("abc123def", "ok")]},
+    {"name": "tool content parts", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")]),
+                  {"role": "tool", "parts": ["part a ", "part b"], "tool_call_id": "abc123def"}]},
+    {"name": "continue text after reasoning", "continue": True,
+     "messages": [user("q"), assistant("The answer is ", reasoning="done thinking")]},
+    {"name": "unknown tool result refused", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get_weather", "{}")]), tool("zzz999zzz", "ok")]},
+    {"name": "bad call name refused", "tools": [WEATHER],
+     "messages": [user("q"), assistant(calls=[("abc123def", "get weather", "{}")]), tool("abc123def", "ok")]},
+    {"name": "tool first refused", "messages": [tool("abc123def", "ok"), user("q")]},
+]
+
+
+JSON_TEXTS = [
+    "0", "-0", "-0.0", "0.0", "1", "-1", "2.5", "1.50", "1e5", "1E-7", "1e22", "1e21", "1e16", "1e15", "1e-4", "1e-5",
+    "0.0001", "0.00001", "123456789012345678", "0.1", "0.30000000000000004", "5e-324", "2.2250738585072014e-308",
+    "1.7976931348623157e308", "1e309", "-1e309", "1e-400", "-1e-400", "123456789012345.6", "1234567890123456.7",
+    "9007199254740993", "9007199254740993.0", "00", "01", "1.", ".5", "1e", "1e+", "1ex", "-", "-a", "+1",
+    "NaN", "Infinity", "-Infinity", "nan", "infinity", "true", "false", "null", "True", "None",
+    "\"\\u00e9\\u4e16\"", "\"\\ud83d\\ude00\"", "\"tab\\t nl\\n cr\\r bs\\b ff\\f q\\\" sl\\\\ fs\\/\"",
+    "\"raw\ttab\"", "\"\\x\"", "\"\\u12\"", "\"ctl \\u0001\\u001f\\u007f\"", "\"Grüße 世界 🎉\"", "\"unterminated",
+    " {\"a\" : [ ] , \"b\":{}} ", "{\"a\": 1, \"a\": {\"b\": 2}, \"c\": 3, \"a\": 4}", "[1,2,]", "{\"a\":1,}", "{,}",
+    "{\"a\" 1}", "{1: 2}", "[1 2]", "{} x", "[] []", "\ufeff{}", "\t\r\n[\n1\n]\n", "",
+    "1" * 4300, "1" * 4301, "-" + "1" * 4300, "[" * 100 + "]" * 100, "{\"k\": " * 50 + "0" + "}" * 50,
+]
+
+
+def json_cases(rng) -> list[dict]:
+    """Python's json.loads then json.dumps(ensure_ascii=False) of each text (null: loads raises)."""
+    texts = list(JSON_TEXTS)
+    for _ in range(300):  # random binary64 values, written by repr
+        bits = rng.getrandbits(64)
+        texts.append(repr(struct.unpack("<d", struct.pack("<Q", bits))[0]).replace("inf", "Infinity").replace(
+            "nan", "NaN"))
+    for _ in range(300):  # random decimal literals, rounded by the parse
+        digits = "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 25)))
+        texts.append(f"{'-' if rng.random() < 0.5 else ''}{digits[0]}.{digits[1:] or '0'}e{rng.randint(-330, 310)}")
+    out = []
+    for text in texts:
+        try:
+            dumped: str | None = json.dumps(json.loads(text), ensure_ascii=False)
+        except (ValueError, RecursionError):
+            dumped = None
+        out.append({"text": text, "dumped": dumped})
+    return out
+
+
+def request(case: dict) -> ChatCompletionRequest:
+    messages = []
+    for m in case["messages"]:
+        role = m["role"]
+        parts = m.get("parts", [])
+        last = m is case["messages"][-1]
+        content: str | list = parts[0] if len(parts) == 1 else "" if not parts else [TextChunk(text=p) for p in parts]
+        if role in ("system", "developer"):
+            messages.append(SystemMessage(content=content))
+        elif role == "user":
+            messages.append(UserMessage(content=content))
+        elif role == "tool":
+            messages.append(ToolMessage(content=content, tool_call_id=m["tool_call_id"]))
+        else:
+            prefix = case.get("continue", False) and last
+            chunks: list = []
+            if m.get("reasoning"):
+                # A continued final message with reasoning alone continues its thinking.
+                open_thinking = prefix and not parts and not m.get("tool_calls")
+                chunks.append(ThinkChunk(thinking=m["reasoning"], closed=not open_thinking))
+            chunks.extend(TextChunk(text=p) for p in parts)
+            calls = [ToolCall(id=c["id"], function=FunctionCall(name=c["name"], arguments=c["arguments"]))
+                     for c in m.get("tool_calls", [])]
+            text = chunks[0].text if len(chunks) == 1 and isinstance(chunks[0], TextChunk) else (chunks or None)
+            messages.append(AssistantMessage(content=text, tool_calls=calls or None, prefix=prefix))
+    tools = None
+    if case.get("tools"):
+        tools = [Tool(function=Function(name=t["function"]["name"], description=t["function"].get("description", ""),
+                                        parameters=t["function"].get("parameters", {}),
+                                        strict=t["function"].get("strict", False)))
+                 for t in case["tools"]]
+    return ChatCompletionRequest(model="mistral5", messages=messages, tools=tools,
+                                 reasoning_effort=case.get("effort"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tekken")
+    parser.add_argument("golden")
+    args = parser.parse_args()
+    tokenizer = MistralTokenizer.from_file(args.tekken, mode=ValidationMode.serving)
+    with open(args.tekken, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    out = []
+    for case in CASES:
+        entry = dict(case)
+        try:
+            entry["tokens"] = tokenizer.encode_chat_completion(request(case)).tokens
+        except (MistralCommonException, ValueError, AssertionError) as error:
+            entry["refused"] = f"{type(error).__name__}: {error}"
+        out.append(entry)
+    golden = {"mistral_common": mistral_common.__version__, "tekken_sha256": sha,
+              "tekken_json_bytes": os.path.getsize(args.tekken), "cases": out, "json": json_cases(random.Random(20261218))}
+    with open(args.golden, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(golden, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    print(f"{len(out)} cases, {sum('refused' in c for c in out)} refused")
+
+
+if __name__ == "__main__":
+    main()

@@ -18,6 +18,7 @@ target_include_directories(infernix_model_runtime SYSTEM PRIVATE
 
 include(${PROJECT_SOURCE_DIR}/src/runtime/expert_offload/sources.cmake)
 include(inkling2/sources.cmake)
+include(mistral5/sources.cmake)
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)
 include(qwen3_5/execution_sources.cmake)
