@@ -403,13 +403,21 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
-**Status 2026-12-17:**
-- **Text component, converted and verified on the downloaded checkpoint (2026-12-17, before the O1 name fix; that test
-  artifact is deleted and the full conversion re-runs under the stored names)** (`python -m tools.convert --model
-  <checkpoint> --recipe mistral5_nano`, CPU, 5.5 min): 1,009 objects in 2 files, 58.0 GB; 457 Uses (104 MXFP8 with
-  their scale planes, 217 Q8, 136 as stored). The independent verifier (`python -m tools.convert.verify_mistral5`, its
-  own reader and inverse of every name, 3.7 min) finds every one of the 1,056 parameters bit for bit, all 28 banks'
-  codes and scale words exact, every scale plane exact and every Use as designed.
+**Status 2026-12-18:**
+- **Text, MTP and vision, converted and verified on the downloaded checkpoint** (`python -m tools.convert --model
+  <checkpoint> --recipe mistral5_nano --components text,mtp,vision --device cpu`, 49.6 min on a CPU shared with a
+  peer's builds, of which the 1,024 Q2 MTP expert matrices take most): 1,220 objects in 2 files, 62.4 GB. The
+  independent verifier (`python -m tools.convert.verify_mistral5`, its own reader and inverse of every name, 3.5 min)
+  finds, with no checkpoint tensor left unconverted:
+  - 1,346 tensors bit for bit (the 1,056 text parameters, the MTP's 14 BF16 tensors, the tower's 276);
+  - all 28 banks' codes and scale words exact;
+  - the 1,035 MTP drafting matrices each within its format's error of its own source (largest 0.0088 for Q8,
+    0.366 for Q2; none near-dead);
+  - every Use as designed: 104 MXFP8 with exact scale planes, 218 Q8 (the head's text and MTP Uses among them), 322
+    as stored, 1,037 A16-only MTP Uses.
+
+  An earlier text-only conversion (2026-12-17, 58.0 GB, 5.5 min on an idle CPU) predated the O1 name fix and is
+  deleted.
 - **MTP component** (`--components text,mtp`): the 25 dense tensors as stored, then the owner's starting drafting
   forms: 11 projections `q8_g32_fp16` (`grouped_absmax`), the router and the indexer's head weights BF16, and the 512
   experts `q2_g64_fp16` (`grouped_mse` over their exact MXFP4 values), +0.99 GB prepared. Converted and verified on a
