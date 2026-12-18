@@ -2009,6 +2009,12 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.7 Router and latent projections
 
+- **Claimed (2026-12-18, Codex)** — Correctly rounded FP32
+  sigmoid routing and exact top-ten weight denominator. Exact sum of
+  rounded products, BF16 cast, exact RMS reduction and BF16 gain for
+  the latent expert branch. Check biased ties, mixed magnitudes,
+  masking and activation boundaries against a rational/decimal oracle.
+
 - **Built (2026-12-18, Codex)** — `19527294e` claim, `9b3c22b21` Ops and
   `e232d91ef` load-form split and `540ec8e92` integration. `include/infernix/ops/latent_moe.h`,
   `src/ops/offloaded_sparse_moe/{cuda/latent.cu,sources.cmake}`,
@@ -2444,6 +2450,12 @@ the code before it the cases fail (an unregistered profile).
   against the existing FP64 model oracles and require identical full
   versus split state. Speculative lossless replay is separate.
 
+- **Claimed (2026-12-18, Codex)** — Compose the lossless text
+  trunk from exact stored weights through head logits, with separate
+  BF16 value pages, FP32 router projection, direct lossless expert
+  records and state. Check two-block R1-EB captures, public scoring
+  and generation and the option combinations before qualification.
+
 - **Built (2026-12-18, Codex)** — `37e8db185`, claim `99d779b4b`.
   `include/infernix/ops/layer_norm.h`, `src/ops/lossless/lossless_ops.cu`,
   `tests/ops/{test_lossless_ops.cu,lossless_ops_oracle.py}`. Exact affine indexer LayerNorm with
@@ -2723,6 +2735,13 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 11. Decode pipeline and prefill
+
+- **Claimed (2026-12-18, Codex)** — Compare plain and K1 TTFT at
+  chunks 128 and 4096 after the cache changes. Same Nano campaign,
+  cold and two warm roles separately, one load per case, C1, 16K
+  INT8 KV, default weights and no prefix reuse. Check exact prompt
+  counts and response validity. Report time to first delta and
+  terminal time, including any tradeoff.
 
 - **Built (2026-12-18, Codex)** — `00649295e`,
   `tests/models/mistral5/{test_prefill_real.cpp,tests.cmake}`.
@@ -3168,11 +3187,31 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Pair R1-EB with the Engine's
-  exact **weights** A16 path on the same two-block artifact to
-  separate activation quantization from other residual differences.
-  Verify that only the qscale tensors were removed in the fork's
-  exact source. This is a control, not a lossless qualification.
+- **Built (2026-12-18, Codex)** — `f1bb68a19` BF16 control harness,
+  claim `b27757758`. Files `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`,
+  `tools/mistral5/{upstream_check.py,reference/{build_slices.py,README.md}}`.
+  Use the existing served artifact with exact weights for R1-EB.
+  Hash the would-be scale-stripped tensor file from the original
+  payloads, checking the fork's digest without writing another copy.
+  - Windows CPU, Python 3.11.15. C++ built in the final successful
+    §9.5 window. The separate lossless integration follows this
+    diagnostic. Both before and after adding the lossless reader label
+    the first two commands passed, six tests. Wrong layout, weight
+    choice, a one-byte weight mutation and using an already stripped
+    source were caught. Four reduced CPU checkpoint cases passed
+    after the writer refactor, including tensor identity, complete
+    block renumbering and vocabulary limits.
+    ```powershell
+    $py='E:\Infernix\.local\venv311-cuda\Scripts\python.exe'
+    $env:OPENBLAS_NUM_THREADS='1'
+    & $py -B -m unittest discover -s tests/models/mistral5 -p test_r1_captures.py -v
+    & $py -m py_compile tools/mistral5/reference/build_slices.py tools/mistral5/upstream_check.py tests/models/mistral5/test_r1_captures.py
+    $env:CUDA_VISIBLE_DEVICES='-1'
+    $env:OMP_NUM_THREADS='1'
+    & $py -B -m pytest -q -p no:cacheprovider tests/convert/test_mistral5_convert.py -k test_reference_ --basetemp "$base\fixture-r1eb"
+    ```
+    CPU-only environment in its own process, fresh test directory.
+    GPU results and the model-quality decision remain open.
 
 - **Built (2026-12-18, Codex)** — `c82f9cf34`, registration `be0076926`,
   invariant sparse mixer `7abc3f114`, tests registered alongside §12.
