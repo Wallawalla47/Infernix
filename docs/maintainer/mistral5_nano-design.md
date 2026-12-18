@@ -3692,11 +3692,69 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
-- **Claimed (2026-12-18, Codex)** — Extend the target graph to
-  include the proposal chain. Pack all draft positions and slots with
-  the target page call. Retain the matched eager control. Compare
-  against the measured target-only graphs, checking exact IDs, live
-  prefix lengths and acceptance, including the first sparse decision.
+- **Built (2026-12-18, Codex)** — `b0eb7ab98`, claim `b3cc3012f`.
+  `src/models/mistral5/program/{program.h,score.cpp,generation.cpp,chain.cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `docs/cli.md`. Capture
+  proposals through target verification together. Append fixed-address
+  proposal slots and positions after the target entries, retaining
+  the C1 identity table only without prefix sharing. Batched carry
+  gather, route landing, sampling and commit remain outside the graph.
+  - Windows RTX 5090 sm_120a CUDA 13.4.92 MSVC Release. Same full
+    artifact and environment as `71821410a` below. Passed
+    `build_native_target.bat infernix_mistral5_chain_real_test infernix_mistral5_prefix_cache_real_test infernix_mistral5_prefill_real_test infernix-serve infernix infernix_bench`,
+    then each named test executable under `build-windows\tests\Release`
+    without arguments. C8 K1/K3/K7 had 9/5/4 eight-lane rounds,
+    99/149, 140/280 and 141/453 accepted, 7830/7803/422 frames,
+    40/0/242 MiB measured versus 64/0/256 reserved (K3 eager).
+    K7 up 24 MiB from target-only capture. Greedy and penalized
+    sampling matched plain, forced tokens fell back, nonfinite fault
+    caught and retry clean, cancellation and sibling isolation passed.
+    C2 K3 16/32 MiB. Prefix tests reused 2122/2314 tokens plain/MTP,
+    refused wrong weights, shrank and regrew RAM, restored 389 from
+    SSD with one promotion and zero failures, seeded hits 3905/3905
+    vs 0/3905 after invalidation. No source mutation.
+  - Eager→captured prefill, TTFT s / tok/s at cold 2047 then 4096
+    with expert reuse, K0 2.53618/807.53→2.49755/820.00 and
+    2.62108/1565.09→2.59729/1579.36, K1 2.49885/819.55→2.49472/820.92
+    and 2.63867/1555.14→2.64315/1552.25. Same frames, graph
+    bytes and hits as below. All compared logits and 31 continuation
+    IDs identical through sparse activation, K1 accepted 9/20 each.
+  - Repeated the `tools.bench.mistral5_drafting --compare-graphs`
+    command below changing only `graph-paired-1` to `graph-paired-2`.
+    Same 8 inputs × 2 passes × 4 depths × eager/graph. Passed all
+    IDs and finish reasons (128 responses), same-depth draft and
+    accept counts. Windows venv `python.exe -B -` using the module's
+    `compare` over both directories' `{eager-,}k{0,1,2,3}.json`,
+    same metrics as below. First summary attempt exhausted the
+    generator before min/max, corrected by materializing both rows.
+    Same graph frame counts as before, 2/4/6/8 MiB measured.
+
+  | K / pass | Mean TTFT ms eager→graph | Prefill tok/s eager→graph | Decode tok/s eager→graph | HTTP s eager→graph | Accepted |
+  | --- | --- | --- | --- | --- | --- |
+  | 0 first | 298.60→298.09 | 489.75→490.36 | 102.53→133.21 | 12.330→10.019 | – |
+  | 0 repeat | 282.53→282.76 | 517.58→517.30 | 106.64→138.36 | 11.809→9.649 | – |
+  | 1 first | 310.06→310.76 | 471.79→470.64 | 114.23→135.21 | 11.403→10.024 | 407/595 |
+  | 1 repeat | 289.74→289.15 | 504.92→505.60 | 124.75→150.53 | 10.485→9.137 | 407/595 |
+  | 2 first | 306.31→305.75 | 477.50→478.04 | 108.54→124.21 | 11.819→10.650 | 507/980 |
+  | 2 repeat | 282.74→284.37 | 517.28→514.43 | 120.15→139.80 | 10.740→9.563 | 507/980 |
+  | 3 first | 308.38→308.16 | 473.86→474.28 | 94.93→109.30 | 13.191→11.804 | 541/1351 |
+  | 3 repeat | 283.07→283.21 | 516.49→516.84 | 105.80→123.65 | 11.875→10.491 | 541/1351 |
+
+  Graphs beat eager on 64/64 decode and wall pairs (decode
+  1.073–1.390×). TTFT won 32/64, worst +1.71%, prefill 31/64,
+  worst −1.67%. Compared to the previous **target-only** graphs,
+  K1/K2/K3 aggregate decode 139.34→142.46, 127.71→131.55 and
+  112.57→116.03, all 48 pairs faster (+0.52–4.55%). HTTP seconds
+  19.426→19.161, 20.685→20.213 and 22.852→22.294. Wall wins
+  15/16, 16/16 and 15/16, losses up to 0.67%. TTFT and prefill
+  each won 19/48 (worst +1.43%, −1.38%). K0 control 135.52→135.73
+  and 19.664→19.668, 10/16 decode and 9/16 wall wins, worst
+  −0.65% and +2.18%. Separate runs, no causal claim for small shifts.
+  Against this build's K0, K1/K2/K3 won decode 11/5/4 and wall
+  10/5/5 of 16, worst decode losses 8.01/19.79/35.87%, wall
+  increases 7.78/16.31/36.44%. K1 won TTFT and prefill only 2/16,
+  worst +7.97% and −7.24%. Retain K1 in the measured auto profile.
+  No multi-user speed, long generation or quality extrapolation.
 
 - **Built (2026-12-18, Codex)** — `71821410a`, claim `568c0f3e9`.
   `src/models/mistral5/program/{program.h,transactions.h,score.cpp,lanes.cpp,generation.cpp,chain.cpp,state.h,state.cpp}`,
