@@ -1586,6 +1586,13 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.5 Per-token sparse indexer (D8)
 
+- **Claimed (2026-12-18, Codex)** — Use the eager host position
+  bound in generation, MTP and scoring to avoid dense index queries
+  through position 2,047. Retain every key write. Batch single-shard
+  selection beyond 16 columns without growing scratch. Check the
+  dense-to-sparse transition, graph fallback and full prompt widths
+  against the same input history and the existing exact selection oracle.
+
 - **Built (2026-12-18, Codex)** — WS2 paged FP8 scoring, shard selection and merge.
   Claim `4553d365f`, implementation `ddde72560`. Files `include/infernix/ops/qsa_index_select_fp8.h`,
   `src/ops/qsa/qsa_index_select_fp8.cu`, `src/ops/qsa/sources.cmake`,
@@ -2200,6 +2207,12 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.9 Dense projections, ReLU², head
 
+- **Claimed (2026-12-18, Codex)** — Route registered MXFP8 through
+  batched A16ColumnInvariant. Check exact single-column equality,
+  sampled FP64 accuracy, all eleven shapes, eager and graph execution.
+  Compare the §11 prefill sweep and phase timelines before and after
+  the two changes in §9.5 and §9.9, without changing defaults.
+
 - **Built (2026-12-18, Codex)** — `5204ec2e0` claim, `540ec8e92` implementation.
   `include/infernix/ops/clamped_relu2.h`, `src/ops/{CMakeLists.txt,clamped_relu2/}`,
   `src/models/mistral5/{load,execution}/ffn.{h,cpp}`,
@@ -2613,14 +2626,59 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
-- **Claimed (2026-12-18, Codex)** — Measure pp4096 at 128, 512,
-  1,024, 2,048 and 4,096 columns on the same 4,096-token context,
-  default load, INT8 KV, one lane, drafting off. One fresh load per
-  width, first repetition and both repeats shown separately. Use the
-  §2 Tekken file starting at offset zero (wrap after 3,000). Profile
-  the 512-column prefill and depth-one tg32 to locate the expensive
-  kernels before changing their schedules. Verify the selected width
-  against the same tokens and the reference checks before promotion.
+- **Built (2026-12-18, Codex)** — Claim `473123fb2`, measurements
+  on `7abc3f114` using §2's `infernix_bench` (schema 32, §12 MTP).
+  RTX 5090 sm_120a, Windows MSVC Release, CUDA 13.4.92, lock protocol.
+  Same §2 full artifact, default weights, INT8 KV, one lane, greedy
+  seed 1, fresh load per width, no warmup. Corpus starts at ID zero
+  in the file. The first sweep failed before load at all widths
+  because the benchmark rotates the file but requires a whole prompt.
+  Explicitly wrapped at 3,000 as planned, no workload change.
+  ```powershell
+  $base='E:\Infernix\.local\nemochonk\codex-score-1218'
+  $exe='.\build-windows\bench\Release\infernix_bench.exe'
+  $ids=(Get-Content -Raw "$base\r1-bench.ids").Trim() -split '\s+'
+  ($ids+$ids[0..1095]) -join ' ' | Set-Content -Encoding ascii "$base\r1-4096.ids"
+  $argsBench=@('--weights',$env:INFERNIX_TEST_MISTRAL5_FULL,'--weight-set','default','--kv-dtype','int8','--max-ctx','4096','-o','json')
+  # prefill-1 used r1-bench.ids, prefill-2 used r1-4096.ids
+  foreach ($w in 128,512,1024,2048,4096) {
+      & $exe @argsBench --corpus "$base\r1-4096.ids" --prefill-chunk $w --spec off -p 4096 -r 3 --warmup 0 --output-file "$base\prefill-2\pp$w.json"
+  }
+  $nsys='C:\Program Files\NVIDIA Corporation\Nsight Systems 2026.5.2\target-windows-x64\nsys.exe'
+  foreach ($name in 'pp','mtp') {
+      $params=if($name -eq 'pp'){@('-p','512','--spec','off','--prefill-chunk','512','--warmup','0')}else{@('-n','32','--spec','mtp','--draft-tokens','1','--prefill-chunk','128','--warmup','2')}
+      & $nsys profile --sample=none --trace=cuda,nvtx --capture-range=cudaProfilerApi --capture-range-end=stop --export=sqlite --output "$base\prefill-1\trace-$name" $exe @argsBench --corpus "$base\r1-bench.ids" @params -r 1 --profile-measured --output-file "$base\prefill-1\trace-$name.json"
+  }
+  ```
+  - Both profiles completed. CPU context switches disabled without
+    admin rights. Windows Python 3.11.15 `-B -`, SQLite read-only,
+    `SELECT start,end,streamId,s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName=s.id ORDER BY start`.
+    Interval unions on streams 13 and 14 show real overlap. For pp512
+    then tg32 with K1, respectively, kernel spans 2058.94/660.51 ms,
+    main 1015.96/189.08, expert 1689.36/493.34, simultaneous
+    737.36/91.40. Of 1463.78/431.36 ms staging misses,
+    664.01/76.18 overlapped main. MXFP8 45056/4400 calls,
+    854.78/85.11 ms. Attention plus merge 13.87/4.86 ms. Times
+    include profiling overhead. CUDA H2D copies 935854080/1504051200
+    bytes exclude mapped-host reads by the staging kernel.
+  - JSON `tests[0].reps`, 4096/prefill_seconds, full interval hits
+    over distinct routed experts per layer per chunk. Workspace peak
+    bytes from the same benchmark. All five retries passed.
+
+    | Chunk | Prompt tok/s in run order | Hits in run order / routed per run | Workspace | Frames |
+    |---:|---|---|---:|---:|
+    | 128 | 203.53, 402.14, 410.79 | 86746, 158827, 160627 / 182480 | 145465088 | 8204 |
+    | 512 | 274.40, 330.35, 395.74 | 5156, 22500, 38784 / 70966 | 246556416 | 8173 |
+    | 1024 | 360.89, 379.75, 398.22 | 782, 4912, 9392 / 41483 | 383879424 | 8132 |
+    | 2048 | 436.82, 444.93, 451.12 | 0, 831, 1951 / 23275 | 658525696 | 8049 |
+    | 4096 | 493.74, 496.04, 496.86 | 0, 0, 280 / 12332 | 1207818240 | 7884 |
+
+    4096 led each repetition, 2.43× cold, 1.23× median, 1.21×
+    last vs 128, while losing 320 frames. At 512 and 1024 repeats
+    lagged 128. Workspace and frame budgets varied with width. No
+    steady-state or concurrency conclusion. No mutation, speed-only
+    experiment. Keep the default pending full-model split equality,
+    quality, decode and end-to-end TTFT on the optimized route.
 
 - **Decode.** Every per-(B, T) shape is captured as a graph at startup (L22). Each chain is PDL. The expert stream runs
   the routed branch from the block input (D10). Miss service follows Flash-Next's multiplicity planner with its
