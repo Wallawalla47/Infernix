@@ -1,0 +1,318 @@
+#include "infernix/ops/qsa_index_select_fp8.h"
+
+#include "core/device.h"
+#include "core/pdl.cuh"
+#include "ops/common/fp_codec.cuh"
+#include "ops/common/score_id_order.cuh"
+#include "ops/common/warp.cuh"
+#include "ops/kernel/paged_kv_address.cuh"
+
+#include <cub/block/block_scan.cuh>
+
+#include <algorithm>
+#include <climits>
+#include <stdexcept>
+
+namespace infernix::ops {
+namespace {
+
+constexpr int kTop     = 2048;
+constexpr int kShard   = 8192;
+constexpr int kFan     = 16;
+constexpr int kGroup   = 16;
+constexpr int kThreads = 512;
+constexpr int kWarps   = kThreads / kWarpSize;
+constexpr int kMax     = 1 << 20;
+static_assert(kMax <= kShard * kFan * kFan);
+
+struct alignas(8) Winner {
+    unsigned score;
+    int id;
+};
+
+struct Tile {
+    const unsigned* scores;
+    int first;
+
+    __device__ Winner operator[](int i) const { return {scores[i], first + i}; }
+};
+
+struct Output {
+    Winner* intermediate;
+    int* final_ids;
+
+    __device__ void write(int rank, Winner w) const {
+        if (intermediate) {
+            intermediate[rank] = w;
+        } else {
+            final_ids[rank] = w.id;
+        }
+    }
+};
+
+struct Search {
+    using Scan = cub::BlockScan<int, kThreads>;
+    Scan::TempStorage temp;
+    int bins[256];
+    unsigned digit;
+    int remaining;
+};
+
+// Sources are always in increasing logical id order. Four radix passes find
+// the score and how many equal scores to take, without sorting or truncating
+// a candidate buffer. Ties need no radix passes over the ids.
+template <class Source>
+__device__ void select_top(Source src, int n, Output dst, Search& s) {
+    const int tid = threadIdx.x;
+    if (n <= kTop) {
+        for (int i = tid; i < n; i += kThreads) { dst.write(i, src[i]); }
+        return;
+    }
+
+    unsigned prefix = 0, mask = 0;
+    int need = kTop;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) { s.bins[tid] = 0; }
+        __syncthreads();
+        for (int i = tid; i < n; i += kThreads) {
+            const unsigned x = src[i].score;
+            if ((x & mask) == prefix) { atomicAdd(&s.bins[(x >> shift) & 255], 1); }
+        }
+        __syncthreads();
+        const int count = tid < 256 ? s.bins[255 - tid] : 0;
+        int before;
+        Search::Scan(s.temp).ExclusiveSum(count, before);
+        if (before < need && need <= before + count) {
+            s.digit     = 255 - tid;
+            s.remaining = need - before;
+        }
+        __syncthreads();
+        prefix |= s.digit << shift;
+        mask |= 255u << shift;
+        need = s.remaining;
+    }
+
+    // One contiguous stripe per warp. Scan both counts at once. Neither
+    // field carries into its neighbour, even for 16 full winner lists.
+    static_assert(kFan * kTop < 65536);
+    const int lane  = tid % kWarpSize;
+    const int rows  = (n + kThreads - 1) / kThreads;
+    const int begin = (tid / kWarpSize) * rows * kWarpSize;
+    const int end   = min(begin + rows * kWarpSize, n);
+    unsigned totals = 0;
+    for (int i = begin + lane; i < end; i += kWarpSize) {
+        const unsigned x = src[i].score;
+        totals += ((x > prefix) << 16) + (x == prefix);
+    }
+    int preceding;
+    Search::Scan(s.temp).ExclusiveSum(static_cast<int>(totals), preceding);
+    const unsigned base = __shfl_sync(kFullWarpMask, static_cast<unsigned>(preceding), 0);
+    int greater = base >> 16, equal = base & 65535;
+    for (int i = begin; i < end; i += kWarpSize) {
+        const Winner w       = i + lane < end ? src[i + lane] : Winner{0, 0};
+        const unsigned high  = __ballot_sync(kFullWarpMask, w.score > prefix);
+        const unsigned tied  = __ballot_sync(kFullWarpMask, w.score == prefix);
+        const unsigned lower = (1u << lane) - 1;
+        const int eq         = equal + __popc(tied & lower);
+        if (w.score > prefix || (w.score == prefix && eq < need)) {
+            dst.write(greater + __popc(high & lower) + min(eq, need), w);
+        }
+        greater += __popc(high);
+        equal += __popc(tied);
+    }
+}
+
+struct Inputs {
+    const unsigned* q;
+    const float* factors;
+    const unsigned* k;
+    const float* scales;
+    const int* tables;
+    const int* rows;
+    const int* positions;
+    int width;
+    int stride;
+};
+
+struct Query {
+    float2 values[4][4];
+    float weights[4];
+};
+
+__device__ Query load_query(Inputs in, std::size_t column, int lane) {
+    Query q;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        q.weights[h] = in.factors[4 * column + h];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const unsigned x       = in.q[(4 * column + h) * 32 + j * 16 + lane];
+            q.values[h][2 * j]     = e4m3x2_to_float2(x & 65535);
+            q.values[h][2 * j + 1] = e4m3x2_to_float2(x >> 16);
+        }
+    }
+    return q;
+}
+
+// Two independent keys per warp. The last pair is padded by re-reading
+// the last visible key, so even the partial warp uses a full shuffle mask.
+__device__ unsigned score(const Query& q, Inputs in, const int* table, int id, int lane) {
+    const auto slot = paged_kv_element_offset<1, 1>(table, 0, id, 0);
+    float2 key[4];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const unsigned x = in.k[slot * 32 + j * 16 + lane];
+        key[2 * j]       = e4m3x2_to_float2(x & 65535);
+        key[2 * j + 1]   = e4m3x2_to_float2(x >> 16);
+    }
+    float sum = 0;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float d = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            d = __fmaf_rn(q.values[h][j].x, key[j].x, d);
+            d = __fmaf_rn(q.values[h][j].y, key[j].y, d);
+        }
+        d   = warp_sum<16>(d);
+        sum = __fmaf_rn(q.weights[h], fmaxf(0.0F, d), sum);
+    }
+    return ordered_score_bits(__fmul_rn(sum, in.scales[slot]));
+}
+
+__global__ void __launch_bounds__(kThreads)
+    score_shards(Inputs in, int start, Winner* lists, int* ids, int* counts) {
+    __shared__ unsigned scores[kShard];
+    __shared__ Search search;
+    pdl::enter();
+    const int column  = start + blockIdx.y;
+    const int visible = in.positions[column] + 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { counts[column] = visible <= kTop ? -1 : kTop; }
+    const int first = blockIdx.x * kShard;
+    if (visible <= kTop || visible <= first) { return; }
+    const int n = min(kShard, visible - first);
+    const auto* table =
+        in.tables + static_cast<std::size_t>(in.rows[column / in.width]) * in.stride;
+    const int lane = threadIdx.x % 16;
+    const Query q  = load_query(in, column, lane);
+    for (int pair = (threadIdx.x / kWarpSize) * 2; pair < n; pair += 2 * kWarps) {
+        const int i      = pair + (threadIdx.x % kWarpSize) / 16;
+        const unsigned x = score(q, in, table, first + min(i, n - 1), lane);
+        if (lane == 0 && i < n) { scores[i] = x; }
+    }
+    __syncthreads();
+    const Output dst{lists ? lists + (blockIdx.y * gridDim.x + blockIdx.x) * kTop : nullptr,
+                     ids + static_cast<std::size_t>(column) * kTop};
+    select_top(Tile{scores, first}, n, dst, search);
+}
+
+// Each list is already in ascending id order. Every omitted key has at
+// least kTop predecessors in its own shard. Only the final list can be
+// short, and its live extent follows from the position, even on replay.
+__global__ void __launch_bounds__(kThreads)
+    merge_lists(const int* positions, int start, const Winner* src, int lists, int span,
+                Winner* next, int* ids) {
+    __shared__ Search search;
+    pdl::enter();
+    const int column  = start + blockIdx.y;
+    const int visible = positions[column] + 1;
+    const int first   = blockIdx.x * kFan;
+    if (visible <= kTop || first * span >= visible) { return; }
+    const int length = min(kFan * span, visible - first * span);
+    const int n      = (length / span) * kTop + min(kTop, length % span);
+    const Output dst{next ? next + (blockIdx.y * gridDim.x + blockIdx.x) * kTop : nullptr,
+                     ids + static_cast<std::size_t>(column) * kTop};
+    select_top(src + (blockIdx.y * lists + first) * kTop, n, dst, search);
+}
+
+bool dense(const Tensor& t, DType type, int x, int y = 1, int z = 1, int w = 1) {
+    return t.data && reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 && t.dtype == type &&
+           t.ne[0] == x && t.ne[1] == y && t.ne[2] == z && t.ne[3] == w && t.is_contiguous();
+}
+
+struct Plan {
+    int shards;
+    int partials;
+    int group;
+    std::size_t bytes;
+};
+
+Plan plan(int columns, int bound) {
+    if (columns < 1 || bound < 1 || bound > kMax) {
+        throw std::invalid_argument("FP8 selection: invalid column or context extent");
+    }
+    const int shards   = (bound + kShard - 1) / kShard;
+    const int partials = shards > kFan ? (shards + kFan - 1) / kFan : 0;
+    const int group    = std::min(columns, kGroup);
+    const auto bytes   = shards == 1 ? 0 : sizeof(Winner) * kTop * group * (shards + partials);
+    return {shards, partials, group, bytes};
+}
+
+} // namespace
+
+std::size_t qsa_index_select_fp8_scratch_bytes(std::int32_t columns, std::int32_t max_context) {
+    return plan(columns, max_context).bytes;
+}
+
+void qsa_index_select_fp8(const Tensor& queries, const Tensor& factors, const Tensor& keys,
+                          const Tensor& scales, const QsaBatch& batch, std::int32_t max_context,
+                          void* scratch, std::size_t scratch_bytes, Tensor& selected,
+                          Tensor& counts, cudaStream_t stream) {
+    if (batch.batch < 1 || batch.width < 1 || batch.batch > INT_MAX / batch.width ||
+        max_context < 1 || max_context > kMax || batch.context_bound > max_context) {
+        throw std::invalid_argument("FP8 selection: invalid batch or context");
+    }
+    const int columns = batch.batch * batch.width;
+    const int bound   = batch.context_bound ? batch.context_bound : max_context;
+    const Plan p      = plan(columns, bound);
+    const int pages   = keys.ne[3];
+    const int stride = batch.block_tables.ne[0], rows = batch.block_tables.ne[1];
+    if (pages <= 0 || rows <= 0 || stride < (bound + kPagedKVPageSize - 1) / kPagedKVPageSize ||
+        !dense(batch.block_tables, DType::I32, stride, rows) ||
+        !dense(batch.table_rows, DType::I32, batch.batch) ||
+        !dense(batch.positions, DType::I32, columns) ||
+        !dense(queries, DType::FP8_E4M3FN, 128, 4, columns) ||
+        !dense(factors, DType::FP32, 4, columns) ||
+        !dense(keys, DType::FP8_E4M3FN, 128, kPagedKVPageSize, 1, pages) ||
+        !dense(scales, DType::FP32, 1, kPagedKVPageSize, 1, pages) ||
+        !dense(selected, DType::I32, kTop, columns) || !dense(counts, DType::I32, columns)) {
+        throw std::invalid_argument("FP8 selection: invalid page, batch or tensor layout");
+    }
+    if (p.bytes && (!scratch || scratch_bytes < p.bytes ||
+                    reinterpret_cast<std::uintptr_t>(scratch) % alignof(Winner))) {
+        throw std::invalid_argument("FP8 selection: insufficient or misaligned scratch");
+    }
+
+    const Inputs in{static_cast<const unsigned*>(queries.data),
+                    static_cast<const float*>(factors.data),
+                    static_cast<const unsigned*>(keys.data),
+                    static_cast<const float*>(scales.data),
+                    static_cast<const int*>(batch.block_tables.data),
+                    static_cast<const int*>(batch.table_rows.data),
+                    static_cast<const int*>(batch.positions.data),
+                    batch.width,
+                    stride};
+    auto* ids      = static_cast<int*>(selected.data);
+    auto* leaves   = p.shards > 1 ? static_cast<Winner*>(scratch) : nullptr;
+    auto* partials = p.partials ? leaves + p.group * p.shards * kTop : nullptr;
+    for (int start = 0; start < columns;) {
+        const int size = std::min(p.group, columns - start);
+        CUDA_CHECK(pdl::launch_consumer({dim3(p.shards, size), dim3(kThreads), 0, stream},
+                                        score_shards, in, start, leaves, ids,
+                                        static_cast<int*>(counts.data)));
+        if (partials) {
+            CUDA_CHECK(pdl::launch_consumer({dim3(p.partials, size), dim3(kThreads), 0, stream},
+                                            merge_lists, in.positions, start, leaves, p.shards,
+                                            kShard, partials, ids));
+        }
+        if (leaves) {
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(1, size), dim3(kThreads), 0, stream}, merge_lists, in.positions, start,
+                partials ? partials : leaves, partials ? p.partials : p.shards,
+                partials ? kFan * kShard : kShard, static_cast<Winner*>(nullptr), ids));
+        }
+        start += size;
+    }
+}
+
+} // namespace infernix::ops
