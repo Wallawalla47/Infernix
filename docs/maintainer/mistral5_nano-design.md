@@ -2253,6 +2253,14 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Claimed (2026-12-18, Codex)** — Complete the MXFP4 expert
+  tier path. Exercise mixed host slots, demand reads, GPU fetch,
+  CPU service, serial landing, failure propagation and reuse
+  against the same exact expert oracle. Integrate the existing
+  offload tier with Nano planning, loading and execution. Compare
+  forced logits and generated IDs under RAM pressure with the full
+  bank. Keep SSD traffic, startup and steady state costs separate.
+
 - **Built (2026-12-18, Codex)** — CPU-assisted MXFP4 decode trial `657f98049`
   (claim `9a83df4af`). In `src/models/mistral5/{sources.cmake,program/{program.h,
   cpu_assist.cpp,experts.cpp,generation.cpp,lanes.cpp,score.cpp}}`,
