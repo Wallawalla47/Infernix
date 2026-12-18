@@ -45,6 +45,8 @@
 #include "infernix/ops/attention_geometry.h"
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/qsa.h"
+#include "infernix/ops/qsa_index_fp8.h"
+#include "infernix/ops/qsa_index_select_fp8.h"
 #include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/qsa/qsa_prompt.h"
@@ -2725,9 +2727,139 @@ void run_vq_part(KvCacheStorage storage) {
     for (const auto& c : vq_cases) { test_vq_attention(storage, c, seed++); }
 }
 
+// Hand off device IDs directly. The old prefix is zero. Every fresh index
+// key beats every old key, with ties by position, so even at the two
+// cutovers we know every selected ID without sharing a selection routine.
+void test_mqa_pipeline(int width) {
+    constexpr int stride = 130, pages = 2 * stride, capacity = stride * 64;
+    constexpr int start[2] = {2046, 8190}, accepted[2] = {2, 0};
+    const int n = 2 * width;
+    std::vector<int> kv_table(pages), index_table(pages);
+    for (int i = 0; i < pages; ++i) {
+        kv_table[i] = (i * 3 + 17) % pages;
+        index_table[i] = pages - 1 - i;
+    }
+    auto kt = upload(kv_table), it = upload(index_table);
+    DeviceBuffer rows(8), positions(n * 4), slots(n * 4);
+    DeviceBuffer keys(pages * 64 * kD * 2), values(keys.bytes);
+    DeviceBuffer codes(pages * 64 * 128), scales(pages * 64 * 4);
+    for (auto* plane : {&keys, &values, &codes, &scales}) { plane->fill(); }
+    std::vector<std::uint16_t> iqh(n * 512), ikh(n * 128), wh(n * 4), qh(n * 16 * kD);
+    for (int i = 0; i < n; ++i) {
+        iqh[i * 512] = ikh[i * 128] = wh[i * 4] = to_bf16(1);
+        for (int h = 0; h < 16; ++h) { qh[(16 * i + h) * kD] = to_bf16(1 + h % 2); }
+    }
+    auto iq = upload(iqh), ik = upload(ikh), weights = upload(wh), q = upload(qh);
+    DeviceBuffer k(n * kD * 2), v(k.bytes), result(q.bytes);
+    DeviceBuffer queries(n * 512), factors(n * 4 * 4), ids(n * kBudget * 4), counts(n * 4);
+    const auto bytes = std::max(ops::qsa_index_select_fp8_scratch_bytes(n, capacity),
+                                ops::qsa_mqa_workspace_bytes(n, KvCacheStorage::BFloat16));
+    t::GuardedDeviceBuffer scratch(bytes);
+    const Tensor row(rows.p, DType::I32, {2}), pos(positions.p, DType::I32, {n});
+    const Tensor tables(kt.p, DType::I32, {stride, 2});
+    const Tensor kp(keys.p, DType::BF16, {kD, 64, 1, pages}), vp(values.p, DType::FP16, {kD, 64, 1, pages});
+    const infernix::PagedKVBatchLayerView target{
+        .k_pages = kp, .v_pages = vp, .block_tables = tables, .head_dim = kD, .num_kv_heads = 1};
+    const ops::QsaKVLayer layer{.kv = {.k_pages = kp, .v_pages = vp, .head_dim = kD, .num_kv_heads = 1}};
+    const ops::QsaBatch batch{.block_tables = tables, .table_rows = row, .positions = pos,
+                              .batch = 2, .width = width};
+    auto index = batch;
+    index.block_tables = Tensor(it.p, DType::I32, {stride, 2});
+    Tensor ic(codes.p, DType::FP8_E4M3FN, {128, 64, 1, pages}), is(scales.p, DType::FP32, {1, 64, 1, pages});
+    Tensor qc(queries.p, DType::FP8_E4M3FN, {128, 4, n}), f(factors.p, DType::FP32, {4, n});
+    Tensor selected(ids.p, DType::I32, {kBudget, n}), sizes(counts.p, DType::I32, {n});
+    Tensor out(result.p, DType::BF16, {kD, 16, n});
+    const Tensor w(weights.p, DType::BF16, {4, n});
+    cudaStream_t stream;
+    t::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "pipeline stream");
+    infernix::DecodeGraphDefinition def;
+    infernix::DecodeGraphExecutable exec;
+    def.capture(stream, [&] {
+        ops::qsa_index_query_fp8(Tensor(iq.p, DType::BF16, {128, 4, n}), &w, qc, f, stream);
+        ops::qsa_index_key_fp8(Tensor(ik.p, DType::BF16, {128, n}), nullptr,
+                               Tensor(slots.p, DType::I32, {n}), ic, is, stream);
+        ops::kv_cache_append_batch(Tensor(k.p, DType::BF16, {kD, 1, width, 2}),
+                                   Tensor(v.p, DType::BF16, {kD, 1, width, 2}),
+                                   pos.view({width, 2}), row, target, stream);
+        ops::qsa_index_select_fp8(qc, f, ic, is, index, capacity, scratch.data(), bytes, selected, sizes, stream);
+        ops::qsa_mqa_attention(Tensor(q.p, DType::BF16, {kD, 16, n}), selected, sizes,
+                               layer, batch, scratch.data(), bytes, out, stream);
+    });
+    exec.instantiate(def);
+
+    // Reuse the same pages on the second pass, keeping two proposals on
+    // one sequence and none on its sibling. Swap batch order. Unaccepted
+    // V rows have opposite sign, so stale reads fail the softmax oracle.
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<int> mapping{pass, 1 - pass}, p(n), dst(n), lengths(n);
+        std::vector<int> lists(n * kBudget, -1);
+        std::vector<std::uint16_t> kh(n * kD), vh(n * kD);
+        std::vector<double> ref(n * 16 * kD);
+        for (int i = 0; i < n; ++i) {
+            const int seq = mapping[i / width];
+            const int keep = pass * accepted[seq], j = keep + i % width;
+            p[i] = start[seq] + j;
+            dst[i] = index_table[seq * stride + p[i] / 64] * 64 + p[i] % 64;
+            kh[i * kD] = to_bf16(16 * (1 + j % 4));
+            const auto value = [&](int a) {
+                return (a < keep || !pass ? 1 : -1) * (1 + seq * 8 + a);
+            };
+            for (int d = 0; d < kD; ++d) { vh[i * kD + d] = to_bf16(value(j) * (d % 15 - 7)); }
+            const int total = std::min(p[i] + 1, kBudget), zeros = total - j - 1;
+            lengths[i] = p[i] < kBudget ? -1 : kBudget;
+            if (lengths[i] > 0) {
+                std::iota(lists.begin() + i * kBudget, lists.begin() + i * kBudget + zeros, 0);
+                std::iota(lists.begin() + i * kBudget + zeros, lists.begin() + (i + 1) * kBudget, start[seq]);
+            }
+            for (int h = 0; h < 16; ++h) {
+                double sum = zeros, weighted = 0;
+                for (int a = 0; a <= j; ++a) {
+                    const double weight = std::exp(static_cast<double>((1 + h % 2) * (1 + a % 4)));
+                    sum += weight;
+                    weighted += weight * value(a);
+                }
+                for (int d = 0; d < kD; ++d) {
+                    ref[(i * 16 + h) * kD + d] = weighted / sum * (d % 15 - 7);
+                }
+            }
+        }
+        rows.copy_from_host(mapping.data(), rows.bytes);
+        positions.copy_from_host(p.data(), positions.bytes);
+        slots.copy_from_host(dst.data(), slots.bytes);
+        k.copy_from_host(kh.data(), k.bytes);
+        v.copy_from_host(vh.data(), v.bytes);
+        ids.fill(0xff); counts.fill(0xee); result.fill(0xff); scratch.fill(0xcc);
+        const auto replay = [&] {
+            exec.launch(stream);
+            t::cuda_synchronize(stream);
+        };
+        replay();
+        const auto tag = "MQA graph width=" + std::to_string(width) + " pass=" + std::to_string(pass);
+        expect(t::from_device<int>(counts, n) == lengths, tag + " counts");
+        expect(t::from_device<int>(ids, lists.size()) == lists, tag + " ordered IDs");
+        const auto words = t::from_device<std::uint16_t>(result, ref.size());
+        std::vector<double> got(words.size());
+        std::transform(words.begin(), words.end(), got.begin(), from_bf16);
+        expect(mqa_passes(tag, got, ref), tag + " FP64 attention");
+        expect(scratch.verify_guards(tag) == 0, tag + " workspace");
+        if (pass == 1) {
+            it.copy_from_host(kv_table.data(), it.bytes);
+            replay();
+            expect(t::from_device<int>(ids, lists.size()) != lists, tag + " conflated page tables");
+            expect(t::from_device<std::uint16_t>(result, ref.size()) != words, tag + " stale selection");
+            it.copy_from_host(index_table.data(), it.bytes);
+            replay();
+            expect(t::from_device<int>(ids, lists.size()) == lists &&
+                       t::from_device<std::uint16_t>(result, ref.size()) == words, tag + " restored replay");
+        }
+    }
+    t::cuda_check(cudaStreamDestroy(stream), "destroy pipeline stream");
+}
+
 void run_mqa_part() {
     kHeads = 16;
     kKvHeads = 1;
+    for (int width : {8, 9}) { test_mqa_pipeline(width); }
     std::uint32_t seed = 730;
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed,
                          KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
