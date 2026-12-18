@@ -809,6 +809,14 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
   load.
 - **Calibrated expert order.** It is built from a routing trace (`route_trace`), as for Flash-Next and the 35B FP8
   artifact.
+- **Claimed (2026-12-18, Codex)** — Calibrate Nano's 28×512
+  startup ranking on the mixed task route traces with plain and
+  one-draft MTP, equal weights. Test first-request hits, stale
+  sidecars, explicit off, and the time to readiness. Compare cold
+  and seeded first and repeat passes on held-out decode-4m prompts
+  with prefix reuse off. Require identical token IDs, acceptance
+  and termination. Report TTFT, prefill, decode and total time
+  including startup before deciding the default.
 - **Drafting resources** (§6.1), written at conversion with `--components text,vision,mtp --proposal --screen-heads`
   as the Qwen4 published conversions are:
   - the MTP block re-quantized for drafting, in the forms the pre-upload trial chooses (§9.12). The starting forms
