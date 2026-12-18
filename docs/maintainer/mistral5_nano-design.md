@@ -4543,6 +4543,25 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Built (2026-12-18, Codex)** — Extended the `8f1e73860` check
+  using `tests/models/mistral5/check_sparse_trace.py` from
+  `ca69e0fa3` and the original R1-SB-2048 capture below. No new
+  production change. Windows CPU, venv 3.11, OMP_NUM_THREADS=2,
+  `$slice` as below, ran
+  ```powershell
+  & 'E:\Infernix\.local\venv311-cuda\Scripts\python.exe' -B tests/models/mistral5/check_sparse_trace.py --source "$slice\served" --r1 "$slice\R1-SB-2048" --engine "$slice\engine-R1-SB-2048"
+  ```
+  All 115 ordered top tens reproduced on Engine operands, including
+  token 0 as a control. On the 114 disputed tokens, substituting
+  the fork's post-GDP streams into the same exact read, projection
+  and routing oracle gave the fork's set on 77 (66 in order), the
+  Engine's on 32 and a third set on five. No exact ties between
+  tenth and eleventh. At 1368, the largest residual error, this
+  substitution alone changes 230 to 397, gap .00003141→.00062919.
+  Grouped JSON rows by ordered and set equality, then min/max
+  gaps. **37 exchanges still need attribution** beyond changing
+  streams. No source mutation.
+
 - **Built (2026-12-18, Codex)** — Long paired sparse check, claim
   `568c0f3e9`. Used the existing pair runner
   `tests/models/mistral5/test_pair_real.cpp`, `tools/mistral5/{reference/{run_r1.sh,r1_capture.py},upstream_check.py}`
