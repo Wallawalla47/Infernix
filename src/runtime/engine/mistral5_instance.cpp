@@ -5,6 +5,7 @@
 #include "models/registry.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
+#include "runtime/engine/expert_memory.h"
 #include "runtime/engine/instance_common.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
@@ -14,10 +15,40 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cwchar>
 #include <stdexcept>
 
 namespace infernix::runtime {
 namespace m = models::mistral5;
+namespace {
+
+void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
+    const auto same = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        std::error_code error;
+        if (std::filesystem::equivalent(a, b, error)) { return true; }
+#ifdef _WIN32
+        return _wcsicmp(a.c_str(), b.c_str()) == 0;
+#else
+        return a == b;
+#endif
+    };
+    const std::array outputs{o.expert_state_path, o.route_trace_path, o.context_cache.hybrid.persistent_file};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        if (outputs[i].empty()) { continue; }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (!outputs[j].empty() && same(outputs[i], outputs[j])) {
+                throw std::invalid_argument("Mistral 5 trace, expert state and prefix files must be distinct");
+            }
+        }
+        for (std::size_t k = 0; k < reader.directory().files.size(); ++k) {
+            if (same(outputs[i], reader.file_path(k))) {
+                throw std::invalid_argument("Mistral 5 output path overlaps a model part");
+            }
+        }
+    }
+}
+
+} // namespace
 
 EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
     validate_common_engine_options(o, /*reference_generation=*/true);
@@ -69,13 +100,13 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
         throw std::invalid_argument("Mistral 5 takes native text without adapters or ablation");
     }
-    // Both launchers supply this default sidecar for every architecture.
-    // The generation frame cache is process-local.
-    auto default_state = o.artifact_path;
-    default_state += ".expert-state";
-    if (o.expert_state_path == default_state) { o.expert_state_path.clear(); }
+    if (scoring || o.expert_state_off) { o.expert_state_path.clear(); }
+    if (scoring && !o.route_trace_path.empty()) {
+        throw std::invalid_argument("Mistral 5 route tracing requires generation");
+    }
+    if (!scoring && o.route_trace_path.empty()) { o.route_trace_path = expert_offload::testing::route_trace(); }
     if (o.expert_ram_bytes || o.expert_ram_layout || o.expert_csf || o.expert_pin_bytes ||
-        !o.expert_stripe_path.empty() || !o.expert_state_path.empty() || !o.route_trace_path.empty()) {
+        !o.expert_stripe_path.empty()) {
         throw std::invalid_argument("Mistral 5 uses full pinned MXFP4 expert banks");
     }
     if (o.mistral5_weights != Mistral5Weights::Default && o.mistral5_weights != Mistral5Weights::Served &&
@@ -101,19 +132,19 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         o.decision_lanes = 0;
         o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
     } else {
-        if (o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
+        if (o.enable_vision ||
             (!mtp && o.speculative.backend != SpeculativeBackend::None) || !o.speculative.draft_model.empty() ||
             o.speculative.ngram_draft_tokens) {
-            throw std::invalid_argument("Mistral 5 requires text, no cache file and plain or bundled MTP generation");
+            throw std::invalid_argument("Mistral 5 requires text and plain or bundled MTP generation");
         }
         if (mtp) {
             auto& spec = o.speculative;
-            if (o.max_concurrency != 1 || spec.draft_tokens > 7 || spec.draft_min_p.value_or(0) != 0 ||
+            if (spec.draft_tokens > m::kMaxDrafts || spec.draft_min_p.value_or(0) != 0 ||
                 spec.proposal_head == ProposalHead::Optimized ||
                 std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; }) ||
                 (o.kv_cache != KvCacheStorage::BFloat16 && o.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
                  o.kv_cache != KvCacheStorage::Int8Group64)) {
-                throw std::invalid_argument("Mistral 5 MTP requires one lane, 1-7 drafts, full head, no tree, "
+                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full head, no tree, "
                                             "no min-p gate and bf16, fp8 or int8 KV");
             }
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
@@ -130,25 +161,46 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
             throw std::invalid_argument("Mistral 5 KV capacity must cover one to max-concurrency contexts in pages");
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 %s generation, shared KV pool, eager execution without prefix reuse",
-                           mtp ? "chain MTP" : "plain");
+                           "Mistral 5 %s generation, shared KV pool, %s",
+                           mtp ? "chain MTP" : "plain",
+                           o.use_cuda_graph && !o.lossless ? "captured target decode" : "eager execution");
     }
-    o.context_cache = ContextCacheOptions{.enabled = false};
-    // Serve serializes resolved capacities even when the cache is
-    // disabled. An empty optional still means unresolved at that boundary.
-    o.context_cache.host_capacity_bytes = 0;
-    o.context_cache.hybrid.device_snapshot_slots = 0;
+    auto& cache = o.context_cache;
+    if (!o.context_cost.preset_path.empty()) {
+        throw std::invalid_argument("Mistral 5 uses its own prefix costs without context-cost presets");
+    }
+    if (!scoring && (!cache.enabled || cache.host_capacity_bytes == 0) &&
+        (!cache.hybrid.persistent_file.empty() || cache.ssd_capacity_bytes)) {
+        throw std::invalid_argument("Mistral 5 prefix storage requires a host cache");
+    }
+    if (scoring || !cache.enabled || cache.host_capacity_bytes == 0) {
+        cache = ContextCacheOptions{.enabled = false};
+        cache.host_capacity_bytes = 0;
+    } else if (cache.hybrid.device_snapshot_slots.value_or(0) ||
+               cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32 ||
+               cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0) {
+        throw std::invalid_argument("Mistral 5 prefix reuse requires exact host state without device snapshot slots "
+                                    "or tool-call holds");
+    }
+    cache.hybrid.device_snapshot_slots = 0;
+    cache.hybrid.tool_call_hold = std::chrono::milliseconds{0};
+    cache.host_growth_capacity_bytes.reset();
+    // A later change of working directory must not redirect shutdown saves.
+    for (auto* path : {&cache.hybrid.persistent_file, &cache.ssd_directory, &o.expert_state_path, &o.route_trace_path}) {
+        if (!path->empty()) { *path = std::filesystem::absolute(*path).lexically_normal(); }
+    }
     o.enable_vision = false;
     if (!mtp) { o.speculative = {}; }
     o.fast_paths = false;
     o.embedding_host = true;
-    o.use_cuda_graph = false;
+    if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
 }
 
 ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, EnginePlan* planned) {
     const auto start = std::chrono::steady_clock::now();
     artifact::Reader reader(o.artifact_path);
+    check_outputs(o, reader);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
@@ -183,7 +235,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
     const auto after = planned_free_after_weights(free, required);
-    const auto budget = after > headroom ? after - headroom : 0;
+    const auto graphs = o.use_cuda_graph ? static_cast<unsigned>(m::decode_graph_count(
+        static_cast<int>(o.max_concurrency), o.speculative.backend == SpeculativeBackend::Mtp
+            ? static_cast<int>(o.speculative.draft_tokens) : 0, static_cast<int>(o.max_context))) : 0U;
+    const auto graph_allowance = graphs * expert_offload::kGraphExecutableBytes;
+    const auto fixed_room = after > headroom ? after - headroom : 0;
+    const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;
     const auto ram = pinned + plan.direct.later_pinned_bytes;
     auto reason = artifact::pinned_shortfall(plan.direct, host.available_physical);
     if (reason.empty() && host.available_commit < ram) { reason = "Mistral 5 execution exceeds available host commit"; }
@@ -239,7 +296,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // full host mirrors, fixed until shutdown. No dependence on hits.
         const auto bytes = Cache::table_bytes(shape, layout.columns());
         const auto sizing = expert_offload::size_expert_frames(vram, {
-            .headroom = headroom, .fixed = required + layout.bytes + bytes,
+            .headroom = headroom, .graphs = graphs, .fixed = required + layout.bytes + bytes,
             .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
         const auto slack = expert_offload::pool_slack_frames(1, Cache::kChunkBytes, stride);
         const auto room = budget - layout.bytes;
@@ -253,6 +310,34 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             limit = {sizing.headroom, sizing.reserve};
         }
     }
+    if (!frames && !o.route_trace_path.empty() && reason.empty()) {
+        reason = "Mistral 5 route tracing needs expert frames";
+    }
+    std::uint64_t context_bytes = 0;
+    auto& cache = o.context_cache;
+    const bool automatic_host = !cache.host_capacity_bytes;
+    if (cache.enabled && reason.empty()) {
+        if (!cache.host_capacity_bytes) {
+            const auto demand = resident_weights_ram_demand(o, ram + tables, false, vram);
+            const auto tier = auto_host_tier(o, host, demand, !planned);
+            cache.host_capacity_bytes = tier.bytes;
+            if (tier.ceiling > tier.bytes) { cache.host_growth_capacity_bytes = tier.ceiling; }
+            if (!planned) { reserve_expert_working_set(o, demand); }
+        }
+        const auto host_layout = runtime::paged_prefix::plan_prefix_host_layout(
+            layout.state.page_bundle().spec.geometry, layout.prefix_image_bytes(), *cache.host_capacity_bytes);
+        context_bytes = std::uint64_t(host_layout.slabs) * host_layout.slab_bytes;
+        if (host_layout.slabs < host_layout.image_slabs + 2) {
+            reason = "Mistral 5 host context is too small for one prefix image and two page records";
+        } else if (cache.ssd_capacity_bytes &&
+                   cache.ssd_capacity_bytes / host_layout.slab_bytes < host_layout.image_slabs + 2) {
+            reason = "Mistral 5 SSD context is too small for one prefix image and two page records";
+        } else if (host.available_commit < ram + tables + context_bytes ||
+                   host.available_physical < ram + tables + context_bytes + o.ram_free_bytes) {
+            reason = "Mistral 5 weights and host context exceed available RAM";
+        }
+        cache.host_capacity_bytes = context_bytes;
+    }
     if (planned) {
         planned->architecture = arch;
         planned->weights_converted_at_load = conversion;
@@ -264,18 +349,20 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         v.page_group_tokens = 64;
         v.bytes_per_page_group = payload / pages;
         v.workspace_bytes = layout.bytes - layout.state.bytes;
-        v.minimum_reservation_bytes = minimum_bytes;
-        v.planned_bytes = required + layout.bytes + tables + frame_bytes;
+        v.minimum_reservation_bytes = minimum_bytes + graph_allowance;
+        v.graph_allowance_bytes = graph_allowance;
+        v.planned_bytes = required + layout.bytes + graph_allowance + tables + frame_bytes;
         if (layout.generation) {
             v.expert_frames = frames;
             v.expert_cache_bytes = frame_bytes;
         }
         v.headroom_bytes = headroom;
         v.left_bytes = budget > layout.bytes ? budget - layout.bytes - tables - frame_bytes : 0;
-        planned->ram.pinned_bytes = pinned;
+        planned->ram.pinned_bytes = pinned + tables + context_bytes;
+        if (cache.enabled) { planned->ram.host_context_bytes = context_bytes; }
         planned->ram.experts_bytes = pinned - 2ULL * geometry.config.vocab_size * geometry.config.hidden;
         planned->ram.tier = EnginePlanExpertTier::Full;
-        plan_ram_totals(*planned, ram + tables);
+        plan_ram_totals(*planned, ram + tables + context_bytes);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
         if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
         planning.complete();
@@ -283,10 +370,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     if (!reason.empty()) { throw std::runtime_error(reason); }
     if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 execution exceeds available VRAM"); }
-    const SequenceCapacityCurve curve{64, pages, pages, layout.bytes, payload / pages};
-    auto resolution = resolve_kv_capacity(o.kv_capacity, curve, budget, 0);
+    const SequenceCapacityCurve curve{64, pages, pages, layout.bytes + graph_allowance, payload / pages};
+    auto resolution = resolve_kv_capacity(o.kv_capacity, curve, fixed_room, 0);
     resolution.maximum_main_page_groups = maximum;
-    resolution.minimum_runtime_reservation_bytes = minimum_bytes;
+    resolution.minimum_runtime_reservation_bytes = minimum_bytes + graph_allowance;
     resolution.automatic_headroom_bytes = headroom;
     planning.complete();
     ConstructedMistral5 out;
@@ -390,6 +477,49 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         resolved.runtime_reservation_bytes += extra;
         resolved.planned_slack_bytes -= extra;
     }
+    std::string artifact_identity;
+    for (const auto word : reader.artifact_id()) {
+        artifact_identity += std::to_string(std::to_integer<unsigned>(word)) + ".";
+    }
+    if (cache.enabled) {
+        out.instance->program->start_prefix(cache);
+        if (!cache.hybrid.persistent_file.empty()) {
+            // Weight selection and the effective arithmetic matter even
+            // when two starts read the same checkpoint payloads.
+            auto signature = std::string("mistral5-image-1;gdp=3x128x64;index=e4m3-f32;weights=") + set +
+                             ";q8=g32-split4;mx=e8m0-sm120;route=" + summary.prefill_signature +
+                             ";mtp=successor-v1;artifact=" + artifact_identity;
+            const auto restored = out.instance->program->attach_prefix_file(
+                cache.hybrid.persistent_file, hybrid_cache_fingerprint(o, signature, device.props), o.startup_observer);
+            summary.prefix_cache = restore_summary(restored);
+        }
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 prefix cache, %.2f GiB host storage, exact lane state",
+                           context_bytes / 1073741824.0);
+    }
+    if (frames && (!o.expert_state_path.empty() || !o.route_trace_path.empty())) {
+        // The sidecar contains only popularity and rank, never payloads.
+        // The actual MXFP4 records always come from this artifact's banks.
+        out.instance->program->start_expert_history(o, "mistral5-mxfp4-g32-v1;" + artifact_identity);
+    }
+    if (graphs) {
+        auto& program = *out.instance->program;
+        program.start_graphs(*readings, graph_allowance);
+        auto& resolved = out.instance->kv_capacity_resolution;
+        const auto measured = program.memory_summary().cuda_graph_measured_bytes;
+        if (measured > graph_allowance) {
+            const auto extra = measured - graph_allowance;
+            if (extra > resolved.planned_slack_bytes) {
+                throw GraphMemoryExhausted("Mistral 5 CUDA graphs exceeded startup VRAM including spare capacity");
+            }
+            resolved.runtime_reservation_bytes += extra;
+            resolved.planned_slack_bytes -= extra;
+        }
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 captured %u target graphs, %.2f MiB measured, %.2f MiB allowance",
+                           graphs, measured / 1048576.0, graph_allowance / 1048576.0);
+    }
+    out.instance->program->start_prefix_pressure(o, automatic_host);
     out.instance->kv_capacity_resolution.available_after_startup_bytes = free_device_bytes(readings->query());
     init.complete();
     return out;

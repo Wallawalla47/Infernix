@@ -12,8 +12,11 @@ use `--kv-capacity auto` and choose `--weights default|served|exact`.
 With one lane, INT8 KV, default weights and a bundled Q2 drafter,
 automatic speculation selects one MTP draft. Use `--spec off` for
 plain generation. Other configurations default to plain.
-With a bundled MTP component, `--max-concurrency 1 --spec mtp --draft-tokens 1`
-selects experimental chain verification with BF16, INT8 or FP8 KV.
+With a bundled MTP component, `--spec mtp --draft-tokens 1` enables
+experimental chain verification for one to eight lanes with BF16, INT8
+or FP8 KV. Each row commits its own accepted prefix. The shortest
+remaining output budget bounds draft depth for a batch. If a row
+needs plain sampling the whole batch takes one ordinary step.
 Single-lane INT8 serving with default weights and plain or depth-one
 decode can use up to 4,096 prefill tokens per call automatically.
 The [CLI guide](cli.md#mistral-5-nano-text-generation) describes
@@ -21,13 +24,29 @@ the memory and context conditions.
 For lossless text checks, use `--lossless --spec off --kv-dtype bf16`
 and leave the weight selection unset or specify `--weights exact`.
 This experimental route uses more workspace for exact reductions.
-The plain route shares a pool of 64-token pages across all lanes. Automatic
+Plain and MTP generation share a pool of 64-token pages across lanes. Automatic
 capacity fits up to one full context per lane. An explicit pool must fit
 at least one full context and cannot exceed that same maximum. At admission
 each request reserves space for its prompt and output budget. Requests
-wait when there is too little room, and each starts at the root.
-Use `--plan FILE` to check memory before
-loading the model. Explicit prefix persistence and vision are unavailable.
+wait when there is too little room. Use `--plan FILE` to check memory
+before loading the model. Vision is unavailable.
+
+Prompt reuse keeps immutable full pages and exact recurrent state in the
+host cache. Set `--host-context-mib` to limit this allocation or use
+`--no-prefix-reuse` to disable it. The default uses spare pinned RAM after
+the expert banks and RAM reserve. With RAM resizing enabled, the host
+tier releases chunks under pressure and grows when RAM becomes available.
+The pinned expert banks stay resident. Nano supports the SSD tier and
+`--prefix-cache-file` with host caching. The cache reserves no device
+snapshot slots and has no tool-call holds. MTP shares a full page only
+when the following token also agrees. Requests resume before the last
+prompt token to recompute logits. Scoring always starts from the root.
+
+The server saves the routed expert ranking separately in
+`<artifact>.expert-state`. Use `--expert-state off` for a cold start.
+`--route-trace FILE` records physical lanes, prompt frontiers, expert IDs
+per layer and which verified columns committed. Use distinct files for
+the trace, prefix cache and expert ranking.
 
 For Nano, the plan also includes `weights_converted_at_load`. It reports
 the weight set, converted matrix count, parameter counts for MXFP8, Q8

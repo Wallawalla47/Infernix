@@ -168,7 +168,24 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 // fixed-split verification kernel. Preserve the latter's
                 // reduction at every width on the column-invariant path.
                 constexpr int tile = 16;
-                if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile && batch.batch == 1) {
+                if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile && batch.batch > 1) {
+                    // Compact verification must stay on the same
+                    // reduction too. Slice only between whole rows
+                    // after appending every row to its own pages.
+                    if (vq || batch.width > tile) { throw std::invalid_argument("unsupported MQA verification tile"); }
+                    const int rows = tile / batch.width;
+                    for (int i = 0; i < batch.batch; i += rows) {
+                        auto part = batch;
+                        part.batch = std::min(rows, batch.batch - i);
+                        const int start = i * batch.width, count = part.batch * batch.width;
+                        part.table_rows = batch.table_rows.slice(0, i, part.batch);
+                        part.positions = batch.positions.slice(0, start, count);
+                        auto dst = a.slice(2, start, count);
+                        ops::qsa_mqa_attention(query.slice(2, start, count), ids.slice(1, start, count),
+                                               counts.slice(0, start, count), cache.layer, part, temp.data,
+                                               bytes, dst, stream, nullptr);
+                    }
+                } else if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile) {
                     for (int first = 0; first < n; first += tile) {
                         auto part = batch;
                         part.width = std::min(tile, n - first);

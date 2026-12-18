@@ -84,6 +84,20 @@ StateLayout plan_state(const TextConfig& config, StateSpec spec) {
     return layout;
 }
 
+DeviceKVPagePoolLayout StateLayout::page_bundle() const {
+    auto result = main;
+    if (draft) {
+        if (draft->spec.page_group_count != main.spec.page_group_count) {
+            throw std::logic_error("Mistral 5 requires paired page groups");
+        }
+        const auto& planes = draft->spec.geometry.planes;
+        auto& all = result.spec.geometry.planes;
+        all.insert(all.end(), planes.begin(), planes.end());
+        result.planes.insert(result.planes.end(), draft->planes.begin(), draft->planes.end());
+    }
+    return result;
+}
+
 StateViews StateLayout::bind(DeviceSpan backing, Tensor selectors, std::span<std::int32_t> unpackable) const {
     if (!backing.data || backing.bytes < bytes || unpackable.size_bytes() < flag_bytes ||
         (!windows.empty() && (!selectors.data || selectors.dtype != DType::I32 || !selectors.is_contiguous()))) {

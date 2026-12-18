@@ -38,7 +38,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.pages_per_lane = (plan.context + 63) / 64;
     if (trunk.draft) {
         plan.drafts = static_cast<int>(options.speculative.draft_tokens);
-        if (plan.drafts < 1 || plan.drafts > 7 || plan.lanes != 1 || !plan.generation) {
+        if (plan.drafts < 1 || plan.drafts > kMaxDrafts || plan.lanes < 1 || plan.lanes > kMaxLanes || !plan.generation) {
             throw std::invalid_argument("invalid Mistral 5 chain layout");
         }
     }
@@ -51,14 +51,14 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     auto main = scratch.main;
     if (trunk.draft) {
         main = std::max({main, mtp_history_workspace_bytes(trunk.draft->stem, columns),
-                         draft_workspace_bytes(*trunk.draft, 1, plan.context)});
+                         draft_workspace_bytes(*trunk.draft, plan.lanes, plan.context)});
     }
     plan.main = b.add(main, 256, "main workspace");
     plan.experts = b.add(scratch.experts, 256, "expert workspace");
     plan.staging_slots = std::min(32, 10 * columns);
     plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
                          plan.staging_slots, 256, "MXFP4 staging");
-    plan.ids = b.add_tensor(DType::I32, {std::max(plan.lanes, plan.context)}, 256, "tokens");
+    plan.ids = b.add_tensor(DType::I32, {std::max(columns, plan.context)}, 256, "tokens");
     plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
     plan.pages = b.add_tensor(DType::I32, {plan.pages_per_lane, plan.lanes}, 256, "main and index table");
     plan.missing = b.add_tensor(DType::I32, {512}, 256, "nonresident frames");
@@ -69,7 +69,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         plan.locations = b.add_tensor(DType::I32, {columns}, 256, "positions");
         plan.append = b.add_tensor(DType::I32, {columns}, 256, "append slots");
-        const auto outputs = std::max(lanes, plan.drafts + 1);
+        const auto outputs = lanes * (plan.drafts + 1);
         plan.logits = b.add_tensor(DType::FP32, {vocab, outputs}, 256, "logits");
         plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), lanes}, 256, "draws");
         plan.sampled = b.add_tensor(DType::I32, {outputs}, 256, "sampled tokens");
@@ -78,18 +78,20 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
         auto sample = ops::sampling_workspace_capacity_bytes(vocab, 1, lanes);
         if (trunk.draft) {
-            plan.draft_table = b.add_tensor(DType::I32, {plan.pages_per_lane, 1}, 256, "draft identity pages");
-            plan.carry = b.add_tensor(DType::BF16, {kWidth, 1}, 256, "last verified trunk hidden");
+            // Only the active rows and the current depth are packed,
+            // without padding to the configured depth.
+            plan.draft_ids = b.add_tensor(DType::I32, {plan.drafts * lanes}, 256, "proposal IDs");
+            plan.carry = b.add_tensor(DType::BF16, {kWidth, lanes}, 256, "last verified trunk hidden");
             plan.previous = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "history predecessor rows");
             plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "successor embeddings");
-            plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2}, 256, "proposal features");
+            plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2 * lanes}, 256, "proposal features");
             plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
-            plan.acceptance = b.add_tensor(DType::I32, {5}, 256, "extent, length, anchor, licensed, accepted");
-            plan.counts_copy = b.add_tensor(DType::I32, {vocab}, 256, "provisional token counts");
+            plan.acceptance = b.add_tensor(DType::I32, {5 * lanes}, 256, "extent, length, anchor, licensed, accepted");
+            plan.counts_copy = b.add_tensor(DType::I32, {vocab, lanes}, 256, "provisional token counts");
             const auto gdp = static_cast<int>(trunk.config.blocks_of(Mixer::Gdp));
-            plan.replay = plan_gdn_replay_records(b, {gdp, 1, outputs, 16896, 24, 24, 128, 64, 3});
+            plan.replay = plan_gdn_replay_records(b, {gdp, lanes, plan.drafts + 1, 16896, 24, 24, 128, 64, 3});
             sample = std::max(sample, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                vocab, 1, plan.drafts, 1, 1));
+                vocab, 1, plan.drafts, 1, lanes));
         }
         plan.sample = b.add(sample, 256, "sampler");
         plan.bytes = b.finish(256);
@@ -130,14 +132,13 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
     state_ = plan_.state.bind(backing_, zero, flags);
     if (plan_.drafts) {
-        arena_.copy_from_host(sequence.data(), plan_.draft_table.region.bytes, plan_.draft_table.region.offset);
         records_ = GdnReplayRecords(backing_, plan_.replay);
         for (int k = 1; k <= plan_.drafts; ++k) {
-            folds_.emplace_back(records_.narrowed(k + 1, 1), state_.all_layers);
+            folds_.emplace_back(records_.narrowed(k + 1, plan_.lanes), state_.all_layers);
         }
     }
     if (plan_.generation) {
-        pool_.emplace(backing_, plan_.state.main);
+        pool_.emplace(backing_, plan_.state.page_bundle());
         lanes_.resize(plan_.lanes);
         masks_.resize(plan_.masks.region.bytes / 4);
     }
@@ -156,6 +157,8 @@ MemorySummary Program::memory_summary() const {
     m.kv_capacity = plan_.state.spec.main_pages * kPagedKVPageSize;
     m.kv_cache = *plan_.state.spec.storage;
     m.kv_payload_bytes = plan_.state.main.payload_bytes();
+    m.cuda_graph_allowance_bytes = graph_allowance_;
+    m.cuda_graph_measured_bytes = graph_bytes_;
     const auto weights = model_.backing.stats().device_capacity_bytes + model_.converted.storage.bytes +
                          model_.constants.bytes;
     m.weights = {weights, weights, weights};

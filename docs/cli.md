@@ -39,13 +39,24 @@ with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.
 It gives the Q8 head separately, both payload sizes and wall time for the
 conversion, including reading and transferring those matrices.
 
-This initial route uses 16-bit activations, FP32 logits and eager execution.
+Generation uses 16-bit activations and FP32 logits. The engine captures
+CUDA graphs for target decode and verification at startup. The prompt,
+MTP proposal, sampling and commit steps run eagerly. Use `--no-cuda-graph`
+for eager execution throughout. Scoring and exact arithmetic use eager
+execution regardless of this setting.
 Generation uses spare VRAM after KV allocation for a process-local cache
 of routed experts. Each GPU frame holds one 3,342,336-byte MXFP4 record.
 The engine fixes the frame budget at startup, retains all experts in
 pinned RAM and stages misses from there. Scoring uses staging alone.
-There is no prefix reuse or saved expert state. Vision and adapters
-remain unavailable.
+The one-shot CLI disables prefix reuse. [Serving](serving.md#start-the-server)
+can reuse prompts across requests and save the prefix cache across restarts.
+The CLI and server default to `<artifact>.expert-state` for warm starts.
+The file holds expert popularity and resident IDs. The engine always loads
+the actual records from the artifact. With a missing or incompatible file,
+the GPU cache starts empty. A run that routed tokens saves updated ranks
+at shutdown and after ten minutes between requests. `--expert-state off`
+disables loading and saving. Nano has no built-in expert ranking yet.
+Vision and adapters remain unavailable.
 
 For arithmetic checks the experimental text route accepts
 `--lossless --kv-dtype bf16 --spec off`. It uses the stored weights
@@ -62,8 +73,8 @@ implementations. The reference route is for numerical checks and currently
 requires BF16 KV. It is available in the CLI and offline scoring.
 
 For the bundled MTP component, try `--spec mtp --draft-tokens 1` with
-one lane and BF16, INT8 or FP8 KV. The experimental chain supports
-one to seven drafts using the full vocabulary head. Automatic selection
+BF16, INT8 or FP8 KV. The experimental chain supports one to eight
+lanes with one to seven drafts using the full vocabulary head. Automatic selection
 uses one draft with one lane, INT8 KV, default weights and a bundled Q2
 drafter. This improved aggregate decode rate on the paired chat sample
 but increased mean prompt latency. Use `--spec off` for plain decoding.
@@ -71,7 +82,8 @@ Other profiles resolve automatic backend selection to plain. Explicit
 MTP in those profiles defaults to three drafts. Automatic depth is fixed
 at startup and respects an explicit upper bound.
 Grammar masks, forced-token constraints and unbounded sampling use plain
-steps. The reproducible sampler uses position-keyed Gumbel draws, which
+steps across the current batch. The reproducible sampler uses
+position-keyed Gumbel draws, which
 can change sampled text from earlier development builds.
 
 ## Text input

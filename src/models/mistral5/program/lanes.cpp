@@ -1,11 +1,13 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/sampling.h"
+#include "runtime/prefix_cache/prefix_holds.h"
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
+namespace pc = runtime::prefix_cache;
 namespace {
 using Clock = std::chrono::steady_clock;
 
@@ -33,6 +35,17 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
         throw std::invalid_argument("Mistral 5 generation needs a nonempty text prompt within context");
     }
     const auto n = static_cast<std::uint32_t>(data->token_ids.size());
+    if (prefix_ && data->reusable && options.allow_prefix_reuse && plan_.drafts) {
+        // Draft row t consumes embed(token[t+1]). The last row of a
+        // shared full block therefore depends on the successor, too.
+        auto& extras = data->block_extras;
+        extras.assign(n / pc::kBlockTokens, 0);
+        for (std::size_t block = 0; block < extras.size(); ++block) {
+            const auto next = (block + 1) * pc::kBlockTokens;
+            if (next < n) { extras[block] = static_cast<std::uint64_t>(data->token_ids[next]) + 1; }
+        }
+        data->block_hashes = pc::block_lookup_hashes(data->token_ids, extras);
+    }
     const auto capacity = plan_.context - n + 1;
     const auto budget = std::min(capacity, options.requested_output_tokens);
     const auto reason = budget < options.requested_output_tokens ? FinishReason::ContextCapacity
@@ -64,7 +77,7 @@ void Program::reset_lane(int index) {
     CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), stream));
 }
 
-BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId id, const SourceCandidate&,
+BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId id, const SourceCandidate& source,
                                            ResumeState* resume, ExecutionUnitKind, std::uint32_t) {
     if (pending_ || has_context_transaction() || lanes_.at(id.value).active) {
         throw std::logic_error("Mistral 5 overlapping binding");
@@ -73,11 +86,41 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     // possible input so a neighbour can never force an arithmetic replay.
     const auto extent = base.limits.prompt_tokens + std::max(1U, base.limits.effective_output_tokens) - 1;
     const auto pages = (extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
-    auto permit = pool_->reserve(pages);
-    if (!permit) {
-        return {.capacity_possible = pages <= pool_->capacity_pages(),
-                .shortage = {.main_kv_pages = static_cast<std::uint32_t>(pages - pool_->available_pages())}};
+    pc::PathPin pins;
+    pc::SnapshotPin image;
+    std::uint32_t borrowed = 0;
+    if (source.quote) {
+        const auto& q = *source.quote;
+        if (!prefix_ || resume || !source.reused_tokens || source.reused_tokens >= base.limits.prompt_tokens ||
+            q.path.size() != source.reused_tokens / pc::kBlockTokens ||
+            (plan_.drafts && source.reused_tokens % pc::kBlockTokens == 0)) {
+            return {.source_valid = false};
+        }
+        auto& index = prefix_->index();
+        if (!index.valid(q.snapshot)) { return {.source_valid = false}; }
+        const auto view = index.snapshot(q.snapshot);
+        if (view.host != pc::CopyState::Resident || view.frontier != source.reused_tokens ||
+            (q.path.empty() ? view.anchor.valid() : view.anchor != q.path.back())) {
+            return {.source_valid = false};
+        }
+        for (auto node : q.path) {
+            if (!index.valid(node)) { return {.source_valid = false}; }
+            const auto v = index.node(node);
+            if (v.device == pc::CopyState::Resident) { ++borrowed; }
+            else if (v.device == pc::CopyState::Filling || v.host != pc::CopyState::Resident) {
+                return {.source_valid = false};
+            }
+        }
+        pins = pc::PathPin(index, q.path);
+        image = pc::SnapshotPin(index, q.snapshot);
     }
+    const std::uint32_t needed = pages - borrowed;
+    if (!make_room(needed)) {
+        return {.capacity_possible = pages <= pool_->capacity_pages(),
+                .shortage = {.main_kv_pages = static_cast<std::uint32_t>(needed - pool_->available_pages())}};
+    }
+    auto permit = pool_->reserve(needed);
+    if (!permit) { throw std::logic_error("lost Mistral 5 binding pages"); }
     Lane next;
     if (resume) {
         next = std::move(resume->saved);
@@ -102,6 +145,28 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     next.pages.reserve(pages);
     next.permit = std::move(*permit);
     reset_lane(id.value);
+    if (prefix_ && !resume && base.prompt->reusable && base.options.allow_prefix_reuse) {
+        auto& p = next.prefix;
+        p.identity = base.prompt;
+        p.path.reserve(next.prompt / pc::kBlockTokens);
+        p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {}, {}, prefix_->taps());
+        // A full-page MTP snapshot at F would share an unwritten
+        // draft position F-1. Leave that last page private instead.
+        if (plan_.drafts) {
+            for (auto& tap : p.taps) {
+                if (tap.position % pc::kBlockTokens == 0) { --tap.position; }
+            }
+            std::erase_if(p.taps, [&](const auto& tap) { return tap.position <= source.reused_tokens; });
+            const auto last = std::unique(p.taps.begin(), p.taps.end(), [](const auto& a, const auto& b) {
+                return a.position == b.position;
+            });
+            p.taps.erase(last, p.taps.end());
+        }
+        if (source.quote) {
+            restore_prefix(next, id.value, source);
+            pins.release();
+        }
+    }
     next.epoch = ++epoch_;
     next.active = true;
     lanes_[id.value] = std::move(next);
@@ -119,11 +184,13 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
             result.sequence = s;
             result.replaying = l.replay_end > 0;
         } else {
+            release_prefix(l);
             l = {};
         }
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
         auto& l = lane(*pause_);
+        release_prefix(l);
         if (result.published) {
             l.pages.clear();
             l.permit.release();
@@ -177,9 +244,12 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.processed >= l.prompt) { throw std::logic_error("invalid Mistral 5 prefill frontier"); }
-    const auto n = std::min<std::uint32_t>(plan_.chunk, l.prompt - l.processed);
+    auto n = std::min<std::uint32_t>(plan_.chunk, l.prompt - l.processed);
+    if (!l.prefix.taps.empty()) { n = std::min(n, l.prefix.taps.front().position - l.processed); }
     PrefillProgress result;
     result.summary.prompt_tokens = l.prompt;
+    result.summary.reused_prompt_tokens = l.prefix.base;
+    if (l.prefix.base) { result.summary.prefix_reuse_path = PrefixReusePath::HybridSnapshot; }
     result.processed_prompt_tokens = n;
     result.complete = l.processed + n == l.prompt;
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
@@ -191,6 +261,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     } else {
         sync();
         if (route_columns_) { settle_experts(); }
+        if (!result.complete) { capture_prefix(l, s.lane); }
     }
     result.timing = elapsed(start, wait_ns_);
     l.timings.prefill_seconds += result.timing.elapsed_ns() * 1e-9;
@@ -218,17 +289,20 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         }
     }
     auto batch = [&]() {
-        if (plan_.drafts && budgets[0].generated_tokens_remaining > 1) {
-            const auto& opts = lane(rows[0]).options;
-            // The sparse acceptance sampler has a bounded support.
-            // A grammar advances its mask one committed token at a time.
-            if (opts.constraint.empty() && (!masks || !masks->constrained(0)) &&
-                (opts.sampling.temperature <= 0 || opts.sampling.top_k > 0)) {
-                const auto drafts = std::min<std::uint32_t>(plan_.drafts,
-                                                             budgets[0].generated_tokens_remaining - 1);
-                return speculate(rows[0], static_cast<int>(drafts), masks);
+        int drafts = plan_.drafts;
+        // Every participating row must have a legal correction (or
+        // bonus) position. One-column fallback keeps grammar masks
+        // and the unbounded sampler on the ordinary decode path.
+        for (std::size_t i = 0; drafts && i < rows.size(); ++i) {
+            const auto& opts = lane(rows[i]).options;
+            if (budgets[i].generated_tokens_remaining < 2 || !opts.constraint.empty() ||
+                (masks && masks->constrained(i)) || (opts.sampling.temperature > 0 && opts.sampling.top_k == 0)) {
+                drafts = 0;
+                break;
             }
+            drafts = static_cast<int>(std::min<std::uint32_t>(drafts, budgets[i].generated_tokens_remaining - 1));
         }
+        if (drafts) { return speculate(rows, drafts, masks); }
         run(rows, 1, true, true);
         return draw(rows, true, masks);
     }();
@@ -274,23 +348,32 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         if ((d.cancelled && d.failed) || (!d.cancelled && d.failed !=
                 (pending.failures_[i] != runtime::PendingRowFailure::None)) ||
             ((d.cancelled || d.failed) ? d.accepted_tokens != 0 :
-                (!d.accepted_tokens || d.accepted_tokens > static_cast<unsigned>(pending.licensed_) ||
-                 (!d.terminal && d.accepted_tokens != static_cast<unsigned>(pending.licensed_))))) {
+                (!d.accepted_tokens || d.accepted_tokens > static_cast<unsigned>(pending.licensed_[i]) ||
+                 (!d.terminal && d.accepted_tokens != static_cast<unsigned>(pending.licensed_[i]))))) {
             throw std::logic_error("Mistral 5 invalid generation decision");
         }
     }
     if (route_columns_) {
-        std::array<std::uint8_t, kMaxLanes> live{};
+        std::array<std::uint8_t, kMaxVerifyColumns> live{};
         for (std::size_t i = 0; i < decisions.size(); ++i) {
-            live[i] = !decisions[i].cancelled && !decisions[i].failed;
+            std::fill_n(live.begin() + i * pending.width_, decisions[i].accepted_tokens, std::uint8_t{1});
         }
         // A final prompt chunk contains many columns for one request.
         if (pending.width_ > 1) {
-            std::fill_n(live.begin(), decisions.front().accepted_tokens, std::uint8_t{1});
-            settle_experts(std::span(live).first(pending.width_));
+            settle_experts(std::span(live).first(decisions.size() * pending.width_));
         } else if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
         else if (live[0]) { settle_experts(); }
         else { route_columns_ = 0; }
+    }
+    if (pending.width_ > 1) {
+        // Rows of the replay planes are compact, state slots are
+        // physical. A cancelled or failed row folds zero columns.
+        std::array<ops::GdnReplayFoldRow, kMaxLanes> folds{};
+        for (std::size_t i = 0; i < decisions.size(); ++i) {
+            const int slot = static_cast<int>(current_[i].lane);
+            folds[i] = {slot, slot, static_cast<int>(decisions[i].accepted_tokens)};
+        }
+        folds_.at(pending.width_ - 2).execute(std::span(folds).first(decisions.size()), device_.stream);
     }
     CommitResult result;
     result.row_count = decisions.size();
@@ -305,7 +388,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             ++stats.rounds;
             ++stats.rounds_by_draft_length[drafts - 1];
             stats.drafted_tokens += drafts;
-            const auto matched = std::min(d.accepted_tokens, static_cast<unsigned>(pending.licensed_ - 1));
+            const auto matched = std::min(d.accepted_tokens, static_cast<unsigned>(pending.licensed_[i] - 1));
             stats.accepted_tokens += matched;
             for (unsigned j = 0; j < matched; ++j) { ++stats.accepted_per_position[j]; }
         } else if (stats.enabled && l.tokens.size() > l.prompt) {
@@ -316,15 +399,12 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             row.speculative = std::move(stats);
             row.disposition = d.cancelled ? runtime::CommitDisposition::CancelledReleased
                                           : runtime::CommitDisposition::FailedReleased;
+            release_prefix(l);
             l = {};
             continue;
         }
         if (pending.width_ > 1) {
-            const int accepted = static_cast<int>(d.accepted_tokens);
-            const int slot = static_cast<int>(current_[i].lane);
-            const ops::GdnReplayFoldRow fold{slot, slot, accepted};
-            folds_.at(pending.width_ - 2).execute({&fold, 1}, device_.stream);
-            record_history(static_cast<int>(l.processed), accepted, true);
+            record_history(current_[i], static_cast<int>(i * pending.width_), static_cast<int>(d.accepted_tokens), true);
         }
         const auto tokens = pending.tokens().subspan(i * pending.width_, d.accepted_tokens);
         l.tokens.insert(l.tokens.end(), tokens.begin(), tokens.end());
@@ -369,7 +449,14 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
                                               cache_stats_.decode_hits - was.decode_hits};
     }
     result.constrained_draws = std::move(l.draws);
+    if (l.prefix.captured > l.prefix.base) {
+        result.cache_created_prompt_tokens = l.prefix.captured - l.prefix.base;
+    }
+    release_prefix(l);
     l = {};
+    if (!expert_file_.empty() && std::none_of(lanes_.begin(), lanes_.end(), [](const Lane& x) { return x.active; })) {
+        save_expert_state(false);
+    }
     return result;
 }
 
@@ -378,7 +465,10 @@ void Program::fail_all_cleanup() noexcept {
     pending_ = 0;
     binding_.reset();
     pause_.reset();
-    for (auto& l : lanes_) { l = {}; }
+    for (auto& l : lanes_) {
+        release_prefix(l);
+        l = {};
+    }
 }
 
 bool Program::recover_after_failure() noexcept {
@@ -401,9 +491,11 @@ MemoryUsage Program::memory_usage() const noexcept {
     MemoryUsage usage;
     const auto physical = physical_usage();
     usage.device.drafter = model_.draft_weight_bytes;
+    usage.device.cuda_graphs = graph_bytes_;
+    usage.device.reserved = graph_allowance_ > graph_bytes_ ? graph_allowance_ - graph_bytes_ : 0;
     usage.device.weights = memory_summary().weights.capacity_bytes - usage.device.drafter;
     usage.device.kv = plan_.state.main.payload_bytes() + plan_.pages.region.bytes;
-    if (plan_.state.draft) { usage.device.mtp_kv = plan_.state.draft->payload_bytes() + plan_.draft_table.region.bytes; }
+    if (plan_.state.draft) { usage.device.mtp_kv = plan_.state.draft->payload_bytes(); }
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *
                            (pool_ ? pool_->allocated_pages() : 0);
     usage.device.staging = plan_.staging.bytes;
@@ -420,6 +512,18 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.host.weights = std::uint64_t(model_.embedding.n) * model_.embedding.k * 2;
     usage.host.experts = model_.backing.stats().pinned_bytes - usage.host.weights;
     usage.host.expert_records = sources_.size() * 512;
+    if (prefix_) {
+        const auto stats = hybrid_stats();
+        usage.host.prefix = prefix_->pinned_bytes();
+        usage.host.prefix_used = (stats.host_slabs - stats.host_free_slabs) * stats.host_slab_bytes;
+        const auto cached = stats.device_evictable_blocks * (plan_.state.main.payload_bytes() /
+                                                            physical.capacity.main_kv_pages);
+        const auto draft = stats.device_evictable_blocks * (usage.device.mtp_kv / physical.capacity.main_kv_pages);
+        usage.device.kv -= cached;
+        usage.device.kv_used -= cached;
+        usage.device.mtp_kv -= draft;
+        usage.device.prefix = cached + draft;
+    }
     return usage;
 }
 

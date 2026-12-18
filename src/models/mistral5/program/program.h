@@ -1,9 +1,15 @@
 #pragma once
 
+#include "core/decode_graph.h"
+
 #include "models/mistral5/execution/trunk.h"
 #include "models/mistral5/program/transactions.h"
 #include "models/mistral5/program/state.h"
 #include "runtime/expert_offload/expert_residency.h"
+#include "runtime/expert_offload/expert_state.h"
+#include "runtime/expert_offload/prefix_pressure.h"
+#include "runtime/expert_offload/route_trace.h"
+#include "runtime/prefix_cache/paged_cache.h"
 #include "infernix/ops/gdn_replay.h"
 
 #include <algorithm>
@@ -11,6 +17,12 @@
 namespace infernix::models::mistral5 {
 
 inline constexpr int kMaxPrefillChunk = 16384;
+
+// Short contexts need no query scoring or selection. Longer models
+// also capture the sparse path with device positions and validity.
+inline int decode_graph_count(int lanes, int drafts, int context) {
+    return lanes * std::min(drafts + 1, context - 1) * (context > 2048 ? 2 : 1);
+}
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
     return {banks, 512, 10, lossless ? 0U : 512U};
@@ -23,14 +35,15 @@ struct ProgramLayout {
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     LayoutRegion sample;
-    TensorRegion draft_table, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
+    TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
     GdnReplayRecordLayout replay;
     int drafts = 0;
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
-    int columns() const noexcept { return std::max({chunk, lanes, drafts + 1}); }
+    int columns() const noexcept { return std::max(chunk, lanes * (drafts + 1)); }
+    std::size_t prefix_image_bytes() const noexcept;
 };
 
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
@@ -41,6 +54,13 @@ class Program {
 public:
     Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device);
     void start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit);
+    void start_expert_history(const EngineOptions& options, std::string identity);
+    void start_graphs(VramBudgetSource& vram, std::uint64_t allowance);
+    void start_prefix(const ContextCacheOptions& options);
+    void start_prefix_pressure(const EngineOptions& options, bool automatic);
+    runtime::prefix_cache::PersistResult attach_prefix_file(const std::filesystem::path& path,
+        std::string fingerprint, const StartupObserver& observer);
+    const auto& prefix_shutdown_save() const noexcept { return saved_prefix_; }
     [[nodiscard]] MemorySummary memory_summary() const;
     void reset_memory_peaks() noexcept;
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options);
@@ -71,45 +91,67 @@ public:
     FinishResult abort(SequenceHandle s) noexcept { return finish(s); }
     void fail_all_cleanup() noexcept;
     bool recover_after_failure() noexcept;
-    void shutdown_cleanup() noexcept { fail_all_cleanup(); }
+    void shutdown_cleanup() noexcept;
 
     [[nodiscard]] MemoryUsage memory_usage() const noexcept;
     [[nodiscard]] PhysicalUsage physical_usage() const noexcept;
-    // The plain route has no prefix persistence or prefix maintenance
-    // queues. Every admission starts at root.
-    std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan&, const ResumeState*) const { return {{}}; }
-    bool hybrid_reclaim(runtime::ContextResourceUsage) const noexcept { return false; }
-    bool hybrid_poll_storage() const noexcept { return false; }
-    bool hybrid_source_pending() const noexcept { return false; }
-    bool hybrid_storage_due() const noexcept { return false; }
-    std::optional<std::chrono::steady_clock::time_point> hybrid_storage_retry_at() const { return {}; }
-    std::optional<runtime::prefix_cache::PersistResult> save_prefix_cache_now(CancellationView) const { return {}; }
+    std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan&, const ResumeState*);
+    bool hybrid_reclaim(runtime::ContextResourceUsage);
+    bool hybrid_poll_storage();
+    bool hybrid_source_pending() const noexcept { return waiting_for_ssd_; }
+    bool hybrid_storage_due() const noexcept { return prefix_ && prefix_->ssd_due(); }
+    std::optional<std::chrono::steady_clock::time_point> hybrid_storage_retry_at() const {
+        return prefix_ ? prefix_->ssd_retry_at() : std::nullopt;
+    }
+    std::optional<runtime::prefix_cache::PersistResult> save_prefix_cache_now(const CancellationView& abandoned);
     std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
     std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept;
-    CacheStats hybrid_stats() const noexcept { return {}; }
+    CacheStats hybrid_stats() const noexcept;
     std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool) const { return {}; }
     std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
-    std::uint64_t hybrid_cache_epoch() const noexcept { return 0; }
+    std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
     bool hybrid_holds_stale() const noexcept { return false; }
-    void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>) {}
+    void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
     void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {}
-    void maintain() {}
-    void maintain_busy() {}
-    void set_maintenance_waker(std::function<void()>) {}
+    void maintain() {
+        hybrid_poll_storage();
+        if (pressure_) { pressure_->maintain(true); }
+        save_expert_state(false);
+    }
+    void maintain_busy() {
+        // The Engine calls hybrid_poll_storage immediately after
+        // maintenance. Only that call may consume a promotion's
+        // completion and request a new admission scan.
+        if (pressure_) { pressure_->maintain(false); }
+    }
+    void set_maintenance_waker(std::function<void()> wake) {
+        if (pressure_) { pressure_->set_waker(wake); }
+        if (prefix_ && prefix_->ssd()) { prefix_->ssd()->set_waker(std::move(wake)); }
+    }
     std::uint64_t engine_thread_cpus() const noexcept { return 0; }
 
 private:
     Lane& lane(SequenceHandle);
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
+    void release_prefix(Lane& lane) noexcept;
+    void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source);
+    void capture_prefix(Lane& lane, std::uint32_t slot);
+    bool make_room(std::uint32_t pages);
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false);
-    SparseMqaCall draft_call(int start, int width) const;
-    void record_history(int start, int width, bool first_ready = false);
-    PendingBatch speculate(SequenceHandle s, int drafts, runtime::TokenMaskProvider* provider);
+    void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
+                      bool decode, bool head, int landing_slots);
+    DecodeGraphExecutable& graph(int batch, int width, int bound);
+    SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width);
+    SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
+    void record_history(SequenceHandle s, int offset, int width, bool first_ready = false);
+    PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
     void sync();
     void settle_experts(std::span<const std::uint8_t> live = {});
+    void save_expert_state(bool shutdown) noexcept;
+    void expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept;
     void count(int lane, std::span<const TokenId> tokens);
 
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
@@ -132,12 +174,30 @@ private:
     std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.
     std::optional<DeviceKVPagePool> pool_;
+    std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
+    std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_;
+    std::uint64_t next_capture_ = 0;
+    bool waiting_for_ssd_ = false;
+    std::filesystem::path prefix_file_;
+    std::string fingerprint_;
+    std::uint64_t saved_writes_ = 0;
+    PrefixCacheSaveControl save_control_;
+    std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
     std::vector<Lane> lanes_;
     std::vector<ops::MoeExpertSource> sources_;
     std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
+    std::filesystem::path expert_file_;
+    std::string expert_identity_;
+    DiagnosticObserver expert_observer_;
+    runtime::expert_offload::expert_cache::StateSaveSchedule expert_schedule_;
+    std::unique_ptr<runtime::expert_offload::RouteTrace> trace_;
+    runtime::expert_offload::RouteTraceRound trace_round_;
+    std::array<std::int32_t, kMaxLanes> trace_lanes_{};
     int route_columns_ = 0;
     bool route_decode_ = false;
     ExpertCacheStats cache_stats_;
+    std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
+    std::vector<DecodeGraphExecutable> graphs_;
 };
 
 } // namespace infernix::models::mistral5

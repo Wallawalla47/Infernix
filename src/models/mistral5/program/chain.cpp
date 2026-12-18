@@ -2,6 +2,7 @@
 
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/embedding.h"
+#include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
 
@@ -9,25 +10,30 @@
 
 namespace infernix::models::mistral5 {
 
-SparseMqaCall Program::draft_call(int start, int width) const {
+SparseMqaCall Program::draft_call(std::span<const SequenceHandle> rows, int shift, int width) {
+    // Only an uncached single lane can use identity draft pages.
+    // Shared pages follow the trunk table even with one active lane.
+    if (plan_.lanes > 1 || prefix_) { return page_call(rows, shift, width); }
+    const int start = static_cast<int>(lane(rows.front()).processed) + shift;
     if (start < 0 || width < 1 || start + width > plan_.context) {
         throw std::logic_error("Mistral 5 draft history range");
     }
-    const auto pages = plan_.draft_table.bind(backing_);
     const auto absolute = plan_.positions.bind(backing_);
-    const auto rows = absolute.slice(0, start, width);
-    return {.batch = {.block_tables = pages, .table_rows = absolute.slice(0, 0, 1), .positions = rows,
+    const auto pages = absolute.slice(0, 0, plan_.pages_per_lane).view({plan_.pages_per_lane, 1});
+    const auto positions = absolute.slice(0, start, width);
+    return {.batch = {.block_tables = pages, .table_rows = absolute.slice(0, 0, 1), .positions = positions,
                       .batch = 1, .width = width, .context_bound = start + width},
-            .index_tables = pages, .index_slots = rows, .max_context = plan_.context};
+            .index_tables = pages, .index_slots = positions, .max_context = plan_.context};
 }
 
 // Input t supplies the successor embedding of hidden[t-1]. At a
 // committed frontier N, draft rows [0,N-1) are valid and carry contains
 // hidden[N-1]. Later provisional rows are overwritten before any use.
-void Program::record_history(int start, int width, bool first_ready) {
+void Program::record_history(SequenceHandle s, int offset, int width, bool first_ready) {
+    const int start = static_cast<int>(lane(s).processed);
     const auto stream = device_.stream;
-    auto carry = plan_.carry.bind(backing_);
-    const auto hidden = plan_.hidden.bind(backing_);
+    auto carry = plan_.carry.bind(backing_).slice(1, static_cast<int>(s.lane), 1);
+    const auto hidden = plan_.hidden.bind(backing_).slice(1, offset, width);
     // Proposal zero already stored the true predecessor/anchor pair.
     // Every later proposal used a draft hidden, even when its ID matched.
     const int skip = (start == 0 || first_ready) ? 1 : 0;
@@ -42,101 +48,132 @@ void Program::record_history(int start, int width, bool first_ready) {
                                            (n - 1) * carry.bytes(), cudaMemcpyDeviceToDevice, stream));
             }
         }
-        const auto ids = plan_.ids.bind(backing_).slice(0, skip, n);
+        const auto ids = plan_.ids.bind(backing_).slice(0, offset + skip, n);
         auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, n);
         ops::embedding(ids, model_.embedding, embedding, stream);
-        mtp_history(model_.draft->stem, embedding, previous, *state_.draft, draft_call(start + skip - 1, n),
+        mtp_history(model_.draft->stem, embedding, previous, *state_.draft, draft_call({&s, 1}, skip - 1, n),
                     main_, stream);
     }
     CUDA_CHECK(cudaMemcpyAsync(carry.data, hidden.slice(1, width - 1, 1).data, carry.bytes(),
                                cudaMemcpyDeviceToDevice, stream));
 }
 
-PendingBatch Program::speculate(SequenceHandle s, int drafts, runtime::TokenMaskProvider* provider) {
-    auto& l = lane(s);
-    const int start = static_cast<int>(l.processed);
-    const int width = drafts + 1;
-    if (start < 1 || l.tokens.size() != l.processed + 1 || drafts < 1 || drafts > plan_.drafts ||
-        start + width > plan_.context) {
-        throw std::logic_error("Mistral 5 invalid chain frontier");
-    }
+PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider) {
+    const int batch = static_cast<int>(rows.size());
+    const int width = drafts + 1, columns = batch * width;
     const auto stream = device_.stream;
     const int vocab = model_.head.n;
-    auto ids = plan_.ids.bind(backing_).slice(0, 0, width);
-    upload_pinned(ids.data, &l.tokens.back(), sizeof(TokenId), stream);
-    auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, 1);
-    auto next = plan_.draft_hidden.bind(backing_);
-    auto previous = plan_.carry.bind(backing_);
-    auto logits = plan_.logits.bind(backing_).slice(1, 0, width);
-    auto proposal = logits.slice(1, 0, 1);
-    for (int i = 0; i < drafts; ++i) {
-        ops::embedding(ids.slice(0, i, 1), model_.embedding, embedding, stream);
-        auto hidden = next.slice(1, i % 2, 1);
-        draft_forward(*model_.draft, embedding, previous, *state_.draft, draft_call(start - 1 + i, 1),
-                      model_.expert_activation, hidden, main_, stream);
-        vocabulary_logits(model_, hidden, proposal, main_, stream);
-        auto token = ids.slice(0, i + 1, 1);
-        ops::argmax(proposal, token, vocab, stream);
-        previous = hidden;
-    }
-    // All K proposals and their anchor stay on device. GDP writes only
-    // transition records. Main KV is private and visible up to each query.
-    run({&s, 1}, width, true, true, true);
-    auto winners = plan_.winners.bind(backing_).slice(0, 0, width);
-    const auto& sampling = l.options.sampling;
-    ops::SamplingConfig cfg;
-    cfg.temperature = sampling.temperature;
-    cfg.top_k = sampling.top_k;
-    cfg.top_p = sampling.top_p;
-    cfg.min_p = sampling.min_p;
-    cfg.seed = sampling.seed;
-    cfg.gumbel_max = true;
-    cfg.frequency_penalty = sampling.frequency_penalty;
-    cfg.presence_penalty = sampling.presence_penalty;
-    if (cfg.presence_penalty != 0 || cfg.frequency_penalty != 0) {
-        // Acceptance updates these counts speculatively. The lane counts
-        // change only after the output session has shortened the batch.
-        auto copy = plan_.counts_copy.bind(backing_);
-        CUDA_CHECK(cudaMemcpyAsync(copy.data, plan_.counts.bind(backing_).data, copy.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
-        cfg.token_counts = static_cast<int*>(copy.data);
-    }
-    if (provider) {
-        const auto ban = provider->reasoning_ban(0);
-        cfg.reasoning_close = ban.close;
-        cfg.reasoning_ends[0] = ban.ends[0];
-        cfg.reasoning_ends[1] = ban.ends[1];
-        cfg.reasoning_withheld = ban.withheld;
-    }
-    if (cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0) {
-        ops::argmax(logits, winners, vocab, stream);
+    std::array<int, kMaxLanes> slots{}, bad{};
+    std::array<int, 3 * kMaxLanes> params{};
+    std::array<ops::SamplingConfig, kMaxLanes> sampling{};
+    auto faults = plan_.nonfinite.bind(backing_).slice(0, 0, batch);
+    bool need_argmax = false;
+    for (int b = 0; b < batch; ++b) {
+        auto& l = lane(rows[b]);
+        const int start = static_cast<int>(l.processed);
+        if (start < 1 || l.tokens.size() != l.processed + 1 || drafts < 1 || drafts > plan_.drafts ||
+            start + width > plan_.context) {
+            throw std::logic_error("Mistral 5 invalid chain frontier");
+        }
+        slots[b] = static_cast<int>(rows[b].lane);
+        params[b] = drafts;
+        params[batch + b] = start;
+        params[2 * batch + b] = l.tokens.back();
+        const auto& s = l.options.sampling;
+        auto& cfg = sampling[b];
+        cfg.temperature = s.temperature;
+        cfg.top_k = s.top_k;
+        cfg.top_p = s.top_p;
+        cfg.min_p = s.min_p;
+        cfg.seed = s.seed;
+        cfg.gumbel_max = true;
+        cfg.frequency_penalty = s.frequency_penalty;
+        cfg.presence_penalty = s.presence_penalty;
+        cfg.nonfinite = static_cast<int*>(faults.data) + b;
+        if (cfg.presence_penalty != 0 || cfg.frequency_penalty != 0) {
+            // Verification mutates compact scratch counts. Each lane
+            // counts just the published prefix on commit.
+            auto copy = plan_.counts_copy.bind(backing_).slice(1, b, 1);
+            const auto counts = plan_.counts.bind(backing_).slice(1, slots[b], 1);
+            CUDA_CHECK(cudaMemcpyAsync(copy.data, counts.data, copy.bytes(), cudaMemcpyDeviceToDevice, stream));
+            cfg.token_counts = static_cast<int*>(copy.data);
+        }
+        if (provider) {
+            const auto ban = provider->reasoning_ban(b);
+            cfg.reasoning_close = ban.close;
+            cfg.reasoning_ends[0] = ban.ends[0];
+            cfg.reasoning_ends[1] = ban.ends[1];
+            cfg.reasoning_withheld = ban.withheld;
+        }
+        need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0;
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
-    const auto faults = plan_.nonfinite.bind(backing_);
-    cfg.nonfinite = static_cast<int*>(faults.data);
     CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
-    upload_pinned(configs, &cfg, sizeof(cfg), stream);
+    upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
     const auto data = plan_.acceptance.bind(backing_);
-    const int params[] = {drafts, start, l.tokens.back()};
-    upload_pinned(data.data, params, sizeof(params), stream);
-    auto length = data.slice(0, 1, 1), anchor = data.slice(0, 2, 1);
-    auto licensed = data.slice(0, 3, 1), accepted = data.slice(0, 4, 1);
-    auto out = plan_.sampled.bind(backing_).slice(0, 0, width);
-    WorkspaceArena work(plan_.sample.bind(backing_));
-    ops::speculative_accept_greedy_drafts(winners, logits, ids.slice(0, 1, drafts), data.slice(0, 0, 1),
-                                          length, anchor, out, licensed, accepted, vocab, configs, work, stream);
-    PendingBatch result;
-    int bad = 0;
-    CUDA_CHECK(cudaMemcpyAsync(result.tokens_.data(), out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(&result.licensed_, licensed.data, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(&bad, faults.data, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    sync();
-    if (result.licensed_ < 1 || result.licensed_ > width) { throw std::logic_error("bad MTP acceptance count"); }
-    if (bad || runtime::testing::take_nonfinite_fault()) {
-        result.failures_[0] = runtime::PendingRowFailure::NonFiniteLogits;
+    upload_pinned(data.data, params.data(), 3 * batch * sizeof(int), stream);
+    const auto extents = data.slice(0, 0, batch);
+    auto lengths = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
+    auto licensed = data.slice(0, 3 * batch, batch), accepted = data.slice(0, 4 * batch, batch);
+    auto ids = plan_.ids.bind(backing_).slice(0, 0, columns);
+    auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, batch);
+    auto next = plan_.draft_hidden.bind(backing_);
+    const auto carry = plan_.carry.bind(backing_);
+    auto previous = carry.slice(1, slots[0], 1);
+    if (batch > 1) {
+        previous = plan_.previous.bind(backing_).slice(1, 0, batch);
+        ops::gather_listed_columns(carry, std::span(slots).first(batch), previous, stream);
     }
-    current_[0] = s;
-    result.rows_ = 1;
+    auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
+    auto proposal = logits.slice(1, 0, batch);
+    auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
+    auto offered = batch == 1 ? ids.slice(0, 1, drafts)
+                              : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
+    auto token = anchors;
+    if (batch == 1) { upload_pinned(ids.data, &params[2], sizeof(int), stream); }
+    for (int i = 0; i < drafts; ++i) {
+        ops::embedding(token, model_.embedding, embedding, stream);
+        auto hidden = next.slice(1, i % 2 * batch, batch);
+        draft_forward(*model_.draft, embedding, previous, *state_.draft, draft_call(rows, i - 1, 1),
+                      model_.expert_activation, hidden, main_, stream);
+        vocabulary_logits(model_, hidden, proposal, main_, stream);
+        // Argmax returns one packed column per active row. The
+        // verifier consumes all proposals of row b contiguously.
+        const bool strided = batch > 1 && drafts > 1;
+        token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
+        ops::argmax(proposal, token, vocab, stream);
+        if (strided) {
+            CUDA_CHECK(cudaMemcpy2DAsync(static_cast<int*>(offered.data) + i, drafts * sizeof(int),
+                                         token.data, sizeof(int), sizeof(int), batch, cudaMemcpyDeviceToDevice, stream));
+        }
+        previous = hidden;
+    }
+    if (batch > 1) {
+        auto verify = ids.view({width, batch});
+        ops::speculative_prepare_verify_ids(anchors, offered.view({drafts, batch}), extents, verify, stream);
+    }
+    run(rows, width, true, true, true);
+    if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
+    auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
+    WorkspaceArena work(plan_.sample.bind(backing_));
+    ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
+                                          offered.view({drafts, batch}), extents, lengths, anchors, out, licensed,
+                                          accepted, vocab, configs, work, stream);
+    PendingBatch result;
+    CUDA_CHECK(cudaMemcpyAsync(result.tokens_.data(), out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(result.licensed_.data(), licensed.data, licensed.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(bad.data(), faults.data, faults.bytes(), cudaMemcpyDeviceToHost, stream));
+    sync();
+    for (int b = 0; b < batch; ++b) {
+        if (result.licensed_[b] < 1 || result.licensed_[b] > width) {
+            throw std::logic_error("bad MTP acceptance count");
+        }
+        if (bad[b] || runtime::testing::take_nonfinite_fault()) {
+            result.failures_[b] = runtime::PendingRowFailure::NonFiniteLogits;
+        }
+        current_[b] = rows[b];
+    }
+    result.rows_ = batch;
     result.width_ = width;
     result.owner_ = this;
     result.serial_ = pending_ = ++serial_;

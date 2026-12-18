@@ -41,6 +41,9 @@ struct StateLayout {
     std::size_t bytes = 0; // device backing, including alignment gaps
     std::size_t flag_bytes = 0; // separate mapped host allocation for BF16 packed
 
+    // One lease addresses matching trunk and draft page numbers.
+    [[nodiscard]] DeviceKVPagePoolLayout page_bundle() const;
+
     // Caller zeros initial states and tags and owns the VQ selectors
     // (one per execution row in this call) and mapped overflow flags.
     [[nodiscard]] StateViews bind(DeviceSpan backing, Tensor selectors = {},

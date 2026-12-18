@@ -109,7 +109,12 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
             expected.push_back(engine.generate(engine.prepare_tokens(t.input), t.request).generated_token_ids);
         }
     }
+    automatic.use_cuda_graph = true;
+    const auto captured = Engine::plan(automatic);
     Engine engine(automatic);
+    check(engine.options().use_cuda_graph && captured.vram.graph_allowance_bytes.value_or(0) &&
+          captured.vram.graph_allowance_bytes == engine.memory_summary().cuda_graph_allowance_bytes,
+          "startup graph budget for automatic MTP");
     const auto& spec = engine.options().speculative;
     check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 1 &&
           !spec.backend_auto && !spec.draft_tokens_auto, "automatic backend unresolved");
@@ -119,6 +124,115 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
         check(got.generated_token_ids == expected[i], "automatic chain changed greedy or sampled IDs");
     }
     check(engine.runtime_stats().speculative_accepted_tokens > 0, "auto never accepted");
+}
+
+// The nine-page pool fills with one crossing row and seven one-page
+// rows. A ninth request needs two pages as the earlier rows retire.
+void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
+    options.speculative = {};
+    options.kv_cache = storage;
+    options.max_concurrency = 1;
+    options.prefill_chunk = 128;
+    std::vector<Trial> jobs;
+    {
+        Engine plain(options);
+        const auto text = plain.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
+        for (int i = 0; i < 9; ++i) {
+            Trial t;
+            const int n = i == 0 ? 60 : i == 8 ? 67 : i + 5;
+            for (int j = 0; j < n; ++j) { t.input.push_back(text[(j + 2 * i) % text.size()]); }
+            t.request.output.raw = true;
+            t.request.stop.include_model_defaults = false;
+            t.request.execution.requested_output_tokens = i == 0 ? 44 : 26 + i;
+            auto& sample = t.request.execution.sampling;
+            sample.temperature = (i % 2) ? 0.8F : 0.0F;
+            sample.top_k = 16;
+            sample.seed = 317 + i;
+            sample.presence_penalty = i % 3 == 0 ? 0.0F : 0.625F;
+            sample.frequency_penalty = i % 3 == 0 ? 0.0F : 0.25F;
+            const auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
+            t.plain = result.generated_token_ids;
+            t.reason = result.finish_reason;
+            check(t.plain.size() == t.request.execution.requested_output_tokens, "concurrency baseline");
+            jobs.push_back(std::move(t));
+        }
+    }
+    options.max_concurrency = 8;
+    options.use_cuda_graph = depth != 3;
+    options.speculative.backend = SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens = depth;
+    const auto full = Engine::plan(options);
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(513);
+    if (storage == KvCacheStorage::Fp8E4M3Row256) {
+        const auto room = full.vram.headroom_bytes + full.vram.left_bytes + full.vram.expert_cache_bytes.value_or(0);
+        constexpr auto allowance = 1536ULL << 20;
+        if (room > allowance) { options.vram_headroom_bytes = room - allowance; }
+    }
+    const auto plan = Engine::plan(options);
+    check(full.fits && plan.fits && plan.vram.kv_tokens == 576, "shared MTP pool");
+    Engine engine(options);
+    const auto memory = engine.memory_summary();
+    check(engine.options().use_cuda_graph == options.use_cuda_graph &&
+          plan.vram.graph_allowance_bytes == memory.cuda_graph_allowance_bytes &&
+          bool(memory.cuda_graph_allowance_bytes) == options.use_cuda_graph, "C8 graph resolution");
+    std::printf("C8 K%u graph allowance %llu actual %llu bytes\n", depth,
+                static_cast<unsigned long long>(memory.cuda_graph_allowance_bytes),
+                static_cast<unsigned long long>(memory.cuda_graph_measured_bytes));
+    const auto submit = [&](const Trial& t) { return engine.submit(engine.prepare_tokens(t.input), t.request); };
+    std::vector<GenerationHandle> handles;
+    for (const auto& t : jobs) { handles.push_back(submit(t)); }
+    unsigned long long drafted = 0, accepted = 0, verification = 0;
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        const auto result = handles[i].wait();
+        const auto& t = jobs[i];
+        if (result.generated_token_ids != t.plain || result.finish_reason != t.reason) {
+            throw std::runtime_error("concurrent chain vs plain, row " + std::to_string(i) +
+                                     ", K=" + std::to_string(depth));
+        }
+        verification += result.speculative.rounds;
+        drafted += result.speculative.drafted_tokens;
+        accepted += result.speculative.accepted_tokens;
+    }
+    const auto stats = engine.runtime_stats();
+    const auto rounds = stats.execution.decode_by_batch[7].count;
+    std::printf("MTP K%u eight-row batches %llu accepted %llu/%llu frames %u\n", depth,
+                static_cast<unsigned long long>(rounds), accepted, drafted, stats.memory.device.expert_frames);
+    check(verification > stats.execution.decode_by_batch[0].count, "verified only solo rows");
+    check(rounds && accepted && accepted < drafted && !stats.device_main_kv_occupied_pages &&
+          stats.memory.device.mtp_kv, "missing concurrent verification or leaked pages");
+    if (storage == KvCacheStorage::Fp8E4M3Row256) {
+        check(stats.expert_cache && stats.expert_cache->promotions > stats.expert_cache->frames,
+              "missing cache replacement under pressure");
+    }
+
+    // Shorten one row at a stop, run a forced row one token at a time,
+    // and require an independent penalized row to survive compaction.
+    auto forced = jobs[1];
+    forced.request.execution.requested_output_tokens = 3;
+    const std::vector<TokenId> wanted(forced.input.begin(), forced.input.begin() + 3);
+    forced.request.execution.constraint.steps = {{wanted[0]}, {wanted[1]}, {wanted[2]}};
+    auto stopped = jobs[2];
+    stopped.request.stop.token_ids = {stopped.plain[5]};
+    auto a = submit(jobs[0]);
+    auto b = submit(forced);
+    auto c = submit(stopped);
+    auto d = submit(jobs[5]);
+    const auto constrained = b.wait();
+    const auto early = c.wait();
+    check(constrained.generated_token_ids == wanted && !constrained.speculative.rounds,
+          "mixed forced row");
+    check(early.finish_reason == FinishReason::StopToken && early.generated_token_ids.size() < stopped.plain.size(),
+          "independent stop");
+    check(a.wait().generated_token_ids == jobs[0].plain && d.wait().generated_token_ids == jobs[5].plain,
+          "constrained sibling changed another row");
+
+    auto survivor = submit(jobs[3]);
+    auto cancelled = submit(jobs[4]);
+    check(cancelled.wait(nullptr, CancellationView([] { return true; })).finish_reason == FinishReason::Cancelled,
+          "MTP cancellation");
+    check(survivor.wait().generated_token_ids == jobs[3].plain, "MTP cancellation damaged sibling");
+    check(submit(jobs[4]).wait().generated_token_ids == jobs[4].plain, "MTP slot reuse after cancellation");
+    check(!engine.runtime_stats().device_main_kv_occupied_pages, "MTP pages leaked");
 }
 
 void test(const char* path) {
@@ -173,10 +287,6 @@ void test(const char* path) {
         cases.push_back({cases[1].input, stop, std::move(result.generated_token_ids), result.finish_reason});
     }
     opts.speculative.backend = SpeculativeBackend::Mtp;
-    opts.max_concurrency = 2;
-    bool refused = false;
-    try { (void)Engine::plan(opts); } catch (const std::invalid_argument&) { refused = true; }
-    check(refused, "unsupported multi-lane MTP");
     opts.max_concurrency = 1;
     for (const auto depth : {1U, 3U, 7U}) {
         opts.speculative.draft_tokens = depth;
@@ -238,6 +348,9 @@ void test(const char* path) {
               stats.speculative_accepted_tokens >= accepted, "chain resource and acceptance counters");
     }
     automatic_depth(opts, cases);
+    concurrent_chain(opts, KvCacheStorage::BFloat16, 1);
+    concurrent_chain(opts, KvCacheStorage::Int8Group64, 3);
+    concurrent_chain(opts, KvCacheStorage::Fp8E4M3Row256, 7);
     std::puts("PASS greedy and sampled MTP, termination, frontier, fault recovery and automatic INT8 depth");
 }
 } // namespace

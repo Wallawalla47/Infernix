@@ -1,0 +1,374 @@
+// Real Nano prefix images. Compare complete logits after a restore
+// with the same Engine run from the root, including page eviction.
+#include "infernix/engine.h"
+#include "runtime/expert_offload/prefix_pressure.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+using namespace infernix;
+
+void require(bool ok, const char* what) {
+    if (!ok) { throw std::runtime_error(what); }
+}
+
+RequestOptions request(bool reuse, unsigned outputs) {
+    RequestOptions r;
+    r.output.raw = true;
+    r.stop.include_model_defaults = false;
+    r.execution.requested_output_tokens = outputs;
+    r.execution.sampling.temperature = 0.0F;
+    r.execution.allow_prefix_reuse = reuse;
+    return r;
+}
+
+void compare(Engine& engine, const std::vector<TokenId>& prompt, unsigned reuse) {
+    auto forced = request(false, 3);
+    forced.execution.constraint.steps = {{prompt[2]}, {prompt[3]}, {prompt[4]}};
+    forced.execution.constraint.capture_logits = true;
+    const auto root = engine.generate(engine.prepare_tokens(prompt), forced);
+    require(!root.reused_prompt_tokens && root.constrained_draws.size() == 3, "cold controls");
+    forced.execution.allow_prefix_reuse = true;
+    const auto resumed = engine.generate(engine.prepare_tokens(prompt), forced);
+    std::printf("prompt %zu reused %u expected %u, cold %.4f s, reuse %.4f s\n", prompt.size(),
+                resumed.reused_prompt_tokens, reuse, root.timings.prefill_seconds, resumed.timings.prefill_seconds);
+    require(resumed.reused_prompt_tokens == reuse && resumed.constrained_draws.size() == 3, "wrong prefix");
+    for (int i = 0; i < 3; ++i) {
+        const auto& logits = resumed.constrained_draws[i].logits;
+        const auto& control = root.constrained_draws[i].logits;
+        require(logits.size() == 262144 && control.size() == logits.size() &&
+                !std::memcmp(logits.data(), control.data(), logits.size() * sizeof(float)), "stale restored logits");
+    }
+}
+
+void exercise(const char* file, bool mtp) {
+    std::atomic<std::uint64_t> available{64ULL << 30};
+    struct ResetReader {
+        ~ResetReader() { runtime::paged_prefix::testing::set_ram_available({}); }
+    } reset;
+    runtime::paged_prefix::testing::set_ram_available([&] { return available.load(); });
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 2;
+    o.max_context = 512;
+    o.prefill_chunk = 128;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
+    o.kv_cache = mtp ? KvCacheStorage::Int8Group64 : KvCacheStorage::BFloat16;
+    o.context_cache.enabled = true;
+    o.ram_resize = mtp;
+    o.context_cache.host_capacity_bytes = 1ULL << 20;
+    o.fast_paths = o.use_cuda_graph = false;
+    if (mtp) {
+        o.use_cuda_graph = true;
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 3;
+    }
+    require(!Engine::plan(o).fits, "one MiB cannot hold a GDP image");
+    o.context_cache.host_capacity_bytes = 384ULL << 20;
+    const auto plan = Engine::plan(o);
+    require(plan.fits && plan.ram.host_context_bytes.value_or(0) > (350ULL << 20), "host tier planning");
+    Engine engine(o);
+    require(engine.options().context_cache.host_capacity_bytes == plan.ram.host_context_bytes, "host size mismatch");
+    const auto sample = engine.tokenize_text("A river crosses a bridge. The nearest village is on a hill. ");
+    const auto make = [&](int n, int offset) {
+        std::vector<TokenId> ids;
+        for (int i = 0; i < n; ++i) { ids.push_back(sample[(i + offset) % sample.size()]); }
+        return ids;
+    };
+    auto start = make(194, 0);
+    const auto first = engine.generate(engine.prepare_tokens(start), request(true, 12));
+    require(!first.reused_prompt_tokens && first.generated_token_ids.size() == 12, "initial generation");
+    const auto hit = engine.generate(engine.prepare_tokens(start), request(true, 12));
+    require(hit.reused_prompt_tokens == 193 && hit.generated_token_ids == first.generated_token_ids,
+            "identical prompt after generated suffix");
+    if (mtp) { require(hit.speculative.rounds > 0, "restored MTP did not verify"); }
+    if (mtp) {
+        const auto capacity = [&] { return engine.runtime_stats().hybrid_host_capacity_bytes; };
+        const auto wait_until = [&](auto ready) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!ready(capacity())) {
+                require(std::chrono::steady_clock::now() < end, "prefix RAM resize timeout");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+        const auto initial = capacity();
+        available = 1ULL << 30;
+        wait_until([&](auto n) { return n && n < initial; });
+        const auto reduced = capacity();
+        compare(engine, start, 193);
+        available = 64ULL << 30;
+        wait_until([&](auto n) { return n >= initial; });
+        std::printf("PASS prefix RAM %llu -> %llu -> %llu bytes\n",
+                    static_cast<unsigned long long>(initial), static_cast<unsigned long long>(reduced),
+                    static_cast<unsigned long long>(capacity()));
+    }
+    compare(engine, start, 193);
+    const auto disabled = engine.generate(engine.prepare_tokens(start, false), request(true, 1));
+    require(!disabled.reused_prompt_tokens, "identity disabled");
+
+    // The same three full pages and one partial position feed two
+    // continuations. Neither may change the snapshot's tail.
+    auto other = start;
+    other.back() = start.back() == sample.front() ? sample.back() : sample.front();
+    require(other != start, "need two continuations");
+    auto a = engine.submit(engine.prepare_tokens(start), request(true, 12));
+    auto b = engine.submit(engine.prepare_tokens(other), request(true, 12));
+    const auto x = a.wait();
+    const auto y = b.wait();
+    require(x.reused_prompt_tokens == 193 && y.reused_prompt_tokens == 193 &&
+            x.generated_token_ids == first.generated_token_ids, "shared path or private tail");
+    require(y.generated_token_ids == engine.generate(engine.prepare_tokens(other), request(false, 12)).generated_token_ids,
+            "second continuation was contaminated");
+
+    // Cancel only after admission. The restored lane's path may
+    // still be shared with the other request when it is released.
+    struct Sink final : OutputSink {
+        void start(GenerationStart) override {}
+        void progress(PromptProgress) override {}
+        void timing(GenerationTimingObservation) override {}
+        void publish(OutputDelta) override {}
+        void tool_call(ToolCallDelta) override {}
+    } sink;
+    auto keep = engine.submit(engine.prepare_tokens(start), request(true, 12));
+    auto stop = engine.submit(engine.prepare_tokens(other), request(true, 128), OutputConsumerMode::Streaming);
+    require(stop.await_admission(), "could not admit cancellation probe");
+    require(stop.wait(&sink, CancellationView([] { return true; })).finish_reason == FinishReason::Cancelled,
+            "cache cancellation");
+    require(keep.wait().generated_token_ids == first.generated_token_ids, "cache cancellation damaged sibling");
+    compare(engine, other, 193);
+
+    // Change the successor of a full block. Its last draft row
+    // depends on that successor. Both branches must stay restorable.
+    auto fork = start;
+    ++fork[64];
+    compare(engine, fork, 0);
+    compare(engine, fork, 193);
+    compare(engine, start, 193);
+
+    // A snapshot at a page boundary leaves all Main pages full.
+    // MTP deliberately chooses one earlier to own the draft tail.
+    auto boundary = make(193, 1);
+    compare(engine, boundary, 0);
+    compare(engine, boundary, mtp ? 191 : 192);
+    // Reserve all eight pages, forcing the earlier paths to Host.
+    const auto pressure = engine.generate(engine.prepare_tokens(make(490, 3)), request(false, 1));
+    require(!pressure.reused_prompt_tokens, "unexpected pressure reuse");
+    const auto before = engine.runtime_stats();
+    compare(engine, start, 193);
+    const auto stats = engine.runtime_stats();
+    require(stats.hybrid_host_block_restores >= before.hybrid_host_block_restores + 3 &&
+            stats.hybrid_host_image_restores > before.hybrid_host_image_restores &&
+            stats.memory.device.kv_used == 0, "pressure did not restore state and full pages from host");
+    require(stats.hybrid_reused_tokens && stats.memory.host.prefix && stats.memory.host.prefix_used,
+            "missing prefix use counters");
+    std::printf("PASS prefix, MTP=%d reused %llu host used %llu bytes\n", mtp,
+                static_cast<unsigned long long>(stats.hybrid_reused_tokens),
+                static_cast<unsigned long long>(stats.memory.host.prefix_used));
+}
+void verify_trace(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    const auto read = [&](auto& buffer) {
+        input.read(reinterpret_cast<char*>(buffer.data()), buffer.size() * sizeof(buffer.front()));
+        require(input.good(), "truncated expert trace");
+    };
+    std::array<unsigned, 16> header;
+    read(header);
+    require(!std::memcmp(header.data(), "NRTRACE1", 8) && header[2] == 3 && header[3] > 0 &&
+            header[4] == 512 && header[5] == 10 && header[6] && header[7] == 128 &&
+            header[8] == 1 && header[9] == 2 && header[10] == 1 && header[12] == 128,
+            "expert trace setup");
+    unsigned committed = 0, verify = 0, prompt = 0;
+    while (input.peek() != EOF) {
+        std::array<unsigned, 8> r;
+        read(r);
+        require(r[0] <= 3 && r[1] <= header[7] && r[1] && r[2] == 1 && r[3] == r[1] &&
+                r[7] == header[6], "trace round shape");
+        std::array<int, 1> lanes;
+        read(lanes);
+        require(lanes[0] == 0, "trace physical lane");
+        std::vector<unsigned char> live((r[1] + 3) / 4 * 4);
+        read(live);
+        const auto kept = static_cast<unsigned>(std::count(live.begin(), live.end(), 1));
+        require(kept == r[4] && kept && kept <= r[1] && std::is_sorted(live.rbegin(), live.rend()),
+                "trace accepted prefix");
+        committed += kept;
+        if (r[0] == 0) {
+            require(r[6] == prompt && r[5] == std::min(10U, r[1]), "trace prompt frontier");
+            prompt += kept;
+        }
+        if (r[0] == 3) {
+            require(r[1] == 2 && r[5] == 1, "trace K1 width");
+            ++verify;
+        }
+        std::vector<int> routes(header[3] * header[5] * r[1]);
+        read(routes);
+        for (std::size_t i = 0; i < routes.size(); i += 10) {
+            auto begin = routes.begin() + i;
+            std::sort(begin, begin + 10);
+            require(*begin >= 0 && begin[9] < 512 && std::adjacent_find(begin, begin + 10) == begin + 10,
+                    "expert trace must contain ten distinct IDs");
+        }
+    }
+    require(prompt == 390 && committed == 390 + 17 && verify, "expert trace coverage");
+    std::printf("PASS expert trace %u prompt, %u committed, %u verify rounds\n", prompt, committed, verify);
+}
+
+void restart(const char* file) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("infernix-m5-" +
+                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    require(fs::create_directory(dir), "test cache directory in use");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(dir, ignored); }
+    } cleanup{dir};
+
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 1;
+    o.max_context = 512;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.prefill_chunk = 128;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.mistral5_weights = Mistral5Weights::Default;
+    o.context_cache.host_capacity_bytes = 128ULL << 20;
+    auto& saved = o.context_cache.hybrid;
+    saved.persistent_file = dir / "prefix.cache";
+    saved.persistent_identity = "infernix_mistral5_prefix_cache_real_test";
+    o.fast_paths = o.use_cuda_graph = false;
+    o.speculative.backend = SpeculativeBackend::Mtp;
+    o.speculative.draft_tokens = 1;
+    o.expert_state_path = dir / "expert.state";
+    o.route_trace_path = dir / "rounds.bin";
+    for (const auto& collision : {o.artifact_path, o.expert_state_path, saved.persistent_file}) {
+        auto conflict = o;
+        conflict.route_trace_path = collision;
+        bool refused = false;
+        try { (void)Engine::plan(conflict); }
+        catch (const std::invalid_argument& e) {
+            const std::string_view reason = e.what();
+            refused = reason.find("overlaps a model part") != std::string_view::npos ||
+                      reason.find("must be distinct") != std::string_view::npos;
+        }
+        require(refused, "trace could overwrite input or sidecar");
+    }
+    require(!fs::exists(o.route_trace_path) && !fs::exists(o.expert_state_path), "plan produced files");
+    std::vector<TokenId> ids, expected;
+    {
+        Engine engine(o);
+        require(!engine.load_summary().prefix_cache.restored, "unexpected startup state");
+        const auto sample = engine.tokenize_text("Base case for the proof by induction. ");
+        for (int i = 0; i < 390; ++i) { ids.push_back(sample[i % sample.size()]); }
+        expected = engine.generate(engine.prepare_tokens(ids), request(true, 18)).generated_token_ids;
+        engine.stop();
+    }
+    verify_trace(o.route_trace_path);
+    o.route_trace_path.clear();
+    require(fs::exists(saved.persistent_file) && fs::file_size(o.expert_state_path) > 16, "missing shutdown files");
+    const std::vector<TokenId> probe(ids.begin(), ids.begin() + 128);
+    const auto first_call_hits = [&](Engine& engine, bool seeded) {
+        // A single prefill call has no earlier round from which it
+        // could have landed a record. Every hit must come from startup.
+        const auto result = engine.generate(engine.prepare_tokens(probe), request(false, 1));
+        require(!result.reused_prompt_tokens && result.expert_cache && result.expert_cache->routed &&
+                (result.expert_cache->hits != 0) == seeded, "expert seed or stale-state rejection");
+        std::printf("expert first call seeded=%d, hits %llu/%llu\n", seeded,
+                    static_cast<unsigned long long>(result.expert_cache->hits),
+                    static_cast<unsigned long long>(result.expert_cache->routed));
+        return result.generated_token_ids;
+    };
+    std::vector<TokenId> warm_probe;
+    {
+        Engine engine(o);
+        const auto restored = engine.load_summary().prefix_cache;
+        require(restored.restored && restored.snapshots && restored.blocks >= 6, "missing persisted path");
+        warm_probe = first_call_hits(engine, true);
+        const auto warm = engine.generate(engine.prepare_tokens(ids), request(false, 18));
+        require(warm.generated_token_ids == expected && !warm.reused_prompt_tokens && warm.expert_cache &&
+                warm.expert_cache->hits > 0, "warm experts changed generation");
+        const auto hit = engine.generate(engine.prepare_tokens(ids), request(true, 18));
+        require(hit.generated_token_ids == expected && hit.reused_prompt_tokens == 389 &&
+                hit.speculative.rounds, "persisted MTP continuation");
+        compare(engine, ids, 389);
+        engine.stop();
+    }
+    // Change only the saved expert identity. An explicit off switch
+    // must leave it untouched. The subsequent start must reject it.
+    {
+        std::fstream state(o.expert_state_path, std::ios::in | std::ios::out | std::ios::binary);
+        state.seekp(16);
+        state.put('!');
+        state.close();
+        require(state.good(), "could not mutate expert identity");
+    }
+    const auto stamp = fs::last_write_time(o.expert_state_path);
+    o.expert_state_off = true;
+    // Identical page geometry and artifact. A change of selected weights
+    // invalidates both the carried hidden vector and the whole trunk.
+    o.mistral5_weights = Mistral5Weights::Served;
+    {
+        Engine engine(o);
+        const auto rejected = engine.load_summary().prefix_cache;
+        (void)first_call_hits(engine, false);
+        require(rejected.attempted && !rejected.restored && !rejected.message.empty(), "weight mismatch accepted");
+        compare(engine, ids, 0);
+        std::printf("PASS prefix restart, incompatible weights refused (%s)\n", rejected.message.c_str());
+    }
+
+    require(fs::last_write_time(o.expert_state_path) == stamp, "--expert-state off wrote a file");
+    o.expert_state_off = false;
+    // Two host images fit, four do not. Different first tokens rule
+    // out borrowing a shorter common prefix or deduplicating the path.
+    saved.persistent_file.clear();
+    o.mistral5_weights = Mistral5Weights::Default;
+    o.context_cache.host_capacity_bytes = 68ULL << 20;
+    o.context_cache.ssd_directory = dir;
+    o.context_cache.ssd_capacity_bytes = 512ULL << 20;
+    o.context_cache.ssd_write_bytes_per_hour = ContextCacheOptions::kSsdWritesUnlimited;
+    Engine engine(o);
+    require(first_call_hits(engine, false) == warm_probe, "expert cache changed the first draw");
+    for (int i = 0; i < 4; ++i) {
+        auto distinct = ids;
+        distinct.front() = ids.front() + i;
+        const auto fresh = engine.generate(engine.prepare_tokens(distinct), request(true, 4));
+        require(!fresh.reused_prompt_tokens, "different first token hit");
+    }
+    const auto before = engine.runtime_stats();
+    compare(engine, ids, 389);
+    const auto after = engine.runtime_stats();
+    std::printf("SSD images %llu written %llu read %llu promotions %llu failures %llu\n",
+                static_cast<unsigned long long>(after.hybrid_ssd_image_writes),
+                static_cast<unsigned long long>(after.hybrid_ssd_write_bytes),
+                static_cast<unsigned long long>(after.hybrid_ssd_read_bytes),
+                static_cast<unsigned long long>(after.hybrid_ssd_promotions),
+                static_cast<unsigned long long>(after.hybrid_ssd_failures));
+    require(after.hybrid_ssd_promotions > before.hybrid_ssd_promotions && !after.hybrid_ssd_failures &&
+            after.hybrid_ssd_read_bytes && after.hybrid_ssd_write_bytes, "SSD promotion missing or failed");
+}
+} // namespace
+
+int main() {
+    const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
+    if (!file || !*file) { return 77; }
+    try {
+        exercise(file, false);
+        exercise(file, true);
+        restart(file);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

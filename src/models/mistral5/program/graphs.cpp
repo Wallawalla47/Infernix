@@ -1,0 +1,62 @@
+#include "models/mistral5/program/program.h"
+
+#include "core/vram_budget.h"
+
+#include <stdexcept>
+
+namespace infernix::models::mistral5 {
+
+DecodeGraphExecutable& Program::graph(int batch, int width, int bound) {
+    const int variants = plan_.context > 2048 ? 2 : 1;
+    return graphs_.at(((width - 1) * plan_.lanes + batch - 1) * variants + (bound > 2048));
+}
+
+void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
+    if (!plan_.generation || model_.lossless || !graphs_.empty()) { throw std::logic_error("invalid Nano capture"); }
+    const auto stream = device_.stream;
+    const auto count = decode_graph_count(plan_.lanes, plan_.drafts, plan_.context);
+    graphs_.resize(count);
+    graph_allowance_ = allowance;
+    device_.synchronize();
+    const auto before = vram.query();
+    const auto table = plan_.pages.bind(backing_);
+    auto capture = [&](int batch, int width, int bound) {
+        const auto columns = batch * width;
+        const auto slots = plan_.append.bind(backing_).slice(0, 0, columns);
+        const SparseMqaCall sparse{
+            .batch = {.block_tables = table, .table_rows = plan_.rows.bind(backing_).slice(0, 0, batch),
+                      .positions = plan_.locations.bind(backing_).slice(0, 0, columns),
+                      .batch = batch, .width = width, .context_bound = bound},
+            .index_tables = table, .index_slots = slots, .blocked_slots = slots, .max_context = plan_.context};
+        const auto free_before = trace_ ? vram.query().device_free : 0;
+        DecodeGraphDefinition definition;
+        definition.capture(stream, [&] {
+            // The decode table is initialized to -1, including the
+            // unreserved suffix on every subsequent upload. A graph
+            // can read all 16 entries even when the pool is full.
+            forward_body(sparse, state_.recurrent, true, true,
+                         cache_ ? runtime::expert_offload::ExpertResidency::kLandingSlots : 0);
+        });
+        auto& exec = graph(batch, width, bound);
+        exec.instantiate(definition);
+        exec.upload(stream);
+        if (trace_) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            using Family = runtime::expert_offload::RouteTraceGraph;
+            trace_->graph(width == 1 ? Family::Decode : Family::Verify, batch, width, free_before,
+                          vram.query().device_free);
+        }
+    };
+    for (int w = 1; w <= plan_.drafts + 1 && w < plan_.context; ++w) {
+        for (int b = 1; b <= plan_.lanes; ++b) {
+            capture(b, w, std::min(2048, plan_.context));
+            if (plan_.context > 2048) { capture(b, w, plan_.context); }
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto memory = graph_memory(before, vram.query(), true);
+    if (memory.spilled) { throw GraphMemoryExhausted("Mistral 5 CUDA graphs spilled to system memory"); }
+    graph_bytes_ = memory.bytes;
+}
+
+} // namespace infernix::models::mistral5

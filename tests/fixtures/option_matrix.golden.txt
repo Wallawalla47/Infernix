@@ -130,7 +130,7 @@ qwen35-moe-offloaded	--route-trace trace.jsonl	ok
 flash-next	--route-trace trace.jsonl	ok
 qwen4-moe	--route-trace trace.jsonl	ok
 inkling2	--route-trace trace.jsonl	refused: Inkling 2: --route-trace applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--route-trace trace.jsonl	refused: Mistral 5 uses full pinned MXFP4 expert banks
+mistral5	--route-trace trace.jsonl	ok
 qwen35-dense	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 qwen35-moe	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
 qwen35-moe-offloaded	--kv-window-dtype int8	refused: --kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)
@@ -207,91 +207,91 @@ qwen35-moe-offloaded	--cache-host-state bf16	ok
 flash-next	--cache-host-state bf16	refused: Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier
 qwen4-moe	--cache-host-state bf16	refused: Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier
 inkling2	--cache-host-state bf16	refused: Inkling 2: the prefix cache keeps snapshot state exact (--cache-host-state fp32)
-mistral5	--cache-host-state bf16	ok
+mistral5	--cache-host-state bf16	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots or tool-call holds
 qwen35-dense	--device-snapshot-slots 2	ok
 qwen35-moe	--device-snapshot-slots 2	ok
 qwen35-moe-offloaded	--device-snapshot-slots 2	ok
 flash-next	--device-snapshot-slots 2	refused: Qwen3.8-Flash-Next's prefix cache has no Device snapshot slots
 qwen4-moe	--device-snapshot-slots 2	refused: Qwen3.8-Flash-Next's prefix cache has no Device snapshot slots
 inkling2	--device-snapshot-slots 2	refused: Inkling 2: the prefix cache has no Device snapshot slots
-mistral5	--device-snapshot-slots 2	ok
+mistral5	--device-snapshot-slots 2	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots or tool-call holds
 qwen35-dense	--cache-tool-hold-secs 30	ok
 qwen35-moe	--cache-tool-hold-secs 30	ok
 qwen35-moe-offloaded	--cache-tool-hold-secs 30	ok
 flash-next	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
 qwen4-moe	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
 inkling2	--cache-tool-hold-secs 30	refused: Inkling 2: the prefix cache has no tool-call holds
-mistral5	--cache-tool-hold-secs 30	ok
+mistral5	--cache-tool-hold-secs 30	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots or tool-call holds
 qwen35-dense	--context-cost-presets presets.json	ok
 qwen35-moe	--context-cost-presets presets.json	ok
 qwen35-moe-offloaded	--context-cost-presets presets.json	ok
 flash-next	--context-cost-presets presets.json	refused: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
 qwen4-moe	--context-cost-presets presets.json	refused: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
 inkling2	--context-cost-presets presets.json	refused: Inkling 2: --context-cost-presets calibrates the Qwen3.5 prefix cache's measured cost model; the Qwen4 family and Inkling 2 weigh a prefix read against a re-prefill with a fixed fit of their own rates, which presets do not calibrate
-mistral5	--context-cost-presets presets.json	ok
+mistral5	--context-cost-presets presets.json	refused: Mistral 5 uses its own prefix costs without context-cost presets
 qwen35-dense	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 flash-next	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 inkling2	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Inkling 2: Inkling 2's drafters draft 1-7 tokens a round
-mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
-mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
-mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe-offloaded	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 flash-next	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen4-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 inkling2	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
-mistral5	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Mistral 5 MTP requires one lane, 1-7 drafts, full head, no tree, no min-p gate and bf16, fp8 or int8 KV
+mistral5	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Mistral 5 MTP requires 1-7 drafts, full head, no tree, no min-p gate and bf16, fp8 or int8 KV
 qwen35-dense	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 flash-next	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	ok
 inkling2	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
-mistral5	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
-mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Inkling 2: --ngram-session-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 requires text, no cache file and plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 requires text and plain or bundled MTP generation
 qwen35-dense	--ngram-volume volume.ngram	ok
 qwen35-moe	--ngram-volume volume.ngram	ok
 qwen35-moe-offloaded	--ngram-volume volume.ngram	ok

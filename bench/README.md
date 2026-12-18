@@ -224,7 +224,8 @@ Engine execution units by kind (`prefill`, `replay`, `control`, `decode`: count,
 batch size that ran. Schema v26 adds `expert_state` to `config` (`calibrated`: no `--expert-state`, so
 an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next,
 the Qwen4-35B-A3B FP8 artifact; the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
-written; `off`: `--expert-state off`, an empty cache, as cold measurements need; otherwise the state
+written; `off`: `--expert-state off`, an empty cache, also the default for Mistral 5 Nano without
+a state path; otherwise the state
 file read at startup and written at exit), `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
 models' RAM plan leaves free) and `a8_activations` (`--a8-activations`, the approximate 8-bit
 activation route; its speeds are not the engine's quoted ones). `config.q8_weights` records `--q8-weights` (Inkling 2's

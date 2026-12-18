@@ -1,6 +1,7 @@
 #include "models/mistral5/program/program.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -38,11 +39,85 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
     cache_ = std::move(cache);
 }
 
+void Program::expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept {
+    try {
+        if (expert_observer_.enabled && !expert_observer_.enabled(level)) { return; }
+        if (expert_observer_.callback) { expert_observer_.callback(Diagnostic{.level = level, .message = message}); }
+        else { std::fprintf(stderr, "[engine] %s\n", message.c_str()); }
+    } catch (...) {}
+}
+
+void Program::start_expert_history(const EngineOptions& o, std::string identity) {
+    namespace eo = runtime::expert_offload;
+    if (!cache_) {
+        if (!o.route_trace_path.empty()) { throw std::runtime_error("Mistral 5 route tracing needs expert frames"); }
+        return;
+    }
+    const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
+    expert_observer_ = o.diagnostic_observer;
+    if (!o.expert_state_off && !o.expert_state_path.empty()) {
+        expert_file_ = o.expert_state_path;
+        expert_identity_ = std::move(identity);
+        const auto load = eo::expert_cache::load_expert_state(expert_file_, expert_identity_, shape.layers * shape.experts);
+        if (load.state) {
+            // Seed the ranked keys up to today's physical budget.
+            // Cap stale counts as in the other offloaded Programs.
+            const auto loaded = cache_->warm_start(*load.state, 16, cache_->frames(), device_.stream);
+            expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 seeded " + std::to_string(loaded) +
+                              " routed experts from " + expert_file_.string());
+        } else {
+            expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 expert cache starts empty, " + load.message);
+        }
+        expert_schedule_.mark_clean(std::chrono::steady_clock::now(), cache_->stats().routed);
+    }
+    if (!o.route_trace_path.empty()) {
+        const eo::RouteTraceSetup setup{
+            .layers = shape.layers, .experts = shape.experts, .top_k = shape.top_k, .frames = cache_->frames(),
+            .max_columns = static_cast<unsigned>(plan_.columns()), .lanes = static_cast<unsigned>(plan_.lanes),
+            .max_width = static_cast<unsigned>(1 + plan_.drafts), .mtp_draft_tokens = static_cast<unsigned>(plan_.drafts),
+            .prefill_chunk = static_cast<unsigned>(plan_.chunk)};
+        trace_ = std::make_unique<eo::RouteTrace>(o.route_trace_path, setup);
+    }
+}
+
+void Program::save_expert_state(bool shutdown) noexcept {
+    if (shutdown) { trace_.reset(); }
+    if (expert_file_.empty() || !cache_) { return; }
+    const auto now = std::chrono::steady_clock::now();
+    const auto routed = cache_->stats().routed;
+    if (shutdown ? expert_schedule_.unchanged(routed) :
+                   !expert_schedule_.due(now, routed, std::chrono::minutes(10))) { return; }
+    expert_schedule_.attempted = now;
+    try {
+        const auto error = runtime::expert_offload::expert_cache::save_expert_state(
+            expert_file_, expert_identity_, cache_->saved_state());
+        expert_schedule_.finish(now, routed, error);
+        if (!error.empty()) {
+            expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5 expert state not saved, " + error);
+        }
+    } catch (const std::exception& e) {
+        try { expert_diagnostic(DiagnosticLevel::Warning, e.what()); } catch (...) {}
+    } catch (...) {}
+}
+
 void Program::settle_experts(std::span<const std::uint8_t> live) {
     // Adopt completed records first. Bound additional PCIe transfers
     // to one per bank on decode and up to ten per bank on prefill.
     const int columns = std::exchange(route_columns_, 0);
-    cache_->after_round(device_.stream, columns, route_decode_ ? 1 : std::min(columns, 10), live);
+    const auto budget = route_decode_ ? 1 : std::min(columns, 10);
+    if (trace_) {
+        auto& r = trace_round_;
+        r.budget = budget;
+        if (r.kind == runtime::expert_offload::RouteTraceKind::Verify) {
+            r.tokens = 0;
+            for (unsigned b = 0; b < r.rows; ++b) {
+                const auto row = live.subspan(b * r.width, r.width);
+                r.tokens = std::max(r.tokens, static_cast<unsigned>(std::count(row.begin(), row.end(), 1)));
+            }
+        }
+        trace_->append(r, std::span(trace_lanes_).first(r.rows), live, cache_->route_host(), cache_->route_stride());
+    }
+    cache_->after_round(device_.stream, columns, budget, live);
     const auto& totals = cache_->stats();
     // Include wider decode rounds that could not reserve landing frames.
     if (route_decode_) {

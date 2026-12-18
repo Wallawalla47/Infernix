@@ -6,6 +6,8 @@
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
 #include "runtime/prefix_cache/persist_result.h"
+#include "runtime/prefix_cache/prefix_index.h"
+#include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/prefix_cache/ssd_stats.h"
 #include "runtime/speculative/ngram.h"
 
@@ -18,6 +20,8 @@ namespace infernix::models::mistral5 {
 
 class Program;
 constexpr int kMaxLanes = 8;
+constexpr int kMaxDrafts = 7;
+constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
 
 struct SequenceHandle {
     const Program* owner = nullptr;
@@ -33,7 +37,21 @@ struct RequestBasePlan {
     [[nodiscard]] const auto& summary() const noexcept { return limits; }
 };
 
+struct PrefixQuote {
+    runtime::prefix_cache::SnapshotRef snapshot;
+    std::vector<runtime::prefix_cache::NodeRef> path;
+};
+
+struct LanePrefix {
+    std::shared_ptr<const PreparedPromptData> identity;
+    std::vector<runtime::prefix_cache::NodeRef> path;
+    std::optional<runtime::prefix_cache::SnapshotRef> resume;
+    std::vector<runtime::prefix_cache::PlannedTap> taps;
+    std::uint32_t base = 0, captured = 0;
+};
+
 struct Lane {
+    LanePrefix prefix;
     DeviceKVPageReservation permit;
     std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;
@@ -56,6 +74,7 @@ struct SourceCandidate {
     std::uint32_t reused_tokens = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t cached_block_tokens = 0;
+    std::shared_ptr<const PrefixQuote> quote;
 };
 
 struct BindingReservation {
@@ -86,7 +105,7 @@ public:
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_ * width_}; }
     [[nodiscard]] std::span<const int> row_counts() const noexcept {
         if (width_ == 1) { return {}; }
-        return {&licensed_, 1};
+        return {licensed_.data(), rows_};
     }
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return width_; }
     [[nodiscard]] runtime::PendingRowFailure row_failure(std::size_t row) const { return failures_.at(row); }
@@ -97,11 +116,11 @@ private:
     const Program* owner_ = nullptr;
     std::uint64_t serial_ = 0;
     std::size_t rows_ = 0;
-    std::array<TokenId, kMaxLanes> tokens_{};
+    std::array<TokenId, kMaxVerifyColumns> tokens_{};
     std::array<runtime::PendingRowFailure, kMaxLanes> failures_{};
-    // Plain: one output per lane. Chain: one row of up to eight outputs.
+    // Compact row order, a common physical width and independent licensed prefixes.
     std::uint32_t width_ = 1;
-    int licensed_ = 1;
+    std::array<int, kMaxLanes> licensed_{};
     runtime::ExecutionTiming timing_;
 };
 
@@ -167,7 +186,6 @@ struct PhysicalUsage {
     runtime::ContextResourceUsage occupied, capacity;
 };
 
-// The plain route holds no reusable snapshots or backing tiers.
 struct CacheStats {
     std::uint64_t nodes = 0, snapshots = 0, device_resident_blocks = 0, device_evictable_blocks = 0;
     std::uint64_t host_slabs = 0, host_free_slabs = 0, host_slab_bytes = 0, snapshot_hits = 0;

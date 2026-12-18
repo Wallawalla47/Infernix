@@ -637,6 +637,7 @@ public:
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
         return (std::holds_alternative<std::unique_ptr<GenerationCore>>(core) ||
                 std::holds_alternative<std::unique_ptr<Qwen4Core>>(core) ||
+                std::holds_alternative<std::unique_ptr<Mistral5Core>>(core) ||
                 std::holds_alternative<std::unique_ptr<Inkling2Core>>(core)) &&
                options.context_cache.enabled &&
                !options.context_cache.hybrid.persistent_file.empty();
@@ -644,7 +645,9 @@ public:
 
     void report_prefix_cache_save() const noexcept {
         try {
-            if (inkling) {
+            if (mistral) {
+                report_prefix_cache_save(mistral->program->prefix_shutdown_save());
+            } else if (inkling) {
                 report_prefix_cache_save(inkling->program->prefix_shutdown_save());
             } else if (qwen4) {
                 report_prefix_cache_save(qwen4->program->prefix_shutdown_save());

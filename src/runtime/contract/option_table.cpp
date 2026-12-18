@@ -41,14 +41,14 @@ constexpr std::array kRules = {
     OptionRule{"--vision", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--vision-offload", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--vision-max-merged", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--prefix-cache-file", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--prefix-cache-save-mins", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--cache-taps-per-request", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--cache-tap-ladder", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--cache-next-turn-ms", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--cache-tap-min-gap", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--host-context-mib", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--ram-resize", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--prefix-cache-file", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--prefix-cache-save-mins", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--cache-taps-per-request", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--cache-tap-ladder", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--cache-next-turn-ms", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--cache-tap-min-gap", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--host-context-mib", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--ram-resize", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--draft-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--draft-tree-paths", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling, 0, "", nullptr},
@@ -94,10 +94,10 @@ constexpr std::array kRules = {
                [](const EngineOptions& o) { return o.expert_pin_bytes.has_value(); }},
     // --expert-state FILE cannot be told from infernix-serve's and the CLI's default path in Engine options: the
     // server refuses it (serve::refuse_unsupported_options).
-    OptionRule{"--expert-state", kOffload, kInkling, kResidentExperts, [](const EngineOptions& o) { return o.expert_state_off; }},
+    OptionRule{"--expert-state", kOffload | kMistral5, kInkling, kResidentExperts, [](const EngineOptions& o) { return o.expert_state_off; }},
     OptionRule{"--expert-stripe", kOffload, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return !o.expert_stripe_path.empty(); }},
-    OptionRule{"--route-trace", kOffload, kInkling, kResidentExperts,
+    OptionRule{"--route-trace", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return !o.route_trace_path.empty(); }},
     // Only the Qwen4 start reads stored CPU rates (EngineOptions::cpu_rates_saved); the offloaded Qwen3.5 MoE settles
     // its CPU team's rates on every start, and the resident models have no CPU team. A front end's own option
@@ -143,7 +143,7 @@ constexpr std::array kRules = {
     OptionRule{"--fast-path", kQwenModels, 0, "", nullptr},
     OptionRule{"--no-fast-path", kQwenModels, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
-    OptionRule{"--no-cuda-graph", kQwen35Models | kInkling, 0, "", nullptr},
+    OptionRule{"--no-cuda-graph", kQwen35Models | kInkling | kMistral5, 0, "", nullptr},
     // Speculative decoding: DFlash2 companions (Flash-Next, Qwen4-35B-A3B, Inkling 2) and DSpine (the dense 27B); one
     // drafter's min-p cut on the Qwen families; the refusal gate (Inkling 2, the dense 27B, the Qwen4 family).
     OptionRule{"--draft-model", kDense | kQwen4Models | kInkling, 0, "", nullptr},
