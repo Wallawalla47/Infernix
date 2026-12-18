@@ -71,11 +71,9 @@ void launch_for(const Tensor& k, const Tensor& v, const Tensor& positions, const
 template <typename Metadata, bool MultiBatch, typename CacheView>
 void dispatch(const Tensor& k, const Tensor& v, const Tensor& positions, const CacheView& cache, Metadata metadata,
               cudaStream_t stream) {
-    if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
-        launch_for<KVCacheAppendD256Kv4, Metadata, MultiBatch>(k, v, positions, cache, metadata, stream);
-    } else {
-        launch_for<KVCacheAppendD256Kv2, Metadata, MultiBatch>(k, v, positions, cache, metadata, stream);
-    }
+    dispatch_kv_append_geometry(k.ne[1], [&]<class Geometry>() {
+        launch_for<Geometry, Metadata, MultiBatch>(k, v, positions, cache, metadata, stream);
+    });
 }
 
 } // namespace

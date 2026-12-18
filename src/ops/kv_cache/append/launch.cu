@@ -176,11 +176,9 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
 void kv_cache_append_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                             PagedKVLayerView cache, cudaStream_t stream) {
     const PagedKVDirectMetadata metadata{static_cast<const std::int32_t*>(cache.block_table.data)};
-    if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
-        launch_full<KVCacheAppendD256Kv4>(k, v, positions, cache, metadata, stream);
-        return;
-    }
-    launch_full<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+    dispatch_kv_append_geometry(k.ne[1], [&]<class Geometry>() {
+        launch_full<Geometry>(k, v, positions, cache, metadata, stream);
+    });
 }
 
 void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
@@ -221,10 +219,7 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
                         static_cast<__half*>(cache.k_scale_pages.data),
                         static_cast<__half*>(cache.v_scale_pages.data), k.ne[2]);
             };
-            if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads)
-                append.template operator()<KVCacheAppendD256Kv4>();
-            else
-                append.template operator()<KVCacheAppendD256Kv2>();
+            dispatch_kv_append_geometry(k.ne[1], append);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -240,10 +235,7 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
                     static_cast<__half*>(cache.k_scale_pages.data), static_cast<__half*>(cache.v_scale_pages.data),
                     static_cast<std::int32_t>(k.ne[2])));
             };
-            if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads)
-                append.template operator()<KVCacheAppendD256Kv4>();
-            else
-                append.template operator()<KVCacheAppendD256Kv2>();
+            dispatch_kv_append_geometry(k.ne[1], append);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -262,18 +254,13 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
                         static_cast<__nv_bfloat16*>(cache.k_pages.data), static_cast<__half*>(cache.v_pages.data),
                         static_cast<std::int32_t>(k.ne[2]));
             };
-            if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads)
-                append.template operator()<KVCacheAppendD256Kv4>();
-            else
-                append.template operator()<KVCacheAppendD256Kv2>();
+            dispatch_kv_append_geometry(k.ne[1], append);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
-        if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
-            launch_full<KVCacheAppendD256Kv4>(k, v, positions, cache, metadata, stream);
-            return;
-        }
-        launch_full<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+        dispatch_kv_append_geometry(k.ne[1], [&]<class Geometry>() {
+            launch_full<Geometry>(k, v, positions, cache, metadata, stream);
+        });
     };
     if (valid_columns.data == nullptr) {
         launch.template operator()<false>();

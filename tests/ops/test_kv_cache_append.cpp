@@ -1,4 +1,6 @@
 #include "infernix/ops/kv_cache_append.h"
+#include "ops/kv_cache/append/launch.h"
+#include "core/paged_kv_storage.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
@@ -435,10 +437,12 @@ int full_append_case(int kv_heads, KvCacheStorage storage, int tokens = 3) {
             host_k[full_input_index(d, 0, 0, kv_heads)] = 0.0f;
             host_v[full_input_index(d, 0, 0, kv_heads)] = 0.0f;
         }
-        host_v[full_input_index(0, 1, 0, kv_heads)] = 448.0f;
-        host_v[full_input_index(1, 1, 0, kv_heads)] = 1.0625f;
+        if (kv_heads > 1) {
+            host_v[full_input_index(0, 1, 0, kv_heads)] = 448.0f;
+            host_v[full_input_index(1, 1, 0, kv_heads)] = 1.0625f;
+            host_v[full_input_index(0, 1, 1, kv_heads)] = bf16_to_f32(0x7f7fU);
+        }
         host_v[full_input_index(0, 0, 1, kv_heads)] = std::ldexp(1.0f, -20);
-        host_v[full_input_index(0, 1, 1, kv_heads)] = bf16_to_f32(0x7f7fU);
         // With absmax=49, d1/s is exactly an E4M3 midpoint while d1*FP32(1/s) is one
         // FP32 ulp above it. This row locks the codec's ordered reciprocal-multiply semantics.
         for (int d = 0; d < kFullHeadDim; ++d) {
@@ -544,12 +548,20 @@ int full_append_case(int kv_heads, KvCacheStorage storage, int tokens = 3) {
             Tensor(scale_k.data(), DType::FP16, {kFullGroups, kPage, kv_heads, physical_pages});
         cache.v_scale_pages =
             Tensor(scale_v.data(), DType::FP16, {kFullGroups, kPage, kv_heads, physical_pages});
+        std::vector<float> rotated_k(input_count);
         for (int token = 0; token < tokens; ++token) {
             const int position = positions[static_cast<std::size_t>(token)];
             const int page     = mapping[static_cast<std::size_t>(position / kPage)];
             for (int head = 0; head < kv_heads; ++head) {
+                const auto first = full_input_index(0, head, token, kv_heads);
+                std::array<float, kFullHeadDim> key{};
+                std::copy_n(host_k.data() + first, kFullHeadDim, key.begin());
+                normalized_hadamard_d256_host(key);
+                std::copy(key.begin(), key.end(), rotated_k.data() + first);
                 for (int group = 0; group < kFullGroups; ++group) {
                     const auto source = full_input_index(group * kFullGroup, head, token, kv_heads);
+                    encode_full_group(rotated_k, source, expected_k, head, position, page, group,
+                                      kv_heads, expected_scale_k);
                     encode_full_group(host_v, source, expected_v, head, position, page, group,
                                       kv_heads, expected_scale_v);
                 }
@@ -560,6 +572,10 @@ int full_append_case(int kv_heads, KvCacheStorage storage, int tokens = 3) {
         const std::string label = "kv_cache_append full int8-g64 Hkv=" + std::to_string(kv_heads) +
                                   " T=" + std::to_string(tokens) +
                                   " P=" + std::to_string(first_position);
+        failures += verify_exact((label + " k codes").c_str(),
+                                 from_device<std::int8_t>(cache_k.data(), k_code_count), expected_k);
+        failures += verify_exact((label + " k scales").c_str(),
+                                 from_device<std::uint16_t>(scale_k.data(), k_scale_count), expected_scale_k);
         failures +=
             verify_exact((label + " v codes").c_str(),
                          from_device<std::int8_t>(cache_v.data(), v_code_count), expected_v);
@@ -737,6 +753,101 @@ int full_append_case(int kv_heads, KvCacheStorage storage, int tokens = 3) {
                              from_device<std::int32_t>(d_mapping, mapping.size()), mapping);
     failures += cache_k.verify_guards((label + " k guards").c_str());
     failures += cache_v.verify_guards((label + " v guards").c_str());
+    return failures;
+}
+
+// The direct tests qualify each codec against its independent host oracle.
+// Here check the batched addressing contract byte for byte against individual
+// direct appends, including all unused rows, masked suffixes and scale planes.
+int one_head_batch(KvCacheStorage storage, int width, int batch) {
+    const auto layout = paged_kv_storage_layout(storage, kFullHeadDim);
+    constexpr int stride = 4, pages = 16;
+    const int columns = width * batch;
+    std::vector<int> positions(columns), table(pages), rows(batch), valid(batch);
+    for (int i = 0; i < pages; ++i) { table[i] = (5 * i + 3) % pages; }
+    for (int b = 0; b < batch; ++b) {
+        rows[b] = (b + 2) % 4;
+        valid[b] = b == 1 ? 0 : b == 2 ? width : width - 1;
+        for (int j = 0; j < width; ++j) { positions[b * width + j] = 63 - b + j; }
+    }
+    std::vector<float> keys(columns * kFullHeadDim), values(keys.size());
+    fill_uniform(keys, 191, -1.0F, 1.0F);
+    fill_uniform(values, 857, -0.5F, 0.5F);
+    auto dk = to_device_bf16(keys), dv = to_device_bf16(values);
+    auto dp = to_device(positions), dt = to_device(table), dr = to_device(rows), dc = to_device(valid);
+    const Tensor k(dk.p, DType::BF16, {kFullHeadDim, 1, width, batch});
+    const Tensor v(dv.p, DType::BF16, {kFullHeadDim, 1, width, batch});
+    const Tensor pos(dp.p, DType::I32, {width, batch}), row(dr.p, DType::I32, {batch});
+    const Tensor mask(dc.p, DType::I32, {batch});
+    std::vector<GuardedDeviceBuffer> buffers;
+    const auto plane = [&](DType type, int extent) {
+        if (!extent) { return Tensor{}; }
+        auto& buffer = buffers.emplace_back(dtype_size(type) * extent * kPage * pages);
+        return Tensor(buffer.data(), type, {extent, kPage, 1, pages});
+    };
+    const auto cache = [&] {
+        return PagedKVBatchLayerView{
+            .k_pages = plane(layout.key.data_dtype, layout.key.data_leading_extent),
+            .v_pages = plane(layout.value.data_dtype, layout.value.data_leading_extent),
+            .k_scale_pages = plane(layout.key.scale_dtype, layout.key.scale_leading_extent),
+            .v_scale_pages = plane(layout.value.scale_dtype, layout.value.scale_leading_extent),
+            .block_tables = Tensor(dt.p, DType::I32, {stride, 4}),
+            .head_dim = kFullHeadDim, .num_kv_heads = 1, .storage = storage};
+    };
+    const auto expected = cache(), actual = cache();
+    const auto planes = buffers.size() / 2;
+    const std::string label = "MQA append storage=" + std::to_string(static_cast<int>(storage)) +
+                              " width=" + std::to_string(width) + " batch=" + std::to_string(batch);
+    int failures = 0;
+    for (const bool masked : {false, true}) {
+        for (auto& buffer : buffers) { buffer.fill(0x5a); }
+        for (int b = 0; b < batch; ++b) {
+            const int count = masked ? valid[b] : width;
+            if (!count) { continue; }
+            const PagedKVLayerView target{
+                .k_pages = expected.k_pages, .v_pages = expected.v_pages,
+                .k_scale_pages = expected.k_scale_pages, .v_scale_pages = expected.v_scale_pages,
+                .block_table = Tensor(static_cast<int*>(dt.p) + rows[b] * stride, DType::I32, {stride}),
+                .head_dim = kFullHeadDim, .num_kv_heads = 1, .storage = storage};
+            const auto input = [&](const Tensor& x) {
+                return Tensor(static_cast<std::uint16_t*>(x.data) + b * width * kFullHeadDim,
+                              DType::BF16, {kFullHeadDim, 1, count});
+            };
+            ops::kv_cache_append(input(k), input(v),
+                                 Tensor(static_cast<int*>(dp.p) + b * width, DType::I32, {count}), target, nullptr);
+        }
+        if (!masked) {
+            ops::kv_cache_append_batch(k, v, pos, row, actual, nullptr);
+        } else if (kv_storage_has_exact_window(storage)) {
+            ops::detail::kv_cache_append_vq_batch_launch(k, v, pos, mask, row, actual, nullptr, nullptr);
+        } else {
+            ops::detail::kv_cache_append_batch_launch(k, v, pos, mask, row, actual, nullptr);
+        }
+        cuda_synchronize();
+        for (std::size_t i = 0; i < planes; ++i) {
+            const auto& got = buffers[i + planes];
+            const auto name = label + (masked ? " masked " : " whole ") + std::to_string(i);
+            failures += verify_exact(name.c_str(), from_device<std::uint8_t>(got.data(), got.bytes()),
+                                     from_device<std::uint8_t>(buffers[i].data(), got.bytes()));
+            failures += got.verify_guards(name);
+            failures += buffers[i].verify_guards(name);
+        }
+        if (!masked && batch > 1) {
+            // Negative control. Changing just the device row mapping must
+            // invalidate the oracle even if all encoded vectors are correct.
+            auto swapped = rows;
+            std::swap(swapped[0], swapped[1]);
+            auto wrong = to_device(swapped);
+            ops::kv_cache_append_batch(k, v, pos, Tensor(wrong.p, DType::I32, {batch}), actual, nullptr);
+            cuda_synchronize();
+            const auto bytes = buffers[0].bytes();
+            if (from_device<std::uint8_t>(buffers[planes].data(), bytes) ==
+                from_device<std::uint8_t>(buffers[0].data(), bytes)) {
+                std::cerr << label << " missed swapped table rows\n";
+                ++failures;
+            }
+        }
+    }
     return failures;
 }
 
@@ -1409,7 +1520,7 @@ INFERNIX_OP_TEST(kv_cache_append) {
     if (nvfp4_only || k8v4_only) {
         const KvCacheStorage storage =
             nvfp4_only ? KvCacheStorage::Nvfp4Group16 : KvCacheStorage::Fp8KeyNvfp4Value;
-        for (const int kv_heads : {4, 2}) { failures += full_append_case(kv_heads, storage); }
+        for (const int kv_heads : {4, 2, 1}) { failures += full_append_case(kv_heads, storage); }
         failures += full_append_case(2, storage, 129);
         if (failures != 0) {
             std::cerr << (nvfp4_only ? "nvfp4" : "k8v4") << " kv_cache_append failures=" << failures
@@ -1420,7 +1531,7 @@ INFERNIX_OP_TEST(kv_cache_append) {
         return 0;
     }
 
-    for (const int kv_heads : {4, 2}) {
+    for (const int kv_heads : {4, 2, 1}) {
         failures += full_append_case(kv_heads, KvCacheStorage::BFloat16);
         failures += full_append_case(kv_heads, KvCacheStorage::Int8Group64);
         failures += full_append_case(kv_heads, KvCacheStorage::Fp8E4M3Row256);
@@ -1431,6 +1542,17 @@ INFERNIX_OP_TEST(kv_cache_append) {
     failures += full_append_case(2, KvCacheStorage::Fp8E4M3Row256, 129);
     failures += full_append_case(2, KvCacheStorage::Nvfp4Group16, 129);
     failures += full_append_case(2, KvCacheStorage::Fp8KeyNvfp4Value, 129);
+    for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                               KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                               KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Bf16Packed,
+                               KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+        if (storage != KvCacheStorage::Bf16Packed && !kv_storage_has_exact_window(storage)) {
+            failures += full_append_case(1, storage, 129);
+        }
+        failures += one_head_batch(storage, 1, 1);
+        failures += one_head_batch(storage, 9, 3);
+        failures += one_head_batch(storage, 129, 3);
+    }
     failures += run_case(1, 0, 0, false, {0, 1, 2});
     failures += run_case(1, 1, 63, false, {2, 3, 4});
     failures += run_case(16, 7, 60, false, {5, 1, 4}, 5);

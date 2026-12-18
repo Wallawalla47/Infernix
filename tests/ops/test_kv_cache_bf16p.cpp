@@ -227,9 +227,14 @@ std::vector<std::uint16_t> make_rows(int heads, int tokens, std::uint32_t seed, 
     std::vector<std::uint16_t> out(static_cast<std::size_t>(kD) * heads * tokens);
     for (auto& x : out) { x = f32_to_bf16(normal(rng)); }
     const auto row = [&](int token, int head) {
+        // For one head keep both sets of planted cases in disjoint tokens.
+        if (heads == 1 && head == 1) {
+            token += 7;
+            head = 0;
+        }
         return out.data() + (static_cast<std::size_t>(token) * heads + head) * kD;
     };
-    if (tokens < 7) { return out; }
+    if (tokens < (heads == 1 ? 14 : 7)) { return out; }
     // Token 1: zeros (head 0, three) and negative zeros (head 1, four).
     for (int i = 0; i < 3; ++i) { row(1, 0)[17 * i] = 0x0000; }
     for (int i = 0; i < 4; ++i) { row(1, 1)[13 * i + 1] = 0x8000; }
@@ -607,6 +612,7 @@ INFERNIX_OP_TEST(kv_cache_bf16p) {
         const DeviceExecutionView execution{stream, sms};
         run_codec(4);
         run_codec(2);
+        run_codec(1);
         run_attention(24, 4, execution);
         run_attention(16, 2, execution);
         run_attention(32, 2, execution);
