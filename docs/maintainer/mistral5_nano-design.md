@@ -1381,9 +1381,46 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
-- **Claimed (2026-12-18, Codex)** — WS2 / O14 direct tensor-core attention
-  over the 528-byte cache with no intermediate gather. Decode, verify and prompt,
-  exact ID handoff, independent stored-row oracle and a standalone benchmark.
+- **Built (2026-12-18, Codex)** — direct FP8-blocked sparse MQA, claim
+  `4621b899f`, implementation `2b5ef8bda`. Files `include/infernix/ops/qsa_mqa_fp8_cache.h`,
+  `src/ops/qsa/{blocked_mqa.cuh,qsa.cu}`, `tests/ops/test_qsa_mqa_fp8_cache.cpp`,
+  `bench/ops/qsa_attention_bench.cu` and `bench/README.md`.
+  - `qsa_mqa_fp8_attention` consumes §13's 528-byte interleaved records directly.
+    Eight warps score 64 positions for 16 heads. BF16 tensor cores widen E4M3
+    pairs exactly. Scale K after each 128-wide dot and fold V scales into the
+    probabilities. A second MMA carries the BF16 rounding residual. Use the
+    FP32 split merge with the same 32 partitions for every call. At most 16
+    columns of scratch (8,454,144 B), reused in order for wider prompts.
+  - **Checks** on Windows RTX 5090 SM120a, MSVC Release, CUDA 13.4. With
+    the venv, `$test`, `$dump` and `$base` from the sparse MQA bullet below
+    (`$base` ending in `/qsa`), under the GPU and build protocol, ran
+
+    ```powershell
+    .\build_native_target.bat infernix_ops_attention_test infernix_qsa_attention_bench
+    & $test qsa_mqa_fp8_cache
+    & $test qsa --part mqa
+    & "$env:VIRTUAL_ENV\Scripts\python.exe" tools/cuda_stack/check_pdl_wait.py check "$base/qsa.cu.obj" --cuobjdump $dump
+    & $dump --dump-resource-usage "$base/qsa.cu.obj"
+    .\build-windows\bench\Release\infernix_qsa_attention_bench.exe --heads 16 --kv-heads 1 --storage fp8-blocked --contexts 8192,131072 --widths 1,8,16,17,256 --warmup 3 --repeat 15
+    ```
+
+    Build, both suites and the PDL scan passed (56 waiting kernels, no early
+    reads or unreviewed origins). 60 registers per thread, 47,360 B shared,
+    zero stack and local bytes. Independent stored-scale decoding and FP64
+    attention at (width,batch) = (1,1), (8,2), (9,2), (17,1) gave relative L2
+    0.001596, 0.001342, 0.001650, 0.001642 and max errors 0.003315, 0.015603,
+    0.018179, 0.006699. No over-cap values. Isolated last columns matched
+    batched results bitwise. Scoped `git diff --check` and `git diff --cached --check`
+    passed on the listed paths and design, as did the inline PowerShell Markdown
+    scan of 55 local links, anchors and table widths.
+  - **Mutations.** Substituting the first 2,048 IDs for the final sparse
+    selection changed results on every fixture. Restoring IDs restored every
+    bit. Rejected a workspace short by one byte. No compiled source mutant.
+  - **Timings.** Preselected IDs, median µs of 15 cold-L2 graph replays. At
+    widths 1/8/16/17/256, 8K took 12.90/16.99/25.18/35.42/346.75 and 128K
+    took 15.01/19.04/27.23/39.39/357.50. Width 17 needs another launch pair,
+    256 needs sixteen pairs. Wide throughput, other KV formats on this kernel,
+    R1 parity, lossless and Engine qualification remain open.
 
 - **Built (2026-12-18, Codex)** — WS2 selector and sparse MQA graph handoff.
   Claim `826b0a9b9`, test `11f681048` in `tests/ops/test_qsa.cpp`. Two sequences of
@@ -1508,8 +1545,8 @@ the code before it the cases fail (an unregistered profile).
   - **Source checks.** `git diff --check` and `git show --check --format=%h abdf3ce4d`
     on the listed paths, design `git diff --check` and `git diff --cached --check` passed, plus the inline PowerShell Markdown link, anchor and
     table-width scan (55 local links).
-  - **Open** — Program and end-to-end selector handoff, direct FP8-blocked attention,
-    lossless and upstream parity, and a measured tensor-core decode comparison.
+  - **Open** — Program integration, lossless and upstream parity and a same-format
+    tensor-core decode comparison. The graph and FP8-blocked checks are above.
     These tests supply the token lists and scalar cache planes independently.
     No model-level performance or reproducibility qualification.
 
@@ -2115,9 +2152,8 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   - **Mutations.** Replacing V1's scale with K0's zero changed exactly the
     predicted gather values. Rejected negative and nonfinite floors, short
     output and a 516-byte cache. No compiled source mutant.
-  - **Open** — no direct blocked attention loader, Program storage or CLI binding,
-    performance measurement or head-to-head R1 comparison. The eight existing
-    formats and the reference default remain separate integration work.
+  - **Open** — §9.6 now reads these rows directly. Program storage, CLI binding,
+    writer and gather timings and head-to-head R1 comparison remain open.
 
 - **Sparse-MQA KV.** All eight storages through QSA's `KVTile` loaders (K and V 256, one KV head). Hadamard-rotated keys
   for INT8/FP8/NVFP4/K8V4/VQ carry over unchanged (they do not depend on RoPE). `bf16` V is FP16 except under
