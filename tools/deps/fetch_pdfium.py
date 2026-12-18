@@ -107,7 +107,16 @@ def publish(staging: Path, dest: Path, target: str, pinned: str) -> None:
             return
         aside = dest.with_name(f"{dest.name}.old-{os.getpid()}")
         shutil.rmtree(aside, ignore_errors=True)
-        os.replace(dest, aside)
+        try:
+            os.replace(dest, aside)
+        except OSError:
+            # A peer repairing the same destination may have moved it aside (nothing left to move) or published a
+            # complete tree since the check above: the latter wins, the former needs no move.
+            if installed(dest, target, pinned):
+                return
+            if dest.exists():
+                raise
+            aside = None
     try:
         os.replace(staging, dest)
     except OSError:
@@ -140,7 +149,12 @@ def installed(dest: Path, target: str, pinned: str) -> bool:
         return False
     # The record holds the digest of every file the install had when it was checked: a library or header that
     # changed since (or a file added or removed) no longer matches, whatever the pin line says.
-    return text is not None and not missing(dest, target) and text == pin_text(target, pinned, manifest_of(dest))
+    if text is None or missing(dest, target):
+        return False
+    try:
+        return text == pin_text(target, pinned, manifest_of(dest))
+    except OSError:  # a file that cannot be read (locked, no permission) cannot be shown intact: the tree gets replaced
+        return False
 
 
 def missing(tree: Path, target: str) -> list[str]:

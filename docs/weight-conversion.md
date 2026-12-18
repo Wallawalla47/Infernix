@@ -398,6 +398,10 @@ Explicit groups must be disjoint and use unsplit selections with matching format
 and method parameters. NVFP4 parents also require a common weight divisor. Automatic grouping is
 limited to built-in methods; custom methods can request explicit groups.
 
+Keep the vision tower's attention `query`, `key` and `value` (and their biases) in one group, in one
+format: the native vision encoder takes them as one packed parent with a joined bias, so a recipe that
+separates them, or gives them different formats or packing, converts but does not load.
+
 Grouping chooses storage. Model execution code chooses the supported fused implementation. The
 loader uploads the stored representation, without repacking an inconvenient arrangement.
 

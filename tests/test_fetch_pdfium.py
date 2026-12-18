@@ -147,6 +147,50 @@ def test_a_complete_tree_installed_meanwhile_is_kept_and_a_failed_swap_restores_
     assert (dest / "peer.marker").read_bytes() == b"first"
 
 
+def test_an_unreadable_installed_file_is_repaired_not_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # RX-742
+    archive = tmp_path / "pdfium.tgz"
+    pinned = make_archive(archive, TREE)
+    dest = tmp_path / "tree"
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    real_sha256 = fetch_pdfium.sha256
+    locked = {"on": True}
+
+    def sha256_locked(path: Path) -> str:
+        if locked["on"] and path.name == "pdfium.dll" and dest in path.parents:
+            raise PermissionError("locked")
+        return real_sha256(path)
+
+    monkeypatch.setattr(fetch_pdfium, "sha256", sha256_locked)
+    assert not fetch_pdfium.installed(dest, "win-x64", pinned)  # unverifiable, not an exception
+    locked["on"] = False
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+
+
+def test_a_peer_moving_the_stale_destination_aside_first_does_not_fail_the_repair(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # RX-806
+    archive = tmp_path / "pdfium.tgz"
+    pinned = make_archive(archive, TREE)
+    dest = tmp_path / "tree"
+    dest.mkdir()
+    (dest / "PDFiumConfig.cmake").write_bytes(b"# stale\n")
+    real_replace = fetch_pdfium.os.replace
+    raced = []
+
+    def peer_moves_first(src, dst):
+        if Path(src) == dest and not raced:
+            raced.append(True)
+            fetch_pdfium.shutil.rmtree(dest)  # the peer's move won: nothing left here to move
+            raise FileNotFoundError(str(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fetch_pdfium.os, "replace", peer_moves_first)
+    assert run(monkeypatch, pinned, "--dest", str(dest), "--archive", str(archive)) == 0
+    assert raced
+    assert fetch_pdfium.installed(dest, "win-x64", pinned)
+
+
 def test_a_corrupted_library_or_lost_header_is_not_an_install_and_a_supplied_archive_must_match(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # DR-717, DR-743

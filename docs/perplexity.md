@@ -151,7 +151,8 @@ same route as generation; `--ngram-volume FILE` names their n-gram volume when i
 `--a8-activations` scores infernix-serve's 8-bit route, which the reproducible and lossless routes refuse (Qwen4-35B-A3B
 Dense8 takes it by default); `report.json` records them as `expert_a16_activations` and `a8_activations` (as resolved:
 true on a Dense8 default run). `--q8-weights` scores Inkling 2 with infernix-serve's 8-bit weights
-(the same refusals), recorded as `q8_weights`. `--kv-window-dtype auto|bf16|bf16p|int8` scores Inkling 2 with its
+(the same refusals), recorded as `q8_weights` (as resolved: `--a8-activations` implies it; the flag as given is
+`q8_weights_requested`). `--kv-window-dtype auto|bf16|bf16p|int8` scores Inkling 2 with its
 sliding windows in that format, as in `infernix-serve` (`auto`, the default, follows `--kv-dtype`: `int8` under the
 default `fp8`), recorded as `kv_window_dtype`. `--lora PATH` scores the model with a LoRA adapter applied
 ([LoRA adapters](lora.md)); `report.json` names it in `execution.lora_adapter` (`null` without one). `--loop-adapter
@@ -216,4 +217,7 @@ contain unrounded NLL/PPL values for every window, stream, domain, and the token
 aggregate.
 
 The schema-v3 report identifies the artifact's architecture, public name, actual weight formats
-and prefill signature alongside the workload and numerical results.
+and prefill signature alongside the workload and numerical results. `artifact.files` lists the files the
+Engine opened (the entry and every continuation file the artifact's directory declares) by name, size and
+modification time, and `artifact.ngram_volume` the n-gram volume it read (`--ngram-volume`, else a Qwen4
+artifact's own sidecar; `null`: none), so two reports of one path scored on different file generations differ.

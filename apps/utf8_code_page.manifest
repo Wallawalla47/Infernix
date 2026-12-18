@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Application manifest of the Windows executables: the process's ANSI code page is UTF-8 (Windows 10 1903+),
+     so the narrow argv, environment and file APIs carry UTF-8 text instead of losing every character the
+     system's ANSI code page cannot hold (RX-740). Added by infernix_utf8_manifest (cmake/InfernixTargets.cmake). -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>

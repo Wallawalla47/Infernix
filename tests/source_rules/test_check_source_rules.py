@@ -107,6 +107,18 @@ expect("angle include of the public headers", tree({"src/ops/a.cu": '#include <i
                                                                     '#include <vector>\n#include <cuda_runtime.h>\n'
                                                                     '#include <nlohmann/json.hpp>\n'}), None)
 
+# RX-768: an illustrative include inside a raw string literal (one line or several, any delimiter) is no dependency;
+# a real include after the literal still is.
+expect("include in a one-line raw string", tree({"src/ops/a.cu": 'auto s = R"(#include "runtime/x/y.h")";\n'}), None)
+expect("include in a multiline raw string", tree({"src/ops/a.cu": 'auto s = R"x(\n#include "runtime/x/y.h"\n)x";\n'}),
+       None)
+expect("raw string with a quote and a prefix", tree({"src/ops/a.cu": 'auto s = u8R"d(a "q" )" \n#include <runtime/y.h>\n)d";\n'}),
+       None)
+expect("include after a raw string", tree({"src/ops/a.cu": 'auto s = R"(\n/*\n)";\n#include "runtime/x/y.h"\n'}),
+       "may not include runtime")
+expect("name ending in R is no raw string", tree({"src/ops/a.cu": 'int FOOR = 1; const char* t = "(";\n'
+                                                               '#include "runtime/x/y.h"\n'}), "may not include runtime")
+
 if failures:
     sys.exit(1)
 print("PASS check_source_rules")

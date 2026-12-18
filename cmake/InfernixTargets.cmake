@@ -6,6 +6,14 @@ function(infernix_internal_includes target)
     ${PROJECT_SOURCE_DIR}/src)
 endfunction()
 
+# A Windows executable whose narrow argv, environment and file APIs are UTF-8 (apps/utf8_code_page.manifest: the
+# process's ANSI code page is UTF-8, Windows 10 1903+). Elsewhere text is already bytes.
+function(infernix_utf8_manifest target)
+  if(MSVC)
+    target_sources(${target} PRIVATE ${PROJECT_SOURCE_DIR}/apps/utf8_code_page.manifest)
+  endif()
+endfunction()
+
 # A CUDA archive is compiled without separable compilation: each translation unit's kernels are a complete image of
 # their own, so no relocatable device code rides in the objects and no device link runs (build-system.md, "CUDA
 # compilation boundaries"). A __device__ variable or function is therefore visible only in its own unit.

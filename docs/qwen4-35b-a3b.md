@@ -34,7 +34,10 @@ feature's status (§16).
 - **GPU.** Built and tuned on an RTX 5090 (`sm_120a`, 32 GB).
 - **VRAM.** The Dense8 artifact's weights take 19.7 GiB with every routed expert resident, of which 205 MiB are its
   default route's 8-bit attention parent copies (19.5 GiB under `--a16-activations`). They take 20.3 GiB with the bundled drafters
-  and the proposal head that `--spec auto --lm-head-draft` loads. What is left holds the KV cache. With INT8 KV,
+  and the proposal head that `--spec auto --lm-head-draft` loads. The experts stay resident when the card's size holds
+  them with a 6 GiB margin and no offload option is given; when what other programs hold at startup leaves too little
+  free VRAM for that, the start warns and runs with the experts offloaded instead of refusing (slower: they then
+  stream from RAM). What is left holds the KV cache. With INT8 KV,
   `--max-context auto` took (2026-12-06, an RTX 5090 without a display, two lanes, the default 4,096-token prefill
   chunk):
   - 752,320 tokens on Dense8's default route, measured under `--a8-activations`, which is the default since 2026-12-12;

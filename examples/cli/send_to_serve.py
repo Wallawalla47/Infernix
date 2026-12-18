@@ -26,6 +26,8 @@ def load_cli_messages(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
         root = json.loads(path.read_text(encoding="utf-8-sig"))
     except OSError as error:
         raise RuntimeError(f"failed to read messages file {path}: {error}") from error
+    except UnicodeDecodeError as error:
+        raise RuntimeError(f"messages file {path} is not valid UTF-8: {error}") from error
     except json.JSONDecodeError as error:
         raise RuntimeError(f"failed to parse messages file {path}: {error}") from error
 
@@ -94,7 +96,7 @@ def _file_uri_path(uri: str) -> str:
     path = unquote(parsed.path)
     if len(host) == 2 and host[1] == ":" and host[0].isalpha():  # file://C:/dir/file
         return host + path
-    if host not in ("", "localhost"):
+    if host.lower() not in ("", "localhost"):
         raise RuntimeError(f"a file URI must name this machine: {uri}")
     if len(path) >= 3 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
         path = path[1:]
@@ -112,7 +114,9 @@ def _as_data_uri(
     if source.startswith(("http://", "https://", "data:")):
         return source
 
-    raw_path = _file_uri_path(source) if source.startswith("file://") else source
+    # `file:` is a case-insensitive scheme and `file:/path` names the same file as `file:///path` (RX-919), as the
+    # native CLI reads it.
+    raw_path = _file_uri_path(source) if source[:5].lower() == "file:" else source
     path = Path(raw_path)
     if not path.is_absolute():
         path = media_root / path
@@ -156,13 +160,25 @@ def _convert_content_part(
     if sum(fields) > 1:
         raise RuntimeError(f"{where} mixes text, image and video fields")
 
-    kind = part.get("type")
-    if kind == "text" or "text" in part:
+    # The fields name the part's kind; an explicit type must agree with them (the native CLI refuses a mismatch).
+    declared = part.get("type")
+    if declared is not None and not isinstance(declared, str):
+        raise RuntimeError(f"{where} type must be a string")
+    named = {"text": "text", "image": "image", "image_url": "image", "video": "video", "video_url": "video"}
+    if declared is not None and declared not in named:
+        raise RuntimeError(f"{where} has unsupported type: {declared!r}")
+    from_fields = ("text", "image", "video")[fields.index(True)] if any(fields) else None
+    from_type = named.get(declared)
+    if from_type is not None and from_fields is not None and from_type != from_fields:
+        raise RuntimeError(f"{where} has fields that do not match its type {declared}")
+    kind = from_type or from_fields
+
+    if kind == "text":
         if not isinstance(part.get("text"), str):
             raise RuntimeError(f"{where} text must be a string")
         return {**part, "type": "text"}  # Serve requires the type the native CLI infers
 
-    if kind in {"image", "image_url"} or "image" in part or "image_url" in part:
+    if kind == "image":
         source, detail = _media_source(part, "image", where)
         url = _as_data_uri(source, "image", part.get("media_type"), media_root, where, inputs)
         result = {
@@ -173,7 +189,7 @@ def _convert_content_part(
         result.update({"type": "image_url", "image_url": {"url": url, "detail": detail or "auto"}})
         return result
 
-    if kind in {"video", "video_url"} or "video" in part or "video_url" in part:
+    if kind == "video":
         source, _ = _media_source(part, "video", where)
         url = _as_data_uri(source, "video", part.get("media_type"), media_root, where, inputs)
         result = {
@@ -184,13 +200,30 @@ def _convert_content_part(
         result.update({"type": "video_url", "video_url": url})
         return result
 
-    raise RuntimeError(f"{where} has unsupported type: {kind!r}")
+    raise RuntimeError(f"{where} has unsupported type: {declared!r}")
 
 
-def _convert_tool_calls(calls: Any, message_index: int) -> list[dict[str, Any]]:
+def _explicit_call_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """Every id the history names itself, so a generated id never repeats one."""
+    ids: set[str] = set()
+    for message in messages:
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                call_id = call.get("id") if isinstance(call, dict) else None
+                if isinstance(call_id, str) and call_id:
+                    ids.add(call_id)
+    return ids
+
+
+def _convert_tool_calls(
+    calls: Any, message_index: int, reserved: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Native tool history (a flat call, or a nested function; object or string arguments) in the chat wire shape."""
     if not isinstance(calls, list) or not calls:
         raise RuntimeError(f"message {message_index} tool_calls must be a non-empty array")
+    reserved = reserved or set()
+    seen: set[str] = set()
     converted = []
     for call_index, call in enumerate(calls):
         where = f"message {message_index} tool call {call_index}"
@@ -205,8 +238,14 @@ def _convert_tool_calls(calls: Any, message_index: int) -> list[dict[str, Any]]:
         elif not isinstance(arguments, str):
             raise RuntimeError(f"{where} arguments must be an object or JSON string")
         call_id = call.get("id")
-        if not isinstance(call_id, str) or not call_id:
+        if isinstance(call_id, str) and call_id:
+            if call_id in seen:  # as the native CLI: a result could not be bound to the call it answers
+                raise RuntimeError(f'message {message_index} repeats tool call id "{call_id}"')
+        else:
             call_id = f"call_{message_index}_{call_index}"  # the chat wire shape requires one
+            while call_id in reserved or call_id in seen:  # never an id the history names or one already issued
+                call_id += "_"
+        seen.add(call_id)
         converted.append(
             {"id": call_id, "type": "function", "function": {"name": function["name"], "arguments": arguments}}
         )
@@ -218,6 +257,7 @@ def to_openai_messages(
 ) -> list[dict[str, Any]]:
     """Converts the messages; `inputs` collects the media files read (the output must not overwrite one)."""
     converted: list[dict[str, Any]] = []
+    reserved = _explicit_call_ids(messages)
     for message_index, message in enumerate(messages):
         item = dict(message)
         content = item.get("content")
@@ -229,7 +269,7 @@ def to_openai_messages(
                 for part_index, part in enumerate(content)
             ]
         if item.get("tool_calls") is not None:
-            item["tool_calls"] = _convert_tool_calls(item["tool_calls"], message_index)
+            item["tool_calls"] = _convert_tool_calls(item["tool_calls"], message_index, reserved)
         converted.append(item)
     return converted
 
@@ -368,6 +408,11 @@ def main() -> int:
         payload = json.loads(result.http.body)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         print(f"send_to_serve: server returned invalid JSON: {error}", file=sys.stderr)
+        return 1
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if not isinstance(choices, list) or not choices or not all(isinstance(c, dict) for c in choices):
+        print("send_to_serve: the response is not a chat completion (no choices): is --base-url a chat endpoint?",
+              file=sys.stderr)
         return 1
     output_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if args.output:

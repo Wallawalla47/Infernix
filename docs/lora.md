@@ -62,7 +62,10 @@ The rest of this section and the next two describe the Qwen3.5 dense models; [Qw
 
 Ranks up to 128 (the largest of the adapter's modules' ranks, `r` and `rank_pattern`). Module paths are the
 checkpoint's (`model.language_model.layers.N...`, or a text-only export's `model.layers.N...`) and every module's
-shapes must be the model's, so an adapter trained for another base model is refused by name.
+shapes must be the model's, so an adapter with other dimensions (another architecture or size) is refused by name.
+The adapter's recorded `base_model_name_or_path` is reported at load, not compared with the model: an adapter
+trained on another checkpoint of the same shapes (another revision or fine-tune) loads, and its deltas are wrong
+for the weights it is added to. Use the adapter with the checkpoint it was trained on.
 
 Refused, with a message that names the adapter and says why ("LoRA adapter C:\adapters\x is refused: ..."):
 

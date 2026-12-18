@@ -89,6 +89,9 @@ int main(int argc, char** argv) {
     check(run("a\nb\n", true) == "a\nb\n", "raw adds no second newline");
     check(run("a\r\nb\r\n", true) == "a\r\nb\r\n", "raw keeps CRLF");
     check(run("", true).empty(), "raw empty output stays empty");
+    // RX-741: raw output is the frontend's bytes alone, whatever calls the result carries.
+    check(run("a\nb", true, true, {{"get_weather", "{\"city\":\"Paris\"}"}}) == "a\nb",
+          "raw output gets no newline and no tool-call record");
     // The ordinary answer ends with exactly one newline.
     check(run("a\nb", false) == "a\nb\n", "text answer is terminated");
     check(run("a\nb\n", false) == "a\nb\n", "terminated text answer is left alone");
