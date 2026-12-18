@@ -65,7 +65,7 @@ REQUEST_TIMEOUT_S = 3600.0
 STOP_TIMEOUT_S = 300.0
 
 
-def fixture_tasks(max_new):
+def fixture_tasks(max_new, *, mistral5=False):
     manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
     cases = {case['name']: case for case in manifest['cases']}
     tasks = []
@@ -73,8 +73,13 @@ def fixture_tasks(max_new):
         for name in names:
             case = cases[name]
             messages = json.loads((MANIFEST.parent / case['messages']).read_text(encoding='utf-8'))
-            body = {'messages': messages, 'max_completion_tokens': min(int(case['max_new']), max_new),
-                    'enable_thinking': bool(case['thinking'])}
+            body = {'messages': messages, 'max_completion_tokens': min(int(case['max_new']), max_new)}
+            if mistral5:
+                # Nano always reasons. Preserve the two task classes
+                # using its supported low and high effort settings.
+                body['reasoning_effort'] = 'high' if case['thinking'] else 'low'
+            else:
+                body['enable_thinking'] = bool(case['thinking'])
             tasks.append((name, domain, body))
     return tasks
 
@@ -242,7 +247,9 @@ def main(argv=None):
     ap.add_argument('--serve', required=True, type=Path, help='the infernix-serve executable')
     ap.add_argument('--artifact', required=True, type=Path, help='the artifact (its first file)')
     ap.add_argument('--out', required=True, type=Path, help='directory for the traces, request lists and logs')
-    ap.add_argument('--arms', default='plain,mtp,dflash2', help='arms to run, of plain, mtp, dflash2')
+    ap.add_argument('--mistral5', action='store_true',
+                    help='Nano low/high reasoning effort, default arms plain and one-draft MTP')
+    ap.add_argument('--arms', default=None, help='arms to run, of plain, mtp, dflash2')
     ap.add_argument('--arm-flags', action='append', default=[],
                     help='NAME="FLAGS": an arm\'s speculative flags instead of the default (repeatable)')
     ap.add_argument('--serve-flags', default='', help='more infernix-serve flags for every arm')
@@ -253,15 +260,20 @@ def main(argv=None):
     ap.add_argument('--port', type=int, default=8090)
     args = ap.parse_args(argv)
     flags = {name: list(value) for name, value in ARM_FLAGS.items()}
+    if args.mistral5:
+        del flags['dflash2']
+        flags['mtp'] = ['--spec', 'mtp', '--draft-tokens', '1']
     for item in args.arm_flags:
         name, sep, value = item.partition('=')
         if not sep or name not in flags:
             raise SystemExit(f'--arm-flags {item!r}: expected NAME="FLAGS" with NAME one of {", ".join(flags)}')
         flags[name] = split_flags(value)
-    arms = [a.strip() for a in args.arms.split(',') if a.strip()]
+    arms = list(flags) if args.arms is None else [a.strip() for a in args.arms.split(',') if a.strip()]
     if not arms or any(a not in flags for a in arms):
         raise SystemExit(f'--arms takes some of {", ".join(flags)}')
-    tasks = fixture_tasks(args.max_new) + (agent_tasks(args.agent_plan, args.max_new) if args.agent_plan else [])
+    tasks = fixture_tasks(args.max_new, mistral5=args.mistral5)
+    if args.agent_plan:
+        tasks.extend(agent_tasks(args.agent_plan, args.max_new))
     args.out.mkdir(parents=True, exist_ok=True)
     print(f'{len(tasks)} tasks per arm: ' + ', '.join(sorted({d for _, d, _ in tasks})), flush=True)
     for arm in arms:

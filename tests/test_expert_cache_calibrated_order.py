@@ -299,6 +299,22 @@ def test_windows_command_line_splitting_round_trips_list2cmdline():
         assert ct.split_windows_command_line(subprocess.list2cmdline(argv)) == argv
 
 
+def test_nano_collection_preserves_tasks_and_respects_mandatory_reasoning(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ct, 'run_arm', lambda args, arm, flags, tasks: calls.append((arm, flags, tasks)))
+    argv = ['--mistral5', '--artifact', 'nano', '--serve', 'server', '--max-new', '256', '--out', str(tmp_path)]
+    assert ct.main(argv) == 0
+    assert [(arm, flags) for arm, flags, _ in calls] == [
+        ('plain', ['--spec', 'off']), ('mtp', ['--spec', 'mtp', '--draft-tokens', '1'])]
+    assert calls[0][2] == calls[1][2]
+    for (name, domain, body), (key, kind, native) in zip(ct.fixture_tasks(256), calls[0][2], strict=True):
+        assert (name, domain) == (key, kind)
+        assert native == {'messages': body['messages'], 'max_completion_tokens': body['max_completion_tokens'],
+                          'reasoning_effort': 'high' if body['enable_thinking'] else 'low'}
+    with pytest.raises(SystemExit):
+        ct.main(argv + ['--arms', 'dflash2'])
+
+
 def test_the_collection_task_set_loads_from_the_repository():
     tasks = ct.fixture_tasks(512)
     domains = {domain for _, domain, _ in tasks}
