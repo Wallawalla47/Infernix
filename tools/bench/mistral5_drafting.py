@@ -1,4 +1,4 @@
-"""Measure paired greedy Mistral 5 Nano drafting through a local single-lane server.
+"""Measure paired Mistral 5 Nano drafting through a local single-lane server.
 
 Run with python -m tools.bench.mistral5_drafting --artifact ... --serve ... --out ...
 A fresh process for each depth. The first pass fills the expert cache,
@@ -35,8 +35,9 @@ def prompts():
             )
 
 
-def generate(model, prompt):
-    payload = json.dumps({"model": model, "temperature": 0, "max_tokens": 128, "reasoning_effort": "low",
+def generate(model, prompt, sampled):
+    draw = {"seed": 9017} if sampled else {"temperature": 0}
+    payload = json.dumps({"model": model, **draw, "max_tokens": 128, "reasoning_effort": "low",
                           "messages": [{"role": "user", "content": prompt}]}).encode()
     client = http.client.HTTPConnection(HOST, PORT, timeout=50)
     start = time.perf_counter()
@@ -52,7 +53,7 @@ def generate(model, prompt):
         client.close()
 
 
-def measure(serve, artifact, folder, depth, *, eager=False, seeded=False):
+def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False):
     arm = "seed-" if seeded else "eager-" if eager else ""
     prefix = folder / f"{arm}k{depth}"
     log = prefix.with_suffix(".jsonl")
@@ -60,9 +61,11 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False):
     if seeded and state.exists():
         raise ValueError("calibrated run needs a fresh sidecar path")
     options = ["--max-context", "1024", "--kv-capacity", "auto", "--max-concurrency", "1",
-               "--kv-dtype", "int8", "--weights", "default", "--no-prefix-reuse", "--greedy",
+               "--kv-dtype", "int8", "--weights", "default", "--no-prefix-reuse",
                "--default-thinking-budget", "5", "--prefill-chunk", "512",
                "--expert-state", str(state) if seeded else "off"]
+    if not sampled:
+        options.append("--greedy")
     if eager:
         options.append("--no-cuda-graph")
     options += ["--spec", "mtp", "--draft-tokens", str(depth)] if depth else ["--spec", "off"]
@@ -74,7 +77,7 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False):
         ready = time.perf_counter() - started
         for phase in ("first", "repeat"):
             for name, prompt in prompts():
-                timings, elapsed = generate(artifact.stem, prompt)
+                timings, elapsed = generate(artifact.stem, prompt, sampled)
                 rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready))
     observed = server_log.read_text(encoding="utf-8", errors="replace")
     if seeded != ("routed experts from the calibrated order" in observed):
@@ -134,6 +137,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compare-graphs", action="store_true")
     mode.add_argument("--compare-seed", action="store_true")
+    parser.add_argument("--sample", action="store_true", help="use the model's own sampling preset with seed 9017")
     parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
     args = parser.parse_args()
     folder = args.out.resolve()
@@ -145,7 +149,7 @@ def main():
             eager = variant and args.compare_graphs
             seeded = variant and args.compare_seed
             rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth,
-                           eager=eager, seeded=seeded)
+                           eager=eager, seeded=seeded, sampled=args.sample)
             arms[variant] = rows
             if not depth:
                 plain[variant] = rows

@@ -288,12 +288,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     auto batch = [&]() {
         int drafts = plan_.drafts;
         // Every participating row must have a legal correction (or
-        // bonus) position. One-column fallback keeps grammar masks
-        // and the unbounded sampler on the ordinary decode path.
+        // bonus) position. Grammar masks still use ordinary decode.
         for (std::size_t i = 0; drafts && i < rows.size(); ++i) {
             const auto& opts = lane(rows[i]).options;
             if (budgets[i].generated_tokens_remaining < 2 || !opts.constraint.empty() ||
-                (masks && masks->constrained(i)) || (opts.sampling.temperature > 0 && opts.sampling.top_k == 0)) {
+                (masks && masks->constrained(i))) {
                 drafts = 0;
                 break;
             }

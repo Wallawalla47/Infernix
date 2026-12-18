@@ -1,6 +1,7 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/embedding.h"
 #include "models/score_logits.h"
 
@@ -319,7 +320,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
         cfg.frequency_penalty = s.frequency_penalty;
         cfg.seed = s.seed;
         cfg.gumbel_max = true;
-        cfg.full_vocabulary = s.top_k == 0 && s.top_p >= 1 && s.min_p <= 0;
+        cfg.full_vocabulary = s.top_k == 0 && s.temperature > 0;
         full = full || cfg.full_vocabulary;
         cfg.nonfinite = static_cast<int*>(faults.data) + i;
         if (s.presence_penalty != 0 || s.frequency_penalty != 0) {
@@ -386,6 +387,17 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
             auto* dst = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data) + i * stride;
             upload_pinned(dst, mask.data(), mask.size_bytes(), stream);
             cfg.mask = {dst, stride};
+        }
+        // Readouts and constraint diagnostics above see original logits.
+        // The draw sees its adjusted, filtered support exactly once.
+        if (cfg.full_vocabulary && (cfg.top_p < 1 || cfg.min_p > 0)) {
+            WorkspaceArena filter(plan_.sample.bind(backing_));
+            auto values = logits.slice(1, i, 1);
+            ops::vocabulary_filter(values, cfg, nullptr, filter, stream);
+            cfg.presence_penalty = cfg.frequency_penalty = cfg.min_p = 0;
+            cfg.reasoning_close = -1;
+            cfg.top_p = 1;
+            cfg.mask = {};
         }
     }
     upload_pinned(configs, params.data(), sizeof(params[0]) * n, stream);

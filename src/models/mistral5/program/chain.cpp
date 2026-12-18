@@ -4,6 +4,7 @@
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/speculative_round.h"
 
 #include <stdexcept>
@@ -162,7 +163,6 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
     CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
-    upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
     const auto data = plan_.acceptance.bind(backing_);
     upload_pinned(data.data, params.data(), 3 * batch * sizeof(int), stream);
     const auto extents = data.slice(0, 0, batch);
@@ -182,6 +182,32 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
     WorkspaceArena work(plan_.sample.bind(backing_));
+    for (int b = 0; b < batch; ++b) {
+        auto& cfg = sampling[b];
+        if (!(cfg.temperature > 0) || cfg.top_k) { continue; }
+        // Every reachable column has the preceding proposals as its
+        // exact history. Draw with the same keys and sampler as plain.
+        auto values = logits.slice(1, b * width, width);
+        const auto prefix = offered.slice(0, b * drafts, drafts);
+        ops::vocabulary_filter(values, cfg, &prefix, work, stream);
+        std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
+        for (int i = 0; i < width; ++i) {
+            draws[i].temperature = cfg.temperature;
+            draws[i].seed = cfg.seed;
+            draws[i].full_vocabulary = true;
+            draws[i].top_k = 0;
+        }
+        upload_pinned(configs, draws.data(), sizeof(draws[0]) * width, stream);
+        const auto logical = plan_.positions.bind(backing_).slice(0, params[batch + b], width);
+        auto selected = winners.slice(0, b * width, width);
+        ops::sample(values, selected, vocab, configs, logical, ops::kSamplePurposeDecode, work, stream, true);
+        // Greedy acceptance compares these sampled IDs and checks
+        // finiteness only through the reached correction or bonus.
+        // Counts are updated for the published prefix on commit.
+        cfg = {};
+        cfg.nonfinite = static_cast<int*>(faults.data) + b;
+    }
+    upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
     ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
                                           offered.view({drafts, batch}), extents, lengths, anchors, out, licensed,
                                           accepted, vocab, configs, work, stream);

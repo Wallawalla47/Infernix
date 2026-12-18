@@ -487,8 +487,8 @@ The endpoint supports:
 - `temperature` (`0..2`), `top_p` (`0..1`), presence/frequency penalties (`-2..2`), and signed integer `seed`. A
   value outside its range is refused as sent, before it is rounded to the sampler's FP32, and so is a positive
   `temperature` below FP32's smallest (1.4e-45), which would otherwise run as 0 (greedy);
-- the compatible `top_k` (0 or -1 is no limit: the whole vocabulary on Inkling 2 with `top_p` 1 and `min_p` 0
-  ([Inkling 2 Mini](inkling2-mini.md)), the 20-candidate cap otherwise and on the other models; a value above 20
+- the compatible `top_k` (0 or -1 uses the whole vocabulary on Nano, and on Inkling 2 with `top_p` 1 and `min_p` 0
+  ([Inkling 2 Mini](inkling2-mini.md)). Other routes cap at 20. A value above 20
   samples with 20, which the server's log says the first time) and `min_p` (`0..1`) sampler extensions;
 - up to four non-empty stop strings, applied to the answer only: not to reasoning, and not inside a
   tool call, whose arguments are the tool's data (as on the Responses and Messages endpoints). A call
@@ -2620,7 +2620,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--claude-code-usage-compat` | Anthropic streaming only: report a provisional `0` as `message_start`'s `input_tokens` (its cache-read split stays exact, terminal usage unchanged), so a Claude Code version that keeps the start value when the terminal `message_delta` corrects it to `0` cannot count the prompt twice (see [Anthropic Messages](#anthropic-messages)) | off |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (`0..20`; zero is no limit: the whole vocabulary on Inkling 2 with top-p 1 and min-p 0, the top-20 cap otherwise) | unset |
+| `--top-k N` | process-level top-k override (`0..20`). Zero uses the full vocabulary on Nano, and on Inkling 2 with top-p 1 and min-p 0. Other routes cap at 20 | unset |
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |

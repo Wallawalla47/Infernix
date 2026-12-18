@@ -1121,9 +1121,10 @@ struct SamplingPreset {
 struct ModelSamplingDefaults {
     SamplingPreset thinking;
     SamplingPreset non_thinking;
-    // The family samples the whole vocabulary for top_k 0 (with top_p 1 and min_p 0; candidates JM-40): its draws,
-    // speculative ones included, all go through a sampler that takes the whole domain. Otherwise top_k 0 means the
-    // sampler's 20-candidate cap.
+    // At top_k 0 the model can sample the whole vocabulary. Mistral 5
+    // applies min_p and top_p on that domain, including draft verification.
+    // Inkling 2 takes that route only with top_p 1 and min_p 0. Families
+    // without it resolve top_k 0 to the sampler's 20-candidate cap.
     bool full_vocabulary = false;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {

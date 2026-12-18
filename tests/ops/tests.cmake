@@ -264,6 +264,9 @@ set_property(TEST infernix_lossless_inkling2_test APPEND PROPERTY LABELS gpu)
 infernix_add_family_op_test(infernix_lossless_kv_encode_test FAMILY lossless
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_kv_encode.cu"
   LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_vocabulary_filter_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vocabulary_filter.cpp"
+  LIBRARIES infernix_ops)
 infernix_add_family_op_test(infernix_linear_topk_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES infernix_ops)

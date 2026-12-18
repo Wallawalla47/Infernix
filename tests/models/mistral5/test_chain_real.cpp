@@ -146,7 +146,9 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
             t.request.execution.requested_output_tokens = i == 0 ? 44 : 26 + i;
             auto& sample = t.request.execution.sampling;
             sample.temperature = (i % 2) ? 0.8F : 0.0F;
-            sample.top_k = 16;
+            sample.top_k = (i == 1 || i == 5) ? 0 : 16;
+            if (i == 1) { sample.min_p = 0.005F; }
+            if (i == 5) { sample.top_p = 0.84F; }
             sample.seed = 317 + i;
             sample.presence_penalty = i % 3 == 0 ? 0.0F : 0.625F;
             sample.frequency_penalty = i % 3 == 0 ? 0.0F : 0.25F;
@@ -280,11 +282,30 @@ void test(const char* path) {
         forced.execution.requested_output_tokens = 2;
         forced.execution.constraint.steps = {{text.front()}, {text.back()}};
         cases.push_back({text, forced});
+        // The Nano preset has no rank cap. All three force a
+        // positive-temperature target draw over the full vocabulary.
+        auto card = greedy;
+        card.execution.sampling = {};
+        card.execution.sampling.seed = 401;
+        const auto preset = cases.size();
+        cases.push_back({text, card});
+        auto full = sampled;
+        full.execution.sampling.top_k = 0;
+        full.execution.sampling.top_p = 0.89F;
+        full.execution.sampling.min_p = 0.003F;
+        cases.push_back({text, full});
+        full.execution.sampling.top_p = 1.0F;
+        full.execution.sampling.min_p = 0.0F;
+        cases.push_back({text, full});
         for (auto& t : cases) {
             auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
             t.plain = std::move(result.generated_token_ids);
             t.reason = result.finish_reason;
         }
+        auto capped = card;
+        capped.execution.sampling.top_k = 20;
+        const auto limited = plain.generate(plain.prepare_tokens(text), capped);
+        check(cases[preset].plain != limited.generated_token_ids, "Nano preset collapsed to top-20");
         verify_penalties(plain, cases[4]);
         auto stop = greedy;
         stop.stop.token_ids = {cases[1].plain.at(4)};

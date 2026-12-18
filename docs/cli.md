@@ -97,8 +97,12 @@ but increased mean prompt latency. Use `--spec off` for plain decoding.
 Other profiles resolve automatic backend selection to plain. Explicit
 MTP in those profiles defaults to three drafts. Automatic depth is fixed
 at startup and respects an explicit upper bound.
-Grammar masks, forced-token constraints and unbounded sampling use plain
-steps across the current batch. The reproducible sampler uses
+Grammar masks and forced-token constraints use plain steps across
+the current batch. The Nano preset samples at temperature 1 over all
+tokens with min-p 0.005 and top-p 1. With `--top-k 0`, min-p and
+top-p filter the whole vocabulary during ordinary and MTP draws.
+This corrects an earlier top-20 cap and can change seeded outputs.
+The reproducible sampler uses
 position-keyed Gumbel draws, which
 can change sampled text from earlier development builds.
 
@@ -492,7 +496,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--greedy` | exact argmax decoding | off |
 | `--temperature F` | sampling temperature override | registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
-| `--top-k N` | top-k-threshold override (`0..20`; zero is no limit: the whole vocabulary on Inkling 2 with top-p 1 and min-p 0, the top-20 cap otherwise) | registered model/mode default |
+| `--top-k N` | top-k threshold override (`0..20`). Zero uses the full vocabulary on Mistral 5 Nano and on Inkling 2 with top-p 1 and min-p 0. Other routes cap at 20 | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
 | `--presence-penalty F` | presence-penalty override | registered model/mode default; `0` with an output constraint |
 | `--frequency-penalty F` | frequency-penalty override | registered model/mode default (`0`) |

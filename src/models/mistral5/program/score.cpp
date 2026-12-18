@@ -2,6 +2,7 @@
 
 #include "infernix/ops/logits_validity.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
@@ -88,12 +89,14 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.append = b.add_tensor(DType::I32, {mapped}, 256, "append slots");
         const auto outputs = lanes * (plan.drafts + 1);
         plan.logits = b.add_tensor(DType::FP32, {vocab, outputs}, 256, "logits");
-        plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), lanes}, 256, "draws");
+        const int draws = std::max(lanes, plan.drafts + 1);
+        plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), draws}, 256, "draws");
         plan.sampled = b.add_tensor(DType::I32, {outputs}, 256, "sampled tokens");
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
-        auto sample = ops::sampling_workspace_capacity_bytes(vocab, 1, lanes);
+        auto sample = std::max(ops::sampling_workspace_capacity_bytes(vocab, 1, draws),
+                               ops::vocabulary_filter_workspace_bytes(vocab));
         if (trunk.draft || trunk.vision) {
             plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "input embeddings");
         }
