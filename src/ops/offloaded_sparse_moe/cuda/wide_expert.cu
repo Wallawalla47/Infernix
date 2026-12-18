@@ -197,9 +197,10 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     if (max_jobs <= 0 || entries <= 0 || columns <= 0) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: empty call");
     }
-    // The bank kind (GGUF, block FP8 or NVFP4) is checked by moe_experts; each sizes the same A16 planes, so a route
-    // that some bank kind takes at the geometry passes.
-    if (!shape_supported(shape, activation, wide_a16, false, false) && !shape_supported(shape, activation, wide_a16, false, true)) {
+    // The bank kind (GGUF, block FP8, MXFP4 or NVFP4) is checked by moe_experts; each sizes the same A16 planes, so a
+    // route that some bank kind takes at the geometry passes.
+    if (!shape_supported(shape, activation, wide_a16, false, false) && !shape_supported(shape, activation, wide_a16, false, true) &&
+        !mxfp4_call_supported(shape, activation, wide_a16)) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: unsupported expert geometry");
     }
     const auto x_row = static_cast<std::size_t>(a16_x_row_bytes(shape));

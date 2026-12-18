@@ -1046,6 +1046,34 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
       row, as the block-FP8 route accumulates; (2) per row, chosen in the kernel from the row's scale words (the
       all-blocks range is a safe selector, but it may flag more rows than the live range does); (3) per expert,
       flagged at conversion. The op bench measures (1) against (2) on layer 5, whose expert 74 is the test case.
+  - **Built (2026-12-18, `cuda/narrow_mxfp4.cuh` in `nvfp4_pass.cu`; passed and benched on the RTX 5090).** Option
+    (2), the same rule as the CPU kernels (c):
+    - Reference: a row takes its smallest scale word when all its words span ≤ 26, else its smallest live one.
+    - Width: the row sums in int64 with dead blocks skipped when its live words span ≤ 26, else in int128.
+    - The kernels use the row-pair kernels' A16Act blocks (three dp4a chains a unit row, wrapping to the exact P_b),
+      not the limb form above.
+    - The launch is a per-call x encode, an up grid (a warp per row group, 8 a CTA) and a down grid (a CTA per row
+      group).
+    - Each h element goes through the bank's ReLU² table (`MoeGgmlBank::relu2`) and is counted for the down CTAs.
+      Every job takes these kernels at every width: there is no tensor-core form and no wide route yet. Calls of up
+      to 16 columns keep the fork route (`moe_narrow_call_columns`, as for block-FP8 banks).
+    - Refused for now: the SSD fetch channel and in-place phases. Misses may be CPU-served through an MXFP4 miss
+      service (c).
+  - **Evidence:** `infernix_offloaded_moe_mxfp4_test` checks bit-equality with the scalar exact expert
+    (`mxfp4_exact.h`) at widths 1, 3, 9, 16, 40 and 300, with experts zero-copy, staged, resident, forked, split
+    and CPU-served (forked or not). Repeated calls must give the same bits. Its random experts cycle spreads 2, 26, 27
+    and 88, and every call routes spread-88 experts both resident and staged: their sums reach ~2^112, past int64.
+    Spreads 27-32 alone would not prove the int128 path, because this data's sums there still fit int64 (|P_b| ~2^24).
+    It takes checkpoint experts with `INFERNIX_MXFP4_EXPERT_FIXTURE` and prints the bank it used.
+  - **Results (RTX 5090, CUDA 13, Windows, 2026-12-18).** The test passes with both checkpoint experts (l5e74, l30e1)
+    and 22 random ones. A mutant that forces int64 sums on every row fails it: the spread-88 experts differ in every
+    placement (zero-copy, staged, forked, split, CPU-served). The offloaded-MoE family's 14 GPU members and the layer
+    test pass with `MoeExpertSource` 8 bytes larger.
+  - **int64 versus int128 (`--bench`, resident, top-10 of 512).** Every row on int64 (spread 2): 40.3 µs a layer call
+    at 1 column (829 GB/s of records), 1.25 TB/s at 8-16 columns, 1,089 µs at 64. Every row on int128 (spread 32):
+    3.0-5.2 % slower over 1-64 columns (41.7 µs at 1 column). The checkpoint has 279 rows past 26, all in L5 e74, so
+    option (2) costs it nothing measurable; option (1) would cost every row 3-5 %.
+  - **Open:** speed against the NVFP4 row-pair kernels; the tensor-core form from 5 columns.
 - **(b) Wide prompt.**
   - BF16 tensor cores on exactly widened weights: the `wide_expert_b16.cu` shapes; UE8M0 widening is an exponent-field
     splat with no table. This is the reproducible and `--a16-activations` route.
@@ -1061,8 +1089,9 @@ integrated Engine and the corresponding §14 references. Keep those cells open u
 - **(c) CPU miss kernels.** `cpu/w4a16_expert.cpp` (exact A16, narrow and three-limb blocks, AVX2/AVX-VNNI on the
   13900K, AVX-512 under SDE) and `cpu/w4a8_expert.cpp` (A8). The decode is a `vpshufb` LUT of doubled codes, 8 quads a
   unit. Estimated rate ~0.83× Flash-Next's experts a second.
-  - **Built (2026-12-18, `cpu/mxfp4_expert.{h,cpp}`; not yet called by the expert team or the miss service).** The
-    exact A16 route of one expert (`mxfp4_up` through the bank's 65,536-entry activation table, `mxfp4_down`) on the
+  - **Built (2026-12-18, `cpu/mxfp4_expert.{h,cpp}`; the expert team's `Options::mxfp4` and the miss service's
+    `Options::mxfp4`, pinned records only: no SSD tier, CSF records or 8-bit requests).** The exact A16 route of one
+    expert (`mxfp4_up` through the bank's 65,536-entry activation table, `mxfp4_down`) on the
     W4A16 CPU encoding: an MXFP4 block is two `A16CpuBlock`s, each in its narrow or wide form.
   - **Per-row sums.** A row group's plan takes a row's smallest scale word as its reference when all its words span at
     most 26 binades (no liveness test), else its smallest live word; the vector kernels (AVX2, AVX-VNNI, AVX-512 VNNI)

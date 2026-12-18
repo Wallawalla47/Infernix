@@ -1,6 +1,8 @@
 // offloaded_sparse_moe's NVFP4 narrow expert passes (passes.h): the exact W4A4 one-column kernels and the A16 and
-// two-term A4 kernels below, then the narrow ring, the tensor-core narrow kernels and the row pairs.
+// two-term A4 kernels below, then the narrow ring, the tensor-core narrow kernels and the row pairs; and the MXFP4
+// banks' kernels (Mistral 5), which share the row pairs' A16 encoding.
 
+#include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cuda/pass_common.cuh"
 
 namespace infernix::ops::moe_nvfp4 {
@@ -1024,6 +1026,7 @@ void launch_expert_pass_a4r(const bf16* x, const MoeDispatch& dispatch, const Mo
 #include "ops/offloaded_sparse_moe/cuda/narrow_ring_a16.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_a16_mma.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_rows_a16.cuh"
+#include "ops/offloaded_sparse_moe/cuda/narrow_mxfp4.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_a4_mma.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_a4_fp4.cuh"
 

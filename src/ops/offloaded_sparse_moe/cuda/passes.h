@@ -5,6 +5,7 @@
 // Op's entries), nvfp4_pass.cu (namespace moe_nvfp4: the W4A4 and W4A16 narrow kernels) and tile_pass.cu (moe_tile:
 // the GGUF banks' kernels, the 8-bit NVFP4 route on the same 8-bit slices, block-FP8 banks on the same tiles). Their
 // shared front is pass_common.cuh; these are the names their launches share and the launches moe_layer.cu makes.
+// nvfp4_pass.cu also holds the MXFP4 banks' kernels (narrow_mxfp4.cuh), which share its A16 encoding.
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
@@ -47,6 +48,13 @@ void launch_prepare_a16_nmma(const Tensor& x, const offloaded_moe::ExpertShape& 
 void launch_prepare_a16_rows(const Tensor& x, const offloaded_moe::ExpertShape& shape, int max_jobs,
                              const offloaded_moe::wide::ExpertsWorkspace& layout, cudaStream_t stream);
 void launch_prepare_a4_nmma(int max_jobs, const offloaded_moe::wide::ExpertsWorkspace& layout, cudaStream_t stream);
+// An MXFP4 bank (Mistral 5; narrow_mxfp4.cuh): x encoded once per call, then every job of a pass at every width.
+void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const offloaded_moe::wide::ExpertsWorkspace& layout,
+                          cudaStream_t stream);
+void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+                       const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
+                       const offloaded_moe::wide::ExpertsWorkspace& layout, __nv_bfloat16* outputs, cudaStream_t stream,
+                       moe_pass::PassPhase phase, moe_pass::PassPart part);
 } // namespace moe_nvfp4
 
 namespace moe_tile {

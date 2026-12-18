@@ -174,6 +174,13 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
            wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8;
 }
 
+// Whether a call of an MXFP4 bank (Mistral 5; nvfp4_pass.cu's narrow_mxfp4.cuh) exists: its ungated records at
+// kMistral5Shape on the exact A16 route, every job on the narrow kernels whatever its width (no wide route yet). The
+// geometry is no other bank's, so it alone selects the workspace's A16 planes.
+[[nodiscard]] inline bool mxfp4_call_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16) {
+    return shape == kMistral5Shape && activation == ExpertActivation::kA16 && wide_a16 == WideA16::kExact;
+}
+
 // A block-FP8 bank's MXFP8 wide routes (tile_pass.cu's fp8_expert_a8.cuh): its wide jobs read every token's x and
 // write every wide entry's h as fp8_a8_terms(route) MXFP8 terms per 32 values, each term K E4M3 codes then K / 32
 // UE8M0 words, padded to 16 bytes: one under WideA16::kA8 (--a8-activations: an E4M3 code per value, the 8-bit

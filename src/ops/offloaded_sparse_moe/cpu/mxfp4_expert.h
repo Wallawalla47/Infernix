@@ -18,22 +18,8 @@
 
 namespace infernix::ops::offloaded_moe {
 
-inline constexpr std::size_t kMxfp4UnitBytes = 272;
-
-// Mistral 5 Nano's routed experts: the latent 768 and the intermediate 4,096. ExpertShape's record methods
-// (gate_up_row_groups, record_bytes, ...) are the gated NVFP4 record's: an MXFP4 bank uses mxfp4_*_bytes instead.
-inline constexpr ExpertShape kMistral5Shape{768, 4096};
-
-[[nodiscard]] constexpr std::size_t mxfp4_up_bytes(const ExpertShape& shape) {
-    return static_cast<std::size_t>(shape.intermediate / 16) * (shape.hidden / 32) * kMxfp4UnitBytes;
-}
-[[nodiscard]] constexpr std::size_t mxfp4_down_bytes(const ExpertShape& shape) {
-    return static_cast<std::size_t>(shape.hidden / 16) * (shape.intermediate / 32) * kMxfp4UnitBytes;
-}
-[[nodiscard]] constexpr std::size_t mxfp4_record_bytes(const ExpertShape& shape) {
-    return mxfp4_up_bytes(shape) + mxfp4_down_bytes(shape);
-}
-static_assert(mxfp4_record_bytes(kMistral5Shape) == 3342336);
+// The record geometry (kMistral5Shape, kMxfp4UnitBytes, mxfp4_up_bytes, mxfp4_down_bytes, mxfp4_record_bytes) is in
+// w4a4_expert.h beside the other expert geometries.
 
 // The exact R of rows [16 rg_begin, 16 rg_end) of one MXFP4 matrix (`matrix`: its row group 0; `blocks` = K / 32
 // units a row group) against `ncols` (1..kMaxColumns) columns of 2 `blocks` encoded blocks each (`acts[col]`, narrow

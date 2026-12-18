@@ -15,10 +15,12 @@
 namespace infernix::ops {
 namespace {
 
+using moe_nvfp4::launch_pass_mxfp4;
 using moe_nvfp4::launch_pass_nvfp4;
 using moe_nvfp4::launch_prepare_a16_nmma;
 using moe_nvfp4::launch_prepare_a16_rows;
 using moe_nvfp4::launch_prepare_a4_nmma;
+using moe_nvfp4::launch_prepare_mxfp4;
 using moe_nvfp4::launch_ring_prepare;
 using moe_tile::launch_encode_x_fp8_a8;
 using moe_tile::launch_encode_x_ggml;
@@ -821,6 +823,10 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
     require((phase != PassPhase::InPlace && phase != PassPhase::InPlaceFrameless) ||
                 (!wide && !ggml_bank(source) && source.ggml.gate_up_format == QType::NVFP4_MUL),
             "an in-place pass reached a route whose kernels read staged records");
+    if (mxfp4_bank(source)) { // every job of the call, whatever its column count (no wide route)
+        launch_pass_mxfp4(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part);
+        return;
+    }
     if (source.ggml.gate_up_format == QType::FP8_E4M3FN_B128) {
         launch_expert_pass_fp8(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase,
                                fp8_wide_call(source, columns) ? columns_out : 0, part);
@@ -1950,6 +1956,10 @@ void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
     require(!ggml_bank(source) || (source.cpu.ggml_a8 != 0) == source.ggml.a8,
             "CPU channel computes another GGUF activation route than the call (--a8-activations)");
     require(source.cpu.shape == source.shape, "CPU channel computes another expert geometry than the call");
+    // An MXFP4 bank's geometry is its own (wide_expert.h mxfp4_call_supported), so the check above admits only an
+    // MXFP4 service (CpuMissService::Options::mxfp4) for it, and no MXFP4 service for another bank.
+    require(mxfp4_bank(source) == (source.shape == offloaded_moe::kMistral5Shape),
+            "CPU channel: Mistral 5's expert geometry is the MXFP4 banks' alone");
 }
 
 bool fetch_served(const MoeExpertSource& source) { return source.fetch.request != nullptr; }
@@ -1982,7 +1992,9 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     const bool nvfp4_a8      = nvfp4_a8_call(source, columns);
     const bool nvfp4_a8_wide = nvfp4_a8_wide_call(source, columns);
     if (layout.x_acts != nullptr && !nvfp4_a8) { launch_ring_prepare(x, layout, static_cast<int>(max_jobs), stream); }
-    if (ggml_bank(source) && a8_call(source, columns)) {
+    if (mxfp4_bank(source)) {
+        launch_prepare_mxfp4(x, static_cast<int>(max_jobs), layout, stream);
+    } else if (ggml_bank(source) && a8_call(source, columns)) {
         launch_encode_x_ggml_a8(x, layout, stream);
     } else if (ggml_bank(source)) {
         launch_encode_x_ggml(x, source.shape, static_cast<int>(max_jobs), layout, stream);
@@ -2091,7 +2103,7 @@ bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns) {
     MoeExpertSource own = source;
     own.route_columns   = 0; // the predicates below read `columns` itself
     if (columns <= moe::kMaxColumns || own.wide_a16 == moe::WideA16::kLossless) { return false; } // no wide job
-    if (own.wide_a16 == moe::WideA16::kBf16) { return false; } // one arithmetic for every job at every width
+    if (own.wide_a16 == moe::WideA16::kBf16 || mxfp4_bank(own)) { return false; } // one arithmetic at every width
     const bool ggml = ggml_bank(own);
     // Every job of a call of at most 128 columns on the 8-bit kernels, a narrower call's too.
     if (nvfp4_a8_call(own, columns) || (ggml && a8_call(own, columns) && !a8_wide_call(own, columns))) { return false; }
@@ -2109,9 +2121,17 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                  std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs,
                  cudaStream_t stream, bool wait_for_cpu, bool cpu_planned, bool x_prepared) {
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
-    const bool ggml = ggml_bank(source);
-    const bool fp8  = source.ggml.gate_up_format == QType::FP8_E4M3FN_B128;
-    require(moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
+    const bool ggml  = ggml_bank(source);
+    const bool fp8   = source.ggml.gate_up_format == QType::FP8_E4M3FN_B128;
+    const bool mxfp4 = mxfp4_bank(source);
+    // An MXFP4 bank (Mistral 5): its ungated records at kMistral5Shape with their activation table, on the exact route.
+    require(!mxfp4 || (moe::wide::mxfp4_call_supported(source.shape, source.activation, source.wide_a16) &&
+                       source.ggml.down_format == QType::MXFP4_E2M1_G32_E8M0 &&
+                       source.ggml.record_bytes == moe::mxfp4_record_bytes(source.shape) && source.ggml.relu2 != nullptr &&
+                       !source.ggml.a8),
+            "experts: an MXFP4 bank is Mistral 5's ungated record (kMistral5Shape) with its activation table "
+            "(MoeGgmlBank::relu2), on the exact route");
+    require(mxfp4 || moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
             "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "
             "exact, lossless and MXFP8 wide routes)");
@@ -2141,7 +2161,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (source.activation == moe::ExpertActivation::kA16 && !ggml && source.wide_a16 != moe::WideA16::kLossless),
             "experts: the 8-bit activation route (--a8-activations) takes NVFP4 W4A16 banks off the lossless route");
     require(!ggml || (source.activation == moe::ExpertActivation::kA16 && source.ggml.record_bytes % 16 == 0 &&
-                      source.ggml.gate_row_bytes > 0 && source.ggml.down_row_bytes > 0),
+                      (mxfp4 || (source.ggml.gate_row_bytes > 0 && source.ggml.down_row_bytes > 0))),
             "a ggml bank takes the A16 workspace");
     require(!source.ggml.a8 || (ggml && source.ggml.gate_up_format != QType::FP8_E4M3FN_B128 &&
                                 source.wide_a16 != moe::WideA16::kLossless),
@@ -2174,6 +2194,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     std::int32_t* cpu_flags = nullptr;
     CpuCall* cpu_call       = cpu_call_of(workspace, x, source, max_jobs, outputs.ne[1], &cpu_flags);
     const bool cpu          = cpu_served(x, source);
+    // The SSD fetch channel does not serve an MXFP4 bank (its records are read from pinned host memory). Its CPU channel
+    // is an MXFP4 service (CpuMissService::Options::mxfp4): require_cpu_channel's geometry check admits no other, since
+    // kMistral5Shape is the MXFP4 banks' alone.
+    require(!mxfp4 || !fetch_served(source), "experts: an MXFP4 bank has no SSD fetch channel");
     if (cpu) {
         require_cpu_channel(x, source);
         if (!cpu_planned) { // else moe_route_dispatch_plan planned the call
@@ -2230,7 +2254,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     // Encoded here unless the caller ran moe_experts_prepare on a stream ordered before this one.
     if (!x_prepared) { prepare_x(x, source, max_jobs, layout, stream); }
     const int route_columns = moe::route_width(source, static_cast<int>(x.ne[1]));
-    if (ggml && !a8_call(source, static_cast<int>(x.ne[1])) &&
+    if (ggml && !mxfp4 && !a8_call(source, static_cast<int>(x.ne[1])) &&
         (fp8 ? fp8_wide_call(source, static_cast<int>(x.ne[1])) : route_columns > moe::kMaxColumns)) {
         launch_plan_ggml(dispatch, max_jobs, layout, stream);
     }
@@ -2382,7 +2406,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
 }
 
 std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept {
-    return gate_up_format == QType::FP8_E4M3FN_B128 && !offloaded_moe::wide::fp8_a8_route(wide_a16)
+    // An MXFP4 bank's every job takes the narrow kernels at every width (narrow_mxfp4.cuh); its fork route covers the
+    // decode and verification widths the block-FP8 rule does.
+    return (gate_up_format == QType::FP8_E4M3FN_B128 && !offloaded_moe::wide::fp8_a8_route(wide_a16)) ||
+                   gate_up_format == QType::MXFP4_E2M1_G32_E8M0
                ? kFp8NarrowCallColumns
                : offloaded_moe::kMaxColumns;
 }

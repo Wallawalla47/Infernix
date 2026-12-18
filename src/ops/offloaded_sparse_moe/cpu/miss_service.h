@@ -6,8 +6,8 @@
 // expert banks, writes the BF16 outputs to mapped memory and answers with the request's sequence.
 // The arithmetic is expert_forward's (A16: expert_forward_a16's, or expert_forward_a4r's under
 // NarrowA16::kA4Residual; a request on the 8-bit activation route, MissRequest::a8: a GGUF bank's
-// ggml_a8_expert_forward's, an NVFP4 W4A16 bank's expert_forward_a8's), so a CPU-served output equals
-// the GPU's bit for bit.
+// ggml_a8_expert_forward's, an NVFP4 W4A16 bank's expert_forward_a8's; an MXFP4 bank's, Options::mxfp4:
+// mxfp4_up's and mxfp4_down's), so a CPU-served output equals the GPU's bit for bit.
 //
 // The service owns the mapped channel buffers and the device sequence counter. It must outlive
 // every call that uses its channels, and its destructor must run only when no call is pending.
@@ -35,7 +35,7 @@ public:
         std::uint64_t record_stride = 0;
         // An NVFP4 bank of CSF records (csf_record.h): record e's table at csf + e * table words; null: expanded.
         const std::uint32_t* csf = nullptr;
-        const ExpertScales* scales  = nullptr; // host [E] (NVFP4 banks)
+        const ExpertScales* scales  = nullptr; // host [E] (NVFP4 banks; none for GGUF, block-FP8 and MXFP4 banks)
         GgmlExpertFormat ggml{};               // a GGUF bank: its records' formats (ggml_expert.h)
         // Options::a16_requests: a W4A4 bank's W4A16 scalars (alpha = the stored multipliers), host [E], which its
         // 16-bit requests (MissRequest::a16) read in place of `scales`.
@@ -73,8 +73,15 @@ public:
         // those calls' requests (MissRequest::a16) take the exact W4A16 route over every layer's decode_scales; the
         // other requests stay W4A4. Without it such a request is answered with EINVAL in the status word.
         bool a16_requests = false;
+        // Every layer is an MXFP4 bank (mxfp4_expert_rg16_v1: Mistral 5's, shape kMistral5Shape, activation kA16, exact
+        // A16 requests only), whose routed experts' clamped ReLU² takes this clamp scale. The calls' MoeGgmlBank::relu2
+        // table must be mxfp4_relu2_table of the same clamp: moe_experts checks the geometry, which no other bank
+        // kind has, not the table.
+        bool mxfp4 = false;
+        float mxfp4_clamp = 16.0F;
         // Every layer's expert geometry; it must equal the calls' MoeExpertSource::shape (another
-        // registered one than Flash-Next's for NVFP4 A16 banks, and fp8_shape for block-FP8 banks).
+        // registered one than Flash-Next's for NVFP4 A16 banks, fp8_shape for block-FP8 banks, kMistral5Shape for
+        // MXFP4 banks).
         ExpertShape shape = kFlashNextShape;
         // Tiered requests (design §19.3.7): a job without a record pointer is read through `records`
         // (demanded before the other jobs run, computed after them); without a provider, or when a

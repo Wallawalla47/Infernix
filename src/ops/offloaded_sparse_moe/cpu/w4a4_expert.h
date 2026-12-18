@@ -123,6 +123,23 @@ inline constexpr ExpertShape kQwen4_35BShape    = kShapeOf<Qwen4_35BExperts>;
 // The largest registered hidden size (host buffers sized for any bank).
 inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 
+// Mistral 5 Nano's MXFP4 experts (mxfp4_expert_rg16_v1, ungated: the up matrix [I, H], then the down matrix [H, I], as
+// 16-row groups of 272-byte units of 32 elements): the latent 768 and the intermediate 4,096. Not a registered_shape: an
+// MXFP4 bank has routes of its own (cpu/mxfp4_expert.h; nvfp4_pass.cu's narrow_mxfp4.cuh), and ExpertShape's record
+// methods (gate_up_row_groups, record_bytes, ...) are the gated NVFP4 record's: an MXFP4 bank uses mxfp4_*_bytes.
+inline constexpr ExpertShape kMistral5Shape{768, 4096};
+inline constexpr std::size_t kMxfp4UnitBytes = 272;
+[[nodiscard]] constexpr std::size_t mxfp4_up_bytes(const ExpertShape& shape) {
+    return static_cast<std::size_t>(shape.intermediate / 16) * (shape.hidden / 32) * kMxfp4UnitBytes;
+}
+[[nodiscard]] constexpr std::size_t mxfp4_down_bytes(const ExpertShape& shape) {
+    return static_cast<std::size_t>(shape.hidden / 16) * (shape.intermediate / 32) * kMxfp4UnitBytes;
+}
+[[nodiscard]] constexpr std::size_t mxfp4_record_bytes(const ExpertShape& shape) {
+    return mxfp4_up_bytes(shape) + mxfp4_down_bytes(shape);
+}
+static_assert(mxfp4_record_bytes(kMistral5Shape) == 3342336 && mxfp4_record_bytes(kMistral5Shape) % 4096 == 0);
+
 [[nodiscard]] constexpr bool registered_shape(const ExpertShape& shape) {
     return shape == kFlashNextShape || shape == kQwen3_5_122BShape || shape == kQwen4_35BShape;
 }

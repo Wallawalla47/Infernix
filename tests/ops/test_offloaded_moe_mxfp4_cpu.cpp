@@ -1,14 +1,15 @@
 // The CPU route of MXFP4 expert banks (src/ops/offloaded_sparse_moe/cpu/mxfp4_expert.h; Mistral 5's routed experts,
 // docs/maintainer/mistral5_nano-design.md §9.8). Host-only.
 //
-// Records are packed here from plain rows into mxfp4_expert_rg16_v1's units (this file's packer; a checkpoint
-// fixture's record from the converter's encoder must equal it byte for byte).
+// Records are packed from plain rows into mxfp4_expert_rg16_v1's units by mxfp4_expert_fixtures.h's packer (a
+// checkpoint fixture's record from the converter's encoder must equal it byte for byte).
 //
 // Bits. Oracle: the scalar exact expert of ops/mxfp4/mxfp4_exact.h on the plain rows (infernix_mxfp4_exact_test
 // qualifies it against a bignum): x encoded under its column exponent (canon::a16_value), the up rows rounded to BF16,
 // the clamped ReLU², h encoded under its own exponent, the down rows. Every ISA this host runs, at every width 1-8, must
-// return its bits for h and y: rows whose live scale words span 0-2, 26 and 27-32 binades (the vector ISAs' int64 and
-// int128 rows), dead blocks with scale words 3 and 246, all-dead rows, columns whose blocks are narrow and wide, and a
+// return its bits for h and y: rows whose live scale words span 0-2, 26, 27-32 and 88 binades (the vector ISAs' int64
+// rows and the int128 ones, 88 near the converter's limit of 90 with sums past int64), dead blocks with scale words 3
+// and 246, all-dead rows, columns whose blocks are narrow and wide, and a
 // non-finite column (NaN outputs).
 //
 // Mathematics. Oracle: the expert in FP64 from independently decoded weights (E2M1 value times 2^(e - 127)) over the
@@ -29,6 +30,7 @@
 // spanning 27-32 binades) and layer 30's expert 1 (an ordinary one).
 
 #include "ops/op_family.h"
+#include "ops/mxfp4_expert_fixtures.h"
 #include "ops/common/canonical_math.h"
 #include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
@@ -40,8 +42,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <random>
 #include <sstream>
 #include <string>
@@ -50,6 +50,7 @@
 namespace moe   = infernix::ops::offloaded_moe;
 namespace canon = infernix::ops::canon;
 namespace mx    = infernix::mxfp4;
+using namespace infernix::test::mxfp4_fixtures;
 
 namespace {
 
@@ -61,90 +62,6 @@ void check(bool ok, const std::string& what) {
         ++g_failures;
         std::fprintf(stderr, "FAIL: %s\n", what.c_str());
     }
-}
-
-// A matrix as plain rows: codes [rows, k / 2] (even element in the low nibble), scale words [rows, k / 32].
-struct Plain {
-    int rows = 0, k = 0;
-    std::vector<std::uint8_t> codes, scales;
-    [[nodiscard]] unsigned code(int r, int j) const {
-        return (codes[static_cast<std::size_t>(r) * k / 2 + j / 2] >> (4 * (j % 2))) & 15U;
-    }
-};
-
-// The rg16 units of a plain matrix: row group g, block b at (g * blocks + b) * 272; byte 32 q + 4 i + kk holds element
-// 32 b + 4 q + kk of rows 16 g + i (low nibble) and 16 g + 8 + i (high), byte 256 + r row 16 g + r's scale word.
-void pack(const Plain& m, std::uint8_t* out) {
-    const int blocks = m.k / 32;
-    for (int g = 0; g < m.rows / 16; ++g) {
-        for (int b = 0; b < blocks; ++b) {
-            std::uint8_t* unit = out + (static_cast<std::size_t>(g) * blocks + b) * moe::kMxfp4UnitBytes;
-            for (int q = 0; q < 8; ++q) {
-                for (int i = 0; i < 8; ++i) {
-                    for (int kk = 0; kk < 4; ++kk) {
-                        const int j = 32 * b + 4 * q + kk;
-                        unit[32 * q + 4 * i + kk] =
-                            static_cast<std::uint8_t>(m.code(16 * g + i, j) | (m.code(16 * g + 8 + i, j) << 4));
-                    }
-                }
-            }
-            for (int r = 0; r < 16; ++r) { unit[256 + r] = m.scales[static_cast<std::size_t>(16 * g + r) * blocks + b]; }
-        }
-    }
-}
-
-// Random rows; every eighth row's live words span `wide` binades (block 0 at the top), every ninth has dead blocks with
-// words 3 and 246, every 37th is all dead.
-Plain random_matrix(int rows, int k, int wide, std::mt19937& rng) {
-    Plain m{rows, k, std::vector<std::uint8_t>(static_cast<std::size_t>(rows) * k / 2),
-            std::vector<std::uint8_t>(static_cast<std::size_t>(rows) * k / 32)};
-    for (auto& c : m.codes) { c = static_cast<std::uint8_t>(rng()); }
-    const int blocks = k / 32;
-    for (int r = 0; r < rows; ++r) {
-        std::uint8_t* s = &m.scales[static_cast<std::size_t>(r) * blocks];
-        std::uint8_t* c = &m.codes[static_cast<std::size_t>(r) * k / 2];
-        for (int b = 0; b < blocks; ++b) { s[b] = static_cast<std::uint8_t>(118 + rng() % 3); }
-        if (r % 8 == 3) {
-            s[0] = static_cast<std::uint8_t>(118 + wide);
-            c[0] |= 0x01;
-            s[1] = 118;
-            c[16] |= 0x01;
-        }
-        if (r % 9 == 4) {
-            for (int b = 2; b < blocks; b += 3) {
-                std::memset(c + 16 * b, b % 2 ? 0x88 : 0x00, 16);
-                s[b] = static_cast<std::uint8_t>(b % 4 == 0 ? 3 : 246);
-            }
-        }
-        if (r % 37 == 5) {
-            for (int i = 0; i < k / 2; ++i) { c[i] &= 0x88U; }
-        }
-    }
-    return m;
-}
-
-std::vector<std::int32_t> canonical_x(const std::vector<std::uint16_t>& v, int& emax) {
-    emax = canon::a16_column_exponent(v.data(), static_cast<int>(v.size()));
-    std::vector<std::int32_t> x(v.size(), 0);
-    if (emax != canon::kA16NonFinite) {
-        for (std::size_t j = 0; j < v.size(); ++j) { x[j] = canon::a16_value(v[j], emax); }
-    }
-    return x;
-}
-
-// The exact route's BF16 outputs of every row of `m` against one column (before any activation).
-std::vector<std::uint16_t> exact_rows(const Plain& m, const std::vector<std::uint16_t>& v) {
-    int emax         = 0;
-    const auto x     = canonical_x(v, emax);
-    const int blocks = m.k / 32;
-    std::vector<std::uint16_t> y(m.rows);
-    for (int r = 0; r < m.rows; ++r) {
-        const std::uint8_t* c = &m.codes[static_cast<std::size_t>(r) * m.k / 2];
-        const std::uint8_t* s = &m.scales[static_cast<std::size_t>(r) * blocks];
-        const int e           = mx::ref_exponent(c, s, blocks);
-        y[r]                  = mx::output_bf16(mx::row_dot(c, s, x.data(), m.k, e), e, emax);
-    }
-    return y;
 }
 
 // Columns: N(0, 1) (mostly narrow blocks), a 40-binade range (wide blocks), and column 4 with a NaN.
@@ -341,25 +258,6 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
     check_fp64(up, down, xs, h_last, y_last, relu2, label);
 }
 
-bool read_plain(const std::string& path, Plain& m) {
-    std::ifstream in(path, std::ios::binary);
-    std::int32_t header[2] = {};
-    in.read(reinterpret_cast<char*>(header), sizeof header);
-    if (!in || header[0] <= 0 || header[0] % 16 != 0 || header[1] <= 0 || header[1] % 32 != 0) { return false; }
-    m.rows = header[0];
-    m.k    = header[1];
-    m.codes.resize(static_cast<std::size_t>(m.rows) * m.k / 2);
-    m.scales.resize(static_cast<std::size_t>(m.rows) * m.k / 32);
-    in.read(reinterpret_cast<char*>(m.codes.data()), static_cast<std::streamsize>(m.codes.size()));
-    in.read(reinterpret_cast<char*>(m.scales.data()), static_cast<std::streamsize>(m.scales.size()));
-    return static_cast<bool>(in);
-}
-
-std::vector<std::uint8_t> read_all(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
 void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
     const moe::ExpertShape shape = moe::kMistral5Shape;
     const moe::CpuIsa isa        = moe::best_cpu_isa();
@@ -467,7 +365,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4_cpu) {
         for (unsigned u = 0; u < 65536; u += 97) {
             check(relu2[u] == mx::expert_relu2_bf16(static_cast<std::uint16_t>(u), kClamp), "the activation table");
         }
-        for (const int wide : {2, 26, 27, 32}) {
+        for (const int wide : {2, 26, 27, 32, 88}) {
             const Plain up   = random_matrix(shape.intermediate, shape.hidden, wide, rng);
             const Plain down = random_matrix(shape.hidden, shape.intermediate, wide, rng);
             check_expert(shape, up, down, "random expert, spread " + std::to_string(wide), relu2, rng, nullptr);

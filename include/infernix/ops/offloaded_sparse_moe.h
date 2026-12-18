@@ -253,8 +253,10 @@ struct MoeFetchChannel {
 /// (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25, storage layouts §8: gate rows, up rows in gate_up_format, then
 /// down rows in down_format, every row verbatim ggml blocks) or a block-FP8 bank (fp8_expert_b128_v1,
 /// both formats FP8_E4M3FN_B128: the rows, one byte per weight, then their BF16 tile scales;
-/// storage layouts §9). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
-/// routes. Both banks run exact A16 arithmetic on every column count, so their outputs depend on
+/// storage layouts §9), or an MXFP4 bank (mxfp4_expert_rg16_v1, both formats MXFP4_E2M1_G32_E8M0: Mistral 5's ungated
+/// experts at kMistral5Shape, the up then the down matrix as 272-byte units; no row bytes; `relu2` its activation table,
+/// docs/maintainer/mistral5_nano-design.md §9.8). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
+/// routes. These banks run exact A16 arithmetic on every column count, so their outputs depend on
 /// neither placement nor batch.
 struct MoeGgmlBank {
     QType gate_up_format       = QType::NVFP4_MUL;
@@ -267,6 +269,8 @@ struct MoeGgmlBank {
     // wider calls keep the exact and BF16 routes, or with MoeExpertSource::wide_a16 = WideA16::kA8 stay on 8-bit
     // activations (their wide experts on int8 tiles, ops/ggml/ggml_a8_tile.cuh). A GGUF bank only (not block-FP8).
     bool a8 = false;
+    // An MXFP4 bank's clamped ReLU² of every BF16 input (device [65,536] BF16, cpu/mxfp4_expert.h mxfp4_relu2_table).
+    const std::uint16_t* relu2 = nullptr;
 };
 
 struct MoeExpertSource {
@@ -447,8 +451,8 @@ struct MoeExpertSource {
 [[nodiscard]] bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns);
 
 /// The widest moe_experts call of a bank of this gate/up plane format under this wide route whose every job takes the
-/// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits),
-/// 8 (offloaded_moe::kMaxColumns) for every other. Only such a call takes the fork route (a fork stream and staging
+/// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits)
+/// and for an MXFP4 bank (narrow kernels at every width), 8 (offloaded_moe::kMaxColumns) for every other. Only such a call takes the fork route (a fork stream and staging
 /// slots for every job), so a Program sizes its staging for its widest decode call within this width.
 [[nodiscard]] std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept;
 

@@ -122,6 +122,12 @@ __host__ __device__ __forceinline__ bool ggml_bank(const MoeExpertSource& source
     return source.ggml.gate_up_format != QType::NVFP4_MUL;
 }
 
+// An MXFP4 bank (Mistral 5; MoeGgmlBank): one of the ggml_bank kinds by record, with routes of its own (narrow_mxfp4.cuh),
+// so every branch that serves GGUF or block-FP8 banks tests this first.
+__host__ __device__ __forceinline__ bool mxfp4_bank(const MoeExpertSource& source) {
+    return source.ggml.gate_up_format == QType::MXFP4_E2M1_G32_E8M0;
+}
+
 // The record bytes one stage launch copies of every miss: [begin, end), then [begin2, end2) (end < 0:
 // the record's end). A split forked call (MoeExpertSource::split_stream) stages every miss's down rows
 // in a second launch and the rest of its record in the first; only the first writes the call's job
@@ -133,8 +139,9 @@ struct StageBytes {
 };
 
 // A record's down rows, the bytes a split call stages second: an NVFP4 record's down matrix (after its
-// gate/up units), a GGUF record's down rows (after its gate and up rows, to the record's end) and a
-// block-FP8 record's down rows (before the tile scales, which its gate/up pass reads too), and the bytes a
+// gate/up units), a GGUF record's down rows (after its gate and up rows, to the record's end), a
+// block-FP8 record's down rows (before the tile scales, which its gate/up pass reads too) and an MXFP4
+// record's down matrix (after its up matrix, to the record's end), and the bytes a
 // stage copies of the whole record (record_copy_bytes). Nullopt when they are not on 16-byte boundaries
 // (no split).
 struct DownBytes {
@@ -145,7 +152,11 @@ inline std::optional<DownBytes> record_down_bytes(const MoeExpertSource& source)
     const auto hidden = static_cast<std::int64_t>(source.shape.hidden);
     const auto inter  = static_cast<std::int64_t>(source.shape.intermediate);
     std::int64_t begin = 0, end = 0, record = 0;
-    if (source.ggml.gate_up_format == QType::FP8_E4M3FN_B128) {
+    if (mxfp4_bank(source)) {
+        begin  = static_cast<std::int64_t>(moe::mxfp4_up_bytes(source.shape));
+        record = static_cast<std::int64_t>(source.ggml.record_bytes);
+        end    = record;
+    } else if (source.ggml.gate_up_format == QType::FP8_E4M3FN_B128) {
         begin  = 2 * inter * hidden;
         end    = 3 * inter * hidden;
         record = static_cast<std::int64_t>(source.ggml.record_bytes);
