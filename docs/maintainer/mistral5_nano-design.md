@@ -2787,6 +2787,39 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.10 Vision tower (D14)
 
+- **Built (2026-12-18, Codex)** — `9f2af3c74`,
+  `tools/mistral5/reference/vision_capture.py` measures first-block
+  SwiGLU on the actual gate and up outputs, before down projection.
+  **Rejected** a separate BF16 SiLU cast after a local trial in
+  `src/ops/vision_patches/pixtral.cu`, `include/infernix/ops/vision_patches.h`,
+  `src/models/mistral5/execution/vision.cpp` and `tests/ops/test_pixtral_layout.cpp`.
+  Removed only those trial hunks after validating their hashes.
+  Retain the original single cast in `964c6f113`. RTX 5090,
+  Windows CUDA 13.4.92 MSVC Release, pinned WSL fork as below.
+  - `build_native_target.bat infernix_mistral5_multimodal_real_test infernix_mistral5_vision_real_test infernix_ops_elementwise_test infernix-serve infernix infernix_bench infernix-perplexity`
+    passed. Under `build-windows\tests\Release`,
+    `infernix_ops_elementwise_test.exe pixtral_layout` passed,
+    including the trial two-cast FP64 oracle. Omitting the first
+    rounding in this oracle changed 5904/648629/17837757 of 6144
+    outputs × 4/440/12100 patches. The mixed Engine test below
+    passed again with the trial (`infernix_mistral5_multimodal_real_test.exe`,
+    same full model), same token counts and reuse, cold/encode/
+    warm ms resident 304.0/46.9/11.0, streamed 578.0/264.9/12.4.
+  - Repeated `0ef1be6f0`'s native and WSL commands with
+    `pixtral-device-4` and `pixtral-chart-2`. Both placements
+    and all repeats agreed. New per-grid relative L2 synthetic
+    .01526/.02045/.03999/.04837/.09969 and chart
+    .04033/.03385/.07828/.06497/.09968. Three improvements in ten,
+    both 55×55 cases worse overall. Their worst cell relative L2
+    decreased to 1.5921 and 2.4049. No new parity claim.
+    Windows venv `python.exe -m py_compile tools/mistral5/reference/vision_capture.py`
+    passed. Repeated only the chart WSL command with
+    `--out "$p/fork-swiglu.json"`, same optional decoder warning.
+    Against the fork's actual BF16 activation words at four smaller
+    grids, FP64 calculations casting only the product differed by
+    0/1/16/14 words vs 6427/134772/705984/708372 for the extra cast
+    (31 vs 1555555 of 5947392). The fork's available CUDA source
+    had suggested the extra cast, but the observed path disagrees.
 - **Built (2026-12-18, Codex)** — `964c6f113`, claim `bbe2c6a8f`.
   Experimental image inputs for text generation via `--vision`. Under
   `src/models/mistral5` changed `{load,execution}/trunk.{h,cpp}`,
