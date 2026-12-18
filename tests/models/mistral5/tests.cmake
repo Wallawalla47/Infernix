@@ -10,6 +10,11 @@ infernix_add_test(infernix_mistral5_config_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config.cpp"
   LIBRARIES infernix_model_loading infernix::json
   NEEDS_SOURCE_DIR)
+# The reply parser: channels, calls and fallbacks token by token, against the reference's literals and §15's
+# departures (CPU only, no tokenizer).
+infernix_add_test(infernix_mistral5_reply_parser_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reply_parser.cpp"
+  LIBRARIES infernix_model_runtime)
 # The v15 chat encoding against mistral-common's ids, and its Python JSON against Python's (CPU only): skips without
 # INFERNIX_TEST_MISTRAL5_TEKKEN (generate_chat_golden.py writes the golden).
 infernix_add_test(infernix_mistral5_chat_encoding_golden_real_test CPU

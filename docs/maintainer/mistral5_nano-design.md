@@ -186,7 +186,7 @@ unless named.
 | SQ5 | Rounding points where the reference's fused kernels and native paths differ (wide-residual write, routed + shared sum, ReLU² clamp, native RMSNorm double rounding) | **Settled by definition, recorded per op.** The exact routes follow the native PyTorch definition, which is the model's forward as written. The fused kernels' single rounding is a fast-path candidate, qualified as one. KLD cannot decide a definition; it only qualifies the fast path | – |
 | SQ6 | Top-k ties in the indexer (reference: atomic order) and the router (reference Triton: lower id) | **Settled:** lower id everywhere, deterministic (D16) | – |
 | SQ7 | MTP hidden input: the target's final normed hidden at depth 1, the draft's own `mtp_norm` output afterwards [P, partly read] | Provisional | Draft acceptance on R1 against Infernix at depth 1-3 |
-| SQ8 | `reasoning_effort` "none" (tekken `accepts_none: true`) and how v15 encodes `[MODEL_SETTINGS]` | **Open**; read from the mistral-common installed in WSL, before the frontend work (Phase 4) | mistral-common v15 source and goldens |
+| SQ8 | `reasoning_effort` "none" (tekken `accepts_none: true`) and how v15 encodes `[MODEL_SETTINGS]` | **Settled 2026-12-18** (mistral-common 2.0.0rc1 source and goldens). `accepts_none` means an unset effort resolves to the default `high`; the allowed values are `low`, `high`, `max`, so "none" (and "medium") are refused. Every request carries `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` before its first `[INST]` (after `[AVAILABLE_TOOLS]`), top-level keys sorted. Infernix's frontend mapping of its other effort names (and of thinking off) is an owner question | `infernix_mistral5_chat_encoding_golden_real_test` (§15) |
 | SQ9 | Image resize and normalisation constants (mistral-common `ImageEncoder`) | **Open** | mistral-common source and goldens |
 | SQ10 | Whether `mtp_linear`'s `qscale_weight` is applied by the reference (the mapping routes it through the MXFP8 loader) | Provisional: yes, MXFP8 | R1 |
 
@@ -1665,10 +1665,52 @@ Tests taken from bugs other engines found on related Ops:
     `[INST]…[/INST]`; assistant turns ending `</s>`; `[TOOL_CALLS]name[ARGS]{json}`; `[TOOL_RESULTS]`; `[THINK]` history
     rules; `[MODEL_SETTINGS]` for `reasoning_effort` and `json_schema`; images.
   - Goldens per message shape (SQ8). Control tokens come only from the encoder, never from data (the 35B's D14 rule).
+  - **Built (2026-12-18, `src/models/mistral5/frontend/chat_encoding.{h,cpp}`, `python_json.{h,cpp}`; the frontend
+    does not call it yet).** The port of `encode_chat_completion` in serving mode: the V15 normalizer (consecutive
+    user and assistant messages merged with "\n\n", system and tool messages kept one by one, a turn's tool results
+    ordered by its calls, tool-call arguments re-rendered by Python's `json`), the V15 validator (role order, call and
+    result ids paired, names, a trailing assistant only when continued) and the V15 encoder. Infernix's messages map
+    on as the header states: reasoning is a closed `[THINK]` chunk, left open when a continued final message has
+    reasoning alone.
+  - **Evidence.** `infernix_mistral5_chat_encoding_golden_real_test` against `generate_chat_golden.py`'s 43
+    conversations (35 encoded, 8 refused, both as mistral-common 2.0.0rc1 does) and 679 JSON texts against Python's
+    `json.loads`/`dumps` (tricky literals, 300 random binary64 values, 300 random decimal literals; 29 refused):
+    0 differences. Mutations caught: repr's fixed-notation bound (5 texts), unsorted tool results (1 conversation).
+  - **Not ported:** the Draft 7 validation of tool parameter schemas (an invalid schema is rendered, not refused),
+    the `json_schema` model setting (response formats), images, and nesting between 990 levels and CPython's
+    recursion limit. A tool declaration without `parameters` renders `{}`, which mistral-common's `Function` cannot
+    express. A mid-conversation system message after an assistant turn is refused, as the reference refuses it.
 - **Output session.**
   - `[THINK]…[/THINK]` reasoning channel. A stray `[/THINK]` is absorbed. `[TOOL_CALLS]` from reasoning ends it.
-  - Tool calls `[TOOL_CALLS]name[ARGS]{json}`, repeated for parallel calls. The first complete JSON value is kept.
+  - Tool calls `[TOOL_CALLS]name[ARGS]{json}`, repeated for parallel calls. The arguments must be one JSON object;
+    `--tolerant-tool-calls` keeps the first complete JSON value, as the reference does (table below).
   - Call ids are generated server-side (9 characters), as the reference does.
+  - **The reference's parser (fork `vllm/parser/mistral.py` on the `parser/engine` state machine, read 2026-12-18;
+    behaviour distilled with line references in the session's working notes).** Four states: content, reasoning,
+    call name, call arguments; the start is content. Markers count by token id: `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`
+    and `[ARGS]`; their spellings in ordinary tokens are text. Every other special token is dropped. `[THINK]` opens
+    reasoning anywhere in content (several blocks join without a separator); `[THINK]` inside reasoning and
+    `[/THINK]` in content are absorbed; `[TOOL_CALLS]` ends reasoning or content and opens a call; a name runs to
+    `[ARGS]` or the first `{` of its text (the `{` starts the arguments); the arguments run to the next `[TOOL_CALLS]`
+    or the end, and nothing returns to content after the first call. A marker with no transition (`[TOOL_CALLS]`
+    twice, `[/THINK]` in a call) adds its spelling to the name or arguments. Finalised (non-streamed) arguments are
+    the first JSON value of the stripped text, `{}` when empty, the raw text when not JSON, any value kind accepted;
+    names are stripped, not checked against the tools; a call with empty name and arguments is skipped. Reasoning's
+    trailing whitespace is dropped. Content is stripped when calls follow, and whitespace-only content before a call is
+    dropped. Its streamed path differs from its finalised one in five places (trailing argument text is streamed,
+    content not stripped, no name strip, no schema coercion, empty calls kept).
+  - **Infernix's rules and their departures** (one rule for streamed and final output, which must agree):
+
+    | Case | Reference | Infernix | Why |
+    |---|---|---|---|
+    | The prompt left `[THINK]` open (a continued final message holding reasoning alone) | starts in content | starts in reasoning | the encoder opened the block; its continuation is reasoning |
+    | Arguments not one JSON object (invalid, truncated, another value kind) | published as the raw text | the call is text (`MalformedStructure`) | `types.h`: malformed free-generation markup returns as text; serving requires one object (`anthropic_messages_response.cpp` `tool_input_text`) |
+    | Empty name; a name the turn does not declare | published | text (`InvalidToolName`, `UndeclaredTool`), unless the client keeps its own tools | as Qwen's and Inkling's sessions |
+    | `name{json}` without `[ARGS]`; text after the first JSON value | accepted; trailing text dropped (finalised) or streamed | `--tolerant-tool-calls` only (counted recoveries); otherwise the call is text | the strict default publishes only well-formed calls, as Qwen's (`tolerant_tool_calls` off) |
+    | A marker inside a name or arguments; `[TOOL_CALLS]` twice | its spelling joins the call | that call is text (the second `[TOOL_CALLS]` opens the next call) | a control token is never call data |
+    | `[TOOL_CALLS]` in a turn without callable tools | parsed as a call (`tool_choice` none: discarded) | the rest of the turn is text | as Inkling: without tools a call is text; the grammar keeps a `none` turn from opening one |
+    | Whitespace | finalised and streamed rules differ | reasoning's trailing whitespace dropped at its end; content's trailing whitespace held and dropped when a call opens; whitespace-only content before a call dropped | the reference's finalised result, except leading whitespace of non-empty content before a call (kept: content streams before the call is known) |
+    | Call ids | 9 characters `[A-Za-z0-9]`, unseeded | not the session's: serving's id mapping (exit gate below) | `GeneratedToolCall` carries none |
 - **Thinking controls.**
   - `reasoning_effort`: Infernix's vocabulary maps onto low/high/max (none per SQ8).
   - Budgets with `--thinking-budget-message`, end-in-thinking, the reasoning-loop guard, restore and preserve
@@ -1833,7 +1875,7 @@ Tests taken from bugs other engines found on related Ops:
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Pending |
 | `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
 | Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Pending |
-| `reasoning_effort` mapping | yes | low/high/max (none per SQ8) | Build | goldens | Pending |
+| `reasoning_effort` mapping | yes | low/high/max; none refused (SQ8) | Build | goldens | Encoder built (chat golden); frontend mapping pending |
 | Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Pending |
 | Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
 | Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Pending |
