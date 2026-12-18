@@ -2175,6 +2175,12 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Claimed (2026-12-18, Codex)** — Warm the Nano routed expert
+  cache from the shared LFRU sidecar and emit the shared round trace
+  for calibration. Verify across process-local Engine restarts, disabled
+  and stale state, accepted draft prefixes and pressure. Keep any
+  baked-in rank table behind a measured, separate holdout decision.
+
 - **Built (2026-12-18, Codex)** — `dbe8f538c`, claim `b89fc22c3`.
   Multi-pass prefill on Mistral 5. Each pass uses a disjoint
   slice of the free frame table and leaves holes for resident
